@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { renderReleaseNotes } from '../../packages/plugin-backlog/src/host/release-notes.ts'
 import { type Command, checkAutomatedRelease } from '../check-automated-release.ts'
 import {
   parseReleaseCommitMessage,
@@ -741,6 +742,91 @@ describe('release commit message parsing', () => {
     const accepted = runNotes(sanitized)
     expect(accepted.code).toBe(0)
     expect(accepted.outputs.publish).toBe('true')
+  })
+
+  it('accepts rendered notes with bare entries for emphasized URL inventory text and empty issues', () => {
+    const direct = 'd4'.repeat(20)
+    const evidence = {
+      version: '1.2.4',
+      repository: 'owner/repo',
+      baseline: { tag: 'v1.2.3', commit: BASE, version: '1.2.3' },
+      head: PARENT,
+      changes: [],
+      pullRequests: [
+        { number: 42, title: '_https://example.com_', automation: false },
+        { number: 43, title: '__www.example.com__', automation: false },
+      ],
+      commits: [
+        { sha: direct, subject: '__www.example.com__', path: 'direct' as const },
+        { sha: BASE, subject: '_https://example.com_', path: 'direct' as const },
+      ],
+      changedFiles: [],
+      filesTruncated: false,
+      issues: [],
+    }
+    const notes = renderReleaseNotes(evidence, 'Fixed export.')
+    expect(notes).toContain('## Changes\n\n- #42\n- #43\n')
+    expect(notes).toContain(
+      `## Direct commits\n\n- \`${direct.slice(0, 12)}\`\n- \`${BASE.slice(0, 12)}\`\n`,
+    )
+    expect(notes).not.toMatch(/example\.com/u)
+    const trailers = { version: '1.2.4', baselineTag: 'v1.2.3', head: PARENT }
+    const base = {
+      trailers,
+      message: messageFor(),
+      version: '1.2.4',
+      parentVersion: '1.2.3',
+      baselineTagExists: true,
+      soleParent: true,
+      parentCommit: PARENT,
+      repository: 'owner/repo',
+      completedIssues: [],
+    }
+    expect(validateAutomatedReleaseCommit({ ...base, notesContent: notes })).toEqual([])
+    const accepted = check({
+      command: fixture({
+        message: messageFor(),
+        tags: { 'v1.2.3': BASE },
+        files: {
+          'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+          'package.json': JSON.stringify({ version: '1.2.4' }),
+          'docs/release-notes/v1.2.4.md': notes,
+        },
+      }),
+    })
+    expect(accepted.code).toBe(0)
+    expect(accepted.outputs.publish).toBe('true')
+    for (const mutated of [
+      notes.replace('- #42', '- #42 _https://example.com_'),
+      notes.replace('- #43', '- #43 __www.example.com__'),
+      notes.replace(
+        `- \`${direct.slice(0, 12)}\``,
+        `- \`${direct.slice(0, 12)}\` __www.example.com__`,
+      ),
+      notes.replace(
+        `- \`${BASE.slice(0, 12)}\``,
+        `- \`${BASE.slice(0, 12)}\` _https://example.com_`,
+      ),
+      notes.replace('- #42', '- #42 https://example.com'),
+      notes.replace(`- \`${direct.slice(0, 12)}\``, `- \`${direct.slice(0, 12)}\` www.example.com`),
+    ]) {
+      expect(
+        validateAutomatedReleaseCommit({ ...base, notesContent: mutated }).length,
+      ).toBeGreaterThan(0)
+      const rejected = check({
+        command: fixture({
+          message: messageFor(),
+          tags: { 'v1.2.3': BASE },
+          files: {
+            'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+            'package.json': JSON.stringify({ version: '1.2.4' }),
+            'docs/release-notes/v1.2.4.md': mutated,
+          },
+        }),
+      })
+      expect(rejected.code).toBe(1)
+      expect(rejected.outputs).toEqual({})
+    }
   })
 })
 

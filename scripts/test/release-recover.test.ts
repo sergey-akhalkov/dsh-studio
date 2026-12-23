@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { renderReleaseNotes } from '../../packages/plugin-backlog/src/host/release-notes.ts'
 import { releaseCommitMessage } from '../lib/release-commit.ts'
 import { type Command, recoverRelease } from '../release-recover.ts'
 
@@ -1133,5 +1134,47 @@ describe('verified release recovery', () => {
     const accepted = recoverPublish(sanitized)
     expect(accepted.code).toBe(0)
     expect(accepted.outputs).toMatchObject({ publish: 'true', resume: 'true' })
+  })
+
+  it('recovers rendered notes whose emphasized URL inventory entries are bare', () => {
+    const direct = 'd4'.repeat(20)
+    const notes = renderReleaseNotes(
+      {
+        version: '1.2.4',
+        repository: 'owner/repo',
+        baseline: { tag: 'v1.2.3', commit: BASE, version: '1.2.3' },
+        head: PARENT,
+        changes: [],
+        pullRequests: [
+          { number: 42, title: '_https://example.com_', automation: false },
+          { number: 43, title: '__www.example.com__', automation: false },
+        ],
+        commits: [
+          { sha: direct, subject: '__www.example.com__', path: 'direct' },
+          { sha: BASE, subject: '_https://example.com_', path: 'direct' },
+        ],
+        changedFiles: [],
+        filesTruncated: false,
+        issues: [],
+      },
+      'Fixed export.',
+    )
+    expect(notes).toContain('## Changes\n\n- #42\n- #43\n')
+    expect(notes).not.toMatch(/example\.com/u)
+    const valid = recoverPublish(notes)
+    expect(valid.code).toBe(0)
+    expect(valid.outputs).toMatchObject({ publish: 'true', resume: 'true' })
+    for (const mutated of [
+      notes.replace('- #42', '- #42 _https://example.com_'),
+      notes.replace(
+        `- \`${direct.slice(0, 12)}\``,
+        `- \`${direct.slice(0, 12)}\` __www.example.com__`,
+      ),
+      notes.replace(`- \`${BASE.slice(0, 12)}\``, `- \`${BASE.slice(0, 12)}\` www.example.com`),
+    ]) {
+      const rejected = recoverPublish(mutated)
+      expect(rejected.code).toBe(1)
+      expect(rejected.outputs).toEqual({})
+    }
   })
 })

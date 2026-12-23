@@ -584,6 +584,8 @@ describe('isolated release preparation preflight', () => {
     const head = 'a1'.repeat(20)
     const base = 'b0'.repeat(20)
     const direct = 'c1'.repeat(20)
+    const merge = 'e2'.repeat(20)
+    const emphasized = 'f3'.repeat(20)
     const git = new Stub((command, args) => {
       if (command === process.execPath) {
         return ok(JSON.stringify({ from: 'v1.2.3', to: head, changes: [], issues: [] }))
@@ -605,7 +607,26 @@ describe('isolated release preparation preflight', () => {
               ]),
             )
           }
-          if (endpoint.includes('/pulls?')) return ok('[[]]')
+          if (endpoint.includes('/pulls?')) {
+            return ok(
+              endpoint.includes('state=closed')
+                ? JSON.stringify([
+                    [
+                      {
+                        number: 42,
+                        title: '_https://example.com_',
+                        body: '',
+                        merged_at: '2026-01-02T00:00:00Z',
+                        merge_commit_sha: merge,
+                        head: { ref: 'feature', repo: { owner: { login: 'owner' } } },
+                        base: { ref: 'main' },
+                        user: { login: 'owner', id: 1 },
+                      },
+                    ],
+                  ])
+                : '[[]]',
+            )
+          }
           if (/\/issues\/\d+$/u.test(endpoint)) {
             return ok(JSON.stringify({ number: Number(endpoint.split('/').pop()), labels: [] }))
           }
@@ -648,7 +669,11 @@ describe('isolated release preparation preflight', () => {
       if (args[0] === 'log') {
         if (args.includes('--diff-filter=A')) return ok('')
         if ((args[1] ?? '').includes('%b')) return ok('')
-        return ok(`${direct}\u001f fix: read fixtures/issues/123.json\u001e\n`)
+        return ok(
+          `${direct}\u001f fix: read fixtures/issues/123.json\u001e\n` +
+            `${merge}\u001f Merge pull request #42 from owner/feature\u001e\n` +
+            `${emphasized}\u001f __www.example.com__\u001e\n`,
+        )
       }
       if (args[0] === 'diff') return ok('')
       if (args[0] === 'status') return ok('')
@@ -684,6 +709,8 @@ describe('isolated release preparation preflight', () => {
       releaseEvidence(invalid.plan, 'owner/repo'),
       'A patch release.',
     )
+    expect(canonical).toContain('## Changes\n\n- #42\n\n## Direct commits')
+    expect(canonical).toContain(`- \`${emphasized.slice(0, 12)}\`\n`)
     for (const notes of [
       `<pre>\n${canonical}`,
       `${canonical}\n## Changes\n\n- [#8](/owner/repo/issues/8)\n`,

@@ -580,6 +580,8 @@ describe('release notes', () => {
       'Fixed export.\n~~~\ncode\n~~~',
       'Fixed export.\n<div>block</div>',
       'Fixed export. https://example.com',
+      'Fixed export. _https://example.com_',
+      'Fixed export at __www.example.com__ today.',
       'Fixed export. user@example.com',
     ]
     for (const summary of summaries) {
@@ -857,5 +859,51 @@ describe('release notes', () => {
     expect(bareNotes).toContain('- #44\n')
     expect(bareNotes).toContain(`- \`${DIRECT.slice(0, 12)}\`\n`)
     expect(validateReleaseNotes(bareNotes, bare)).toEqual([])
+  })
+
+  it('renders bare entries for emphasized URLs so canonical notes validate with empty issues', () => {
+    const evidence = evidenceFixture({
+      issues: [],
+      excludedIssues: [],
+      changes: [],
+      pullRequests: [
+        { number: 42, title: '_https://example.com_', automation: false },
+        { number: 43, title: '__www.example.com__', automation: false },
+      ],
+      commits: [
+        { sha: DIRECT, subject: '__www.example.com__', path: 'direct' },
+        { sha: ORDINARY, subject: '_https://example.com_', path: 'direct' },
+      ],
+    })
+    const notes = renderReleaseNotes(evidence, 'Fixed export.')
+    expect(notes).toContain('## Changes\n\n- #42\n- #43\n')
+    expect(notes).toContain(
+      `## Direct commits\n\n- \`${DIRECT.slice(0, 12)}\`\n- \`${ORDINARY.slice(0, 12)}\`\n`,
+    )
+    expect(notes).not.toMatch(/example\.com/u)
+    expect(validateReleaseNotes(notes, evidence)).toEqual([])
+    const expectations = {
+      version: '6.1.1',
+      baselineTag: 'v6.1.0',
+      head: HEAD,
+      repository: REPOSITORY,
+      issues: [],
+    }
+    expect(validateReleaseNotesDocument(notes, expectations)).toEqual([])
+    for (const mutated of [
+      notes.replace('- #42', '- #42 _https://example.com_'),
+      notes.replace('- #43', '- #43 __www.example.com__'),
+      notes.replace(
+        `- \`${DIRECT.slice(0, 12)}\``,
+        `- \`${DIRECT.slice(0, 12)}\` __www.example.com__`,
+      ),
+      notes.replace(
+        `- \`${ORDINARY.slice(0, 12)}\``,
+        `- \`${ORDINARY.slice(0, 12)}\` _https://example.com_`,
+      ),
+    ]) {
+      expect(validateReleaseNotesDocument(mutated, expectations).length).toBeGreaterThan(0)
+      expect(validateReleaseNotes(mutated, evidence).length).toBeGreaterThan(0)
+    }
   })
 })
