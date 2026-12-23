@@ -186,9 +186,11 @@ export class WorkflowHealth {
     snapshot(session) {
         const warnings = session === undefined
             ? [...this.closeWarnings.values()]
-            : [...(this.closeWarnings.has(session)
+            : [
+                ...(this.closeWarnings.has(session)
                     ? [this.closeWarnings.get(session)]
-                    : [])];
+                    : []),
+            ];
         const newest = warnings.at(-1);
         return {
             ...this.state,
