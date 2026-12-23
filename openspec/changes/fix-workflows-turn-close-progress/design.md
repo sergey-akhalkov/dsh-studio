@@ -4,7 +4,7 @@
 
 Issue #75 reports a root turn repeatedly receiving `workflows state is being prepared; retry close` across 15 involved changes. Cancelling review runs and releasing locks did not restore progress until the plugin reloaded. Repeated attempts created duplicate `retro` runs. Trigger-heavy observations could also exceed the session journal's 4,096-byte record limit.
 
-The baseline is `origin/main` at `9a602748f`, version 7.10.4. In `packages/plugin-workflows/src/host/index.ts`, the observation listener queues `agent.turn-stop` through `record()`. The engine listener captures the session's `recordQueues` tail, starts background evaluation and waits up to five seconds for readiness. Its wait includes a synchronous admission-lock probe. The 30-second watchdog releases preparation ownership without retaining a terminal close decision. A subsequent stop can therefore begin another expensive attempt.
+The baseline is `origin/main` at 7.11.1 (rebased from 7.10.4). In `packages/plugin-workflows/src/host/index.ts`, the observation listener queues `agent.turn-stop` through `record()`. The engine listener captures the session's `recordQueues` tail, starts background evaluation and waits up to five seconds for readiness. Its wait includes a synchronous admission-lock probe. The 30-second watchdog releases preparation ownership without retaining a terminal close decision. A subsequent stop can therefore begin another expensive attempt.
 
 DSH awaits `agent/turn-stopping` listeners sequentially. A steer starts another model step. DSH provides no separate operation to suspend close until background readiness. The handler needs an immediate decision, and unresolved preparation needs a finite outcome that survives the retry it causes.
 
@@ -149,6 +149,17 @@ Measure queue wait and actual lock hold separately for every acquisition, includ
 
 The operation responsible for the reported multi-minute hold remains unconfirmed. Separate measurements and injected delays must identify whether contention or work inside admission accounts for the time.
 
+### Design return after the second task review
+
+The second independent task review reproduced nine P0 findings in the Host close and admission paths. The contract in D1–D7 is sound; the implementation mixed four concerns that must stay separate, so the repair returns to the design invariants rather than adding local patches:
+
+- **Observation, application and boundary.** `record()` must register the observation and assign its ticket without awaiting heavy trigger application, workspace admission or another session observation's deferred stop work. Significant applications keep one causal FIFO per session; ordinary diagnostic `tools/result` observations keep their `callId` and continue independently of close preparation. Every ticket reaches a terminal outcome exactly once (`applied`, `skipped` or `failed`), advances the boundary, and wakes waiters; a failed significant application is recorded as a gap and reconciled before a close gate relies on that boundary. Cancellation and the attempt deadline propagate through application, admission wait, Git/digest/settlement checks, start and every pre-write/pre-activation check.
+- **Sealed close result and budget.** A close result is sealed when its rules have established it; the optional prompt refresh and an unfinished attempt may not delay or discard an established independent refusal. Delivery happens through one ownership- and generation-checked submission step, with shared refusal budget charged only when a current refusal is actually submitted; timeout warnings are diagnostic and spend none of that budget. Pending and timeout continuation identities are consumed once per attempt.
+- **Obligation lifecycle.** Observed applicability facts are preliminary until the close preparation actually expires. Expiry freezes only applicable, unfulfilled obligations of the originating turn and keeps them until that turn is confirmed ended. Early idle, a synthetic retry or a later turn clears only preliminary facts and never creates a historical timeout failure; once finalized, the deterministic outcome is written once and blocks later creation, resumption or reactivation of the same expired work without blocking genuine new obligations.
+- **Admission and recovery transactions.** Review preparation gathers authenticated history and revision proof, selection, settlement, readiness, candidate coverage, digest and conflict identity outside workspace admission and run locks; empty whole-scope coverage returns before any digest computation. Admission is taken once for the final freshness check, live-coverage decision (including candidates that appeared during preparation), reservation and authoritative write, and is not released between that final check and the write. Concurrent starts produce one live winner or a partial-overlap refusal naming the covering run. Integration readiness, digest and conflict identity belong to the checked revision; movement re-prepares within the remaining deadline or refuses safely. Recovered-run reconciliation prepares its record, conflict, worker and Git evidence outside the locks, then revalidates the run's freshness under admission and its run lock before publishing, using the same cancellation and ownership guards.
+
+Earlier approvals on the rebased branch are superseded; fresh whole-spec, task and integration review evidence must be earned on the repaired inputs.
+
 ## Risk posture
 
 Deployment is a local single-user desktop Host with concurrent sessions and workspace operations. This change introduces no external services or credentials. Existing reviewer providers remain the external trust boundary. Activation requires current authorization, ownership and cancellation checks under the existing provider contract, including after admission is released.
@@ -169,7 +180,7 @@ Any reproduced in-envelope freeze, hang, unauthorized side effect, durable data 
 
 ## Migration Plan
 
-Target the next patch release on 7.10.4. No persisted run, configuration or journal migration is required. Journal count, omission and warning fields are additive. Existing version-one records remain readable. Rollback uses the prior package version without deleting workspace or session state.
+Target the next patch release on 7.11.1 (`7.11.2`, or the next unused patch if `origin/main` has moved). No persisted run, configuration or journal migration is required. Journal count, omission and warning fields are additive. Existing version-one records remain readable. Rollback uses the prior package version without deleting workspace or session state.
 
 Update `docs/workflows.md` with immediate close delivery, timeout behavior, admission measurements and the diagnostic record contract. Preserve the existing handler budgets.
 
