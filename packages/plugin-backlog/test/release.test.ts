@@ -1277,6 +1277,44 @@ describe('release window planning', () => {
     expect(plan.blockers.join(' ')).toContain('alpha declares a breaking change')
   })
 
+  it.each([
+    ['bulleted emphasis', '- **BREAKING CHANGE: Remove the legacy export API.**'],
+    ['numbered list', '1. BREAKING CHANGE: Remove the legacy export API.'],
+  ])(
+    'blocks an archived feature change with a %s breaking declaration',
+    async (_label, declaration) => {
+      const fixture = scenarioFixture({
+        tag: 'v1.2.3',
+        tagVersion: '1.2.3',
+        headVersion: '1.2.3',
+        setupVersion: '1.2.3',
+        tagSetupVersion: '1.2.3',
+        commits: DIRECT_COMMIT,
+        archived: [
+          {
+            directory: 'openspec/changes/archive/2026-12-22-alpha',
+            proposal: `# Proposal\n\n## What Changes\n\n${declaration}\n`,
+            specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n- the new API\n' },
+          },
+        ],
+      })
+      const plan = await planReleaseWindow({
+        appLogin: 'app/dsh-agent',
+        appAccountId: 4242,
+        root: ROOT,
+        git: fixture.git,
+        gh: fixture.gh,
+        runner: fixture.runner,
+        token: 'token',
+      })
+      expect(plan.decision).toBe('blocked')
+      expect(plan.classification).toBe('breaking')
+      expect(plan.version).toBeUndefined()
+      expect(plan.bump).toBeUndefined()
+      expect(plan.blockers.join(' ')).toContain('alpha declares a breaking change')
+    },
+  )
+
   it('blocks a proposal whose BREAKING declaration starts with None of', async () => {
     const fixture = scenarioFixture({
       commits: DIRECT_COMMIT,
@@ -2648,6 +2686,19 @@ describe('release version classification', () => {
     expect(classifyChangeText('- **No breaking change**: existing behavior remains.\n')).toEqual({
       addsCapability: false,
     })
+    expect(classifyChangeText('- **BREAKING CHANGE: Remove the legacy export API.**\n')).toEqual({
+      addsCapability: false,
+      breaking: true,
+    })
+    expect(classifyChangeText('1. BREAKING CHANGE: Remove the legacy export API.\n')).toEqual({
+      addsCapability: false,
+      breaking: true,
+    })
+    expect(classifyChangeText('2) **BREAKING CHANGE: Remove the legacy export API.**\n')).toEqual({
+      addsCapability: false,
+      breaking: true,
+    })
+    expect(classifyChangeText('- **BREAKING CHANGE: None.**\n')).toEqual({ addsCapability: false })
   })
 
   it('recognizes explicit feature and breaking declarations outside OpenSpec', () => {
