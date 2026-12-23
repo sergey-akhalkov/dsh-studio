@@ -1010,4 +1010,120 @@ describe('release notes', () => {
       ),
     ).toContain('the notes do not match the canonical release-notes document')
   })
+  it('masks multi-line HTML comments and fenced code blocks before summarizing drafts', () => {
+    const evidence = evidenceFixture()
+    const expectations = {
+      version: '6.1.1',
+      baselineTag: 'v6.1.0',
+      head: HEAD,
+      repository: REPOSITORY,
+      issues: [7, 8],
+    }
+    for (const draft of ['<!--\nFixed export.\n-->', '~~~text release notes\n~~~']) {
+      const rendered = renderReleaseNotes(evidence, draft)
+      expect(validateReleaseNotes(rendered, evidence)).toContain(
+        'the notes omit a meaningful English summary',
+      )
+      expect(validateReleaseNotesDocument(rendered, expectations)).toContain(
+        'the notes omit a meaningful English summary',
+      )
+    }
+    const hidden = renderReleaseNotes(evidence, '<!--\nFixed export.\n-->')
+    expect(hidden).not.toContain('Fixed export.')
+    const fenced = renderReleaseNotes(evidence, '~~~text release notes\n~~~')
+    expect(fenced).not.toContain('text release notes')
+    for (const draft of [
+      'Fixed export. <!-- done -->',
+      'Fixed export.\n<!--\nHidden update.\n-->',
+    ]) {
+      const inline = renderReleaseNotes(evidence, draft)
+      expect(inline).toContain('\n\nFixed export.\n\n')
+      expect(validateReleaseNotes(inline, evidence)).toEqual([])
+      expect(validateReleaseNotesDocument(inline, expectations)).toEqual([])
+    }
+    const canonical = renderReleaseNotes(evidence, 'Fixed export.')
+    for (const crafted of [
+      canonical.replace('Fixed export.', '<!--\nFixed export.\n-->'),
+      canonical.replace('Fixed export.', '~~~text release notes\n~~~'),
+      canonical.replace('Fixed export.', 'Fixed export. <!-- done -->'),
+    ]) {
+      expect(validateReleaseNotesDocument(crafted, expectations).length).toBeGreaterThan(0)
+      expect(validateReleaseNotes(crafted, evidence).length).toBeGreaterThan(0)
+    }
+  })
+
+  it('cleans entities and control separators to an idempotent fixed point for inventory and summaries', () => {
+    const evidence = evidenceFixture({
+      issues: [7],
+      excludedIssues: [8],
+      changes: [],
+      pullRequests: [
+        { number: 42, title: 'Fix &amp;nbsp; decoding', automation: false },
+        { number: 43, title: 'https&amp;colon;//example.com', automation: false },
+        { number: 44, title: 'Fixed&#9;CSV export.', automation: false },
+        { number: 45, title: 'Fixed export.\thttps://example.com', automation: false },
+      ],
+      commits: [
+        { sha: DIRECT, subject: 'Fix &amp;lt;tag&amp;gt; encoding', path: 'direct' },
+        { sha: ORDINARY, subject: 'https&amp;colon;//example.com', path: 'direct' },
+        { sha: AUTOMATION, subject: 'Fixed&#9;CSV export.', path: 'direct' },
+      ],
+    })
+    const expectations = {
+      version: '6.1.1',
+      baselineTag: 'v6.1.0',
+      head: HEAD,
+      repository: REPOSITORY,
+      issues: [7],
+    }
+    for (const [draft, cleaned] of [
+      ['Fixed\tCSV export.', 'Fixed CSV export.'],
+      ['Fixed&#9;CSV export.', 'Fixed CSV export.'],
+      ['Fixed export.\thttps://example.com', 'Fixed export.'],
+    ] as const) {
+      const notes = renderReleaseNotes(evidence, draft)
+      expect(notes).toContain(`\n\n${cleaned}\n\n`)
+      expect(validateReleaseNotes(notes, evidence)).toEqual([])
+      expect(validateReleaseNotesDocument(notes, expectations)).toEqual([])
+    }
+    const notes = renderReleaseNotes(evidence, 'Fixed\tCSV export.')
+    expect(notes).toContain(
+      '## Changes\n\n- #42 Fix decoding\n- #43\n- #44 Fixed CSV export.\n- #45 Fixed export.\n',
+    )
+    expect(notes).toContain(
+      `## Direct commits\n\n- \`${DIRECT.slice(0, 12)}\` Fix encoding\n- \`${ORDINARY.slice(0, 12)}\`\n- \`${AUTOMATION.slice(0, 12)}\` Fixed CSV export.\n`,
+    )
+    expect(notes).not.toMatch(/&(?:amp|nbsp|colon|lt);/u)
+    expect(notes).not.toContain('example.com')
+    const emptyEvidence = evidenceFixture({
+      issues: [],
+      excludedIssues: [],
+      changes: [],
+      pullRequests: [
+        { number: 42, title: 'Fix &amp;nbsp; decoding', automation: false },
+        { number: 43, title: 'https&amp;colon;//example.com', automation: false },
+      ],
+      commits: [
+        { sha: DIRECT, subject: 'Fix &amp;lt;tag&amp;gt; encoding', path: 'direct' },
+        { sha: ORDINARY, subject: 'Fixed&#9;CSV export.', path: 'direct' },
+      ],
+    })
+    const emptyNotes = renderReleaseNotes(emptyEvidence, 'Fixed&#9;CSV export.')
+    expect(emptyNotes).not.toContain('## Completed issues')
+    expect(emptyNotes).toContain('Fixed CSV export.')
+    expect(emptyNotes).toContain('## Changes\n\n- #42 Fix decoding\n- #43\n')
+    expect(emptyNotes).toContain(
+      `## Direct commits\n\n- \`${DIRECT.slice(0, 12)}\` Fix encoding\n- \`${ORDINARY.slice(0, 12)}\` Fixed CSV export.\n`,
+    )
+    expect(validateReleaseNotes(emptyNotes, emptyEvidence)).toEqual([])
+    expect(
+      validateReleaseNotesDocument(emptyNotes, {
+        version: '6.1.1',
+        baselineTag: 'v6.1.0',
+        head: HEAD,
+        repository: REPOSITORY,
+        issues: [],
+      }),
+    ).toEqual([])
+  })
 })

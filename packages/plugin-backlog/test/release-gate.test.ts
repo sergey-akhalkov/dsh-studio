@@ -587,6 +587,10 @@ describe('isolated release preparation preflight', () => {
     const merge = 'e2'.repeat(20)
     const emphasized = 'f3'.repeat(20)
     const invisible = 'a4'.repeat(20)
+    const entityTitle = 'd5'.repeat(20)
+    const entityUrl = 'e6'.repeat(20)
+    const entityTab = 'f7'.repeat(20)
+    const entityDirect = 'a7'.repeat(20)
     const git = new Stub((command, args) => {
       if (command === process.execPath) {
         return ok(JSON.stringify({ from: 'v1.2.3', to: head, changes: [], issues: [] }))
@@ -623,13 +627,49 @@ describe('isolated release preparation preflight', () => {
                         base: { ref: 'main' },
                         user: { login: 'owner', id: 1 },
                       },
+                      {
+                        number: 43,
+                        title: 'Fix &amp;nbsp; decoding',
+                        body: '',
+                        merged_at: '2026-01-02T00:00:00Z',
+                        merge_commit_sha: entityTitle,
+                        head: { ref: 'feature', repo: { owner: { login: 'owner' } } },
+                        base: { ref: 'main' },
+                        user: { login: 'owner', id: 1 },
+                      },
+                      {
+                        number: 44,
+                        title: 'https&amp;colon;//example.com',
+                        body: '',
+                        merged_at: '2026-01-02T00:00:00Z',
+                        merge_commit_sha: entityUrl,
+                        head: { ref: 'feature', repo: { owner: { login: 'owner' } } },
+                        base: { ref: 'main' },
+                        user: { login: 'owner', id: 1 },
+                      },
+                      {
+                        number: 45,
+                        title: 'Fixed&#9;CSV export.',
+                        body: '',
+                        merged_at: '2026-01-02T00:00:00Z',
+                        merge_commit_sha: entityTab,
+                        head: { ref: 'feature', repo: { owner: { login: 'owner' } } },
+                        base: { ref: 'main' },
+                        user: { login: 'owner', id: 1 },
+                      },
                     ],
                   ])
                 : '[[]]',
             )
           }
           if (/\/issues\/\d+$/u.test(endpoint)) {
-            return ok(JSON.stringify({ number: Number(endpoint.split('/').pop()), labels: [] }))
+            const number = Number(endpoint.split('/').pop())
+            return ok(
+              JSON.stringify({
+                number,
+                labels: number === 8 ? [{ name: 'wontfix' }] : [],
+              }),
+            )
           }
           return ok('[]')
         }
@@ -674,7 +714,11 @@ describe('isolated release preparation preflight', () => {
           `${direct}\u001f fix: read fixtures/issues/123.json\u001e\n` +
             `${merge}\u001f Merge pull request #42 from owner/feature\u001e\n` +
             `${emphasized}\u001f __www.example.com__\u001e\n` +
-            `${invisible}\u001f https:&#8203;//example.com\u001e\n`,
+            `${invisible}\u001f https:&#8203;//example.com\u001e\n` +
+            `${entityTitle}\u001f Merge pull request #43 from owner/feature\u001e\n` +
+            `${entityUrl}\u001f Merge pull request #44 from owner/feature\u001e\n` +
+            `${entityTab}\u001f Merge pull request #45 from owner/feature\u001e\n` +
+            `${entityDirect}\u001f Fix &amp;lt;tag&amp;gt; encoding\u001e\n`,
         )
       }
       if (args[0] === 'diff') return ok('')
@@ -685,7 +729,14 @@ describe('isolated release preparation preflight', () => {
     })
     const runner = new Stub((command) => {
       if (command === process.execPath) {
-        return ok(JSON.stringify({ from: 'v1.2.3', to: head, changes: [], issues: [] }))
+        return ok(
+          JSON.stringify({
+            from: 'v1.2.3',
+            to: head,
+            changes: [],
+            issues: [{ issue: 7 }, { issue: 8 }],
+          }),
+        )
       }
       return failed('the gate must not run')
     })
@@ -707,13 +758,17 @@ describe('isolated release preparation preflight', () => {
     expect(invalid.ok).toBe(false)
     expect(invalid.reason).toContain('proposed release notes are invalid')
     if (invalid.plan === undefined) throw new Error('expected a release plan')
-    const canonical = renderReleaseNotes(
-      releaseEvidence(invalid.plan, 'owner/repo'),
-      'A patch release.',
+    const evidence = releaseEvidence(invalid.plan, 'owner/repo')
+    expect(evidence.issues).toEqual([7])
+    const canonical = renderReleaseNotes(evidence, 'A patch release.')
+    expect(canonical).toContain(
+      '## Completed issues\n\n- [#7](https://github.com/owner/repo/issues/7)\n\n## Changes\n\n- #42\n- #43 Fix decoding\n- #44\n- #45 Fixed CSV export.\n\n## Direct commits',
     )
-    expect(canonical).toContain('## Changes\n\n- #42\n\n## Direct commits')
+    expect(canonical).not.toContain('/issues/8')
+    expect(canonical).not.toMatch(/&(?:amp|nbsp|colon|lt);/u)
     expect(canonical).toContain(`- \`${emphasized.slice(0, 12)}\`\n`)
     expect(canonical).toContain(`- \`${invisible.slice(0, 12)}\`\n`)
+    expect(canonical).toContain(`- \`${entityDirect.slice(0, 12)}\` Fix encoding\n`)
     expect(canonical).not.toContain('https://example.com')
     for (const notes of [
       `<pre>\n${canonical}`,
@@ -731,6 +786,9 @@ describe('isolated release preparation preflight', () => {
         'A patch release.',
         'Fixed export. See https://github.com/other/repo/issues/9.',
       ),
+      canonical.replace('A patch release.', '<!--\nFixed export.\n-->'),
+      canonical.replace('A patch release.', '~~~text release notes\n~~~'),
+      canonical.replace('A patch release.', 'Fixed export. <!-- done -->'),
       canonical.replace(
         `- \`${direct.slice(0, 12)}\` fix: read fixtures/issues/123.json`,
         `- \`${direct.slice(0, 12)}\` **Fix export**`,
@@ -781,6 +839,8 @@ describe('isolated release preparation preflight', () => {
       'Fix Microsoft Excel export.',
       'Windows. Word. pnpm.',
       'Исправлен экспорт CSV в Microsoft Excel Online.',
+      '<!--\nFixed export.\n-->',
+      '~~~text release notes\n~~~',
     ]) {
       const rejected = await prepareRelease({
         root,
@@ -823,6 +883,32 @@ describe('isolated release preparation preflight', () => {
       canonical.replace('A patch release.', 'Fixed export. &constructor;'),
     )
     expect(inlineEntityAccepted.reason ?? '').not.toContain('proposed release notes are invalid')
+    for (const [summary, cleaned] of [
+      ['Fixed export. <!-- done -->', 'Fixed export.'],
+      ['Fixed\tCSV export.', 'Fixed CSV export.'],
+      ['Fixed&#9;CSV export.', 'Fixed CSV export.'],
+      ['Fixed export.\thttps://example.com', 'Fixed export.'],
+    ] as const) {
+      const rendered = await prepareRelease({
+        root,
+        git,
+        gh: git,
+        runner,
+        token: 'token',
+        config: enabledConfig(root),
+        reviews: { live: () => Promise.resolve([]) },
+        repository: 'owner/repo',
+        runId: 'release-run',
+        summary,
+        lockWaitMs: 0,
+      })
+      expect(rendered.reason ?? '').not.toContain('rendered release notes are invalid')
+      const renderedNotes = renderReleaseNotes(evidence, summary)
+      expect(renderedNotes).toContain(`\n\n${cleaned}\n\n`)
+      expect(renderedNotes).toContain(
+        '## Changes\n\n- #42\n- #43 Fix decoding\n- #44\n- #45 Fixed CSV export.\n\n## Direct commits',
+      )
+    }
     expect(git.calls.some((call) => call.args[0] === 'rev-parse' && call.args[1] === 'HEAD')).toBe(
       true,
     )
