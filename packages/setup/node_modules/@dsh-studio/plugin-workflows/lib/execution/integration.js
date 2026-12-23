@@ -7,11 +7,11 @@ import { acquireFileLock } from '../admission-lock.js';
 import { decideArchiveAuthorization } from '../archive-authorization.js';
 import { CHANGE_NAME } from '../command-parse.js';
 import { MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, verifyEvidence } from '../evidence.js';
-import { defaultGit, isAncestor, resolveCommit } from '../git.js';
+import { defaultGit, isAncestor, resolveCommit, unmergedPaths } from '../git.js';
 import { evaluateIntegrationReadiness, } from '../integration-readiness.js';
 import { readLaneHandoffWithReservations } from '../lane-handoff.js';
 import { laneRootStoreRoot } from '../lane-roots.js';
-import { authorizeMerge, resolveChangeDirectory, verifyArchiveTransition, verifyMergeCommit, } from '../merge-authorization.js';
+import { authorizeMerge, resolveChangeDirectory, updateMergeState, verifyArchiveTransition, verifyMergeCommit, } from '../merge-authorization.js';
 import { numberedTasks } from '../tasks.js';
 import { pathsOverlap } from './dependencies.js';
 import { planShapeDigest, readSiblingHandoffs, verifyHandoffContentPreserved, } from './reviews.js';
@@ -1386,6 +1386,21 @@ export async function integrateRootCandidate(input) {
         if (aborted()) {
             return fail('CANCELLED', 'the integration merge was stopped before the merge; no merge was executed', false, { failedChange: input.change });
         }
+        // Persist the attempted pair atomically before touching the target so a
+        // crash or unexpected conflict never loses the obligation attached to it.
+        const attempted = await updateMergeState(input.workspace, input.change, (current) => ({
+            version: 1,
+            baseRef: input.base,
+            baseHead,
+            branchHead,
+            state: current?.state === 'review-required' ? 'review-required' : 'ready',
+            ...(current?.state === 'review-required' && current.conflictAt !== undefined
+                ? { conflictAt: current.conflictAt }
+                : {}),
+        }));
+        if (!attempted.ok) {
+            return fail('UNVERIFIABLE', `the integration attempt could not be recorded: ${attempted.reason}; no merge was executed`, true, { failedChange: input.change });
+        }
         // Recovery/inspection after Stop must never reuse the aborted execution
         // signal, and must inspect the actual Git outcome instead of assuming an
         // aborted command did not commit.
@@ -1402,9 +1417,29 @@ export async function integrateRootCandidate(input) {
             const pendingAfter = await readMergeHead(cleanupSignal).catch(() => ({
                 readable: false,
             }));
+            const ownPending = pendingAfter.readable && pendingAfter.head === branchHead;
+            const unmergedAfter = ownPending
+                ? await unmergedPaths(input.targetWorkspace, runGit, cleanupSignal).catch(() => undefined)
+                : undefined;
+            const confirmedConflict = ownPending && (unmergedAfter === undefined || unmergedAfter.length > 0);
+            if (confirmedConflict) {
+                // The obligation belongs to the original change workspace and must be
+                // durable before the confirmed conflict attempt is aborted.
+                const recorded = await updateMergeState(input.workspace, input.change, () => ({
+                    version: 1,
+                    baseRef: input.base,
+                    baseHead,
+                    branchHead,
+                    state: 'review-required',
+                    conflictAt: { baseHead, branchHead },
+                }));
+                if (!recorded.ok) {
+                    return fail('RESULT_UNVERIFIED', `the merge conflict could not be recorded: ${recorded.reason}; the worktree needs recovery`, true, { failedChange: input.change });
+                }
+            }
             // Abort only the merge this attempt started; a pre-existing merge state
             // must never be destroyed by a failed integration.
-            if (pendingAfter.readable && pendingAfter.head === branchHead) {
+            if (ownPending) {
                 try {
                     await runGit(['merge', '--abort'], input.targetWorkspace, cleanupSignal);
                 }

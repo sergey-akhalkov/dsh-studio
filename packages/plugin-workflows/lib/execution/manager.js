@@ -6600,19 +6600,10 @@ export class ContinuousExecutionManager {
                         };
                     }
                     const resolvedArchived = await resolveCommit(existing.canonicalWorkspace, archivedHead, defaultGit);
-                    let reviewedHead;
-                    if (resolvedArchived !== undefined) {
-                        try {
-                            const raw = await defaultGit(['rev-list', '--parents', '-n', '1', resolvedArchived], existing.canonicalWorkspace);
-                            const parents = raw.toString('utf8').trim().split(/\s+/u).slice(1);
-                            if (parents.length === 1)
-                                reviewedHead = parents[0];
-                        }
-                        catch {
-                            reviewedHead = undefined;
-                        }
-                    }
-                    const verified = resolvedArchived === undefined || reviewedHead === undefined
+                    const baseRef = Object.values(state.integrationBatches ?? {})
+                        .filter((batch) => batch.candidates.some((candidate) => candidate.change === input.change))
+                        .sort((left, right) => right.createdAt - left.createdAt)[0]?.targetBaseRef;
+                    const verified = resolvedArchived === undefined
                         ? undefined
                         : await verifyArchivedChangeLeadCandidate({
                             workspace: existing.canonicalWorkspace,
@@ -6622,8 +6613,8 @@ export class ContinuousExecutionManager {
                                 generation: existing.generation,
                                 authoritative: true,
                             },
-                            reviewedHead,
                             archivedHead: resolvedArchived,
+                            ...(baseRef === undefined ? {} : { baseRef }),
                             runGit: defaultGit,
                         });
                     if (verified === undefined || !verified.ok) {
@@ -6633,7 +6624,7 @@ export class ContinuousExecutionManager {
                             result: {
                                 ok: false,
                                 code: 'READY_FOR_MERGE_UNVERIFIED',
-                                reason: `ready_for_merge requires a verified archived change candidate in the canonical workspace: ${verified === undefined ? 'the archived revision and its reviewed parent cannot be resolved' : `${verified.code}: ${verified.reason}`}`,
+                                reason: `ready_for_merge requires a verified archived change candidate in the canonical workspace: ${verified === undefined ? 'the archived revision cannot be resolved' : `${verified.code}: ${verified.reason}`}`,
                             },
                         };
                     }

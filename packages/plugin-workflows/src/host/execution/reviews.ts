@@ -14,6 +14,7 @@ import {
   reviewedDigestError,
 } from '../evidence.js'
 import {
+  commitIdentity,
   defaultGit,
   type GitRunner,
   ignoredForDigest,
@@ -37,7 +38,7 @@ import {
   reserveLaneRoot,
 } from '../lane-roots.js'
 import { laneFingerprint, PLAN_LANE_ID } from '../lanes.js'
-import { verifyArchiveTransition } from '../merge-authorization.js'
+import { verifyArchiveTransition, verifyCleanIntegrationCoverage } from '../merge-authorization.js'
 import { strictPortableApprovalError } from '../parity.js'
 import {
   type ReviewRecord,
@@ -4901,8 +4902,11 @@ export async function verifyArchivedChangeLeadCandidate(input: {
   readonly workspace: string
   readonly change: string
   readonly changeLead: ChangeLeadBinding
-  readonly reviewedHead: string
+  /** Expected actual reviewed revision; omitted to read it from the record. */
+  readonly reviewedHead?: string
   readonly archivedHead: string
+  readonly baseHead?: string
+  readonly baseRef?: string
   readonly runGit?: GitRunner
   readonly signal?: AbortSignal
 }): Promise<ArchivedChangeLeadCandidateResult> {
@@ -4919,11 +4923,29 @@ export async function verifyArchivedChangeLeadCandidate(input: {
     operation: 'archive',
   })
   if (refusal !== undefined) return { ok: false, ...refusal }
+  const resolvedArchived = await resolveCommit(input.workspace, input.archivedHead, runGit, signal)
+  if (resolvedArchived === undefined) {
+    return {
+      ok: false,
+      code: 'ARCHIVE_TRANSITION_INVALID',
+      reason: 'the reviewed or archived commit cannot be resolved',
+    }
+  }
+  const archivedIdentity = await commitIdentity(input.workspace, resolvedArchived, runGit, signal)
+  const archiveParent =
+    archivedIdentity?.parents.length === 1 ? archivedIdentity.parents[0] : undefined
+  if (archiveParent === undefined) {
+    return {
+      ok: false,
+      code: 'ARCHIVE_TRANSITION_INVALID',
+      reason: 'the archived candidate is not a single-parent archive commit',
+    }
+  }
   const transition = await verifyArchiveTransition({
     workspace: input.workspace,
     change: input.change,
-    reviewedHead: input.reviewedHead,
-    archivedHead: input.archivedHead,
+    reviewedHead: archiveParent,
+    archivedHead: resolvedArchived,
     runGit,
     ...(signal === undefined ? {} : { signal }),
   })
@@ -4975,7 +4997,12 @@ export async function verifyArchivedChangeLeadCandidate(input: {
       reason: 'an integration-review PASS cannot carry an unresolved P0 finding',
     }
   }
-  if (typeof parsed.reviewedHead !== 'string' || parsed.reviewedHead !== input.reviewedHead) {
+  const recordReviewedHead =
+    typeof parsed.reviewedHead === 'string' ? parsed.reviewedHead : undefined
+  if (
+    recordReviewedHead === undefined ||
+    (input.reviewedHead !== undefined && recordReviewedHead !== input.reviewedHead)
+  ) {
     return {
       ok: false,
       code: 'STALE_INTEGRATION_PASS',
@@ -4986,7 +5013,7 @@ export async function verifyArchivedChangeLeadCandidate(input: {
   const digestError = await reviewedDigestError({
     workspace: input.workspace,
     change: input.change,
-    reviewedHead: input.reviewedHead,
+    reviewedHead: recordReviewedHead,
     record: parsed,
     runGit,
     ...(signal === undefined ? {} : { signal }),
@@ -5038,7 +5065,7 @@ export async function verifyArchivedChangeLeadCandidate(input: {
   const prereq = await archivedChangeReadiness({
     workspace: input.workspace,
     change: input.change,
-    reviewedHead: input.reviewedHead,
+    reviewedHead: recordReviewedHead,
     runGit,
     ...(signal === undefined ? {} : { signal }),
   })
@@ -5049,10 +5076,32 @@ export async function verifyArchivedChangeLeadCandidate(input: {
       reason: `${prereq.detail}; ${prereq.remedy}`,
     }
   }
+  const baseHead =
+    input.baseHead ??
+    (input.baseRef === undefined && archiveParent === recordReviewedHead
+      ? recordReviewedHead
+      : undefined)
+  const clean = await verifyCleanIntegrationCoverage({
+    workspace: input.workspace,
+    change: input.change,
+    record: parsed,
+    branchHead: resolvedArchived,
+    ...(baseHead === undefined ? {} : { baseHead }),
+    ...(input.baseRef === undefined ? {} : { baseRef: input.baseRef }),
+    runGit,
+    ...(signal === undefined ? {} : { signal }),
+  })
+  if (!clean.ok) {
+    return {
+      ok: false,
+      code: 'ARCHIVE_TRANSITION_INVALID',
+      reason: `the archived candidate is not a verified clean transition from the reviewed revision: ${clean.detail ?? 'the clean transition cannot be verified'}`,
+    }
+  }
   return {
     ok: true,
     change: input.change,
-    archivedHead: input.archivedHead,
+    archivedHead: resolvedArchived,
     archivedPath: transition.archivedPath,
     canonicalWorkspace: input.changeLead.assignment.canonicalWorkspace,
     readyForMergeReport: true,
