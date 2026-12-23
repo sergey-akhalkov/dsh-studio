@@ -27,11 +27,24 @@ export interface RecoverResult {
   readonly failed: readonly string[]
 }
 
+/** A prepared reconciliation whose publication acquires its own locks. */
+export interface RecoverReconciledPublication {
+  readonly run: WorkflowRun
+  readonly publish: () => Promise<boolean>
+}
+
 /**
  * The recovery read of one unfinished run: the run settled from its
  * authoritative record, or undefined when it must be interrupted.
  */
-export type RecoverReconcile = (run: WorkflowRun) => Promise<WorkflowRun | undefined>
+export type RecoverReconcileResult = WorkflowRun | RecoverReconciledPublication
+export type RecoverReconcile = (run: WorkflowRun) => Promise<RecoverReconcileResult | undefined>
+
+function isReconciledPublication(
+  value: RecoverReconcileResult,
+): value is RecoverReconciledPublication {
+  return 'publish' in value
+}
 
 /**
  * Mark every authenticated running or blocked run as interrupted, unless a
@@ -68,10 +81,13 @@ export async function recoverRuns(
       skipped.push(run.id)
       continue
     }
-    const settled =
+    const outcome =
       reconcile === undefined ? undefined : await reconcile(run).catch(() => undefined)
-    if (settled !== undefined) {
-      if (await publish(settled)) reconciled.push(run.id)
+    if (outcome !== undefined) {
+      const published = isReconciledPublication(outcome)
+        ? await outcome.publish().catch(() => false)
+        : await publish(outcome)
+      if (published) reconciled.push(run.id)
       else failed.push(run.id)
       continue
     }

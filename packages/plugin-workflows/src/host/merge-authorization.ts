@@ -338,6 +338,76 @@ export async function conflictObligationStatus(input: {
     : { conflict: true, covered: false, reason: coverage }
 }
 
+/** A conflict obligation proven current by preparation, ready for the locked write. */
+export interface PreparedConflictObligation {
+  readonly workspace: string
+  readonly change: string
+  readonly conflictAt: MergeConflictIdentity
+}
+
+/**
+ * Read-only conflict coverage check: computes the plan to clear the obligation
+ * without writing the merge state. The caller commits under `commitConflictObligation`.
+ */
+export async function prepareConflictObligation(input: {
+  readonly workspace: string
+  readonly change: string
+  readonly runGit?: GitRunner
+  readonly signal?: AbortSignal
+}): Promise<{ readonly plan?: PreparedConflictObligation; readonly reason?: string }> {
+  const runGit = input.runGit ?? defaultGit
+  if (!CHANGE_NAME.test(input.change)) return {}
+  const read = await readMergeState(input.workspace, input.change)
+  if (!read.ok) return { reason: read.reason }
+  if (read.state?.state !== 'review-required' || read.state.conflictAt === undefined) return {}
+  const status = await conflictObligationStatus({
+    workspace: input.workspace,
+    change: input.change,
+    runGit,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  if (!status.covered) return status.reason === undefined ? {} : { reason: status.reason }
+  return {
+    plan: {
+      workspace: input.workspace,
+      change: input.change,
+      conflictAt: {
+        baseHead: read.state.conflictAt.baseHead,
+        branchHead: read.state.conflictAt.branchHead,
+      },
+    },
+  }
+}
+
+/**
+ * Commit one prepared conflict clear under the serialized merge-state primitive.
+ * A moved conflict identity or a state no longer awaiting review refuses the write.
+ */
+export async function commitConflictObligation(
+  plan: PreparedConflictObligation,
+): Promise<{ readonly cleared: boolean; readonly reason?: string }> {
+  if (!CHANGE_NAME.test(plan.change)) return { cleared: false }
+  return await serialized(`${plan.workspace}\u0000${plan.change}`, async () => {
+    const latest = await readMergeState(plan.workspace, plan.change)
+    if (!latest.ok) return { cleared: false, reason: latest.reason }
+    if (latest.state?.state !== 'review-required') return { cleared: false }
+    if (
+      latest.state.conflictAt?.baseHead !== plan.conflictAt.baseHead ||
+      latest.state.conflictAt?.branchHead !== plan.conflictAt.branchHead
+    ) {
+      return { cleared: false }
+    }
+    const written = await writeMergeState(plan.workspace, plan.change, {
+      version: 1,
+      baseRef: latest.state.baseRef,
+      baseHead: latest.state.baseHead,
+      branchHead: latest.state.branchHead,
+      state: 'ready',
+    })
+    return written.ok ? { cleared: true } : { cleared: false, reason: written.reason }
+  })
+}
+
 /**
  * Reconcile an outstanding conflict obligation against the authoritative
  * integration PASS. The state is cleared only when the PASS binds the exact
@@ -351,39 +421,14 @@ export async function reconcileConflictObligation(input: {
   readonly runGit?: GitRunner
   readonly signal?: AbortSignal
 }): Promise<{ readonly cleared: boolean; readonly reason?: string }> {
-  const runGit = input.runGit ?? defaultGit
-  if (!CHANGE_NAME.test(input.change)) return { cleared: false }
-  return await serialized(`${input.workspace}\u0000${input.change}`, async () => {
-    const read = await readMergeState(input.workspace, input.change)
-    if (!read.ok) return { cleared: false, reason: read.reason }
-    if (read.state?.state !== 'review-required') return { cleared: false }
-    const status = await conflictObligationStatus({
-      workspace: input.workspace,
-      change: input.change,
-      runGit,
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
-    })
-    if (!status.covered) {
-      return { cleared: false, ...(status.reason === undefined ? {} : { reason: status.reason }) }
+  const prepared = await prepareConflictObligation(input)
+  if (prepared.plan === undefined) {
+    return {
+      cleared: false,
+      ...(prepared.reason === undefined ? {} : { reason: prepared.reason }),
     }
-    const latest = await readMergeState(input.workspace, input.change)
-    if (
-      !latest.ok ||
-      latest.state?.state !== 'review-required' ||
-      latest.state.conflictAt?.baseHead !== read.state.conflictAt?.baseHead ||
-      latest.state.conflictAt?.branchHead !== read.state.conflictAt?.branchHead
-    ) {
-      return { cleared: false }
-    }
-    const written = await writeMergeState(input.workspace, input.change, {
-      version: 1,
-      baseRef: latest.state.baseRef,
-      baseHead: latest.state.baseHead,
-      branchHead: latest.state.branchHead,
-      state: 'ready',
-    })
-    return written.ok ? { cleared: true } : { cleared: false, reason: written.reason }
-  })
+  }
+  return await commitConflictObligation(prepared.plan)
 }
 
 /* ------------------------------------------------------------------ */
