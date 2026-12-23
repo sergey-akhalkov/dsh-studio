@@ -3815,11 +3815,14 @@ export function buildMonitorTool(deps) {
                     // the remote branch only decides whether this update has to push.
                     const covered = implementation ? await integrationPass(deps, workspace, change) : false;
                     const requestedHead = COMMIT.test(head) ? head : before;
+                    // Conflict and remark obligations never bypass the current readiness prerequisites.
+                    const integrationReady = integrationReviewEligible(live.entry);
                     const missingInitialReview = implementation &&
                         !covered &&
-                        integrationReviewEligible(live.entry) &&
+                        integrationReady &&
                         currentImplementationApproval(live.entry, live.identity, requestedHead);
                     const integrationReview = implementation &&
+                        integrationReady &&
                         (remark !== undefined || hadConflictObligation || missingInitialReview)
                         ? { change, definition: 'integration-review' }
                         : undefined;

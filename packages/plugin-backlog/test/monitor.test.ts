@@ -911,7 +911,12 @@ describe('integration readiness, base updates, and final merge authorization', (
   it('pushes a completed local resolution after a no-op base update and keeps the obligation', async () => {
     const resolution = 'c'.repeat(40)
     const conflictStatus = {
-      readiness: { ready: true, state: 'ready', detail: '', remedy: '' },
+      readiness: {
+        ready: false,
+        state: 'incomplete',
+        detail: 'task review for "auth#1" is live',
+        remedy: 'wait for the task review to settle',
+      },
       state: 'review-required' as const,
       conflictAt: { baseHead: NEXT, branchHead: HEAD },
     }
@@ -968,15 +973,27 @@ describe('integration readiness, base updates, and final merge authorization', (
       { action: 'update', pullRequest: 5, runId: 'run-1' },
       EXEC,
     )) as { ok: boolean; head?: string; unchanged?: boolean; revalidate?: unknown }
-    expect(result).toMatchObject({
-      ok: true,
-      head: resolution,
-      revalidate: { change: 'auth', definition: 'integration-review' },
-    })
+    expect(result).toMatchObject({ ok: true, head: resolution })
+    expect(result.revalidate).toBeUndefined()
     expect(result.unchanged).not.toBe(true)
     const push = current.git.calls.find((call) => call.args[0] === 'push')
     expect(push).toBeDefined()
     expect(push?.args.join(' ')).not.toContain('--force')
+    current.reviews.integrationStatus = () =>
+      Promise.resolve({
+        readiness: { ready: true, state: 'ready', detail: '', remedy: '' },
+        state: 'review-required' as const,
+        conflictAt: { baseHead: NEXT, branchHead: HEAD },
+      })
+    const unblocked = (await current.tool.execute(
+      { action: 'update', pullRequest: 5, runId: 'run-1' },
+      EXEC,
+    )) as { ok: boolean; head?: string; revalidate?: unknown }
+    expect(unblocked).toMatchObject({
+      ok: true,
+      head: resolution,
+      revalidate: { change: 'auth', definition: 'integration-review' },
+    })
   })
 
   it('refuses an archive merge without a distinct H1 successor or confirmed legacy H1 approval', async () => {
@@ -2089,11 +2106,8 @@ describe('integration readiness, base updates, and final merge authorization', (
       { action: 'update', pullRequest: 5, runId: 'run-1' },
       EXEC,
     )) as { ok: boolean; head?: string; revalidate?: unknown }
-    expect(updated).toMatchObject({
-      ok: true,
-      head: resolution,
-      revalidate: { change: 'auth', definition: 'integration-review' },
-    })
+    expect(updated).toMatchObject({ ok: true, head: resolution })
+    expect(updated.revalidate).toBeUndefined()
     const push = current.git.calls.find((call) => call.args[0] === 'push')
     expect(push).toBeDefined()
     expect(push?.args.join(' ')).not.toContain('--force')
