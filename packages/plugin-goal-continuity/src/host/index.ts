@@ -37,12 +37,12 @@ import z from '@deepseek-ai/schemastery'
 import {
   LaneRootStoreError,
   laneRootOfChild,
-  laneRootReservations,
   laneRootStoreRoot,
   linkedWorktreeRoot,
   markLaneRootLive,
   releaseLaneRoot,
   releaseLaneRootByChild,
+  releaseStandaloneLaneRoot,
   reserveLaneRoot,
   reserveLaneRootWhenFree,
 } from './lane-roots.js'
@@ -11246,19 +11246,9 @@ function installLaneRootGuard(ctx: Context, stateFor: (agent: Agent) => AgentSta
     session: string,
     store: string | undefined,
   ): Promise<void> => {
-    try {
-      const reservations = await laneRootReservations(targetWorkspace)
-      const owned = reservations.find(
-        (entry) =>
-          entry.callId === callId &&
-          entry.session === session &&
-          (entry.change !== undefined || entry.lane !== undefined),
-      )
-      if (owned !== undefined) return
-    } catch {
-      // An unreadable store cannot prove ownership; attempt the release.
-    }
-    await releaseLaneRoot(targetWorkspace, callId, session, store).catch(() => undefined)
+    // Ownership is verified and the conditional release committed in one
+    // transaction; an unreadable store leaves the reservation held.
+    await releaseStandaloneLaneRoot(targetWorkspace, callId, session, store).catch(() => undefined)
   }
   ctx.on('tools/pre-execute', async (exec, next) => {
     try {

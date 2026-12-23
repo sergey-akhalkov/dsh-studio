@@ -2,7 +2,7 @@ import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { CHANGE_NAME } from './command-parse.js';
 import { workspaceFilePresence } from './evidence.js';
-import { laneRootReservations } from './lane-roots.js';
+import { laneRootReservations, markLaneRootHandoffOwner } from './lane-roots.js';
 /**
  * The durable lane handoff beside the review store. A dispatched worker lane is
  * recorded when its worker starts; its delivered head is recorded from the
@@ -43,13 +43,16 @@ function validEntry(value) {
         if (previous !== undefined) {
             if (!isRecord(previous))
                 return false;
-            if (Object.keys(previous).some((key) => key !== 'head' && key !== 'assignment'))
+            if (Object.keys(previous).some((key) => key !== 'head' && key !== 'assignment' && key !== 'reservation')) {
                 return false;
+            }
             if (previous.head !== undefined &&
                 (typeof previous.head !== 'string' || !COMMIT_ID.test(previous.head))) {
                 return false;
             }
             if (previous.assignment !== undefined && !validOwner(previous.assignment))
+                return false;
+            if (previous.reservation !== undefined && !validOwner(previous.reservation))
                 return false;
         }
     }
@@ -89,29 +92,30 @@ async function readHandoffEntries(workspace, change) {
     }
     return { ok: true, entries: raw.lanes };
 }
+function deliveriesOf(entries) {
+    return entries.map((entry) => ({
+        lane: entry.lane,
+        ...(entry.head === undefined ? {} : { head: entry.head }),
+        ...(entry.assignment === undefined ? {} : { assignment: entry.assignment }),
+    }));
+}
 /** Read one change's persisted lane handoff; a missing file is an empty handoff. */
 export async function readLaneHandoff(workspace, change) {
     const read = await readHandoffEntries(workspace, change);
     if (!read.ok)
         return read;
-    return {
-        ok: true,
-        deliveries: read.entries.map((entry) => ({
-            lane: entry.lane,
-            ...(entry.head === undefined ? {} : { head: entry.head }),
-            ...(entry.assignment === undefined ? {} : { assignment: entry.assignment }),
-        })),
-    };
+    return { ok: true, deliveries: deliveriesOf(read.entries) };
 }
 /**
- * Read the handoff and keep every active write reservation for this change
- * visible as an unfinished dispatched lane. A missing handoff file cannot hide
- * a retained worker reservation.
+ * Read the handoff and match each active write reservation for this change to
+ * the exact assignment and reservation that owns it. A missing or mismatched
+ * handoff entry stays an unfinished dispatched lane.
  */
 export async function readLaneHandoffWithReservations(workspace, change) {
-    const handoff = await readLaneHandoff(workspace, change);
-    if (!handoff.ok)
-        return handoff;
+    const read = await readHandoffEntries(workspace, change);
+    if (!read.ok)
+        return read;
+    const deliveries = deliveriesOf(read.entries);
     let reservations;
     try {
         reservations = await laneRootReservations(workspace);
@@ -122,21 +126,23 @@ export async function readLaneHandoffWithReservations(workspace, change) {
             reason: `the lane root reservation store could not be read: ${error instanceof Error ? error.message : String(error)}`,
         };
     }
-    const known = new Set(handoff.deliveries.map((entry) => entry.lane));
     const missing = new Set();
     for (const reservation of reservations) {
-        if (reservation.change !== change)
+        if (reservation.change !== change || reservation.superseded === true)
             continue;
         const lane = reservation.lane ?? reservation.laneKey;
-        if (lane === '' || known.has(lane))
+        if (lane === '')
             continue;
-        missing.add(lane);
+        const covered = read.entries.some((entry) => entry.lane === lane &&
+            (entry.reservation === reservation.callId || entry.assignment === reservation.callId));
+        if (!covered)
+            missing.add(lane);
     }
     if (missing.size === 0)
-        return handoff;
+        return { ok: true, deliveries };
     return {
         ok: true,
-        deliveries: [...handoff.deliveries, ...[...missing].map((lane) => ({ lane }))],
+        deliveries: [...deliveries, ...[...missing].map((lane) => ({ lane }))],
     };
 }
 const queues = new Map();
@@ -172,6 +178,9 @@ async function writeHandoff(workspace, change, update) {
                                         ...(entry.provisional.previous.assignment === undefined
                                             ? {}
                                             : { assignment: entry.provisional.previous.assignment }),
+                                        ...(entry.provisional.previous.reservation === undefined
+                                            ? {}
+                                            : { reservation: entry.provisional.previous.reservation }),
                                     },
                                 }),
                         },
@@ -222,7 +231,8 @@ export async function recordLaneDispatch(workspace, change, lane, assignment, re
         ...(owner === undefined ? {} : { assignment: owner }),
         ...(reservation === undefined ? {} : { reservation }),
     };
-    return await writeHandoff(workspace, change, (lanes) => {
+    let boundOwner = false;
+    const written = await writeHandoff(workspace, change, (lanes) => {
         const existing = lanes.find((entry) => entry.lane === lane);
         if (reservation !== undefined &&
             existing?.provisional !== undefined &&
@@ -244,12 +254,26 @@ export async function recordLaneDispatch(workspace, change, lane, assignment, re
             existing.reservation === reservation &&
             existing.assignment === owner) {
             // Repeated confirmation of the same launch keeps a head it already delivered.
+            boundOwner = true;
             return lanes;
         }
+        boundOwner = reservation !== undefined;
         return existing === undefined
             ? [...lanes, fresh]
             : lanes.map((entry) => (entry.lane === lane ? fresh : entry));
     });
+    if (written.ok && boundOwner && reservation !== undefined) {
+        try {
+            await markLaneRootHandoffOwner(workspace, change, lane, reservation);
+        }
+        catch (error) {
+            return {
+                ok: false,
+                reason: `the lane handoff owner could not be recorded: ${error instanceof Error ? error.message : String(error)}`,
+            };
+        }
+    }
+    return written;
 }
 /**
  * Persist a provisional assignment for one reserved launch. The assignment is
@@ -277,6 +301,7 @@ export async function recordProvisionalLaneDispatch(workspace, change, lane, res
                 ? {
                     ...(existing.head === undefined ? {} : { head: existing.head }),
                     ...(existing.assignment === undefined ? {} : { assignment: existing.assignment }),
+                    ...(existing.reservation === undefined ? {} : { reservation: existing.reservation }),
                 }
                 : undefined;
         const fresh = {
@@ -313,19 +338,31 @@ export async function rollbackProvisionalLaneDispatch(workspace, change, lane, r
             lane,
             ...(previous.head === undefined ? {} : { head: previous.head }),
             ...(previous.assignment === undefined ? {} : { assignment: previous.assignment }),
+            ...(previous.reservation === undefined ? {} : { reservation: previous.reservation }),
         };
         return lanes.map((entry) => (entry.lane === lane ? restored : entry));
     });
 }
 /** Record the delivered head of one dispatched lane. */
-export async function recordLaneDelivery(workspace, change, lane, head, assignment) {
+export async function recordLaneDelivery(workspace, change, lane, head, assignment, reservation) {
     if (!LANE_NAME.test(lane) || !COMMIT_ID.test(head)) {
         return { ok: false, reason: 'the lane delivery has an invalid lane name or head' };
     }
+    if (reservation !== undefined && !validOwner(reservation)) {
+        return { ok: false, reason: 'the lane delivery has an invalid reservation identity' };
+    }
     return await writeHandoff(workspace, change, (lanes) => {
-        const found = lanes.some((entry) => entry.lane === lane);
-        if (!found) {
-            return [...lanes, { lane, head, ...(assignment === undefined ? {} : { assignment }) }];
+        const existing = lanes.find((entry) => entry.lane === lane);
+        if (existing === undefined) {
+            return [
+                ...lanes,
+                {
+                    lane,
+                    head,
+                    ...(assignment === undefined ? {} : { assignment }),
+                    ...(reservation === undefined ? {} : { reservation }),
+                },
+            ];
         }
         return lanes.map((entry) => {
             if (entry.lane !== lane)
@@ -334,11 +371,17 @@ export async function recordLaneDelivery(workspace, change, lane, head, assignme
                 return entry;
             if (entry.assignment !== undefined && entry.assignment !== assignment)
                 return entry;
+            if (reservation !== undefined &&
+                entry.reservation !== undefined &&
+                entry.reservation !== reservation) {
+                return entry;
+            }
+            const ownerReservation = reservation ?? entry.reservation;
             return {
                 lane: entry.lane,
                 head,
                 ...(entry.assignment === undefined ? {} : { assignment: entry.assignment }),
-                ...(entry.reservation === undefined ? {} : { reservation: entry.reservation }),
+                ...(ownerReservation === undefined ? {} : { reservation: ownerReservation }),
             };
         });
     });

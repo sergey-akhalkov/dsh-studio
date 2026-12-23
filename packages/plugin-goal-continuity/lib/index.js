@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import z from '@deepseek-ai/schemastery';
-import { LaneRootStoreError, laneRootOfChild, laneRootReservations, laneRootStoreRoot, linkedWorktreeRoot, markLaneRootLive, releaseLaneRoot, releaseLaneRootByChild, reserveLaneRoot, reserveLaneRootWhenFree, } from './lane-roots.js';
+import { LaneRootStoreError, laneRootOfChild, laneRootStoreRoot, linkedWorktreeRoot, markLaneRootLive, releaseLaneRoot, releaseLaneRootByChild, releaseStandaloneLaneRoot, reserveLaneRoot, reserveLaneRootWhenFree, } from './lane-roots.js';
 import { forgetRetiredRoot, rememberRetiredRoot, retiredRootOf, retiredRootOfChild, } from './retired-roots.js';
 /** Cordis plugin name, equal to the package name. */
 export const name = '@dsh-studio/plugin-goal-continuity';
@@ -8701,18 +8701,9 @@ function installLaneRootGuard(ctx, stateFor) {
     // A Workflows launch owns both its provisional handoff rollback and its
     // reservation release; only a standalone goal-continuity launch releases here.
     const releaseFailed = async (targetWorkspace, callId, session, store) => {
-        try {
-            const reservations = await laneRootReservations(targetWorkspace);
-            const owned = reservations.find((entry) => entry.callId === callId &&
-                entry.session === session &&
-                (entry.change !== undefined || entry.lane !== undefined));
-            if (owned !== undefined)
-                return;
-        }
-        catch {
-            // An unreadable store cannot prove ownership; attempt the release.
-        }
-        await releaseLaneRoot(targetWorkspace, callId, session, store).catch(() => undefined);
+        // Ownership is verified and the conditional release committed in one
+        // transaction; an unreadable store leaves the reservation held.
+        await releaseStandaloneLaneRoot(targetWorkspace, callId, session, store).catch(() => undefined);
     };
     ctx.on('tools/pre-execute', async (exec, next) => {
         try {

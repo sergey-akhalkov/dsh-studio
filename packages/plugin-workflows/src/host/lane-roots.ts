@@ -30,6 +30,10 @@ export interface LaneRootReservation {
   /** The change and delivery lane this write reservation belongs to. */
   readonly change?: string
   readonly lane?: string
+  /** The actual call id admitted on a retry that reused an earlier reservation. */
+  readonly launchCallId?: string
+  /** A newer confirmed launch owns the lane; this superseded worker cannot deliver it. */
+  readonly superseded?: boolean
   readonly status: 'pending' | 'live'
   readonly child?: string
   readonly at: number
@@ -259,6 +263,10 @@ async function readReservations(workspace: string): Promise<LaneRootReservation[
       ...(typeof record.child === 'string' ? { child: record.child } : {}),
       ...(typeof record.change === 'string' ? { change: record.change } : {}),
       ...(typeof record.lane === 'string' ? { lane: record.lane } : {}),
+      ...(typeof record.launchCallId === 'string' && record.launchCallId !== ''
+        ? { launchCallId: record.launchCallId }
+        : {}),
+      ...(typeof record.superseded === 'boolean' ? { superseded: record.superseded } : {}),
       at,
       updatedAt,
     })
@@ -580,6 +588,46 @@ export async function laneRootReservationOfChild(
     found = match === undefined ? undefined : { ...match }
   })
   return found
+}
+
+/** Remember the actual call id admitted for an earlier reservation. */
+export async function bindLaneRootLaunchCall(
+  workspace: string,
+  callId: string,
+  session: string,
+  launchCallId: string,
+  store?: string,
+): Promise<void> {
+  await transaction(store ?? workspace, async (reservations, root) => {
+    let changed = false
+    const next = reservations.map((entry) => {
+      if (entry.callId !== callId || entry.session !== session) return entry
+      if (entry.launchCallId === launchCallId) return entry
+      changed = true
+      return { ...entry, launchCallId, updatedAt: Date.now() }
+    })
+    if (changed) await writeReservations(root, next)
+  })
+}
+
+/** Mark one confirmed reservation as the current owner of its change lane. */
+export async function markLaneRootHandoffOwner(
+  workspace: string,
+  change: string,
+  lane: string,
+  reservation: string,
+): Promise<void> {
+  await transaction(workspace, async (reservations, root) => {
+    let changed = false
+    const next = reservations.map((entry) => {
+      if (entry.change !== change || (entry.lane ?? entry.laneKey) !== lane) return entry
+      const superseded = entry.callId !== reservation
+      if ((entry.superseded === true) === superseded) return entry
+      changed = true
+      return { ...entry, superseded, updatedAt: Date.now() }
+    })
+    if (changed) await writeReservations(root, next)
+  })
 }
 
 /** All durable root reservations in this repository's shared store. */

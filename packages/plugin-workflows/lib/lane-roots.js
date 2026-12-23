@@ -236,6 +236,10 @@ async function readReservations(workspace) {
             ...(typeof record.child === 'string' ? { child: record.child } : {}),
             ...(typeof record.change === 'string' ? { change: record.change } : {}),
             ...(typeof record.lane === 'string' ? { lane: record.lane } : {}),
+            ...(typeof record.launchCallId === 'string' && record.launchCallId !== ''
+                ? { launchCallId: record.launchCallId }
+                : {}),
+            ...(typeof record.superseded === 'boolean' ? { superseded: record.superseded } : {}),
             at,
             updatedAt,
         });
@@ -465,6 +469,39 @@ export async function laneRootReservationOfChild(workspace, child, session) {
         found = match === undefined ? undefined : { ...match };
     });
     return found;
+}
+/** Remember the actual call id admitted for an earlier reservation. */
+export async function bindLaneRootLaunchCall(workspace, callId, session, launchCallId, store) {
+    await transaction(store ?? workspace, async (reservations, root) => {
+        let changed = false;
+        const next = reservations.map((entry) => {
+            if (entry.callId !== callId || entry.session !== session)
+                return entry;
+            if (entry.launchCallId === launchCallId)
+                return entry;
+            changed = true;
+            return { ...entry, launchCallId, updatedAt: Date.now() };
+        });
+        if (changed)
+            await writeReservations(root, next);
+    });
+}
+/** Mark one confirmed reservation as the current owner of its change lane. */
+export async function markLaneRootHandoffOwner(workspace, change, lane, reservation) {
+    await transaction(workspace, async (reservations, root) => {
+        let changed = false;
+        const next = reservations.map((entry) => {
+            if (entry.change !== change || (entry.lane ?? entry.laneKey) !== lane)
+                return entry;
+            const superseded = entry.callId !== reservation;
+            if ((entry.superseded === true) === superseded)
+                return entry;
+            changed = true;
+            return { ...entry, superseded, updatedAt: Date.now() };
+        });
+        if (changed)
+            await writeReservations(root, next);
+    });
 }
 /** All durable root reservations in this repository's shared store. */
 export async function laneRootReservations(workspace) {

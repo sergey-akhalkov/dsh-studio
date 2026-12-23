@@ -12,9 +12,9 @@ export declare function laneHandoffPath(change: string): string;
 /** Read one change's persisted lane handoff; a missing file is an empty handoff. */
 export declare function readLaneHandoff(workspace: string, change: string): Promise<LaneHandoffRead>;
 /**
- * Read the handoff and keep every active write reservation for this change
- * visible as an unfinished dispatched lane. A missing handoff file cannot hide
- * a retained worker reservation.
+ * Read the handoff and match each active write reservation for this change to
+ * the exact assignment and reservation that owns it. A missing or mismatched
+ * handoff entry stays an unfinished dispatched lane.
  */
 export declare function readLaneHandoffWithReservations(workspace: string, change: string): Promise<LaneHandoffRead>;
 export type LaneHandoffWrite = {
@@ -38,4 +38,4 @@ export declare function recordProvisionalLaneDispatch(workspace: string, change:
  */
 export declare function rollbackProvisionalLaneDispatch(workspace: string, change: string, lane: string, reservation: string): Promise<LaneHandoffWrite>;
 /** Record the delivered head of one dispatched lane. */
-export declare function recordLaneDelivery(workspace: string, change: string, lane: string, head: string, assignment?: string): Promise<LaneHandoffWrite>;
+export declare function recordLaneDelivery(workspace: string, change: string, lane: string, head: string, assignment?: string, reservation?: string): Promise<LaneHandoffWrite>;
