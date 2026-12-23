@@ -290,6 +290,8 @@ export function confirmedCloseoutCompletion(input: {
     evidence.status === 'unavailable'
       ? { ok: false, reason: evidence.reason }
       : { ok: true, completed: false }
+  // Without the original push run, a recovery run cannot be proved to follow the failure boundary.
+  if (originalPushRun === undefined) return finish()
   let fetched = 0
   for (let page = 1; ; page += 1) {
     if (page > RECOVERY_MAX_PAGES) {

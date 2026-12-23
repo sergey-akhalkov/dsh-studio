@@ -950,7 +950,26 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
       ? undefined
       : (observedFailureRun ??
         (chosenRecovery !== undefined ? undefined : (persistedFailureRun ?? attemptFailureRun)))
+  const pushFailureRun =
+    pushWorkflowRun?.conclusion != null && FAILED_CONCLUSIONS.has(pushWorkflowRun.conclusion)
+      ? pushWorkflowRun
+      : undefined
+  let failureBoundaryRun = savedFailureBoundary
+  for (const candidate of [pushFailureRun, observedFailureRun, attemptFailureRun]) {
+    if (
+      candidate !== undefined &&
+      (failureBoundaryRun === undefined ||
+        runLaterThan({ ...candidate }, { ...failureBoundaryRun }))
+    ) {
+      failureBoundaryRun = { ...candidate }
+    }
+  }
   const workflowForState = failureRun ?? workflowRun ?? state.workflowRun
+  // Keep a confirmed failure boundary in durable state until closeout is proved strictly after it.
+  const workflowForPersistence =
+    state.phase === 'completed' || closeoutConfirmed
+      ? workflowForState
+      : (failureBoundaryRun ?? workflowForState)
   const tagAtCommit = tag.exists && tag.conflict === undefined && tag.target === commit
 
   // A confirmed failure escalates even while recovery history is unreadable.
@@ -985,7 +1004,7 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
   if (tagAtCommit && !contains) {
     const reason = `the release tag ${tagName} points to ${commit ?? 'unknown'}, which is not on origin/main (${remoteMain.slice(0, 12)}); the release state is contradictory`
     const next = withObservedPhase(state, 'blocked', nowIso, {
-      workflowRun: workflowForState,
+      workflowRun: workflowForPersistence,
       lastErrorStage: 'inconsistent',
       lastError: reason,
     })
@@ -1005,7 +1024,7 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
   if (release.exists && !tagAtCommit) {
     const reason = `the GitHub Release ${tagName} exists but the tag does not point to the intended release commit ${commit ?? 'unknown'}; reconcile the release evidence`
     const next = withObservedPhase(state, 'blocked', nowIso, {
-      workflowRun: workflowForState,
+      workflowRun: workflowForPersistence,
       lastErrorStage: 'inconsistent',
       lastError: reason,
     })
@@ -1034,7 +1053,7 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
             ? 'release'
             : 'publish'
     const next = withObservedPhase(state, 'failed', nowIso, {
-      workflowRun: failureRun,
+      workflowRun: workflowForPersistence,
       lastErrorStage: 'ci',
       lastError: reason,
     })
@@ -1124,7 +1143,7 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
           : complete
             ? `the release ${tagName} is published; the release workflow is not confirmed successful yet`
             : `the release ${tagName} is published; ${String(open.length + issueUncertain.length)} issue(s) still need completion`
-    const next = withObservedPhase(state, phase, nowIso, { workflowRun: workflowForState })
+    const next = withObservedPhase(state, phase, nowIso, { workflowRun: workflowForPersistence })
     return {
       found: true,
       phase,
@@ -1169,7 +1188,7 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
     ) {
       const reason = `remote main advanced to ${remoteMain.slice(0, 12)} without the prepared release commit ${commit?.slice(0, 12) ?? 'unknown'}; the stale release attempt is retired and a new plan is required`
       const next = withObservedPhase(state, 'failed', nowIso, {
-        workflowRun: workflowForState,
+        workflowRun: workflowForPersistence,
         lastErrorStage: 'push',
         lastError: reason,
       })
@@ -1193,7 +1212,7 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
           : phase === 'planned'
             ? 'the release is planned but not prepared'
             : `the release stays push_pending: origin/main is at ${remoteMain.slice(0, 12)} and does not carry the release commit`
-      const next = withObservedPhase(state, phase, nowIso, { workflowRun: workflowForState })
+      const next = withObservedPhase(state, phase, nowIso, { workflowRun: workflowForPersistence })
       return {
         found: true,
         phase,
@@ -1208,7 +1227,7 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
     }
     const reason = `the release commit ${commit ?? 'unknown'} is not on origin/main (${remoteMain.slice(0, 12)}) and no release tag exists; reconcile the release state`
     const next = withObservedPhase(state, 'failed', nowIso, {
-      workflowRun: workflowForState,
+      workflowRun: workflowForPersistence,
       lastErrorStage: 'inconsistent',
       lastError: reason,
     })
@@ -1235,7 +1254,7 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
     { ...state, phase: state.phase === phase ? phase : state.phase },
     phase,
     nowIso,
-    { workflowRun: workflowForState },
+    { workflowRun: workflowForPersistence },
   )
   return {
     found: true,
