@@ -1030,7 +1030,7 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
     workflowRun?.conclusion != null && FAILED_CONCLUSIONS.has(workflowRun.conclusion)
       ? workflowRun
       : undefined
-  const statusFailureRun =
+  const statusFailureRun: ReleaseWorkflowRun | undefined =
     commitStatus.kind === 'failure'
       ? { status: 'completed', conclusion: 'failure', createdAt: commitStatus.createdAt }
       : undefined
