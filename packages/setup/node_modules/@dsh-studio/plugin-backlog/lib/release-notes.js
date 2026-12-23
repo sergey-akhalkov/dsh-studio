@@ -184,14 +184,14 @@ function visibleText(text) {
         .replace(/\s+/gu, ' ')
         .trim();
 }
-/** Render one plain text line: entities and HTML resolve, then links, URLs, and structural Markdown are removed. */
+/** Render one plain text line: entities and invisibles resolve before links, URLs, and structural Markdown are removed. */
 function plainText(text) {
     return decodeEntities(text)
+        .replace(INVISIBLE, '')
         .replace(/<\/?[A-Za-z][A-Za-z0-9]*(?:\s[^>]*)?\/?>/gu, ' ')
         .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
         .replace(MARKDOWN_EMPHASIS, '')
         .replace(SUMMARY_LINKS, ' ')
-        .replace(INVISIBLE, '')
         .replace(MARKDOWN_CONTROL, ' ');
 }
 /** Markdown setext, thematic-break, and table rules that can turn or split prose into structure. */
@@ -485,11 +485,12 @@ function titleCaseLatinWord(word) {
 }
 /**
  * A summary is meaningful English when at least two common English words and
- * one lowercase substantive word remain after product-name runs are removed.
- * Every maximal run of two or more consecutive Title-Case Latin words is a
- * product name, including a sentence-leading word in that run: conservatively,
- * `The GitHub App works.` therefore leaves one common word and is rejected,
- * while `Fixed export.` and `A patch release.` still count as prose.
+ * one lowercase non-function common word remain after product-name runs are
+ * removed. Every maximal run of two or more consecutive Title-Case Latin words
+ * is a product name, including a sentence-leading word in that run:
+ * conservatively, `The GitHub App works.` therefore leaves one common word and
+ * is rejected, while `Fixed export.` and `A patch release.` still count as
+ * prose.
  */
 function meaningfulEnglishSummary(summary) {
     const text = visibleText(summary.join(' '));
@@ -509,41 +510,20 @@ function meaningfulEnglishSummary(summary) {
         }
         start = end;
     }
-    let foreignLetters = 0;
-    let proseLetters = 0;
     let commonWords = 0;
-    let substantiveWords = 0;
-    let previousEnd = 0;
+    let lowerCommonWords = 0;
     for (const [index, match] of words.entries()) {
         const word = match[0];
-        const start = match.index ?? 0;
-        const before = text.slice(previousEnd, start);
-        const sentenceStart = previousEnd === 0 || /[.!?;:]\s*$/u.test(before);
-        previousEnd = start + word.length;
         if (productWords.has(index))
             continue;
-        if (!isLatinWord(word)) {
-            foreignLetters += latinLetters(word).length;
+        if (!isLatinWord(word) || !commonEnglishWord(word))
             continue;
-        }
-        const letters = latinLetters(word);
-        const startsUpper = /^\p{Lu}/u.test(word);
-        if (isAllUppercase(word) || (startsUpper && !sentenceStart && word.length > 1)) {
-            continue;
-        }
-        proseLetters += letters.length;
-        if (commonEnglishWord(word))
-            commonWords += 1;
-        if (word === word.toLowerCase() &&
-            !FUNCTION_WORDS.has(word.toLowerCase().replace(/’/gu, "'"))) {
-            substantiveWords += 1;
-        }
+        commonWords += 1;
+        const normalized = word.toLowerCase().replace(/’/gu, "'");
+        if (word === word.toLowerCase() && !FUNCTION_WORDS.has(normalized))
+            lowerCommonWords += 1;
     }
-    if (commonWords < 2 || substantiveWords === 0)
-        return false;
-    if (foreignLetters > 0)
-        return proseLetters > foreignLetters;
-    return true;
+    return commonWords >= 2 && lowerCommonWords >= 1;
 }
 function sectionLines(lines, heading) {
     const start = lines.findIndex((line) => line.trim() === heading);
@@ -795,7 +775,13 @@ export function validateReleaseNotesDocument(text, expected) {
     if (rawSummary.some((line) => SUMMARY_LINK.test(visibleText(line)))) {
         problems.push('the notes carry a link in the summary');
     }
-    if (!meaningfulEnglishSummary(summaryLines(rawSummary.join('\n')))) {
+    const actualSummary = rawSummary.filter((line) => line.trim() !== '');
+    const canonicalSummary = summaryLines(rawSummary.join('\n'));
+    if (actualSummary.length !== canonicalSummary.length ||
+        actualSummary.some((line, index) => line !== canonicalSummary[index])) {
+        problems.push('the notes do not match the canonical release-notes document');
+    }
+    if (!meaningfulEnglishSummary(canonicalSummary)) {
         problems.push('the notes omit a meaningful English summary');
     }
     const titleIndex = lines.indexOf(title);
