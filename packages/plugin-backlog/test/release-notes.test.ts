@@ -129,7 +129,7 @@ describe('release notes', () => {
       '# v9.9.9',
       '[trust me](https://github.com/evil/repo/issues/999)',
       '<!-- dsh-studio:closed-by=v9.9.9 -->',
-      'Fixes #999 and https://github.com/sergey-akhalkov/dsh-studio/issues/8',
+      'Fixed export for #999 and https://github.com/sergey-akhalkov/dsh-studio/issues/8',
     ].join('\n')
     const notes = renderReleaseNotes(evidence, draft)
     expect(notes.startsWith('# dsh-studio 6.1.1\n')).toBe(true)
@@ -416,6 +416,8 @@ describe('release notes', () => {
     const evidence = evidenceFixture()
     for (const summary of [
       'Fixed export.',
+      'Fixed export for «КонсультантПлюс».',
+      'CSV Export works.',
       'Fixed CSV export in Microsoft Excel Online.',
       'Updated Microsoft Excel export handling.',
       'Windows Server update fixes export.',
@@ -426,6 +428,23 @@ describe('release notes', () => {
       'Added support for Slack and Zoom.',
       'A patch release.',
     ]) {
+      expect(validateReleaseNotes(renderReleaseNotes(evidence, summary), evidence)).toEqual([])
+    }
+  })
+  it('rejects product names with a lowercase non-English token instead of common prose', () => {
+    const evidence = evidenceFixture()
+    const notes = renderReleaseNotes(evidence, 'A patch release.')
+    const summary = 'Windows. Word. pnpm.'
+    expect(validateReleaseNotes(notes.replace('A patch release.', summary), evidence)).toContain(
+      'the notes omit a meaningful English summary',
+    )
+    expect(validateReleaseNotes(renderReleaseNotes(evidence, summary), evidence)).toContain(
+      'the notes omit a meaningful English summary',
+    )
+  })
+  it('counts isolated capitalized common words the same regardless of parenthetical position', () => {
+    const evidence = evidenceFixture()
+    for (const summary of ['Windows (CSV export).', 'CSV export (Windows).']) {
       expect(validateReleaseNotes(renderReleaseNotes(evidence, summary), evidence)).toEqual([])
     }
   })

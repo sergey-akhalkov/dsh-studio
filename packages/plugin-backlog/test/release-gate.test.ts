@@ -774,6 +774,7 @@ describe('isolated release preparation preflight', () => {
       'Restore Windows Server support.',
       'Enable Windows Server support.',
       'Fix Microsoft Excel export.',
+      'Windows. Word. pnpm.',
       'Исправлен экспорт CSV в Microsoft Excel Online.',
     ]) {
       const rejected = await prepareRelease({
@@ -800,6 +801,15 @@ describe('isolated release preparation preflight', () => {
       canonical.replace('A patch release.', 'Windows Server update fixes export.'),
     )
     expect(productAccepted.reason ?? '').not.toContain('proposed release notes are invalid')
+    for (const summary of [
+      'CSV Export works.',
+      'Fixed export for «КонсультантПлюс».',
+      'Windows (CSV export).',
+      'CSV export (Windows).',
+    ]) {
+      const summaryAccepted = await attempt(canonical.replace('A patch release.', summary))
+      expect(summaryAccepted.reason ?? '').not.toContain('proposed release notes are invalid')
+    }
     const pathAccepted = await attempt(
       canonical.replace('A patch release.', 'Fixed export. See fixtures/issues/123.json.'),
     )
