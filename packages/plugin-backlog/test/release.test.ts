@@ -1459,6 +1459,34 @@ describe('release window planning', () => {
     expect(plan.blockers.join(' ')).toContain(DIRECT.slice(0, 12))
   })
 
+  it('blocks a breaking-change footer whose description starts with No change', async () => {
+    const fixture = scenarioFixture({
+      commits: [
+        {
+          sha: DIRECT,
+          subject: 'feat: adjust listener notifications',
+          body: 'BREAKING CHANGE: No change events are emitted for existing listeners.',
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision, plan.reason).toBe('blocked')
+    expect(plan.classification).toBe('breaking')
+    expect(plan.bump).toBeUndefined()
+    expect(plan.version).toBeUndefined()
+    expect(plan.blockers.join(' ')).toContain(DIRECT.slice(0, 12))
+    expect(plan.blockers.join(' ')).toContain('declares a breaking change')
+    expect(plan.reason).toContain('owner review')
+  })
+
   it('blocks while a compatibility concern is unresolved', async () => {
     const fixture = scenarioFixture({ commits: DIRECT_COMMIT })
     const plan = await planReleaseWindow({
@@ -2581,6 +2609,22 @@ describe('release version classification', () => {
       declaredClassification('feat: extend CLI', 'BREAKING-CHANGE:\n- Remove the old API'),
     ).toBe('breaking')
     expect(declaredClassification('feat: extend CLI', 'BREAKING CHANGE:\n- None.')).toBe('feature')
+    expect(classifyChangeText('**BREAKING**: no breaking changes.\n')).toEqual({
+      addsCapability: false,
+    })
+    expect(classifyChangeText('**BREAKING**: N/A.\n')).toEqual({ addsCapability: false })
+    expect(classifyChangeText('**BREAKING**: not incompatible.\n')).toEqual({
+      addsCapability: false,
+    })
+    expect(
+      classifyChangeText('- **BREAKING**: No change events are emitted for existing listeners.\n'),
+    ).toEqual({ addsCapability: false, breaking: true })
+    expect(
+      declaredClassification(
+        'feat: adjust listener notifications',
+        'BREAKING CHANGE: No change events are emitted for existing listeners.',
+      ),
+    ).toBe('breaking')
     expect(classifyChangeText('**BREAKING**:\n- Remove the old API\n')).toEqual({
       addsCapability: false,
       breaking: true,
