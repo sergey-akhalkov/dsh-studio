@@ -350,8 +350,15 @@ export function applyPlan(
       out(`#${entry.issue}: skipped, labelled ${decision}`)
       continue
     }
+    const marked = snapshot.comments.some((comment) =>
+      markers.some((marker) => comment.includes(marker)),
+    )
+    if (completion.ambiguous === true && marked) {
+      out(`#${entry.issue}: skipped, closeout history is ambiguous`)
+      continue
+    }
     const repoUrl = snapshot.url.replace(ISSUE_URL, '')
-    if (!snapshot.comments.some((comment) => markers.some((marker) => comment.includes(marker)))) {
+    if (!marked) {
       const posted = command('gh', [
         'issue',
         'comment',

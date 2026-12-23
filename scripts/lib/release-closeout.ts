@@ -25,7 +25,7 @@ export interface CloseoutCommandResult {
 export type CloseoutCommand = (command: string, args: readonly string[]) => CloseoutCommandResult
 
 export type CloseoutCompletion =
-  | { readonly ok: true; readonly completed: boolean }
+  | { readonly ok: true; readonly completed: boolean; readonly ambiguous?: boolean }
   | { readonly ok: false; readonly reason: string }
 
 const RECOVERY_TITLE = /^release recovery ([0-9a-f]{40}) (release|close-issues|publish)$/u
@@ -33,6 +33,8 @@ const RUN_FIELDS =
   'databaseId,status,conclusion,url,name,headSha,displayTitle,event,createdAt,attempt'
 const RECOVERY_PAGE_SIZE = 100
 const RECOVERY_MAX_PAGES = 1000
+const STATUS_PAGE_SIZE = 100
+const STATUS_MAX_PAGES = 1000
 const CLOSEOUT_CONTEXT = 'dsh-studio/closeout'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -197,46 +199,65 @@ function readCloseoutStatus(input: {
   readonly sha: string
 }): CloseoutStatusRead {
   const repository = input.repository !== '' ? input.repository : '{owner}/{repo}'
-  const endpoint = `repos/${repository}/commits/${input.sha}/statuses?per_page=100`
-  const result = input.command('gh', ['api', endpoint])
-  if (result.status !== 0) {
-    return {
-      ok: false,
-      reason: `the closeout commit statuses for ${input.sha} could not be read: ${detailOf(result)}`,
+  let failureAt: number | undefined
+  for (let page = 1; ; page += 1) {
+    if (page > STATUS_MAX_PAGES) {
+      return {
+        ok: false,
+        reason: `the closeout commit statuses for ${input.sha} exceeded ${String(STATUS_MAX_PAGES * STATUS_PAGE_SIZE)} statuses before a closeout success could be ruled out`,
+      }
     }
-  }
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(result.stdout)
-  } catch {
-    return {
-      ok: false,
-      reason: `the closeout commit statuses for ${input.sha} returned unreadable JSON`,
+    const endpoint = `repos/${repository}/commits/${input.sha}/statuses?per_page=${String(STATUS_PAGE_SIZE)}&page=${String(page)}`
+    const result = input.command('gh', ['api', endpoint])
+    if (result.status !== 0) {
+      return {
+        ok: false,
+        reason: `the closeout commit statuses for ${input.sha} could not be read: ${detailOf(result)}`,
+      }
     }
-  }
-  if (!Array.isArray(parsed)) {
-    return {
-      ok: false,
-      reason: `the closeout commit statuses for ${input.sha} returned no status list`,
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(result.stdout)
+    } catch {
+      return {
+        ok: false,
+        reason: `the closeout commit statuses for ${input.sha} returned unreadable JSON`,
+      }
     }
-  }
-  for (const entry of parsed) {
-    if (!isRecord(entry) || entry.context !== CLOSEOUT_CONTEXT) continue
-    if (entry.state === 'success') return { ok: true, kind: 'success' }
-    if (entry.state === 'failure') {
-      const raw = entry.created_at ?? entry.createdAt
-      const createdAt = typeof raw === 'string' ? Date.parse(raw) : NaN
-      if (Number.isNaN(createdAt)) {
+    if (!Array.isArray(parsed)) {
+      return {
+        ok: false,
+        reason: `the closeout commit statuses for ${input.sha} returned no status list`,
+      }
+    }
+    for (const entry of parsed) {
+      if (!isRecord(entry)) {
         return {
           ok: false,
-          reason: `the closeout commit statuses for ${input.sha} returned a closeout failure without a readable timestamp`,
+          reason: `the closeout commit statuses for ${input.sha} returned a malformed status entry`,
         }
       }
-      return { ok: true, kind: 'failure', createdAt }
+      if (entry.context !== CLOSEOUT_CONTEXT) continue
+      // Success is irreversible: keep scanning older pages for it past newer failures.
+      if (entry.state === 'success') return { ok: true, kind: 'success' }
+      if (entry.state === 'failure') {
+        const raw = entry.created_at ?? entry.createdAt
+        const createdAt = typeof raw === 'string' ? Date.parse(raw) : NaN
+        if (Number.isNaN(createdAt)) {
+          return {
+            ok: false,
+            reason: `the closeout commit statuses for ${input.sha} returned a closeout failure without a readable timestamp`,
+          }
+        }
+        failureAt ??= createdAt
+      }
     }
-    return { ok: true, kind: 'none' }
+    if (parsed.length < STATUS_PAGE_SIZE) {
+      return failureAt === undefined
+        ? { ok: true, kind: 'none' }
+        : { ok: true, kind: 'failure', createdAt: failureAt }
+    }
   }
-  return { ok: true, kind: 'none' }
 }
 
 type RecoveryBoundary =
@@ -388,6 +409,7 @@ export function confirmedCloseoutCompletion(input: {
     evidence.status === 'unavailable'
       ? { ok: false, reason: evidence.reason }
       : { ok: true, completed: false }
+  let unconfirmedRecovery = false
   let fetched = 0
   for (let page = 1; ; page += 1) {
     if (page > RECOVERY_MAX_PAGES) {
@@ -431,10 +453,17 @@ export function confirmedCloseoutCompletion(input: {
       const match = RECOVERY_TITLE.exec(entry.displayTitle.trim())
       if (match === null || match[1] !== input.sha) continue
       const proof = runCloseoutProof(input.command, entry)
-      if (proof.status === 'confirmed') return { ok: true, completed: true }
+      if (proof.status === 'confirmed') {
+        return boundary === undefined && unconfirmedRecovery
+          ? { ok: true, completed: false, ambiguous: true }
+          : { ok: true, completed: true }
+      }
       if (proof.status === 'unavailable' && evidence.status !== 'unavailable') evidence = proof
-      // Without a failure boundary the latest verified recovery decides.
-      if (boundary === undefined) return finish()
+      // Without a boundary, a skipped newest recovery cannot rule out an older real closeout.
+      if (boundary === undefined) {
+        if (proof.status === 'unavailable') return finish()
+        unconfirmedRecovery = true
+      }
       // With a boundary, keep scanning strictly later runs for confirmed closeout proof.
     }
     if (reachedBoundary) return finish()
