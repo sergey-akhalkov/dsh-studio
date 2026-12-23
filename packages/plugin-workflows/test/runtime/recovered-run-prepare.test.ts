@@ -125,7 +125,9 @@ function fakeHost(workspace: string, sessionIds: readonly string[]): FakeHost {
       if (name === 'fs') {
         return {
           resolve: async (path: string) => ({ targetKey: path }),
-          watch: async () => async () => undefined,
+          // Recovery tests do not exercise the fs watcher; keep its initial
+          // scan from racing the paused stale-proof check with a later event.
+          watch: () => new Promise<() => Promise<void>>(() => undefined),
         }
       }
       if (name === 'connection') return { fetch: { register: () => () => undefined } }

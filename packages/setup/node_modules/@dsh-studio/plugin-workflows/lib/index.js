@@ -120,19 +120,93 @@ function reviewVerdict(workspace, path) {
     }
 }
 const reviewFactsScope = new AsyncLocalStorage();
+const persistentReviewFacts = new Map();
+const inFlightReviewFacts = new Map();
+const MAX_PERSISTENT_REVIEW_FACTS = 512;
+const reviewFactAbortControllers = new Map();
 class AdmissionLostError extends Error {
 }
 class SelectionChangedError extends Error {
 }
-function withReviewFacts(revision, work) {
+function reviewFactSignal(workspace) {
+    const key = workspaceStoreKey(workspace);
+    let controller = reviewFactAbortControllers.get(key);
+    if (controller === undefined || controller.signal.aborted) {
+        controller = new AbortController();
+        reviewFactAbortControllers.set(key, controller);
+    }
+    return controller.signal;
+}
+function cancelReviewFactWork(workspace) {
+    if (workspace === undefined) {
+        for (const controller of reviewFactAbortControllers.values())
+            controller.abort();
+        reviewFactAbortControllers.clear();
+        return;
+    }
+    const key = workspaceStoreKey(workspace);
+    const controller = reviewFactAbortControllers.get(key);
+    if (controller === undefined)
+        return;
+    controller.abort();
+    reviewFactAbortControllers.delete(key);
+}
+function withReviewFacts(revision, work, persistentRevision, inFlightRevision) {
     if (reviewFactsScope.getStore() !== undefined)
         return work();
-    return reviewFactsScope.run({ entries: new Map(), revision }, work);
+    return reviewFactsScope.run({
+        entries: new Map(),
+        revision,
+        ...(persistentRevision === undefined ? {} : { persistentRevision }),
+        ...(inFlightRevision === undefined ? {} : { inFlightRevision }),
+    }, work);
 }
-function cachedReviewFact(workspace, key, compute) {
+function rememberPersistentFact(fullKey, value) {
+    persistentReviewFacts.delete(fullKey);
+    persistentReviewFacts.set(fullKey, value);
+    if (persistentReviewFacts.size > MAX_PERSISTENT_REVIEW_FACTS) {
+        const oldest = persistentReviewFacts.keys().next().value;
+        if (oldest !== undefined)
+            persistentReviewFacts.delete(oldest);
+    }
+}
+function cachedReviewFact(workspace, key, compute, persistent = false) {
     const store = reviewFactsScope.getStore();
     if (store === undefined)
         return compute();
+    if (persistent &&
+        store.persistentRevision !== undefined &&
+        store.inFlightRevision !== undefined) {
+        const baseRevision = store.inFlightRevision(workspace);
+        const keySuffix = `\u0000${key}`;
+        const fullKey = `${store.persistentRevision(workspace)}${keySuffix}`;
+        const cached = persistentReviewFacts.get(fullKey);
+        if (cached !== undefined) {
+            persistentReviewFacts.delete(fullKey);
+            persistentReviewFacts.set(fullKey, cached);
+            return cached;
+        }
+        const flightKey = `${baseRevision}${keySuffix}`;
+        let shared = inFlightReviewFacts.get(flightKey);
+        if (shared === undefined) {
+            const pending = compute();
+            shared = pending;
+            inFlightReviewFacts.set(flightKey, pending);
+            const cleanup = () => {
+                if (inFlightReviewFacts.get(flightKey) === pending) {
+                    inFlightReviewFacts.delete(flightKey);
+                }
+            };
+            void pending.then(cleanup, cleanup);
+        }
+        return shared.then((value) => {
+            if (value !== undefined)
+                rememberPersistentFact(fullKey, Promise.resolve(value));
+            return value;
+        }, (error) => {
+            throw error;
+        });
+    }
     const fullKey = `${store.revision(workspace)}\u0000${key}`;
     const cached = store.entries.get(fullKey);
     if (cached !== undefined)
@@ -144,6 +218,17 @@ function cachedReviewFact(workspace, key, compute) {
             store.entries.delete(fullKey);
     });
     return pending;
+}
+function isAborted(signal) {
+    return signal?.aborted === true;
+}
+function throwIfAbortedSignal(signal) {
+    if (isAborted(signal))
+        throw signal?.reason ?? new Error('aborted');
+}
+function timeoutWithSignal(timeoutMs, signal) {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    return signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
 }
 /** Normalize one observed plugin event into definition trigger events. */
 export function definitionEventsOf(input, event, workspace) {
@@ -872,6 +957,7 @@ function settledWholeScopeSuppression(definition, change, settled) {
  */
 const hostHeavyTasksByWorkspace = new Map();
 let unownedHeavyTasks;
+let reviewFactInstanceCounter = 0;
 function heavyTasksForWorkspace(workspace) {
     const registered = hostHeavyTasksByWorkspace.get(workspaceStoreKey(workspace));
     if (registered !== undefined)
@@ -902,7 +988,9 @@ async function workerSpecDigestFor(heavy, workspace, change, signal) {
             return undefined;
         return (await heavy.run('evidence/spec-digest', { changeDir }, { workspace, ...(signal === undefined ? {} : { signal }) })).digest;
     }
-    catch {
+    catch (error) {
+        if (signal?.aborted === true || isHeavyFenceError(error))
+            throw error;
         return undefined;
     }
 }
@@ -1021,7 +1109,7 @@ async function workerIntentEvaluationFor(heavy, workspace, definition, classific
 }
 /** Worker-backed change digest for module-level helpers outside one plugin closure. */
 function workerSpecDigest(workspace, change, signal) {
-    return cachedReviewFact(workspace, `spec-digest:${workspace}:${change}`, () => workerSpecDigestFor(heavyTasksForWorkspace(workspace), workspace, change, signal));
+    return cachedReviewFact(workspace, `spec-digest:${workspace}:${change}`, () => workerSpecDigestFor(heavyTasksForWorkspace(workspace), workspace, change, signal), true);
 }
 /** Worker-backed worktree digest for module-level helpers outside one plugin closure. */
 function workerWorktreeDigest(workspace, signal) {
@@ -1030,19 +1118,26 @@ function workerWorktreeDigest(workspace, signal) {
 function settledWholeScopeOf(workspace, definition, step, change, timeoutMs, signal) {
     if (!CHANGE_NAME.test(change))
         return Promise.resolve(undefined);
-    return cachedReviewFact(workspace, `settled-whole:${workspace}:${definition.id}:${step.id}:${change}`, () => settledWholeScopeOfUncached(workspace, definition, step, change, timeoutMs, signal));
+    return cachedReviewFact(workspace, `settled-whole:${workspace}:${definition.id}:${step.id}:${change}`, () => settledWholeScopeOfUncached(workspace, definition, step, change, timeoutMs, signal), true);
 }
 async function settledWholeScopeOfUncached(workspace, definition, step, change, timeoutMs, signal) {
     if (!CHANGE_NAME.test(change))
         return undefined;
+    throwIfAbortedSignal(signal);
     const bindsWorktree = step.evidence?.kind === 'record' && step.evidence.digest === 'current-worktree';
     const digests = async () => {
         const specDigest = await workerSpecDigest(workspace, change, signal);
+        throwIfAbortedSignal(signal);
         if (specDigest === undefined)
             return [];
         if (!bindsWorktree)
             return [specDigest];
-        const tree = await reviewInputTree(workspace, { dir: join(workspace, 'openspec', 'changes', change) }, defaultGit, AbortSignal.timeout(timeoutMs)).catch(() => undefined);
+        const tree = await reviewInputTree(workspace, { dir: join(workspace, 'openspec', 'changes', change) }, defaultGit, timeoutWithSignal(timeoutMs, signal)).catch((error) => {
+            if (isAborted(signal))
+                throw error;
+            return undefined;
+        });
+        throwIfAbortedSignal(signal);
         return tree === undefined ? [] : [reviewDigest({ scope: 'whole', specDigest, tree })];
     };
     // A scoped worktree record is current at its own `scopeDigest`: an unrelated
@@ -1051,11 +1146,13 @@ async function settledWholeScopeOfUncached(workspace, definition, step, change, 
         if (!bindsWorktree)
             return [];
         const digest = await currentWholeScopeDigest(workspace, step, change, timeoutMs, signal);
+        throwIfAbortedSignal(signal);
         return digest === undefined ? [] : [digest];
     };
     const conflictAt = step.review?.phase === 'integration'
         ? await currentConflictAt(workspace, change).catch(() => undefined)
         : undefined;
+    throwIfAbortedSignal(signal);
     return readSettledReviewRound({
         workspace,
         definition,
@@ -1107,23 +1204,38 @@ async function withResolutionConflict(workspace, definition, context) {
  */
 function currentWholeScopeDigest(workspace, step, change, timeoutMs, signal) {
     const evidence = step.evidence?.kind === 'record' ? `record:${step.evidence.digest}` : 'none';
-    return cachedReviewFact(workspace, `whole-digest:${workspace}:${change}:${step.id}:${evidence}`, async () => await currentWholeScopeDigestUncached(workspace, step, change, timeoutMs, signal));
+    return cachedReviewFact(workspace, `whole-digest:${workspace}:${change}:${step.id}:${evidence}`, async () => await currentWholeScopeDigestUncached(workspace, step, change, timeoutMs, signal), true);
 }
 async function currentWholeScopeDigestUncached(workspace, step, change, timeoutMs, signal) {
+    throwIfAbortedSignal(signal);
     const specDigest = await workerSpecDigest(workspace, change, signal);
+    throwIfAbortedSignal(signal);
     if (specDigest === undefined)
         return undefined;
     const bindsWorktree = step.evidence?.kind === 'record' && step.evidence.digest === 'current-worktree';
     if (!bindsWorktree)
         return specDigest;
     const changeDir = join(workspace, 'openspec', 'changes', change);
-    const timeout = AbortSignal.timeout(timeoutMs);
-    const scopedSignal = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
-    const plan = await readTasksPlan(workspace, change).catch(() => undefined);
+    const scopedSignal = timeoutWithSignal(timeoutMs, signal);
+    const plan = await readTasksPlan(workspace, change).catch((error) => {
+        if (isAborted(signal))
+            throw error;
+        return undefined;
+    });
+    throwIfAbortedSignal(signal);
     const owned = plan === undefined ? [] : reviewOwnedPaths(plan, {});
     const tree = owned.length === 0
-        ? await reviewInputTree(workspace, { dir: changeDir }, defaultGit, scopedSignal).catch(() => undefined)
-        : await scopedReviewTree(workspace, changeDir, owned, defaultGit, scopedSignal).catch(() => undefined);
+        ? await reviewInputTree(workspace, { dir: changeDir }, defaultGit, scopedSignal).catch((error) => {
+            if (scopedSignal.aborted)
+                throw error;
+            return undefined;
+        })
+        : await scopedReviewTree(workspace, changeDir, owned, defaultGit, scopedSignal).catch((error) => {
+            if (scopedSignal.aborted)
+                throw error;
+            return undefined;
+        });
+    throwIfAbortedSignal(signal);
     return tree === undefined ? undefined : reviewDigest({ scope: 'whole', specDigest, tree });
 }
 /**
@@ -1133,7 +1245,8 @@ async function currentWholeScopeDigestUncached(workspace, step, change, timeoutM
  * terminal ERROR starts no new round. A changed digest makes the unit due again.
  * An absent or unreadable record costs no git work.
  */
-function taskUnitSettlementOf(workspace, definition, step) {
+function taskUnitSettlementOf(workspace, definition, step, signal) {
+    const aborted = () => isAborted(signal);
     // One plan/spec read per change per close: every unit of a change shares them.
     const inputsByChange = new Map();
     const currentInputsOf = (change) => {
@@ -1141,7 +1254,7 @@ function taskUnitSettlementOf(workspace, definition, step) {
         if (cached !== undefined)
             return cached;
         const pending = (async () => {
-            const specDigest = await workerSpecDigest(workspace, change).catch(() => undefined);
+            const specDigest = await workerSpecDigest(workspace, change, signal).catch(() => undefined);
             if (specDigest === undefined)
                 return undefined;
             const plan = await readTasksPlan(workspace, change).catch(() => undefined);
@@ -1160,7 +1273,7 @@ function taskUnitSettlementOf(workspace, definition, step) {
         const existing = scopedTrees.get(key);
         if (existing !== undefined)
             return existing;
-        const pending = scopedReviewTree(workspace, join(workspace, 'openspec', 'changes', change), owned, defaultGit, AbortSignal.timeout(30_000)).catch(() => undefined);
+        const pending = scopedReviewTree(workspace, join(workspace, 'openspec', 'changes', change), owned, defaultGit, timeoutWithSignal(30_000, signal)).catch(() => undefined);
         scopedTrees.set(key, pending);
         return pending;
     };
@@ -1168,15 +1281,17 @@ function taskUnitSettlementOf(workspace, definition, step) {
         const existing = inputTrees.get(change);
         if (existing !== undefined)
             return existing;
-        const pending = reviewInputTree(workspace, { dir: join(workspace, 'openspec', 'changes', change) }, defaultGit, AbortSignal.timeout(30_000)).catch(() => undefined);
+        const pending = reviewInputTree(workspace, { dir: join(workspace, 'openspec', 'changes', change) }, defaultGit, timeoutWithSignal(30_000, signal)).catch(() => undefined);
         inputTrees.set(change, pending);
         return pending;
     };
     const cachedWorktreeDigest = () => {
-        worktreeDigest ??= workerWorktreeDigest(workspace, AbortSignal.timeout(30_000)).catch(() => undefined);
+        worktreeDigest ??= workerWorktreeDigest(workspace, timeoutWithSignal(30_000, signal)).catch(() => undefined);
         return worktreeDigest;
     };
     return async (change, unit) => {
+        if (aborted())
+            return undefined;
         if (!CHANGE_NAME.test(change))
             return undefined;
         // An oversized section dispatches per task and has no shared identity: each
@@ -1188,74 +1303,87 @@ function taskUnitSettlementOf(workspace, definition, step) {
         const recordId = unit.section === undefined ? unit.missing[0]?.id : sectionRecordId(unit.section.key);
         if (recordId === undefined)
             return undefined;
-        const settled = await readSettledReviewRound({
-            workspace,
-            definition,
-            step,
-            change,
-            recordId,
-            ...(unit.section === undefined ? {} : { covered: unit.covered.map((task) => task.id) }),
-        });
-        if (settled === undefined || settled.verdict === 'PASS')
-            return undefined;
-        const inputs = await currentInputsOf(change);
-        if (inputs === undefined)
-            return undefined;
-        let section;
-        try {
-            const sectionKey = unit.section?.key;
-            section =
-                sectionKey === undefined
-                    ? undefined
-                    : resolveSectionReview(inputs.plan, {
-                        key: sectionKey,
-                        taskIds: unit.covered.map((task) => task.id),
-                        recordId: sectionRecordId(sectionKey),
-                    }, change, false);
-        }
-        catch {
-            return undefined;
-        }
-        const recordScope = typeof settled.record.scopeDigest === 'string' ? settled.record.scopeDigest : undefined;
-        if (recordScope !== undefined) {
-            const owned = reviewOwnedPaths(inputs.plan, unit.section === undefined
-                ? { taskId: unit.missing[0]?.id }
-                : { sectionKey: unit.section.key });
-            const scopeTree = await cachedScopedTree(change, owned);
-            const scopeDigest = scopeTree === undefined
-                ? undefined
-                : preparedReviewDigest({
-                    specDigest: inputs.specDigest,
-                    tree: scopeTree,
-                    artifactDigest: inputs.specDigest,
-                    ...(section === undefined ? {} : { section }),
-                }, step);
-            if (scopeDigest !== recordScope)
-                return undefined;
-        }
-        else {
-            const tree = await cachedInputTree(change);
-            const live = await cachedWorktreeDigest();
-            const digests = reviewUnitDigests({
+        const coveredKey = unit.covered.map((task) => task.id).join('\u0000');
+        return await cachedReviewFact(workspace, `task-unit-settled:${workspace}:${definition.id}:${step.id}:${change}:${recordId}:${coveredKey}`, async () => {
+            throwIfAbortedSignal(signal);
+            const settled = await readSettledReviewRound({
+                workspace,
+                definition,
                 step,
-                ...(section === undefined ? {} : { section }),
-                specDigest: inputs.specDigest,
-                ...(tree === undefined ? {} : { tree }),
-                ...(live === undefined ? {} : { live }),
+                change,
+                recordId,
+                ...(unit.section === undefined ? {} : { covered: unit.covered.map((task) => task.id) }),
             });
-            if (!digests.includes(settled.digest))
+            throwIfAbortedSignal(signal);
+            if (settled === undefined || settled.verdict === 'PASS')
                 return undefined;
-        }
-        const classes = concentratedFindingClasses(settled.record.findings);
-        return {
-            verdict: settled.verdict,
-            digest: settled.digest,
-            recordPath: settled.recordPath,
-            ...(settled.record.failureClass === undefined
-                ? {}
-                : { failureClass: settled.record.failureClass }),
-            ...(classes.classes.length === 0 ? {} : { classes }),
-        };
+            const inputs = await currentInputsOf(change);
+            throwIfAbortedSignal(signal);
+            if (inputs === undefined)
+                return undefined;
+            let section;
+            try {
+                const sectionKey = unit.section?.key;
+                section =
+                    sectionKey === undefined
+                        ? undefined
+                        : resolveSectionReview(inputs.plan, {
+                            key: sectionKey,
+                            taskIds: unit.covered.map((task) => task.id),
+                            recordId: sectionRecordId(sectionKey),
+                        }, change, false);
+            }
+            catch {
+                return undefined;
+            }
+            const recordScope = typeof settled.record.scopeDigest === 'string' ? settled.record.scopeDigest : undefined;
+            if (recordScope !== undefined) {
+                const owned = reviewOwnedPaths(inputs.plan, unit.section === undefined
+                    ? { taskId: unit.missing[0]?.id }
+                    : { sectionKey: unit.section.key });
+                const scopeTree = await cachedScopedTree(change, owned);
+                throwIfAbortedSignal(signal);
+                const scopeDigest = scopeTree === undefined
+                    ? undefined
+                    : preparedReviewDigest({
+                        specDigest: inputs.specDigest,
+                        tree: scopeTree,
+                        artifactDigest: inputs.specDigest,
+                        ...(section === undefined ? {} : { section }),
+                    }, step);
+                if (scopeDigest !== recordScope)
+                    return undefined;
+            }
+            else {
+                const tree = await cachedInputTree(change);
+                throwIfAbortedSignal(signal);
+                const live = await cachedWorktreeDigest();
+                throwIfAbortedSignal(signal);
+                const digests = reviewUnitDigests({
+                    step,
+                    ...(section === undefined ? {} : { section }),
+                    specDigest: inputs.specDigest,
+                    ...(tree === undefined ? {} : { tree }),
+                    ...(live === undefined ? {} : { live }),
+                });
+                if (!digests.includes(settled.digest))
+                    return undefined;
+            }
+            const classes = concentratedFindingClasses(settled.record.findings);
+            return {
+                verdict: settled.verdict,
+                digest: settled.digest,
+                recordPath: settled.recordPath,
+                ...(settled.record.failureClass === undefined
+                    ? {}
+                    : { failureClass: settled.record.failureClass }),
+                ...(classes.classes.length === 0 ? {} : { classes }),
+            };
+        }, true).catch((error) => {
+            if (aborted())
+                return undefined;
+            throw error;
+        });
     };
 }
 /**
@@ -1263,7 +1391,7 @@ function taskUnitSettlementOf(workspace, definition, step) {
  * unit with the live review covering it, and a ready start steer for a unit
  * that has none. A whole-scope review is its own unit.
  */
-async function reviewCloseStatus(workspace, change, definition, step, run, openRuns, liveReview, liveDigest, liveScopeDigest, expectedDigest, dispatchFailure, siblingLiveRunId, siblingLiveDigest, siblingScopeDigest, timeoutMs = DEFAULT_REVIEW_TIMEOUT_MS) {
+async function reviewCloseStatus(workspace, change, definition, step, run, openRuns, liveReview, liveDigest, liveScopeDigest, expectedDigest, dispatchFailure, siblingLiveRunId, siblingLiveDigest, siblingScopeDigest, timeoutMs = DEFAULT_REVIEW_TIMEOUT_MS, signal) {
     // The review gate applies once the pipeline reached its review step. An
     // earlier open step keeps the ordinary steering path (still uncapped).
     const index = definition.steps.indexOf(step);
@@ -1306,7 +1434,7 @@ async function reviewCloseStatus(workspace, change, definition, step, run, openR
                 // remedies instead of promising a restart the settlement will not start.
                 // A current PASS at the unit's path settles it even when this run's
                 // recorded evidence named another record.
-                const settled = await settledWholeScopeOf(workspace, definition, step, change, timeoutMs);
+                const settled = await settledWholeScopeOf(workspace, definition, step, change, timeoutMs, signal);
                 if (settled?.verdict === 'PASS')
                     return undefined;
                 return {
@@ -1323,7 +1451,7 @@ async function reviewCloseStatus(workspace, change, definition, step, run, openR
         if (state === 'blocked') {
             // A whole-scope FINDINGS settles the step blocked; its own verdict keeps
             // the close refused with the record and the explicit fresh-round remedy.
-            const settled = await settledWholeScopeOf(workspace, definition, step, change, timeoutMs);
+            const settled = await settledWholeScopeOf(workspace, definition, step, change, timeoutMs, signal);
             if (settled !== undefined && settled.verdict !== 'PASS') {
                 if (siblingLiveRunId !== undefined)
                     return successorLive();
@@ -1337,7 +1465,7 @@ async function reviewCloseStatus(workspace, change, definition, step, run, openR
         if (state === 'failed') {
             if (siblingLiveRunId !== undefined)
                 return successorLive();
-            const settled = await settledWholeScopeOf(workspace, definition, step, change, timeoutMs);
+            const settled = await settledWholeScopeOf(workspace, definition, step, change, timeoutMs, signal);
             if (settled !== undefined && settled.verdict !== 'PASS') {
                 return {
                     uncovered: [settledWholeScopeText(definition, change, settled)],
@@ -2464,6 +2592,8 @@ export function apply(ctx, config = {}, observers) {
     const workspaceExternalActivityEpochs = new Map();
     /** Review run/settlement changes that invalidate a prepared close decision. */
     const reviewStateEpochs = new Map();
+    /** Durable review record/settlement changes that invalidate cached review facts. */
+    const reviewFactChanges = new Map();
     const closePreparationScope = new AsyncLocalStorage();
     const inOwnClosePreparation = () => closePreparationScope.getStore()?.active === true;
     const runOwnClosePreparation = (work) => {
@@ -2482,6 +2612,10 @@ export function apply(ctx, config = {}, observers) {
             return;
         const workspaceKey = workspaceStoreKey(workspace);
         reviewStateEpochs.set(workspaceKey, (reviewStateEpochs.get(workspaceKey) ?? 0) + 1);
+    };
+    const bumpReviewFactChange = (workspace) => {
+        const workspaceKey = workspaceStoreKey(workspace);
+        reviewFactChanges.set(workspaceKey, (reviewFactChanges.get(workspaceKey) ?? 0) + 1);
     };
     /** Turns whose next step is only retrying an own prepared PENDING refusal. */
     const ownPendingRetryTurns = new Set();
@@ -4351,7 +4485,7 @@ export function apply(ctx, config = {}, observers) {
      * reclaim re-verifies the pending steps on each close, session-independently
      * and under the run's lock; it writes only a settlement, never a record.
      */
-    const reclaimRecoveredRuns = async (workspace, session, auth, definitions, runs, stopped) => {
+    const reclaimRecoveredRuns = async (workspace, session, auth, definitions, runs, stopped, signal) => {
         const settledById = new Map();
         const candidates = runs.filter((run) => {
             // Another session's run is never advanced by this close; the exception is
@@ -4384,7 +4518,7 @@ export function apply(ctx, config = {}, observers) {
                     continue;
                 // Heavy record/conflict/worker/Git checks run before admission and the
                 // run lock; publication revalidates their freshness under both.
-                const prepared = await prepareRecoveredRun(workspace, candidate);
+                const prepared = await prepareRecoveredRun(workspace, candidate, signal);
                 if (prepared === undefined)
                     continue;
                 if (!prepared.changed && prepared.conflictPlan === undefined)
@@ -4957,6 +5091,7 @@ export function apply(ctx, config = {}, observers) {
     ctx.effect(() => () => {
         pluginDisposed = true;
         cancelAllClosePreparations();
+        cancelReviewFactWork();
         revokeGateMessagesFor(() => true);
         if (timeoutDrainTimer !== undefined) {
             clearInterval(timeoutDrainTimer);
@@ -5687,8 +5822,16 @@ export function apply(ctx, config = {}, observers) {
             notifyJournalAppended(workspace, bounded, rows);
         }
     };
+    const reviewFactInstance = ++reviewFactInstanceCounter;
     const reviewFactsRevision = (workspace) => `${String(_lifecycleEpoch)}:${String(mutationEpochs.get(workspace) ?? 0)}:${String(workspaceExternalActivityEpochs.get(workspaceStoreKey(workspace)) ?? 0)}:${String(definitionsRegistry.revision)}`;
-    const recordNow = (workspace, input, event, cancelled, deferReviewDispatch = false, skipRecovery = false, requestedAt, appendGate, attemptSignal) => withReviewFacts(reviewFactsRevision, () => recordNowBody(workspace, input, event, cancelled, deferReviewDispatch, skipRecovery, requestedAt, appendGate, attemptSignal));
+    const inFlightReviewFactsRevision = (workspace) => [
+        String(reviewFactInstance),
+        String(mutationEpochs.get(workspace) ?? 0),
+        String(reviewFactChanges.get(workspaceStoreKey(workspace)) ?? 0),
+        String(definitionsRegistry.revision),
+    ].join(':');
+    const persistentReviewFactsRevision = (workspace) => `${inFlightReviewFactsRevision(workspace)}:${String(_lifecycleEpoch)}:${String(reviewStateEpochs.get(workspaceStoreKey(workspace)) ?? 0)}:${String(workspaceExternalActivityEpochs.get(workspaceStoreKey(workspace)) ?? 0)}`;
+    const recordNow = (workspace, input, event, cancelled, deferReviewDispatch = false, skipRecovery = false, requestedAt, appendGate, attemptSignal) => withReviewFacts(reviewFactsRevision, () => recordNowBody(workspace, input, event, cancelled, deferReviewDispatch, skipRecovery, requestedAt, appendGate, attemptSignal), (workspace) => `${persistentReviewFactsRevision(workspace)}\u0000${input.session}\u0000${String(input.turn ?? -1)}`, inFlightReviewFactsRevision);
     const recordNowBody = async (workspace, input, event, cancelled, deferReviewDispatch = false, skipRecovery = false, requestedAt, appendGate, attemptSignal) => {
         // A stopped turn starts no review: every asynchronous step below re-checks
         // the caller's signal before a trigger may create or persist a run.
@@ -6961,8 +7104,10 @@ export function apply(ctx, config = {}, observers) {
         const stoppedSessionId = separator < 0 ? stopKey : stopKey.slice(0, separator);
         const stoppedTurn = separator < 0 ? undefined : Number(stopKey.slice(separator + 1));
         const stoppedWorkspace = sessionWorkspaces.get(stoppedSessionId);
-        if (stoppedWorkspace !== undefined)
+        if (stoppedWorkspace !== undefined) {
+            cancelReviewFactWork(stoppedWorkspace);
             heavyTasks.fence(stoppedWorkspace);
+        }
         revokePreparedProtected({ session: stoppedSessionId }, 'the user stopped the turn');
         cancelSessionMutations(stoppedSessionId, 'the user stopped the turn');
         if (stoppedTurn !== undefined && Number.isFinite(stoppedTurn)) {
@@ -7378,10 +7523,11 @@ export function apply(ctx, config = {}, observers) {
                 // invalidate the live review that published it.
                 const changedPath = event.path.replaceAll('\\\\', '/');
                 const workflowStatePath = changedPath.startsWith('.dsh/workflows/') || changedPath.includes('/.dsh/workflows/');
+                const workflowInputPath = /(?:^|\/)\.dsh\/workflows\/(?:records|notes|receipts|runs|definitions)\//u.test(changedPath);
                 if (!workflowStatePath)
                     bumpWorkspaceExternalActivity(workspace);
                 const approvalChange = /^openspec\/changes\/([^/]+)\/reviews\//u.exec(changedPath)?.[1];
-                if (approvalChange === undefined) {
+                if (approvalChange === undefined && (!workflowStatePath || workflowInputPath)) {
                     mutationEpochs.set(workspace, (mutationEpochs.get(workspace) ?? 0) + 1);
                 }
                 // A portable approval publication can supply the last required current
@@ -8254,8 +8400,10 @@ export function apply(ctx, config = {}, observers) {
             if (recognizeFileWrite({ name: exec.name, arguments: exec.arguments }) !== undefined) {
                 invalidatePreparedReviewInputs(workspace);
                 invalidateHostReviewPreparation(workspace);
+                mutationEpochs.set(workspace, (mutationEpochs.get(workspace) ?? 0) + 1);
             }
             if (!ownedCalls.has(String(exec.callId))) {
+                mutationEpochs.set(workspace, (mutationEpochs.get(workspace) ?? 0) + 1);
                 bumpExternalActivity(workspace, String(session.id));
             }
             const resultBaseline = implementationBaseline.get(String(session.id));
@@ -9056,8 +9204,10 @@ export function apply(ctx, config = {}, observers) {
                 finalizeTimeoutObligations(disposedWorkspace, String(agent.session.id), disposedTurn);
             }
         }
-        if (disposedWorkspace !== undefined)
+        if (disposedWorkspace !== undefined) {
+            cancelReviewFactWork(disposedWorkspace);
             heavyTasks.fence(disposedWorkspace);
+        }
         const expectedGenerations = new Map(runGenerations);
         // Runs created after this event belong to the replacement agent.
         const disposalSeq = creationCounter;
@@ -10144,6 +10294,7 @@ export function apply(ctx, config = {}, observers) {
         const entry = reviewStatusSettled(workspace, facts, definitionsByWorkspace.get(workspace) ?? []);
         if (entry === undefined)
             return;
+        bumpReviewFactChange(workspace);
         bumpReviewState(workspace);
         settledReviewsByWorkspace.set(workspace, retainSettledReview(settledReviewsByWorkspace.get(workspace) ?? [], entry));
         // The verdict ends exactly the unit obligations it actually covers: a grown
@@ -10160,6 +10311,7 @@ export function apply(ctx, config = {}, observers) {
         // drops any cached copy immediately; an already published terminal ERROR
         // stays observable in the retained tail.
         if (status.state === 'discarded') {
+            bumpReviewFactChange(status.workspace);
             bumpReviewState(status.workspace);
             durableReviews.discard(status.run.id);
             const previous = settledReviewsByWorkspace.get(status.workspace) ?? [];
@@ -15332,13 +15484,18 @@ export function apply(ctx, config = {}, observers) {
                     }
                     await new Promise((resolve) => setTimeout(resolve, 10));
                 }
-                let revision = preExecuteStateRevision(workspace, sessionId);
+                let revision = '';
                 let storeRevision = '';
                 let inputDigest;
                 let result;
-                for (let attempt = 0; attempt < 3; attempt += 1) {
+                let publishable = false;
+                for (let attempt = 0; attempt < 4 && !publishable; attempt += 1) {
+                    if (!callStillLive())
+                        return;
                     revision = preExecuteStateRevision(workspace, sessionId);
                     inputDigest = protectedInputs ? await protectedInputFingerprint(workspace) : undefined;
+                    if (!callStillLive())
+                        return;
                     if (protectedInputs && inputDigest === undefined)
                         return;
                     for (let retry = 0; retry < 20; retry += 1) {
@@ -15359,18 +15516,25 @@ export function apply(ctx, config = {}, observers) {
                     if (!callStillLive())
                         return;
                     if (preExecuteStateRevision(workspace, sessionId) !== revision)
-                        return;
+                        continue;
                     storeRevision = preExecuteStoreRevision(workspace);
-                    if (!protectedInputs)
+                    if (!protectedInputs) {
+                        publishable = true;
                         break;
+                    }
                     const after = await protectedInputFingerprint(workspace);
-                    if (after === inputDigest)
+                    if (!callStillLive())
+                        return;
+                    if (after === inputDigest &&
+                        preExecuteStateRevision(workspace, sessionId) === revision) {
+                        publishable = true;
                         break;
+                    }
                     // Another process changed protected inputs while rules were evaluated;
                     // retry evaluation against the new state, never bind a stale ALLOW.
-                    if (attempt === 2)
-                        return;
                 }
+                if (!publishable)
+                    return;
                 const decision = isRecord(result) && result.kind === 'deny'
                     ? {
                         kind: 'deny',
@@ -17243,7 +17407,7 @@ export function apply(ctx, config = {}, observers) {
         return runOwnClosePreparation(() => withReviewFacts(reviewFactsRevision, async () => {
             await evaluateTurnCloseRulesBody(payload, wrappedSteer, expectedGeneration, expired, progress, deliveryFor, attemptSignal, () => established?.(proposal()));
             return proposal();
-        }));
+        }, (workspace) => `${persistentReviewFactsRevision(workspace)}\u0000${String(payload.agent.session.id)}\u0000${String(payload.turn)}`, inFlightReviewFactsRevision));
     };
     const evaluateTurnCloseRulesBody = async (payload, steer, expectedGeneration, expired = () => false, progress = () => undefined, deliveryFor = (maxBlocks) => reviewDeliveryFor(reviewRefusals, String(payload.agent.session.id), payload.turn, maxBlocks), attemptSignal, rulesEstablished) => {
         try {
@@ -17303,6 +17467,7 @@ export function apply(ctx, config = {}, observers) {
             const workspace = workspaceFor(services, payload.agent.session);
             if (workspace === undefined)
                 return;
+            const factSignal = reviewFactSignal(workspace);
             progress({ phase: 'preparation' });
             // The journal record that creates an observational run is queued before
             // this listener; settle it so a run created by this stop is advanced now.
@@ -17375,7 +17540,7 @@ export function apply(ctx, config = {}, observers) {
             }
             // A recovered task review whose coverage became complete after startup
             // still owes its completion; the close reclaims it across sessions.
-            const reclaimed = await reclaimRecoveredRuns(workspace, sessionId, auth, definitions, runs, stopped);
+            const reclaimed = await reclaimRecoveredRuns(workspace, sessionId, auth, definitions, runs, stopped, factSignal);
             for (const [id, settled] of reclaimed) {
                 const index = runs.findIndex((entry) => entry.id === id);
                 if (index !== -1)
@@ -18056,12 +18221,15 @@ export function apply(ctx, config = {}, observers) {
                         return;
                     // The close must start from the exact obligations a restart restored.
                     await ensureDueLoaded(workspace);
+                    if (stopped())
+                        return;
                     // Heavy read-only plan/digest evaluation runs before taking the shared
                     // admission lock. The lock then only guards the freshness proof, the
                     // run start/reservation and the due-row mutation.
-                    const closeChanges = [
-                        ...(await involvedChangesOf(workspace, sessionId, payload.turn)).changes,
-                    ].sort();
+                    const involvedSnapshot = await involvedChangesOf(workspace, sessionId, payload.turn);
+                    if (stopped())
+                        return;
+                    const closeChanges = [...involvedSnapshot.changes].sort();
                     progress({
                         phase: 'dispatch-preparation',
                         totalChanges: closeChanges.length,
@@ -18071,8 +18239,12 @@ export function apply(ctx, config = {}, observers) {
                     for (const [changeIndex, change] of closeChanges.entries()) {
                         progress({ phase: 'dispatch-preparation', processedChanges: changeIndex });
                         const plan = await readWorkspaceFile(workspace, `openspec/changes/${change}/tasks.md`, 4 * 1024 * 1024).catch(() => undefined);
+                        if (stopped())
+                            return;
                         if (plan === undefined) {
                             const presence = await workspaceFilePresence(workspace, `openspec/changes/${change}/tasks.md`).catch(() => 'unreadable');
+                            if (stopped())
+                                return;
                             planStates.set(change, presence === 'absent' ? 'reopened' : 'unknown');
                             continue;
                         }
@@ -18081,6 +18253,8 @@ export function apply(ctx, config = {}, observers) {
                     }
                     progress({ phase: 'dispatch', processedChanges: closeChanges.length });
                     const activeNames = await readdir(join(workspace, 'openspec', 'changes')).catch(() => undefined);
+                    if (stopped())
+                        return;
                     const active = activeNames === undefined
                         ? undefined
                         : new Set(activeNames.filter((name) => CHANGE_NAME.test(name) && name !== 'archive'));
@@ -18111,12 +18285,12 @@ export function apply(ctx, config = {}, observers) {
                             const step = definition.steps.find((entry) => entry.executor === 'review');
                             if (step === undefined)
                                 continue;
-                            const settled = await settledWholeScopeOf(workspace, definition, step, change, reviewTimeoutMs(), attemptAbortSignal).catch(() => undefined);
+                            const settled = await settledWholeScopeOf(workspace, definition, step, change, reviewTimeoutMs(), factSignal).catch(() => undefined);
                             if (stopped())
                                 return;
                             if (settled?.verdict === 'PASS')
                                 continue;
-                            const digest = await currentWholeScopeDigest(workspace, step, change, reviewTimeoutMs(), attemptAbortSignal).catch(() => undefined);
+                            const digest = await currentWholeScopeDigest(workspace, step, change, reviewTimeoutMs(), factSignal).catch(() => undefined);
                             if (stopped())
                                 return;
                             const conflictAt = await currentConflictAt(workspace, change).catch(() => undefined);
@@ -18133,13 +18307,13 @@ export function apply(ctx, config = {}, observers) {
                     const taskReview = definitions.find((entry) => entry.id === 'task-review');
                     const taskReviewStep = taskReview?.steps.find((entry) => entry.executor === 'review');
                     const settledUnitOf = taskReview !== undefined && taskReviewStep !== undefined
-                        ? taskUnitSettlementOf(workspace, taskReview, taskReviewStep)
+                        ? taskUnitSettlementOf(workspace, taskReview, taskReviewStep, factSignal)
                         : undefined;
                     const unitsByChange = new Map(await Promise.all(dispatchChanges.map(async (change) => [
                         change,
                         settledUnitOf === undefined
                             ? undefined
-                            : await reviewUnits(workspace, change, settledUnitOf),
+                            : await reviewUnits(workspace, change, settledUnitOf, factSignal),
                     ])));
                     if (stopped())
                         return;
@@ -18574,7 +18748,7 @@ export function apply(ctx, config = {}, observers) {
                                         return fallback;
                                     const refreshed = settledUnitOf === undefined
                                         ? undefined
-                                        : await reviewUnits(workspace, change, settledUnitOf);
+                                        : await reviewUnits(workspace, change, settledUnitOf, factSignal);
                                     return (refreshed?.find((entry) => entry.section?.key === sectionKey)?.missing ??
                                         fallback);
                                 };
@@ -18938,8 +19112,10 @@ export function apply(ctx, config = {}, observers) {
                 // The whole-scope identity is the digest, not the run id: a live run bound
                 // to an older digest cannot cover the current obligation.
                 const closeExpectedDigest = reviewOwned && reviewStep !== undefined && typeof current.context.name === 'string'
-                    ? await currentWholeScopeDigest(workspace, reviewStep, String(current.context.name), reviewTimeoutMs()).catch(() => undefined)
+                    ? await currentWholeScopeDigest(workspace, reviewStep, String(current.context.name), reviewTimeoutMs(), factSignal).catch(() => undefined)
                     : undefined;
+                if (stopped())
+                    return;
                 const closeLiveDigest = reviewScheduler?.digestFor(current.id);
                 const closeLiveScopeDigest = reviewScheduler?.scopeDigestFor(current.id);
                 const review = reviewOwned && reviewStep !== undefined && typeof current.context.name === 'string'
@@ -18947,8 +19123,10 @@ export function apply(ctx, config = {}, observers) {
                         ? undefined
                         : reviewScheduler?.digestFor(siblingUnitRunId), siblingUnitRunId === undefined
                         ? undefined
-                        : reviewScheduler?.scopeDigestFor(siblingUnitRunId), reviewTimeoutMs())
+                        : reviewScheduler?.scopeDigestFor(siblingUnitRunId), reviewTimeoutMs(), factSignal)
                     : undefined;
+                if (stopped())
+                    return;
                 // A whole-scope unit with no live review is due with no run: report it
                 // with the explicit start, the same remedy the gate refusal names.
                 if (review !== undefined &&
@@ -18958,7 +19136,7 @@ export function apply(ctx, config = {}, observers) {
                     reviewStep.review?.scope !== 'task' &&
                     typeof current.context.name === 'string') {
                     const dueChange = current.context.name;
-                    const scopeDigest = await currentWholeScopeDigest(workspace, reviewStep, dueChange, reviewTimeoutMs()).catch(() => undefined);
+                    const scopeDigest = await currentWholeScopeDigest(workspace, reviewStep, dueChange, reviewTimeoutMs(), factSignal).catch(() => undefined);
                     if (stopped())
                         return;
                     const conflictAt = reviewStep.review?.phase === 'integration'
@@ -18992,7 +19170,9 @@ export function apply(ctx, config = {}, observers) {
                         openRuns: reviewOpenRuns,
                         ...(reviewStep === undefined
                             ? {}
-                            : { settledOf: taskUnitSettlementOf(workspace, definition, reviewStep) }),
+                            : {
+                                settledOf: taskUnitSettlementOf(workspace, definition, reviewStep, factSignal),
+                            }),
                     }).then((text) => text === undefined ? undefined : { ok: false, text: `rule "task-review": ${text}` })
                     : undefined;
                 const checkpointIssue = definition.id === 'retro' && typeof current.context.checkpoint === 'string'
@@ -19114,7 +19294,9 @@ export function apply(ctx, config = {}, observers) {
                         const liveScopeDigest = liveUnit === undefined ? undefined : reviewScheduler?.scopeDigestFor(liveUnit.id);
                         const currentDigest = liveUnit === undefined
                             ? undefined
-                            : await currentWholeScopeDigest(workspace, settledStep, name, reviewTimeoutMs()).catch(() => undefined);
+                            : await currentWholeScopeDigest(workspace, settledStep, name, reviewTimeoutMs(), factSignal).catch(() => undefined);
+                        if (stopped())
+                            return;
                         const liveCoversDigest = liveUnit !== undefined &&
                             liveOwnsDefinition &&
                             (currentDigest === undefined ||
@@ -19124,6 +19306,8 @@ export function apply(ctx, config = {}, observers) {
                         const requiredConflict = settledStep.review?.phase === 'integration'
                             ? await currentConflictAt(workspace, name).catch(() => undefined)
                             : undefined;
+                        if (stopped())
+                            return;
                         const liveCoversConflict = settledStep.review?.phase !== 'integration' || liveUnit === undefined
                             ? true
                             : (() => {
@@ -19138,7 +19322,9 @@ export function apply(ctx, config = {}, observers) {
                                 undefined) {
                             continue;
                         }
-                        const settled = await settledWholeScopeOf(workspace, definition, settledStep, name, reviewTimeoutMs());
+                        const settled = await settledWholeScopeOf(workspace, definition, settledStep, name, reviewTimeoutMs(), factSignal);
+                        if (stopped())
+                            return;
                         if (settled === undefined) {
                             // No current record: steer only a whole-scope unit this turn's
                             // trigger evaluation actually skipped (autostart off), never a
@@ -19178,7 +19364,7 @@ export function apply(ctx, config = {}, observers) {
                     taskSettlement !== undefined &&
                     taskSettlementStep !== undefined &&
                     ownedReviewStep(taskSettlement, taskSettlementStep)) {
-                    const settledUnitOf = taskUnitSettlementOf(workspace, taskSettlement, taskSettlementStep);
+                    const settledUnitOf = taskUnitSettlementOf(workspace, taskSettlement, taskSettlementStep, factSignal);
                     const rule = reviewerBinding(workspace)?.taskRule;
                     const currentRuns = runs.map((entry) => advanced.get(entry.id) ?? entry);
                     const delivery = reviewDelivery(taskSettlement.settings.maxBlocks);
@@ -19199,7 +19385,7 @@ export function apply(ctx, config = {}, observers) {
                         // A name the listing no longer holds is retired, not refused.
                         if (closeActiveNames !== undefined && !closeActiveNames.has(name))
                             continue;
-                        const evaluated = await reviewUnits(workspace, name, settledUnitOf);
+                        const evaluated = await reviewUnits(workspace, name, settledUnitOf, factSignal);
                         if (evaluated === undefined) {
                             const cached = (dueReviewsByWorkspace.get(workspace) ?? []).filter((row) => row.change === name && row.unit === 'tasks');
                             if (cached.length === 0)
@@ -19361,8 +19547,11 @@ export function apply(ctx, config = {}, observers) {
     const retireClosePreparation = (prepared, state) => {
         if (prepared.state !== 'preparing' && prepared.state !== 'ready')
             return;
+        const wasPreparing = prepared.state === 'preparing';
         prepared.state = state;
         prepared.controller.abort();
+        if (wasPreparing && state !== 'failed')
+            cancelReviewFactWork(prepared.workspace);
         // Superseding a preparation because of new genuine activity must not cancel
         // the stop observation's own trigger application; that application may
         // create the genuine obligations the successor close has to evaluate.
@@ -19392,6 +19581,7 @@ export function apply(ctx, config = {}, observers) {
             if (prepared.sessionId !== sessionId || prepared.turn !== turn)
                 continue;
             retireClosePreparation(prepared, 'cancelled');
+            cancelReviewFactWork(prepared.workspace);
         }
     }
     function cancelClosePreparationsForSession(sessionId) {
@@ -19399,6 +19589,7 @@ export function apply(ctx, config = {}, observers) {
             if (prepared.sessionId !== sessionId)
                 continue;
             retireClosePreparation(prepared, 'cancelled');
+            cancelReviewFactWork(prepared.workspace);
         }
         failedRecordApplications.delete(sessionId);
     }
@@ -19406,6 +19597,7 @@ export function apply(ctx, config = {}, observers) {
         for (const prepared of [...closePreparations.values()]) {
             retireClosePreparation(prepared, 'cancelled');
         }
+        cancelReviewFactWork();
     }
     let closeAttempts = 0;
     const TURN_CLOSE_PREPARATION_TIMEOUT_MS = 30_000;
@@ -19914,16 +20106,22 @@ export function apply(ctx, config = {}, observers) {
             // Waiting for close preparation is a readiness diagnostic, not a
             // review/obligation refusal: it must not consume the shared refusal
             // budget or freeze obligations as a timeout before the real deadline.
-            deliverTurnCloseSteers(payload.agent, stopSignal, [PENDING_CLOSE_STEER], {
-                workspace,
-                sessionId,
-                turn,
-                generation,
-                kind: 'pending',
-                attempt: closePreparations.get(baseKey)?.state === 'preparing'
-                    ? closePreparations.get(baseKey)?.attempt
-                    : undefined,
-            });
+            // While the single preparation is pending, each unresolved close keeps
+            // the turn open with the diagnostic; terminal timeout or cancellation
+            // consumes it without another pending message.
+            const activePreparation = closePreparations.get(baseKey);
+            if (activePreparation?.state === 'preparing' &&
+                !isAborted(stopSignal) &&
+                !pluginDisposed) {
+                deliverTurnCloseSteers(payload.agent, stopSignal, [PENDING_CLOSE_STEER], {
+                    workspace,
+                    sessionId,
+                    turn,
+                    generation,
+                    kind: 'pending',
+                    attempt: activePreparation.attempt,
+                });
+            }
             return;
         }
         catch (error) {

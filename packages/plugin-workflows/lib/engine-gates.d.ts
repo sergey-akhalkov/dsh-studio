@@ -63,7 +63,7 @@ export declare function taskReviewEvidence(workspace: string, change: string, ta
  * `FINDINGS` or `ERROR` record keeps the unit due. Undefined when the plan is
  * unreadable.
  */
-export declare function reviewUnits(workspace: string, change: string, settledOf?: ReviewUnitSettlementResolver): Promise<ReviewUnit[] | undefined>;
+export declare function reviewUnits(workspace: string, change: string, settledOf?: ReviewUnitSettlementResolver, signal?: AbortSignal): Promise<ReviewUnit[] | undefined>;
 /**
  * The recorded identity of a unit that dispatches as one section run, or
  * undefined for a per-task unit and for an oversized section that falls back to

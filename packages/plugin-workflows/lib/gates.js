@@ -26,8 +26,10 @@ export function reviewDeliveryFor(states, session, turn, maxBlocks) {
         },
         tighten: (nextMaxBlocks) => {
             const state = stored();
-            if (state === undefined)
+            if (state === undefined) {
+                states.set(session, { turn, cap: nextMaxBlocks, used: 0 });
                 return;
+            }
             state.cap = Math.min(state.cap, nextMaxBlocks);
         },
         spend: () => {

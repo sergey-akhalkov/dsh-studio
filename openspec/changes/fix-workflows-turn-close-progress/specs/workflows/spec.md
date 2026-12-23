@@ -91,13 +91,96 @@ Gate decisions SHALL be prepared in memory with explicit evaluatedThrough, defin
 #### Scenario: Close preparation is behind
 
 - **WHEN** the close projection is behind the latest significant observation and its preparation deadline has not expired
-- **THEN** the handler returns an immediate safe pending refusal within the existing delivery bound and the runtime catches up in the background
+- **THEN** the handler returns an immediate pending readiness diagnostic without spending refusal budget and the runtime catches up in the background
 
 #### Scenario: Preparation timeout cannot authorize a protected command
 
 - **WHEN** a turn finishes after unresolved close preparation and an archive, managed merge, goal completion or other protected operation lacks current authority
 - **THEN** the operation receives immediate PENDING or DENY with a reason and no protected mutation occurs
 - **AND** a subsequent operation requires its own current authorization after recovery
+
+### Requirement: Run resume
+
+An `interrupted`, `blocked`, or `failed` run SHALL be resumable by run id at its pending step, except a run whose persisted failure reason is the historical close-preparation timeout `unfulfilled (close preparation timeout)`: resuming such a run MUST be refused without changing its status, reason, evidence, or step state, and the refusal names that terminal historical failure. Resuming a resumable run MUST NOT recreate a change directory, restart a resolved step, or start a second run; it SHALL re-evaluate only the pending step from durable state. A failed step SHALL be reopened with its failure evidence, reason, failure class, and attempt count cleared.
+
+#### Scenario: Interrupted run resumes at its pending step
+
+- **WHEN** an interrupted run is resumed by id
+- **THEN** it continues at its pending step, its status returns to `running`, and no second run starts
+
+#### Scenario: Failed run reopens its failed step
+
+- **WHEN** a failed run is resumed by id
+- **THEN** its failed step becomes open with no evidence or reason, its attempts reset, and the status returns to `running`
+
+#### Scenario: Historical close-preparation timeout is terminal
+
+- **WHEN** a failed run with reason `unfulfilled (close preparation timeout)` is resumed by id
+- **THEN** the resume is refused, the stored run and its historical failure remain unchanged, and no new run starts
+
+#### Scenario: Resume does not recreate a change
+
+- **WHEN** an interrupted intake is resumed after `create-change`
+- **THEN** the existing change directory is left in place and the pending `spec` step is re-evaluated
+
+### Requirement: Model interface
+
+The `workflows` tool SHALL expose `list`, `start`, `resume`, `status`, `evidence`, `cancel`, and `adopt`. `start` SHALL require `allowModelStart` and user confirmation for `risk: high`. `list` SHALL name a definition whose `allowModelStart` is false as user-started and MUST NOT report it as a refused or failed model start. `resume` SHALL continue an `interrupted`, `blocked`, or `failed` run in the current session and workspace at its pending step without starting a new run, except that a failed run with the historical close-preparation timeout reason `unfulfilled (close preparation timeout)` MUST be refused without changing the stored run. `cancel` SHALL be allowed for a run of the current session or for a run whose owning agent is not executing a turn (absent or idle); while the owning agent is executing a turn the call SHALL be refused. `status` SHALL name a review step's liveness (`live`, `waiting on <runId>`, or `orphaned`). `evidence` SHALL be accepted only when the host verifies it. `adopt` SHALL request adoption of one existing change and MUST write a receipt only after the host asks the user and the user answers yes. The tool MUST NOT accept a raw script or definition, install one, or write a receipt for any other action.
+
+#### Scenario: List definitions
+
+- **WHEN** the model calls `list`
+- **THEN** it receives the definitions it may start, their trigger modes, and whether a start is model-allowed or user-started
+
+#### Scenario: Allowed start
+
+- **WHEN** the model starts a definition with `allowModelStart: true`
+- **THEN** one run starts and the tool returns its id
+
+#### Scenario: Refused start
+
+- **WHEN** the model starts a definition without `allowModelStart`
+- **THEN** the start is refused with the next action
+
+#### Scenario: Interrupted run resumes
+
+- **WHEN** the model calls `resume` with an interrupted run id in its session
+- **THEN** the run continues at its pending step and no new run starts
+
+#### Scenario: Failed run resumes
+
+- **WHEN** the model calls `resume` with a failed run id in its session
+- **THEN** the failed step is reopened and the run continues at it
+
+#### Scenario: Historical timeout run refuses resume
+
+- **WHEN** the model calls `resume` with a failed run id whose stored reason is `unfulfilled (close preparation timeout)`
+- **THEN** the call is refused and the stored run, its evidence, and its historical failure remain unchanged
+
+#### Scenario: Dead-session run is cancellable
+
+- **WHEN** the model calls `cancel` for a run whose owning agent is absent or idle
+- **THEN** the run is cancelled and its open step is recorded as cancelled
+
+#### Scenario: Live foreign run is not cancellable
+
+- **WHEN** the model calls `cancel` or `resume` for a run whose owning agent is executing a turn in another session
+- **THEN** the call is refused and the run is left unchanged
+
+#### Scenario: Status reports review liveness
+
+- **WHEN** the model calls `status` for a run with a review step
+- **THEN** the line names the review step's liveness as `live`, `waiting on <runId>`, or `orphaned`
+
+#### Scenario: Raw script is refused
+
+- **WHEN** the model submits a script instead of a definition id
+- **THEN** the tool rejects the call
+
+#### Scenario: Adoption asks the user
+
+- **WHEN** the model calls `adopt` for an existing adoptable change
+- **THEN** the host asks the user to confirm and no receipt is written before a yes answer
 
 ## ADDED Requirements
 
@@ -158,7 +241,7 @@ Workflows SHALL maintain at most one current close preparation per workspace, se
 
 ### Requirement: Limited turn-close preparation timeout
 
-Workflows SHALL limit close preparation to 30 seconds including queue and admission waits. Expiry SHALL retain a terminal warning and lift only the preparation hold. Independent gates and budgets still apply. Reviews stay due across turns. Workflows SHALL capture applicability in memory at expiry and retain one visible failure per unmet `retro` or `verify` obligation at turn end even if no run exists. Pending refusals SHALL count toward a shared turn cap that can only decrease.
+Workflows SHALL limit close preparation to 30 seconds including queue and admission waits. Expiry SHALL retain a terminal warning and lift only the preparation hold. Independent gates and budgets still apply. Reviews stay due across turns. Workflows SHALL capture applicability in memory at expiry and retain one visible failure per unmet `retro` or `verify` obligation at turn end even if no run exists. Pending readiness diagnostics are not refusals: each unresolved close while the preparation remains pending returns the diagnostic, none is delivered after its terminal outcome or deadline, and pending delivery spends none of the shared refusal budget. Only actual shared-budget refusal submissions consume it, and the effective turn cap can only decrease.
 
 #### Scenario: Unresolved preparation reaches its deadline
 
@@ -234,28 +317,37 @@ Workflows SHALL limit close preparation to 30 seconds including queue and admiss
 - **THEN** the existing gate and its delivery rules determine the close outcome
 - **AND** elapsed preparation time cannot convert the refusal into a timeout approval
 
-#### Scenario: Pending delivery shares the turn bound
+#### Scenario: Pending readiness is a non-charged diagnostic
 
-- **WHEN** repeated preparation attempts and other shared-budget refusals consume the turn's `maxBlocks` delivery bound
+- **WHEN** a live root turn closes while its single preparation attempt is still running
+- **THEN** Workflows returns the pending readiness diagnostic for each unresolved close while that preparation remains pending, until it settles, is cancelled or reaches its deadline
+- **AND** the diagnostic spends none of the shared refusal budget and freezes no timeout obligations
+
+#### Scenario: Pending readiness does not spend refusal capacity
+
+- **WHEN** repeated preparation attempts and actual shared-budget refusals reach or exceed the turn's `maxBlocks` delivery bound
 - **THEN** no further shared-budget refusal is submitted in that turn and replacing preparation does not restore capacity
+- **AND** pending readiness diagnostics never consume that capacity or change its effective cap
 - **AND** the existing independent obligation budgets and outstanding review state remain unchanged
 
-#### Scenario: A cold pending delivery precedes a smaller configured bound
+#### Scenario: A cold pending diagnostic precedes a smaller configured bound
 
-- **WHEN** the applicable refusal reason is unknown, no shared cap has been fixed, the shared default is 3 and one pending preparation refusal is submitted before a current obligation requiring refusal with `maxBlocks` of 1 is discovered
-- **THEN** the pending submission counts as one use and the effective turn cap tightens to 1 before another refusal can be delivered
-- **AND** no further shared-budget refusal is submitted in that turn, the obligation remains due and independent checkpoint, verification and run-step budgets remain unchanged
+- **WHEN** the applicable refusal reason is unknown, no shared cap has been fixed, the shared default is 3 and one pending readiness diagnostic is submitted before a current obligation requiring refusal with `maxBlocks` of 1 is discovered
+- **THEN** the pending diagnostic spends nothing and the effective turn cap tightens to 1 before the obligation's refusal is delivered
+- **AND** the first actual refusal can still be submitted against that cap; after it, no further shared-budget refusal is submitted in that turn
+- **AND** the obligation remains due and independent checkpoint, verification and run-step budgets remain unchanged
 
-#### Scenario: Pending delivery uses the current shared bound
+#### Scenario: Pending readiness does not use or fix the refusal bound
 
-- **WHEN** preparation needs a pending refusal before its applicable reason is known
-- **THEN** delivery uses the existing shared turn cap or, if none has been fixed, the current in-memory `task-review` delivery setting with a fallback of 3
-- **AND** every submitted pending or other shared-budget refusal counts against the same turn's usage
+- **WHEN** preparation needs a pending diagnostic before its applicable reason is known
+- **THEN** delivery is bounded by that preparation attempt and its 30-second deadline, never by refusing capacity
+- **AND** reading delivery capacity or submitting the diagnostic neither spends nor fixes or tightens the turn's shared refusal cap
+- **AND** only actual refusal submissions charge the turn's usage
 
 #### Scenario: A later limit cannot restore capacity
 
 - **WHEN** the effective shared cap is fixed and a current obligation requiring refusal has a different configured `maxBlocks`
-- **THEN** the effective cap becomes the smaller limit and all prior submissions remain charged
+- **THEN** the effective cap becomes the smaller limit and all prior actual shared refusal submissions remain charged
 - **AND** reaching or exceeding the effective cap suppresses further shared-budget refusals even if a larger limit is discovered later
 - **AND** a new turn starts a fresh budget
 

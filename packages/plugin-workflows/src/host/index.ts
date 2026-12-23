@@ -536,26 +536,112 @@ function reviewVerdict(workspace: string, path: string): string | undefined {
 interface ReviewFactsStore {
   readonly entries: Map<string, Promise<unknown>>
   readonly revision: (workspace: string) => string
+  readonly persistentRevision?: (workspace: string) => string
+  readonly inFlightRevision?: (workspace: string) => string
 }
 const reviewFactsScope = new AsyncLocalStorage<ReviewFactsStore>()
+const persistentReviewFacts = new Map<string, Promise<unknown>>()
+const inFlightReviewFacts = new Map<string, Promise<unknown>>()
+const MAX_PERSISTENT_REVIEW_FACTS = 512
+const reviewFactAbortControllers = new Map<string, AbortController>()
 class AdmissionLostError extends Error {}
 class SelectionChangedError extends Error {}
+
+function reviewFactSignal(workspace: string): AbortSignal {
+  const key = workspaceStoreKey(workspace)
+  let controller = reviewFactAbortControllers.get(key)
+  if (controller === undefined || controller.signal.aborted) {
+    controller = new AbortController()
+    reviewFactAbortControllers.set(key, controller)
+  }
+  return controller.signal
+}
+
+function cancelReviewFactWork(workspace?: string): void {
+  if (workspace === undefined) {
+    for (const controller of reviewFactAbortControllers.values()) controller.abort()
+    reviewFactAbortControllers.clear()
+    return
+  }
+  const key = workspaceStoreKey(workspace)
+  const controller = reviewFactAbortControllers.get(key)
+  if (controller === undefined) return
+  controller.abort()
+  reviewFactAbortControllers.delete(key)
+}
 
 function withReviewFacts<T>(
   revision: (workspace: string) => string,
   work: () => Promise<T>,
+  persistentRevision?: (workspace: string) => string,
+  inFlightRevision?: (workspace: string) => string,
 ): Promise<T> {
   if (reviewFactsScope.getStore() !== undefined) return work()
-  return reviewFactsScope.run({ entries: new Map(), revision }, work)
+  return reviewFactsScope.run(
+    {
+      entries: new Map(),
+      revision,
+      ...(persistentRevision === undefined ? {} : { persistentRevision }),
+      ...(inFlightRevision === undefined ? {} : { inFlightRevision }),
+    },
+    work,
+  )
+}
+
+function rememberPersistentFact(fullKey: string, value: Promise<unknown>): void {
+  persistentReviewFacts.delete(fullKey)
+  persistentReviewFacts.set(fullKey, value)
+  if (persistentReviewFacts.size > MAX_PERSISTENT_REVIEW_FACTS) {
+    const oldest = persistentReviewFacts.keys().next().value
+    if (oldest !== undefined) persistentReviewFacts.delete(oldest)
+  }
 }
 
 function cachedReviewFact<T>(
   workspace: string,
   key: string,
   compute: () => Promise<T>,
+  persistent = false,
 ): Promise<T> {
   const store = reviewFactsScope.getStore()
   if (store === undefined) return compute()
+  if (
+    persistent &&
+    store.persistentRevision !== undefined &&
+    store.inFlightRevision !== undefined
+  ) {
+    const baseRevision = store.inFlightRevision(workspace)
+    const keySuffix = `\u0000${key}`
+    const fullKey = `${store.persistentRevision(workspace)}${keySuffix}`
+    const cached = persistentReviewFacts.get(fullKey) as Promise<T> | undefined
+    if (cached !== undefined) {
+      persistentReviewFacts.delete(fullKey)
+      persistentReviewFacts.set(fullKey, cached)
+      return cached
+    }
+    const flightKey = `${baseRevision}${keySuffix}`
+    let shared = inFlightReviewFacts.get(flightKey) as Promise<T> | undefined
+    if (shared === undefined) {
+      const pending = compute()
+      shared = pending
+      inFlightReviewFacts.set(flightKey, pending)
+      const cleanup = (): void => {
+        if (inFlightReviewFacts.get(flightKey) === pending) {
+          inFlightReviewFacts.delete(flightKey)
+        }
+      }
+      void pending.then(cleanup, cleanup)
+    }
+    return shared.then(
+      (value) => {
+        if (value !== undefined) rememberPersistentFact(fullKey, Promise.resolve(value))
+        return value
+      },
+      (error: unknown) => {
+        throw error
+      },
+    )
+  }
   const fullKey = `${store.revision(workspace)}\u0000${key}`
   const cached = store.entries.get(fullKey) as Promise<T> | undefined
   if (cached !== undefined) return cached
@@ -565,6 +651,19 @@ function cachedReviewFact<T>(
     if (store.entries.get(fullKey) === pending) store.entries.delete(fullKey)
   })
   return pending
+}
+
+function isAborted(signal?: AbortSignal): boolean {
+  return signal?.aborted === true
+}
+
+function throwIfAbortedSignal(signal?: AbortSignal): void {
+  if (isAborted(signal)) throw signal?.reason ?? new Error('aborted')
+}
+
+function timeoutWithSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs)
+  return signal === undefined ? timeout : AbortSignal.any([signal, timeout])
 }
 
 /** Normalize one observed plugin event into definition trigger events. */
@@ -1468,6 +1567,7 @@ function settledWholeScopeSuppression(
  */
 const hostHeavyTasksByWorkspace = new Map<string, HostHeavyTasks>()
 let unownedHeavyTasks: HostHeavyTasks | undefined
+let reviewFactInstanceCounter = 0
 
 function heavyTasksForWorkspace(workspace: string): HostHeavyTasks {
   const registered = hostHeavyTasksByWorkspace.get(workspaceStoreKey(workspace))
@@ -1529,7 +1629,8 @@ async function workerSpecDigestFor(
         { workspace, ...(signal === undefined ? {} : { signal }) },
       )
     ).digest
-  } catch {
+  } catch (error) {
+    if (signal?.aborted === true || isHeavyFenceError(error)) throw error
     return undefined
   }
 }
@@ -1720,8 +1821,11 @@ function workerSpecDigest(
   change: string,
   signal?: AbortSignal,
 ): Promise<string | undefined> {
-  return cachedReviewFact(workspace, `spec-digest:${workspace}:${change}`, () =>
-    workerSpecDigestFor(heavyTasksForWorkspace(workspace), workspace, change, signal),
+  return cachedReviewFact(
+    workspace,
+    `spec-digest:${workspace}:${change}`,
+    () => workerSpecDigestFor(heavyTasksForWorkspace(workspace), workspace, change, signal),
+    true,
   )
 }
 
@@ -1746,6 +1850,7 @@ function settledWholeScopeOf(
     workspace,
     `settled-whole:${workspace}:${definition.id}:${step.id}:${change}`,
     () => settledWholeScopeOfUncached(workspace, definition, step, change, timeoutMs, signal),
+    true,
   )
 }
 
@@ -1758,18 +1863,24 @@ async function settledWholeScopeOfUncached(
   signal?: AbortSignal,
 ): Promise<SettledReviewRound | undefined> {
   if (!CHANGE_NAME.test(change)) return undefined
+  throwIfAbortedSignal(signal)
   const bindsWorktree =
     step.evidence?.kind === 'record' && step.evidence.digest === 'current-worktree'
   const digests = async (): Promise<readonly string[]> => {
     const specDigest = await workerSpecDigest(workspace, change, signal)
+    throwIfAbortedSignal(signal)
     if (specDigest === undefined) return []
     if (!bindsWorktree) return [specDigest]
     const tree = await reviewInputTree(
       workspace,
       { dir: join(workspace, 'openspec', 'changes', change) },
       defaultGit,
-      AbortSignal.timeout(timeoutMs),
-    ).catch(() => undefined)
+      timeoutWithSignal(timeoutMs, signal),
+    ).catch((error: unknown) => {
+      if (isAborted(signal)) throw error
+      return undefined
+    })
+    throwIfAbortedSignal(signal)
     return tree === undefined ? [] : [reviewDigest({ scope: 'whole', specDigest, tree })]
   }
   // A scoped worktree record is current at its own `scopeDigest`: an unrelated
@@ -1777,12 +1888,14 @@ async function settledWholeScopeOfUncached(
   const scopeDigests = async (): Promise<readonly string[]> => {
     if (!bindsWorktree) return []
     const digest = await currentWholeScopeDigest(workspace, step, change, timeoutMs, signal)
+    throwIfAbortedSignal(signal)
     return digest === undefined ? [] : [digest]
   }
   const conflictAt =
     step.review?.phase === 'integration'
       ? await currentConflictAt(workspace, change).catch(() => undefined)
       : undefined
+  throwIfAbortedSignal(signal)
   return readSettledReviewRound({
     workspace,
     definition,
@@ -1854,6 +1967,7 @@ function currentWholeScopeDigest(
     workspace,
     `whole-digest:${workspace}:${change}:${step.id}:${evidence}`,
     async () => await currentWholeScopeDigestUncached(workspace, step, change, timeoutMs, signal),
+    true,
   )
 }
 
@@ -1864,24 +1978,36 @@ async function currentWholeScopeDigestUncached(
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<string | undefined> {
+  throwIfAbortedSignal(signal)
   const specDigest = await workerSpecDigest(workspace, change, signal)
+  throwIfAbortedSignal(signal)
   if (specDigest === undefined) return undefined
   const bindsWorktree =
     step.evidence?.kind === 'record' && step.evidence.digest === 'current-worktree'
   if (!bindsWorktree) return specDigest
   const changeDir = join(workspace, 'openspec', 'changes', change)
-  const timeout = AbortSignal.timeout(timeoutMs)
-  const scopedSignal = signal === undefined ? timeout : AbortSignal.any([signal, timeout])
-  const plan = await readTasksPlan(workspace, change).catch(() => undefined)
+  const scopedSignal = timeoutWithSignal(timeoutMs, signal)
+  const plan = await readTasksPlan(workspace, change).catch((error: unknown) => {
+    if (isAborted(signal)) throw error
+    return undefined
+  })
+  throwIfAbortedSignal(signal)
   const owned = plan === undefined ? [] : reviewOwnedPaths(plan, {})
   const tree =
     owned.length === 0
       ? await reviewInputTree(workspace, { dir: changeDir }, defaultGit, scopedSignal).catch(
-          () => undefined,
+          (error: unknown) => {
+            if (scopedSignal.aborted) throw error
+            return undefined
+          },
         )
       : await scopedReviewTree(workspace, changeDir, owned, defaultGit, scopedSignal).catch(
-          () => undefined,
+          (error: unknown) => {
+            if (scopedSignal.aborted) throw error
+            return undefined
+          },
         )
+  throwIfAbortedSignal(signal)
   return tree === undefined ? undefined : reviewDigest({ scope: 'whole', specDigest, tree })
 }
 
@@ -1896,7 +2022,9 @@ function taskUnitSettlementOf(
   workspace: string,
   definition: Definition,
   step: Step,
+  signal?: AbortSignal,
 ): ReviewUnitSettlementResolver {
+  const aborted = (): boolean => isAborted(signal)
   // One plan/spec read per change per close: every unit of a change shares them.
   const inputsByChange = new Map<
     string,
@@ -1906,7 +2034,7 @@ function taskUnitSettlementOf(
     const cached = inputsByChange.get(change)
     if (cached !== undefined) return cached
     const pending = (async () => {
-      const specDigest = await workerSpecDigest(workspace, change).catch(() => undefined)
+      const specDigest = await workerSpecDigest(workspace, change, signal).catch(() => undefined)
       if (specDigest === undefined) return undefined
       const plan = await readTasksPlan(workspace, change).catch(() => undefined)
       if (plan === undefined) return undefined
@@ -1927,7 +2055,7 @@ function taskUnitSettlementOf(
       join(workspace, 'openspec', 'changes', change),
       owned,
       defaultGit,
-      AbortSignal.timeout(30_000),
+      timeoutWithSignal(30_000, signal),
     ).catch(() => undefined)
     scopedTrees.set(key, pending)
     return pending
@@ -1939,18 +2067,19 @@ function taskUnitSettlementOf(
       workspace,
       { dir: join(workspace, 'openspec', 'changes', change) },
       defaultGit,
-      AbortSignal.timeout(30_000),
+      timeoutWithSignal(30_000, signal),
     ).catch(() => undefined)
     inputTrees.set(change, pending)
     return pending
   }
   const cachedWorktreeDigest = (): Promise<string | undefined> => {
-    worktreeDigest ??= workerWorktreeDigest(workspace, AbortSignal.timeout(30_000)).catch(
+    worktreeDigest ??= workerWorktreeDigest(workspace, timeoutWithSignal(30_000, signal)).catch(
       () => undefined,
     )
     return worktreeDigest
   }
   return async (change, unit) => {
+    if (aborted()) return undefined
     if (!CHANGE_NAME.test(change)) return undefined
     // An oversized section dispatches per task and has no shared identity: each
     // task is its own unit and resolves its own record, so the section itself
@@ -1961,81 +2090,98 @@ function taskUnitSettlementOf(
     const recordId =
       unit.section === undefined ? unit.missing[0]?.id : sectionRecordId(unit.section.key)
     if (recordId === undefined) return undefined
-    const settled = await readSettledReviewRound({
+    const coveredKey = unit.covered.map((task) => task.id).join('\u0000')
+    return await cachedReviewFact(
       workspace,
-      definition,
-      step,
-      change,
-      recordId,
-      ...(unit.section === undefined ? {} : { covered: unit.covered.map((task) => task.id) }),
+      `task-unit-settled:${workspace}:${definition.id}:${step.id}:${change}:${recordId}:${coveredKey}`,
+      async () => {
+        throwIfAbortedSignal(signal)
+        const settled = await readSettledReviewRound({
+          workspace,
+          definition,
+          step,
+          change,
+          recordId,
+          ...(unit.section === undefined ? {} : { covered: unit.covered.map((task) => task.id) }),
+        })
+        throwIfAbortedSignal(signal)
+        if (settled === undefined || settled.verdict === 'PASS') return undefined
+        const inputs = await currentInputsOf(change)
+        throwIfAbortedSignal(signal)
+        if (inputs === undefined) return undefined
+        let section: SectionReview | undefined
+        try {
+          const sectionKey = unit.section?.key
+          section =
+            sectionKey === undefined
+              ? undefined
+              : resolveSectionReview(
+                  inputs.plan,
+                  {
+                    key: sectionKey,
+                    taskIds: unit.covered.map((task) => task.id),
+                    recordId: sectionRecordId(sectionKey),
+                  },
+                  change,
+                  false,
+                )
+        } catch {
+          return undefined
+        }
+        const recordScope =
+          typeof settled.record.scopeDigest === 'string' ? settled.record.scopeDigest : undefined
+        if (recordScope !== undefined) {
+          const owned = reviewOwnedPaths(
+            inputs.plan,
+            unit.section === undefined
+              ? { taskId: unit.missing[0]?.id }
+              : { sectionKey: unit.section.key },
+          )
+          const scopeTree = await cachedScopedTree(change, owned)
+          throwIfAbortedSignal(signal)
+          const scopeDigest =
+            scopeTree === undefined
+              ? undefined
+              : preparedReviewDigest(
+                  {
+                    specDigest: inputs.specDigest,
+                    tree: scopeTree,
+                    artifactDigest: inputs.specDigest,
+                    ...(section === undefined ? {} : { section }),
+                  },
+                  step,
+                )
+          if (scopeDigest !== recordScope) return undefined
+        } else {
+          const tree = await cachedInputTree(change)
+          throwIfAbortedSignal(signal)
+          const live = await cachedWorktreeDigest()
+          throwIfAbortedSignal(signal)
+          const digests = reviewUnitDigests({
+            step,
+            ...(section === undefined ? {} : { section }),
+            specDigest: inputs.specDigest,
+            ...(tree === undefined ? {} : { tree }),
+            ...(live === undefined ? {} : { live }),
+          })
+          if (!digests.includes(settled.digest)) return undefined
+        }
+        const classes = concentratedFindingClasses(settled.record.findings)
+        return {
+          verdict: settled.verdict,
+          digest: settled.digest,
+          recordPath: settled.recordPath,
+          ...(settled.record.failureClass === undefined
+            ? {}
+            : { failureClass: settled.record.failureClass }),
+          ...(classes.classes.length === 0 ? {} : { classes }),
+        }
+      },
+      true,
+    ).catch((error: unknown) => {
+      if (aborted()) return undefined
+      throw error
     })
-    if (settled === undefined || settled.verdict === 'PASS') return undefined
-    const inputs = await currentInputsOf(change)
-    if (inputs === undefined) return undefined
-    let section: SectionReview | undefined
-    try {
-      const sectionKey = unit.section?.key
-      section =
-        sectionKey === undefined
-          ? undefined
-          : resolveSectionReview(
-              inputs.plan,
-              {
-                key: sectionKey,
-                taskIds: unit.covered.map((task) => task.id),
-                recordId: sectionRecordId(sectionKey),
-              },
-              change,
-              false,
-            )
-    } catch {
-      return undefined
-    }
-    const recordScope =
-      typeof settled.record.scopeDigest === 'string' ? settled.record.scopeDigest : undefined
-    if (recordScope !== undefined) {
-      const owned = reviewOwnedPaths(
-        inputs.plan,
-        unit.section === undefined
-          ? { taskId: unit.missing[0]?.id }
-          : { sectionKey: unit.section.key },
-      )
-      const scopeTree = await cachedScopedTree(change, owned)
-      const scopeDigest =
-        scopeTree === undefined
-          ? undefined
-          : preparedReviewDigest(
-              {
-                specDigest: inputs.specDigest,
-                tree: scopeTree,
-                artifactDigest: inputs.specDigest,
-                ...(section === undefined ? {} : { section }),
-              },
-              step,
-            )
-      if (scopeDigest !== recordScope) return undefined
-    } else {
-      const tree = await cachedInputTree(change)
-      const live = await cachedWorktreeDigest()
-      const digests = reviewUnitDigests({
-        step,
-        ...(section === undefined ? {} : { section }),
-        specDigest: inputs.specDigest,
-        ...(tree === undefined ? {} : { tree }),
-        ...(live === undefined ? {} : { live }),
-      })
-      if (!digests.includes(settled.digest)) return undefined
-    }
-    const classes = concentratedFindingClasses(settled.record.findings)
-    return {
-      verdict: settled.verdict,
-      digest: settled.digest,
-      recordPath: settled.recordPath,
-      ...(settled.record.failureClass === undefined
-        ? {}
-        : { failureClass: settled.record.failureClass }),
-      ...(classes.classes.length === 0 ? {} : { classes }),
-    }
   }
 }
 
@@ -2060,6 +2206,7 @@ async function reviewCloseStatus(
   siblingLiveDigest?: string,
   siblingScopeDigest?: string,
   timeoutMs = DEFAULT_REVIEW_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<ReviewCloseInput | undefined> {
   // The review gate applies once the pipeline reached its review step. An
   // earlier open step keeps the ordinary steering path (still uncapped).
@@ -2103,7 +2250,14 @@ async function reviewCloseStatus(
         // remedies instead of promising a restart the settlement will not start.
         // A current PASS at the unit's path settles it even when this run's
         // recorded evidence named another record.
-        const settled = await settledWholeScopeOf(workspace, definition, step, change, timeoutMs)
+        const settled = await settledWholeScopeOf(
+          workspace,
+          definition,
+          step,
+          change,
+          timeoutMs,
+          signal,
+        )
         if (settled?.verdict === 'PASS') return undefined
         return {
           uncovered: [
@@ -2119,7 +2273,14 @@ async function reviewCloseStatus(
     if (state === 'blocked') {
       // A whole-scope FINDINGS settles the step blocked; its own verdict keeps
       // the close refused with the record and the explicit fresh-round remedy.
-      const settled = await settledWholeScopeOf(workspace, definition, step, change, timeoutMs)
+      const settled = await settledWholeScopeOf(
+        workspace,
+        definition,
+        step,
+        change,
+        timeoutMs,
+        signal,
+      )
       if (settled !== undefined && settled.verdict !== 'PASS') {
         if (siblingLiveRunId !== undefined) return successorLive()
         return {
@@ -2131,7 +2292,14 @@ async function reviewCloseStatus(
     }
     if (state === 'failed') {
       if (siblingLiveRunId !== undefined) return successorLive()
-      const settled = await settledWholeScopeOf(workspace, definition, step, change, timeoutMs)
+      const settled = await settledWholeScopeOf(
+        workspace,
+        definition,
+        step,
+        change,
+        timeoutMs,
+        signal,
+      )
       if (settled !== undefined && settled.verdict !== 'PASS') {
         return {
           uncovered: [settledWholeScopeText(definition, change, settled)],
@@ -3471,6 +3639,8 @@ export function apply(
   const workspaceExternalActivityEpochs = new Map<string, number>()
   /** Review run/settlement changes that invalidate a prepared close decision. */
   const reviewStateEpochs = new Map<string, number>()
+  /** Durable review record/settlement changes that invalidate cached review facts. */
+  const reviewFactChanges = new Map<string, number>()
   const closePreparationScope = new AsyncLocalStorage<{ active: boolean }>()
   const inOwnClosePreparation = (): boolean =>
     closePreparationScope.getStore()?.active === true
@@ -3488,6 +3658,10 @@ export function apply(
     if (inOwnClosePreparation()) return
     const workspaceKey = workspaceStoreKey(workspace)
     reviewStateEpochs.set(workspaceKey, (reviewStateEpochs.get(workspaceKey) ?? 0) + 1)
+  }
+  const bumpReviewFactChange = (workspace: string): void => {
+    const workspaceKey = workspaceStoreKey(workspace)
+    reviewFactChanges.set(workspaceKey, (reviewFactChanges.get(workspaceKey) ?? 0) + 1)
   }
   /** Turns whose next step is only retrying an own prepared PENDING refusal. */
   const ownPendingRetryTurns = new Set<string>()
@@ -5676,6 +5850,7 @@ export function apply(
     definitions: readonly Definition[],
     runs: readonly WorkflowRun[],
     stopped: () => boolean,
+    signal?: AbortSignal,
   ): Promise<Map<string, WorkflowRun>> => {
     const settledById = new Map<string, WorkflowRun>()
     const candidates = runs.filter((run) => {
@@ -5701,7 +5876,7 @@ export function apply(
         if (pluginDisposed || stopped() || ownerTurnStopped(candidate.session)) continue
         // Heavy record/conflict/worker/Git checks run before admission and the
         // run lock; publication revalidates their freshness under both.
-        const prepared = await prepareRecoveredRun(workspace, candidate)
+        const prepared = await prepareRecoveredRun(workspace, candidate, signal)
         if (prepared === undefined) continue
         if (!prepared.changed && prepared.conflictPlan === undefined) continue
         if (pluginDisposed || stopped() || ownerTurnStopped(candidate.session)) continue
@@ -6324,6 +6499,7 @@ export function apply(
   ctx.effect(() => () => {
     pluginDisposed = true
     cancelAllClosePreparations()
+    cancelReviewFactWork()
     revokeGateMessagesFor(() => true)
     if (timeoutDrainTimer !== undefined) {
       clearInterval(timeoutDrainTimer)
@@ -7205,8 +7381,18 @@ export function apply(
     }
   }
 
+  const reviewFactInstance = ++reviewFactInstanceCounter
   const reviewFactsRevision = (workspace: string): string =>
     `${String(_lifecycleEpoch)}:${String(mutationEpochs.get(workspace) ?? 0)}:${String(workspaceExternalActivityEpochs.get(workspaceStoreKey(workspace)) ?? 0)}:${String(definitionsRegistry.revision)}`
+  const inFlightReviewFactsRevision = (workspace: string): string =>
+    [
+      String(reviewFactInstance),
+      String(mutationEpochs.get(workspace) ?? 0),
+      String(reviewFactChanges.get(workspaceStoreKey(workspace)) ?? 0),
+      String(definitionsRegistry.revision),
+    ].join(':')
+  const persistentReviewFactsRevision = (workspace: string): string =>
+    `${inFlightReviewFactsRevision(workspace)}:${String(_lifecycleEpoch)}:${String(reviewStateEpochs.get(workspaceStoreKey(workspace)) ?? 0)}:${String(workspaceExternalActivityEpochs.get(workspaceStoreKey(workspace)) ?? 0)}`
   const recordNow = (
     workspace: string,
     input: JournalInput,
@@ -7218,18 +7404,23 @@ export function apply(
     appendGate?: { readonly wait: readonly Promise<void>[]; readonly done?: () => void },
     attemptSignal?: AbortSignal,
   ): Promise<boolean> =>
-    withReviewFacts(reviewFactsRevision, () =>
-      recordNowBody(
-        workspace,
-        input,
-        event,
-        cancelled,
-        deferReviewDispatch,
-        skipRecovery,
-        requestedAt,
-        appendGate,
-        attemptSignal,
-      ),
+    withReviewFacts(
+      reviewFactsRevision,
+      () =>
+        recordNowBody(
+          workspace,
+          input,
+          event,
+          cancelled,
+          deferReviewDispatch,
+          skipRecovery,
+          requestedAt,
+          appendGate,
+          attemptSignal,
+        ),
+      (workspace) =>
+        `${persistentReviewFactsRevision(workspace)}\u0000${input.session}\u0000${String(input.turn ?? -1)}`,
+      inFlightReviewFactsRevision,
     )
   const recordNowBody = async (
     workspace: string,
@@ -8709,7 +8900,10 @@ export function apply(
     const stoppedSessionId = separator < 0 ? stopKey : stopKey.slice(0, separator)
     const stoppedTurn = separator < 0 ? undefined : Number(stopKey.slice(separator + 1))
     const stoppedWorkspace = sessionWorkspaces.get(stoppedSessionId)
-    if (stoppedWorkspace !== undefined) heavyTasks.fence(stoppedWorkspace)
+    if (stoppedWorkspace !== undefined) {
+      cancelReviewFactWork(stoppedWorkspace)
+      heavyTasks.fence(stoppedWorkspace)
+    }
     revokePreparedProtected({ session: stoppedSessionId }, 'the user stopped the turn')
     cancelSessionMutations(stoppedSessionId, 'the user stopped the turn')
     if (stoppedTurn !== undefined && Number.isFinite(stoppedTurn)) {
@@ -9167,9 +9361,11 @@ export function apply(
         const changedPath = event.path.replaceAll('\\\\', '/')
         const workflowStatePath =
           changedPath.startsWith('.dsh/workflows/') || changedPath.includes('/.dsh/workflows/')
+        const workflowInputPath =
+          /(?:^|\/)\.dsh\/workflows\/(?:records|notes|receipts|runs|definitions)\//u.test(changedPath)
         if (!workflowStatePath) bumpWorkspaceExternalActivity(workspace)
         const approvalChange = /^openspec\/changes\/([^/]+)\/reviews\//u.exec(changedPath)?.[1]
-        if (approvalChange === undefined) {
+        if (approvalChange === undefined && (!workflowStatePath || workflowInputPath)) {
           mutationEpochs.set(workspace, (mutationEpochs.get(workspace) ?? 0) + 1)
         }
         // A portable approval publication can supply the last required current
@@ -10162,8 +10358,10 @@ export function apply(
         if (recognizeFileWrite({ name: exec.name, arguments: exec.arguments }) !== undefined) {
           invalidatePreparedReviewInputs(workspace)
           invalidateHostReviewPreparation(workspace)
+          mutationEpochs.set(workspace, (mutationEpochs.get(workspace) ?? 0) + 1)
         }
         if (!ownedCalls.has(String(exec.callId))) {
+          mutationEpochs.set(workspace, (mutationEpochs.get(workspace) ?? 0) + 1)
           bumpExternalActivity(workspace, String(session.id))
         }
         const resultBaseline = implementationBaseline.get(String(session.id))
@@ -11135,7 +11333,10 @@ export function apply(
           finalizeTimeoutObligations(disposedWorkspace, String(agent.session.id), disposedTurn)
         }
       }
-      if (disposedWorkspace !== undefined) heavyTasks.fence(disposedWorkspace)
+      if (disposedWorkspace !== undefined) {
+        cancelReviewFactWork(disposedWorkspace)
+        heavyTasks.fence(disposedWorkspace)
+      }
       const expectedGenerations = new Map(runGenerations)
       // Runs created after this event belong to the replacement agent.
       const disposalSeq = creationCounter
@@ -12365,6 +12566,7 @@ export function apply(
   const rememberSettledFacts = (workspace: string, facts: ReviewSettlementFacts): void => {
     const entry = reviewStatusSettled(workspace, facts, definitionsByWorkspace.get(workspace) ?? [])
     if (entry === undefined) return
+    bumpReviewFactChange(workspace)
     bumpReviewState(workspace)
     settledReviewsByWorkspace.set(
       workspace,
@@ -12384,6 +12586,7 @@ export function apply(
     // drops any cached copy immediately; an already published terminal ERROR
     // stays observable in the retained tail.
     if (status.state === 'discarded') {
+      bumpReviewFactChange(status.workspace)
       bumpReviewState(status.workspace)
       durableReviews.discard(status.run.id)
       const previous = settledReviewsByWorkspace.get(status.workspace) ?? []
@@ -18488,13 +18691,16 @@ export function apply(
           }
           await new Promise((resolve) => setTimeout(resolve, 10))
         }
-        let revision = preExecuteStateRevision(workspace, sessionId)
+        let revision = ''
         let storeRevision = ''
         let inputDigest: string | undefined
         let result: unknown
-        for (let attempt = 0; attempt < 3; attempt += 1) {
+        let publishable = false
+        for (let attempt = 0; attempt < 4 && !publishable; attempt += 1) {
+          if (!callStillLive()) return
           revision = preExecuteStateRevision(workspace, sessionId)
           inputDigest = protectedInputs ? await protectedInputFingerprint(workspace) : undefined
+          if (!callStillLive()) return
           if (protectedInputs && inputDigest === undefined) return
           for (let retry = 0; retry < 20; retry += 1) {
             if (!callStillLive()) return
@@ -18515,15 +18721,25 @@ export function apply(
             await new Promise((resolve) => setTimeout(resolve, 25))
           }
           if (!callStillLive()) return
-          if (preExecuteStateRevision(workspace, sessionId) !== revision) return
+          if (preExecuteStateRevision(workspace, sessionId) !== revision) continue
           storeRevision = preExecuteStoreRevision(workspace)
-          if (!protectedInputs) break
+          if (!protectedInputs) {
+            publishable = true
+            break
+          }
           const after = await protectedInputFingerprint(workspace)
-          if (after === inputDigest) break
+          if (!callStillLive()) return
+          if (
+            after === inputDigest &&
+            preExecuteStateRevision(workspace, sessionId) === revision
+          ) {
+            publishable = true
+            break
+          }
           // Another process changed protected inputs while rules were evaluated;
           // retry evaluation against the new state, never bind a stale ALLOW.
-          if (attempt === 2) return
         }
+        if (!publishable) return
         const decision =
           isRecord(result) && result.kind === 'deny'
             ? {
@@ -20912,19 +21128,25 @@ export function apply(
             tighten,
           }
     return runOwnClosePreparation(() =>
-      withReviewFacts(reviewFactsRevision, async () => {
-        await evaluateTurnCloseRulesBody(
-          payload,
-          wrappedSteer,
-          expectedGeneration,
-          expired,
-          progress,
-          deliveryFor,
-          attemptSignal,
-          () => established?.(proposal()),
-        )
-        return proposal()
-      }),
+      withReviewFacts(
+        reviewFactsRevision,
+        async () => {
+          await evaluateTurnCloseRulesBody(
+            payload,
+            wrappedSteer,
+            expectedGeneration,
+            expired,
+            progress,
+            deliveryFor,
+            attemptSignal,
+            () => established?.(proposal()),
+          )
+          return proposal()
+        },
+        (workspace) =>
+          `${persistentReviewFactsRevision(workspace)}\u0000${String(payload.agent.session.id)}\u0000${String(payload.turn)}`,
+        inFlightReviewFactsRevision,
+      ),
     )
   }
   const evaluateTurnCloseRulesBody = async (
@@ -21000,6 +21222,7 @@ export function apply(
       const turnRequestedAt = journal.time()
       const workspace = workspaceFor(services, payload.agent.session)
       if (workspace === undefined) return
+      const factSignal = reviewFactSignal(workspace)
       progress({ phase: 'preparation' })
       // The journal record that creates an observational run is queued before
       // this listener; settle it so a run created by this stop is advanced now.
@@ -21091,6 +21314,7 @@ export function apply(
         definitions,
         runs,
         stopped,
+        factSignal,
       )
       for (const [id, settled] of reclaimed) {
         const index = runs.findIndex((entry) => entry.id === id)
@@ -21952,12 +22176,13 @@ export function apply(
           if (stopped()) return
           // The close must start from the exact obligations a restart restored.
           await ensureDueLoaded(workspace)
+          if (stopped()) return
           // Heavy read-only plan/digest evaluation runs before taking the shared
           // admission lock. The lock then only guards the freshness proof, the
           // run start/reservation and the due-row mutation.
-          const closeChanges = [
-            ...(await involvedChangesOf(workspace, sessionId, payload.turn)).changes,
-          ].sort()
+          const involvedSnapshot = await involvedChangesOf(workspace, sessionId, payload.turn)
+          if (stopped()) return
+          const closeChanges = [...involvedSnapshot.changes].sort()
           progress({
             phase: 'dispatch-preparation',
             totalChanges: closeChanges.length,
@@ -21971,11 +22196,13 @@ export function apply(
               `openspec/changes/${change}/tasks.md`,
               4 * 1024 * 1024,
             ).catch(() => undefined)
+            if (stopped()) return
             if (plan === undefined) {
               const presence = await workspaceFilePresence(
                 workspace,
                 `openspec/changes/${change}/tasks.md`,
               ).catch((): WorkspacePathPresence => 'unreadable')
+              if (stopped()) return
               planStates.set(change, presence === 'absent' ? 'reopened' : 'unknown')
               continue
             }
@@ -21989,6 +22216,7 @@ export function apply(
           const activeNames = await readdir(join(workspace, 'openspec', 'changes')).catch(
             () => undefined,
           )
+          if (stopped()) return
           const active =
             activeNames === undefined
               ? undefined
@@ -22028,7 +22256,7 @@ export function apply(
                 step,
                 change,
                 reviewTimeoutMs(),
-                attemptAbortSignal,
+                factSignal,
               ).catch(() => undefined)
               if (stopped()) return
               if (settled?.verdict === 'PASS') continue
@@ -22037,7 +22265,7 @@ export function apply(
                 step,
                 change,
                 reviewTimeoutMs(),
-                attemptAbortSignal,
+                factSignal,
               ).catch(() => undefined)
               if (stopped()) return
               const conflictAt = await currentConflictAt(workspace, change).catch(() => undefined)
@@ -22054,7 +22282,7 @@ export function apply(
           const taskReviewStep = taskReview?.steps.find((entry) => entry.executor === 'review')
           const settledUnitOf =
             taskReview !== undefined && taskReviewStep !== undefined
-              ? taskUnitSettlementOf(workspace, taskReview, taskReviewStep)
+              ? taskUnitSettlementOf(workspace, taskReview, taskReviewStep, factSignal)
               : undefined
           const unitsByChange = new Map<string, ReviewUnit[] | undefined>(
             await Promise.all(
@@ -22064,7 +22292,7 @@ export function apply(
                     change,
                     settledUnitOf === undefined
                       ? undefined
-                      : await reviewUnits(workspace, change, settledUnitOf),
+                      : await reviewUnits(workspace, change, settledUnitOf, factSignal),
                   ] as const,
               ),
             ),
@@ -22522,7 +22750,7 @@ export function apply(
                   const refreshed =
                     settledUnitOf === undefined
                       ? undefined
-                      : await reviewUnits(workspace, change, settledUnitOf)
+                      : await reviewUnits(workspace, change, settledUnitOf, factSignal)
                   return (
                     refreshed?.find((entry) => entry.section?.key === sectionKey)?.missing ??
                     fallback
@@ -22951,8 +23179,10 @@ export function apply(
                 reviewStep,
                 String(current.context.name),
                 reviewTimeoutMs(),
+                factSignal,
               ).catch(() => undefined)
             : undefined
+        if (stopped()) return
         const closeLiveDigest = reviewScheduler?.digestFor(current.id)
         const closeLiveScopeDigest = reviewScheduler?.scopeDigestFor(current.id)
         const review =
@@ -22977,8 +23207,10 @@ export function apply(
                   ? undefined
                   : reviewScheduler?.scopeDigestFor(siblingUnitRunId),
                 reviewTimeoutMs(),
+                factSignal,
               )
             : undefined
+        if (stopped()) return
         // A whole-scope unit with no live review is due with no run: report it
         // with the explicit start, the same remedy the gate refusal names.
         if (
@@ -22995,6 +23227,7 @@ export function apply(
             reviewStep,
             dueChange,
             reviewTimeoutMs(),
+            factSignal,
           ).catch(() => undefined)
           if (stopped()) return
           const conflictAt =
@@ -23031,7 +23264,14 @@ export function apply(
                 openRuns: reviewOpenRuns,
                 ...(reviewStep === undefined
                   ? {}
-                  : { settledOf: taskUnitSettlementOf(workspace, definition, reviewStep) }),
+                  : {
+                      settledOf: taskUnitSettlementOf(
+                        workspace,
+                        definition,
+                        reviewStep,
+                        factSignal,
+                      ),
+                    }),
               }).then((text) =>
                 text === undefined ? undefined : { ok: false, text: `rule "task-review": ${text}` },
               )
@@ -23182,7 +23422,9 @@ export function apply(
                     settledStep,
                     name,
                     reviewTimeoutMs(),
+                    factSignal,
                   ).catch(() => undefined)
+            if (stopped()) return
             const liveCoversDigest =
               liveUnit !== undefined &&
               liveOwnsDefinition &&
@@ -23194,6 +23436,7 @@ export function apply(
               settledStep.review?.phase === 'integration'
                 ? await currentConflictAt(workspace, name).catch(() => undefined)
                 : undefined
+            if (stopped()) return
             const liveCoversConflict =
               settledStep.review?.phase !== 'integration' || liveUnit === undefined
                 ? true
@@ -23219,7 +23462,9 @@ export function apply(
               settledStep,
               name,
               reviewTimeoutMs(),
+              factSignal,
             )
+            if (stopped()) return
             if (settled === undefined) {
               // No current record: steer only a whole-scope unit this turn's
               // trigger evaluation actually skipped (autostart off), never a
@@ -23265,7 +23510,12 @@ export function apply(
           taskSettlementStep !== undefined &&
           ownedReviewStep(taskSettlement, taskSettlementStep)
         ) {
-          const settledUnitOf = taskUnitSettlementOf(workspace, taskSettlement, taskSettlementStep)
+          const settledUnitOf = taskUnitSettlementOf(
+            workspace,
+            taskSettlement,
+            taskSettlementStep,
+            factSignal,
+          )
           const rule = reviewerBinding(workspace)?.taskRule
           const currentRuns = runs.map((entry) => advanced.get(entry.id) ?? entry)
           const delivery = reviewDelivery(taskSettlement.settings.maxBlocks)
@@ -23286,7 +23536,7 @@ export function apply(
             if (!CHANGE_NAME.test(name) || archivedChanges.has(name)) continue
             // A name the listing no longer holds is retired, not refused.
             if (closeActiveNames !== undefined && !closeActiveNames.has(name)) continue
-            const evaluated = await reviewUnits(workspace, name, settledUnitOf)
+            const evaluated = await reviewUnits(workspace, name, settledUnitOf, factSignal)
             if (evaluated === undefined) {
               const cached = (dueReviewsByWorkspace.get(workspace) ?? []).filter(
                 (row) => row.change === name && row.unit === 'tasks',
@@ -23522,8 +23772,10 @@ export function apply(
     state: 'cancelled' | 'superseded' | 'failed',
   ): void => {
     if (prepared.state !== 'preparing' && prepared.state !== 'ready') return
+    const wasPreparing = prepared.state === 'preparing'
     prepared.state = state
     prepared.controller.abort()
+    if (wasPreparing && state !== 'failed') cancelReviewFactWork(prepared.workspace)
     // Superseding a preparation because of new genuine activity must not cancel
     // the stop observation's own trigger application; that application may
     // create the genuine obligations the successor close has to evaluate.
@@ -23553,12 +23805,14 @@ export function apply(
     for (const prepared of [...closePreparations.values()]) {
       if (prepared.sessionId !== sessionId || prepared.turn !== turn) continue
       retireClosePreparation(prepared, 'cancelled')
+      cancelReviewFactWork(prepared.workspace)
     }
   }
   function cancelClosePreparationsForSession(sessionId: string): void {
     for (const prepared of [...closePreparations.values()]) {
       if (prepared.sessionId !== sessionId) continue
       retireClosePreparation(prepared, 'cancelled')
+      cancelReviewFactWork(prepared.workspace)
     }
     failedRecordApplications.delete(sessionId)
   }
@@ -23566,6 +23820,7 @@ export function apply(
     for (const prepared of [...closePreparations.values()]) {
       retireClosePreparation(prepared, 'cancelled')
     }
+    cancelReviewFactWork()
   }
   let closeAttempts = 0
   const TURN_CLOSE_PREPARATION_TIMEOUT_MS = 30_000
@@ -24106,17 +24361,24 @@ export function apply(
         // Waiting for close preparation is a readiness diagnostic, not a
         // review/obligation refusal: it must not consume the shared refusal
         // budget or freeze obligations as a timeout before the real deadline.
-        deliverTurnCloseSteers(payload.agent, stopSignal, [PENDING_CLOSE_STEER], {
-          workspace,
-          sessionId,
-          turn,
-          generation,
-          kind: 'pending',
-          attempt:
-            closePreparations.get(baseKey)?.state === 'preparing'
-              ? closePreparations.get(baseKey)?.attempt
-              : undefined,
-        })
+        // While the single preparation is pending, each unresolved close keeps
+        // the turn open with the diagnostic; terminal timeout or cancellation
+        // consumes it without another pending message.
+        const activePreparation = closePreparations.get(baseKey)
+        if (
+          activePreparation?.state === 'preparing' &&
+          !isAborted(stopSignal) &&
+          !pluginDisposed
+        ) {
+          deliverTurnCloseSteers(payload.agent, stopSignal, [PENDING_CLOSE_STEER], {
+            workspace,
+            sessionId,
+            turn,
+            generation,
+            kind: 'pending',
+            attempt: activePreparation.attempt,
+          })
+        }
         return
       } catch (error) {
         publishListenerError(workspaceFor(services, payload.agent.session), error)

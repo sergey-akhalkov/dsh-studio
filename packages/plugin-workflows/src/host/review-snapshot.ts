@@ -855,11 +855,16 @@ async function discardSnapshotUnlocked(
  * directory entry covers its descendants; a trailing `/…` or `*` segment is a
  * simple glob, so a plan can name a package tree.
  */
-function ownedPathMatches(path: string, owned: readonly string[]): boolean {
+const ownedPathRegexCache = new Map<string, readonly RegExp[]>()
+function compiledOwnedPaths(owned: readonly string[]): readonly RegExp[] {
+  const key = owned.join('\u0000')
+  const cached = ownedPathRegexCache.get(key)
+  if (cached !== undefined) return cached
   const escapeRegex = (text: string): string => text.replace(/[.+^${}()|[\]\\]/gu, '\\$&')
-  return owned.some((raw) => {
+  const patterns: RegExp[] = []
+  for (const raw of owned) {
     const pattern = raw.trim().replaceAll('\\', '/').replace(/^\.\//u, '').replace(/\/+$/u, '')
-    if (pattern === '') return false
+    if (pattern === '') continue
     const regexText = pattern
       .split('/')
       .map((segment) =>
@@ -871,8 +876,17 @@ function ownedPathMatches(path: string, owned: readonly string[]): boolean {
               .join('[^/]*'),
       )
       .join('/')
-    return new RegExp(`^${regexText}(?:/.*)?$`, 'u').test(path)
-  })
+    patterns.push(new RegExp(`^${regexText}(?:/.*)?$`, 'u'))
+  }
+  if (ownedPathRegexCache.size >= 256) {
+    const oldest = ownedPathRegexCache.keys().next().value
+    if (oldest !== undefined) ownedPathRegexCache.delete(oldest)
+  }
+  ownedPathRegexCache.set(key, patterns)
+  return patterns
+}
+function ownedPathMatches(path: string, owned: readonly string[]): boolean {
+  return compiledOwnedPaths(owned).some((pattern) => pattern.test(path))
 }
 
 const indexFlagCache = new Map<string, { readonly stamp: string; readonly allowed: boolean }>()
@@ -1120,11 +1134,13 @@ async function writeIndexedInputTree(
       working.add(path)
     }
   }
+  throwIfAborted(signal)
   for (const [path, entry] of index.untrackedEntries) {
     if (!included(path)) continue
     if (entry.type === 'gitlink') return undefined
     if (entry.type !== 'missing') working.add(path)
   }
+  throwIfAborted(signal)
   for (const [path, entry] of index.dirtyEntries) {
     if (!included(path)) continue
     if (entry.type === 'gitlink') return undefined
@@ -1136,6 +1152,7 @@ async function writeIndexedInputTree(
     }
     working.add(path)
   }
+  throwIfAborted(signal)
 
   const candidates = [...new Set([...identities.keys(), ...working])]
   const existing = new Set<string>()
@@ -1145,6 +1162,10 @@ async function writeIndexedInputTree(
   const probe = async (): Promise<void> => {
     for (;;) {
       if (failure !== undefined) return
+      if (signal.aborted) {
+        failure = signal.reason ?? new Error('aborted')
+        return
+      }
       const current = cursor
       cursor += 1
       const path = candidates[current]
@@ -1170,6 +1191,7 @@ async function writeIndexedInputTree(
       () => probe(),
     ),
   )
+  throwIfAborted(signal)
   if (failure !== undefined) throw failure
   if (typeMismatch) return undefined
 
@@ -1267,6 +1289,10 @@ async function writeInputTree(
   const probe = async (): Promise<void> => {
     for (;;) {
       if (failure !== undefined) return
+      if (signal.aborted) {
+        failure = signal.reason ?? new Error('aborted')
+        return
+      }
       const index = cursor
       cursor += 1
       const path = candidates[index]
@@ -1287,6 +1313,7 @@ async function writeInputTree(
     () => probe(),
   )
   await Promise.all(probes)
+  throwIfAborted(signal)
   if (failure !== undefined) throw failure
   for (let index = 0; index < candidates.length; index += 1) {
     if (included[index] === true) paths.push(candidates[index] as string)

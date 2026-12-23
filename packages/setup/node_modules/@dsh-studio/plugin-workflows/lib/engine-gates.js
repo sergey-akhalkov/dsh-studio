@@ -237,13 +237,20 @@ async function taskReviewPass(workspace, change, taskId) {
  * `FINDINGS` or `ERROR` record keeps the unit due. Undefined when the plan is
  * unreadable.
  */
-export async function reviewUnits(workspace, change, settledOf) {
+export async function reviewUnits(workspace, change, settledOf, signal) {
+    const aborted = () => signal?.aborted === true;
+    if (aborted())
+        return undefined;
     const plan = await readPlan(workspace, change);
+    if (aborted())
+        return undefined;
     if (plan === undefined)
         return undefined;
     const checked = numberedTasks(plan).filter((task) => task.checked);
     const missing = new Set();
     for (const task of checked) {
+        if (aborted())
+            return undefined;
         if (!(await taskReviewPass(workspace, change, task.id)))
             missing.add(task.id);
     }
@@ -271,13 +278,19 @@ export async function reviewUnits(workspace, change, settledOf) {
             missing: absent,
         };
         const settled = settledOf === undefined ? undefined : await settledOf(change, unit);
+        if (aborted())
+            return undefined;
         units.push(settled === undefined ? unit : { ...unit, settled });
     }
     for (const task of checked) {
+        if (aborted())
+            return undefined;
         if (!missing.has(task.id) || sectioned.has(task.id))
             continue;
         const unit = { covered: [task], missing: [task] };
         const settled = settledOf === undefined ? undefined : await settledOf(change, unit);
+        if (aborted())
+            return undefined;
         units.push(settled === undefined ? unit : { ...unit, settled });
     }
     return units;

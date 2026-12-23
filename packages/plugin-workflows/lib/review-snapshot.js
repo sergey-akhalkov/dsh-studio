@@ -672,12 +672,18 @@ async function discardSnapshotUnlocked(cwd, name, unitKey, runGit, remove = (pat
  * directory entry covers its descendants; a trailing `/…` or `*` segment is a
  * simple glob, so a plan can name a package tree.
  */
-function ownedPathMatches(path, owned) {
+const ownedPathRegexCache = new Map();
+function compiledOwnedPaths(owned) {
+    const key = owned.join('\u0000');
+    const cached = ownedPathRegexCache.get(key);
+    if (cached !== undefined)
+        return cached;
     const escapeRegex = (text) => text.replace(/[.+^${}()|[\]\\]/gu, '\\$&');
-    return owned.some((raw) => {
+    const patterns = [];
+    for (const raw of owned) {
         const pattern = raw.trim().replaceAll('\\', '/').replace(/^\.\//u, '').replace(/\/+$/u, '');
         if (pattern === '')
-            return false;
+            continue;
         const regexText = pattern
             .split('/')
             .map((segment) => segment === '**'
@@ -687,8 +693,18 @@ function ownedPathMatches(path, owned) {
                 .map((part) => escapeRegex(part))
                 .join('[^/]*'))
             .join('/');
-        return new RegExp(`^${regexText}(?:/.*)?$`, 'u').test(path);
-    });
+        patterns.push(new RegExp(`^${regexText}(?:/.*)?$`, 'u'));
+    }
+    if (ownedPathRegexCache.size >= 256) {
+        const oldest = ownedPathRegexCache.keys().next().value;
+        if (oldest !== undefined)
+            ownedPathRegexCache.delete(oldest);
+    }
+    ownedPathRegexCache.set(key, patterns);
+    return patterns;
+}
+function ownedPathMatches(path, owned) {
+    return compiledOwnedPaths(owned).some((pattern) => pattern.test(path));
 }
 const indexFlagCache = new Map();
 const excludePathCache = new Map();
@@ -926,6 +942,7 @@ async function writeIndexedInputTree(root, relChange, runGit, signal, scratch, o
             working.add(path);
         }
     }
+    throwIfAborted(signal);
     for (const [path, entry] of index.untrackedEntries) {
         if (!included(path))
             continue;
@@ -934,6 +951,7 @@ async function writeIndexedInputTree(root, relChange, runGit, signal, scratch, o
         if (entry.type !== 'missing')
             working.add(path);
     }
+    throwIfAborted(signal);
     for (const [path, entry] of index.dirtyEntries) {
         if (!included(path))
             continue;
@@ -948,6 +966,7 @@ async function writeIndexedInputTree(root, relChange, runGit, signal, scratch, o
         }
         working.add(path);
     }
+    throwIfAborted(signal);
     const candidates = [...new Set([...identities.keys(), ...working])];
     const existing = new Set();
     let typeMismatch = false;
@@ -957,6 +976,10 @@ async function writeIndexedInputTree(root, relChange, runGit, signal, scratch, o
         for (;;) {
             if (failure !== undefined)
                 return;
+            if (signal.aborted) {
+                failure = signal.reason ?? new Error('aborted');
+                return;
+            }
             const current = cursor;
             cursor += 1;
             const path = candidates[current];
@@ -982,6 +1005,7 @@ async function writeIndexedInputTree(root, relChange, runGit, signal, scratch, o
         }
     };
     await Promise.all(Array.from({ length: Math.min(SNAPSHOT_COPY_CONCURRENCY, Math.max(1, candidates.length)) }, () => probe()));
+    throwIfAborted(signal);
     if (failure !== undefined)
         throw failure;
     if (typeMismatch)
@@ -1062,6 +1086,10 @@ async function writeInputTree(root, relChange, runGit, signal, scratch, ownedPat
         for (;;) {
             if (failure !== undefined)
                 return;
+            if (signal.aborted) {
+                failure = signal.reason ?? new Error('aborted');
+                return;
+            }
             const index = cursor;
             cursor += 1;
             const path = candidates[index];
@@ -1083,6 +1111,7 @@ async function writeInputTree(root, relChange, runGit, signal, scratch, ownedPat
     };
     const probes = Array.from({ length: Math.min(SNAPSHOT_COPY_CONCURRENCY, Math.max(1, candidates.length)) }, () => probe());
     await Promise.all(probes);
+    throwIfAborted(signal);
     if (failure !== undefined)
         throw failure;
     for (let index = 0; index < candidates.length; index += 1) {

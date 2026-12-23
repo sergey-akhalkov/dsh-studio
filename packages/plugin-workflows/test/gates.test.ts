@@ -574,14 +574,16 @@ describe('uncapped review turn close', () => {
     expect(reviewDeliveryFor(states, 'session-1', 2, 1).remaining()).toBe(1)
   })
 
-  it('tightens a pending refusal budget for a current smaller limit and never expands it again', () => {
+  it('charges only an actual refusal, tightens for a smaller current limit and never expands it', () => {
     const states = new Map<string, ReviewDeliveryState>()
     const pending = reviewDeliveryFor(states, 'session-1', 1, 3)
-    pending.spend()
+    // A readiness diagnostic reads capacity but never charges or fixes it.
+    expect(pending.remaining()).toBe(3)
+    expect(states.size).toBe(0)
     const definition = reviewDefinition()
     const run = setRunStatus(reviewRunFor(definition), 'failed', 2_000)
     const agent = new FakeAgent()
-    for (const limit of [1, 5]) {
+    for (const [index, limit] of ([1, 5] as const).entries()) {
       const outcome = evaluateTurnClose({
         run,
         definition,
@@ -596,10 +598,12 @@ describe('uncapped review turn close', () => {
         },
         delivery: reviewDeliveryFor(states, 'session-1', 1, 3),
       })
-      expect(outcome).toMatchObject({ kind: 'refuse', hold: false })
+      expect(outcome).toMatchObject({ kind: 'refuse', hold: index === 0 })
     }
-    expect(agent.messages).toEqual([])
-    // The next turn starts fresh and is not bound by the old turn's tightened cap.
+    expect(agent.messages).toHaveLength(1)
+    expect(agent.messages[0]).toContain('completion coverage is incomplete')
+    expect(reviewDeliveryFor(states, 'session-1', 1, 3).remaining()).toBe(0)
+    // The next turn starts fresh and is not bound by the old turn's spent cap.
     expect(reviewDeliveryFor(states, 'session-1', 2, 1).remaining()).toBe(1)
   })
 

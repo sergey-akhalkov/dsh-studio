@@ -11,13 +11,41 @@ import { definitionsRegistry } from '../../src/host/registry.ts'
 import { readAuthenticatedRun } from '../../src/host/runs.ts'
 import type { HandlerSpan } from '../../src/host/runtime/contracts.ts'
 import { HostHeavyTasks } from '../../src/host/runtime/integration-worker.ts'
-import { taskIdOf } from '../../src/host/tasks.ts'
+import { sectionRecordId, taskIdOf, taskSections } from '../../src/host/tasks.ts'
 
 const KEY = 'a'.repeat(64)
 const TASK_ID = taskIdOf('Task')
 const WORKER_ENTRY = new URL('../../lib/runtime/worker-entry.js', import.meta.url)
 const cleanups: Array<() => Promise<void> | void> = []
 const tempDirectories: string[] = []
+
+const reviewSnapshotFaults = vi.hoisted(() => ({
+  gate: undefined as Promise<void> | undefined,
+  onHeld: undefined as (() => void) | undefined,
+  held: false,
+  calls: 0,
+  workspace: undefined as string | undefined,
+}))
+
+vi.mock('../../src/host/review-snapshot.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/host/review-snapshot.ts')>()
+  return {
+    ...actual,
+    scopedReviewTree: (async (
+      ...args: Parameters<typeof actual.scopedReviewTree>
+    ): Promise<Awaited<ReturnType<typeof actual.scopedReviewTree>>> => {
+      const relevant = reviewSnapshotFaults.workspace === args[0]
+      if (relevant) reviewSnapshotFaults.calls += 1
+      if (relevant && reviewSnapshotFaults.gate !== undefined && !reviewSnapshotFaults.held) {
+        reviewSnapshotFaults.held = true
+        const gate = reviewSnapshotFaults.gate
+        reviewSnapshotFaults.onHeld?.()
+        await gate
+      }
+      return actual.scopedReviewTree(...args)
+    }) as typeof actual.scopedReviewTree,
+  }
+})
 
 afterEach(async () => {
   vi.restoreAllMocks()
@@ -431,4 +459,275 @@ describe('handler cutover latency', () => {
     expect(span).toMatchObject({ budgetMs: 10, exceeded: false })
     expect(span?.ownWorkMs ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(10)
   })
+
+  it('keeps close preparation bounded and reuses completed digest work after a dispatch timeout', async () => {
+    if (!existsSync(WORKER_ENTRY)) {
+      throw new Error(
+        'handler cutover latency tests need lib/runtime/worker-entry.js; run `pnpm build`',
+      )
+    }
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const plan = '# Tasks\n\n## 1. Lane\n- [x] 1.1 Task\n- [ ] 1.2 Later\n'
+    const workspace = await repository({
+      ...changeFiles(),
+      'openspec/changes/auth/tasks.md': plan,
+    })
+    await mkdir(join(workspace, '.dsh', 'workflows', 'involvement'), { recursive: true })
+    await writeFile(
+      join(workspace, '.dsh', 'workflows', 'involvement', 'session-1.json'),
+      `${JSON.stringify({ changes: ['auth'], at: 1 })}\n`,
+      'utf8',
+    )
+    const section = taskSections(plan).find((entry) => entry.title === '1. Lane')
+    if (section === undefined) throw new Error('missing test section')
+    const recordId = sectionRecordId(section.key)
+    await mkdir(join(workspace, '.dsh', 'workflows', 'records', 'task-review', 'auth', 'tasks'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(
+        workspace,
+        '.dsh',
+        'workflows',
+        'records',
+        'task-review',
+        'auth',
+        'tasks',
+        `${recordId}.json`,
+      ),
+      JSON.stringify({
+        rule: 'task-review',
+        change: 'auth',
+        phase: 'task',
+        scope: 'task',
+        taskId: recordId,
+        taskIds: [TASK_ID],
+        verdict: 'FINDINGS',
+        digest: '0'.repeat(64),
+        scopeDigest: 'f'.repeat(64),
+        findings: [
+          { severity: 'P1', class: 'missing-test', title: 'gap', evidence: 'e', fix: 'f' },
+        ],
+        target: { provider: 'spawn' },
+        time: '2026-01-01T00:00:00.000Z',
+      }),
+      'utf8',
+    )
+    const digestGate = deferred()
+    const digestStarted = deferred()
+    reviewSnapshotFaults.gate = digestGate.promise
+    reviewSnapshotFaults.onHeld = () => digestStarted.resolve()
+    reviewSnapshotFaults.held = false
+    reviewSnapshotFaults.calls = 0
+    reviewSnapshotFaults.workspace = workspace
+    const closeEvents: Array<{ readonly turn: number; readonly state: string }> = []
+    const host = fakeHost(workspace)
+    applyHost(
+      host.ctx as never,
+      { reviewAutostart: false, timeouts: { review: 1_800_000 } },
+      {
+        workerEntry: WORKER_ENTRY,
+        turnClosePrepared: (_workspace, _session, turn, state) => closeEvents.push({ turn, state }),
+      },
+    )
+    cleanups.push(() => host.dispose())
+    const realSetTimeout = globalThis.setTimeout
+    const steerTexts = (): string[] =>
+      host.steers.map((entry) =>
+        ((entry as { content?: Array<{ text?: string }> }).content ?? [])
+          .map((block) => block.text ?? '')
+          .join(''),
+      )
+    try {
+      await waitUntil(async () => {
+        const warm = await host.emit(
+          'tools/pre-execute',
+          { agent: host.agent, callId: 'warm-close', name: 'read', arguments: {} },
+          async () => ({ kind: 'continue' }),
+        )
+        return (warm as { readonly kind?: string } | undefined)?.kind === 'continue'
+      })
+      const stopOne = new AbortController()
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 1,
+          step: 1,
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'work' }] }],
+          signal: stopOne.signal,
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+      })
+      const stop = { agent: host.agent, turn: 1, signal: stopOne.signal }
+      await host.emit('agent/turn-stopping', stop)
+      expect(steerTexts().filter((text) => text.includes('being prepared'))).toHaveLength(1)
+      // Each unresolved close keeps the turn open while the same preparation
+      // remains pending; the deadline later makes the terminal outcome stick.
+      await host.emit('agent/turn-stopping', stop)
+      await host.emit('agent/turn-stopping', stop)
+      expect(host.steers).toHaveLength(3)
+      for (let attempt = 0; attempt < 200 && !reviewSnapshotFaults.calls; attempt += 1) {
+        await vi.advanceTimersByTimeAsync(10)
+        await new Promise((resolve) => realSetTimeout(resolve, 10))
+      }
+      await digestStarted.promise
+      expect(reviewSnapshotFaults.calls).toBeGreaterThanOrEqual(1)
+      await vi.advanceTimersByTimeAsync(30_500)
+      await new Promise((resolve) => realSetTimeout(resolve, 100))
+      const timeoutSteers = () =>
+        steerTexts().filter((text) => text.includes('close preparation timeout'))
+      expect(timeoutSteers()).toHaveLength(1)
+      expect(timeoutSteers()[0]).toContain('phase dispatch')
+      expect(closeEvents.filter((entry) => entry.state === 'failed')).toHaveLength(1)
+      // A synthetic retry after expiry consumes the terminal outcome without pending.
+      await host.emit('agent/turn-stopping', stop)
+      expect(host.steers).toHaveLength(4)
+      vi.useRealTimers()
+      const stopTwo = new AbortController()
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 2,
+          step: 1,
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'next' }] }],
+          signal: stopTwo.signal,
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2, signal: stopTwo.signal })
+      expect(reviewSnapshotFaults.calls).toBe(1)
+      digestGate.resolve()
+      await waitUntil(() =>
+        closeEvents.some((entry) => entry.turn === 2 && entry.state === 'ready'),
+      )
+      // The next turn joined the one in-flight heavy computation instead of repeating it.
+      expect(reviewSnapshotFaults.calls).toBe(1)
+      expect(timeoutSteers()).toHaveLength(1)
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2, signal: stopTwo.signal })
+      await waitUntil(() =>
+        closeEvents.some((entry) => entry.turn === 2 && entry.state === 'consumed'),
+      )
+      expect(timeoutSteers()).toHaveLength(1)
+    } finally {
+      reviewSnapshotFaults.workspace = undefined
+      digestGate.resolve()
+      vi.useRealTimers()
+    }
+  }, 30_000)
+
+  it('converges update_goal pre-execute after a slow protected digest and a state change', async () => {
+    if (!existsSync(WORKER_ENTRY)) {
+      throw new Error(
+        'handler cutover latency tests need lib/runtime/worker-entry.js; run `pnpm build`',
+      )
+    }
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await repository({ '.gitignore': '.dsh/\n' })
+    let digestCalls = 0
+    type HeavyRun = (
+      this: HostHeavyTasks,
+      task: string,
+      payload: unknown,
+      options?: unknown,
+    ) => Promise<unknown>
+    const originalRun = HostHeavyTasks.prototype.run as unknown as HeavyRun
+    vi.spyOn(HostHeavyTasks.prototype, 'run').mockImplementation(function (
+      this: HostHeavyTasks,
+      task: string,
+      payload: unknown,
+      options?: unknown,
+    ): Promise<unknown> {
+      if (task === 'review/worktree-digest') {
+        digestCalls += 1
+        if (digestCalls === 1) {
+          return new Promise<void>((resolve) => setTimeout(resolve, 120)).then(() =>
+            originalRun.call(this, task, payload, options),
+          )
+        }
+      }
+      return originalRun.call(this, task, payload, options)
+    } as never)
+    const host = fakeHost(workspace)
+    applyHost(host.ctx as never, { reviewAutostart: false }, { workerEntry: WORKER_ENTRY })
+    cleanups.push(() => host.dispose())
+    try {
+      await waitUntil(async () => {
+        const warm = await host.emit(
+          'tools/pre-execute',
+          { agent: host.agent, callId: 'warm-goal', name: 'read', arguments: {} },
+          async () => ({ kind: 'continue' }),
+        )
+        return (warm as { readonly kind?: string } | undefined)?.kind === 'continue'
+      })
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 1,
+          step: 1,
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'finish' }] }],
+          signal: new AbortController().signal,
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      let allowed = false
+      let attempts = 0
+      for (; attempts < 300 && !allowed; attempts += 1) {
+        const callId = `goal-retry-${String(attempts)}`
+        let nextCalled = false
+        const result = await host.emit(
+          'tools/pre-execute',
+          {
+            agent: host.agent,
+            callId,
+            name: 'update_goal',
+            arguments: { action: 'complete' },
+            signal: new AbortController().signal,
+          },
+          async () => {
+            nextCalled = true
+            return { kind: 'continue' }
+          },
+        )
+        if (
+          nextCalled ||
+          (typeof result === 'object' &&
+            result !== null &&
+            (result as { readonly kind?: unknown }).kind === 'continue')
+        ) {
+          allowed = true
+          break
+        }
+        const reason =
+          typeof result === 'object' &&
+          result !== null &&
+          typeof (result as { readonly reason?: unknown }).reason === 'string'
+            ? (result as { readonly reason: string }).reason
+            : 'workflows state is being prepared; retry the call'
+        await host.emit(
+          'tools/result',
+          { agent: host.agent, callId, name: 'update_goal', arguments: { action: 'complete' } },
+          { isError: true, error: { message: reason }, content: [{ type: 'text', text: reason }] },
+        )
+        if (attempts === 0) {
+          await host.emit(
+            'tools/result',
+            { agent: host.agent, callId: 'other-read', name: 'read', arguments: {} },
+            { isError: false, content: [{ type: 'text', text: 'ok' }] },
+          )
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      expect(allowed).toBe(true)
+      expect(attempts).toBeLessThan(400)
+      expect(digestCalls).toBeGreaterThanOrEqual(1)
+    } finally {
+      host.dispose()
+    }
+  }, 20_000)
 })

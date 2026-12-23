@@ -351,12 +351,17 @@ export async function reviewUnits(
   workspace: string,
   change: string,
   settledOf?: ReviewUnitSettlementResolver,
+  signal?: AbortSignal,
 ): Promise<ReviewUnit[] | undefined> {
+  const aborted = (): boolean => signal?.aborted === true
+  if (aborted()) return undefined
   const plan = await readPlan(workspace, change)
+  if (aborted()) return undefined
   if (plan === undefined) return undefined
   const checked = numberedTasks(plan).filter((task) => task.checked)
   const missing = new Set<string>()
   for (const task of checked) {
+    if (aborted()) return undefined
     if (!(await taskReviewPass(workspace, change, task.id))) missing.add(task.id)
   }
   const units: ReviewUnit[] = []
@@ -379,12 +384,15 @@ export async function reviewUnits(
       missing: absent,
     }
     const settled = settledOf === undefined ? undefined : await settledOf(change, unit)
+    if (aborted()) return undefined
     units.push(settled === undefined ? unit : { ...unit, settled })
   }
   for (const task of checked) {
+    if (aborted()) return undefined
     if (!missing.has(task.id) || sectioned.has(task.id)) continue
     const unit: ReviewUnit = { covered: [task], missing: [task] }
     const settled = settledOf === undefined ? undefined : await settledOf(change, unit)
+    if (aborted()) return undefined
     units.push(settled === undefined ? unit : { ...unit, settled })
   }
   return units
