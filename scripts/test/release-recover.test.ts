@@ -937,6 +937,172 @@ describe('verified release recovery', () => {
     expect(result.code).toBe(0)
     expect(result.outputs).toMatchObject({ closeout_issues: '7', closeout_completed: 'false' })
   })
+  it('confirms closeout from an earlier recovery after the failed push boundary when a later recovery skipped closeout', () => {
+    const result = check({
+      sha: SHA,
+      stage: 'close-issues',
+      command: recoveryCloseoutFixture(
+        [
+          {
+            id: 12,
+            status: 'completed',
+            conclusion: 'success',
+            html_url: 'https://github.com/owner/repo/actions/runs/12',
+            display_title: `release recovery ${SHA} close-issues`,
+            event: 'workflow_dispatch',
+            name: 'release',
+            head_sha: PARENT,
+            run_attempt: 1,
+          },
+          {
+            id: 11,
+            status: 'completed',
+            conclusion: 'success',
+            html_url: 'https://github.com/owner/repo/actions/runs/11',
+            display_title: `release recovery ${SHA} close-issues`,
+            event: 'workflow_dispatch',
+            name: 'release',
+            head_sha: PARENT,
+            run_attempt: 1,
+          },
+        ],
+        {
+          runs: [
+            {
+              databaseId: 10,
+              status: 'completed',
+              conclusion: 'failure',
+              headSha: SHA,
+              event: 'push',
+              displayTitle: 'release',
+              name: 'release',
+            },
+          ],
+          jobs: {
+            '10:1': [{ name: 'close-issues', status: 'completed', conclusion: 'failure' }],
+            '11:1': [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+            '12:1': [{ name: 'close-issues', status: 'completed', conclusion: 'skipped' }],
+          },
+        },
+      ),
+    })
+    expect(result.code).toBe(0)
+    expect(result.outputs).toMatchObject({ closeout_issues: '', closeout_completed: 'true' })
+    expect(result.reason).toMatch(/already completed/u)
+  })
+
+  it('confirms closeout from an earlier recovery past the push boundary even when a newer recovery job is unreadable', () => {
+    const result = check({
+      sha: SHA,
+      stage: 'close-issues',
+      command: recoveryCloseoutFixture(
+        [
+          {
+            id: 12,
+            status: 'completed',
+            conclusion: 'success',
+            html_url: 'https://github.com/owner/repo/actions/runs/12',
+            display_title: `release recovery ${SHA} close-issues`,
+            event: 'workflow_dispatch',
+            name: 'release',
+            head_sha: PARENT,
+            run_attempt: 1,
+          },
+          {
+            id: 11,
+            status: 'completed',
+            conclusion: 'success',
+            html_url: 'https://github.com/owner/repo/actions/runs/11',
+            display_title: `release recovery ${SHA} close-issues`,
+            event: 'workflow_dispatch',
+            name: 'release',
+            head_sha: PARENT,
+            run_attempt: 1,
+          },
+        ],
+        {
+          runs: [
+            {
+              databaseId: 10,
+              status: 'completed',
+              conclusion: 'failure',
+              headSha: SHA,
+              event: 'push',
+              displayTitle: 'release',
+              name: 'release',
+            },
+          ],
+          jobs: {
+            '10:1': [{ name: 'close-issues', status: 'completed', conclusion: 'failure' }],
+            '11:1': [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+          },
+          jobErrors: {
+            '12:1': { status: 1, stdout: '', stderr: 'HTTP 503: job list unavailable' },
+          },
+        },
+      ),
+    })
+    expect(result.code).toBe(0)
+    expect(result.outputs).toMatchObject({ closeout_issues: '', closeout_completed: 'true' })
+    expect(result.reason).toMatch(/already completed/u)
+  })
+
+  it('fails closed when a newer recovery after the push boundary skipped closeout and an older one is unreadable', () => {
+    const result = check({
+      sha: SHA,
+      stage: 'close-issues',
+      command: recoveryCloseoutFixture(
+        [
+          {
+            id: 12,
+            status: 'completed',
+            conclusion: 'success',
+            html_url: 'https://github.com/owner/repo/actions/runs/12',
+            display_title: `release recovery ${SHA} close-issues`,
+            event: 'workflow_dispatch',
+            name: 'release',
+            head_sha: PARENT,
+            run_attempt: 1,
+          },
+          {
+            id: 11,
+            status: 'completed',
+            conclusion: 'success',
+            html_url: 'https://github.com/owner/repo/actions/runs/11',
+            display_title: `release recovery ${SHA} close-issues`,
+            event: 'workflow_dispatch',
+            name: 'release',
+            head_sha: PARENT,
+            run_attempt: 1,
+          },
+        ],
+        {
+          runs: [
+            {
+              databaseId: 10,
+              status: 'completed',
+              conclusion: 'failure',
+              headSha: SHA,
+              event: 'push',
+              displayTitle: 'release',
+              name: 'release',
+            },
+          ],
+          jobs: {
+            '10:1': [{ name: 'close-issues', status: 'completed', conclusion: 'failure' }],
+            '12:1': [{ name: 'close-issues', status: 'completed', conclusion: 'skipped' }],
+          },
+          jobErrors: {
+            '11:1': { status: 1, stdout: '', stderr: 'HTTP 503: job list unavailable' },
+          },
+        },
+      ),
+    })
+    expect(result.code).toBe(1)
+    expect(result.outputs).toEqual({})
+    expect(result.errors.join(' ')).toMatch(/closeout completion .* could not be confirmed/u)
+  })
+
   it('confirms closeout from a successful recovery when the push run vanished', () => {
     const result = check({
       sha: SHA,

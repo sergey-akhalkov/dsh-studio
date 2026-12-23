@@ -121,8 +121,10 @@ interface RecoveryCloseoutInput {
   readonly recoveryTotalCount?: number
   readonly recoveryPageError?: { readonly page: number; readonly result: CommandResult }
   readonly pushRun?: boolean
+  readonly pushId?: number
   readonly pushAttempt?: number
   readonly pushConclusion?: string
+  readonly jobOutcomes?: Readonly<Record<string, string>>
   readonly jobErrors?: Readonly<Record<string, CommandResult>>
 }
 
@@ -173,7 +175,7 @@ function recoveryCloseoutCommand(input: RecoveryCloseoutInput): {
         return ok(
           JSON.stringify([
             {
-              databaseId: 5,
+              databaseId: input.pushId ?? 5,
               attempt: input.pushAttempt ?? 1,
               status: 'completed',
               conclusion: input.pushConclusion ?? 'failure',
@@ -209,18 +211,21 @@ function recoveryCloseoutCommand(input: RecoveryCloseoutInput): {
       const key = `${args[2] ?? ''}:${attempt}`
       const jobError = input.jobErrors?.[key]
       if (jobError !== undefined) return jobError
+      const outcome = input.jobOutcomes?.[key]
       const jobs =
-        key === '5:1'
-          ? [{ name: 'close-issues', status: 'completed', conclusion: 'failure' }]
-          : key === '5:2'
-            ? [{ name: 'close-issues', status: 'completed', conclusion: 'skipped' }]
-            : [
-                {
-                  name: 'close-issues',
-                  status: 'completed',
-                  conclusion: input.recoveryConclusion ?? 'success',
-                },
-              ]
+        outcome !== undefined
+          ? [{ name: 'close-issues', status: 'completed', conclusion: outcome }]
+          : key === '5:1'
+            ? [{ name: 'close-issues', status: 'completed', conclusion: 'failure' }]
+            : key === '5:2'
+              ? [{ name: 'close-issues', status: 'completed', conclusion: 'skipped' }]
+              : [
+                  {
+                    name: 'close-issues',
+                    status: 'completed',
+                    conclusion: input.recoveryConclusion ?? 'success',
+                  },
+                ]
       return ok(JSON.stringify({ jobs }))
     }
     if (name === 'gh' && args[0] === 'issue' && args[1] === 'view') {
@@ -1282,6 +1287,45 @@ describe('close-issues apply', () => {
     expect(calls.some((call) => call[1] === 'issue')).toBe(false)
     expect(lines).toEqual(['v2.0.0: skipped, closeout already completed'])
   })
+  it('skips a reopened issue when a recovery after the failed push boundary confirmed closeout and a later recovery skipped it', () => {
+    const issue = reopenedIssue()
+    const { command, calls } = recoveryCloseoutCommand({
+      stage: 'close-issues',
+      issue,
+      pushId: 10,
+      recoveryRuns: [
+        {
+          id: 12,
+          status: 'completed',
+          conclusion: 'success',
+          html_url: 'https://github.com/o/r/actions/runs/12',
+          display_title: `release recovery ${SHA} close-issues`,
+          event: 'workflow_dispatch',
+          head_sha: SHA,
+          name: 'release',
+          run_attempt: 1,
+        },
+        {
+          id: 11,
+          status: 'completed',
+          conclusion: 'success',
+          html_url: 'https://github.com/o/r/actions/runs/11',
+          display_title: `release recovery ${SHA} close-issues`,
+          event: 'workflow_dispatch',
+          head_sha: SHA,
+          name: 'release',
+          run_attempt: 1,
+        },
+      ],
+      jobOutcomes: { '10:1': 'failure', '11:1': 'success', '12:1': 'skipped' },
+    })
+    const lines: string[] = []
+    applyPlan(reopeningPlan(), 'v2.0.0', command, (line) => lines.push(line))
+    expect(issue.state).toBe('OPEN')
+    expect(calls.some((call) => call[1] === 'issue')).toBe(false)
+    expect(lines).toEqual(['v2.0.0: skipped, closeout already completed'])
+  })
+
   it('refuses a --to after the release tag without commenting or closing issues', async () => {
     const root = await gitRepo()
     await commitArchive(root, '2026-11-01-old', '# Proposal\n')
