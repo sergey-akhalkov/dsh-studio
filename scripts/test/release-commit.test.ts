@@ -378,6 +378,8 @@ describe('release commit message parsing', () => {
       '1.\nFixed CSV export.',
       'Fixed CSV export.\r## Unexpected',
       ' \tFixed CSV export.',
+      'Windows. Word. pnpm.',
+      'Исправлен экспорт CSV в Microsoft Excel Online.',
     ]) {
       const notes = NOTES.replace('A patch release.', summary)
       expect(
@@ -399,6 +401,10 @@ describe('release commit message parsing', () => {
     }
     for (const summary of [
       'Fixed export.',
+      'Fixed export for «КонсультантПлюс».',
+      'CSV Export works.',
+      'Windows (CSV export).',
+      'CSV export (Windows).',
       'Fixed CSV export in Microsoft Excel Online.',
       'Updated Microsoft Excel export handling.',
       'Windows Server update fixes export.',
