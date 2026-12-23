@@ -675,6 +675,25 @@ async function readRevisionFile(
   return shown.stdout
 }
 
+/** The manifest version a release tag carries, or undefined when the tag cannot prove it. */
+async function tagManifestVersion(
+  git: CommandRunner,
+  tag: string,
+  path: string,
+  options: { readonly cwd: string; readonly signal?: AbortSignal },
+): Promise<string | undefined> {
+  const shown = await git.run('git', ['show', `${tag}:${path}`], options)
+  if (shown.exitCode !== 0) return undefined
+  try {
+    const parsed: unknown = JSON.parse(shown.stdout)
+    if (!isRecord(parsed) || typeof parsed.version !== 'string') return undefined
+    const version = parsed.version.trim()
+    return version === '' ? undefined : version
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * The release plan for the pinned `origin/main` head.
  *
@@ -801,16 +820,29 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
   }
   state.baseline = baseline
 
-  const tagVersion = manifestVersion(
-    await readRevisionFile(input.git, baseline.tag, 'package.json', options),
-    `${baseline.tag} package.json`,
-  )
-  if (tagVersion !== baseline.version) {
-    return finishPlan(state, {
-      decision: 'blocked',
-      classification: 'maintenance',
-      reason: `the release tag ${baseline.tag} points at package version ${tagVersion}; reconcile the published release before preparing another`,
-    })
+  for (const [path, label] of [
+    ['package.json', 'package'],
+    ['packages/setup/package.json', 'setup package'],
+  ] as const) {
+    const version = await tagManifestVersion(input.git, baseline.tag, path, options)
+    if (version === undefined) {
+      const reason = `the release tag ${baseline.tag} carries no readable ${path}; reconcile the published release before preparing another`
+      return finishPlan(state, {
+        decision: 'blocked',
+        classification: 'maintenance',
+        reason,
+        blockers: [reason],
+      })
+    }
+    if (version !== baseline.version) {
+      const reason = `the release tag ${baseline.tag} points at ${label} version ${version}; reconcile the published release before preparing another`
+      return finishPlan(state, {
+        decision: 'blocked',
+        classification: 'maintenance',
+        reason,
+        blockers: [reason],
+      })
+    }
   }
   const headVersion = manifestVersion(
     await readRevisionFile(input.git, head, 'package.json', options),
