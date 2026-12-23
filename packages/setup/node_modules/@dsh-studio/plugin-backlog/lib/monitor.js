@@ -298,6 +298,21 @@ function conflictEscalated(monitor, conflict) {
     // A legacy record may carry only the shared timestamp; check and stall notices never write it.
     return monitor?.escalatedAt !== undefined;
 }
+/**
+ * Bind a legacy single-timestamp escalation to the conflict pair it belonged
+ * to before a newer pair replaces it. Generic check/stall notices carry
+ * checkNotificationAt and are never treated as conflict escalations.
+ */
+function bindLegacyConflictEscalation(record, conflict) {
+    if (record === undefined ||
+        conflict === undefined ||
+        record.conflictEscalation !== undefined ||
+        record.escalatedAt === undefined ||
+        record.checkNotificationAt !== undefined) {
+        return undefined;
+    }
+    return { ...record, escalatedAt: undefined, conflictEscalation: conflict };
+}
 /** Whether the local change branch carries a committed, merged, conflict-free resolution. */
 async function conflictResolutionOf(git, workspace, conflict, signal) {
     const options = { cwd: workspace, ...(signal === undefined ? {} : { signal }) };
@@ -2007,7 +2022,7 @@ export function buildMonitorTool(deps) {
                     // Count one distinct completed failed check-attempt per head; repeated
                     // polls of the same attempt and multiple jobs of one attempt are one.
                     for (const entry of entries) {
-                        const state = entry.monitor ?? {};
+                        let state = entry.monitor ?? {};
                         if (foreignPullRequest(entry, {
                             identity: {
                                 ownerLogin: identity.ownerLogin,
@@ -2020,14 +2035,19 @@ export function buildMonitorTool(deps) {
                         }) !== undefined) {
                             continue;
                         }
+                        const legacyConflict = state.conflictEscalation === undefined &&
+                            state.escalatedAt !== undefined &&
+                            state.checkNotificationAt === undefined &&
+                            entry.integrationStatus?.state === 'review-required'
+                            ? entry.integrationStatus.conflictAt
+                            : undefined;
+                        const legacyMigration = bindLegacyConflictEscalation(state, legacyConflict);
+                        if (legacyMigration !== undefined) {
+                            state = legacyMigration;
+                            await writeMonitorRecord(root, entry.pullRequest.number, state);
+                        }
                         if (monitorChecksGreen(entry.checks)) {
                             const implementation = pullRequestKind(entry.pullRequest.headRefName)?.kind === 'implementation';
-                            const legacyConflict = state.conflictEscalation === undefined &&
-                                state.escalatedAt !== undefined &&
-                                state.checkNotificationAt === undefined &&
-                                entry.integrationStatus?.state === 'review-required'
-                                ? entry.integrationStatus.conflictAt
-                                : undefined;
                             const keepLegacyEscalation = state.escalatedAt !== undefined &&
                                 state.conflictEscalation === undefined &&
                                 legacyConflict === undefined &&
@@ -2780,7 +2800,7 @@ export function buildMonitorTool(deps) {
                     ok: false,
                     reason: `the monitor plans "${live.decision.action}" for #${String(number)} (${live.decision.reasons.join('; ')}); nothing was ${attempt}`,
                 });
-                const records = live.entry.monitor;
+                let records = live.entry.monitor;
                 if (action === 'present') {
                     if (live.decision.action !== 'present')
                         return refusal('presented');
@@ -3683,6 +3703,13 @@ export function buildMonitorTool(deps) {
                                 ok: false,
                                 reason: 'the workflows merge gate service is unavailable or incompatible; no base update was attempted',
                             };
+                        }
+                        if (live.entry.integrationStatus?.state === 'review-required') {
+                            const migrated = bindLegacyConflictEscalation(records, live.entry.integrationStatus.conflictAt);
+                            if (migrated !== undefined) {
+                                await writeMonitorRecord(root, number, migrated);
+                                records = migrated;
+                            }
                         }
                         let updated;
                         try {
