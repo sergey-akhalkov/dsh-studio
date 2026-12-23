@@ -15023,6 +15023,36 @@ export function apply(
    * partial overlap. A just-resumed run this host owns counts as covering before
    * its reviewer starts, so two racing starts share the one persisted run.
    */
+  class ReviewInputsMovedError extends Error {}
+  /** The live candidates the coverage decision may consider for one prepared history. */
+  const liveReviewCandidates = (input: {
+    readonly workspace: string
+    readonly definition: Definition
+    readonly change: string
+    readonly reviewKey: string
+    readonly session: string
+    readonly runs: readonly WorkflowRun[]
+  }): WorkflowRun[] => {
+    const resumedHere = resumedReviewUnits.get(
+      `${input.workspace}\u0000${input.definition.id}\u0000${input.reviewKey}`,
+    )
+    return input.runs.filter(
+      (run) =>
+        run.definition.id === input.definition.id &&
+        run.context.name === input.change &&
+        (run.status === 'running' || run.status === 'blocked') &&
+        reviewStepPending(run, input.definition) &&
+        (reviewLive(run) ||
+          reviewStarting.has(run.id) ||
+          reviewStepReserved(run, input.definition) ||
+          (resumedHere === run.id && run.session === input.session)),
+    )
+  }
+  const sameConflictIdentity = (
+    left: MergeConflictIdentity | undefined,
+    right: MergeConflictIdentity | undefined,
+  ): boolean =>
+    left?.baseHead === right?.baseHead && left?.branchHead === right?.branchHead
   const liveReviewCoverage = async (input: {
     readonly workspace: string
     readonly auth: HostAuth
@@ -15043,21 +15073,7 @@ export function apply(
       readonly conflictAt: MergeConflictIdentity | undefined
     }
   }): Promise<{ complete?: WorkflowRun; partial?: WorkflowRun }> => {
-    const resumedHere = resumedReviewUnits.get(
-      `${input.workspace}\u0000${input.definition.id}\u0000${input.reviewKey}`,
-    )
-    const runs = input.runs
-    const live = runs.filter(
-      (run) =>
-        run.definition.id === input.definition.id &&
-        run.context.name === input.change &&
-        (run.status === 'running' || run.status === 'blocked') &&
-        reviewStepPending(run, input.definition) &&
-        (reviewLive(run) ||
-          reviewStarting.has(run.id) ||
-          reviewStepReserved(run, input.definition) ||
-          (resumedHere === run.id && run.session === input.session)),
-    )
+    const live = liveReviewCandidates(input)
     const sameUnit = (run: WorkflowRun): boolean =>
       reviewKeyOfContext(input.step, run.context) === input.reviewKey
     if (input.step.review?.scope !== 'task') {
@@ -15280,6 +15296,18 @@ export function apply(
     if (input.deferred !== undefined) return { kind: 'deferred', reason: input.deferred }
     if (timeoutOutcomeBlocks(input.workspace, input.dedupeKey)) return { kind: 'skipped' }
     const requestedAt = input.requestedAt ?? journal.time()
+    const startDeadline = requestedAt + reviewTimeoutMs()
+    const expiredBeforeStart = (): boolean => journal.time() >= startDeadline
+    const deadlineResult = (): ReviewStartResult =>
+      input.explicit
+        ? {
+            kind: 'refused',
+            reason: 'the review start deadline expired while its inputs were being prepared; retry the start',
+          }
+        : { kind: 'skipped' }
+    /** Inputs that bind readiness and digests, without run lifecycle writes. */
+    const reviewedInputsRevision = (): string =>
+      `${String(mutationEpochs.get(input.workspace) ?? 0)}:${String(workspaceExternalActivityEpochs.get(workspaceStoreKey(input.workspace)) ?? 0)}:${String(definitionsRegistry.revision)}`
     // The shipped setup disables automatic review starts: a change event or a
     // turn close leaves the unit due and the close gate names the explicit start.
     // Admission follows the executor the run activates first, so a workflow that
@@ -15311,20 +15339,75 @@ export function apply(
     if (!reviewAdmissionAllows(activated, admittedExplicit, config.reviewAutostart)) {
       return { kind: 'skipped' }
     }
-    if (
+    const earlyChange =
+      typeof input.context.name === 'string' && CHANGE_NAME.test(input.context.name)
+        ? input.context.name
+        : undefined
+    const integrationReview =
       input.definition.id === 'integration-review' &&
       input.step?.executor === 'review' &&
       input.step.review?.phase === 'integration' &&
-      typeof input.context.name === 'string' &&
-      CHANGE_NAME.test(input.context.name)
-    ) {
-      const readiness = await prepareOutside(() =>
-        integrationReadinessOf(input.workspace, input.context.name as string, undefined, input.signal),
-      )
-      if (!readiness.ready) {
+      earlyChange !== undefined
+    const conflictReview = input.step?.review?.phase === 'integration' && earlyChange !== undefined
+    let preparedConflictAt: MergeConflictIdentity | undefined
+    let checkedIntegrationRevision: string | undefined
+    let checkedIntegrationPlan: string | undefined
+    let preparedWholeFacts:
+      | {
+          readonly digest: string | undefined
+          readonly conflictAt: MergeConflictIdentity | undefined
+          readonly revision: string
+          readonly planVersion: string | undefined
+        }
+      | undefined
+    if (integrationReview || conflictReview) {
+      const targetChange = earlyChange as string
+      const integrationPlanPath = join(input.workspace, 'openspec', 'changes', targetChange, 'tasks.md')
+      const prepared = await prepareOutside(async () => {
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          if (stoppedNow()) throw new AdmissionLostError()
+          if (expiredBeforeStart()) throw new ReviewInputsMovedError()
+          const conflictBefore = await currentConflictAt(input.workspace, targetChange).catch(
+            () => undefined,
+          )
+          const revisionBefore = reviewedInputsRevision()
+          const planBefore = await planVersionOf(integrationPlanPath)
+          const readiness = integrationReview
+            ? await integrationReadinessOfUncached(
+                input.workspace,
+                targetChange,
+                undefined,
+                input.signal,
+              )
+            : undefined
+          const conflictAfter = await currentConflictAt(input.workspace, targetChange).catch(
+            () => undefined,
+          )
+          const revisionAfter = reviewedInputsRevision()
+          const planAfter = await planVersionOf(integrationPlanPath)
+          if (
+            !sameConflictIdentity(conflictBefore, conflictAfter) ||
+            revisionBefore !== revisionAfter ||
+            planBefore !== planAfter
+          ) {
+            continue
+          }
+          return {
+            readiness,
+            conflictAt: conflictAfter,
+            revision: revisionAfter,
+            planVersion: planAfter,
+          }
+        }
+        throw new ReviewInputsMovedError()
+      })
+      preparedConflictAt = prepared.conflictAt
+      checkedIntegrationRevision = prepared.revision
+      checkedIntegrationPlan = prepared.planVersion
+      if (integrationReview && prepared.readiness !== undefined && !prepared.readiness.ready) {
         return {
           kind: 'refused',
-          reason: `integration review for "${input.context.name}" is not ready: ${readiness.detail}; ${readiness.remedy}`,
+          reason: `integration review for "${targetChange}" is not ready: ${prepared.readiness.detail}; ${prepared.readiness.remedy}`,
         }
       }
     }
@@ -15542,7 +15625,32 @@ export function apply(
         }
       })
     }
-    let preparedConflictAt: MergeConflictIdentity | undefined
+    const change = input.context.name
+    const step = input.step
+    const enforceConflict = step?.review?.phase === 'integration'
+    const preparedReviewKey =
+      step !== undefined &&
+      step.review !== undefined &&
+      typeof change === 'string' &&
+      change !== ''
+        ? reviewKeyOfContext(step, input.context)
+        : undefined
+    const reviewPlanPath =
+      step !== undefined &&
+      step.review !== undefined &&
+      typeof change === 'string' &&
+      CHANGE_NAME.test(change)
+        ? join(input.workspace, 'openspec', 'changes', change, 'tasks.md')
+        : undefined
+    const withCheckedConflict = (
+      context: Readonly<Record<string, unknown>>,
+    ): Readonly<Record<string, unknown>> => {
+      if (enforceConflict !== true) return context
+      const { resolutionConflict: _previous, ...rest } = context
+      return preparedConflictAt === undefined
+        ? rest
+        : { ...rest, resolutionConflict: { ...preparedConflictAt } }
+    }
     const createFresh = async (
       context: Readonly<Record<string, unknown>>,
     ): Promise<ReviewStartResult> => {
@@ -15550,13 +15658,74 @@ export function apply(
       // The owner's rule: a verdict that still binds the current reviewed digest
       // is final for an automatic start; only a changed digest makes the unit due.
       if (await settledAtCurrentDigest(context)) return { kind: 'skipped' }
+      if (stoppedNow()) return { kind: 'stopped' }
+      const finalStep = input.step
+      if (
+        finalStep !== undefined &&
+        finalStep.review !== undefined &&
+        typeof change === 'string' &&
+        change !== '' &&
+        preparedReviewKey !== undefined
+      ) {
+        const finalKey = reviewKeyOfContext(finalStep, context) ?? preparedReviewKey
+        if (finalStep.review.scope !== 'task') {
+          const candidates = liveReviewCandidates({
+            workspace: input.workspace,
+            definition: input.definition,
+            change,
+            reviewKey: finalKey,
+            session: input.sessionId,
+            runs,
+          })
+          if (candidates.length > 0) {
+            const currentPlan =
+              reviewPlanPath === undefined ? undefined : await planVersionOf(reviewPlanPath)
+            if (
+              preparedWholeFacts === undefined ||
+              preparedWholeFacts.revision !== reviewedInputsRevision() ||
+              preparedWholeFacts.planVersion !== currentPlan
+            ) {
+              preparedWholeFacts = await prepareWholeFacts()
+              if (
+                checkedIntegrationRevision !== undefined &&
+                (preparedWholeFacts.revision !== checkedIntegrationRevision ||
+                  preparedWholeFacts.planVersion !== checkedIntegrationPlan)
+              ) {
+                throw new ReviewInputsMovedError()
+              }
+            }
+          }
+        }
+        await ensureCheckedFactsCurrent()
+        if (stoppedNow()) return { kind: 'stopped' }
+        const finalCoverage = await liveReviewCoverage({
+          workspace: input.workspace,
+          auth: input.auth,
+          definition: input.definition,
+          step: finalStep,
+          change,
+          reviewKey: finalKey,
+          ids: coveredIdsOf(context),
+          section: context.section !== undefined,
+          session: input.sessionId,
+          runs,
+          ...(finalStep.review.scope !== 'task' && preparedWholeFacts !== undefined
+            ? { wholeFacts: preparedWholeFacts }
+            : {}),
+        })
+        if (stoppedNow()) return { kind: 'stopped' }
+        if (finalCoverage.complete !== undefined) return { kind: 'live', run: finalCoverage.complete }
+        if (finalCoverage.partial !== undefined) {
+          return {
+            kind: 'refused',
+            reason: overlapRefusal(finalCoverage.partial, context.section !== undefined),
+          }
+        }
+      }
+      if (stoppedNow()) return { kind: 'stopped' }
+      if (expiredBeforeStart()) return deadlineResult()
       try {
-        const run = await input.create(
-          preparedConflictAt === undefined
-            ? context
-            : { ...context, resolutionConflict: { ...preparedConflictAt } },
-          stoppedNow,
-        )
+        const run = await input.create(withCheckedConflict(context), stoppedNow)
         if (stoppedNow()) {
           // The create's own write can win the race with the stop: withdraw it
           // so the durable state matches the returned `stopped`.
@@ -15578,19 +15747,46 @@ export function apply(
         return { kind: 'failed', reason: boundedError(error) }
       }
     }
-    const change = input.context.name
     if (
-      input.step === undefined ||
-      input.step.review === undefined ||
+      step === undefined ||
+      step.review === undefined ||
       typeof change !== 'string' ||
-      change === ''
+      change === '' ||
+      preparedReviewKey === undefined
     ) {
       return createFresh(input.context)
     }
-    const step = input.step
-    const reviewKey = reviewKeyOfContext(step, input.context)
-    if (reviewKey === undefined) return createFresh(input.context)
-    const enforceConflict = step.review?.phase === 'integration'
+    const reviewKey = preparedReviewKey
+    const prepareWholeFacts = async (): Promise<{
+      readonly digest: string | undefined
+      readonly conflictAt: MergeConflictIdentity | undefined
+      readonly revision: string
+      readonly planVersion: string | undefined
+    }> => {
+      return await prepareOutside(async () => {
+        if (stoppedNow()) throw new AdmissionLostError()
+        const revisionBefore = reviewedInputsRevision()
+        const planBefore = reviewPlanPath === undefined ? undefined : await planVersionOf(reviewPlanPath)
+        const digest = await currentWholeScopeDigest(
+          input.workspace,
+          step,
+          change,
+          reviewTimeoutMs(),
+          input.signal,
+        ).catch(() => undefined)
+        const revisionAfter = reviewedInputsRevision()
+        const planAfter = reviewPlanPath === undefined ? undefined : await planVersionOf(reviewPlanPath)
+        if (revisionBefore !== revisionAfter || planBefore !== planAfter) {
+          throw new ReviewInputsMovedError()
+        }
+        return {
+          digest,
+          conflictAt: enforceConflict === true ? preparedConflictAt : undefined,
+          revision: revisionAfter,
+          planVersion: planAfter,
+        }
+      })
+    }
     const prepareSelection = async (
       selection: Readonly<Record<string, unknown>>,
       explicit: boolean,
@@ -15644,26 +15840,62 @@ export function apply(
       if (step.review?.scope === 'task') {
         return await liveReviewCoverage({ ...coverageInput, runs })
       }
-      const wholeFacts = await prepareOutside(async () => ({
-        digest: await currentWholeScopeDigest(
-          input.workspace,
-          step,
-          change,
-          reviewTimeoutMs(),
-          input.signal,
-        ).catch(() => undefined),
-        conflictAt: enforceConflict
-          ? await currentConflictAt(input.workspace, change).catch(() => undefined)
-          : undefined,
-      }))
+      const candidates = liveReviewCandidates({
+        workspace: input.workspace,
+        definition: input.definition,
+        change,
+        reviewKey: coverageInput.reviewKey,
+        session: input.sessionId,
+        runs,
+      })
+      if (candidates.length === 0) return {}
+      let wholeFacts = preparedWholeFacts
+      const currentPlan = reviewPlanPath === undefined ? undefined : await planVersionOf(reviewPlanPath)
+      if (
+        wholeFacts === undefined ||
+        wholeFacts.revision !== reviewedInputsRevision() ||
+        wholeFacts.planVersion !== currentPlan
+      ) {
+        wholeFacts = await prepareWholeFacts()
+        if (
+          checkedIntegrationRevision !== undefined &&
+          (wholeFacts.revision !== checkedIntegrationRevision ||
+            wholeFacts.planVersion !== checkedIntegrationPlan)
+        ) {
+          throw new ReviewInputsMovedError()
+        }
+        preparedWholeFacts = wholeFacts
+      }
       return await liveReviewCoverage({ ...coverageInput, runs, wholeFacts })
     }
-    const conflictAt = enforceConflict
-      ? await prepareOutside(() =>
-          currentConflictAt(input.workspace, change).catch(() => undefined),
+    const ensureCheckedFactsCurrent = async (): Promise<void> => {
+      if (stoppedNow()) throw new AdmissionLostError()
+      if (!(await selectionCurrent())) throw new SelectionChangedError()
+      const expectedRevision = preparedWholeFacts?.revision ?? checkedIntegrationRevision
+      const expectedPlan = preparedWholeFacts?.planVersion ?? checkedIntegrationPlan
+      if (
+        expectedRevision !== undefined &&
+        reviewedInputsRevision() !== expectedRevision
+      ) {
+        throw new ReviewInputsMovedError()
+      }
+      if (
+        expectedPlan !== undefined &&
+        reviewPlanPath !== undefined &&
+        (await planVersionOf(reviewPlanPath)) !== expectedPlan
+      ) {
+        throw new ReviewInputsMovedError()
+      }
+      if (conflictReview === true && earlyChange !== undefined) {
+        const currentConflict = await currentConflictAt(input.workspace, earlyChange).catch(
+          () => undefined,
         )
-      : undefined
-    preparedConflictAt = conflictAt
+        if (!sameConflictIdentity(currentConflict, preparedConflictAt)) {
+          throw new ReviewInputsMovedError()
+        }
+      }
+      if (stoppedNow()) throw new AdmissionLostError()
+    }
     const recordId = typeof input.context.taskId === 'string' ? input.context.taskId : undefined
     if (input.historyComplete === false) {
       return {
@@ -15693,7 +15925,7 @@ export function apply(
       ...(publishedRunId === undefined ? {} : { publishedRunId }),
       ...(input.targetId === undefined ? {} : { targetId: input.targetId }),
       ...(enforceConflict ? { enforceConflict: true } : {}),
-      ...(conflictAt === undefined ? {} : { conflictAt }),
+      ...(preparedConflictAt === undefined ? {} : { conflictAt: preparedConflictAt }),
     })
     const publishReconciled = async (
       reconciled: WorkflowRun,
@@ -15754,8 +15986,15 @@ export function apply(
         runs,
       }
       const coverage = await prepareCoverage(coverageInput)
-      if (coverage.complete !== undefined) return { kind: 'live', run: coverage.complete }
+      if (stoppedNow()) return { kind: 'stopped' }
+      if (coverage.complete !== undefined) {
+        await ensureCheckedFactsCurrent()
+        if (stoppedNow()) return { kind: 'stopped' }
+        return { kind: 'live', run: coverage.complete }
+      }
       if (coverage.partial !== undefined) {
+        await ensureCheckedFactsCurrent()
+        if (stoppedNow()) return { kind: 'stopped' }
         return {
           kind: 'refused',
           reason: overlapRefusal(coverage.partial, context.section !== undefined),
@@ -15777,7 +16016,9 @@ export function apply(
             entry.session === input.sessionId &&
             entry.definition.id === input.definition.id &&
             entry.context.name === change &&
-            reviewKeyOfContext(step, entry.context) === reviewKey,
+            reviewKeyOfContext(step, entry.context) === reviewKey &&
+            (enforceConflict !== true ||
+              sameConflictIdentity(reviewConflictOfRun(entry), preparedConflictAt)),
         )
         if (recoveredTarget !== undefined) {
           await withRunLock(input.workspace, recoveredTarget.id, async () => {
@@ -15806,6 +16047,7 @@ export function apply(
               decision = { kind: 'stopped' }
               return
             }
+            await ensureCheckedFactsCurrent()
             const published = await publishReconciled(reconciled, current.updatedAt)
             if (published === undefined) return
             const blocking =
@@ -15838,6 +16080,8 @@ export function apply(
           readonly reboundContext: Readonly<Record<string, unknown>>
           readonly settledRound: SettledReviewRound | undefined
           readonly settledRun?: WorkflowRun
+          readonly revision: string
+          readonly planVersion: string | undefined
         }
       | undefined
     if (
@@ -15846,9 +16090,11 @@ export function apply(
       candidateSelection.kind === 'ok' &&
       reviewKeyOfContext(step, candidateSelection.context) === reviewKey
     ) {
-      const reboundContext = { ...candidate.context, ...candidateSelection.context }
+      const reboundContext = withCheckedConflict({ ...candidate.context, ...candidateSelection.context })
       const reboundRun: WorkflowRun = { ...candidate, context: reboundContext }
       preparedShortcut = await prepareOutside(async () => {
+        const revisionBefore = reviewedInputsRevision()
+        const planBefore = reviewPlanPath === undefined ? undefined : await planVersionOf(reviewPlanPath)
         const timeoutSignal = (): AbortSignal =>
           input.signal === undefined
             ? AbortSignal.timeout(reviewTimeoutMs())
@@ -15872,10 +16118,8 @@ export function apply(
                 step,
                 change,
                 settlingRunId: candidate.id,
-                ...(step.review?.phase === 'integration'
-                  ? await currentConflictAt(input.workspace, change).then((conflictAt) =>
-                      conflictAt === undefined ? {} : { conflictAt },
-                    )
+                ...(step.review?.phase === 'integration' && preparedConflictAt !== undefined
+                  ? { conflictAt: preparedConflictAt }
                   : {}),
                 digests: async () => {
                   const specDigest = await workerSpecDigest(
@@ -15916,7 +16160,19 @@ export function apply(
                   return digest === undefined ? [] : [digest]
                 },
               })
-        if (settledRound?.verdict !== 'PASS') return { reboundContext, settledRound }
+        const revisionAfter = reviewedInputsRevision()
+        const planAfter = reviewPlanPath === undefined ? undefined : await planVersionOf(reviewPlanPath)
+        if (revisionBefore !== revisionAfter || planBefore !== planAfter) {
+          throw new ReviewInputsMovedError()
+        }
+        if (settledRound?.verdict !== 'PASS') {
+          return {
+            reboundContext,
+            settledRound,
+            revision: revisionAfter,
+            planVersion: planAfter,
+          }
+        }
         const settledRun = await settleStoredReviewRound({
           run: reboundRun,
           definition: input.definition,
@@ -15925,7 +16181,13 @@ export function apply(
           settled: settledRound,
           now: journal.time(),
         })
-        return { reboundContext, settledRound, settledRun }
+        return {
+          reboundContext,
+          settledRound,
+          settledRun,
+          revision: revisionAfter,
+          planVersion: planAfter,
+        }
       })
     }
     let candidateCoverage: { complete?: WorkflowRun; partial?: WorkflowRun } | undefined
@@ -15958,6 +16220,7 @@ export function apply(
         current = undefined
       }
       if (current === undefined) return
+      await ensureCheckedFactsCurrent()
       // A pinned target must still satisfy its own eligibility under the lock:
       // another start may have resumed or consumed it between discovery and
       // this read. An explicit retry needs its unconsumed request; an adoption
@@ -16022,6 +16285,7 @@ export function apply(
             decision = { kind: 'stopped' }
             return
           }
+          await ensureCheckedFactsCurrent()
           const published = await publishReconciled(reconciled, current.updatedAt)
           if (published === undefined) return
           const blocking =
@@ -16043,7 +16307,7 @@ export function apply(
         reviewKey,
         ...(stillPublished === undefined ? {} : { publishedRunId: stillPublished }),
         ...(enforceConflict ? { enforceConflict: true } : {}),
-        ...(conflictAt === undefined ? {} : { conflictAt }),
+        ...(preparedConflictAt === undefined ? {} : { conflictAt: preparedConflictAt }),
       })
       if (!resumable) return
       const refreshed = candidateSelection
@@ -16059,6 +16323,11 @@ export function apply(
       // The refreshed selection must still name the same unit key; a moved key
       // is a different unit and falls back to a fresh run.
       if (reviewKeyOfContext(step, refreshed.context) !== reviewKey) return
+      await ensureCheckedFactsCurrent()
+      if (stoppedNow()) {
+        decision = { kind: 'stopped' }
+        return
+      }
       const coverage = candidateCoverage ?? {}
       if (coverage.complete !== undefined) {
         decision = { kind: 'live', run: coverage.complete }
@@ -16071,24 +16340,35 @@ export function apply(
         }
         return
       }
-      if (stoppedNow()) {
-        decision = { kind: 'stopped' }
-        return
-      }
       // An unconsumed explicit retry against a matching PASS settles from that
       // record with zero provider activations; only an older FINDINGS or
       // terminal ERROR falls through to the one-activation resume below. The
       // refreshed selection rebinds the run and its evidence context first.
-      const shortcut =
+      const shortcutCandidate =
         current.context.explicitReview === true &&
         current.context.explicitReviewConsumed !== true &&
         current.updatedAt === candidate.updatedAt
           ? preparedShortcut
           : undefined
+      if (shortcutCandidate !== undefined) {
+        const currentPlan =
+          reviewPlanPath === undefined ? undefined : await planVersionOf(reviewPlanPath)
+        if (
+          shortcutCandidate.revision !== reviewedInputsRevision() ||
+          shortcutCandidate.planVersion !== currentPlan
+        ) {
+          throw new ReviewInputsMovedError()
+        }
+      }
+      const shortcut = shortcutCandidate
       if (shortcut !== undefined && shortcut.settledRound?.verdict === 'PASS') {
         if (shortcut.settledRun !== undefined) {
           if (stoppedNow()) {
             decision = { kind: 'stopped' }
+            return
+          }
+          if (expiredBeforeStart()) {
+            decision = deadlineResult()
             return
           }
           const settledRun = shortcut.settledRun
@@ -16140,6 +16420,10 @@ export function apply(
           // reviewer starts with the refreshed coverage.
         }
       }
+      if (expiredBeforeStart()) {
+        decision = deadlineResult()
+        return
+      }
       const prior = current
       try {
         const resumed = await resumeRun(
@@ -16159,7 +16443,7 @@ export function apply(
         const rebound: WorkflowRun = {
           ...resumed.run,
           nextStep: step.id,
-          context: { ...current.context, ...refreshed.context },
+          context: withCheckedConflict({ ...current.context, ...refreshed.context }),
           ...(accepted.length === 0 ? {} : { triggerKeys: accepted }),
         }
         const published = await writeCommit(input.workspace, rebound, input.auth, stoppedNow)
@@ -16225,8 +16509,15 @@ export function apply(
       runs,
     }
     const coverage = await prepareCoverage(finalCoverageInput)
-    if (coverage.complete !== undefined) return { kind: 'live', run: coverage.complete }
+    if (stoppedNow()) return { kind: 'stopped' }
+    if (coverage.complete !== undefined) {
+      await ensureCheckedFactsCurrent()
+      if (stoppedNow()) return { kind: 'stopped' }
+      return { kind: 'live', run: coverage.complete }
+    }
     if (coverage.partial !== undefined) {
+      await ensureCheckedFactsCurrent()
+      if (stoppedNow()) return { kind: 'stopped' }
       return {
         kind: 'refused',
         reason: overlapRefusal(coverage.partial, refreshed.context.section !== undefined),
@@ -16242,9 +16533,23 @@ export function apply(
         return await startOrResumeReviewBody(input)
       } catch (error) {
         if (error instanceof AdmissionLostError) return { kind: 'stopped' }
-        if (error instanceof SelectionChangedError) {
+        if (error instanceof SelectionChangedError || error instanceof ReviewInputsMovedError) {
           if (input.signal?.aborted === true || input.cancelled?.() === true) {
             return { kind: 'stopped' }
+          }
+          if (
+            input.requestedAt !== undefined &&
+            journal.time() >= input.requestedAt + reviewTimeoutMs()
+          ) {
+            return input.explicit
+              ? {
+                  kind: 'refused',
+                  reason:
+                    error instanceof ReviewInputsMovedError
+                      ? 'the review inputs kept moving until the start deadline; retry the start'
+                      : 'the review selection changed while it was being prepared; retry the start',
+                }
+              : { kind: 'skipped' }
           }
           continue
         }
