@@ -400,14 +400,18 @@ async function packageVersions(root) {
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
-async function workspacePackageNames(root) {
-    const packageDirs = await readdir(join(root, 'packages'), { withFileTypes: true }).catch(() => []);
+/** Workspace package names from the planned head H, before preparation can mutate the tree. */
+async function plannedWorkspacePackageNames(input, options) {
+    const packageDirs = await readdir(join(input.root, 'packages'), { withFileTypes: true }).catch(() => []);
     const names = new Set();
     for (const entry of packageDirs) {
         if (!entry.isDirectory() || entry.name === 'setup')
             continue;
+        const shown = await input.git.run('git', ['show', `${input.head}:packages/${entry.name}/package.json`], options);
+        if (shown.exitCode !== 0)
+            continue;
         try {
-            const parsed = JSON.parse(await readFile(join(root, 'packages', entry.name, 'package.json'), 'utf8'));
+            const parsed = JSON.parse(shown.stdout);
             if (isRecord(parsed) && typeof parsed.name === 'string')
                 names.add(parsed.name);
         }
@@ -484,11 +488,10 @@ async function expectedLockfileText(input, workspaceNames, options, version) {
     }
 }
 /** Check every changed handwritten manifest differs from H only by version and exact workspace refs. */
-async function manifestChangeProblem(input, entries, options, version) {
+async function manifestChangeProblem(input, entries, workspaceNames, options, version) {
     const changed = entries.map((entry) => entry.path).filter((path) => MANIFEST_PATH.test(path));
     if (changed.length === 0)
         return undefined;
-    const workspaceNames = await workspacePackageNames(input.root);
     for (const path of changed) {
         const expected = await expectedManifestText(input, path, workspaceNames, options, version);
         if (!expected.ok)
@@ -507,8 +510,7 @@ async function manifestChangeProblem(input, entries, options, version) {
  * independent expectation from H are never claimed from post-prepare bytes.
  */
 async function captureOwnedContent(input) {
-    const { approved, runtime } = input;
-    const workspaceNames = await workspacePackageNames(input.root);
+    const { approved, runtime, workspaceNames } = input;
     const owned = {};
     for (const entry of input.entries) {
         if (entry.status.includes('D') || entry.status.includes('R'))
@@ -634,6 +636,7 @@ export async function prepareReleaseTree(input) {
     if (clean.stdout.trim() !== '') {
         return failed(input, notesPath, 'the automation checkout has uncommitted changes; release preparation needs a clean checkout');
     }
+    const workspaceNames = await plannedWorkspacePackageNames(input, options);
     if (!existsSync(join(input.root, 'node_modules'))) {
         const install = commandInvocation('pnpm', ['install', '--frozen-lockfile']);
         const installed = await runner.run(install.command, install.args, options);
@@ -654,6 +657,7 @@ export async function prepareReleaseTree(input) {
             root: input.root,
             git: input.git,
             head: input.head,
+            workspaceNames,
             version,
             notesPath,
             notesText,
@@ -700,6 +704,7 @@ export async function prepareReleaseTree(input) {
         root: input.root,
         git: input.git,
         head: input.head,
+        workspaceNames,
         version,
         notesPath,
         notesText,
@@ -734,7 +739,7 @@ export async function prepareReleaseTree(input) {
     if (!entries.some((entry) => entry.path === 'package.json')) {
         return failed(input, notesPath, 'release:prepare changed no package version', [], owned);
     }
-    const manifestProblem = await manifestChangeProblem(input, entries, options, version);
+    const manifestProblem = await manifestChangeProblem(input, entries, workspaceNames, options, version);
     if (manifestProblem !== undefined) {
         return failed(input, notesPath, manifestProblem, [], owned);
     }

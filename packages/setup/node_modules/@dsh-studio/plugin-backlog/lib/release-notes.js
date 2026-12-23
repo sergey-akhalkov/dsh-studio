@@ -77,8 +77,10 @@ const MARKDOWN_SYNTAX = /[`~[\]<>\\|*_]/u;
 const MARKDOWN_CONTROL = /[`~[\]<>\\|]/gu;
 const MARKDOWN_EMPHASIS = /[*_]/gu;
 /** Automatic links that GitHub Markdown turns into anchors without explicit link syntax. */
-const SUMMARY_LINK = /(?:\b[a-z][a-z0-9+.-]*:\/\/|\bwww\.|\bmailto:|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b)/iu;
-const SUMMARY_LINKS = /(?:\b[a-z][a-z0-9+.-]*:\/\/[^\s<>]+|\bwww\.[^\s<>]+|\bmailto:[^\s<>]+|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b)/giu;
+const SUMMARY_LINK = /(?:\b[a-z][a-z0-9+.-]*:\/\/|\bwww\.|\bgithub\.com\/|\bmailto:|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b)/iu;
+const SUMMARY_LINKS = /(?:\b[a-z][a-z0-9+.-]*:\/\/[^\s<>]+|\bwww\.[^\s<>]+|\bgithub\.com\/[^\s<>]+|\bmailto:[^\s<>]+|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b)/giu;
+/** Real GitHub issue links, never repository paths such as fixtures/issues/123.json. */
+const GITHUB_ISSUE_LINK = /(?:https?:\/\/(?:www\.)?|www\.|(?<![\w./-]))github\.com\/([^/\s)>`]+)\/([^/\s)>`]+)\/issues\/(\d+)(?!\w)/giu;
 const INVISIBLE = /\p{Cc}|\p{Cf}|\u034F|\u115F|\u1160|\u17B4|\u17B5|[\u180B-\u180F]|\u3164|[\uFE00-\uFE0F]|\uFEFF|\uFFA0/gu;
 /** Common HTML entities whose rendered characters matter to visible prose. */
 const NAMED_ENTITIES = {
@@ -153,10 +155,25 @@ function decodeEntities(text) {
             return codePoint(Number.parseInt(decimal, 10), match);
         if (hex !== undefined)
             return codePoint(Number.parseInt(hex, 16), match);
-        if (name !== undefined)
-            return NAMED_ENTITIES[name.toLowerCase()] ?? match;
+        if (name !== undefined) {
+            const key = name.toLowerCase();
+            return Object.hasOwn(NAMED_ENTITIES, key) ? (NAMED_ENTITIES[key] ?? match) : match;
+        }
         return match;
     });
+}
+function issueLinksIn(text) {
+    const links = [];
+    for (const match of text.matchAll(GITHUB_ISSUE_LINK)) {
+        const number = Number(match[3]);
+        if (!Number.isSafeInteger(number))
+            continue;
+        links.push({
+            repository: `${match[1] ?? ''}/${match[2] ?? ''}`,
+            number,
+        });
+    }
+    return links;
 }
 /** The visible prose a Markdown renderer shows after HTML entities and invisible characters are resolved. */
 function visibleText(text) {
@@ -167,9 +184,9 @@ function visibleText(text) {
         .replace(/\s+/gu, ' ')
         .trim();
 }
-/** Render one plain text line: links, URLs, and structural Markdown are removed. */
+/** Render one plain text line: entities and HTML resolve, then links, URLs, and structural Markdown are removed. */
 function plainText(text) {
-    return text
+    return decodeEntities(text)
         .replace(/<\/?[A-Za-z][A-Za-z0-9]*(?:\s[^>]*)?\/?>/gu, ' ')
         .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
         .replace(SUMMARY_LINKS, ' ')
@@ -224,12 +241,10 @@ function summaryLines(draft) {
  * newline, an HTML comment, or a link, but it can never add structure.
  */
 function oneLine(text) {
-    return text
+    return plainText(text
         .replace(/<!--[\s\S]*?-->/gu, '')
         .replace(/<!--|-->/gu, '')
-        .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
-        .replace(SUMMARY_LINKS, ' ')
-        .replace(MARKDOWN_CONTROL, ' ')
+        .replace(/\s+/gu, ' '))
         .replace(/\s+/gu, ' ')
         .trim()
         .slice(0, MAX_SUMMARY_LINE_LENGTH)
@@ -454,14 +469,159 @@ const FUNCTION_WORDS = new Set(`
   `
     .split(/\s+/u)
     .filter((word) => word !== ''));
+/** Closed-class determiners, pronouns, and auxiliaries that can introduce a product name. */
+const SENTENCE_LEADING_FUNCTION_WORDS = new Set(`
+  a an the this that these those your his her its our their whose which what whatever whichever whoever whomever
+  some any all both each every either neither no none much many more most few fewer fewest little less least several such another other others own
+  i me myself we us ourselves you yourself yourselves he him himself she hers herself it itself they them themselves who whom
+  be am is are was were been being have has had having do does did doing done will would shall should can could may might must ought
+  `
+    .split(/\s+/u)
+    .filter((word) => word !== ''));
 /**
- * A sentence-leading common English or closed-class word can introduce a
+ * Curated forms of common release-change verbs that can introduce a product
+ * name (`Added Windows Server`). Product-name words such as `Advanced`,
+ * `Build`, `Windows` and `My` are deliberately absent.
+ */
+const SENTENCE_LEADING_VERBS = new Set(`
+  add adds added adding
+  allow allows allowed allowing
+  apply applies applied applying
+  archive archives archived archiving
+  avoid avoids avoided avoiding
+  bump bumps bumped bumping
+  cancel cancels canceled cancelled canceling cancelling
+  change changes changed changing
+  check checks checked checking
+  clean cleans cleaned cleaning
+  close closes closed closing
+  configure configures configured configuring
+  correct corrects corrected correcting
+  create creates created creating
+  decode decodes decoded decoding
+  defer defers deferred deferring
+  delete deletes deleted deleting
+  detect detects detected detecting
+  disable disables disabled disabling
+  download downloads downloaded downloading
+  drop drops dropped dropping
+  enable enables enabled enabling
+  encode encodes encoded encoding
+  ensure ensures ensured ensuring
+  exclude excludes excluded excluding
+  export exports exported exporting
+  extend extends extended extending
+  fetch fetches fetched fetching
+  filter filters filtered filtering
+  finish finishes finished finishing
+  fix fixes fixed fixing
+  format formats formatted formatting
+  generate generates generated generating
+  handle handles handled handling
+  hide hides hidden hiding hid
+  ignore ignores ignored ignoring
+  implement implements implemented implementing
+  import imports imported importing
+  improve improves improved improving
+  include includes included including
+  increase increases increased increasing
+  install installs installed installing
+  introduce introduces introduced introducing
+  invalidate invalidates invalidated invalidating
+  limit limits limited limiting
+  load loads loaded loading
+  lock locks locked locking
+  log logs logged logging
+  make makes made making
+  manage manages managed managing
+  mark marks marked marking
+  match matches matched matching
+  merge merges merged merging
+  migrate migrates migrated migrating
+  modernize modernizes modernized modernizing
+  move moves moved moving
+  normalize normalizes normalized normalizing
+  open opens opened opening
+  optimize optimizes optimized optimizing
+  organize organizes organized organizing
+  parse parses parsed parsing
+  prevent prevents prevented preventing
+  print prints printed printing
+  process processes processed processing
+  protect protects protected protecting
+  provide provides provided providing
+  publish publishes published publishing
+  push pushes pushed pushing
+  record records recorded recording
+  recover recovers recovered recovering
+  reduce reduces reduced reducing
+  refactor refactors refactored refactoring
+  refresh refreshes refreshed refreshing
+  register registers registered registering
+  reject rejects rejected rejecting
+  release releases released releasing
+  remove removes removed removing
+  rename renames renamed renaming
+  render renders rendered rendering
+  reorder reorders reordered reordering
+  replace replaces replaced replacing
+  report reports reported reporting
+  request requests requested requesting
+  require requires required requiring
+  reset resets resetting
+  resolve resolves resolved resolving
+  restart restarts restarted restarting
+  restore restores restored restoring
+  restrict restricts restricted restricting
+  resume resumes resumed resuming
+  retain retains retained retaining
+  return returns returned returning
+  reuse reuses reused reusing
+  revert reverts reverted reverting
+  review reviews reviewed reviewing
+  rewrite rewrites rewrote rewritten rewriting
+  run runs running ran
+  sanitize sanitizes sanitized sanitizing
+  save saves saved saving
+  schedule schedules scheduled scheduling
+  serialize serializes serialized serializing
+  set sets setting
+  share shares shared sharing
+  show shows showed shown showing
+  skip skips skipped skipping
+  sort sorts sorted sorting
+  split splits splitting
+  start starts started starting
+  stop stops stopped stopping
+  store stores stored storing
+  submit submits submitted submitting
+  support supports supported supporting
+  switch switches switched switching
+  sync syncs synced syncing
+  take takes took taken taking
+  test tests tested testing
+  track tracks tracked tracking
+  translate translates translated translating
+  trim trims trimmed trimming
+  trigger triggers triggered triggering
+  try tries tried trying
+  upgrade upgrades upgraded upgrading
+  upload uploads uploaded uploading
+  use uses used using
+  validate validates validated validating
+  verify verifies verified verifying
+  write writes wrote written writing
+  `
+    .split(/\s+/u)
+    .filter((word) => word !== ''));
+/**
+ * A sentence-leading closed-class word or release-change verb can introduce a
  * product name (`The Windows Server`, `Added Windows Server`) without being
  * part of the product span itself.
  */
 function sentenceLeadingProse(word) {
     const lower = word.toLowerCase().replace(/’/gu, "'");
-    return commonEnglishWord(lower) || FUNCTION_WORDS.has(lower);
+    return SENTENCE_LEADING_FUNCTION_WORDS.has(lower) || SENTENCE_LEADING_VERBS.has(lower);
 }
 function meaningfulEnglishSummary(summary) {
     const text = visibleText(summary.join(' '));
@@ -579,9 +739,9 @@ function validateExpectedIssueLinks(normalized, lines, expected, problems) {
             }
             continue;
         }
-        const referenced = /\/issues\/(\d+)/iu.exec(line)?.[1];
-        if (referenced !== undefined && !wanted.has(Number(referenced))) {
-            problems.push(`the notes link an unexpected issue #${referenced}`);
+        const referenced = issueLinksIn(line)[0];
+        if (referenced !== undefined && !wanted.has(referenced.number)) {
+            problems.push(`the notes link an unexpected issue #${String(referenced.number)}`);
         }
         else {
             problems.push('the completed-issues section carries an unexpected line');
@@ -595,15 +755,13 @@ function validateExpectedIssueLinks(normalized, lines, expected, problems) {
     for (const line of lines) {
         if (isCanonicalWanted(line))
             continue;
-        for (const match of line.matchAll(/https?:\/\/github\.com\/([^/\s)>`]+)\/([^/\s)>`]+)\/issues\/(\d+)/giu)) {
-            const linkRepository = `${match[1] ?? ''}/${match[2] ?? ''}`;
-            const issue = Number(match[3]);
-            if ((repository !== undefined && repository !== '' && linkRepository !== repository) ||
-                !wanted.has(issue)) {
-                problems.push(`the notes link an unexpected issue #${match[3] ?? ''}`);
+        for (const link of issueLinksIn(line)) {
+            if ((repository !== undefined && repository !== '' && link.repository !== repository) ||
+                !wanted.has(link.number)) {
+                problems.push(`the notes link an unexpected issue #${String(link.number)}`);
             }
             else {
-                problems.push(`the notes link issue #${match[3] ?? ''} outside the completed-issues list`);
+                problems.push(`the notes link issue #${String(link.number)} outside the completed-issues list`);
             }
         }
     }
@@ -614,7 +772,7 @@ function validateExpectedIssueLinks(normalized, lines, expected, problems) {
         else if (count > 1)
             problems.push(`the notes link issue #${String(issue)} more than once`);
     }
-    if (wanted.size === 0 && /github\.com\/[^)\s]+\/issues\/\d+/iu.test(normalized)) {
+    if (wanted.size === 0 && issueLinksIn(normalized).length > 0) {
         problems.push('the notes link an issue although the release completed none');
     }
 }
@@ -661,6 +819,14 @@ function isCanonicalDirectLine(line) {
 }
 function validateSectionBody(heading, body, expected, problems) {
     if (heading === '## Completed issues') {
+        if (expected.issues !== undefined && expected.issues.length === 0) {
+            problems.push('the notes carry a completed-issues section although the release completed none');
+            return;
+        }
+        if (body.length === 0) {
+            problems.push('the completed-issues section carries no issue links');
+            return;
+        }
         const seen = new Set();
         for (const line of body) {
             const issue = canonicalIssueNumber(line, expected.repository);
@@ -675,6 +841,10 @@ function validateSectionBody(heading, body, expected, problems) {
         return;
     }
     if (heading === '## Changes') {
+        if (body.length === 0) {
+            problems.push('the changes section carries no entries');
+            return;
+        }
         for (const line of body) {
             if (!isCanonicalChangeLine(line) && !isCanonicalPullRequestLine(line)) {
                 problems.push('the changes section carries an unexpected line');
@@ -683,6 +853,10 @@ function validateSectionBody(heading, body, expected, problems) {
         return;
     }
     if (heading === '## Direct commits') {
+        if (body.length === 0) {
+            problems.push('the direct-commits section carries no entries');
+            return;
+        }
         for (const line of body) {
             if (!isCanonicalDirectLine(line)) {
                 problems.push('the direct-commits section carries an unexpected line');
@@ -750,7 +924,7 @@ export function validateReleaseNotesDocument(text, expected) {
             continue;
         if (canonicalIssueNumber(line, expected.repository) !== undefined)
             continue;
-        if (/\/issues\/\d+/iu.test(line) || /github\.com\/[^)\s]+\/issues\/\d+/iu.test(line)) {
+        if (issueLinksIn(line).length > 0) {
             problems.push('the notes link an issue outside the completed-issues list');
         }
     }
@@ -758,7 +932,7 @@ export function validateReleaseNotesDocument(text, expected) {
     if (rawSummary.some((line) => line.trim() !== '' && !isPlainSummaryLine(line))) {
         problems.push('the notes carry Markdown structure in the summary');
     }
-    if (rawSummary.some((line) => SUMMARY_LINK.test(line))) {
+    if (rawSummary.some((line) => SUMMARY_LINK.test(visibleText(line)))) {
         problems.push('the notes carry a link in the summary');
     }
     if (!meaningfulEnglishSummary(summaryLines(rawSummary.join('\n')))) {
@@ -831,6 +1005,8 @@ export function validateReleaseNotesDocument(text, expected) {
             validateSectionBody(known, body, expected, problems);
         if (lines[index] === '')
             index += 1;
+        else
+            problems.push(layoutProblem);
     }
     if (!seenHeadings.includes('## Comparison')) {
         problems.push('the tracked release notes omit the comparison section');
