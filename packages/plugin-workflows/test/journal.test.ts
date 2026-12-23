@@ -1637,10 +1637,7 @@ describe('bounded diagnostic records', () => {
     }))
     const cases: Array<[number, TriggerEvaluationRecord[]]> = [
       [42, [...runRows(3), ...errorRows(5), ...ordinaryRows(34)]],
-      [
-        76,
-        [...runRows(12), ...errorRows(8), ...ordinaryRows(26), ...matchedOrdinaryRows],
-      ],
+      [76, [...runRows(12), ...errorRows(8), ...ordinaryRows(26), ...matchedOrdinaryRows]],
     ]
     const journal = new Journal()
     for (const [count, triggers] of cases) {
@@ -1657,9 +1654,9 @@ describe('bounded diagnostic records', () => {
       expect(recordBytes(record)).toBeLessThanOrEqual(MAX_RECORD_BYTES)
       expect(record.subject).toBe('read')
       if (record.summary !== 'read ok; output omitted') {
-        expect(
-          recordBytes({ ...record, summary: 'read ok; output omitted' }),
-        ).toBeGreaterThan(MAX_RECORD_BYTES)
+        expect(recordBytes({ ...record, summary: 'read ok; output omitted' })).toBeGreaterThan(
+          MAX_RECORD_BYTES,
+        )
       }
       expect(record.callId).toBe('call-1')
       expect(record.ok).toBe(true)
