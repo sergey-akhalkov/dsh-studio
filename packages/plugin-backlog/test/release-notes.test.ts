@@ -399,6 +399,8 @@ describe('release notes', () => {
       'Windows Server support.',
       'Advanced Installer update.',
       'Updated Microsoft Excel.',
+      'Process Explorer update.',
+      'Open WebUI support.',
     ]) {
       expect(validateReleaseNotes(notes.replace('A patch release.', summary), evidence)).toContain(
         'the notes omit a meaningful English summary',
@@ -415,6 +417,8 @@ describe('release notes', () => {
       'Fixed export.',
       'Fixed CSV export in Microsoft Excel Online.',
       'Updated Microsoft Excel export handling.',
+      'Updating Windows Server works.',
+      'Updating Microsoft Excel works.',
       'Windows Server update fixes export.',
       'The Windows Server installer works.',
       'Our Windows Server tests succeeded.',

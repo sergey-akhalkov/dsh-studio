@@ -572,139 +572,142 @@ const SENTENCE_LEADING_FUNCTION_WORDS = new Set(
 )
 
 /**
- * Curated forms of common release-change verbs that can introduce a product
- * name (`Added Windows Server`). Product-name words such as `Advanced`,
- * `Build`, `Windows` and `My` are deliberately absent.
+ * Inflected release-change verbs that can introduce a product name
+ * (`Added Windows Server`, `Updating Microsoft Excel`). Base forms that can
+ * start product names (`Open WebUI`, `Process Explorer`) are deliberately
+ * absent; `restore` stays for the imperative `Restore Windows Server support.`
+ * Base `update` is absent so `Update Manager update.` stays product-only.
  */
 const SENTENCE_LEADING_VERBS = new Set(
   `
-  add adds added adding
-  allow allows allowed allowing
-  apply applies applied applying
-  archive archives archived archiving
-  avoid avoids avoided avoiding
-  bump bumps bumped bumping
-  cancel cancels canceled cancelled canceling cancelling
-  change changes changed changing
-  check checks checked checking
-  clean cleans cleaned cleaning
-  close closes closed closing
-  configure configures configured configuring
-  correct corrects corrected correcting
-  create creates created creating
-  decode decodes decoded decoding
-  defer defers deferred deferring
-  delete deletes deleted deleting
-  detect detects detected detecting
-  disable disables disabled disabling
-  download downloads downloaded downloading
-  drop drops dropped dropping
-  enable enables enabled enabling
-  encode encodes encoded encoding
-  ensure ensures ensured ensuring
-  exclude excludes excluded excluding
-  export exports exported exporting
-  extend extends extended extending
-  fetch fetches fetched fetching
-  filter filters filtered filtering
-  finish finishes finished finishing
-  fix fixes fixed fixing
-  format formats formatted formatting
-  generate generates generated generating
-  handle handles handled handling
-  hide hides hidden hiding hid
-  ignore ignores ignored ignoring
-  implement implements implemented implementing
-  import imports imported importing
-  improve improves improved improving
-  include includes included including
-  increase increases increased increasing
-  install installs installed installing
-  introduce introduces introduced introducing
-  invalidate invalidates invalidated invalidating
-  limit limits limited limiting
-  load loads loaded loading
-  lock locks locked locking
-  log logs logged logging
-  make makes made making
-  manage manages managed managing
-  mark marks marked marking
-  match matches matched matching
-  merge merges merged merging
-  migrate migrates migrated migrating
-  modernize modernizes modernized modernizing
-  move moves moved moving
-  normalize normalizes normalized normalizing
-  open opens opened opening
-  optimize optimizes optimized optimizing
-  organize organizes organized organizing
-  parse parses parsed parsing
-  prevent prevents prevented preventing
-  print prints printed printing
-  process processes processed processing
-  protect protects protected protecting
-  provide provides provided providing
-  publish publishes published publishing
-  push pushes pushed pushing
-  record records recorded recording
-  recover recovers recovered recovering
-  reduce reduces reduced reducing
-  refactor refactors refactored refactoring
-  refresh refreshes refreshed refreshing
-  register registers registered registering
-  reject rejects rejected rejecting
-  release releases released releasing
-  remove removes removed removing
-  rename renames renamed renaming
-  render renders rendered rendering
-  reorder reorders reordered reordering
-  replace replaces replaced replacing
-  report reports reported reporting
-  request requests requested requesting
-  require requires required requiring
-  reset resets resetting
-  resolve resolves resolved resolving
-  restart restarts restarted restarting
+  adds added adding
+  allows allowed allowing
+  applies applied applying
+  archives archived archiving
+  avoids avoided avoiding
+  bumps bumped bumping
+  cancels canceled cancelled canceling cancelling
+  changes changed changing
+  checks checked checking
+  cleans cleaned cleaning
+  closes closed closing
+  configures configured configuring
+  corrects corrected correcting
+  creates created creating
+  decodes decoded decoding
+  defers deferred deferring
+  deletes deleted deleting
+  detects detected detecting
+  disables disabled disabling
+  downloads downloaded downloading
+  drops dropped dropping
+  enables enabled enabling
+  encodes encoded encoding
+  ensures ensured ensuring
+  excludes excluded excluding
+  exports exported exporting
+  extends extended extending
+  fetches fetched fetching
+  filters filtered filtering
+  finishes finished finishing
+  fixes fixed fixing
+  formats formatted formatting
+  generates generated generating
+  handles handled handling
+  hides hidden hiding hid
+  ignores ignored ignoring
+  implements implemented implementing
+  imports imported importing
+  improves improved improving
+  includes included including
+  increases increased increasing
+  installs installed installing
+  introduces introduced introducing
+  invalidates invalidated invalidating
+  limits limited limiting
+  loads loaded loading
+  locks locked locking
+  logs logged logging
+  makes made making
+  manages managed managing
+  marks marked marking
+  matches matched matching
+  merges merged merging
+  migrates migrated migrating
+  modernizes modernized modernizing
+  moves moved moving
+  normalizes normalized normalizing
+  opens opened opening
+  optimizes optimized optimizing
+  organizes organized organizing
+  parses parsed parsing
+  prevents prevented preventing
+  prints printed printing
+  processes processed processing
+  protects protected protecting
+  provides provided providing
+  publishes published publishing
+  pushes pushed pushing
+  records recorded recording
+  recovers recovered recovering
+  reduces reduced reducing
+  refactors refactored refactoring
+  refreshes refreshed refreshing
+  registers registered registering
+  rejects rejected rejecting
+  releases released releasing
+  removes removed removing
+  renames renamed renaming
+  renders rendered rendering
+  reorders reordered reordering
+  replaces replaced replacing
+  reports reported reporting
+  requests requested requesting
+  requires required requiring
+  resets resetting
+  resolves resolved resolving
+  restarts restarted restarting
   restore restores restored restoring
-  restrict restricts restricted restricting
-  resume resumes resumed resuming
-  retain retains retained retaining
-  return returns returned returning
-  reuse reuses reused reusing
-  revert reverts reverted reverting
-  review reviews reviewed reviewing
-  rewrite rewrites rewrote rewritten rewriting
-  run runs running ran
-  sanitize sanitizes sanitized sanitizing
-  save saves saved saving
-  schedule schedules scheduled scheduling
-  serialize serializes serialized serializing
-  set sets setting
-  share shares shared sharing
-  show shows showed shown showing
-  skip skips skipped skipping
-  sort sorts sorted sorting
-  split splits splitting
-  start starts started starting
-  stop stops stopped stopping
-  store stores stored storing
-  submit submits submitted submitting
-  support supports supported supporting
-  switch switches switched switching
-  sync syncs synced syncing
-  take takes took taken taking
-  test tests tested testing
-  track tracks tracked tracking
-  translate translates translated translating
-  trim trims trimmed trimming
-  trigger triggers triggered triggering
-  try tries tried trying
-  upgrade upgrades upgraded upgrading
-  upload uploads uploaded uploading
-  use uses used using
-  validate validates validated validating
-  verify verifies verified verifying
-  write writes wrote written writing
+  restricts restricted restricting
+  resumes resumed resuming
+  retains retained retaining
+  returns returned returning
+  reuses reused reusing
+  reverts reverted reverting
+  reviews reviewed reviewing
+  rewrites rewrote rewritten rewriting
+  runs running ran
+  sanitizes sanitized sanitizing
+  saves saved saving
+  schedules scheduled scheduling
+  serializes serialized serializing
+  sets setting
+  shares shared sharing
+  shows showed shown showing
+  skips skipped skipping
+  sorts sorted sorting
+  splits splitting
+  starts started starting
+  stops stopped stopping
+  stores stored storing
+  submits submitted submitting
+  supports supported supporting
+  switches switched switching
+  syncs synced syncing
+  takes took taken taking
+  tests tested testing
+  tracks tracked tracking
+  translates translated translating
+  trims trimmed trimming
+  triggers triggered triggering
+  tries tried trying
+  updates updated updating
+  upgrades upgraded upgrading
+  uploads uploaded uploading
+  uses used using
+  validates validated validating
+  verifies verified verifying
+  writes wrote written writing
   `
     .split(/\s+/u)
     .filter((word) => word !== ''),
