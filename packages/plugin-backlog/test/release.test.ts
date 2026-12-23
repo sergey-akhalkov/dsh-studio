@@ -1545,6 +1545,32 @@ describe('release window planning', () => {
     expect(plan.blockers.join(' ')).toContain(DIRECT.slice(0, 12))
   })
 
+  it('blocks a feature commit whose BREAKING CHANGE list description follows a blank line', async () => {
+    const fixture = scenarioFixture({
+      commits: [
+        {
+          sha: DIRECT,
+          subject: 'feat: extend CLI',
+          body: 'BREAKING CHANGE:\n\n- Remove the legacy export API.',
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision, plan.reason).toBe('blocked')
+    expect(plan.classification).toBe('breaking')
+    expect(plan.bump).toBeUndefined()
+    expect(plan.version).toBeUndefined()
+    expect(plan.blockers.join(' ')).toContain(DIRECT.slice(0, 12))
+  })
+
   it('blocks a breaking-change footer whose description starts with No change', async () => {
     const fixture = scenarioFixture({
       commits: [
@@ -1688,6 +1714,34 @@ describe('release window planning', () => {
     expect(plan.bump).toBeUndefined()
     expect(plan.version).toBeUndefined()
     expect(plan.reason).toContain('old clients would fail')
+  })
+
+  it('blocks a Markdown-formatted compatibility concern in an archived proposal through public planning', async () => {
+    const fixture = scenarioFixture({
+      commits: [{ sha: DIRECT, subject: 'feat: extend CLI' }],
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-12-22-alpha',
+          proposal:
+            '# Proposal\n\n## What Changes\n\n- **Unresolved compatibility concern:** Legacy clients will fail.\n',
+          specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n- the new API\n' },
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.classification).toBe('breaking')
+    expect(plan.bump).toBeUndefined()
+    expect(plan.version).toBeUndefined()
+    expect(plan.reason).toContain('Legacy clients will fail.')
   })
 
   it.each([
