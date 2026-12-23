@@ -1150,4 +1150,126 @@ describe('release workflow commit gate', () => {
     expect(unknownExclusion.code).toBe(1)
     expect(unknownExclusion.errors.join(' ')).toMatch(/not a completed issue/u)
   })
+
+  it('publishes rendered notes with invisible entity characters removed from URL-only inventory entries', () => {
+    const direct = 'd4'.repeat(20)
+    const notes = renderReleaseNotes(
+      {
+        version: '1.2.4',
+        repository: 'owner/repo',
+        baseline: { tag: 'v1.2.3', commit: BASE, version: '1.2.3' },
+        head: PARENT,
+        changes: [],
+        pullRequests: [
+          { number: 42, title: 'https:&#8203;//example.com', automation: false },
+          { number: 45, title: 'www&#8203;.example.com', automation: false },
+          { number: 46, title: 'https:\u200B//example.com', automation: false },
+        ],
+        commits: [
+          { sha: direct, subject: 'https:&#8203;//example.com', path: 'direct' },
+          { sha: BASE, subject: 'www&#8203;.example.com', path: 'direct' },
+          { sha: SHA, subject: 'https:\u200B//example.com', path: 'direct' },
+        ],
+        changedFiles: [],
+        filesTruncated: false,
+        issues: [],
+      },
+      'Fixed export.',
+    )
+    expect(notes).toContain('## Changes\n\n- #42\n- #45\n- #46\n')
+    expect(notes).toContain(
+      `## Direct commits\n\n- \`${direct.slice(0, 12)}\`\n- \`${BASE.slice(0, 12)}\`\n- \`${SHA.slice(0, 12)}\`\n`,
+    )
+    expect(notes).not.toMatch(/example\.com/u)
+    const base = {
+      trailers: { version: '1.2.4', baselineTag: 'v1.2.3', head: PARENT },
+      message: messageFor(),
+      version: '1.2.4',
+      parentVersion: '1.2.3',
+      baselineTagExists: true,
+      soleParent: true,
+      parentCommit: PARENT,
+      repository: 'owner/repo',
+      completedIssues: [],
+    }
+    expect(validateAutomatedReleaseCommit({ ...base, notesContent: notes })).toEqual([])
+    const published = check({
+      command: fixture({
+        message: messageFor(),
+        tags: { 'v1.2.3': BASE },
+        files: {
+          'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+          'package.json': JSON.stringify({ version: '1.2.4' }),
+          'docs/release-notes/v1.2.4.md': notes,
+        },
+      }),
+    })
+    expect(published.code).toBe(0)
+    expect(published.outputs.publish).toBe('true')
+  })
+
+  it('rejects extra unresolved-only summary lines for pinned exclusions and empty issue sets', () => {
+    const rangeArchived = {
+      'openspec/changes/archive/2026-11-24-alpha/proposal.md': '# Proposal\n\nFixes #7\n',
+      'openspec/changes/archive/2026-11-25-beta/proposal.md': '# Proposal\n\nFixes #8\n',
+    }
+    const message = releaseCommitMessage({
+      version: '1.2.4',
+      baselineTag: 'v1.2.3',
+      head: PARENT,
+      excludedIssues: [8],
+    })
+    const canonical = notesWithIssues([7])
+    const crafted = canonical.replace('A patch release.', 'Fixed export.\n&constructor;')
+    const trailers = { version: '1.2.4', baselineTag: 'v1.2.3', head: PARENT, excludedIssues: [8] }
+    expect(
+      validateAutomatedReleaseCommit({
+        trailers,
+        message,
+        version: '1.2.4',
+        parentVersion: '1.2.3',
+        baselineTagExists: true,
+        soleParent: true,
+        parentCommit: PARENT,
+        notesContent: crafted,
+        repository: 'owner/repo',
+        completedIssues: [7, 8],
+      }),
+    ).toContain('the notes do not match the canonical release-notes document')
+    const rejected = archivedCheck({ archived: rangeArchived, notes: crafted, message })
+    expect(rejected.code).toBe(1)
+    expect(rejected.outputs).toEqual({})
+    expect(rejected.errors.join(' ')).toContain(
+      'the notes do not match the canonical release-notes document',
+    )
+    const accepted = archivedCheck({
+      archived: rangeArchived,
+      notes: canonical.replace('A patch release.', 'Fixed export.'),
+      message,
+    })
+    expect(accepted.code).toBe(0)
+    expect(accepted.outputs.publish).toBe('true')
+    const inline = archivedCheck({
+      archived: rangeArchived,
+      notes: canonical.replace('A patch release.', 'Fixed export. &constructor;'),
+      message,
+    })
+    expect(inline.code).toBe(0)
+    expect(inline.outputs.publish).toBe('true')
+    const emptyRejected = archivedCheck({
+      archived: {},
+      notes: NOTES.replace('A patch release.', 'Fixed export.\n&constructor;'),
+    })
+    expect(emptyRejected.code).toBe(1)
+    expect(emptyRejected.outputs).toEqual({})
+    expect(emptyRejected.errors.join(' ')).toContain(
+      'the notes do not match the canonical release-notes document',
+    )
+    const emptyAccepted = archivedCheck({
+      archived: {},
+      notes: NOTES.replace('A patch release.', 'Fixed export.'),
+    })
+    expect(emptyAccepted.code).toBe(0)
+    expect(emptyAccepted.outputs.publish).toBe('true')
+  })
 })

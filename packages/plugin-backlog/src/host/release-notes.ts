@@ -240,14 +240,14 @@ function visibleText(text: string): string {
     .trim()
 }
 
-/** Render one plain text line: entities and HTML resolve, then links, URLs, and structural Markdown are removed. */
+/** Render one plain text line: entities and invisibles resolve before links, URLs, and structural Markdown are removed. */
 function plainText(text: string): string {
   return decodeEntities(text)
+    .replace(INVISIBLE, '')
     .replace(/<\/?[A-Za-z][A-Za-z0-9]*(?:\s[^>]*)?\/?>/gu, ' ')
     .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
     .replace(MARKDOWN_EMPHASIS, '')
     .replace(SUMMARY_LINKS, ' ')
-    .replace(INVISIBLE, '')
     .replace(MARKDOWN_CONTROL, ' ')
 }
 
@@ -922,7 +922,15 @@ export function validateReleaseNotesDocument(
   if (rawSummary.some((line) => SUMMARY_LINK.test(visibleText(line)))) {
     problems.push('the notes carry a link in the summary')
   }
-  if (!meaningfulEnglishSummary(summaryLines(rawSummary.join('\n')))) {
+  const actualSummary = rawSummary.filter((line) => line.trim() !== '')
+  const canonicalSummary = summaryLines(rawSummary.join('\n'))
+  if (
+    actualSummary.length !== canonicalSummary.length ||
+    actualSummary.some((line, index) => line !== canonicalSummary[index])
+  ) {
+    problems.push('the notes do not match the canonical release-notes document')
+  }
+  if (!meaningfulEnglishSummary(canonicalSummary)) {
     problems.push('the notes omit a meaningful English summary')
   }
   const titleIndex = lines.indexOf(title)

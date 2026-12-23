@@ -1139,6 +1139,95 @@ describe('verified release recovery', () => {
     expect(accepted.outputs).toMatchObject({ publish: 'true', resume: 'true' })
   })
 
+  it('recovers rendered notes with invisible entity characters removed from URL-only inventory entries', () => {
+    const direct = 'd4'.repeat(20)
+    const notes = renderReleaseNotes(
+      {
+        version: '1.2.4',
+        repository: 'owner/repo',
+        baseline: { tag: 'v1.2.3', commit: BASE, version: '1.2.3' },
+        head: PARENT,
+        changes: [],
+        pullRequests: [
+          { number: 42, title: 'https:&#8203;//example.com', automation: false },
+          { number: 45, title: 'www&#8203;.example.com', automation: false },
+          { number: 46, title: 'https:\u200B//example.com', automation: false },
+        ],
+        commits: [
+          { sha: direct, subject: 'https:&#8203;//example.com', path: 'direct' },
+          { sha: BASE, subject: 'www&#8203;.example.com', path: 'direct' },
+          { sha: SHA, subject: 'https:\u200B//example.com', path: 'direct' },
+        ],
+        changedFiles: [],
+        filesTruncated: false,
+        issues: [],
+      },
+      'Fixed export.',
+    )
+    expect(notes).toContain('## Changes\n\n- #42\n- #45\n- #46\n')
+    expect(notes).toContain(
+      `## Direct commits\n\n- \`${direct.slice(0, 12)}\`\n- \`${BASE.slice(0, 12)}\`\n- \`${SHA.slice(0, 12)}\`\n`,
+    )
+    expect(notes).not.toMatch(/example\.com/u)
+    const valid = recoverPublish(notes)
+    expect(valid.code).toBe(0)
+    expect(valid.outputs).toMatchObject({ publish: 'true', resume: 'true' })
+  })
+
+  it('rejects extra unresolved-only summary lines during recovery for pinned exclusions and empty issue sets', () => {
+    const proposalA = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+    const proposalB = 'openspec/changes/archive/2026-11-25-beta/proposal.md'
+    const message = releaseCommitMessage({
+      version: '1.2.4',
+      baselineTag: 'v1.2.3',
+      head: PARENT,
+      excludedIssues: [8],
+    })
+    const run = (notes: string) =>
+      check({
+        sha: SHA,
+        stage: 'publish',
+        command: fixture({
+          message,
+          log: `${proposalA}\n${proposalB}\n`,
+          tags: { 'v1.2.3': BASE },
+          files: {
+            'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+            'package.json': JSON.stringify({ version: '1.2.4' }),
+            [`parent:${proposalA}`]: '# Proposal\n\nFixes #7\n',
+            [proposalA]: '# Proposal\n\nFixes #7\n',
+            [`parent:${proposalB}`]: '# Proposal\n\nFixes #8\n',
+            [proposalB]: '# Proposal\n\nFixes #8\n',
+            'docs/release-notes/v1.2.4.md': notes,
+          },
+        }),
+      })
+    const canonical = notesWithIssues([7])
+    const rejected = run(canonical.replace('A patch release.', 'Fixed export.\n&constructor;'))
+    expect(rejected.code).toBe(1)
+    expect(rejected.outputs).toEqual({})
+    expect(rejected.errors.join(' ')).toContain(
+      'the notes do not match the canonical release-notes document',
+    )
+    const accepted = run(canonical.replace('A patch release.', 'Fixed export.'))
+    expect(accepted.code).toBe(0)
+    expect(accepted.outputs).toMatchObject({ publish: 'true', resume: 'true' })
+    const inline = run(canonical.replace('A patch release.', 'Fixed export. &constructor;'))
+    expect(inline.code).toBe(0)
+    expect(inline.outputs).toMatchObject({ publish: 'true', resume: 'true' })
+    const emptyRejected = recoverPublish(
+      NOTES.replace('A patch release.', 'Fixed export.\n&constructor;'),
+    )
+    expect(emptyRejected.code).toBe(1)
+    expect(emptyRejected.outputs).toEqual({})
+    expect(emptyRejected.errors.join(' ')).toContain(
+      'the notes do not match the canonical release-notes document',
+    )
+    const emptyAccepted = recoverPublish(NOTES.replace('A patch release.', 'Fixed export.'))
+    expect(emptyAccepted.code).toBe(0)
+    expect(emptyAccepted.outputs).toMatchObject({ publish: 'true', resume: 'true' })
+  })
+
   it('recovers rendered notes whose emphasized URL inventory entries are bare', () => {
     const direct = 'd4'.repeat(20)
     const notes = renderReleaseNotes(

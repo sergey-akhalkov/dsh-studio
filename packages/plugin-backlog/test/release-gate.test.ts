@@ -586,6 +586,7 @@ describe('isolated release preparation preflight', () => {
     const direct = 'c1'.repeat(20)
     const merge = 'e2'.repeat(20)
     const emphasized = 'f3'.repeat(20)
+    const invisible = 'a4'.repeat(20)
     const git = new Stub((command, args) => {
       if (command === process.execPath) {
         return ok(JSON.stringify({ from: 'v1.2.3', to: head, changes: [], issues: [] }))
@@ -672,7 +673,8 @@ describe('isolated release preparation preflight', () => {
         return ok(
           `${direct}\u001f fix: read fixtures/issues/123.json\u001e\n` +
             `${merge}\u001f Merge pull request #42 from owner/feature\u001e\n` +
-            `${emphasized}\u001f __www.example.com__\u001e\n`,
+            `${emphasized}\u001f __www.example.com__\u001e\n` +
+            `${invisible}\u001f https:&#8203;//example.com\u001e\n`,
         )
       }
       if (args[0] === 'diff') return ok('')
@@ -711,12 +713,15 @@ describe('isolated release preparation preflight', () => {
     )
     expect(canonical).toContain('## Changes\n\n- #42\n\n## Direct commits')
     expect(canonical).toContain(`- \`${emphasized.slice(0, 12)}\`\n`)
+    expect(canonical).toContain(`- \`${invisible.slice(0, 12)}\`\n`)
+    expect(canonical).not.toContain('https://example.com')
     for (const notes of [
       `<pre>\n${canonical}`,
       `${canonical}\n## Changes\n\n- [#8](/owner/repo/issues/8)\n`,
       canonical.replace('## Direct commits', '## Completed issues\n\n## Direct commits'),
       canonical.replace('\n\n## Comparison', '\n## Comparison'),
       canonical.replace('A patch release.', '&constructor;'),
+      canonical.replace('A patch release.', 'Fixed export.\n&constructor;'),
       canonical.replace('A patch release.', 'Fixed export. See www&period;example.com'),
       canonical.replace(
         'A patch release.',
@@ -804,6 +809,10 @@ describe('isolated release preparation preflight', () => {
       canonical.replace('A patch release.', 'Fixed export. See fixtures/issues/123.json.'),
     )
     expect(pathAccepted.reason ?? '').not.toContain('proposed release notes are invalid')
+    const inlineEntityAccepted = await attempt(
+      canonical.replace('A patch release.', 'Fixed export. &constructor;'),
+    )
+    expect(inlineEntityAccepted.reason ?? '').not.toContain('proposed release notes are invalid')
     expect(git.calls.some((call) => call.args[0] === 'rev-parse' && call.args[1] === 'HEAD')).toBe(
       true,
     )

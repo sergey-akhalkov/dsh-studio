@@ -923,4 +923,72 @@ describe('release notes', () => {
       expect(validateReleaseNotes(mutated, evidence).length).toBeGreaterThan(0)
     }
   })
+
+  it('removes URLs after resolving invisible characters in inventory entries', () => {
+    const evidence = evidenceFixture({
+      issues: [],
+      excludedIssues: [],
+      changes: [],
+      pullRequests: [
+        { number: 42, title: 'https:&#8203;//example.com', automation: false },
+        { number: 45, title: 'www&#8203;.example.com', automation: false },
+        { number: 46, title: 'https:\u200B//example.com', automation: false },
+      ],
+      commits: [
+        { sha: DIRECT, subject: 'https:&#8203;//example.com', path: 'direct' },
+        { sha: ORDINARY, subject: 'www&#8203;.example.com', path: 'direct' },
+        { sha: AUTOMATION, subject: 'https:\u200B//example.com', path: 'direct' },
+      ],
+    })
+    const notes = renderReleaseNotes(evidence, 'Fixed export.')
+    expect(notes).toContain('## Changes\n\n- #42\n- #45\n- #46\n')
+    expect(notes).toContain(
+      `## Direct commits\n\n- \`${DIRECT.slice(0, 12)}\`\n- \`${ORDINARY.slice(0, 12)}\`\n- \`${AUTOMATION.slice(0, 12)}\`\n`,
+    )
+    expect(notes).not.toMatch(/example\.com/u)
+    expect(validateReleaseNotes(notes, evidence)).toEqual([])
+    expect(
+      validateReleaseNotesDocument(notes, {
+        version: '6.1.1',
+        baselineTag: 'v6.1.0',
+        head: HEAD,
+        repository: REPOSITORY,
+        issues: [],
+      }),
+    ).toEqual([])
+  })
+
+  it('rejects extra unresolved-only summary lines and keeps inline unresolved entities', () => {
+    const evidence = evidenceFixture({ issues: [7], excludedIssues: [8] })
+    const canonical = renderReleaseNotes(evidence, 'Fixed export.')
+    const expectations = {
+      version: '6.1.1',
+      baselineTag: 'v6.1.0',
+      head: HEAD,
+      repository: REPOSITORY,
+      issues: [7],
+    }
+    expect(validateReleaseNotesDocument(canonical, expectations)).toEqual([])
+    expect(validateReleaseNotes(canonical, evidence)).toEqual([])
+    const crafted = canonical.replace('Fixed export.', 'Fixed export.\n&constructor;')
+    for (const problems of [
+      validateReleaseNotesDocument(crafted, expectations),
+      validateReleaseNotes(crafted, evidence),
+    ]) {
+      expect(problems).toContain('the notes do not match the canonical release-notes document')
+    }
+    const inline = canonical.replace('Fixed export.', 'Fixed export. &constructor;')
+    expect(validateReleaseNotesDocument(inline, expectations)).toEqual([])
+    expect(validateReleaseNotes(inline, evidence)).toEqual([])
+    const emptyEvidence = evidenceFixture({ issues: [], excludedIssues: [] })
+    const emptyCanonical = renderReleaseNotes(emptyEvidence, 'Fixed export.')
+    const emptyExpectations = { ...expectations, issues: [] }
+    expect(validateReleaseNotesDocument(emptyCanonical, emptyExpectations)).toEqual([])
+    expect(
+      validateReleaseNotesDocument(
+        emptyCanonical.replace('Fixed export.', 'Fixed export.\n&constructor;'),
+        emptyExpectations,
+      ),
+    ).toContain('the notes do not match the canonical release-notes document')
+  })
 })
