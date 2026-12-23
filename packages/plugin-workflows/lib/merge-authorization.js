@@ -10,7 +10,7 @@ import { localRecordError } from './projection.js';
 import { pendingRollbackBlocks } from './publication-journal.js';
 import { concentratedClassSuffix, isTerminalReviewRecord } from './review.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
-import { integrationConformanceRecordError, normalizeBlock, parseDelta, parseSpec, } from './spec-conformance.js';
+import { declaresSkipSpecsText, deriveExpectedConformance, integrationConformanceLedgerDetail, integrationConformanceRecordError, normalizeBlock, parseDelta, parseSpec, } from './spec-conformance.js';
 /**
  * The durable merge state and the managed change-merge decision. The state is a
  * workspace-local companion record beside the integration review record: it
@@ -1450,16 +1450,16 @@ export async function authorizeMerge(input) {
             : [];
         const digest = typeof record.digest === 'string' ? record.digest : 'unknown';
         if (record.verdict === 'FINDINGS') {
-            return denial(`the current integration review is settled on FINDINGS (${String(findings.length)} P0/P1) at digest ${digest} (record ${recordPath})${concentratedClassSuffix(findings)}; ${FINDINGS_REPAIR_GUIDANCE}; re-review only after the reviewed inputs or conflict coverage change; an unchanged ordinary round is suppressed and the owner exception is a separate host-mediated action`);
+            return denial(`the current integration review is settled on FINDINGS (${String(findings.length)} P0/P1) at digest ${digest} (record ${recordPath})${concentratedClassSuffix(findings)}; ${FINDINGS_REPAIR_GUIDANCE}; re-review only after the reviewed inputs or conflict coverage change; an unchanged ordinary round is suppressed and the owner exception is a separate host-mediated action; run workflows(action: "start", definitionId: "integration-review", change: "${change}") and wait for its PASS`);
         }
         if (record.verdict === 'ERROR') {
             const failureClass = typeof record.failureClass === 'string' ? ` (${record.failureClass})` : '';
             const detail = typeof record.error === 'string' ? `: ${record.error.slice(0, 160)}` : '';
             return denial(`the current integration review is settled on ERROR${failureClass} at digest ${digest} (record ${recordPath})${detail}${concentratedClassSuffix(findings)}; ${isTerminalReviewRecord(record)
                 ? 'an unchanged ordinary round is suppressed until the reviewed inputs or conflict coverage change or the owner authorizes an exception'
-                : 'fix the start or transport failure and retry'}`);
+                : 'fix the start or transport failure and retry'}; run workflows(action: "start", definitionId: "integration-review", change: "${change}") and wait for its PASS`);
         }
-        return denial(`the current integration verdict is ${String(record.verdict)}; only a current PASS authorizes a managed merge`);
+        return denial(`the current integration verdict is ${String(record.verdict)}; only a current PASS authorizes a managed merge; run workflows(action: "start", definitionId: "integration-review", change: "${change}") and wait for its PASS`);
     }
     const binding = integrationBindingError(record, workspace);
     if (binding !== undefined)
@@ -1510,6 +1510,16 @@ export async function authorizeMerge(input) {
         const covered = await archivedCoverage({ workspace, change, reviewedHead, head: branchHead, baseHead }, runGit, input.signal);
         if (covered !== undefined)
             return denial(covered);
+        const conformance = await archivedConformanceError({
+            workspace,
+            change,
+            reviewedHead,
+            record,
+            runGit,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+        });
+        if (conformance !== undefined)
+            return denial(conformance);
         const resolution = resolutionError(record, state);
         if (resolution !== undefined)
             return denial(resolution);
@@ -1615,4 +1625,49 @@ async function archivedCoverage(input, runGit, signal) {
         return 'the archived candidate is not a verified standard archive of the reviewed revision';
     }
     return undefined;
+}
+/**
+ * Verify an archived candidate's conformance ledger against the frozen delta
+ * specs of its reviewed revision; the verified archive transition copied those
+ * files unchanged into the archived directory.
+ */
+async function archivedConformanceError(input) {
+    const active = `openspec/changes/${input.change}`;
+    const blobs = await treeBlobs(input.workspace, input.reviewedHead, [active], input.runGit, input.signal);
+    if (blobs === undefined) {
+        return 'the reviewed change artifacts cannot be read for the conformance ledger; run a fresh integration review';
+    }
+    const byPath = new Map(blobs.map((entry) => [entry.path, entry.blob]));
+    const marker = byPath.get(`${active}/.openspec.yaml`);
+    let skipSpecs = false;
+    if (marker !== undefined) {
+        const raw = await readBlob(input.workspace, marker, input.runGit, input.signal);
+        if (raw === undefined) {
+            return 'the reviewed change metadata cannot be read for the conformance ledger; run a fresh integration review';
+        }
+        skipSpecs = declaresSkipSpecsText(raw.toString('utf8'));
+    }
+    const specs = [];
+    if (!skipSpecs) {
+        const prefix = `${active}/specs/`;
+        for (const entry of blobs) {
+            if (!entry.path.startsWith(prefix) || !entry.path.endsWith('/spec.md'))
+                continue;
+            const relative = entry.path.slice(prefix.length);
+            const capability = relative.slice(0, -'/spec.md'.length);
+            if (capability === '') {
+                return `the delta spec "${relative}" has no capability path; fix the spec headings and run a fresh integration review`;
+            }
+            const raw = await readBlob(input.workspace, entry.blob, input.runGit, input.signal);
+            if (raw === undefined) {
+                return `the reviewed delta "${entry.path}" cannot be read; run a fresh integration review`;
+            }
+            specs.push({ capability, markdown: raw.toString('utf8') });
+        }
+    }
+    const derived = deriveExpectedConformance(specs);
+    if (!derived.ok) {
+        return `the delta specs' conformance IDs cannot be derived: ${derived.error}; fix the spec headings and run a fresh integration review`;
+    }
+    return integrationConformanceLedgerDetail(input.record, derived.expected);
 }

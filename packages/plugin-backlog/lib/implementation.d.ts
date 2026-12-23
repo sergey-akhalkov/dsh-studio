@@ -165,6 +165,10 @@ type Clock = () => number;
 export declare function integrationPassContractError(value: unknown): string | undefined;
 /** The incompatible integrationStatus response shape, or undefined when it is coherent. */
 export declare function integrationStatusContractError(value: unknown): string | undefined;
+/** The incompatible merge-authorization response shape, or undefined when coherent. */
+export declare function mergeAuthorizationContractError(value: unknown): string | undefined;
+/** The incompatible merge-gate base-update response shape, or undefined when coherent. */
+export declare function mergeBaseUpdateContractError(value: unknown): string | undefined;
 /** One pull-request review as GitHub reports it: the CLI may report a string id. */
 export interface OwnerReview {
     readonly id: number | string;

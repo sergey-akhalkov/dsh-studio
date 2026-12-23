@@ -673,6 +673,34 @@ describe('integration readiness, base updates, and final merge authorization', (
           conflictAt: { baseHead: NEXT, branchHead: HEAD },
         },
       })?.action,
+    ).toBe('escalate')
+    expect(
+      active({
+        pullRequest: {
+          ...entry().pullRequest,
+          headRefName: 'automation/impl/auth',
+          headRefOid: NEXT,
+        },
+        localConflictResolution: 'resolved',
+        localBranchHead: NEXT,
+        presentation: { headSha: NEXT, presentedAt: PRESENTED_AT, commentId: 1 },
+        reviews: [
+          {
+            id: 6,
+            login: 'owner',
+            state: 'APPROVED',
+            commitId: NEXT,
+            submittedAt: APPROVED_AT,
+          },
+        ],
+        approval: { reviewId: 6, commitSha: NEXT, approvedAt: APPROVED_AT },
+        monitor: { processedReviews: [5, 6], failures: 0 },
+        integrationStatus: {
+          ...ready,
+          state: 'review-required',
+          conflictAt: { baseHead: NEXT, branchHead: HEAD },
+        },
+      })?.action,
     ).toBe('review')
   })
 
@@ -1266,39 +1294,44 @@ describe('integration readiness, base updates, and final merge authorization', (
       updatedAt: '2026-01-01T02:00:00.000Z',
       body: 'please fix this before merging',
     }
-    const active = {
-      pullRequest: {
-        ...entry().pullRequest,
-        headRefName: 'automation/impl/auth',
-        mergeable: 'CONFLICTING',
-      },
-      comments: [comment],
-      presentation: { headSha: HEAD, presentedAt: PRESENTED_AT, commentId: 1 },
-      integration: true,
-    }
-    const pending = plan({
-      ...active,
-      monitor: { processedReviews: [5] },
-      integrationStatus: conflictStatus(false),
-    })
-    expect(pending?.action).toBe('escalate')
-    expect(pending?.remarks?.map((remark) => remark.id)).toEqual(['comment:77'])
     const escalatedAt = new Date(NOW - 60_000).toISOString()
-    const waiting = plan({
-      ...active,
-      monitor: { processedReviews: [5], escalatedAt },
-      integrationStatus: conflictStatus(false),
-    })
-    expect(waiting?.action).toBe('wait')
-    expect(waiting?.remarks?.map((remark) => remark.id)).toEqual(['comment:77'])
-    const ready = plan({
-      ...active,
-      monitor: { processedReviews: [5], escalatedAt },
-      integrationStatus: conflictStatus(true),
-      localConflictResolution: 'resolved',
-    })
-    expect(ready?.action).toBe('update')
-    expect(ready?.remarks?.map((remark) => remark.id)).toEqual(['comment:77'])
+    for (const mergeable of ['CONFLICTING', 'UNKNOWN', 'MERGEABLE'] as const) {
+      const active = {
+        pullRequest: {
+          ...entry().pullRequest,
+          headRefName: 'automation/impl/auth',
+          mergeable,
+        },
+        comments: [comment],
+        presentation: { headSha: BEFORE, presentedAt: PRESENTED_AT, commentId: 1 },
+        checks: [],
+        integration: true,
+      }
+      const pending = plan({
+        ...active,
+        monitor: { processedReviews: [5] },
+        integrationStatus: conflictStatus(false),
+      })
+      expect(pending?.action, mergeable).toBe('escalate')
+      expect(pending?.remarksDeferred, mergeable).toBe(true)
+      expect(pending?.remarks?.map((remark) => remark.id)).toEqual(['comment:77'])
+      const waiting = plan({
+        ...active,
+        monitor: { processedReviews: [5], escalatedAt },
+        integrationStatus: conflictStatus(false),
+      })
+      expect(waiting?.action, mergeable).toBe('wait')
+      expect(waiting?.remarksDeferred, mergeable).toBe(true)
+      expect(waiting?.remarks?.map((remark) => remark.id)).toEqual(['comment:77'])
+      const ready = plan({
+        ...active,
+        monitor: { processedReviews: [5], escalatedAt },
+        integrationStatus: conflictStatus(true),
+        localConflictResolution: 'resolved',
+      })
+      expect(ready?.action, mergeable).toBe('update')
+      expect(ready?.remarks?.map((remark) => remark.id)).toEqual(['comment:77'])
+    }
   })
 
   it('commits a prepared archive after the active change directory moved', async () => {
@@ -2587,7 +2620,7 @@ describe('integration readiness, base updates, and final merge authorization', (
         remarksDeferred?: boolean
       }>
     }
-    expect(blocked.decisions[0]).toMatchObject({ action: 'update', remarksDeferred: true })
+    expect(blocked.decisions[0]).toMatchObject({ action: 'escalate', remarksDeferred: true })
     expect(blocked.decisions[0]?.remarks?.map((remark) => remark.id)).toEqual(['comment:7'])
     const early = (await current.tool.execute(
       { action: 'confirm-reply', pullRequest: 5 },
@@ -2609,6 +2642,7 @@ describe('integration readiness, base updates, and final merge authorization', (
         remarksDeferred?: boolean
       }>
     }
+    expect(resumed.decisions[0]?.action).toBe('update')
     expect(resumed.decisions[0]?.remarksDeferred).toBeUndefined()
     expect(resumed.decisions[0]?.remarks?.map((remark) => remark.id)).toEqual(['comment:7'])
     const late = (await current.tool.execute(
@@ -5922,45 +5956,47 @@ describe('monitor write actions', () => {
       state: 'review-required' as const,
       conflictAt: obligation,
     }
-    const beforePush = plan({
-      pullRequest: { ...implementation, mergeable: 'MERGEABLE', headRefOid: HEAD },
-      integrationStatus: unresolvedStatus,
-      integration: false,
-      receipt: 'missing',
-      localConflictResolution: 'resolved',
-      localBranchHead: NEXT,
-    })
-    expect(beforePush?.action).toBe('update')
-    const afterPush = plan({
-      pullRequest: { ...implementation, mergeable: 'MERGEABLE', headRefOid: NEXT },
-      integrationStatus: unresolvedStatus,
-      integration: false,
-      receipt: 'missing',
-      localConflictResolution: 'resolved',
-      localBranchHead: NEXT,
-    })
-    expect(afterPush?.action).toBe('present')
-    const approved = plan({
-      pullRequest: { ...implementation, mergeable: 'MERGEABLE', headRefOid: NEXT },
-      presentation: { headSha: NEXT, presentedAt: PRESENTED_AT, commentId: 1 },
-      reviews: [
-        {
-          id: 6,
-          login: 'owner',
-          state: 'APPROVED',
-          commitId: NEXT,
-          submittedAt: APPROVED_AT,
-        },
-      ],
-      approval: { reviewId: 6, commitSha: NEXT, approvedAt: APPROVED_AT },
-      monitor: { processedReviews: [6] },
-      receipt: 'match',
-      integrationStatus: unresolvedStatus,
-      integration: false,
-      localConflictResolution: 'resolved',
-      localBranchHead: NEXT,
-    })
-    expect(approved?.action).toBe('review')
+    for (const mergeable of ['UNKNOWN', 'MERGEABLE', 'CONFLICTING'] as const) {
+      const beforePush = plan({
+        pullRequest: { ...implementation, mergeable, headRefOid: HEAD },
+        integrationStatus: unresolvedStatus,
+        integration: false,
+        receipt: 'missing',
+        localConflictResolution: 'resolved',
+        localBranchHead: NEXT,
+      })
+      expect(beforePush?.action, mergeable).toBe('update')
+      const afterPush = plan({
+        pullRequest: { ...implementation, mergeable, headRefOid: NEXT },
+        integrationStatus: unresolvedStatus,
+        integration: false,
+        receipt: 'missing',
+        localConflictResolution: 'resolved',
+        localBranchHead: NEXT,
+      })
+      expect(afterPush?.action, mergeable).toBe('present')
+      const approved = plan({
+        pullRequest: { ...implementation, mergeable, headRefOid: NEXT },
+        presentation: { headSha: NEXT, presentedAt: PRESENTED_AT, commentId: 1 },
+        reviews: [
+          {
+            id: 6,
+            login: 'owner',
+            state: 'APPROVED',
+            commitId: NEXT,
+            submittedAt: APPROVED_AT,
+          },
+        ],
+        approval: { reviewId: 6, commitSha: NEXT, approvedAt: APPROVED_AT },
+        monitor: { processedReviews: [6] },
+        receipt: 'match',
+        integrationStatus: unresolvedStatus,
+        integration: false,
+        localConflictResolution: 'resolved',
+        localBranchHead: NEXT,
+      })
+      expect(approved?.action, mergeable).toBe('review')
+    }
   })
 
   it('records both REST numeric and GraphQL node ids when the owner approves through the monitor', async () => {
