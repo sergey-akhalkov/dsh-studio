@@ -215,6 +215,7 @@ function ghStub(input: GhScenario) {
           )
         }
         if (endpoint.includes('/pulls?')) return ok('[[]]')
+        if (endpoint.includes('/statuses?')) return ok('[]')
         if (endpoint.includes('/actions/workflows/release.yml/runs?')) {
           return ok(JSON.stringify({ total_count: 0, workflow_runs: [] }))
         }

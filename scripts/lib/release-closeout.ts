@@ -6,10 +6,12 @@
  * confirmed close-issues job success in a verified later recovery dispatch for
  * any recovery stage proves completion permanently, even when newer recoveries
  * after that boundary skipped or failed closeout. Without the original push run
- * there is no boundary to rule out stale evidence, so the latest verified
- * recovery dispatch decides. Run-level success alone is insufficient: a rerun
- * can skip close-issues when the Release already exists. Unreadable job evidence
- * is unavailable evidence, never confirmed non-completion. Current issue state
+ * there is no boundary to rule out stale evidence unless a persisted
+ * closeout-failure commit status supplies the boundary; the close-issues job
+ * publishes that status, so it survives even when the original push run
+ * disappears. Run-level success alone is insufficient: a rerun can skip
+ * close-issues when the Release already exists. Unreadable job evidence is
+ * unavailable evidence, never confirmed non-completion. Current issue state
  * alone cannot distinguish an interrupted closeout from an owner reopening a
  * released issue.
  */
@@ -31,6 +33,7 @@ const RUN_FIELDS =
   'databaseId,status,conclusion,url,name,headSha,displayTitle,event,createdAt,attempt'
 const RECOVERY_PAGE_SIZE = 100
 const RECOVERY_MAX_PAGES = 1000
+const CLOSEOUT_CONTEXT = 'dsh-studio/closeout'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -179,9 +182,84 @@ type RunsRead =
   | { readonly ok: true; readonly runs: unknown[] }
   | { readonly ok: false; readonly reason: string }
 
+type CloseoutStatusRead =
+  | { readonly ok: true; readonly kind: 'none' | 'success' }
+  | { readonly ok: true; readonly kind: 'failure'; readonly createdAt: number }
+  | { readonly ok: false; readonly reason: string }
+
 type RecoveryPageRead =
   | { readonly ok: true; readonly runs: unknown[]; readonly totalCount?: number }
   | { readonly ok: false; readonly reason: string }
+
+function readCloseoutStatus(input: {
+  readonly command: CloseoutCommand
+  readonly repository: string
+  readonly sha: string
+}): CloseoutStatusRead {
+  const repository = input.repository !== '' ? input.repository : '{owner}/{repo}'
+  const endpoint = `repos/${repository}/commits/${input.sha}/statuses?per_page=100`
+  const result = input.command('gh', ['api', endpoint])
+  if (result.status !== 0) {
+    return {
+      ok: false,
+      reason: `the closeout commit statuses for ${input.sha} could not be read: ${detailOf(result)}`,
+    }
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(result.stdout)
+  } catch {
+    return {
+      ok: false,
+      reason: `the closeout commit statuses for ${input.sha} returned unreadable JSON`,
+    }
+  }
+  if (!Array.isArray(parsed)) {
+    return {
+      ok: false,
+      reason: `the closeout commit statuses for ${input.sha} returned no status list`,
+    }
+  }
+  for (const entry of parsed) {
+    if (!isRecord(entry) || entry.context !== CLOSEOUT_CONTEXT) continue
+    if (entry.state === 'success') return { ok: true, kind: 'success' }
+    if (entry.state === 'failure') {
+      const raw = entry.created_at ?? entry.createdAt
+      const createdAt = typeof raw === 'string' ? Date.parse(raw) : NaN
+      if (Number.isNaN(createdAt)) {
+        return {
+          ok: false,
+          reason: `the closeout commit statuses for ${input.sha} returned a closeout failure without a readable timestamp`,
+        }
+      }
+      return { ok: true, kind: 'failure', createdAt }
+    }
+    return { ok: true, kind: 'none' }
+  }
+  return { ok: true, kind: 'none' }
+}
+
+type RecoveryBoundary =
+  | { readonly kind: 'run'; readonly run: Record<string, unknown> }
+  | { readonly kind: 'time'; readonly at: number }
+
+function recoveryAfterBoundary(
+  entry: Record<string, unknown>,
+  boundary: RecoveryBoundary,
+): boolean {
+  if (boundary.kind === 'run') return runLaterThan(entry, boundary.run)
+  const at = runCreatedAt(entry)
+  return at !== undefined && at > boundary.at
+}
+
+function recoveryAtOrBeforeBoundary(
+  entry: Record<string, unknown>,
+  boundary: RecoveryBoundary,
+): boolean {
+  if (boundary.kind === 'run') return runAtOrBefore(entry, boundary.run)
+  const at = runCreatedAt(entry)
+  return at !== undefined && at <= boundary.at
+}
 
 function readRuns(input: {
   readonly command: CloseoutCommand
@@ -272,6 +350,13 @@ export function confirmedCloseoutCompletion(input: {
   readonly repository: string
   readonly sha: string
 }): CloseoutCompletion {
+  const status = readCloseoutStatus({
+    command: input.command,
+    repository: input.repository,
+    sha: input.sha,
+  })
+  if (!status.ok) return status
+  if (status.kind === 'success') return { ok: true, completed: true }
   const push = readRuns({
     command: input.command,
     repository: input.repository,
@@ -290,6 +375,15 @@ export function confirmedCloseoutCompletion(input: {
   }
   let evidence = runCloseoutProof(input.command, originalPushRun)
   if (evidence.status === 'confirmed') return { ok: true, completed: true }
+  let boundary: RecoveryBoundary | undefined =
+    originalPushRun === undefined ? undefined : { kind: 'run', run: originalPushRun }
+  if (status.kind === 'failure') {
+    const statusBoundary: RecoveryBoundary = { kind: 'time', at: status.createdAt }
+    const originalAt = originalPushRun === undefined ? undefined : runCreatedAt(originalPushRun)
+    if (boundary === undefined || originalAt === undefined || status.createdAt > originalAt) {
+      boundary = statusBoundary
+    }
+  }
   const finish = (): CloseoutCompletion =>
     evidence.status === 'unavailable'
       ? { ok: false, reason: evidence.reason }
@@ -319,12 +413,12 @@ export function confirmedCloseoutCompletion(input: {
         }
       }
       const entry = normalizeRecoveryRun(raw)
-      if (originalPushRun !== undefined) {
-        if (runAtOrBefore(entry, originalPushRun)) {
+      if (boundary !== undefined) {
+        if (recoveryAtOrBeforeBoundary(entry, boundary)) {
           reachedBoundary = true
           break
         }
-        if (!runLaterThan(entry, originalPushRun)) continue
+        if (!recoveryAfterBoundary(entry, boundary)) continue
       }
       if (
         entry.event !== 'workflow_dispatch' ||
@@ -339,8 +433,8 @@ export function confirmedCloseoutCompletion(input: {
       const proof = runCloseoutProof(input.command, entry)
       if (proof.status === 'confirmed') return { ok: true, completed: true }
       if (proof.status === 'unavailable' && evidence.status !== 'unavailable') evidence = proof
-      // Without the original push run there is no failure boundary: the latest verified recovery decides.
-      if (originalPushRun === undefined) return finish()
+      // Without a failure boundary the latest verified recovery decides.
+      if (boundary === undefined) return finish()
       // With a boundary, keep scanning strictly later runs for confirmed closeout proof.
     }
     if (reachedBoundary) return finish()

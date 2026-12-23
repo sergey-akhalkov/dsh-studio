@@ -233,6 +233,7 @@ describe('release workflow', () => {
       actions: 'read',
       contents: 'read',
       issues: 'write',
+      statuses: 'write',
     })
     const checkout = jobs['close-issues']?.steps?.find(
       (step) => step.uses === 'actions/checkout@v4',
@@ -261,6 +262,37 @@ describe('release workflow', () => {
     expect(manualBranch).toContain('--apply --version "v${{ needs.gate.outputs.version }}"')
     expect(manualBranch).not.toContain('--from')
     expect(manualBranch).not.toContain('--to')
+  })
+
+  it('publishes the closeout outcome as a commit status on the release SHA', () => {
+    const steps = jobs['close-issues']?.steps ?? []
+    const closeIndex = steps.findIndex((step) => step.name === 'Close the issues the release fixes')
+    const successIndex = steps.findIndex((step) => step.name === 'Record closeout success status')
+    const failureIndex = steps.findIndex((step) => step.name === 'Record closeout failure status')
+    expect(closeIndex).toBeGreaterThanOrEqual(0)
+    expect(successIndex).toBeGreaterThan(closeIndex)
+    expect(failureIndex).toBeGreaterThan(closeIndex)
+    const success = steps[successIndex]
+    const failure = steps[failureIndex]
+    expect(success?.if).toBe('success()')
+    expect(failure?.if).toBe('failure()')
+    for (const [step, state, description] of [
+      [success, 'success', 'Issue closeout completed'],
+      [failure, 'failure', 'Issue closeout failed; recovery required'],
+    ] as const) {
+      expect(step?.env).toMatchObject({
+        GH_TOKEN: '${{ github.token }}',
+        GH_REPO: '${{ github.repository }}',
+      })
+      expect(step?.run).toContain(
+        // biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression syntax, not a template.
+        'gh api -X POST "repos/$GH_REPO/statuses/${{ needs.gate.outputs.release_sha }}"',
+      )
+      expect(step?.run).toContain(`-f state=${state}`)
+      expect(step?.run).toContain('-f context=dsh-studio/closeout')
+      expect(step?.run).toContain(`-f description="${description}"`)
+      expect(step?.if).not.toContain('always()')
+    }
   })
 
   it('keeps the workflow default read-only', () => {
@@ -295,6 +327,7 @@ describe('release workflow', () => {
       actions: 'read',
       contents: 'read',
       issues: 'read',
+      statuses: 'read',
     })
     expect(runOf('gate', 'release-recover.ts')).not.toBe('')
     const check = jobs.gate?.steps?.find((step) => step.id === 'check')

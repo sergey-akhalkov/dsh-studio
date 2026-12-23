@@ -39,6 +39,10 @@ function isRecoveryHistoryApi(args: readonly string[]): boolean {
   return args[0] === 'api' && (args[1] ?? '').includes('/actions/workflows/release.yml/runs?')
 }
 
+function isStatusesApi(args: readonly string[]): boolean {
+  return args[0] === 'api' && (args[1] ?? '').includes('/statuses?')
+}
+
 function recoveryHistoryApi(
   args: readonly string[],
   runs: readonly unknown[],
@@ -124,6 +128,7 @@ interface RecoveryCloseoutInput {
   readonly pushId?: number
   readonly pushAttempt?: number
   readonly pushConclusion?: string
+  readonly statuses?: readonly unknown[]
   readonly jobOutcomes?: Readonly<Record<string, string>>
   readonly jobErrors?: Readonly<Record<string, CommandResult>>
 }
@@ -136,6 +141,7 @@ function recoveryCloseoutCommand(input: RecoveryCloseoutInput): {
   const command: Command = (name, args) => {
     calls.push([name, ...args])
     if (name === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+    if (name === 'gh' && isStatusesApi(args)) return ok(JSON.stringify(input.statuses ?? []))
     if (name === 'gh' && isRecoveryHistoryApi(args)) {
       const endpoint = args[1] ?? ''
       const query = new URLSearchParams(endpoint.slice(endpoint.indexOf('?') + 1))
@@ -498,6 +504,7 @@ describe('close-issues apply', () => {
     const command: Command = (name, args) => {
       calls.push([name, ...args])
       if (name === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (name === 'gh' && isStatusesApi(args)) return ok('[]')
       if (name === 'gh' && isRecoveryHistoryApi(args)) return emptyRecoveryHistoryApi()
       if (name === 'gh' && args[0] === 'run' && args[1] === 'list') return ok('[]')
       if (name === 'gh' && args[0] === 'release' && args[1] === 'view') {
@@ -562,6 +569,7 @@ describe('close-issues apply', () => {
     const command: Command = (name, args) => {
       calls.push([name, ...args])
       if (name === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (name === 'gh' && isStatusesApi(args)) return ok('[]')
       if (name === 'gh' && isRecoveryHistoryApi(args)) return emptyRecoveryHistoryApi()
       if (name === 'gh' && args[0] === 'run' && args[1] === 'list') return ok('[]')
       if (name === 'gh' && args[0] === 'release' && args[1] === 'view') {
@@ -639,6 +647,7 @@ describe('close-issues apply', () => {
       const command: Command = (name, args) => {
         calls.push([name, ...args])
         if (name === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+        if (name === 'gh' && isStatusesApi(args)) return ok('[]')
         if (name === 'gh' && isRecoveryHistoryApi(args)) return emptyRecoveryHistoryApi()
         if (name === 'gh' && args[0] === 'run' && args[1] === 'list') {
           const event = args[args.indexOf('--event') + 1]
@@ -735,6 +744,7 @@ describe('close-issues apply', () => {
           }),
         )
       }
+      if (name === 'gh' && isStatusesApi(args)) return ok('[]')
       if (name === 'gh' && isRecoveryHistoryApi(args)) return emptyRecoveryHistoryApi()
       if (name === 'gh' && args[0] === 'run' && args[1] === 'list') {
         const event = args[args.indexOf('--event') + 1]
@@ -801,6 +811,7 @@ describe('close-issues apply', () => {
           }),
         )
       }
+      if (name === 'gh' && isStatusesApi(args)) return ok('[]')
       if (name === 'gh' && isRecoveryHistoryApi(args)) return emptyRecoveryHistoryApi()
       if (name === 'gh' && args[0] === 'run' && args[1] === 'list') {
         const event = args[args.indexOf('--event') + 1]
@@ -879,6 +890,7 @@ describe('close-issues apply', () => {
           }),
         )
       }
+      if (name === 'gh' && isStatusesApi(args)) return ok('[]')
       if (name === 'gh' && isRecoveryHistoryApi(args)) {
         return recoveryHistoryApi(args, [
           {
@@ -959,6 +971,7 @@ describe('close-issues apply', () => {
     const command: Command = (name, args) => {
       calls.push([name, ...args])
       if (name === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (name === 'gh' && isStatusesApi(args)) return ok('[]')
       if (name === 'gh' && isRecoveryHistoryApi(args)) return emptyRecoveryHistoryApi()
       if (name === 'gh' && args[0] === 'run' && args[1] === 'list') return ok('[]')
       if (name === 'gh' && args[0] === 'release' && args[1] === 'view') {
@@ -1326,6 +1339,101 @@ describe('close-issues apply', () => {
     expect(lines).toEqual(['v2.0.0: skipped, closeout already completed'])
   })
 
+  it('skips a reopened issue when a recovery after the persisted status failure boundary confirmed closeout and a later recovery skipped it', () => {
+    const issue = reopenedIssue()
+    const { command, calls } = recoveryCloseoutCommand({
+      stage: 'close-issues',
+      issue,
+      pushRun: false,
+      statuses: [
+        {
+          context: 'dsh-studio/closeout',
+          state: 'failure',
+          created_at: '2026-12-14T06:13:00.000Z',
+        },
+      ],
+      recoveryRuns: [
+        {
+          id: 12,
+          status: 'completed',
+          conclusion: 'success',
+          created_at: '2026-12-14T06:14:00.000Z',
+          display_title: `release recovery ${SHA} close-issues`,
+          event: 'workflow_dispatch',
+          head_sha: SHA,
+          name: 'release',
+          run_attempt: 1,
+        },
+        {
+          id: 11,
+          status: 'completed',
+          conclusion: 'success',
+          created_at: '2026-12-14T06:13:30.000Z',
+          display_title: `release recovery ${SHA} close-issues`,
+          event: 'workflow_dispatch',
+          head_sha: SHA,
+          name: 'release',
+          run_attempt: 1,
+        },
+      ],
+      jobOutcomes: { '11:1': 'success', '12:1': 'skipped' },
+    })
+    const lines: string[] = []
+    applyPlan(reopeningPlan(), 'v2.0.0', command, (line) => lines.push(line))
+    expect(issue.state).toBe('OPEN')
+    expect(calls.some((call) => call[1] === 'issue')).toBe(false)
+    expect(lines).toEqual(['v2.0.0: skipped, closeout already completed'])
+  })
+
+  it('skips a reopened issue when the newest persisted success commit status confirms closeout', () => {
+    const issue = reopenedIssue()
+    const { command, calls } = recoveryCloseoutCommand({
+      stage: 'close-issues',
+      issue,
+      pushRun: false,
+      recoveryRun: false,
+      statuses: [
+        {
+          context: 'dsh-studio/closeout',
+          state: 'success',
+          created_at: '2026-12-14T06:14:00.000Z',
+        },
+        {
+          context: 'dsh-studio/closeout',
+          state: 'failure',
+          created_at: '2026-12-14T06:13:00.000Z',
+        },
+      ],
+    })
+    const lines: string[] = []
+    applyPlan(reopeningPlan(), 'v2.0.0', command, (line) => lines.push(line))
+    expect(issue.state).toBe('OPEN')
+    expect(calls.some((call) => call[1] === 'issue')).toBe(false)
+    expect(calls.some((call) => call[1] === 'run')).toBe(false)
+    expect(lines).toEqual(['v2.0.0: skipped, closeout already completed'])
+  })
+
+  it('finishes an interrupted closeout after a persisted failure status when the marker comment was already posted', () => {
+    const issue = reopenedIssue()
+    const { command, calls } = recoveryCloseoutCommand({
+      stage: 'close-issues',
+      issue,
+      pushRun: false,
+      recoveryRun: false,
+      statuses: [
+        {
+          context: 'dsh-studio/closeout',
+          state: 'failure',
+          created_at: '2026-12-14T06:13:00.000Z',
+        },
+      ],
+    })
+    applyPlan(reopeningPlan(), 'v2.0.0', command, () => undefined)
+    expect(issue.state).toBe('CLOSED')
+    expect(calls.filter((call) => call[1] === 'issue' && call[2] === 'comment')).toHaveLength(0)
+    expect(calls.filter((call) => call[1] === 'issue' && call[2] === 'close')).toHaveLength(1)
+  })
+
   it('refuses a --to after the release tag without commenting or closing issues', async () => {
     const root = await gitRepo()
     await commitArchive(root, '2026-11-01-old', '# Proposal\n')
@@ -1377,6 +1485,7 @@ describe('close-issues apply', () => {
           }),
         )
       }
+      if (name === 'gh' && isStatusesApi(args)) return ok('[]')
       if (name === 'gh' && isRecoveryHistoryApi(args)) return emptyRecoveryHistoryApi()
       if (name === 'gh' && args[0] === 'run' && args[1] === 'list') return ok('[]')
       if (name === 'gh' && args[0] === 'issue' && args[1] === 'view') {
@@ -1426,6 +1535,7 @@ describe('close-issues apply', () => {
           }),
         )
       }
+      if (name === 'gh' && isStatusesApi(args)) return ok('[]')
       if (name === 'gh' && isRecoveryHistoryApi(args)) return emptyRecoveryHistoryApi()
       if (name === 'gh' && args[0] === 'run' && args[1] === 'list') return ok('[]')
       if (name === 'gh' && args[0] === 'issue' && args[1] === 'view') {

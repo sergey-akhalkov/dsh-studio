@@ -43,6 +43,7 @@ const FAILED_CONCLUSIONS = new Set([
 const RECOVERY_TITLE = /^release recovery ([0-9a-f]{40}) (release|close-issues|publish)$/u
 const RECOVERY_PAGE_SIZE = 100
 const RECOVERY_MAX_PAGES = 1000
+const CLOSEOUT_CONTEXT = 'dsh-studio/closeout'
 
 function fail(message: string): never {
   throw new Error(`backlog release status: ${message}`)
@@ -302,6 +303,59 @@ function normalizeRecoveryRun(entry: Record<string, unknown>): Record<string, un
 type RecoveryPageRead =
   | { readonly ok: true; readonly runs: unknown[]; readonly totalCount?: number }
   | { readonly ok: false; readonly reason: string }
+
+type CloseoutStatus =
+  | { readonly kind: 'none' | 'success' }
+  | { readonly kind: 'failure'; readonly createdAt: string }
+  | { readonly kind: 'unavailable'; readonly reason: string }
+
+async function readCloseoutCommitStatus(input: {
+  readonly gh: CommandRunner
+  readonly options: Parameters<CommandRunner['run']>[2]
+  readonly repository: string
+  readonly commit: string
+}): Promise<CloseoutStatus> {
+  const repository = input.repository !== '' ? input.repository : '{owner}/{repo}'
+  const endpoint = `repos/${repository}/commits/${input.commit}/statuses?per_page=100`
+  const listed = await input.gh.run('gh', ['api', endpoint], input.options)
+  if (listed.exitCode !== 0 || listed.timedOut === true) {
+    return {
+      kind: 'unavailable',
+      reason: `the closeout commit statuses for ${input.commit} could not be read${listed.timedOut === true ? ' (timed out)' : ''}: ${firstLine(listed.stderr) || `exit ${String(listed.exitCode)}`}`,
+    }
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(listed.stdout) as unknown
+  } catch {
+    return {
+      kind: 'unavailable',
+      reason: `the closeout commit statuses for ${input.commit} returned unreadable JSON`,
+    }
+  }
+  if (!Array.isArray(parsed)) {
+    return {
+      kind: 'unavailable',
+      reason: `the closeout commit statuses for ${input.commit} returned no status list`,
+    }
+  }
+  for (const entry of parsed) {
+    if (!isRecord(entry) || entry.context !== CLOSEOUT_CONTEXT) continue
+    if (entry.state === 'success') return { kind: 'success' }
+    if (entry.state === 'failure') {
+      const raw = entry.created_at ?? entry.createdAt
+      if (typeof raw !== 'string' || Number.isNaN(Date.parse(raw))) {
+        return {
+          kind: 'unavailable',
+          reason: `the closeout commit statuses for ${input.commit} returned a closeout failure without a readable timestamp`,
+        }
+      }
+      return { kind: 'failure', createdAt: raw }
+    }
+    return { kind: 'none' }
+  }
+  return { kind: 'none' }
+}
 
 async function readRecoveryPage(input: {
   readonly gh: CommandRunner
@@ -739,6 +793,16 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
     env: appTokenEnv(input.token),
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   }
+  let commitStatus: CloseoutStatus = { kind: 'none' }
+  if (commit !== undefined) {
+    commitStatus = await readCloseoutCommitStatus({
+      gh: input.gh,
+      options: ghOptions,
+      repository,
+      commit,
+    })
+    if (commitStatus.kind === 'unavailable') uncertain.push('workflow')
+  }
   let release: ReleaseGithubObservation = { exists: false }
   const viewed = await input.gh.run(
     'gh',
@@ -812,11 +876,14 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
     }
   }
   const pushWorkflowRun = workflowRun
-  const originalCloseoutEvidence = await runCloseoutEvidence({
-    gh: input.gh,
-    options: ghOptions,
-    run: originalPushRun,
-  })
+  const statusCloseoutConfirmed = commitStatus.kind === 'success'
+  const originalCloseoutEvidence = statusCloseoutConfirmed
+    ? ({ status: 'confirmed' } as const)
+    : await runCloseoutEvidence({
+        gh: input.gh,
+        options: ghOptions,
+        run: originalPushRun,
+      })
   const originalAttemptFailed =
     originalCloseoutEvidence.status !== 'confirmed' &&
     originalCloseoutEvidence.failureObserved === true
@@ -837,11 +904,24 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
   ) {
     recoveryBoundary = originalPushRun
   }
+  if (commitStatus.kind === 'failure') {
+    const statusBoundary: Record<string, unknown> = { createdAt: commitStatus.createdAt }
+    const statusAt = runCreatedAt(statusBoundary)
+    const currentAt = recoveryBoundary === undefined ? undefined : runCreatedAt(recoveryBoundary)
+    if (
+      recoveryBoundary === undefined ||
+      currentAt === undefined ||
+      (statusAt !== undefined && statusAt > currentAt)
+    ) {
+      recoveryBoundary = statusBoundary
+    }
+  }
   let closeoutEvidence = originalCloseoutEvidence
   let chosenRecovery: Record<string, unknown> | undefined
   let recoveryHistoryUnavailable: string | undefined
   if (
     commit !== undefined &&
+    !statusCloseoutConfirmed &&
     (workflowRun?.conclusion !== 'success' || closeoutEvidence.status !== 'confirmed')
   ) {
     let fetched = 0
@@ -950,10 +1030,15 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
     workflowRun?.conclusion != null && FAILED_CONCLUSIONS.has(workflowRun.conclusion)
       ? workflowRun
       : undefined
+  const statusFailureRun =
+    commitStatus.kind === 'failure'
+      ? { status: 'completed', conclusion: 'failure', createdAt: commitStatus.createdAt }
+      : undefined
   const failureRun =
     state.phase === 'completed' || closeoutConfirmed
       ? undefined
       : (observedFailureRun ??
+        statusFailureRun ??
         (chosenRecovery !== undefined ? undefined : (persistedFailureRun ?? attemptFailureRun)))
   const pushFailureRun =
     pushWorkflowRun?.conclusion != null && FAILED_CONCLUSIONS.has(pushWorkflowRun.conclusion)

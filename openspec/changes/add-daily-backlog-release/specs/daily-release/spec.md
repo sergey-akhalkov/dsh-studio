@@ -554,6 +554,7 @@ The automation SHALL persist recoverable release state under `.dsh/backlog/relea
 - **AND** it reports no `close-issues` recovery stage for that release
 - **AND** the reopened issue does not block the next daily release
 
+
 #### Scenario: A confirmed recovery dispatch supersedes an original failed run
 
 - **WHEN** the original release workflow push run failed
@@ -597,6 +598,32 @@ The automation SHALL persist recoverable release state under `.dsh/backlog/relea
 - **THEN** persisted state and reports replace the value with a redaction marker
 - **AND** the raw authentication value is absent from both files
 
+### Requirement: Persisted closeout status
+
+The release workflow SHALL persist the closeout outcome for the original release SHA as a GitHub commit status with context `dsh-studio/closeout`, recording failure when the `close-issues` job fails and success when it completes. Host and CI SHALL read the newest status for that context as authoritative completion evidence: success keeps a completed release completed when an eligible issue is reopened, even if later recoveries skip closeout.
+
+#### Scenario: Persisted closeout success survives a vanished push run
+
+- **WHEN** a failed original push run recorded a closeout failure boundary
+- **AND** a later recovery completed closeout and recorded success
+- **AND** an even later recovery skipped closeout and an eligible released issue was reopened
+- **AND** the original failed push run is no longer listed
+- **THEN** Host and CI keep the release completed
+- **AND** they do not close or comment on the reopened issue again
+- **AND** the next daily release is not blocked by the completed release
+
+### Requirement: Closeout failure boundary ordering
+
+A failed closeout status SHALL restrict accepted recovery evidence to runs strictly after the recorded boundary even when the original failed push run is no longer listed. Without a visible original run or persisted boundary, ambiguous older recovery successes SHALL NOT authorize closing reopened issues.
+
+#### Scenario: A persisted failure boundary rejects stale recovery success
+
+- **WHEN** a failed original push run recorded a closeout failure boundary
+- **AND** an older recovery success predates that boundary
+- **AND** a recovery after the boundary skipped closeout
+- **AND** the original failed push run is no longer listed
+- **THEN** Host and CI do not treat the older recovery success as completion
+- **AND** a genuinely interrupted closeout can still finish after its marked comment without posting a second comment
 ### Requirement: Release monitoring and single escalation
 
 The existing monitor SHALL reconcile unfinished releases through `backlog_release status`. Explicit failures, inconsistent release state, blocked compatibility decisions, and publication pending for two hours SHALL produce at most one escalation issue per unresolved incident. Repeated observations SHALL reuse the same incident identity. Concurrent observations SHALL serialize incident creation under a lock bound covering slow GitHub searches and creates.

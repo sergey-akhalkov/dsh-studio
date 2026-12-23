@@ -162,6 +162,9 @@ describe('monitor release observation', () => {
           return Promise.resolve({ exitCode: 0, stdout: '', stderr: '' })
         }
         if (command === 'gh') {
+          if (args[0] === 'api' && (args.at(-1) ?? '').includes('/statuses?')) {
+            return Promise.resolve({ exitCode: 0, stdout: '[]', stderr: '' })
+          }
           if (args[0] === 'pr' && args[1] === 'list') {
             return Promise.resolve({ exitCode: 0, stdout: '[]', stderr: '' })
           }
@@ -272,6 +275,9 @@ describe('monitor release observation', () => {
           return Promise.resolve({ exitCode: 0, stdout: '', stderr: '' })
         }
         if (command === 'gh') {
+          if (args[0] === 'api' && (args.at(-1) ?? '').includes('/statuses?')) {
+            return Promise.resolve({ exitCode: 0, stdout: '[]', stderr: '' })
+          }
           if (args[0] === 'pr' && args[1] === 'list') {
             return Promise.resolve({ exitCode: 0, stdout: '[]', stderr: '' })
           }
@@ -414,6 +420,9 @@ describe('monitor release observation', () => {
           return Promise.resolve({ exitCode: 0, stdout: '', stderr: '' })
         }
         if (command === 'gh') {
+          if (args[0] === 'api' && (args.at(-1) ?? '').includes('/statuses?')) {
+            return Promise.resolve({ exitCode: 0, stdout: '[]', stderr: '' })
+          }
           if (args[0] === 'pr' && args[1] === 'list') {
             return Promise.resolve({ exitCode: 0, stdout: '[]', stderr: '' })
           }

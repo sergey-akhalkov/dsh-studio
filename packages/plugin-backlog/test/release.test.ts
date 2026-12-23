@@ -234,6 +234,7 @@ function scenarioFixture(input: Scenario): {
     if (command !== 'gh') return failed(`unexpected command ${command}`)
     if (args[0] === 'api') {
       const endpoint = args[args.length - 1] ?? ''
+      if (endpoint.includes('/statuses?')) return ok('[]')
       if (endpoint.includes('/releases')) {
         if (input.releasesRaw !== undefined) return ok(input.releasesRaw)
         const releases = (
@@ -988,6 +989,7 @@ describe('release window planning', () => {
       }
       if (args[0] === 'api') {
         const endpoint = args.at(-1) ?? ''
+        if (endpoint.includes('/statuses?')) return ok('[]')
         if (endpoint.includes('/releases')) {
           return ok(
             JSON.stringify([
@@ -2840,6 +2842,7 @@ describe('release window planning', () => {
           return ok(JSON.stringify({ nameWithOwner: 'owner/repo' }))
         if (args[0] === 'api') {
           const endpoint = args.at(-1) ?? ''
+          if (endpoint.includes('/statuses?')) return ok('[]')
           if (endpoint.includes('/releases')) return ok(JSON.stringify([fixture.releases]))
           if (endpoint.includes('/pulls?')) return ok('[[]]')
           const issue = /\/issues\/(\d+)$/u.exec(endpoint)?.[1]

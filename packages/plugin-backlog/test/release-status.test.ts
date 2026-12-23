@@ -73,6 +73,7 @@ interface Scenario {
   readonly recoveryRuns?: readonly Readonly<Record<string, unknown>>[]
   readonly recoveryTotalCount?: number
   readonly recoveryPageError?: { readonly page: number; readonly result: CommandResult }
+  readonly statuses?: readonly Readonly<Record<string, unknown>>[]
   readonly jobs?: Readonly<Record<string, readonly Readonly<Record<string, unknown>>[]>>
   readonly jobErrors?: Readonly<Record<string, CommandResult>>
   readonly issues?: Readonly<Record<number, unknown>>
@@ -151,6 +152,9 @@ function fixture(input: Scenario = {}) {
           isDraft: input.release.draft === true,
         }),
       )
+    }
+    if (args[0] === 'api' && (args.at(-1) ?? '').includes('/statuses?')) {
+      return ok(JSON.stringify(input.statuses ?? []))
     }
     if (args[0] === 'api' && (args.at(-1) ?? '').includes('/actions/workflows/release.yml/runs?')) {
       const endpoint = args.at(-1) ?? ''
@@ -3268,5 +3272,164 @@ describe('release reconciliation', () => {
     expect(result.reason).toContain('workflow is not confirmed successful')
     expect(result.decision?.decision).toBe('observe')
     expect(await readReleaseState(root)).toMatchObject({ phase: 'published' })
+  })
+
+  it.each(['visible', 'vanished'] as const)(
+    'confirms closeout past a persisted status failure boundary without local state when the original push is %s and a later recovery skipped after an earlier success',
+    async (pushMode) => {
+      const root = await tempRoot()
+      const advanced = 'f6'.repeat(20)
+      const message = `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${HEAD}\nBacklog-Occurrence: 2026-12-14\n`
+      const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+      const failedAt = new Date(NOW - 3 * 60_000).toISOString()
+      const boundaryAt = new Date(NOW - 2 * 60_000).toISOString()
+      const recoveredAt = new Date(NOW - 60_000).toISOString()
+      const stub = fixture({
+        remoteMain: advanced,
+        tag: COMMIT,
+        presentOnMain: true,
+        log: `${COMMIT}\u001f${message}\u001e\n`,
+        diffLog: `${proposal}\n`,
+        files: { [`${HEAD}:${proposal}`]: '# Proposal\n\nFixes #7\n' },
+        release: {},
+        statuses: [{ context: 'dsh-studio/closeout', state: 'failure', created_at: boundaryAt }],
+        runs:
+          pushMode === 'visible'
+            ? [
+                {
+                  databaseId: 10,
+                  status: 'completed',
+                  conclusion: 'failure',
+                  createdAt: failedAt,
+                  url: 'https://github.com/owner/repo/actions/runs/10',
+                  name: 'release',
+                  headSha: COMMIT,
+                  event: 'push',
+                  displayTitle: 'release',
+                },
+              ]
+            : [],
+        recoveryRuns: [
+          {
+            databaseId: 12,
+            status: 'completed',
+            conclusion: 'success',
+            createdAt: new Date(NOW).toISOString(),
+            url: 'https://github.com/owner/repo/actions/runs/12',
+            name: 'release',
+            headSha: advanced,
+            displayTitle: `release recovery ${COMMIT} close-issues`,
+            event: 'workflow_dispatch',
+          },
+          {
+            databaseId: 11,
+            status: 'completed',
+            conclusion: 'success',
+            createdAt: recoveredAt,
+            url: 'https://github.com/owner/repo/actions/runs/11',
+            name: 'release',
+            headSha: advanced,
+            displayTitle: `release recovery ${COMMIT} close-issues`,
+            event: 'workflow_dispatch',
+          },
+        ],
+        jobs: {
+          '10:1': [{ name: 'close-issues', status: 'completed', conclusion: 'failure' }],
+          '11:1': [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+          '12:1': [{ name: 'close-issues', status: 'completed', conclusion: 'skipped' }],
+        },
+        issues: { 7: { number: 7, state: 'OPEN', labels: [] } },
+      })
+      const result = await statusRelease({
+        root,
+        git: stub.git,
+        gh: stub.gh,
+        token: 'token',
+        repository: 'owner/repo',
+        now: NOW,
+      })
+      expect(result.found).toBe(true)
+      expect(result.phase).toBe('completed')
+      expect(result.observation.phase).toBe('completed')
+      expect(result.decision?.decision).toBe('none')
+      expect(result.incident).toBeUndefined()
+      expect(result.observation.issues).toMatchObject({ open: [7], closed: 0 })
+      expect(
+        stub.gh.calls.some(
+          (call) =>
+            call.args[0] === 'issue' && ['comment', 'close', 'edit'].includes(call.args[1] ?? ''),
+        ),
+      ).toBe(false)
+      expect(await readReleaseState(root)).toMatchObject({ phase: 'completed' })
+    },
+  )
+
+  it('does not accept a stale recovery before a persisted status failure boundary when a later recovery skipped closeout', async () => {
+    const root = await tempRoot()
+    const advanced = 'f6'.repeat(20)
+    const message = `release: 1.2.4\n\nBacklog-Release: 1.2.4\nRelease-Base: v1.2.3\nRelease-Head: ${HEAD}\nBacklog-Occurrence: 2026-12-14\n`
+    const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
+    const boundaryAt = new Date(NOW - 2 * 60_000).toISOString()
+    const stub = fixture({
+      remoteMain: advanced,
+      tag: COMMIT,
+      presentOnMain: true,
+      log: `${COMMIT}\u001f${message}\u001e\n`,
+      diffLog: `${proposal}\n`,
+      files: { [`${HEAD}:${proposal}`]: '# Proposal\n\nFixes #7\n' },
+      release: {},
+      statuses: [{ context: 'dsh-studio/closeout', state: 'failure', created_at: boundaryAt }],
+      runs: [],
+      recoveryRuns: [
+        {
+          databaseId: 11,
+          status: 'completed',
+          conclusion: 'success',
+          createdAt: new Date(NOW).toISOString(),
+          url: 'https://github.com/owner/repo/actions/runs/11',
+          name: 'release',
+          headSha: advanced,
+          displayTitle: `release recovery ${COMMIT} close-issues`,
+          event: 'workflow_dispatch',
+        },
+        {
+          databaseId: 8,
+          status: 'completed',
+          conclusion: 'success',
+          createdAt: new Date(NOW - 3 * 60_000).toISOString(),
+          url: 'https://github.com/owner/repo/actions/runs/8',
+          name: 'release',
+          headSha: advanced,
+          displayTitle: `release recovery ${COMMIT} close-issues`,
+          event: 'workflow_dispatch',
+        },
+      ],
+      jobs: {
+        '11:1': [{ name: 'close-issues', status: 'completed', conclusion: 'skipped' }],
+        '8:1': [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+      },
+      issues: { 7: { number: 7, state: 'OPEN', labels: [] } },
+    })
+    const result = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(result.found).toBe(true)
+    expect(result.phase).toBe('failed')
+    expect(result.observation.phase).toBe('failed')
+    expect(result.decision?.decision).toBe('escalate')
+    expect(result.observation.incident).toBe('ci-failed')
+    expect(result.observation.recoveryStage).toBe('close-issues')
+    expect(
+      stub.gh.calls.some(
+        (call) =>
+          call.args[0] === 'issue' && ['comment', 'close', 'edit'].includes(call.args[1] ?? ''),
+      ),
+    ).toBe(false)
+    expect(await readReleaseState(root)).toMatchObject({ phase: 'failed' })
   })
 })
