@@ -25,6 +25,7 @@ const FAILED_CONCLUSIONS = new Set([
     'action_required',
 ]);
 const RECOVERY_TITLE = /^release recovery ([0-9a-f]{40}) (release|close-issues|publish)$/u;
+const RECOVERY_RUN_JQ = '{total_count: .total_count, workflow_runs: [.workflow_runs[] | {id, status, conclusion, html_url, display_title, event, head_sha, name, run_attempt, created_at}]}';
 const RECOVERY_PAGE_SIZE = 100;
 const RECOVERY_MAX_PAGES = 1000;
 const STATUS_PAGE_SIZE = 100;
@@ -273,7 +274,7 @@ async function readCloseoutCommitStatus(input) {
 async function readRecoveryPage(input) {
     const repository = input.repository !== '' ? input.repository : '{owner}/{repo}';
     const endpoint = `repos/${repository}/actions/workflows/release.yml/runs?event=workflow_dispatch&per_page=${String(RECOVERY_PAGE_SIZE)}&page=${String(input.page)}`;
-    const listed = await input.gh.run('gh', ['api', endpoint], input.options);
+    const listed = await input.gh.run('gh', ['api', endpoint, '--jq', RECOVERY_RUN_JQ], input.options);
     if (listed.exitCode !== 0 || listed.timedOut === true) {
         return {
             ok: false,
