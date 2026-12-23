@@ -315,8 +315,8 @@ function negatedBreaking(text: string): boolean {
   if (normalized === '') return true
   return (
     /^(?:none|n\/a|nothing)(?:\s*$|\s*[.;:,!—–-])/iu.test(normalized) ||
-    /^no\s+(?:breaking|changes?\b|incompatib)/iu.test(normalized) ||
-    /^not\s+(?:a\s+)?breaking\b/iu.test(normalized) ||
+    /^no\s+(?:breaking|incompatib)/iu.test(normalized) ||
+    /^not\s+(?:an?\s+)?(?:breaking|incompatible)\b/iu.test(normalized) ||
     /^non[- ]?breaking\b/iu.test(normalized)
   )
 }
