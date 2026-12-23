@@ -69,6 +69,7 @@ const sleep = (milliseconds: number): Promise<void> =>
 async function acquireLock(
   workspace: string,
   ownerWriter: (path: string, text: string) => Promise<void> = writeFile,
+  attempts = LOCK_ATTEMPTS,
 ): Promise<() => Promise<void>> {
   const lock = join(workspace, LOCK_PATH)
   const ownerPath = join(lock, 'owner.json')
@@ -96,7 +97,7 @@ async function acquireLock(
     if ((owner as { token?: unknown }).token !== token) return
     await rm(lock, { recursive: true, force: true })
   }
-  for (let attempt = 0; attempt < LOCK_ATTEMPTS; attempt += 1) {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
     try {
       // Publishing the fully initialized directory atomically closes the gap
       // between taking the lock and making its owner readable.
@@ -374,10 +375,11 @@ async function transaction<T>(
   action: (reservations: LaneRootReservation[], root: string) => Promise<T>,
   ownerWriter?: (path: string, text: string) => Promise<void>,
   resolvedRoot?: string,
+  lockAttempts?: number,
 ): Promise<T> {
   const root = resolvedRoot ?? (await storeRoot(workspace))
   return serialize(root, async () => {
-    const release = await acquireLock(root, ownerWriter)
+    const release = await acquireLock(root, ownerWriter, lockAttempts)
     try {
       await migrateLegacyStore(workspace, root)
       const reservations = await readReservations(root)
@@ -601,29 +603,45 @@ export async function bindLaneRootLaunchCall(
   session: string,
   launchCallId: string,
   store?: string,
+  options: {
+    readonly allowTakeover?: boolean
+    readonly expectedLaunchCallId?: string
+    readonly lockAttempts?: number
+  } = {},
 ): Promise<void> {
-  await transaction(store ?? workspace, async (reservations, root) => {
-    const existing = reservations.find(
-      (entry) => entry.callId === callId && entry.session === session,
-    )
-    if (existing === undefined) {
-      throw new LaneRootStoreError(
-        `the lane root reservation for call "${callId}" is missing or belongs to another session`,
+  await transaction(
+    store ?? workspace,
+    async (reservations, root) => {
+      const existing = reservations.find(
+        (entry) => entry.callId === callId && entry.session === session,
       )
-    }
-    if (existing.launchCallId !== undefined && existing.launchCallId !== launchCallId) {
-      throw new LaneRootStoreError(
-        `the lane root reservation for call "${callId}" is already bound to call "${existing.launchCallId}"`,
+      if (existing === undefined) {
+        throw new LaneRootStoreError(
+          `the lane root reservation for call "${callId}" is missing or belongs to another session`,
+        )
+      }
+      if (existing.launchCallId === launchCallId) return
+      if (
+        existing.launchCallId !== undefined &&
+        (options.allowTakeover !== true ||
+          (options.expectedLaunchCallId !== undefined &&
+            existing.launchCallId !== options.expectedLaunchCallId))
+      ) {
+        throw new LaneRootStoreError(
+          `the lane root reservation for call "${callId}" is already bound to call "${existing.launchCallId}"`,
+        )
+      }
+      await writeReservations(
+        root,
+        reservations.map((entry) =>
+          entry === existing ? { ...entry, launchCallId, updatedAt: Date.now() } : entry,
+        ),
       )
-    }
-    if (existing.launchCallId === launchCallId) return
-    await writeReservations(
-      root,
-      reservations.map((entry) =>
-        entry === existing ? { ...entry, launchCallId, updatedAt: Date.now() } : entry,
-      ),
-    )
-  })
+    },
+    undefined,
+    undefined,
+    options.lockAttempts,
+  )
 }
 
 /** Mark one confirmed reservation as the current owner of its change lane. */

@@ -18587,6 +18587,100 @@ describe('lane root guard and liveness', { timeout: 120_000 }, () => {
     }
   })
 
+  it('admits one fresh-callId send_message retry after unfinished PENDING bindings', async () => {
+    const workspace = await gitGateWorkspace()
+    const options = {
+      taskProgress: false,
+      laneFanout: false,
+      loopPrepared: false,
+      subagents: {
+        resolveName: async (_agent: unknown, name: string) =>
+          name === 'worker-resume' ? 'child-resume' : Promise.reject(new Error('unknown')),
+      },
+    }
+    const host = await engineGateHost(workspace, options, {
+      checkpointApplicability: { minToolCalls: 1000 },
+    })
+    try {
+      execFileSync('git', ['worktree', 'add', '../wt-msg-fresh', '-b', 'wt-msg-fresh'], {
+        cwd: workspace,
+        stdio: 'ignore',
+      })
+    } catch {
+      // An existing worktree is reused.
+    }
+    const root = await realpath(join(workspace, '..', 'wt-msg-fresh'))
+    const session = String((host.agent.session as { readonly id?: unknown }).id)
+    await rememberRetiredRoot(await laneRootStoreRoot(workspace), 'child-resume', root, session, {
+      change: 'auth',
+      lane: 'auth#1',
+    })
+    const args = { agent: 'worker-resume', message: 'continue lane' }
+    let nextCalls = 0
+    const next = async (): Promise<{ readonly kind: 'continue' }> => {
+      nextCalls += 1
+      return { kind: 'continue' }
+    }
+    const original = 'call-msg-fresh-original'
+    const first = await host.emit(
+      'tools/pre-execute',
+      { agent: host.agent, callId: original, name: 'send_message', arguments: args },
+      next,
+    )
+    expect(first).toMatchObject({ kind: 'deny' })
+    await waitFor(async () =>
+      (await laneRootReservations(workspace)).some((entry) => entry.callId === original),
+    )
+    let allowedCallId = ''
+    const deadline = Date.now() + 10_000
+    for (
+      let attempt = 0;
+      attempt < 120 && Date.now() < deadline && allowedCallId === '';
+      attempt += 1
+    ) {
+      const callId = `call-msg-fresh-retry-${String(attempt)}`
+      const decision = await host.emit(
+        'tools/pre-execute',
+        { agent: host.agent, callId, name: 'send_message', arguments: args },
+        next,
+      )
+      const result = decision as { readonly kind?: string; readonly reason?: string } | undefined
+      if (result?.kind === 'continue') {
+        allowedCallId = callId
+        break
+      }
+      expect(result?.kind, JSON.stringify(result)).toBe('deny')
+      expect(result?.reason ?? '', JSON.stringify(result)).toContain(
+        'workflows state is being prepared',
+      )
+      expect(result?.reason ?? '', JSON.stringify(result)).not.toContain('already bound')
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    expect(allowedCallId).not.toBe('')
+    expect(nextCalls).toBe(1)
+    expect(await laneRootReservations(workspace)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          callId: original,
+          launchCallId: allowedCallId,
+          change: 'auth',
+        }),
+      ]),
+    )
+    const afterAdmission = await host.emit(
+      'tools/pre-execute',
+      {
+        agent: host.agent,
+        callId: 'call-msg-fresh-after-admission',
+        name: 'send_message',
+        arguments: args,
+      },
+      next,
+    )
+    expect(afterAdmission).toMatchObject({ kind: 'deny' })
+    expect(nextCalls).toBe(1)
+  })
+
   it('admits a new-callId retry when both installed guards are active', async () => {
     const workspace = await gitGateWorkspace()
     const host = await engineGateHost(
