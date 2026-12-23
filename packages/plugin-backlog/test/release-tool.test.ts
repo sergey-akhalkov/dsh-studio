@@ -371,6 +371,113 @@ describe('backlog_release Host tool', () => {
     ).toBe(false)
   })
 
+  it('blocks a disabled-job preliminary plan while the previous release closeout is unfinished', async () => {
+    const root = await tempRoot()
+    await updateReleaseState(root, () => ({
+      ...initialReleaseState({
+        repository: 'owner/repo',
+        occurrence: '2026-12-13',
+        runId: 'run-old',
+        baseline: { tag: 'v1.2.2', commit: TREE, version: '1.2.2' },
+        head: HEAD,
+        version: '1.2.3',
+        expectedIssues: [7],
+        phase: 'closing_issues',
+        now: NOW - 86_400_000,
+      }),
+      preparedCommit: BASE,
+      preparedTree: TREE,
+    }))
+    const incidentIssues: Array<Record<string, unknown>> = []
+    const stub = planStub({
+      logSubject: 'docs: describe the release',
+      incidentIssues,
+      releaseView: () =>
+        ok(
+          JSON.stringify({
+            tagName: 'v1.2.3',
+            url: 'https://github.com/owner/repo/releases/tag/v1.2.3',
+            isDraft: false,
+          }),
+        ),
+      runList: () =>
+        ok(
+          JSON.stringify([
+            {
+              databaseId: 5,
+              status: 'completed',
+              conclusion: 'failure',
+              url: 'https://github.com/owner/repo/actions/runs/5',
+              name: 'release',
+              headSha: BASE,
+              event: 'push',
+              displayTitle: 'release',
+            },
+          ]),
+        ),
+      runView: () =>
+        ok(
+          JSON.stringify({
+            jobs: [{ name: 'close-issues', status: 'completed', conclusion: 'failure' }],
+          }),
+        ),
+      issueView: () => ok(JSON.stringify({ number: 7, state: 'OPEN', labels: [] })),
+    })
+    const config = parseBacklogConfig(undefined, root)
+    expect(config.jobs.find((job) => job.kind === 'release')?.enabled).toBe(false)
+    const tool = toolFor(root, stub, config)
+    const before = await readReleaseState(root)
+    const result = (await tool.execute({ action: 'plan' }, EXEC)) as {
+      enabled: boolean
+      plan: {
+        decision: string
+        blockers: string[]
+        commits: Array<{ sha: string; subject: string }>
+        version?: string
+        recovery?: {
+          phase: string
+          recoveryStage?: string
+          incident?: string
+          version?: string
+          tag?: string
+        }
+      }
+    }
+    expect(result.enabled).toBe(false)
+    expect(result.plan.decision).toBe('blocked')
+    expect(result.plan.version).toBeUndefined()
+    expect(result.plan.blockers.join(' ')).toContain('close-issues')
+    expect(result.plan.recovery).toMatchObject({
+      phase: 'failed',
+      recoveryStage: 'close-issues',
+      incident: 'ci-failed',
+      version: '1.2.3',
+      tag: 'v1.2.3',
+    })
+    expect(result.plan.commits.map((commit) => commit.subject)).toEqual([
+      'docs: describe the release',
+    ])
+    expect(await readReleaseState(root)).toEqual(before)
+    expect(incidentIssues).toHaveLength(0)
+    expect(
+      stub.calls.some(
+        (call) =>
+          call.command === 'gh' &&
+          call.args[0] === 'run' &&
+          call.args[1] === 'view' &&
+          call.args[2] === '5',
+      ),
+    ).toBe(true)
+    expect(
+      stub.calls.some(
+        (call) =>
+          (call.command === 'gh' && call.args[0] === 'issue' && call.args[1] === 'create') ||
+          (call.command === 'git' &&
+            ['add', 'commit', 'push', 'switch', 'checkout'].includes(call.args[0] ?? '')),
+      ),
+    ).toBe(false)
+  })
+
   it('refuses prepare and publish while disabled before any writes or token mint', async () => {
     const root = await tempRoot()
     const stub = planStub()

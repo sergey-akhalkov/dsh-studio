@@ -4,6 +4,7 @@ import { type CommandRunner, defaultCommandRunner } from './command.js'
 import { appTokenEnv, isAppAccount } from './github.js'
 import { IMPLEMENTATION_PREFIX, RELEASE_PREFIX, TARGET_BRANCH } from './implementation.js'
 import { markdownProseLines } from './release-markdown.js'
+import { observeRelease, type ReleaseObservation } from './release-status.js'
 import { readIdentity } from './state.js'
 
 /**
@@ -85,6 +86,18 @@ export interface ReleaseWindowPlan {
   readonly competingReleasePullRequest?: number
   readonly bump?: ReleaseBump
   readonly version?: string
+  /** An unfinished previous release that blocks a new release. */
+  readonly recovery?: ReleaseRecovery
+}
+
+/** The read-only recovery state of the previous release, without persisting or escalating. */
+export interface ReleaseRecovery {
+  readonly phase: ReleaseObservation['phase']
+  readonly reason: string
+  readonly recoveryStage?: ReleaseObservation['recoveryStage']
+  readonly incident?: string
+  readonly version?: string
+  readonly tag?: string
 }
 
 export interface ReleasePlannerInput {
@@ -446,6 +459,8 @@ interface WindowState {
   excludedIssues: number[]
   competingReleasePullRequest?: number
   dependencyOnly?: boolean
+  recovery?: ReleaseRecovery
+  recoveryBlocker?: string
 }
 
 interface WindowOutcome {
@@ -459,9 +474,23 @@ interface WindowOutcome {
 }
 
 function finishPlan(state: WindowState, outcome: WindowOutcome): ReleaseWindowPlan {
+  const recoveryBlocker = state.recoveryBlocker
+  const blockers = [
+    ...new Set([
+      ...(outcome.blockers ?? []),
+      ...(recoveryBlocker === undefined ? [] : [recoveryBlocker]),
+    ]),
+  ]
+  const decision: ReleaseDecision = recoveryBlocker === undefined ? outcome.decision : 'blocked'
+  const reason =
+    recoveryBlocker === undefined
+      ? outcome.reason
+      : outcome.decision === 'blocked'
+        ? `${outcome.reason}; ${recoveryBlocker}`
+        : `${recoveryBlocker}; ${outcome.reason}`
   return {
-    decision: outcome.decision,
-    reason: outcome.reason,
+    decision,
+    reason,
     classification: outcome.classification,
     head: state.head,
     ...(state.baseline === undefined ? {} : { baseline: state.baseline }),
@@ -472,15 +501,55 @@ function finishPlan(state: WindowState, outcome: WindowOutcome): ReleaseWindowPl
     filesTruncated: state.filesTruncated,
     issues: state.issues,
     excludedIssues: state.excludedIssues,
-    blockers: outcome.blockers ?? [],
+    blockers,
     deferred: outcome.deferred ?? false,
     ...(state.dependencyOnly === true ? { dependencyOnly: true } : {}),
     ...(state.competingReleasePullRequest === undefined
       ? {}
       : { competingReleasePullRequest: state.competingReleasePullRequest }),
-    ...(outcome.bump === undefined ? {} : { bump: outcome.bump }),
-    ...(outcome.version === undefined ? {} : { version: outcome.version }),
+    ...(decision === 'blocked'
+      ? {}
+      : {
+          ...(outcome.bump === undefined ? {} : { bump: outcome.bump }),
+          ...(outcome.version === undefined ? {} : { version: outcome.version }),
+        }),
+    ...(state.recovery === undefined ? {} : { recovery: state.recovery }),
   }
+}
+
+/** The previous release blocks a new plan while it is unfinished, failed, or inconsistent. */
+function priorReleaseRecovery(observation: ReleaseObservation): ReleaseRecovery | undefined {
+  if (!observation.found || observation.phase === 'none') return undefined
+  const phase = observation.phase
+  if (phase === 'completed' || phase === 'no_changes' || phase === 'deferred') return undefined
+  const active =
+    phase === 'prepared' ||
+    phase === 'push_pending' ||
+    phase === 'ci_pending' ||
+    phase === 'published' ||
+    phase === 'closing_issues'
+  if (!active && observation.recoveryStage === undefined && observation.incident === undefined) {
+    return undefined
+  }
+  return {
+    phase,
+    reason: observation.reason,
+    ...(observation.recoveryStage === undefined
+      ? {}
+      : { recoveryStage: observation.recoveryStage }),
+    ...(observation.incident === undefined ? {} : { incident: observation.incident }),
+    ...(observation.state?.version === undefined || observation.state.version === ''
+      ? {}
+      : { version: observation.state.version }),
+    ...(observation.tag === undefined ? {} : { tag: observation.tag.name }),
+  }
+}
+
+function recoveryBlockerOf(recovery: ReleaseRecovery): string {
+  const release = recovery.tag ?? (recovery.version === undefined ? '' : `v${recovery.version}`)
+  const stage =
+    recovery.recoveryStage === undefined ? '' : ` (recovery stage: ${recovery.recoveryStage})`
+  return `the previous release${release === '' ? '' : ` ${release}`} is unfinished in phase ${recovery.phase}${stage}: ${recovery.reason}; reconcile it with backlog_release status before preparing another release`
 }
 
 /** One commit log record: `%H%x1f%s%x1e` or `%H%x1f%b%x1e`. */
@@ -752,6 +821,20 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
       fail('the repository identity could not be read; no implementation merge can be confirmed')
     }
     repositoryOwner = repositoryName.split('/')[0] as string
+  }
+  if (input.gh !== undefined && input.token !== undefined) {
+    const observation = await observeRelease({
+      root: input.root,
+      git: input.git,
+      gh: input.gh,
+      token: input.token,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    const recovery = priorReleaseRecovery(observation)
+    if (recovery !== undefined) {
+      state.recovery = recovery
+      state.recoveryBlocker = recoveryBlockerOf(recovery)
+    }
   }
 
   /** Every published stable release tag the checkout carries whose target is on `head` history. */
