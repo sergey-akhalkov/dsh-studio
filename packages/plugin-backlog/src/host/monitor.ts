@@ -974,31 +974,108 @@ function decideEntry(entry: MonitorEntry, input: MonitorSnapshot): MonitorDecisi
       ignored,
     }
   }
-  if (conflictObligation && entry.localConflictResolution === 'resolved') {
+  if (conflictObligation) {
     if (archive !== undefined) {
       return {
         ...base,
         action: 'unarchive',
         reasons: [
-          'the archived branch carries a completed local conflict resolution; restore the active change, keep the conflict obligation, and publish the resolution by an ordinary push',
+          entry.localConflictResolution === 'resolved'
+            ? 'the archived branch carries a completed local conflict resolution; restore the active change, keep the conflict obligation, and publish the resolution by an ordinary push'
+            : 'a recorded post-archive conflict obligation requires restoring the active change for a fresh integration review',
         ],
         ignored,
       }
     }
-    if (entry.localBranchHead !== head) {
+    const status = entry.integrationStatus
+    if (status === undefined) {
       return {
         ...base,
-        action: 'update',
+        action: 'wait',
+        remarksDeferred: true,
         reasons: [
-          'the recorded conflict has a confirmed completed local resolution that is not published yet; the ordinary update push publishes it and requires a fresh integration PASS',
+          entry.integrationError ??
+            'the shared integration readiness and merge state are unavailable; the conflict cannot be verified',
         ],
         ignored,
+      }
+    }
+    const contractProblem = integrationStatusContractError(status)
+    if (contractProblem !== undefined) {
+      return {
+        ...base,
+        action: 'wait',
+        remarksDeferred: true,
+        reasons: [
+          `the shared integration readiness and merge state are incompatible (${contractProblem}); the conflict cannot be verified`,
+        ],
+        ignored,
+      }
+    }
+    if (entry.localConflictResolution === 'resolved') {
+      if (entry.localBranchHead !== head) {
+        return {
+          ...base,
+          action: 'update',
+          reasons: [
+            'the recorded conflict has a confirmed completed local resolution that is not published yet; the ordinary update push publishes it and requires a fresh integration PASS',
+          ],
+          ignored,
+        }
+      }
+    } else {
+      const attempt = status.conflictAt
+      const attemptHead = attempt?.branchHead
+      if (attempt === undefined || attemptHead === undefined || !COMMIT.test(attemptHead)) {
+        return {
+          ...base,
+          action: 'wait',
+          remarksDeferred: true,
+          reasons: [
+            'the persisted review-required conflict state names no readable attempted head; the conflict cannot be automated',
+          ],
+          ignored,
+        }
+      }
+      if (head === attemptHead) {
+        if (entry.localConflictResolution === 'unverifiable') {
+          return {
+            ...base,
+            action: 'wait',
+            remarksDeferred: true,
+            reasons: [
+              'the local conflict resolution of the change worktree cannot be verified; repair the worktree before publishing',
+            ],
+            ignored,
+          }
+        }
+        if (!conflictEscalated(entry.monitor, attempt)) {
+          return {
+            ...base,
+            action: 'escalate',
+            remarksDeferred: true,
+            escalation: { baseHead: attempt.baseHead, branchHead: attempt.branchHead },
+            reasons: [
+              'the base merge conflicts with the branch; the conflict obligation is recorded and the branch is unchanged, so the owner is escalated once to resolve it',
+            ],
+            ignored,
+          }
+        }
+        return {
+          ...base,
+          action: 'wait',
+          remarksDeferred: true,
+          reasons: [
+            'the recorded conflict obligation waits for a completed resolution on the branch',
+          ],
+          ignored,
+        }
       }
     }
   }
   if (entry.pullRequest.mergeable === 'CONFLICTING') {
-    const status = entry.integrationStatus
     if (kind.kind === 'implementation') {
+      const status = entry.integrationStatus
       if (status === undefined) {
         return {
           ...base,
@@ -1023,65 +1100,7 @@ function decideEntry(entry: MonitorEntry, input: MonitorSnapshot): MonitorDecisi
           ignored,
         }
       }
-      if (status.state === 'review-required') {
-        const attempt = status.conflictAt
-        const attemptHead = attempt?.branchHead
-        if (attempt === undefined || attemptHead === undefined || !COMMIT.test(attemptHead)) {
-          return {
-            ...base,
-            action: 'wait',
-            remarksDeferred: true,
-            reasons: [
-              'the persisted review-required conflict state names no readable attempted head; the conflict cannot be automated',
-            ],
-            ignored,
-          }
-        }
-        if (head === attemptHead) {
-          if (entry.localConflictResolution === 'resolved' && entry.localBranchHead !== head) {
-            return {
-              ...base,
-              action: 'update',
-              reasons: [
-                'the recorded conflict has a confirmed completed local resolution that is not published yet; the ordinary update push publishes it and requires a fresh integration PASS',
-              ],
-              ignored,
-            }
-          }
-          if (entry.localConflictResolution === 'unverifiable') {
-            return {
-              ...base,
-              action: 'wait',
-              remarksDeferred: true,
-              reasons: [
-                'the local conflict resolution of the change worktree cannot be verified; repair the worktree before publishing',
-              ],
-              ignored,
-            }
-          }
-          if (!conflictEscalated(entry.monitor, attempt)) {
-            return {
-              ...base,
-              action: 'escalate',
-              remarksDeferred: true,
-              escalation: { baseHead: attempt.baseHead, branchHead: attempt.branchHead },
-              reasons: [
-                'the base merge conflicts with the branch; the conflict obligation is recorded and the branch is unchanged, so the owner is escalated once to resolve it',
-              ],
-              ignored,
-            }
-          }
-          return {
-            ...base,
-            action: 'wait',
-            remarksDeferred: true,
-            reasons: [
-              'the recorded conflict obligation waits for a completed resolution on the branch',
-            ],
-            ignored,
-          }
-        }
-      } else {
+      if (status.state !== 'review-required') {
         return {
           ...base,
           action: 'update',

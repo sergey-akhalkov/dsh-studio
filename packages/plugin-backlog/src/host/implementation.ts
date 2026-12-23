@@ -286,6 +286,50 @@ export function integrationStatusContractError(value: unknown): string | undefin
   return undefined
 }
 
+/** The incompatible merge-authorization response shape, or undefined when coherent. */
+export function mergeAuthorizationContractError(value: unknown): string | undefined {
+  if (!isRecord(value)) return `expected an object, got ${valueKind(value)}`
+  if (value['ok'] === true) return undefined
+  if (value['ok'] === false) {
+    return typeof value['reason'] === 'string' && value['reason'].trim() !== ''
+      ? undefined
+      : 'denial reason must be a non-empty string'
+  }
+  return 'ok must be a boolean'
+}
+
+/** The incompatible merge-gate base-update response shape, or undefined when coherent. */
+export function mergeBaseUpdateContractError(value: unknown): string | undefined {
+  if (!isRecord(value)) return `expected an object, got ${valueKind(value)}`
+  if (value['ok'] === true) {
+    if (typeof value['head'] !== 'string' || !COMMIT.test(value['head'])) {
+      return 'head must be a 40-hex commit id'
+    }
+    if (value['transition'] !== 'no-op' && value['transition'] !== 'updated') {
+      return 'transition must be "no-op" or "updated"'
+    }
+    return undefined
+  }
+  if (value['ok'] === false) {
+    if (typeof value['reason'] !== 'string' || value['reason'].trim() === '') {
+      return 'denial reason must be a non-empty string'
+    }
+    const conflict = value['conflict']
+    if (conflict === undefined) return undefined
+    if (
+      !isRecord(conflict) ||
+      typeof conflict['baseHead'] !== 'string' ||
+      typeof conflict['branchHead'] !== 'string' ||
+      !COMMIT.test(conflict['baseHead']) ||
+      !COMMIT.test(conflict['branchHead'])
+    ) {
+      return 'conflict must name baseHead and branchHead as 40-hex commit ids'
+    }
+    return undefined
+  }
+  return 'ok must be a boolean'
+}
+
 function parseJson(text: string, what: string): unknown {
   try {
     return JSON.parse(text)

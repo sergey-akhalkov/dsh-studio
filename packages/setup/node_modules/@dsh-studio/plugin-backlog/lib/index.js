@@ -8,7 +8,7 @@ import { defaultCommandRunner, dependencyCommandRunner } from './command.js';
 import { readBacklogConfig, trackerBoundaryError } from './config.js';
 import { buildDependencyTool } from './dependency.js';
 import { fetchGithubApi, mintInstallationToken, readPrivateKey, } from './github.js';
-import { buildImplementationTool, integrationPassContractError, integrationStatusContractError, } from './implementation.js';
+import { buildImplementationTool, integrationPassContractError, integrationStatusContractError, mergeAuthorizationContractError, mergeBaseUpdateContractError, } from './implementation.js';
 import { buildIssueTool } from './issue-delivery.js';
 import { buildMonitorTool } from './monitor.js';
 import { PERFORMANCE_JOB, PROJECT_EVIDENCE_SERVICE, } from './performance-contract.js';
@@ -227,9 +227,25 @@ export function mergeGateService(service) {
         typeof service.baseUpdate !== 'function') {
         return undefined;
     }
+    const authorize = service.authorize.bind(service);
+    const baseUpdate = service.baseUpdate.bind(service);
     return {
-        authorize: service.authorize.bind(service),
-        baseUpdate: service.baseUpdate.bind(service),
+        authorize: async (input) => {
+            const result = await authorize(input);
+            const problem = mergeAuthorizationContractError(result);
+            if (problem !== undefined) {
+                throw new Error(`the workflows merge gate authorization response is incompatible: ${problem}`);
+            }
+            return result;
+        },
+        baseUpdate: async (input) => {
+            const result = await baseUpdate(input);
+            const problem = mergeBaseUpdateContractError(result);
+            if (problem !== undefined) {
+                throw new Error(`the workflows merge gate base-update response is incompatible: ${problem}`);
+            }
+            return result;
+        },
     };
 }
 /**

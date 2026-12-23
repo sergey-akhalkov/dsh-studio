@@ -877,7 +877,15 @@ Added body.
     await write(root, 'openspec/changes/auth/specs/workflows/spec.md', DELTA)
     const reviewed = await commit(root, 'reviewed change')
     if (options.specPass !== false) await specPass(root)
-    await integrationPass(root, reviewed)
+    const derived = await readExpectedConformance(join(root, 'openspec', 'changes', 'auth'))
+    if (!derived.ok) throw new Error(derived.error)
+    await integrationPass(root, reviewed, {
+      conformance: derived.expected.ids.map((id) => ({
+        id,
+        status: 'met',
+        evidence: 'src/engine.ts; vitest',
+      })),
+    })
     await mkdir(join(root, 'openspec', 'changes', 'archive'), { recursive: true })
     git(root, 'mv', 'openspec/changes/auth', 'openspec/changes/archive/2026-01-01-auth')
     await write(root, 'openspec/specs/workflows/spec.md', EXPECTED)
@@ -992,6 +1000,48 @@ Added body.
         runGit: defaultGit,
       }),
     ).toMatchObject({ ok: false, reason: expect.stringContaining('archive') })
+  })
+
+  it('requires the complete conformance ledger to authorize an archived candidate', async () => {
+    const { root, archivedHead } = await archivedAuthorized()
+    git(root, 'branch', 'work', archivedHead)
+    git(root, 'branch', 'target', archivedHead)
+    git(root, 'checkout', 'work')
+    const authorize = () =>
+      authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'target',
+        runGit: defaultGit,
+      })
+    expect(await authorize()).toEqual({ ok: true })
+    const derived = await readExpectedConformance(
+      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'),
+    )
+    if (!derived.ok) throw new Error(derived.error)
+    const rows = derived.expected.ids.map((id) => ({
+      id,
+      status: 'met',
+      evidence: 'src/engine.ts; vitest',
+    }))
+    await updateIntegrationRecord(root, { conformance: [] })
+    expect(await authorize()).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('does not match the current expected IDs'),
+    })
+    await updateIntegrationRecord(root, { conformance: rows.slice(0, 1) })
+    expect(await authorize()).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('does not match the current expected IDs'),
+    })
+    await updateIntegrationRecord(root, { conformance: undefined })
+    expect(await authorize()).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('predates the conformance ledger'),
+    })
+    await updateIntegrationRecord(root, { conformance: rows })
+    expect(await authorize()).toEqual({ ok: true })
   })
 
   it('rejects an archived candidate with missing approvals or a wrong digest', async () => {
@@ -1346,6 +1396,45 @@ describe('managed merge authorization', () => {
         runGit: defaultGit,
       }),
     ).toMatchObject({ ok: false, reason: expect.stringContaining('integration-review') })
+  })
+
+  it('names the fresh integration-review start remedy for non-PASS verdicts', async () => {
+    const { root, head } = await approvedChange()
+    git(root, 'branch', 'work')
+    git(root, 'checkout', 'work')
+    git(root, 'branch', 'base', head)
+    const remedy = 'workflows(action: "start", definitionId: "integration-review", change: "auth")'
+    await integrationPass(root, head, {
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P1',
+          class: 'correctness',
+          title: 'Fix the cover',
+          evidence: 'src/engine.ts',
+          fix: 'Add the check',
+        },
+      ],
+    })
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false, reason: expect.stringContaining(remedy) })
+    await integrationPass(root, head, { verdict: 'ERROR', failureClass: 'timeout' })
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false, reason: expect.stringContaining(remedy) })
   })
 
   it('records a final authorization conflict and keeps the obligation after a clean base advance', async () => {

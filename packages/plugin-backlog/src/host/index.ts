@@ -22,6 +22,8 @@ import {
   integrationPassContractError,
   integrationStatusContractError,
   type MergeGateApi,
+  mergeAuthorizationContractError,
+  mergeBaseUpdateContractError,
   type ReviewStatusApi,
 } from './implementation.js'
 import { buildIssueTool, type IssueSessionApi } from './issue-delivery.js'
@@ -328,9 +330,27 @@ export function mergeGateService(service: unknown): MergeGateApi | undefined {
   ) {
     return undefined
   }
+  const authorize = service.authorize.bind(service) as MergeGateApi['authorize']
+  const baseUpdate = service.baseUpdate.bind(service) as MergeGateApi['baseUpdate']
   return {
-    authorize: service.authorize.bind(service) as MergeGateApi['authorize'],
-    baseUpdate: service.baseUpdate.bind(service) as MergeGateApi['baseUpdate'],
+    authorize: async (input): Promise<Awaited<ReturnType<MergeGateApi['authorize']>>> => {
+      const result: unknown = await authorize(input)
+      const problem = mergeAuthorizationContractError(result)
+      if (problem !== undefined) {
+        throw new Error(
+          `the workflows merge gate authorization response is incompatible: ${problem}`,
+        )
+      }
+      return result as Awaited<ReturnType<MergeGateApi['authorize']>>
+    },
+    baseUpdate: async (input): Promise<Awaited<ReturnType<MergeGateApi['baseUpdate']>>> => {
+      const result: unknown = await baseUpdate(input)
+      const problem = mergeBaseUpdateContractError(result)
+      if (problem !== undefined) {
+        throw new Error(`the workflows merge gate base-update response is incompatible: ${problem}`)
+      }
+      return result as Awaited<ReturnType<MergeGateApi['baseUpdate']>>
+    },
   }
 }
 
