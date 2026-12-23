@@ -1334,6 +1334,199 @@ describe('integration readiness, base updates, and final merge authorization', (
     }
   })
 
+  it('escalates an archived conflict once, restores it, and keeps the saved-pair escalation after push', () => {
+    const obligation = { baseHead: NEXT, branchHead: HEAD }
+    const resolution = 'c'.repeat(40)
+    const resolvedHead = 'd'.repeat(40)
+    const status = {
+      readiness: { ready: false, state: 'incomplete' as const, detail: '', remedy: '' },
+      state: 'review-required' as const,
+      conflictAt: obligation,
+    }
+    const archive = {
+      change: 'auth',
+      pullRequest: 5,
+      h1: BEFORE,
+      h2: HEAD,
+      verified: true as const,
+      archivedAt: '2026-01-01T00:30:00.000Z',
+    }
+    const archivedConflict = plan({
+      pullRequest: {
+        ...entry().pullRequest,
+        headRefName: 'automation/impl/auth',
+        headRefOid: HEAD,
+        baseRefOid: NEXT,
+        mergeable: 'CONFLICTING',
+      },
+      presentation: { headSha: HEAD, presentedAt: PRESENTED_AT, commentId: 1 },
+      approval: { reviewId: 5, commitSha: HEAD, approvedAt: APPROVED_AT },
+      monitor: { processedReviews: [5], archive },
+      integration: false,
+      integrationStatus: status,
+      localConflictResolution: 'unresolved',
+      localBranchHead: HEAD,
+    })
+    expect(archivedConflict?.action).toBe('escalate')
+    expect(archivedConflict?.remarksDeferred).toBe(true)
+    expect(archivedConflict?.escalation).toEqual(obligation)
+    const restoredDecision = plan({
+      pullRequest: {
+        ...entry().pullRequest,
+        headRefName: 'automation/impl/auth',
+        headRefOid: HEAD,
+        baseRefOid: NEXT,
+        mergeable: 'CONFLICTING',
+      },
+      presentation: { headSha: HEAD, presentedAt: PRESENTED_AT, commentId: 1 },
+      approval: { reviewId: 5, commitSha: HEAD, approvedAt: APPROVED_AT },
+      monitor: { processedReviews: [5], archive, conflictEscalation: obligation },
+      integration: false,
+      integrationStatus: status,
+      localConflictResolution: 'unresolved',
+      localBranchHead: HEAD,
+    })
+    expect(restoredDecision?.action).toBe('unarchive')
+
+    const restored = {
+      pullRequest: {
+        ...entry().pullRequest,
+        headRefName: 'automation/impl/auth',
+        headRefOid: resolution,
+        baseRefOid: NEXT,
+        mergeable: 'CONFLICTING',
+      },
+      presentation: { headSha: HEAD, presentedAt: PRESENTED_AT, commentId: 1 },
+      checks: [],
+      integration: false,
+      integrationStatus: status,
+      localConflictResolution: 'unresolved' as const,
+      localBranchHead: resolution,
+    }
+    const unresolved = plan({ ...restored, monitor: { processedReviews: [5] } })
+    expect(unresolved?.action).toBe('escalate')
+    expect(unresolved?.remarksDeferred).toBe(true)
+    expect(unresolved?.escalation).toEqual(obligation)
+    const waiting = plan({
+      ...restored,
+      monitor: { processedReviews: [5], conflictEscalation: obligation },
+    })
+    expect(waiting?.action).toBe('wait')
+    expect(waiting?.remarksDeferred).toBe(true)
+    const reviewed = plan({
+      pullRequest: {
+        ...entry().pullRequest,
+        headRefName: 'automation/impl/auth',
+        headRefOid: resolvedHead,
+        baseRefOid: NEXT,
+        mergeable: 'MERGEABLE',
+      },
+      presentation: { headSha: resolvedHead, presentedAt: PRESENTED_AT, commentId: 1 },
+      reviews: [
+        {
+          id: 6,
+          login: 'owner',
+          state: 'APPROVED',
+          commitId: resolvedHead,
+          submittedAt: APPROVED_AT,
+        },
+      ],
+      approval: { reviewId: 6, commitSha: resolvedHead, approvedAt: APPROVED_AT },
+      monitor: { processedReviews: [5, 6], conflictEscalation: obligation },
+      integration: false,
+      integrationStatus: {
+        readiness: { ready: true, state: 'ready', detail: '', remedy: '' },
+        state: 'review-required',
+        conflictAt: obligation,
+      },
+      localConflictResolution: 'resolved',
+      localBranchHead: resolvedHead,
+    })
+    expect(reviewed?.action).toBe('review')
+  })
+
+  it('launches a managed update for a new conflicting base after a published resolution', () => {
+    const obligation = { baseHead: NEXT, branchHead: HEAD }
+    const resolution = 'c'.repeat(40)
+    const advancedBase = 'd'.repeat(40)
+    const status = {
+      readiness: { ready: true, state: 'ready' as const, detail: '', remedy: '' },
+      state: 'review-required' as const,
+      conflictAt: obligation,
+    }
+    const implementation = {
+      ...entry().pullRequest,
+      headRefName: 'automation/impl/auth',
+      headRefOid: resolution,
+      baseRefOid: NEXT,
+      mergeable: 'CONFLICTING',
+    }
+    const oldPair = plan({
+      pullRequest: implementation,
+      presentation: { headSha: resolution, presentedAt: PRESENTED_AT, commentId: 1 },
+      reviews: [
+        {
+          id: 6,
+          login: 'owner',
+          state: 'APPROVED',
+          commitId: resolution,
+          submittedAt: APPROVED_AT,
+        },
+      ],
+      approval: { reviewId: 6, commitSha: resolution, approvedAt: APPROVED_AT },
+      monitor: { processedReviews: [5, 6] },
+      integration: false,
+      integrationStatus: status,
+      localConflictResolution: 'resolved',
+      localBranchHead: resolution,
+    })
+    expect(oldPair?.action).toBe('review')
+
+    const comment = {
+      id: 77,
+      login: 'owner',
+      createdAt: '2026-01-01T02:00:00.000Z',
+      updatedAt: '2026-01-01T02:00:00.000Z',
+      body: 'please fix this before merging',
+    }
+    const newBaseConflict = {
+      pullRequest: {
+        ...implementation,
+        baseRefOid: advancedBase,
+        mergeable: 'CONFLICTING' as const,
+      },
+      presentation: { headSha: HEAD, presentedAt: PRESENTED_AT, commentId: 1 },
+      comments: [comment],
+      checks: [],
+      integration: false,
+      integrationStatus: status,
+      localConflictResolution: 'resolved' as const,
+      localBranchHead: resolution,
+    }
+    const pending = plan({ ...newBaseConflict, monitor: { processedReviews: [5] } })
+    expect(pending?.action).toBe('update')
+    expect(pending?.remarksDeferred).toBe(true)
+    expect(pending?.remarks?.map((remark) => remark.id)).toEqual(['comment:77'])
+    const approved = plan({
+      ...newBaseConflict,
+      presentation: { headSha: resolution, presentedAt: PRESENTED_AT, commentId: 1 },
+      reviews: [
+        {
+          id: 6,
+          login: 'owner',
+          state: 'APPROVED',
+          commitId: resolution,
+          submittedAt: APPROVED_AT,
+        },
+      ],
+      approval: { reviewId: 6, commitSha: resolution, approvedAt: APPROVED_AT },
+      checks: greenChecks(),
+      receipt: 'match',
+      monitor: { processedReviews: [5, 6] },
+    })
+    expect(approved?.action).toBe('update')
+  })
+
   it('commits a prepared archive after the active change directory moved', async () => {
     const current = await harness({ headRefOid: HEAD })
     await writePresentation(current.root, 5, {
