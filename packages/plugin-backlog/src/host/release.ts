@@ -253,7 +253,7 @@ export function nextVersion(current: string, bump: ReleaseBump): string {
 
 /** Every section body of one heading, up to the next heading of the same or a higher level. */
 function headingSection(text: string, heading: string): string {
-  const lines = withoutComments(text).split(/\r?\n/u)
+  const lines = markdownProseLines(text)
   const level = /^#+/u.exec(heading)?.[0].length ?? 3
   const bodies: string[] = []
   for (let index = 0; index < lines.length; index += 1) {
@@ -270,16 +270,11 @@ function headingSection(text: string, heading: string): string {
   return bodies.join('\n')
 }
 
-function withoutComments(text: string): string {
-  return text.replace(/<!--[\s\S]*?-->/gu, '')
-}
-
 const MAX_CHANGE_SUMMARY = 1200
 
 /** A bounded plain-text summary of one archived proposal for release notes. */
 export function proposalSummary(text: string): string {
-  return withoutComments(text)
-    .split(/\r?\n/u)
+  return markdownProseLines(text)
     .map((line) => line.trim())
     .filter(
       (line) =>
@@ -307,12 +302,10 @@ function compatibilityConcerns(text: string): string[] {
 
 /** Whether a section carries substantive content; a blank, comment-only, or "None." template does not. */
 function hasContent(text: string): boolean {
-  return withoutComments(text)
-    .split(/\r?\n/u)
-    .some((line) => {
-      const trimmed = line.trim().replace(/^[-*]\s+/u, '')
-      return trimmed !== '' && !/^(?:none|n\/a)\.?$/iu.test(trimmed)
-    })
+  return markdownProseLines(text).some((line) => {
+    const trimmed = line.trim().replace(/^[-*]\s+/u, '')
+    return trimmed !== '' && !/^(?:none|n\/a)\.?$/iu.test(trimmed)
+  })
 }
 
 export interface ChangeClassification {
@@ -345,7 +338,7 @@ function breakingProse(text: string): string {
 
 /** Whether text carries an explicit non-negated BREAKING declaration. */
 function hasBreakingDeclaration(text: string): boolean {
-  const lines = withoutComments(text).split(/\r?\n/u)
+  const lines = markdownProseLines(text)
   const continuation = (index: number, initial: string, listIndent?: number): string => {
     let combined = initial
     if (combined.replace(/^[\s:;,.—–-]+/u, '').trim() !== '') return combined
