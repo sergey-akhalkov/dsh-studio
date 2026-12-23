@@ -19,6 +19,7 @@ export interface RecoverResult {
 /** A prepared reconciliation whose publication acquires its own locks. */
 export interface RecoverReconciledPublication {
     readonly run: WorkflowRun;
+    readonly kind?: 'reconciled' | 'interrupted';
     readonly publish: () => Promise<boolean>;
 }
 /**

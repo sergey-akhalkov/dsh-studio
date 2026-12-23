@@ -3695,7 +3695,7 @@ export function apply(
     const turnKey = timeoutTurnKey(workspace, sessionId, turn)
     // Once the deadline expired, later activity in the open turn may satisfy or
     // invalidate the frozen obligations but must not replace or drop them.
-    if (!expired && expiredTimeoutObligations.has(turnKey)) return
+    if (expiredTimeoutObligations.has(turnKey)) return
     const definitions = definitionsByWorkspace.get(workspace) ?? []
     const definitionOf = (id: string): Definition | undefined =>
       definitions.find((entry) => entry.id === id) ?? definitionsRegistry.installed(id)?.definition
@@ -6031,6 +6031,7 @@ export function apply(
               const interrupted = setRunStatus(run, 'interrupted', journal.time(), INTERRUPTED_REASON)
               return {
                 run: interrupted,
+                kind: 'interrupted' as const,
                 publish: async (): Promise<boolean> => {
                   if (pluginDisposed) return false
                   const release = await acquireAdmission(workspace).catch(() => undefined)
@@ -6058,6 +6059,26 @@ export function apply(
                         JSON.stringify(current) !== JSON.stringify(run)
                       ) {
                         return false
+                      }
+                      const definition = definitionsByWorkspace
+                        .get(workspace)
+                        ?.find((entry) => entry.id === run.definition.id)
+                      const reviewStep = definition?.steps.find((entry) => entry.executor === 'review')
+                      const changeName =
+                        typeof run.context.name === 'string' ? run.context.name : undefined
+                      if (definition !== undefined && reviewStep !== undefined && changeName !== undefined) {
+                        const recordId =
+                          typeof run.context.taskId === 'string' ? run.context.taskId : undefined
+                        const record = await readUnitReviewRecord(
+                          workspace,
+                          definition,
+                          reviewStep,
+                          changeName,
+                          recordId,
+                        ).catch(() => undefined)
+                        // A stale but published proof must be reconciled on a
+                        // later pass, never overwritten with a synthetic interrupt.
+                        if (record !== undefined) return true
                       }
                       const replacement = setRunStatus(
                         current,
@@ -7566,6 +7587,7 @@ export function apply(
               event.change === 'created',
             )
           : []
+      if (stopped()) return false
       // Lane-first selection over every checked task of the change: every
       // checked task of a resolvable section without a current PASS is one unit
       // covering the section's checked tasks.
@@ -7573,6 +7595,7 @@ export function apply(
         taskReviewTaskIds.length > 0 && changedName !== undefined
           ? await reviewUnits(workspace, changedName)
           : undefined
+      if (stopped()) return false
       // A plan edit removes work as well as adds it: reconcile the change's task
       // rows from the evaluated plan even when no task was newly checked.
       if (
@@ -7582,6 +7605,7 @@ export function apply(
       ) {
         const reconciledUnits =
           taskReviewUnits ?? (await reviewUnits(workspace, changedName).catch(() => undefined))
+        if (stopped()) return false
         if (reconciledUnits !== undefined) {
           const title =
             (definitionsByWorkspace.get(workspace) ?? []).find(
@@ -8088,6 +8112,7 @@ export function apply(
                         !reviewContextWithinBound({ ...context, explicitReview: true })
                       ) {
                         for (const task of await refreshedMissingOf(dueSection, [])) {
+                          if (stopped()) break
                           const row = taskOf(workspace, capture, task.id)
                           recordDueReview(workspace, {
                             session: input.session,
@@ -8106,6 +8131,9 @@ export function apply(
                           })
                         }
                       } else {
+                        if (stopped()) {
+                          return { ok: false, reason: 'the turn was stopped' }
+                        }
                         recordDueReview(workspace, {
                           session: input.session,
                           change: capture,
@@ -16057,6 +16085,31 @@ export function apply(
           throw new ReviewInputsMovedError()
         }
       }
+      if (integrationReview && earlyChange !== undefined) {
+        const readiness = await prepareOutside(() =>
+          integrationReadinessOfUncached(
+            input.workspace,
+            earlyChange,
+            undefined,
+            input.signal,
+          ),
+        )
+        if (stoppedNow()) throw new AdmissionLostError()
+        if (!readiness.ready) throw new ReviewInputsMovedError()
+        if (
+          expectedRevision !== undefined &&
+          reviewedInputsRevision() !== expectedRevision
+        ) {
+          throw new ReviewInputsMovedError()
+        }
+        if (
+          expectedPlan !== undefined &&
+          reviewPlanPath !== undefined &&
+          (await planVersionOf(reviewPlanPath)) !== expectedPlan
+        ) {
+          throw new ReviewInputsMovedError()
+        }
+      }
       if (stoppedNow()) throw new AdmissionLostError()
     }
     const recordId = typeof input.context.taskId === 'string' ? input.context.taskId : undefined
@@ -22006,6 +22059,7 @@ export function apply(
               }
             }
             if (active !== undefined) due = due.filter((row) => active.has(row.change))
+            if (stopped()) return
             dueReviewsByWorkspace.set(workspace, due)
             persistDueReviews(workspace)
             for (const row of completionDue) {
@@ -22813,10 +22867,12 @@ export function apply(
             dueChange,
             reviewTimeoutMs(),
           ).catch(() => undefined)
+          if (stopped()) return
           const conflictAt =
             reviewStep.review?.phase === 'integration'
               ? await currentConflictAt(workspace, dueChange).catch(() => undefined)
               : undefined
+          if (stopped()) return
           recordDueReview(workspace, {
             session: current.session,
             change: dueChange,
@@ -23354,7 +23410,6 @@ export function apply(
     if (stopObservationControllers.get(prepared.baseKey) === prepared.controller) {
       stopObservationControllers.delete(prepared.baseKey)
     }
-    forgetFailedRecordApplicationsForTurn(prepared.sessionId, prepared.turn)
     preparedTurnCloses.finish(prepared.baseKey, prepared.token)
     if (state === 'cancelled' || state === 'superseded') {
       const retireObserver = observers?.turnClosePrepared

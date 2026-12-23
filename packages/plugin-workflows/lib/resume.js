@@ -34,15 +34,34 @@ export async function recoverRuns(workspace, auth, now = Date.now(), reconcile, 
             skipped.push(run.id);
             continue;
         }
-        const outcome = reconcile === undefined ? undefined : await reconcile(run).catch(() => undefined);
+        let outcome;
+        try {
+            outcome = reconcile === undefined ? undefined : await reconcile(run);
+        }
+        catch {
+            failed.push(run.id);
+            continue;
+        }
         if (outcome !== undefined) {
-            const published = isReconciledPublication(outcome)
-                ? await outcome.publish().catch(() => false)
-                : await publish(outcome);
-            if (published)
-                reconciled.push(run.id);
-            else
-                failed.push(run.id);
+            if (isReconciledPublication(outcome)) {
+                const published = await outcome.publish().catch(() => false);
+                if (published) {
+                    if (outcome.kind === 'interrupted')
+                        recovered.push(run.id);
+                    else
+                        reconciled.push(run.id);
+                }
+                else {
+                    failed.push(run.id);
+                }
+            }
+            else {
+                const published = await publish(outcome);
+                if (published)
+                    reconciled.push(run.id);
+                else
+                    failed.push(run.id);
+            }
             continue;
         }
         const interrupted = setRunStatus(run, 'interrupted', now, INTERRUPTED_REASON);
