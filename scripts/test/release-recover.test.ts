@@ -937,6 +937,37 @@ describe('verified release recovery', () => {
     expect(result.code).toBe(0)
     expect(result.outputs).toMatchObject({ closeout_issues: '7', closeout_completed: 'false' })
   })
+  it('confirms closeout from a successful recovery when the push run vanished', () => {
+    const result = check({
+      sha: SHA,
+      stage: 'close-issues',
+      command: recoveryCloseoutFixture(
+        [
+          {
+            id: 11,
+            status: 'completed',
+            conclusion: 'success',
+            html_url: 'https://github.com/owner/repo/actions/runs/11',
+            display_title: `release recovery ${SHA} close-issues`,
+            event: 'workflow_dispatch',
+            name: 'release',
+            head_sha: PARENT,
+            run_attempt: 1,
+          },
+        ],
+        {
+          runs: [],
+          jobs: {
+            '11:1': [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+          },
+        },
+      ),
+    })
+    expect(result.code).toBe(0)
+    expect(result.outputs).toMatchObject({ closeout_issues: '', closeout_completed: 'true' })
+    expect(result.reason).toMatch(/already completed/u)
+  })
+
   it('does not confirm closeout from a recovery dispatch for another stage', () => {
     const proposal = 'openspec/changes/archive/2026-11-24-alpha/proposal.md'
     const proposalText = '# Proposal\n\nFixes #7\n'

@@ -120,6 +120,7 @@ interface RecoveryCloseoutInput {
   readonly recoveryRuns?: readonly unknown[]
   readonly recoveryTotalCount?: number
   readonly recoveryPageError?: { readonly page: number; readonly result: CommandResult }
+  readonly pushRun?: boolean
   readonly pushAttempt?: number
   readonly pushConclusion?: string
   readonly jobErrors?: Readonly<Record<string, CommandResult>>
@@ -168,6 +169,7 @@ function recoveryCloseoutCommand(input: RecoveryCloseoutInput): {
     if (name === 'gh' && args[0] === 'run' && args[1] === 'list') {
       const event = args[args.indexOf('--event') + 1]
       if (event === 'push') {
+        if (input.pushRun === false) return ok('[]')
         return ok(
           JSON.stringify([
             {
@@ -1254,6 +1256,32 @@ describe('close-issues apply', () => {
     },
   )
 
+  it('skips a reopened issue when the push run vanished and the latest recovery dispatch confirmed closeout', () => {
+    const issue = reopenedIssue()
+    const { command, calls } = recoveryCloseoutCommand({
+      stage: 'publish',
+      issue,
+      pushRun: false,
+      recoveryRuns: [
+        {
+          id: 11,
+          status: 'completed',
+          conclusion: 'success',
+          html_url: 'https://github.com/o/r/actions/runs/11',
+          display_title: `release recovery ${SHA} close-issues`,
+          event: 'workflow_dispatch',
+          head_sha: SHA,
+          name: 'release',
+          run_attempt: 1,
+        },
+      ],
+    })
+    const lines: string[] = []
+    applyPlan(reopeningPlan(), 'v2.0.0', command, (line) => lines.push(line))
+    expect(issue.state).toBe('OPEN')
+    expect(calls.some((call) => call[1] === 'issue')).toBe(false)
+    expect(lines).toEqual(['v2.0.0: skipped, closeout already completed'])
+  })
   it('refuses a --to after the release tag without commenting or closing issues', async () => {
     const root = await gitRepo()
     await commitArchive(root, '2026-11-01-old', '# Proposal\n')
