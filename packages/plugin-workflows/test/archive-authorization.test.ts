@@ -620,6 +620,35 @@ describe('agent archive conformance gate', () => {
     expect(await authorizeUserArchive(workspace, 'auth', auth)).toEqual({ ok: true })
   })
 
+  it('refuses the agent archive while a pending conflict review is outstanding', async () => {
+    const { workspace, integrationDigest, auth } = await conformanceWorkspace()
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: workspace,
+      encoding: 'utf8',
+    }).trim()
+    await writeIntegrationConformance(workspace, integrationDigest, { reviewedHead: head })
+    const ready = await decideArchiveAuthorization(workspace, 'auth', { auth, definitions: [] })
+    expect(ready.kind, ready.kind === 'deny' ? ready.reason : '').toBe('allow')
+    // A differing base/branch pair recorded a conflict; the content digest still
+    // matches the old all-met PASS, but that PASS covers no resolution.
+    const conflict = { baseHead: 'c'.repeat(40), branchHead: head }
+    await writeJson(workspace, '.dsh/workflows/records/integration-review/auth/merge.json', {
+      version: 1,
+      baseRef: 'main',
+      baseHead: conflict.baseHead,
+      branchHead: head,
+      state: 'review-required',
+      conflictAt: conflict,
+    })
+    const pending = await decideArchiveAuthorization(workspace, 'auth', { auth, definitions: [] })
+    expect(pending.kind).toBe('deny')
+    if (pending.kind === 'deny') {
+      expect(pending.reason).toContain('integration-review')
+      expect(pending.reason).toContain('recorded conflict resolution')
+    }
+    // The human click remains the explicit override.
+    expect(await authorizeUserArchive(workspace, 'auth', auth)).toEqual({ ok: true })
+  })
   it('keeps the archive PASS through a clean base update and refuses a later edit', async () => {
     const { workspace, changeDir, specDigest, auth } = await conformanceWorkspace()
     const git = (...args: string[]): void => {

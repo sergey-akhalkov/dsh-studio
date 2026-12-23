@@ -1,13 +1,20 @@
 import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { auditActive } from '../../../scripts/reviews-check.ts'
-import { currentSpecDigest } from '../src/host/evidence.ts'
+import { currentSpecDigest, reviewDigest, scopedCurrentWorktreeDigest } from '../src/host/evidence.ts'
+import { defaultGit } from '../src/host/git.ts'
 import { HostAuth } from '../src/host/host-auth.ts'
 import { apply as applyHost, type WorkflowsObservers } from '../src/host/index.ts'
+import {
+  authorizeMerge,
+  readMergeState,
+  runManagedBaseUpdate,
+} from '../src/host/merge-authorization.ts'
 import { issueAdoptionReceipt } from '../src/host/receipts.ts'
+import { reviewInputTree } from '../src/host/review-snapshot.ts'
 import { listAuthenticatedRuns, readAuthenticatedRun } from '../src/host/runs.ts'
 import { sectionRecordId, taskIdOf } from '../src/host/tasks.ts'
 import {
@@ -717,6 +724,243 @@ describe('local acceptance: the lane review loop', () => {
       pending: host.pendingCount(),
       resumedTurns: host.resumedTurns.length,
       injected: host.injected.length,
+    })
+  }, 120_000)
+})
+
+describe('local acceptance: restart conflict re-review', () => {
+  it('keeps the obligation across a fresh host with both plugins and clears it only on a fresh covering PASS', async () => {
+    const parent = await mkdtemp(join(tmpdir(), 'workflows-conflict-restart-'))
+    TEMP_DIRECTORIES.push(parent)
+    const workspace = join(parent, 'repo')
+    const baseTree = join(parent, 'base')
+    const write = async (root: string, path: string, text: string): Promise<void> => {
+      const file = join(root, ...path.split('/'))
+      await mkdir(dirname(file), { recursive: true })
+      await writeFile(file, text, 'utf8')
+    }
+    const gitIn = (cwd: string, ...args: string[]): string =>
+      execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+    await write(workspace, '.gitignore', '.dsh/\n')
+    await write(workspace, 'conflict.txt', 'base\n')
+    await write(workspace, 'src/engine.ts', 'export const engine = 1\n')
+    await write(workspace, 'openspec/changes/auth/proposal.md', '# Proposal\n')
+    await write(workspace, 'openspec/changes/auth/design.md', '# Design\n')
+    await write(
+      workspace,
+      'openspec/changes/auth/tasks.md',
+      '# Tasks\n\n## 1. Engine (lane 1, owns `src/**`)\n\n- [x] 1.1 Task\n',
+    )
+    await write(workspace, 'openspec/changes/auth/specs/auth/spec.md', '# Spec\n')
+    const taskId = taskIdOf('Task')
+    await write(
+      workspace,
+      `openspec/changes/auth/reviews/${taskId}.json`,
+      JSON.stringify({
+        rule: 'task-review',
+        change: 'auth',
+        scope: 'task',
+        taskId,
+        digest: 'a'.repeat(64),
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'codex-subagent' },
+        time: '2026-01-01T00:00:00.000Z',
+      }),
+    )
+    gitIn(workspace, 'init', '-b', 'main')
+    gitIn(workspace, 'config', 'user.name', 'acceptance')
+    gitIn(workspace, 'config', 'user.email', 'acceptance@example.test')
+    gitIn(workspace, 'add', '-A')
+    gitIn(workspace, 'commit', '-m', 'base')
+    gitIn(workspace, 'checkout', '-b', 'work')
+    await write(workspace, 'conflict.txt', 'branch\n')
+    gitIn(workspace, 'add', 'conflict.txt')
+    gitIn(workspace, 'commit', '-m', 'branch implementation')
+    const reviewedHead = gitIn(workspace, 'rev-parse', 'HEAD')
+    const specDigest = await currentSpecDigest(workspace, 'auth')
+    if (specDigest === undefined) throw new Error('missing spec digest')
+    await write(
+      workspace,
+      '.dsh/workflows/records/spec-review/auth/spec.json',
+      JSON.stringify({
+        rule: 'spec-review',
+        change: 'auth',
+        phase: 'spec',
+        scope: 'whole',
+        digest: specDigest,
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'codex-subagent' },
+        time: '2026-01-01T00:00:00.000Z',
+      }),
+    )
+    const scopeDigest = await scopedCurrentWorktreeDigest(
+      workspace,
+      'auth',
+      specDigest,
+      defaultGit,
+    )
+    if (scopeDigest === undefined) throw new Error('missing scope digest')
+    const tree = await reviewInputTree(
+      workspace,
+      { dir: join(workspace, 'openspec', 'changes', 'auth') },
+      defaultGit,
+      AbortSignal.timeout(10_000),
+    )
+    const fullDigest = reviewDigest({ scope: 'whole', specDigest, tree })
+    const recordPath = join(
+      workspace,
+      '.dsh',
+      'workflows',
+      'records',
+      'integration-review',
+      'auth',
+      'integration.json',
+    )
+    await write(
+      workspace,
+      '.dsh/workflows/records/integration-review/auth/integration.json',
+      JSON.stringify({
+        rule: 'integration-review',
+        change: 'auth',
+        phase: 'integration',
+        scope: 'whole',
+        digest: fullDigest,
+        scopeDigest,
+        reviewedHead,
+        verdict: 'PASS',
+        findings: [],
+        conformance: [],
+        target: { provider: 'codex-subagent' },
+        time: '2026-01-01T00:00:00.000Z',
+      }),
+    )
+    // The base advances into a real conflict; resolving it to the branch side
+    // reproduces the reviewed tree and its identical digest.
+    gitIn(workspace, 'worktree', 'add', baseTree, 'main')
+    await write(baseTree, 'conflict.txt', 'main A\n')
+    gitIn(baseTree, 'add', 'conflict.txt')
+    gitIn(baseTree, 'commit', '-m', 'base conflict')
+    const baseHead = gitIn(baseTree, 'rev-parse', 'HEAD')
+    expect(
+      await runManagedBaseUpdate({
+        workspace,
+        change: 'auth',
+        branch: 'work',
+        base: 'main',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false, conflict: { baseHead, branchHead: reviewedHead } })
+    let conflicted = false
+    try {
+      gitIn(workspace, 'merge', '--no-ff', '--no-edit', 'main')
+    } catch {
+      conflicted = true
+    }
+    expect(conflicted).toBe(true)
+    await write(workspace, 'conflict.txt', 'branch\n')
+    gitIn(workspace, 'add', 'conflict.txt')
+    gitIn(workspace, 'commit', '-m', 'resolve conflict')
+    const resolvedHead = gitIn(workspace, 'rev-parse', 'HEAD')
+    expect(gitIn(workspace, 'rev-parse', `${resolvedHead}^{tree}`)).toBe(
+      gitIn(workspace, 'rev-parse', `${reviewedHead}^{tree}`),
+    )
+    // A fresh host life with both plugins in the throwaway DSH_HOME.
+    await write(
+      workspace,
+      '.dsh/workflows/involvement/session-1.json',
+      JSON.stringify({ changes: ['auth'], at: Date.now() }),
+    )
+    const reviewer = scriptedReviewer()
+    const host = fakeHost(workspace, reviewer)
+    apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+    const { apply: applyBacklog } = await import('../../plugin-backlog/src/host/index.ts')
+    Object.assign(host.ctx, {
+      credentials: { readRecord: () => Promise.resolve(undefined) },
+      skills: { registerProvider: () => {}, list: async () => [] },
+      tools: {
+        get: () => undefined,
+        register: (definition: unknown) => {
+          host.toolDefinitions.push(definition as Record<string, unknown>)
+          return () => {}
+        },
+      },
+    })
+    applyBacklog(host.ctx as never)
+    expect(host.toolDefinitions.some((tool) => tool.name === 'backlog_implementation')).toBe(true)
+    // Restart preserves review-required, and the old PASS cannot authorize merge.
+    expect(await readMergeState(workspace, 'auth')).toMatchObject({
+      ok: true,
+      state: { state: 'review-required', conflictAt: { baseHead, branchHead: reviewedHead } },
+    })
+    expect(
+      await authorizeMerge({
+        workspace,
+        change: 'auth',
+        branch: 'work',
+        base: 'main',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false })
+    const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
+      | {
+          execute: (
+            args: Record<string, unknown>,
+            context: { agent: unknown; signal: AbortSignal },
+          ) => Promise<unknown>
+        }
+      | undefined
+    if (tool === undefined) throw new Error('the workflows tool was not registered')
+    await tool.execute(
+      { action: 'start', definitionId: 'integration-review', change: 'auth' },
+      { agent: host.agent, signal: new AbortController().signal },
+    )
+    await waitFor(() => reviewer.activations.length >= 1, 60_000)
+    // Until the fresh verdict is published the obligation still refuses merge.
+    expect(
+      await authorizeMerge({
+        workspace,
+        change: 'auth',
+        branch: 'work',
+        base: 'main',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false })
+    reviewer.activations[0]?.release()
+    await waitFor(async () => {
+      const text = await readFile(recordPath, 'utf8').catch(() => '')
+      if (text === '') return false
+      const record = JSON.parse(text) as {
+        verdict?: string
+        resolutionRevision?: { head?: string; conflictAt?: { baseHead?: string } }
+      }
+      return (
+        record.verdict === 'PASS' &&
+        record.resolutionRevision?.head === resolvedHead &&
+        record.resolutionRevision.conflictAt?.baseHead === baseHead
+      )
+    }, 60_000)
+    const fresh = JSON.parse(await readFile(recordPath, 'utf8')) as Record<string, unknown>
+    expect(fresh).toMatchObject({
+      verdict: 'PASS',
+      reviewedHead: resolvedHead,
+      digest: fullDigest,
+      scopeDigest,
+      resolutionRevision: { head: resolvedHead, conflictAt: { baseHead, branchHead: reviewedHead } },
+    })
+    expect(
+      await authorizeMerge({
+        workspace,
+        change: 'auth',
+        branch: 'work',
+        base: 'main',
+        runGit: defaultGit,
+      }),
+    ).toEqual({ ok: true })
+    expect(await readMergeState(workspace, 'auth')).toMatchObject({
+      ok: true,
+      state: { state: 'ready' },
     })
   }, 120_000)
 })
