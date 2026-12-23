@@ -435,7 +435,7 @@ describe('handler zero-latency cutover', () => {
     }
   })
 
-  it('freezes observed obligations when pending cap is exhausted before timeout', async () => {
+  it('does not turn pending probes into timeout failures before the deadline', async () => {
     const realSetTimeout = globalThis.setTimeout
     const workspace = await tempWorkspace()
     const host = fakeHost(workspace)
@@ -511,15 +511,7 @@ describe('handler zero-latency cutover', () => {
         (run) =>
           run.status === 'failed' && run.reason === 'unfulfilled (close preparation timeout)',
       )
-      expect(failed.map((run) => run.definition.id).sort()).toEqual(['retro', 'verify'])
-      expect(
-        failed.every(
-          (run) =>
-            run.status === 'failed' &&
-            run.reason === 'unfulfilled (close preparation timeout)' &&
-            run.session === 'session-1',
-        ),
-      ).toBe(true)
+      expect(failed).toEqual([])
       const journalText = await readFile(
         join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl'),
         'utf8',

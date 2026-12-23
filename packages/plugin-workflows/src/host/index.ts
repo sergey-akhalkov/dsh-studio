@@ -24062,29 +24062,20 @@ export function apply(
             }
           })
         }
-        const bound =
-          definitionsRegistry.installed('task-review')?.definition.settings.maxBlocks ?? 3
-        const delivery = reviewDeliveryFor(reviewRefusals, sessionId, turn, bound)
-        if (delivery.remaining() > 0) {
-          deliverTurnCloseSteers(payload.agent, stopSignal, [PENDING_CLOSE_STEER], {
-            workspace,
-            sessionId,
-            turn,
-            generation,
-            kind: 'pending',
-            attempt:
-              closePreparations.get(baseKey)?.state === 'preparing'
-                ? closePreparations.get(baseKey)?.attempt
-                : undefined,
-          })
-          delivery.spend()
-        } else {
-          // Exhausting the shared refusal bound before the deadline must not
-          // silently discard independent checkpoint/verification obligations.
-          // Freeze what this turn already established; turn end finalizes it.
-          rememberCloseTurnFacts(workspace, sessionId, turn)
-          captureTimeoutObligations(workspace, sessionId, turn, true)
-        }
+        // Waiting for close preparation is a readiness diagnostic, not a
+        // review/obligation refusal: it must not consume the shared refusal
+        // budget or freeze obligations as a timeout before the real deadline.
+        deliverTurnCloseSteers(payload.agent, stopSignal, [PENDING_CLOSE_STEER], {
+          workspace,
+          sessionId,
+          turn,
+          generation,
+          kind: 'pending',
+          attempt:
+            closePreparations.get(baseKey)?.state === 'preparing'
+              ? closePreparations.get(baseKey)?.attempt
+              : undefined,
+        })
         return
       } catch (error) {
         publishListenerError(workspaceFor(services, payload.agent.session), error)

@@ -10584,12 +10584,11 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
       const pending = pendingDeliveries(delivered)
       expect(pending.length).toBeGreaterThan(0)
       expect(progressRefusals(host).length).toBeGreaterThan(0)
-      // Pending close steers and prepared owned refusals share one turn bound.
-      expect(pending.length + progressRefusals(host).length).toBe(bound())
-      // The close past the bound submitted nothing; the state stays due.
+      // Pending readiness diagnostics are outside the refusal budget.
+      expect(progressRefusals(host)).toHaveLength(bound())
+      // The close past the bound submits no further refusal; the state stays due.
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-      expect(delivered).toHaveLength(bound())
-      expect(progressRefusals(host)).toHaveLength(bound() - pending.length)
+      expect(progressRefusals(host)).toHaveLength(bound())
       expect(steered(host)).toContain('changed implementation files in change "auth"')
     })
 
@@ -10614,8 +10613,8 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
       const pending = pendingDeliveries(delivered)
       expect(pending.length).toBeGreaterThan(0)
       expect(laneRefusals.length).toBeGreaterThan(0)
-      // The closes past the shared cap submit no further pending or lane steer.
-      expect(pending.length + laneRefusals.length).toBe(bound())
+      // The closes past the shared cap submit no further lane refusal.
+      expect(laneRefusals.length).toBe(bound())
     })
 
     it('bounds an uncertified parity-report refusal at the same shared bound', async () => {
@@ -10652,7 +10651,7 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
         const pending = pendingDeliveries(delivered)
         expect(pending.length).toBeGreaterThan(0)
         expect(parityRefusals.length).toBeGreaterThan(0)
-        expect(pending.length + parityRefusals.length).toBe(bound())
+        expect(parityRefusals.length).toBe(bound())
       } finally {
         parityMock.active = false
         parityMock.report = undefined
@@ -10661,7 +10660,7 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
       }
     })
 
-    it('shares the bound between pending and review refusals so no owned refusal steers', async () => {
+    it('does not charge pending readiness diagnostics against review refusals', async () => {
       process.env.DSH_WORKFLOWS_HOST_KEY = KEY
       const workspace = await tempWorkspace()
       const host = fakeHost(workspace, { specReview: false })
@@ -10680,12 +10679,12 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
       const reviewRefusalTexts = reviewRefusals(texts(host))
       expect(pending.length).toBeGreaterThan(0)
       expect(reviewRefusalTexts.length).toBeGreaterThan(0)
-      // The shared budget is spent: the owned gate behind the review never steers.
-      expect(pending.length + reviewRefusalTexts.length).toBe(Math.min(bound(), reviewBound))
+      // The review refusal budget is spent independently of pending diagnostics.
+      expect(reviewRefusalTexts.length).toBe(Math.min(bound(), reviewBound))
       expect(progressRefusals(host)).toHaveLength(0)
     })
 
-    it('shares the bound between pending and owned refusals so a later review refusal steers nothing', async () => {
+    it('spends the refusal budget on owned refusals independently of pending readiness', async () => {
       const workspace = await gitGateWorkspace()
       await mkdir(join(workspace, 'src'), { recursive: true })
       await writeFile(join(workspace, 'src', 'app.ts'), 'export const app = 1\n', 'utf8')
@@ -10704,14 +10703,12 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
       const pending = pendingDeliveries(delivered)
       expect(pending.length).toBeGreaterThan(0)
       expect(progressRefusals(host).length).toBeGreaterThan(0)
-      expect(pending.length + progressRefusals(host).length).toBe(bound())
-      // A due review appears after the budget is spent: it submits nothing.
+      expect(progressRefusals(host)).toHaveLength(bound())
+      // A due review appears after the budget is spent: it submits no refusal.
       await dueIntakeReview(workspace)
-      const before = delivered.length
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-      expect(delivered).toHaveLength(before)
       expect(reviewRefusals(texts(host))).toHaveLength(0)
-      expect(progressRefusals(host)).toHaveLength(bound() - pending.length)
+      expect(progressRefusals(host)).toHaveLength(bound())
     })
 
     it('keeps the checkpoint budget after the shared bound is spent by an owned refusal', async () => {
@@ -10728,7 +10725,7 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
       const pending = pendingDeliveries(delivered)
       expect(pending.length).toBeGreaterThan(0)
       expect(progressRefusals(host).length).toBeGreaterThan(0)
-      expect(pending.length + progressRefusals(host).length).toBe(bound())
+      expect(progressRefusals(host)).toHaveLength(bound())
       const runs = await import('../src/host/runs.ts')
       const { HostAuth } = await import('../src/host/host-auth.ts')
       const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
@@ -10790,8 +10787,7 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
         'the checkpoint is older than the configured step interval',
       )
       expect(texts(host)).toHaveLength(settled + 1)
-      expect(pendingDeliveries(delivered)).toHaveLength(pending.length)
-      expect(progressRefusals(host)).toHaveLength(bound() - pending.length)
+      expect(progressRefusals(host)).toHaveLength(bound())
       const limit = definitionsRegistry.installed('retro')?.definition.settings.maxBlocks ?? 3
       for (let close = 0; close < limit + 1; close += 1) {
         await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
@@ -10837,11 +10833,9 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
       const pending = pendingDeliveries(delivered)
       expect(pending.length).toBeGreaterThan(0)
       expect(progressRefusals(host).length).toBeGreaterThan(0)
-      expect(pending.length + progressRefusals(host).length).toBe(bound())
+      expect(progressRefusals(host)).toHaveLength(bound())
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-      expect(delivered).toHaveLength(bound())
-      expect(progressRefusals(host)).toHaveLength(bound() - pending.length)
-      const turn1Pending = pending.length
+      expect(progressRefusals(host)).toHaveLength(bound())
       const turn1Progress = progressRefusals(host).length
       // Turn 2 starts normally with its own implementation baseline.
       await host.emit(
@@ -10858,21 +10852,19 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
       )
       // An unchanged implementation is allowed by the progress gate and spends
       // only its own turn's pending close steer.
+      const pendingBeforeTurn2 = pendingDeliveries(delivered).length
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
       expect(progressRefusals(host)).toHaveLength(turn1Progress)
-      expect(pendingDeliveries(delivered)).toHaveLength(turn1Pending + 1)
-      // A writing turn receives a fresh full budget, then a silent close.
+      expect(pendingDeliveries(delivered).length).toBeGreaterThan(pendingBeforeTurn2)
+      // A writing turn receives a fresh full refusal budget, then a silent close.
       await writeFile(join(workspace, 'src', 'other.ts'), 'export const other = 1\n', 'utf8')
       await gateWrite(host, 'src/other.ts')
       for (let close = 0; close < bound(); close += 1) {
         await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
       }
-      const turn2Pending = pendingDeliveries(delivered).slice(turn1Pending)
       const turn2Progress = progressRefusals(host).slice(turn1Progress)
-      expect(turn2Progress.length).toBeGreaterThan(0)
-      expect(turn2Pending.length + turn2Progress.length).toBe(bound())
+      expect(turn2Progress).toHaveLength(bound())
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
-      expect(pendingDeliveries(delivered)).toHaveLength(turn1Pending + turn2Pending.length)
       expect(progressRefusals(host)).toHaveLength(turn1Progress + turn2Progress.length)
     })
   })
@@ -10976,8 +10968,7 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
       )
       deliver(message)
     }
-    const pendingDeliveries = (): number =>
-      delivered.filter((text) => text.includes('workflows state is being prepared')).length
+    void delivered
     runStoreFaults.syncWriteFile = 'simulated run-store write failure'
     try {
       for (let close = 0; close < bound + 1; close += 1) {
@@ -10985,7 +10976,7 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
       }
       // Pending probes and start-failure refusals share the per-turn bound.
       expect(startFailures()).toBeGreaterThan(0)
-      expect(startFailures() + pendingDeliveries()).toBe(bound)
+      expect(startFailures()).toBe(bound)
       // The exhausted start-failure refusal must not swallow the post-loop
       // checkpoint-freshness obligation.
       expect(steered(host)).toContain('the checkpoint is older than the configured step interval')
@@ -11042,8 +11033,7 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
       )
       deliver(message)
     }
-    const pendingDeliveries = (): number =>
-      delivered.filter((text) => text.includes('workflows state is being prepared')).length
+    void delivered
     const fallbackSteers = (): number =>
       gateTexts(host).filter(
         (text) =>
@@ -11077,13 +11067,12 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
       },
       { isError: false, content: [{ type: 'text', text: 'ok' }] },
     )
-    for (let close = 1; close < bound; close += 1) {
+    for (let close = 1; close < bound + 3; close += 1) {
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
     }
-    // Pending probes and fallback refusals share the bound; once it is spent,
-    // the verification obligation still applies its own rule.
-    expect(fallbackSteers()).toBeGreaterThan(0)
-    expect(fallbackSteers() + pendingDeliveries()).toBe(bound)
+    // Fallback refusals keep their own bound; once it is spent, the
+    // verification obligation still applies its own rule.
+    expect(fallbackSteers()).toBe(bound)
     expect(steered(host)).toContain('Run the configured verification command')
     const fallbackAtBound = fallbackSteers()
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
