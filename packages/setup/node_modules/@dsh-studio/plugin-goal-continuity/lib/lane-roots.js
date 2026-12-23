@@ -236,6 +236,10 @@ async function readReservations(workspace) {
             ...(typeof record.child === 'string' ? { child: record.child } : {}),
             ...(typeof record.change === 'string' ? { change: record.change } : {}),
             ...(typeof record.lane === 'string' ? { lane: record.lane } : {}),
+            ...(typeof record.launchCallId === 'string' && record.launchCallId !== ''
+                ? { launchCallId: record.launchCallId }
+                : {}),
+            ...(typeof record.superseded === 'boolean' ? { superseded: record.superseded } : {}),
             at,
             updatedAt,
         });
@@ -407,6 +411,22 @@ export async function markLaneRootLive(workspace, callId, child, session, store)
         // Match the session too: the same call id in another session owns a
         // different root and must keep its pending status and child identity.
         await writeReservations(root, reservations.map((entry) => matches(entry) ? { ...entry, status: 'live', child, updatedAt: Date.now() } : entry));
+    });
+}
+/**
+ * Release only a standalone goal-continuity reservation. Ownership is checked
+ * and the conditional removal runs in one storage transaction, so an unreadable
+ * store cannot prove standalone ownership and leaves the reservation in place.
+ */
+export async function releaseStandaloneLaneRoot(workspace, callId, session, store) {
+    await transaction(store ?? workspace, async (reservations, root) => {
+        const matches = (entry) => entry.callId === callId && (session === undefined || entry.session === session);
+        const owned = reservations.filter(matches);
+        if (owned.length === 0)
+            return;
+        if (owned.some((entry) => entry.change !== undefined || entry.lane !== undefined))
+            return;
+        await writeReservations(root, reservations.filter((entry) => !matches(entry)));
     });
 }
 /** Release one call's reservation on failure or exit. */

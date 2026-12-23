@@ -202,13 +202,15 @@ describe('worker-tag lane guard cutover', () => {
       content: [{ type: 'text', text: (first as { reason?: string }).reason ?? '' }],
     })
     let allowed: unknown
+    let allowedCallId = ''
     const deadline = Date.now() + 10_000
     for (let attempt = 0; attempt < 80 && Date.now() < deadline; attempt += 1) {
+      const callId = `call-lane-retried-${String(attempt)}`
       const result = await host.emit(
         'tools/pre-execute',
         {
           agent: host.agent,
-          callId: `call-lane-retried-${String(attempt)}`,
+          callId,
           name: 'subagent',
           arguments: args,
         },
@@ -216,6 +218,7 @@ describe('worker-tag lane guard cutover', () => {
       )
       if ((result as { kind?: string } | undefined)?.kind === 'continue') {
         allowed = result
+        allowedCallId = callId
         break
       }
       const reason = (result as { reason?: string } | undefined)?.reason ?? ''
@@ -234,8 +237,42 @@ describe('worker-tag lane guard cutover', () => {
     expect(reservations.reservations).toHaveLength(1)
     expect(reservations.reservations[0]).toMatchObject({
       callId: 'call-lane-original',
+      launchCallId: allowedCallId,
       status: 'pending',
     })
+    // A restart loses the in-memory rebind; the durable admitted call id still
+    // finds the original reservation and rolls the provisional handoff back.
+    const restarted = fakeHost(repo)
+    applyHost(restarted.ctx as never, {})
+    await warmDefinitions(restarted)
+    await restarted.emit(
+      'tools/result',
+      { agent: restarted.agent, callId: allowedCallId, name: 'subagent', arguments: args },
+      { isError: true, content: [{ type: 'text', text: 'the child could not start' }] },
+    )
+    const reservationFile = join(common, '.dsh', 'lane-roots.json')
+    await waitUntil(async () => {
+      try {
+        const parsed = JSON.parse(await readFile(reservationFile, 'utf8')) as {
+          readonly reservations?: ReadonlyArray<{ readonly callId?: string }>
+        }
+        return parsed.reservations?.some((entry) => entry.callId === 'call-lane-original') !== true
+      } catch {
+        return true
+      }
+    })
+    const handoffFile = join(repo, '.dsh', 'workflows', 'lane-handoff', 'demo.json')
+    const handoff = JSON.parse(await readFile(handoffFile, 'utf8')) as {
+      readonly lanes?: ReadonlyArray<{ readonly lane?: string; readonly assignment?: string }>
+    }
+    expect(handoff.lanes).toEqual([])
+    const retried = await waitForContinuation(restarted, {
+      agent: restarted.agent,
+      callId: 'call-lane-after-restart-failure',
+      name: 'subagent',
+      arguments: args,
+    })
+    expect(retried).toEqual({ kind: 'continue' })
   })
 
   it('does not await the write-lane root reservation inside tools/pre-execute', async () => {

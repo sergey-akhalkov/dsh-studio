@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -406,6 +406,92 @@ describe('integration readiness', () => {
       ok: true,
       deliveries: [{ lane: 'auth#1', head: second.approvalHead, assignment: 'worker-B' }],
     })
+  })
+
+  it('restores the previous reservation so a late launch cannot replace the confirmed owner', async () => {
+    const { root, approvalHead } = await approvedChange()
+    git(root, 'checkout', '-b', 'lane-b')
+    await write(root, 'src/lane-b.ts', 'export const laneB = 1\n')
+    const headB = await commit(root, 'lane b')
+    git(root, 'checkout', 'main')
+    // A confirms first; B's provisional launch displaces A and B confirms.
+    expect(await recordProvisionalLaneDispatch(root, 'auth', 'auth#1', 'call-A')).toEqual({
+      ok: true,
+    })
+    expect(await recordLaneDispatch(root, 'auth', 'auth#1', 'worker-A', 'call-A')).toEqual({
+      ok: true,
+    })
+    expect(await recordProvisionalLaneDispatch(root, 'auth', 'auth#1', 'call-B')).toEqual({
+      ok: true,
+    })
+    expect(await recordLaneDispatch(root, 'auth', 'auth#1', 'worker-B', 'call-B')).toEqual({
+      ok: true,
+    })
+    expect(await recordLaneDelivery(root, 'auth', 'auth#1', headB, 'worker-B', 'call-B')).toEqual({
+      ok: true,
+    })
+    // C displaces B and fails; rollback must restore B's reservation too.
+    expect(await recordProvisionalLaneDispatch(root, 'auth', 'auth#1', 'call-C')).toEqual({
+      ok: true,
+    })
+    expect(await rollbackProvisionalLaneDispatch(root, 'auth', 'auth#1', 'call-C')).toEqual({
+      ok: true,
+    })
+    expect(await readLaneHandoff(root, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', head: headB, assignment: 'worker-B' }],
+    })
+    const stored = JSON.parse(
+      await readFile(join(root, '.dsh', 'workflows', 'lane-handoff', 'auth.json'), 'utf8'),
+    ) as { readonly lanes: ReadonlyArray<Record<string, unknown>> }
+    expect(stored.lanes[0]).toMatchObject({
+      lane: 'auth#1',
+      head: headB,
+      assignment: 'worker-B',
+      reservation: 'call-B',
+    })
+    expect(stored.lanes[0]?.provisional).toBeUndefined()
+    // A's delayed confirmation and delivery cannot take B's place; A's commit
+    // is already included while B's unmerged head must keep readiness false.
+    expect(await recordLaneDispatch(root, 'auth', 'auth#1', 'worker-A', 'call-A')).toEqual({
+      ok: true,
+    })
+    expect(await recordLaneDelivery(root, 'auth', 'auth#1', approvalHead, 'worker-A')).toEqual({
+      ok: true,
+    })
+    const after = await readLaneHandoff(root, 'auth')
+    expect(after).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', head: headB, assignment: 'worker-B' }],
+    })
+    if (!after.ok) throw new Error('handoff unreadable')
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        lanes: after.deliveries,
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ready: false, detail: expect.stringContaining('not included in branch') })
+
+    // The previous rollback metadata rejects a malformed reservation identity.
+    const malformed = await approvedChange()
+    await write(
+      malformed.root,
+      '.dsh/workflows/lane-handoff/auth.json',
+      JSON.stringify({
+        version: 1,
+        change: 'auth',
+        lanes: [
+          {
+            lane: 'auth#1',
+            assignment: 'reservation-1',
+            provisional: { previous: { reservation: 'bad reservation id' } },
+          },
+        ],
+      }),
+    )
+    expect((await readLaneHandoff(malformed.root, 'auth')).ok).toBe(false)
   })
 
   it('preserves an existing empty lane assignment across a failed repeated launch', async () => {

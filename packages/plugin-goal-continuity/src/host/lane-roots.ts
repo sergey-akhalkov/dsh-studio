@@ -29,6 +29,10 @@ export interface LaneRootReservation {
   readonly session: string
   readonly change?: string
   readonly lane?: string
+  /** The actual call id admitted on a retry that reused an earlier reservation. */
+  readonly launchCallId?: string
+  /** A newer confirmed launch owns the lane; this superseded worker cannot deliver it. */
+  readonly superseded?: boolean
   readonly status: 'pending' | 'live'
   readonly child?: string
   readonly at: number
@@ -258,6 +262,10 @@ async function readReservations(workspace: string): Promise<LaneRootReservation[
       ...(typeof record.child === 'string' ? { child: record.child } : {}),
       ...(typeof record.change === 'string' ? { change: record.change } : {}),
       ...(typeof record.lane === 'string' ? { lane: record.lane } : {}),
+      ...(typeof record.launchCallId === 'string' && record.launchCallId !== ''
+        ? { launchCallId: record.launchCallId }
+        : {}),
+      ...(typeof record.superseded === 'boolean' ? { superseded: record.superseded } : {}),
       at,
       updatedAt,
     })
@@ -475,6 +483,30 @@ export async function markLaneRootLive(
       reservations.map((entry) =>
         matches(entry) ? { ...entry, status: 'live', child, updatedAt: Date.now() } : entry,
       ),
+    )
+  })
+}
+
+/**
+ * Release only a standalone goal-continuity reservation. Ownership is checked
+ * and the conditional removal runs in one storage transaction, so an unreadable
+ * store cannot prove standalone ownership and leaves the reservation in place.
+ */
+export async function releaseStandaloneLaneRoot(
+  workspace: string,
+  callId: string,
+  session?: string,
+  store?: string,
+): Promise<void> {
+  await transaction(store ?? workspace, async (reservations, root) => {
+    const matches = (entry: LaneRootReservation): boolean =>
+      entry.callId === callId && (session === undefined || entry.session === session)
+    const owned = reservations.filter(matches)
+    if (owned.length === 0) return
+    if (owned.some((entry) => entry.change !== undefined || entry.lane !== undefined)) return
+    await writeReservations(
+      root,
+      reservations.filter((entry) => !matches(entry)),
     )
   })
 }
