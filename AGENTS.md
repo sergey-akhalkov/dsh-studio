@@ -47,17 +47,10 @@ pnpm dogfood                 # Windows: verify install.ps1 against a copy of the
 ```
 
 Intermediate commits and lane handoffs run narrow checks; `pnpm verify:changed` covers an integration
-batch or release, running only modules whose code changed since `origin/main`. The gate runs at the
-configured pool (`VITEST_MAX_WORKERS` unset); timing failures return to their suite, never a lower cap.
-**Never build while a live review runs**: a dev-host reload interrupts (`host process ended`) and
-drops the gate. Batch fixes, build once, then review, and resume after reload.
+batch or release at the configured pool (`VITEST_MAX_WORKERS` unset), never lowering it for timing
+failures. **Never build while a live review runs** (a reload drops the gate); build once, then review.
 
-**Overlap heavy commands with independent work.** Before launching any build, check, gate or other
-heavy command, list the parallel work it can overlap; launch it in the background and immediately
-advance independent ready work — start due reviews on ready committed tasks, delegate independent
-checks, or prepare docs/bookkeeping. Never sit idle or just wait on the handle. Never start a live
-review on moving or uncommitted inputs, edit reviewed inputs during a review, or run a build/gen while
-a live review runs; observe background handles instead of polling.
+**Overlap heavy commands with independent work.** Run heavy commands in the background; do ready independent work or start due reviews instead of idle-waiting; never start a live review on moving inputs or build/gen during a live review.
 
 ## 3. Repository map: handwritten vs generated
 
@@ -158,9 +151,8 @@ all. Detail, including local live acceptance and Workflows-view checks:
 build, drift, typecheck, lint, affected-module vitest, repo validation, and setup/composition
 validators when needed on `windows-latest`; a lane branch without a PR gets no run, so local checks
 are authoritative — narrow per commit/handoff, `pnpm verify:changed` per batch/release.
-A main push with an untagged version also publishes; any failing step blocks the merge or the release.
-Matrix, step list, and local reproduction:
-[docs/contributing.md](docs/contributing.md#ci-gate-what-blocks-a-merge).
+Any failing step blocks merge or release; a main push with an untagged version also publishes. See
+[CI gate](docs/contributing.md#ci-gate-what-blocks-a-merge).
 
 ## 11. Hard rules and gotchas
 

@@ -16,11 +16,17 @@ export interface RecoverResult {
     /** Runs whose recovery write failed; the next recovery retries them. */
     readonly failed: readonly string[];
 }
+/** A prepared reconciliation whose publication acquires its own locks. */
+export interface RecoverReconciledPublication {
+    readonly run: WorkflowRun;
+    readonly publish: () => Promise<boolean>;
+}
 /**
  * The recovery read of one unfinished run: the run settled from its
  * authoritative record, or undefined when it must be interrupted.
  */
-export type RecoverReconcile = (run: WorkflowRun) => Promise<WorkflowRun | undefined>;
+export type RecoverReconcileResult = WorkflowRun | RecoverReconciledPublication;
+export type RecoverReconcile = (run: WorkflowRun) => Promise<RecoverReconcileResult | undefined>;
 /**
  * Mark every authenticated running or blocked run as interrupted, unless a
  * reconciliation proves its authoritative record already settled it.

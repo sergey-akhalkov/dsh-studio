@@ -6,8 +6,13 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { HostAuth } from '../../src/host/host-auth.ts'
 import { apply, type WorkflowsObservers } from '../../src/host/index.ts'
+import {
+  createRun,
+  listAuthenticatedRuns,
+  stampReviewPhase,
+  writeRun,
+} from '../../src/host/runs.ts'
 import { HostHeavyTasks } from '../../src/host/runtime/integration-worker.ts'
-import { createRun, listAuthenticatedRuns, stampReviewPhase, writeRun } from '../../src/host/runs.ts'
 import { taskIdOf } from '../../src/host/tasks.ts'
 
 const KEY = 'a'.repeat(64)
@@ -218,7 +223,9 @@ function fakeHost(ws: string, sessions: readonly string[], subagents?: unknown):
             toolDefinitions.push(definition as unknown as Record<string, unknown>)
             return () => {
               tools.delete(definition.name)
-              const index = toolDefinitions.indexOf(definition as unknown as Record<string, unknown>)
+              const index = toolDefinitions.indexOf(
+                definition as unknown as Record<string, unknown>,
+              )
               if (index >= 0) toolDefinitions.splice(index, 1)
             }
           },
@@ -323,9 +330,14 @@ interface Receipt {
 
 async function settleReceipt(host: FakeHost, session: string, text: string): Promise<Receipt> {
   const submitted = JSON.parse(text) as { requestId: string }
-  const service = (host.ctx as { get: (name: string) => unknown }).get('workflowsMutationReceipts') as
+  const service = (host.ctx as { get: (name: string) => unknown }).get(
+    'workflowsMutationReceipts',
+  ) as
     | {
-        receipt: (scope: { workspace: string; session: string }, requestId: string) => Receipt | undefined
+        receipt: (
+          scope: { workspace: string; session: string },
+          requestId: string,
+        ) => Receipt | undefined
       }
     | undefined
   if (service === undefined) throw new Error('the workflows mutation receipt service is missing')
@@ -444,7 +456,10 @@ async function seedIntegrationWorkspace(initialConflict: 'A' | 'B' = 'A'): Promi
   const conflictA = { baseHead, branchHead: baseHead }
   const conflictB = { baseHead, branchHead: currentHead }
   const conflictC = { baseHead: currentHead, branchHead: baseHead }
-  const writeConflict = async (conflict: { baseHead: string; branchHead: string }): Promise<void> => {
+  const writeConflict = async (conflict: {
+    baseHead: string
+    branchHead: string
+  }): Promise<void> => {
     await writeFile(
       join(mergeDir, 'merge.json'),
       `${JSON.stringify({
@@ -501,10 +516,18 @@ describe('review admission transaction', () => {
       options?: Parameters<HostHeavyTasks['run']>[2],
     ) {
       digestCalls.push(String(task))
-      if (task === 'evidence/spec-digest' && digestCalls.filter((entry) => entry === task).length === 1) {
+      if (
+        task === 'evidence/spec-digest' &&
+        digestCalls.filter((entry) => entry === task).length === 1
+      ) {
         pausedResolve?.()
         return digestGate.then(() =>
-          (originalRun as (...args: unknown[]) => Promise<unknown>).call(this, task, payload, options),
+          (originalRun as (...args: unknown[]) => Promise<unknown>).call(
+            this,
+            task,
+            payload,
+            options,
+          ),
         ) as ReturnType<HostHeavyTasks['run']>
       }
       return (originalRun as (...args: unknown[]) => Promise<unknown>).call(
@@ -641,7 +664,12 @@ describe('review admission transaction', () => {
         held = true
         pausedResolve?.()
         return digestGate.then(() =>
-          (originalRun as (...args: unknown[]) => Promise<unknown>).call(this, task, payload, options),
+          (originalRun as (...args: unknown[]) => Promise<unknown>).call(
+            this,
+            task,
+            payload,
+            options,
+          ),
         ) as ReturnType<HostHeavyTasks['run']>
       }
       return (originalRun as (...args: unknown[]) => Promise<unknown>).call(
@@ -765,7 +793,7 @@ describe('review admission transaction', () => {
       await waitFor(async () => (await taskRuns('task-review')) === 1)
       await waitFor(() => stub.releases.length > 0)
       expect(persisted.length).toBe(1)
-      expect((await taskRuns('task-review'))).toBe(1)
+      expect(await taskRuns('task-review')).toBe(1)
       expect(stub.prompts.length).toBe(1)
     } finally {
       releaseSettlement?.()
@@ -794,7 +822,7 @@ describe('review admission transaction', () => {
       expect(secondReceipt.ok).toBe(true)
       await waitFor(async () => (await taskRuns('spec-review')) === 1)
       await waitFor(() => stub.prompts.length === 1)
-      expect((await taskRuns('spec-review'))).toBe(1)
+      expect(await taskRuns('spec-review')).toBe(1)
       expect(stub.prompts.length).toBe(1)
     } finally {
       for (const release of stub.releases.splice(0)) release()
@@ -837,7 +865,7 @@ describe('review admission transaction', () => {
       const receipt = await settleReceipt(host, 'session-1', refused.text)
       expect(receipt.ok).toBe(false)
       expect(receipt.reason ?? '').toContain(covering.id)
-      expect((await taskRuns('task-review'))).toBe(1)
+      expect(await taskRuns('task-review')).toBe(1)
       expect(stub.prompts.length).toBe(1)
       expect(taskIdOf('Task A')).not.toBe('')
     } finally {

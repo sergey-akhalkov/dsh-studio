@@ -4690,6 +4690,28 @@ export function apply(
   }
   /** The prompt's active runs per workspace, refreshed after every transition. */
   const promptRunsByWorkspace = new WorkspaceKeyedMap<WorkflowRun[]>()
+  /** Bumped by every committed run so an older prompt-read cannot restore stale activity. */
+  const promptRunsRevisions = new Map<string, number>()
+  const rememberPromptRun = (workspace: string, run: WorkflowRun): void => {
+    const key = workspaceStoreKey(workspace)
+    promptRunsRevisions.set(key, (promptRunsRevisions.get(key) ?? 0) + 1)
+    const cached = promptRunsByWorkspace.get(workspace)
+    if (cached === undefined) return
+    const active =
+      run.status === 'running' || run.status === 'blocked' || run.status === 'interrupted'
+    const index = cached.findIndex((entry) => entry.id === run.id)
+    if (!active) {
+      if (index >= 0) promptRunsByWorkspace.set(workspace, cached.filter((_, position) => position !== index))
+      return
+    }
+    if (index >= 0) {
+      const next = [...cached]
+      next[index] = run
+      promptRunsByWorkspace.set(workspace, next)
+    } else {
+      promptRunsByWorkspace.set(workspace, [...cached, run])
+    }
+  }
   /** Worker-rendered prompt text per workspace and session ('' is workspace-wide). */
   const promptTextByWorkspace = new WorkspaceKeyedMap<Map<string, string>>()
   const promptRenderGenerations = new Map<string, number>()
@@ -4760,16 +4782,18 @@ export function apply(
   const refreshPromptRuns = async (workspace: string): Promise<void> => {
     const auth = storedAuth
     if (auth === undefined) return
+    const key = workspaceStoreKey(workspace)
+    const revision = promptRunsRevisions.get(key) ?? 0
     try {
       const runs = await loadPromptRuns(workspace, auth)
       if (runs === undefined) return
+      if ((promptRunsRevisions.get(key) ?? 0) !== revision) return
       const active = runs.filter(
         (run) =>
           run.status === 'running' || run.status === 'blocked' || run.status === 'interrupted',
       )
       promptRunsByWorkspace.set(workspace, active)
       promptWorkspace = workspace
-      const key = workspaceStoreKey(workspace)
       const generation = (promptRenderGenerations.get(key) ?? 0) + 1
       promptRenderGenerations.set(key, generation)
       void runInBackground(workspace, 'prompt-render', async () => {
@@ -8937,6 +8961,11 @@ export function apply(
                 deferredRecordQueues.delete(inputSession)
               }
             })
+            // Pre-step registration stays in publication order with the phase
+            // telemetry flushed by the next pre-step; every other queued event
+            // lets the short registration chain resolve so ordinary tool
+            // results and close handlers never wait for heavy preparation.
+            if (event.kind === 'agent.turn-start') await task
             return
           }
           const outcome = await runApplication(resolvedInput, false, signal, isCancelled)
@@ -9563,30 +9592,34 @@ export function apply(
                     const fenced =
                       endedSessionIds.has(sessionId) ||
                       entryGeneration !== sessionGeneration(sessionId)
-                    const published = await writeRun(
-                      activeWorkspace,
-                      fenced
-                        ? setRunStatus(
-                            run,
-                            'interrupted',
-                            journal.time(),
-                            'the session ended before the run started',
-                          )
-                        : run,
-                      auth,
-                      { cancelled: intentAborted },
-                    )
-                    if (!published || intentAborted()) {
-                      await writeRun(
-                        activeWorkspace,
-                        setRunStatus(
+                    const writtenRun = fenced
+                      ? setRunStatus(
                           run,
                           'interrupted',
                           journal.time(),
-                          'the turn was stopped before the run started',
-                        ),
+                          'the session ended before the run started',
+                        )
+                      : run
+                    const published = await writeRun(
+                      activeWorkspace,
+                      writtenRun,
+                      auth,
+                      { cancelled: intentAborted },
+                    )
+                    if (published) rememberPromptRun(activeWorkspace, writtenRun)
+                    if (!published || intentAborted()) {
+                      const stoppedRun = setRunStatus(
+                        run,
+                        'interrupted',
+                        journal.time(),
+                        'the turn was stopped before the run started',
+                      )
+                      const stoppedPublished = await writeRun(
+                        activeWorkspace,
+                        stoppedRun,
                         auth,
-                      ).catch(() => undefined)
+                      ).catch(() => false)
+                      if (stoppedPublished) rememberPromptRun(activeWorkspace, stoppedRun)
                       return { ok: false, reason: 'the turn was stopped; no run was started' }
                     }
                     _lifecycleEpoch += 1
@@ -11807,6 +11840,7 @@ export function apply(
     )
     _lifecycleEpoch += 1
     if (published) {
+      rememberPromptRun(workspace, run)
       bumpReviewState(workspace)
       onPublished?.()
       if (run.status === 'completed') progressRunMutation(run.id, 'completed')

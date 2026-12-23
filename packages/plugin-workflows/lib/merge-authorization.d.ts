@@ -75,6 +75,33 @@ export declare function conflictObligationStatus(input: {
     readonly covered: boolean;
     readonly reason?: string;
 }>;
+/** A conflict obligation proven current by preparation, ready for the locked write. */
+export interface PreparedConflictObligation {
+    readonly workspace: string;
+    readonly change: string;
+    readonly conflictAt: MergeConflictIdentity;
+}
+/**
+ * Read-only conflict coverage check: computes the plan to clear the obligation
+ * without writing the merge state. The caller commits under `commitConflictObligation`.
+ */
+export declare function prepareConflictObligation(input: {
+    readonly workspace: string;
+    readonly change: string;
+    readonly runGit?: GitRunner;
+    readonly signal?: AbortSignal;
+}): Promise<{
+    readonly plan?: PreparedConflictObligation;
+    readonly reason?: string;
+}>;
+/**
+ * Commit one prepared conflict clear under the serialized merge-state primitive.
+ * A moved conflict identity or a state no longer awaiting review refuses the write.
+ */
+export declare function commitConflictObligation(plan: PreparedConflictObligation): Promise<{
+    readonly cleared: boolean;
+    readonly reason?: string;
+}>;
 /**
  * Reconcile an outstanding conflict obligation against the authoritative
  * integration PASS. The state is cleared only when the PASS binds the exact

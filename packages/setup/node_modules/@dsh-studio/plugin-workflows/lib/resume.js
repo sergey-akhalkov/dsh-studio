@@ -6,6 +6,9 @@ import { listAuthenticatedRunsReporting, readAuthenticatedRun, setRunStatus, set
  * or recreates a change directory.
  */
 export const INTERRUPTED_REASON = 'the host process ended while this run was unfinished';
+function isReconciledPublication(value) {
+    return 'publish' in value;
+}
 /**
  * Mark every authenticated running or blocked run as interrupted, unless a
  * reconciliation proves its authoritative record already settled it.
@@ -31,9 +34,12 @@ export async function recoverRuns(workspace, auth, now = Date.now(), reconcile, 
             skipped.push(run.id);
             continue;
         }
-        const settled = reconcile === undefined ? undefined : await reconcile(run).catch(() => undefined);
-        if (settled !== undefined) {
-            if (await publish(settled))
+        const outcome = reconcile === undefined ? undefined : await reconcile(run).catch(() => undefined);
+        if (outcome !== undefined) {
+            const published = isReconciledPublication(outcome)
+                ? await outcome.publish().catch(() => false)
+                : await publish(outcome);
+            if (published)
                 reconciled.push(run.id);
             else
                 failed.push(run.id);

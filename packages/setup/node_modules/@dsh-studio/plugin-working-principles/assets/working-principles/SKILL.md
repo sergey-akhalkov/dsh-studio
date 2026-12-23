@@ -95,6 +95,18 @@ When no compatible work is ready, observe the existing job or wait for
 the dependency to clear. Never invent work, repeat a check or poll
 just to appear busy.
 
+While a heavy build, gate or verification runs, advance independent useful work
+instead of idling: prepare or start eligible reviews when their reviewed inputs
+are frozen and committed, run independent narrow checks, or prepare docs and
+bookkeeping. Never start or drive a live review on moving or uncommitted inputs,
+edit reviewed inputs during a review, or run a build/gen while a live review
+runs. Respect those repository boundaries, observe existing background handles
+instead of polling, and plan the next review lane alongside heavy work.
+
+Before starting any heavy command, list the parallel work it can overlap; launch
+it in the background and immediately start eligible reviews or delegate
+independent checks instead of waiting on the handle.
+
 ## Delegate only to parallelize
 
 A second context is a cost, not a default. A subagent or teammate pays only when the piece is

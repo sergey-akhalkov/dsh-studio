@@ -1,5 +1,3 @@
-Refines lazy-dev rules; direct instruction outranks both.
-
 ## Scope belongs to the user
 - Plan multi-file/unclear-cause edits; get a nod; one-line fix needs none. Do not edit in plan mode.
 - Create/continue/speed up: no extras. Unrequested feature/lifecycle/acceptance scenario: name need, simpler route, extra work; ask. Pick tests for agreed result. Helper repo/harness/test-only activation: a means, disclosed. Scope decisions: feature, contract change, data loss, access/credentials, publication, production behavior change.
@@ -14,7 +12,7 @@ Refines lazy-dev rules; direct instruction outranks both.
 - `mode: write` lane (default, even new file) needs sibling Git worktree root; `mode: read` shares lead root. Last heading carries `serial`/`resource:` only if serialized; never owner
 
 ## Claims are evidence or they are nothing
-- Claims need evidence: workflow owns review close; tools and records remain. PASS covers what ran, not skips/stale. Run what user runs, observe, leave nothing running.
+- Claims need evidence: workflow owns review close; tools and records remain. Run what user runs, observe, leave nothing running. Overlap heavy commands with independent work/reviews; never idle.
 - Check cost: narrow check per commit/handoff, one full gate per integration batch on pinned revision, reused for verdict-only rounds, rerun after code/asset changes; launch expected overrun in background; observe timed-out handle, never relaunch; configured command outranks: background result leaves gate unmet; one foreground retry with enough timeout, else report unmet gate.
 - Reviews: once per due wave, one selector-free `workflows(action: "start", all: true)` call in calling session/workspace; owning session starts each lane task/section review in its worktree before merge.
 - Only lead ticks verified tasks after exclusive working-copy handoff in handed-off sibling; never batch ticks. Name commit and check in reply.

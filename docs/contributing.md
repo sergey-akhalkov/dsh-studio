@@ -1007,3 +1007,13 @@ automation use `workflowsMergeGate.baseUpdate`; final implementation PR merges r
 PR heads and authorize immediately before `gh pr merge`. The integration batch gate and CI still
 run on the merged batch revision to catch semantic incompatibilities. Manual merges performed
 outside the engine bypass this boundary and must be reported as such.
+
+### Overlap heavy commands with independent work
+
+While a build, check, gate or other heavy command runs, launch it in the background and immediately
+advance independent ready work: start due Workflows reviews on ready committed tasks, delegate
+independent checks, or prepare docs/bookkeeping. Never sit idle or just wait on the handle. Never
+start or drive a live review on moving or uncommitted inputs, edit reviewed inputs during a review, or
+run `pnpm build` / `pnpm gen` while a live review runs; observe existing background handles instead of
+polling. Use a separate sibling worktree for build/gate work when the review worktree must stay
+frozen.
