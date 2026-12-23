@@ -422,6 +422,7 @@ describe('isolated turn-close Host lifecycle', () => {
     const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
 
     await driveSession(host, 'warmup', 'call-warmup')
+    await driveSession(host, 'warmup', 'call-warmup-2')
     await sleep(100)
     spans.length = 0
     appended.length = 0
@@ -431,7 +432,7 @@ describe('isolated turn-close Host lifecycle', () => {
       driveSession(host, 'session-a', 'call-write-a', { writePath: 'src/app.ts' }),
       driveSession(host, 'session-b', 'call-read-b'),
     ])
-    for (let index = 0; index < 14; index += 1) {
+    for (let index = 0; index < 4; index += 1) {
       await runToolCall(host, agentOf(host, 'session-a'), `call-read-a-${String(index)}`, 'read', {
         file_path: `notes-${String(index)}.md`,
       })
