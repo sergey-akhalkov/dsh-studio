@@ -677,6 +677,7 @@ export async function observeRelease(input) {
             fetched += recovery.runs.length;
             let reachedBoundary = false;
             let proofConfirmed = false;
+            let latestRecoveryDecided = false;
             for (const raw of recovery.runs) {
                 if (!isRecord(raw)) {
                     recoveryHistoryUnavailable = `the release workflow workflow_dispatch history for ${commit} returned a malformed run entry`;
@@ -718,15 +719,17 @@ export async function observeRelease(input) {
                         proofConfirmed = true;
                         break;
                     }
-                    else if (closeoutEvidence.status === 'not_completed' &&
-                        proof.status === 'unavailable') {
+                    if (closeoutEvidence.status === 'not_completed' && proof.status === 'unavailable') {
                         closeoutEvidence = proof;
                     }
+                    // The latest verified recovery dispatch decides; older success is stale.
+                    latestRecoveryDecided = true;
+                    break;
                 }
             }
             if (recoveryHistoryUnavailable !== undefined)
                 break;
-            if (proofConfirmed || reachedBoundary)
+            if (proofConfirmed || latestRecoveryDecided || reachedBoundary)
                 break;
             if (recovery.totalCount !== undefined) {
                 if (fetched > recovery.totalCount) {
@@ -752,7 +755,7 @@ export async function observeRelease(input) {
         uncertain.push('workflow');
     }
     // Closeout is proved only by a close-issues job success in the original push
-    // run or a verified later recovery dispatch for the original SHA.
+    // run or the latest verified later recovery dispatch for the original SHA.
     const closeoutConfirmed = closeoutEvidence.status === 'confirmed';
     const attemptFailureRun = originalAttemptFailed && pushWorkflowRun !== undefined
         ? { ...pushWorkflowRun, conclusion: 'failure' }
