@@ -736,6 +736,7 @@ describe('isolated release preparation preflight', () => {
         'Fixed export at www.example.com today.',
         'Windows Server and Microsoft Excel.',
         'Windows Server. Windows Server.',
+        'The GitHub App works.',
         '**Fixed export** with _Excel_.',
         '+\nFixed CSV export.',
         '1.\nFixed CSV export.',
@@ -762,6 +763,17 @@ describe('isolated release preparation preflight', () => {
       'Windows Server. Windows Server.',
       'Process Explorer update.',
       'Open WebUI support.',
+      'Updates Publisher support.',
+      'Updating Windows Server works.',
+      'Updating Microsoft Excel works.',
+      'Added Windows Server support.',
+      'Installing Windows Defender works.',
+      'Installing Microsoft Excel failed.',
+      'The GitHub App works.',
+      'Our Windows Server works.',
+      'Restore Windows Server support.',
+      'Enable Windows Server support.',
+      'Fix Microsoft Excel export.',
       'Исправлен экспорт CSV в Microsoft Excel Online.',
     ]) {
       const rejected = await prepareRelease({
@@ -788,10 +800,6 @@ describe('isolated release preparation preflight', () => {
       canonical.replace('A patch release.', 'Windows Server update fixes export.'),
     )
     expect(productAccepted.reason ?? '').not.toContain('proposed release notes are invalid')
-    for (const summary of ['Updating Windows Server works.', 'Updating Microsoft Excel works.']) {
-      const updated = await attempt(canonical.replace('A patch release.', summary))
-      expect(updated.reason ?? '').not.toContain('proposed release notes are invalid')
-    }
     const pathAccepted = await attempt(
       canonical.replace('A patch release.', 'Fixed export. See fixtures/issues/123.json.'),
     )
