@@ -447,6 +447,10 @@ export function capRecord(
     }
     return value
   }
+  const accept = (value: JournalRecord): { record: JournalRecord; truncated: true } => ({
+    record: restoreMetadata(value),
+    truncated: true,
+  })
   if (fits(record)) return { record, truncated: false }
   let candidate: JournalRecord = { ...record, truncated: true }
   const baseOmittedCount = positiveCount(record.omittedCount)
@@ -455,7 +459,7 @@ export function capRecord(
   const compactRows = groups.map(groupRow)
   if (compactRows.length > 0) {
     const compact = { ...candidate, triggers: compactRows }
-    if (fits(compact)) return { record: compact, truncated: true }
+    if (fits(compact)) return accept(compact)
   }
   for (const field of ['summary', 'subject'] as const) {
     let value = candidate[field]
@@ -464,17 +468,17 @@ export function capRecord(
       if (/[\uD800-\uDBFF]$/u.test(shorter)) shorter = shorter.slice(0, -1)
       candidate = { ...candidate, [field]: `${shorter}…` }
       const compact = compactRows.length > 0 ? { ...candidate, triggers: compactRows } : candidate
-      if (fits(compact)) return { record: compact, truncated: true }
+      if (fits(compact)) return accept(compact)
       value = shorter
     }
     candidate = { ...candidate, [field]: '…' }
     const compact = compactRows.length > 0 ? { ...candidate, triggers: compactRows } : candidate
-    if (fits(compact)) return { record: compact, truncated: true }
+    if (fits(compact)) return accept(compact)
   }
   if (groups.length > 0) {
     // Aggregate and drop optional evidence before omitting whole rows.
     candidate = { ...candidate, triggers: compactRows }
-    if (fits(candidate)) return { record: candidate, truncated: true }
+    if (fits(candidate)) return accept(candidate)
   }
   // Timing pairs are the smallest field; trim from the tail before the record
   // falls back to its bare metadata, so a bounded trace never makes it throw.
@@ -484,7 +488,7 @@ export function capRecord(
       trimmed.length === 0
         ? (({ phases: _phases, ...rest }) => rest)(candidate)
         : { ...candidate, phases: trimmed }
-    if (fits(candidate)) return { record: candidate, truncated: true }
+    if (fits(candidate)) return accept(candidate)
   }
   if (groups.length > 0) {
     const totalCount = groups.reduce((sum, group) => sum + group.count, 0)
@@ -523,10 +527,10 @@ export function capRecord(
       if (fits(rowFor(next))) kept.push(index)
     }
     const bounded = rowFor(kept)
-    if (fits(bounded)) return { record: restoreMetadata(bounded), truncated: true }
+    if (fits(bounded)) return accept(bounded)
     candidate = bounded
   }
-  return { record: boundedMetadata(candidate, fits), truncated: true }
+  return accept(boundedMetadata(candidate, fits))
 }
 
 /**

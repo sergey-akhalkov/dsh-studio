@@ -4632,22 +4632,20 @@ export function apply(ctx, config = {}, observers) {
                             retryThis = true;
                             return;
                         }
-                        if (prepared === undefined && JSON.stringify(current) !== JSON.stringify(run)) {
-                            // The snapshot that passed the heavy evidence check moved; a fresh
-                            // pass re-prepares instead of trusting the old answer.
-                            retryThis = true;
+                        if (prepared === undefined) {
+                            // A negative or incomplete preparation never authorizes completion
+                            // from the old persisted coverage state.
+                            if (JSON.stringify(current) !== JSON.stringify(run))
+                                retryThis = true;
                             return;
                         }
-                        let settled;
-                        if (prepared !== undefined) {
-                            settled = await publishPreparedRecoveredRun(workspace, prepared, auth, fenced).catch(() => undefined);
-                            if (settled === undefined) {
-                                if (!otherFence())
-                                    retryThis = true;
-                                return;
-                            }
+                        const settled = await publishPreparedRecoveredRun(workspace, prepared, auth, fenced).catch(() => undefined);
+                        if (settled === undefined) {
+                            if (!otherFence())
+                                retryThis = true;
+                            return;
                         }
-                        const base = settled ?? current;
+                        const base = settled;
                         if (otherFence())
                             return;
                         if (reviewScheduler.publicationsBusy(workspace)) {
@@ -4697,9 +4695,51 @@ export function apply(ctx, config = {}, observers) {
                     return;
                 const retry = failedRecoveries.get(workspace);
                 const result = await recoverRuns(workspace, auth, journal.time(), async (run) => {
+                    const recoveredGeneration = runGeneration(run.id);
+                    const recoveredSessionGeneration = sessionGeneration(run.session);
                     const prepared = await prepareRecoveredRun(workspace, run);
-                    if (prepared === undefined)
-                        return undefined;
+                    if (prepared === undefined) {
+                        const interrupted = setRunStatus(run, 'interrupted', journal.time(), INTERRUPTED_REASON);
+                        return {
+                            run: interrupted,
+                            publish: async () => {
+                                if (pluginDisposed)
+                                    return false;
+                                const release = await acquireAdmission(workspace).catch(() => undefined);
+                                if (release === undefined)
+                                    return false;
+                                try {
+                                    return await withRunLock(workspace, run.id, async () => {
+                                        if (pluginDisposed ||
+                                            endedRunIds.has(run.id) ||
+                                            disposalFenced.has(run.id) ||
+                                            endedSessionIds.has(run.session) ||
+                                            ownerTurnStopped(run.session) ||
+                                            runGeneration(run.id) !== recoveredGeneration ||
+                                            sessionGeneration(run.session) !== recoveredSessionGeneration) {
+                                            return false;
+                                        }
+                                        const current = await readAuthenticatedRun(workspace, run.id, auth).catch(() => undefined);
+                                        if (current === undefined)
+                                            return false;
+                                        if (current.status !== 'running' && current.status !== 'blocked')
+                                            return true;
+                                        if (current.updatedAt !== run.updatedAt ||
+                                            JSON.stringify(current) !== JSON.stringify(run)) {
+                                            return false;
+                                        }
+                                        const replacement = setRunStatus(current, 'interrupted', journal.time(), INTERRUPTED_REASON);
+                                        return await writeCommit(workspace, replacement, auth, () => pluginDisposed ||
+                                            runGeneration(run.id) !== recoveredGeneration ||
+                                            sessionGeneration(run.session) !== recoveredSessionGeneration).catch(() => false);
+                                    }).catch(() => false);
+                                }
+                                finally {
+                                    await release();
+                                }
+                            },
+                        };
+                    }
                     return {
                         run: prepared.candidate,
                         publish: async () => {
@@ -4748,31 +4788,54 @@ export function apply(ctx, config = {}, observers) {
                 if (!pluginDisposed && result.reconciled.length > 0) {
                     const definitions = await definitionsFor(workspace).catch(() => []);
                     for (const id of result.reconciled) {
-                        const run = await readAuthenticatedRun(workspace, id, auth).catch(() => undefined);
-                        if (run === undefined || run.status === 'completed')
+                        if (pluginDisposed)
+                            break;
+                        const initial = await readAuthenticatedRun(workspace, id, auth).catch(() => undefined);
+                        if (initial === undefined ||
+                            initial.status === 'completed' ||
+                            initial.status === 'cancelled' ||
+                            initial.status === 'failed') {
                             continue;
-                        const definition = definitions.find((entry) => entry.id === run.definition.id);
+                        }
+                        const definition = definitions.find((entry) => entry.id === initial.definition.id);
                         if (definition === undefined || coverageStepOf(definition) === undefined)
                             continue;
-                        const generation = runGeneration(id);
-                        const sessionGen = sessionGeneration(run.session);
-                        const change = typeof run.context.name === 'string' ? run.context.name : undefined;
-                        await finalizeCoverageSettlement(workspace, run, definition, auth, {
-                            expectedUpdatedAt: run.updatedAt,
-                            guard: () => pluginDisposed ||
-                                runGeneration(id) !== generation ||
-                                sessionGeneration(run.session) !== sessionGen ||
-                                endedRunIds.has(id) ||
-                                disposalFenced.has(id) ||
-                                endedSessionIds.has(run.session) ||
-                                ownerTurnStopped(run.session),
-                            checkActive: async () => {
-                                if (change === undefined)
-                                    return false;
-                                const names = await activeChangeNames(workspace).catch(() => undefined);
-                                return names?.has(change) === true;
-                            },
-                        }).catch(() => undefined);
+                        const release = await acquireAdmission(workspace).catch(() => undefined);
+                        if (release === undefined)
+                            continue;
+                        try {
+                            await withRunLock(workspace, id, async () => {
+                                const generation = runGeneration(id);
+                                const sessionGen = sessionGeneration(initial.session);
+                                const run = await readAuthenticatedRun(workspace, id, auth).catch(() => undefined);
+                                if (run === undefined ||
+                                    run.status === 'completed' ||
+                                    run.status === 'cancelled' ||
+                                    run.status === 'failed') {
+                                    return;
+                                }
+                                const change = typeof run.context.name === 'string' ? run.context.name : undefined;
+                                await finalizeCoverageSettlement(workspace, run, definition, auth, {
+                                    expectedUpdatedAt: run.updatedAt,
+                                    guard: () => pluginDisposed ||
+                                        runGeneration(id) !== generation ||
+                                        sessionGeneration(run.session) !== sessionGen ||
+                                        endedRunIds.has(id) ||
+                                        disposalFenced.has(id) ||
+                                        endedSessionIds.has(run.session) ||
+                                        ownerTurnStopped(run.session),
+                                    checkActive: async () => {
+                                        if (change === undefined)
+                                            return false;
+                                        const names = await activeChangeNames(workspace).catch(() => undefined);
+                                        return names?.has(change) === true;
+                                    },
+                                }).catch(() => undefined);
+                            }).catch(() => undefined);
+                        }
+                        finally {
+                            await release();
+                        }
                     }
                 }
                 if (!pluginDisposed) {
@@ -6639,9 +6702,13 @@ export function apply(ctx, config = {}, observers) {
                 await releaseForPreparation();
                 for (const pending of pendingWholeScopeDue) {
                     const scopeDigest = await currentWholeScopeDigest(workspace, pending.dueStep, pending.contextName, reviewTimeoutMs(), attemptSignal).catch(() => undefined);
+                    if (stopped())
+                        break;
                     const conflictAt = pending.dueStep.review?.phase === 'integration'
                         ? await currentConflictAt(workspace, pending.contextName).catch(() => undefined)
                         : undefined;
+                    if (stopped() || attemptSignal?.aborted === true)
+                        break;
                     recordDueReview(workspace, {
                         session: input.session,
                         change: pending.contextName,
@@ -6722,7 +6789,7 @@ export function apply(ctx, config = {}, observers) {
         const current = state.tickets[ticket];
         if (current === undefined)
             return;
-        if (current !== 'pending' && !(current === 'failed' && outcome !== 'failed'))
+        if (current !== 'pending')
             return;
         state.tickets[ticket] = outcome;
         let advanced = false;
@@ -6967,6 +7034,8 @@ export function apply(ctx, config = {}, observers) {
      * without blocking ordinary tool-result journal writes.
      */
     const eventNeedsApplicationQueue = async (workspace, input, event) => {
+        if (event.kind === 'agent.turn-stop' && syntheticStopEvents.has(event))
+            return false;
         if (event.kind !== 'tool.result')
             return true;
         try {
@@ -6989,16 +7058,16 @@ export function apply(ctx, config = {}, observers) {
     const reconcileFailedRecordApplications = async (session, workspace, boundary, deadline, signal, stopped, turn) => {
         const entries = failedRecordApplications.get(session);
         if (entries === undefined)
-            return;
+            return true;
         const pending = [...entries.values()]
             .filter((entry) => entry.ticket < boundary && entry.workspace === workspace)
             .sort((left, right) => left.ticket - right.ticket);
         for (const entry of pending) {
             if (stopped() || pluginDisposed || turnCancelled(session, turn) || turnEnded(session, turn)) {
-                break;
+                return false;
             }
             if (Date.now() >= deadline)
-                break;
+                return false;
             const remaining = Math.max(1, deadline - Date.now());
             const timeoutController = new AbortController();
             const timer = setTimeout(() => timeoutController.abort(), remaining);
@@ -7010,29 +7079,26 @@ export function apply(ctx, config = {}, observers) {
                 const outcome = await entry.replay(replaySignal);
                 if (outcome === 'applied') {
                     forgetFailedRecordApplication(session, entry.ticket);
-                    resolveRecordTicket(session, entry.ticket, 'applied');
                 }
                 else if (outcome === 'skipped') {
-                    const abortedByAttempt = signal?.aborted === true || stopped() || timeoutController.signal.aborted;
-                    if (!abortedByAttempt) {
-                        forgetFailedRecordApplication(session, entry.ticket);
-                        resolveRecordTicket(session, entry.ticket, 'skipped');
+                    if (signal?.aborted === true || stopped() || timeoutController.signal.aborted) {
+                        return false;
                     }
-                    if (abortedByAttempt)
-                        break;
+                    forgetFailedRecordApplication(session, entry.ticket);
                 }
                 else {
-                    break;
+                    return false;
                 }
             }
             catch (error) {
                 publishListenerError(workspace, error);
-                break;
+                return false;
             }
             finally {
                 clearTimeout(timer);
             }
         }
+        return true;
     };
     const record = (workspace, input, event, cancelled, deferReviewDispatch = false, skipRecovery = false, requestedAt, signal) => {
         // The originating event's arrival precedes any wait behind an earlier event.
@@ -9968,6 +10034,8 @@ export function apply(ctx, config = {}, observers) {
     const commitResume = async (workspace, resumed, prior, sessionId, auth, entryGeneration, cancelled) => {
         if (cancelled?.() === true)
             return undefined;
+        if (prior?.status === 'failed' && prior.reason === TIMEOUT_OBLIGATION_REASON)
+            return undefined;
         const runId = resumed.run.id;
         // A recreated agent clears the session fence; a run-level fence from the
         // same disposal is stale once that session is live again.
@@ -11974,7 +12042,7 @@ export function apply(ctx, config = {}, observers) {
                         session: sessionId,
                         now: journal.time(),
                         ...(stop === undefined ? {} : { signal: stop }),
-                        cancelled: lifecycleStopped,
+                        cancelled: () => aborted() || lifecycleStopped(),
                     };
                     if (!reviewQueue.enabled) {
                         // Release A runs native reviews only through the engine queue; a
@@ -12006,6 +12074,12 @@ export function apply(ctx, config = {}, observers) {
                         latest.status === 'completed' ||
                         latest.status === 'cancelled' ||
                         latest.status === 'interrupted') {
+                        if (current.prepared.reviewCwd !== undefined) {
+                            await discardReviewSnapshot(workspace, unitKey, defaultGit).catch(() => undefined);
+                        }
+                        return undefined;
+                    }
+                    if (aborted()) {
                         if (current.prepared.reviewCwd !== undefined) {
                             await discardReviewSnapshot(workspace, unitKey, defaultGit).catch(() => undefined);
                         }
@@ -12424,7 +12498,7 @@ export function apply(ctx, config = {}, observers) {
             };
             const digestCovers = (run) => {
                 if (requestedDigest === undefined)
-                    return true;
+                    return false;
                 const ordinary = reviewScheduler?.digestFor(run.id);
                 const scoped = reviewScheduler?.scopeDigestFor(run.id);
                 return ((ordinary === undefined && scoped === undefined) ||
@@ -12953,6 +13027,41 @@ export function apply(ctx, config = {}, observers) {
                 return { kind: 'stopped' };
             if (expiredBeforeStart())
                 return deadlineResult();
+            if (integrationReview) {
+                const readiness = await prepareOutside(() => integrationReadinessOfUncached(input.workspace, change, undefined, input.signal));
+                if (stoppedNow())
+                    return { kind: 'stopped' };
+                if (!readiness.ready) {
+                    return {
+                        kind: 'refused',
+                        reason: `integration review for "${change}" is not ready: ${readiness.detail}; ${readiness.remedy}`,
+                    };
+                }
+                await ensureCheckedFactsCurrent();
+                if (stoppedNow())
+                    return { kind: 'stopped' };
+            }
+            if (finalStep !== undefined &&
+                finalStep.review !== undefined &&
+                finalStep.review.scope !== 'task' &&
+                typeof change === 'string' &&
+                change !== '' &&
+                preparedReviewKey !== undefined) {
+                const candidates = liveReviewCandidates({
+                    workspace: input.workspace,
+                    definition: input.definition,
+                    change,
+                    reviewKey: preparedReviewKey,
+                    session: input.sessionId,
+                    runs,
+                });
+                if (candidates.length > 0 && preparedWholeFacts?.digest === undefined) {
+                    return {
+                        kind: 'refused',
+                        reason: `the reviewed-inputs digest for "${change}" is unavailable; retry the start after the repository is readable`,
+                    };
+                }
+            }
             try {
                 const run = await input.create(withCheckedConflict(context), stoppedNow);
                 if (stoppedNow()) {
@@ -12991,15 +13100,24 @@ export function apply(ctx, config = {}, observers) {
                     throw new AdmissionLostError();
                 const revisionBefore = reviewedInputsRevision();
                 const planBefore = reviewPlanPath === undefined ? undefined : await planVersionOf(reviewPlanPath);
+                const conflictBefore = enforceConflict === true
+                    ? await currentConflictAt(input.workspace, change).catch(() => undefined)
+                    : undefined;
                 const digest = await currentWholeScopeDigest(input.workspace, step, change, reviewTimeoutMs(), input.signal).catch(() => undefined);
                 const revisionAfter = reviewedInputsRevision();
                 const planAfter = reviewPlanPath === undefined ? undefined : await planVersionOf(reviewPlanPath);
-                if (revisionBefore !== revisionAfter || planBefore !== planAfter) {
+                const conflictAfter = enforceConflict === true
+                    ? await currentConflictAt(input.workspace, change).catch(() => undefined)
+                    : undefined;
+                if (revisionBefore !== revisionAfter ||
+                    planBefore !== planAfter ||
+                    !sameConflictIdentity(conflictBefore, conflictAfter) ||
+                    (conflictReview && !sameConflictIdentity(conflictAfter, preparedConflictAt))) {
                     throw new ReviewInputsMovedError();
                 }
                 return {
                     digest,
-                    conflictAt: enforceConflict === true ? preparedConflictAt : undefined,
+                    conflictAt: conflictAfter,
                     revision: revisionAfter,
                     planVersion: planAfter,
                 };
@@ -19143,7 +19261,7 @@ export function apply(ctx, config = {}, observers) {
             String(reviewStateEpochs.get(workspaceKey) ?? 0),
         ].join('|');
     };
-    const deliverTurnCloseSteers = (agent, stopSignal, texts, continuation) => {
+    const deliverTurnCloseSteers = (agent, stopSignal, texts, continuation, onDelivered) => {
         if (texts.length === 0)
             return;
         const gateMessages = new Set();
@@ -19164,6 +19282,7 @@ export function apply(ctx, config = {}, observers) {
                 source: { kind: 'workflows-gate' },
             };
             agent.steer(message);
+            onDelivered?.(text);
             gateMessages.add(message.id);
             if (deliveredGateMessages.size >= 1024) {
                 const oldest = deliveredGateMessages.keys().next().value;
@@ -19266,6 +19385,7 @@ export function apply(ctx, config = {}, observers) {
                 });
                 if (steers !== undefined) {
                     let deliverable = steers;
+                    let spendShared;
                     if (decision.shared !== undefined) {
                         const shared = decision.shared;
                         const delivery = reviewDeliveryFor(reviewRefusals, sessionId, turn, shared.maxBlocks);
@@ -19279,10 +19399,13 @@ export function apply(ctx, config = {}, observers) {
                             }
                             if (delivery.remaining() <= 0)
                                 continue;
-                            delivery.spend();
                             filtered.push(text);
                         }
                         deliverable = filtered;
+                        spendShared = (text) => {
+                            if (sharedTexts.has(text))
+                                delivery.spend();
+                        };
                     }
                     const preparedAttempt = closePreparations.get(baseKey)?.attempt;
                     if (closePreparations.get(baseKey)?.state === 'ready') {
@@ -19294,7 +19417,7 @@ export function apply(ctx, config = {}, observers) {
                         turn,
                         generation,
                         attempt: preparedAttempt,
-                    });
+                    }, spendShared);
                     const consumedObserver = observers?.turnClosePrepared;
                     notifyObserver(consumedObserver === undefined
                         ? undefined
@@ -19405,6 +19528,7 @@ export function apply(ctx, config = {}, observers) {
                     if (base.length === 0)
                         return;
                     let deliverable = [...base];
+                    let spendShared;
                     if (sealedProposal !== undefined) {
                         const shared = sealedProposal;
                         const delivery = reviewDeliveryFor(reviewRefusals, sessionId, turn, shared.maxBlocks);
@@ -19418,10 +19542,13 @@ export function apply(ctx, config = {}, observers) {
                             }
                             if (delivery.remaining() <= 0)
                                 continue;
-                            delivery.spend();
                             filtered.push(text);
                         }
                         deliverable = filtered;
+                        spendShared = (text) => {
+                            if (sharedTexts.has(text))
+                                delivery.spend();
+                        };
                     }
                     establishedDelivered = true;
                     if (deliverable.length === 0)
@@ -19433,7 +19560,7 @@ export function apply(ctx, config = {}, observers) {
                         generation,
                         kind: 'timeout',
                         attempt,
-                    });
+                    }, spendShared);
                 };
                 const expire = () => {
                     if (timedOut || pluginDisposed)
@@ -19520,9 +19647,28 @@ export function apply(ctx, config = {}, observers) {
                             if (stopped())
                                 return;
                         }
-                        await reconcileFailedRecordApplications(sessionId, workspace, requiredBoundary, deadline, prepared.controller.signal, stopped, turn);
+                        const reconciled = await reconcileFailedRecordApplications(sessionId, workspace, requiredBoundary, deadline, prepared.controller.signal, stopped, turn);
                         if (stopped())
                             return;
+                        if (!reconciled) {
+                            prepared.phase = 'record-reconcile';
+                            const remaining = Math.max(0, deadline - Date.now());
+                            if (remaining > 0) {
+                                await new Promise((resolve) => {
+                                    const done = () => {
+                                        clearTimeout(timer);
+                                        prepared.controller.signal.removeEventListener('abort', done);
+                                        resolve();
+                                    };
+                                    const timer = setTimeout(done, remaining);
+                                    timer.unref?.();
+                                    prepared.controller.signal.addEventListener('abort', done, { once: true });
+                                });
+                            }
+                            if (!stopped())
+                                expire();
+                            return;
+                        }
                         prepared.phase = 'gate-evaluation';
                         const closeDelivery = await evaluateTurnCloseRules(payload, (text) => {
                             if (!stopped())
@@ -19575,8 +19721,8 @@ export function apply(ctx, config = {}, observers) {
                                 prepared.state = 'ready';
                             // A resolved close owns its obligations through normal triggers.
                             const turnKey = timeoutTurnKey(workspace, sessionId, turn);
+                            // Only preliminary facts belong to this attempt; obligations frozen by an actual expiry stay until turn end.
                             capturedTimeoutObligations.delete(turnKey);
-                            expiredTimeoutObligations.delete(turnKey);
                             const observer = observers?.turnClosePrepared;
                             notifyObserver(observer === undefined
                                 ? undefined
@@ -19606,6 +19752,13 @@ export function apply(ctx, config = {}, observers) {
                         : undefined,
                 });
                 delivery.spend();
+            }
+            else {
+                // Exhausting the shared refusal bound before the deadline must not
+                // silently discard independent checkpoint/verification obligations.
+                // Freeze what this turn already established; turn end finalizes it.
+                rememberCloseTurnFacts(workspace, sessionId, turn);
+                captureTimeoutObligations(workspace, sessionId, turn, true);
             }
             return;
         }

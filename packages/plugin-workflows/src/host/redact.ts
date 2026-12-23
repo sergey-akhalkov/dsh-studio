@@ -135,13 +135,18 @@ export function redactValue(value: unknown, depth = 0, seen = new WeakSet<object
   if (typeof value === 'string') return redactPayload(value)
   if (value === null || typeof value !== 'object') return value
   if (depth >= 8 || seen.has(value)) return REDACTED
+  // Only the active ancestry is cyclic; a shared object in a sibling branch is redacted per occurrence.
   seen.add(value)
-  if (Array.isArray(value)) {
-    return value.map((entry) => redactValue(entry, depth + 1, seen))
+  try {
+    if (Array.isArray(value)) {
+      return value.map((entry) => redactValue(entry, depth + 1, seen))
+    }
+    const output: Record<string, unknown> = {}
+    for (const [key, entry] of Object.entries(value)) {
+      output[key] = SECRET_KEY.test(key) ? REDACTED : redactValue(entry, depth + 1, seen)
+    }
+    return output
+  } finally {
+    seen.delete(value)
   }
-  const output: Record<string, unknown> = {}
-  for (const [key, entry] of Object.entries(value)) {
-    output[key] = SECRET_KEY.test(key) ? REDACTED : redactValue(entry, depth + 1, seen)
-  }
-  return output
 }

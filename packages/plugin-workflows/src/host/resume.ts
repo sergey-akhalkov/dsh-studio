@@ -180,6 +180,11 @@ export async function resumeRun(
       `run "${runId}" is ${run.status}; only an interrupted, blocked, or failed run can be resumed`,
     )
   }
+  if (run.status === 'failed' && run.reason === 'unfulfilled (close preparation timeout)') {
+    throw new Error(
+      `run "${runId}" is a historical close-preparation timeout failure; it cannot be resumed`,
+    )
+  }
   // A failed step is reopened without its old failure evidence so the pending
   // step names the work the resume retries.
   const reopened = reopenedForResume(run)
