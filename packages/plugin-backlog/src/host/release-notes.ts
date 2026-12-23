@@ -559,14 +559,165 @@ const FUNCTION_WORDS = new Set(
     .filter((word) => word !== ''),
 )
 
+/** Closed-class determiners, pronouns, and auxiliaries that can introduce a product name. */
+const SENTENCE_LEADING_FUNCTION_WORDS = new Set(
+  `
+  a an the this that these those your his her its our their whose which what whatever whichever whoever whomever
+  some any all both each every either neither no none much many more most few fewer fewest little less least several such another other others own
+  i me myself we us ourselves you yourself yourselves he him himself she hers herself it itself they them themselves who whom
+  be am is are was were been being have has had having do does did doing done will would shall should can could may might must ought
+  `
+    .split(/\s+/u)
+    .filter((word) => word !== ''),
+)
+
 /**
- * A sentence-leading common English or closed-class word can introduce a
+ * Curated forms of common release-change verbs that can introduce a product
+ * name (`Added Windows Server`). Product-name words such as `Advanced`,
+ * `Build`, `Windows` and `My` are deliberately absent.
+ */
+const SENTENCE_LEADING_VERBS = new Set(
+  `
+  add adds added adding
+  allow allows allowed allowing
+  apply applies applied applying
+  archive archives archived archiving
+  avoid avoids avoided avoiding
+  bump bumps bumped bumping
+  cancel cancels canceled cancelled canceling cancelling
+  change changes changed changing
+  check checks checked checking
+  clean cleans cleaned cleaning
+  close closes closed closing
+  configure configures configured configuring
+  correct corrects corrected correcting
+  create creates created creating
+  decode decodes decoded decoding
+  defer defers deferred deferring
+  delete deletes deleted deleting
+  detect detects detected detecting
+  disable disables disabled disabling
+  download downloads downloaded downloading
+  drop drops dropped dropping
+  enable enables enabled enabling
+  encode encodes encoded encoding
+  ensure ensures ensured ensuring
+  exclude excludes excluded excluding
+  export exports exported exporting
+  extend extends extended extending
+  fetch fetches fetched fetching
+  filter filters filtered filtering
+  finish finishes finished finishing
+  fix fixes fixed fixing
+  format formats formatted formatting
+  generate generates generated generating
+  handle handles handled handling
+  hide hides hidden hiding hid
+  ignore ignores ignored ignoring
+  implement implements implemented implementing
+  import imports imported importing
+  improve improves improved improving
+  include includes included including
+  increase increases increased increasing
+  install installs installed installing
+  introduce introduces introduced introducing
+  invalidate invalidates invalidated invalidating
+  limit limits limited limiting
+  load loads loaded loading
+  lock locks locked locking
+  log logs logged logging
+  make makes made making
+  manage manages managed managing
+  mark marks marked marking
+  match matches matched matching
+  merge merges merged merging
+  migrate migrates migrated migrating
+  modernize modernizes modernized modernizing
+  move moves moved moving
+  normalize normalizes normalized normalizing
+  open opens opened opening
+  optimize optimizes optimized optimizing
+  organize organizes organized organizing
+  parse parses parsed parsing
+  prevent prevents prevented preventing
+  print prints printed printing
+  process processes processed processing
+  protect protects protected protecting
+  provide provides provided providing
+  publish publishes published publishing
+  push pushes pushed pushing
+  record records recorded recording
+  recover recovers recovered recovering
+  reduce reduces reduced reducing
+  refactor refactors refactored refactoring
+  refresh refreshes refreshed refreshing
+  register registers registered registering
+  reject rejects rejected rejecting
+  release releases released releasing
+  remove removes removed removing
+  rename renames renamed renaming
+  render renders rendered rendering
+  reorder reorders reordered reordering
+  replace replaces replaced replacing
+  report reports reported reporting
+  request requests requested requesting
+  require requires required requiring
+  reset resets resetting
+  resolve resolves resolved resolving
+  restart restarts restarted restarting
+  restore restores restored restoring
+  restrict restricts restricted restricting
+  resume resumes resumed resuming
+  retain retains retained retaining
+  return returns returned returning
+  reuse reuses reused reusing
+  revert reverts reverted reverting
+  review reviews reviewed reviewing
+  rewrite rewrites rewrote rewritten rewriting
+  run runs running ran
+  sanitize sanitizes sanitized sanitizing
+  save saves saved saving
+  schedule schedules scheduled scheduling
+  serialize serializes serialized serializing
+  set sets setting
+  share shares shared sharing
+  show shows showed shown showing
+  skip skips skipped skipping
+  sort sorts sorted sorting
+  split splits splitting
+  start starts started starting
+  stop stops stopped stopping
+  store stores stored storing
+  submit submits submitted submitting
+  support supports supported supporting
+  switch switches switched switching
+  sync syncs synced syncing
+  take takes took taken taking
+  test tests tested testing
+  track tracks tracked tracking
+  translate translates translated translating
+  trim trims trimmed trimming
+  trigger triggers triggered triggering
+  try tries tried trying
+  upgrade upgrades upgraded upgrading
+  upload uploads uploaded uploading
+  use uses used using
+  validate validates validated validating
+  verify verifies verified verifying
+  write writes wrote written writing
+  `
+    .split(/\s+/u)
+    .filter((word) => word !== ''),
+)
+
+/**
+ * A sentence-leading closed-class word or release-change verb can introduce a
  * product name (`The Windows Server`, `Added Windows Server`) without being
  * part of the product span itself.
  */
 function sentenceLeadingProse(word: string): boolean {
   const lower = word.toLowerCase().replace(/’/gu, "'")
-  return commonEnglishWord(lower) || FUNCTION_WORDS.has(lower)
+  return SENTENCE_LEADING_FUNCTION_WORDS.has(lower) || SENTENCE_LEADING_VERBS.has(lower)
 }
 
 function meaningfulEnglishSummary(summary: readonly string[]): boolean {
