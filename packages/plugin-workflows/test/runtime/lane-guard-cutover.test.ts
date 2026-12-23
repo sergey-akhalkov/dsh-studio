@@ -202,15 +202,14 @@ describe('worker-tag lane guard cutover', () => {
       content: [{ type: 'text', text: (first as { reason?: string }).reason ?? '' }],
     })
     let allowed: unknown
-    let allowedCallId = ''
+    const allowedCallId = 'call-lane-retried'
     const deadline = Date.now() + 10_000
     for (let attempt = 0; attempt < 80 && Date.now() < deadline; attempt += 1) {
-      const callId = `call-lane-retried-${String(attempt)}`
       const result = await host.emit(
         'tools/pre-execute',
         {
           agent: host.agent,
-          callId,
+          callId: allowedCallId,
           name: 'subagent',
           arguments: args,
         },
@@ -218,7 +217,6 @@ describe('worker-tag lane guard cutover', () => {
       )
       if ((result as { kind?: string } | undefined)?.kind === 'continue') {
         allowed = result
-        allowedCallId = callId
         break
       }
       const reason = (result as { reason?: string } | undefined)?.reason ?? ''
@@ -273,6 +271,167 @@ describe('worker-tag lane guard cutover', () => {
       arguments: args,
     })
     expect(retried).toEqual({ kind: 'continue' })
+  })
+
+  it('admits only one of two parallel new-callId retries and calls next once', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { repo } = await worktreeFixture()
+    const host = fakeHost(repo)
+    applyHost(host.ctx as never, {})
+    await warmDefinitions(host)
+    const args = {
+      description: 'lane-tag: demo#1. Take the write lane.',
+      cwd: '../wt-lane-cutover',
+    }
+    const common = realpathSync(join(repo, '.git'))
+    const reservationFile = join(common, '.dsh', 'lane-roots.json')
+    const original = await host.emit(
+      'tools/pre-execute',
+      { agent: host.agent, callId: 'call-par-original', name: 'subagent', arguments: args },
+      async () => ({ kind: 'continue' }),
+    )
+    expect(original).toMatchObject({ kind: 'deny' })
+    await waitUntil(async () => {
+      try {
+        const parsed = JSON.parse(await readFile(reservationFile, 'utf8')) as {
+          readonly reservations?: ReadonlyArray<{ readonly callId?: string }>
+        }
+        return parsed.reservations?.some((entry) => entry.callId === 'call-par-original') === true
+      } catch {
+        return false
+      }
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const trigger = await host.emit(
+      'tools/pre-execute',
+      { agent: host.agent, callId: 'call-par-B', name: 'subagent', arguments: args },
+      async () => ({ kind: 'continue' }),
+    )
+    expect(trigger).toMatchObject({ kind: 'deny' })
+    await waitUntil(async () => {
+      try {
+        const parsed = JSON.parse(await readFile(reservationFile, 'utf8')) as {
+          readonly reservations?: ReadonlyArray<{
+            readonly callId?: string
+            readonly launchCallId?: string
+          }>
+        }
+        return (
+          parsed.reservations?.some(
+            (entry) => entry.callId === 'call-par-original' && entry.launchCallId === 'call-par-B',
+          ) === true
+        )
+      } catch {
+        return false
+      }
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    let nextCalls = 0
+    const next = async (): Promise<{ readonly kind: 'continue' }> => {
+      nextCalls += 1
+      return { kind: 'continue' }
+    }
+    const [first, second] = await Promise.all([
+      host.emit(
+        'tools/pre-execute',
+        { agent: host.agent, callId: 'call-par-B', name: 'subagent', arguments: args },
+        next,
+      ),
+      host.emit(
+        'tools/pre-execute',
+        { agent: host.agent, callId: 'call-par-C', name: 'subagent', arguments: args },
+        next,
+      ),
+    ])
+    expect(nextCalls).toBe(1)
+    expect(first).toEqual({ kind: 'continue' })
+    expect(second).toMatchObject({ kind: 'deny' })
+    const final = JSON.parse(await readFile(reservationFile, 'utf8')) as {
+      readonly reservations?: ReadonlyArray<{
+        readonly callId?: string
+        readonly launchCallId?: string
+      }>
+    }
+    expect(final.reservations).toHaveLength(1)
+    expect(final.reservations?.[0]).toMatchObject({
+      callId: 'call-par-original',
+      launchCallId: 'call-par-B',
+    })
+  })
+
+  it('returns PENDING fast for a new-callId retry while the lane root lock is held', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { repo } = await worktreeFixture()
+    const host = fakeHost(repo)
+    applyHost(host.ctx as never, {})
+    await warmDefinitions(host)
+    const args = {
+      description: 'lane-tag: demo#1. Take the write lane.',
+      cwd: '../wt-lane-cutover',
+    }
+    const common = realpathSync(join(repo, '.git'))
+    const reservationFile = join(common, '.dsh', 'lane-roots.json')
+    const original = await host.emit(
+      'tools/pre-execute',
+      { agent: host.agent, callId: 'call-lock-original', name: 'subagent', arguments: args },
+      async () => ({ kind: 'continue' }),
+    )
+    expect(original).toMatchObject({ kind: 'deny' })
+    await waitUntil(async () => {
+      try {
+        const parsed = JSON.parse(await readFile(reservationFile, 'utf8')) as {
+          readonly reservations?: ReadonlyArray<{ readonly callId?: string }>
+        }
+        return parsed.reservations?.some((entry) => entry.callId === 'call-lock-original') === true
+      } catch {
+        return false
+      }
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const lock = join(common, '.dsh', 'lane-roots.lock')
+    await mkdir(lock, { recursive: true })
+    await writeFile(join(lock, 'owner.json'), JSON.stringify({ token: 'held', pid: process.pid }))
+    const payload = {
+      agent: host.agent,
+      callId: 'call-lock-retry',
+      name: 'subagent',
+      arguments: args,
+    }
+    try {
+      const started = performance.now()
+      const first = await host.emit('tools/pre-execute', payload, async () => ({
+        kind: 'continue',
+      }))
+      const elapsed = performance.now() - started
+      expect(first).toMatchObject({ kind: 'deny' })
+      expect((first as { readonly reason?: string }).reason).toContain(
+        'workflows state is being prepared',
+      )
+      expect(elapsed).toBeLessThan(500)
+      const secondStarted = performance.now()
+      const second = await host.emit('tools/pre-execute', payload, async () => ({
+        kind: 'continue',
+      }))
+      const secondElapsed = performance.now() - secondStarted
+      expect(second).toMatchObject({ kind: 'deny' })
+      expect((second as { readonly reason?: string }).reason).toContain(
+        'workflows state is being prepared',
+      )
+      expect(secondElapsed).toBeLessThan(500)
+    } finally {
+      await rm(lock, { recursive: true, force: true })
+    }
+    expect(await waitForContinuation(host, payload)).toEqual({ kind: 'continue' })
+    const reservations = JSON.parse(await readFile(reservationFile, 'utf8')) as {
+      readonly reservations?: ReadonlyArray<{
+        readonly callId?: string
+        readonly launchCallId?: string
+      }>
+    }
+    expect(reservations.reservations?.[0]).toMatchObject({
+      callId: 'call-lock-original',
+      launchCallId: 'call-lock-retry',
+    })
   })
 
   it('does not await the write-lane root reservation inside tools/pre-execute', async () => {

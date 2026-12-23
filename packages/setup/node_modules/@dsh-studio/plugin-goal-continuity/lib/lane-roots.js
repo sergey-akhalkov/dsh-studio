@@ -357,7 +357,8 @@ async function transaction(workspace, action, ownerWriter) {
  */
 export async function reserveLaneRoot(workspace, input, options = {}) {
     return transaction(options.store ?? workspace, async (reservations, root) => {
-        const sameCall = reservations.find((entry) => entry.callId === input.callId && entry.session === input.session);
+        const sameCall = reservations.find((entry) => entry.session === input.session &&
+            (entry.callId === input.callId || entry.launchCallId === input.callId));
         if (sameCall !== undefined) {
             if (sameCall.root === input.root && sameCall.laneKey === input.laneKey) {
                 // The Workflows guard links the shared reservation to its change and

@@ -470,25 +470,34 @@ export async function laneRootReservationOfChild(workspace, child, session) {
     });
     return found;
 }
-/** Remember the actual call id admitted for an earlier reservation. */
+/**
+ * Bind the actual call id admitted for an earlier reservation. The original
+ * reservation must exist, and a launch already bound to another call cannot be
+ * rebound.
+ */
 export async function bindLaneRootLaunchCall(workspace, callId, session, launchCallId, store) {
     await transaction(store ?? workspace, async (reservations, root) => {
-        let changed = false;
-        const next = reservations.map((entry) => {
-            if (entry.callId !== callId || entry.session !== session)
-                return entry;
-            if (entry.launchCallId === launchCallId)
-                return entry;
-            changed = true;
-            return { ...entry, launchCallId, updatedAt: Date.now() };
-        });
-        if (changed)
-            await writeReservations(root, next);
+        const existing = reservations.find((entry) => entry.callId === callId && entry.session === session);
+        if (existing === undefined) {
+            throw new LaneRootStoreError(`the lane root reservation for call "${callId}" is missing or belongs to another session`);
+        }
+        if (existing.launchCallId !== undefined && existing.launchCallId !== launchCallId) {
+            throw new LaneRootStoreError(`the lane root reservation for call "${callId}" is already bound to call "${existing.launchCallId}"`);
+        }
+        if (existing.launchCallId === launchCallId)
+            return;
+        await writeReservations(root, reservations.map((entry) => entry === existing ? { ...entry, launchCallId, updatedAt: Date.now() } : entry));
     });
 }
 /** Mark one confirmed reservation as the current owner of its change lane. */
 export async function markLaneRootHandoffOwner(workspace, change, lane, reservation) {
     await transaction(workspace, async (reservations, root) => {
+        const target = reservations.find((entry) => entry.change === change &&
+            (entry.lane ?? entry.laneKey) === lane &&
+            entry.callId === reservation);
+        // A stale or unknown launch cannot supersede the current lane owner.
+        if (target === undefined || target.superseded === true)
+            return;
         let changed = false;
         const next = reservations.map((entry) => {
             if (entry.change !== change || (entry.lane ?? entry.laneKey) !== lane)

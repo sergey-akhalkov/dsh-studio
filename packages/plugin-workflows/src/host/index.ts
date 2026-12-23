@@ -6088,6 +6088,8 @@ export function apply(
     readonly reservationCallId?: string
     /** The operation identity (not the call id) of the prepared lane guard. */
     readonly operationKey?: string
+    /** True once this reservation was consumed by one admitted tool call. */
+    readonly admitted?: boolean
   }
   const pendingLaneStarts = new Map<string, PendingLaneStart[]>()
   /** Durable lane assignment write failures that block readiness until repaired. */
@@ -6154,49 +6156,12 @@ export function apply(
     }
   >()
 
-  const rebindPendingLaneStart = (
+  /** Find the pending start for this operation without mutating its call identity. */
+  const pendingLaneStartByOperation = (
     session: string,
-    fromCallId: string,
-    toCallId: string,
-  ): PendingLaneStart | undefined => {
-    const queue = pendingLaneStarts.get(session) ?? []
-    const previous = queue.find((entry) => entry.callId === fromCallId)
-    if (previous === undefined) return undefined
-    if (fromCallId === toCallId) return previous
-    const rebound: PendingLaneStart = {
-      ...previous,
-      callId: toCallId,
-      reservationCallId: previous.reservationCallId ?? fromCallId,
-    }
-    pendingLaneStarts.set(session, [
-      ...queue.filter((entry) => entry.callId !== fromCallId && entry.callId !== toCallId),
-      rebound,
-    ])
-    for (const map of [laneStartResults, laneStartReceipts]) {
-      const fromKey = `${session}\u0000${fromCallId}`
-      const toKey = `${session}\u0000${toCallId}`
-      const value = map.get(fromKey)
-      if (value === undefined) continue
-      map.delete(fromKey)
-      if (!map.has(toKey)) map.set(toKey, value)
-    }
-    return rebound
-  }
-  /** Find the pending start for this operation identity, rebinding a retried callId safely. */
-  const pendingLaneStartFor = (
-    session: string,
-    callId: string,
-    operationKey?: string,
-  ): PendingLaneStart | undefined => {
-    const queue = pendingLaneStarts.get(session) ?? []
-    const direct = queue.find((entry) => entry.callId === callId)
-    if (direct !== undefined) return direct
-    if (operationKey === undefined) return undefined
-    const previous = queue.find((entry) => entry.operationKey === operationKey)
-    return previous === undefined
-      ? undefined
-      : rebindPendingLaneStart(session, previous.callId, callId)
-  }
+    operationKey: string,
+  ): PendingLaneStart | undefined =>
+    (pendingLaneStarts.get(session) ?? []).find((entry) => entry.operationKey === operationKey)
   /** Bind one tagged call to its returned child handle and publish the assignment. */
   const completeLaneStart = (
     session: string,
@@ -10199,8 +10164,8 @@ export function apply(
                   handle,
                   ownerSession,
                 ).catch(() => undefined)
-                const allReservations = await laneRootReservations(workspace).catch(() => [])
-                const own = allReservations.find(
+                const allReservations = await laneRootReservations(workspace).catch(() => undefined)
+                const own = allReservations?.find(
                   (entry) =>
                     entry.session === ownerSession &&
                     ((reserved !== undefined &&
@@ -10208,9 +10173,12 @@ export function apply(
                       entry.callId === durable?.callId ||
                       entry.child === handle),
                 )
+                const owner = own ?? durable
                 // A superseded launch cannot claim the lane or overwrite the
-                // current owner's delivered head.
-                const superseded = own?.superseded === true
+                // current owner's delivered head. If neither read can confirm an
+                // owner, keep the delivery blocked rather than guessing.
+                const superseded =
+                  owner?.superseded === true || (owner === undefined && allReservations === undefined)
                 if (!superseded && exitingLanes.length > 0) {
                   await Promise.all(
                     exitingLanes.map((entry) =>
@@ -18938,6 +18906,11 @@ export function apply(
     readonly reason?: string
     /** The pending lane-resume entry the handler rebinds to the retried call id. */
     readonly resumeKey?: string
+    /** The actual call id whose durable launch binding is confirmed. */
+    readonly boundCallId?: string
+    /** The actual call id currently being bound in the background. */
+    readonly bindingCallId?: string
+    readonly bindFailure?: { readonly callId: string; readonly reason: string }
   }
   const sendMessageLaneGuards = new Map<string, SendMessageLaneGuardOutcome>()
   const sendMessageLaneGuardPreparing = new Set<string>()
@@ -19146,6 +19119,55 @@ export function apply(
     })
   }
 
+  /** Persist the actual resumed call id against its earlier reservation in the background. */
+  const prepareSendMessageLaunchBinding = (
+    workspace: string,
+    sessionId: string,
+    generation: number,
+    key: string,
+    resumeKey: string,
+    resume: { readonly callId: string; readonly session: string; readonly store?: string },
+    launchCallId: string,
+  ): void => {
+    backgroundTask(workspace, 'send-message-lane-bind', async () => {
+      try {
+        await bindLaneRootLaunchCall(
+          workspace,
+          resume.callId,
+          resume.session,
+          launchCallId,
+          resume.store,
+        )
+        if (pluginDisposed || sessionGeneration(sessionId) !== generation) return
+        const current = sendMessageLaneGuards.get(key)
+        if (current === undefined || current.bindingCallId !== launchCallId) return
+        sendMessageLaneGuards.set(key, {
+          kind: current.kind,
+          ...(current.reason === undefined ? {} : { reason: current.reason }),
+          ...(current.resumeKey === undefined ? {} : { resumeKey: current.resumeKey }),
+          boundCallId: launchCallId,
+        })
+        const pending = pendingLaneResumes.get(resumeKey)
+        if (pending !== undefined) {
+          pendingLaneResumes.set(resumeKey, { ...pending, requestedCallId: launchCallId })
+        }
+      } catch (error) {
+        if (pluginDisposed || sessionGeneration(sessionId) !== generation) return
+        const current = sendMessageLaneGuards.get(key)
+        if (current === undefined || current.bindingCallId !== launchCallId) return
+        sendMessageLaneGuards.set(key, {
+          kind: current.kind,
+          ...(current.reason === undefined ? {} : { reason: current.reason }),
+          ...(current.resumeKey === undefined ? {} : { resumeKey: current.resumeKey }),
+          bindFailure: {
+            callId: launchCallId,
+            reason: error instanceof Error ? error.message : String(error),
+          },
+        })
+      }
+    })
+  }
+
   interface PreparedWorkerLaneGuard {
     readonly identityKey: string
     readonly kind: 'continue' | 'deny'
@@ -19155,6 +19177,11 @@ export function apply(
     readonly verifiedStore?: string
     /** True after the background retry recheck proved the canonical root and pending entry. */
     readonly revalidated?: boolean
+    /** The actual call id whose durable launch binding is confirmed. */
+    readonly launchCallId?: string
+    readonly bindFailure?: { readonly callId: string; readonly reason: string }
+    /** The call id of a preparation denial, so a fresh call can retry after conditions change. */
+    readonly callId?: string
   }
   const workerLaneGuards = new Map<string, PreparedWorkerLaneGuard>()
   const workerLaneGuardPreparing = new Set<string>()
@@ -19447,7 +19474,7 @@ export function apply(
                 }
         }
         if (pluginDisposed || sessionGeneration(session) !== requestedGeneration) return
-        storeWorkerLaneGuard(key, outcome)
+        storeWorkerLaneGuard(key, { ...outcome, callId })
       } finally {
         workerLaneGuardPreparing.delete(key)
       }
@@ -19488,6 +19515,7 @@ export function apply(
         ) {
           if (
             pending !== undefined &&
+            pending.admitted !== true &&
             pending.root === prepared.verifiedRoot &&
             pending.store === prepared.verifiedStore &&
             pending.laneKey === target.laneKey &&
@@ -19497,13 +19525,51 @@ export function apply(
             pending.planTag === target.planTag &&
             pending.cwd === target.cwd
           ) {
-            storeWorkerLaneGuard(key, { ...prepared, revalidated: true })
+            const reservationId = pending.reservationCallId ?? pending.callId
+            try {
+              await bindLaneRootLaunchCall(
+                workspace,
+                reservationId,
+                session,
+                callId,
+                pending.store,
+              )
+            } catch (error) {
+              if (pluginDisposed || sessionGeneration(session) !== requestedGeneration) return
+              storeWorkerLaneGuard(key, {
+                ...prepared,
+                revalidated: true,
+                bindFailure: {
+                  callId,
+                  reason: error instanceof Error ? error.message : String(error),
+                },
+              })
+              return
+            }
+            if (pluginDisposed || sessionGeneration(session) !== requestedGeneration) return
+            const queue = pendingLaneStarts.get(session) ?? []
+            pendingLaneStarts.set(
+              session,
+              queue.map((entry) =>
+                entry.operationKey === key
+                  ? {
+                      ...entry,
+                      callId,
+                      ...(reservationId === callId
+                        ? {}
+                        : { reservationCallId: entry.reservationCallId ?? reservationId }),
+                    }
+                  : entry,
+              ),
+            )
+            storeWorkerLaneGuard(key, { ...prepared, revalidated: true, launchCallId: callId })
             return
           }
         }
         workerLaneGuards.delete(key)
-        const reservationCallId = pending?.callId ?? callId
-        forgetPendingLaneStart(session, reservationCallId)
+        const pendingCallId = pending?.callId ?? callId
+        const reservationCallId = pending?.reservationCallId ?? pendingCallId
+        forgetPendingLaneStart(session, pendingCallId)
         prepareWorkerLaneRoot(
           workspace,
           session,
@@ -19541,23 +19607,85 @@ export function apply(
           const key = sendMessageLaneGuardKey(activeWorkspace, sessionId, generation, exec)
           const prepared = sendMessageLaneGuards.get(key)
           if (prepared !== undefined) {
-            sendMessageLaneGuards.delete(key)
-            if (prepared.resumeKey !== undefined) {
-              const resumed = pendingLaneResumes.get(prepared.resumeKey)
-              if (resumed !== undefined) {
-                pendingLaneResumes.set(prepared.resumeKey, {
-                  ...resumed,
-                  requestedCallId: String(exec.callId),
-                })
-              }
-            }
             if (prepared.kind === 'deny') {
+              sendMessageLaneGuards.delete(key)
               return {
                 kind: 'deny' as const,
                 reason: prepared.reason ?? 'lane root guard refused the call; nothing was sent.',
               }
             }
-            return await next()
+            if (prepared.resumeKey === undefined) {
+              sendMessageLaneGuards.delete(key)
+              return await next()
+            }
+            const resumed = pendingLaneResumes.get(prepared.resumeKey)
+            if (resumed === undefined) {
+              sendMessageLaneGuards.delete(key)
+              return {
+                kind: 'deny' as const,
+                reason:
+                  'lane root guard: the pending resume reservation is missing; nothing was sent.',
+              }
+            }
+            const actualCallId = String(exec.callId)
+            if (
+              prepared.bindFailure !== undefined &&
+              prepared.bindFailure.callId === actualCallId
+            ) {
+              const reason = prepared.bindFailure.reason
+              sendMessageLaneGuards.set(key, {
+                kind: prepared.kind,
+                ...(prepared.reason === undefined ? {} : { reason: prepared.reason }),
+                resumeKey: prepared.resumeKey,
+              })
+              return {
+                kind: 'deny' as const,
+                reason: `lane root guard: the root reservation could not be verified or committed (${reason}); nothing was sent.`,
+              }
+            }
+            if (prepared.boundCallId === actualCallId) {
+              sendMessageLaneGuards.delete(key)
+              pendingLaneResumes.set(prepared.resumeKey, {
+                ...resumed,
+                requestedCallId: actualCallId,
+              })
+              return await next()
+            }
+            if (prepared.boundCallId !== undefined) {
+              return {
+                kind: 'deny' as const,
+                reason: `lane root guard: the resumed writer launch is already bound to call "${prepared.boundCallId}"; nothing was sent.`,
+              }
+            }
+            if (prepared.bindingCallId === undefined) {
+              sendMessageLaneGuards.set(key, {
+                ...prepared,
+                bindingCallId: actualCallId,
+                ...(prepared.bindFailure?.callId === actualCallId
+                  ? {}
+                  : prepared.bindFailure === undefined
+                    ? {}
+                    : { bindFailure: prepared.bindFailure }),
+              })
+              prepareSendMessageLaunchBinding(
+                activeWorkspace,
+                sessionId,
+                generation,
+                key,
+                prepared.resumeKey,
+                resumed,
+                actualCallId,
+              )
+            }
+            rememberOwnPendingRefusal(
+              sessionId,
+              exec.callId,
+              'workflows state is being prepared; retry the call',
+            )
+            return {
+              kind: 'deny' as const,
+              reason: 'workflows state is being prepared; retry the call',
+            }
           }
           prepareSendMessageLaneGuard(exec, agent, activeWorkspace, sessionId, generation, key)
           rememberOwnPendingRefusal(
@@ -19592,6 +19720,13 @@ export function apply(
         const generation = sessionGeneration(session)
         const identity = laneArgsIdentity(exec, sessionTurn, checkpointRoot)
         const key = `${workspaceStoreKey(workspace)}\u0000${session}\u0000${String(generation)}\u0000${exec.name}\u0000${identity}`
+        const earlierPending = pendingLaneStartByOperation(session, key)
+        if (earlierPending?.admitted === true) {
+          return {
+            kind: 'deny' as const,
+            reason: `lane root guard: the lane launch was already admitted for call "${earlierPending.callId}"; nothing was started.`,
+          }
+        }
         const preparedTarget = workerLaneStartTargets.get(key)
         if (preparedTarget === undefined || preparedTarget.identity !== identity) {
           if (preparedTarget !== undefined) workerLaneStartTargets.delete(key)
@@ -19639,19 +19774,45 @@ export function apply(
           }
         }
         const identityKey = workerLaneGuardIdentityKey(effectiveCwd, target.cwd, target)
-        const pendingForCall = pendingLaneStartFor(session, callId, key)
+        const pendingForCall = pendingLaneStartByOperation(session, key)
         const prepared = workerLaneGuards.get(key)
         if (prepared !== undefined && prepared.identityKey === identityKey) {
           if (prepared.kind === 'deny') {
             workerLaneStartTargets.delete(key)
             workerLaneGuards.delete(key)
+            if (prepared.callId !== undefined && prepared.callId !== callId) {
+              // A new call re-evaluates a previously refused preparation; the
+              // old denial may have been caused by a root that is now free.
+              const reservationCallId =
+                pendingForCall?.reservationCallId ?? pendingForCall?.callId ?? callId
+              prepareWorkerLaneRoot(
+                workspace,
+                session,
+                generation,
+                key,
+                target,
+                reservationCallId,
+                effectiveCwd,
+                target.cwd,
+                identityKey,
+              )
+              rememberOwnPendingRefusal(
+                session,
+                exec.callId,
+                'workflows state is being prepared; retry the call',
+              )
+              return {
+                kind: 'deny' as const,
+                reason: 'workflows state is being prepared; retry the call',
+              }
+            }
             return {
               kind: 'deny' as const,
               reason: prepared.reason ?? 'lane root guard refused the call; nothing was sent.',
             }
           }
           if (prepared.revalidated === true) {
-            const pending = pendingForCall ?? pendingLaneStartFor(session, callId, key)
+            const pending = pendingForCall
             if (
               pending !== undefined &&
               pending.root === prepared.verifiedRoot &&
@@ -19663,24 +19824,84 @@ export function apply(
               pending.planTag === target.planTag &&
               pending.cwd === target.cwd
             ) {
-              if (
-                pending.reservationCallId !== undefined &&
-                pending.reservationCallId !== pending.callId
-              ) {
-                // Persist the admitted call id against the original reservation
-                // before the worker may launch, so a failed result after a
-                // restart still rolls back the provisional handoff.
-                await bindLaneRootLaunchCall(
-                  workspace,
-                  pending.reservationCallId,
-                  session,
-                  pending.callId,
-                  pending.store,
-                )
+              if (prepared.bindFailure !== undefined && prepared.bindFailure.callId === callId) {
+                const reason = prepared.bindFailure.reason
+                storeWorkerLaneGuard(key, {
+                  identityKey: prepared.identityKey,
+                  kind: prepared.kind,
+                  ...(prepared.reason === undefined ? {} : { reason: prepared.reason }),
+                  ...(prepared.effectiveCwdReal === undefined
+                    ? {}
+                    : { effectiveCwdReal: prepared.effectiveCwdReal }),
+                  ...(prepared.verifiedRoot === undefined
+                    ? {}
+                    : { verifiedRoot: prepared.verifiedRoot }),
+                  ...(prepared.verifiedStore === undefined
+                    ? {}
+                    : { verifiedStore: prepared.verifiedStore }),
+                  revalidated: true,
+                  ...(prepared.launchCallId === undefined
+                    ? {}
+                    : { launchCallId: prepared.launchCallId }),
+                })
+                return {
+                  kind: 'deny' as const,
+                  reason: `lane root guard: the root reservation could not be verified or committed (${reason}); the write start was not launched.`,
+                }
               }
-              workerLaneStartTargets.delete(key)
-              workerLaneGuards.delete(key)
-              return await next()
+              if (prepared.launchCallId === callId) {
+                // Consume the single prepared allow synchronously before next():
+                // a concurrent retry can never reuse the same reservation.
+                workerLaneStartTargets.delete(key)
+                workerLaneGuards.delete(key)
+                const queue = pendingLaneStarts.get(session) ?? []
+                const reservationId = pending.reservationCallId ?? pending.callId
+                pendingLaneStarts.set(
+                  session,
+                  queue.map((entry) =>
+                    entry.operationKey === key
+                      ? {
+                          ...entry,
+                          callId,
+                          ...(reservationId === callId
+                            ? {}
+                            : { reservationCallId: reservationId }),
+                          admitted: true,
+                        }
+                      : entry,
+                  ),
+                )
+                return await next()
+              }
+              if (prepared.launchCallId !== undefined) {
+                return {
+                  kind: 'deny' as const,
+                  reason: `lane root guard: the prepared lane launch is already bound to call "${prepared.launchCallId}"; nothing was started.`,
+                }
+              }
+              // The binding is confirmed only in the background; the handler
+              // returns PENDING immediately and never waits on a file lock.
+              revalidateWorkerLaneGuard(
+                workspace,
+                session,
+                generation,
+                key,
+                target,
+                callId,
+                effectiveCwd,
+                target.cwd,
+                identityKey,
+                prepared,
+              )
+              rememberOwnPendingRefusal(
+                session,
+                exec.callId,
+                'workflows state is being prepared; retry the call',
+              )
+              return {
+                kind: 'deny' as const,
+                reason: 'workflows state is being prepared; retry the call',
+              }
             }
           } else if (
             prepared.verifiedRoot !== undefined &&

@@ -80,7 +80,11 @@ export declare function laneRootStoreRoot(workspace: string): Promise<string>;
 /** The verified linked-worktree root a live child holds, if any. */ export declare function laneRootOfChild(workspace: string, child: string, session?: string): Promise<string | undefined>;
 /** The durable reservation a live child holds, including its lane link. */
 export declare function laneRootReservationOfChild(workspace: string, child: string, session?: string): Promise<LaneRootReservation | undefined>;
-/** Remember the actual call id admitted for an earlier reservation. */
+/**
+ * Bind the actual call id admitted for an earlier reservation. The original
+ * reservation must exist, and a launch already bound to another call cannot be
+ * rebound.
+ */
 export declare function bindLaneRootLaunchCall(workspace: string, callId: string, session: string, launchCallId: string, store?: string): Promise<void>;
 /** Mark one confirmed reservation as the current owner of its change lane. */
 export declare function markLaneRootHandoffOwner(workspace: string, change: string, lane: string, reservation: string): Promise<void>;
