@@ -1,14 +1,17 @@
 /**
  * Shared GitHub Actions evidence for confirmed release closeout completion.
  *
- * The close-issues job succeeding in the original push run (any attempt), or in
- * the latest verified later successful recovery dispatch for any recovery stage,
- * proves the closeout stage completed. Run-level success alone is insufficient:
- * a rerun can skip close-issues when the Release already exists, and a later
- * recovery that did not confirm closeout supersedes an older successful one.
- * Unreadable job evidence is unavailable evidence, never confirmed non-completion.
- * Current issue state alone cannot distinguish an interrupted closeout from an
- * owner reopening a released issue.
+ * The close-issues job succeeding in the original push run (any attempt) proves
+ * closeout completed. When the original push run is the failure boundary, any
+ * confirmed close-issues job success in a verified later recovery dispatch for
+ * any recovery stage proves completion permanently, even when newer recoveries
+ * after that boundary skipped or failed closeout. Without the original push run
+ * there is no boundary to rule out stale evidence, so the latest verified
+ * recovery dispatch decides. Run-level success alone is insufficient: a rerun
+ * can skip close-issues when the Release already exists. Unreadable job evidence
+ * is unavailable evidence, never confirmed non-completion. Current issue state
+ * alone cannot distinguish an interrupted closeout from an owner reopening a
+ * released issue.
  */
 
 export interface CloseoutCommandResult {
@@ -336,8 +339,9 @@ export function confirmedCloseoutCompletion(input: {
       const proof = runCloseoutProof(input.command, entry)
       if (proof.status === 'confirmed') return { ok: true, completed: true }
       if (proof.status === 'unavailable' && evidence.status !== 'unavailable') evidence = proof
-      // The latest verified recovery dispatch decides; older success is stale.
-      return finish()
+      // Without the original push run there is no failure boundary: the latest verified recovery decides.
+      if (originalPushRun === undefined) return finish()
+      // With a boundary, keep scanning strictly later runs for confirmed closeout proof.
     }
     if (reachedBoundary) return finish()
     if (recovery.totalCount !== undefined) {

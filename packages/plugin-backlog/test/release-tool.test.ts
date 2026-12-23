@@ -61,7 +61,7 @@ class Stub implements CommandRunner {
 function planStub(extra?: {
   readonly releaseView?: () => CommandResult
   readonly runList?: () => CommandResult
-  readonly runView?: () => CommandResult
+  readonly runView?: (args: readonly string[]) => CommandResult
   readonly issueView?: (issue: number) => CommandResult
   readonly repoView?: () => CommandResult
   readonly logSubject?: string
@@ -75,6 +75,7 @@ function planStub(extra?: {
   }>
   readonly incidentIssues?: Array<Record<string, unknown>>
   readonly tagTarget?: () => string | undefined
+  readonly version?: string
   readonly recoveryRuns?: readonly Readonly<Record<string, unknown>>[]
   readonly accepted?: {
     readonly sha: string
@@ -84,9 +85,10 @@ function planStub(extra?: {
     readonly files?: Readonly<Record<string, string>>
   }
 }): Stub {
+  const version = extra?.version ?? '1.2.3'
   return new Stub((command, args) => {
     if (command === process.execPath) {
-      return ok(JSON.stringify({ from: 'v1.2.3', to: HEAD, changes: [], issues: [] }))
+      return ok(JSON.stringify({ from: `v${version}`, to: HEAD, changes: [], issues: [] }))
     }
     if (command === 'gh') {
       if (args[0] === 'api') {
@@ -96,7 +98,7 @@ function planStub(extra?: {
             JSON.stringify([
               [
                 {
-                  tag_name: 'v1.2.3',
+                  tag_name: `v${version}`,
                   draft: false,
                   prerelease: false,
                   published_at: '2026-12-01T00:00:00Z',
@@ -127,7 +129,7 @@ function planStub(extra?: {
         return ok(
           JSON.stringify([
             {
-              tagName: 'v1.2.3',
+              tagName: `v${version}`,
               isDraft: false,
               isPrerelease: false,
               publishedAt: '2026-12-01T00:00:00Z',
@@ -163,7 +165,7 @@ function planStub(extra?: {
         return extra?.runList?.() ?? ok('[]')
       }
       if (args[0] === 'run' && args[1] === 'view') {
-        return extra?.runView?.() ?? failed('run jobs not found')
+        return extra?.runView?.(args) ?? failed('run jobs not found')
       }
       if (args[0] === 'repo' && args[1] === 'view') {
         return extra?.repoView?.() ?? ok(JSON.stringify({ nameWithOwner: 'owner/repo' }))
@@ -180,7 +182,11 @@ function planStub(extra?: {
       const ref = args.find((entry) => entry.startsWith('refs/tags/')) ?? ''
       if (ref.startsWith('refs/tags/v1.2.3')) return ok(`${BASE}\n`)
       const tag = extra?.tagTarget?.()
-      if (ref.startsWith('refs/tags/v1.2.4') && tag !== undefined) return ok(`${tag}\n`)
+      if (
+        (ref.startsWith(`refs/tags/v${version}`) || ref.startsWith('refs/tags/v1.2.4')) &&
+        tag !== undefined
+      )
+        return ok(`${tag}\n`)
       return failed('missing')
     }
     if (
@@ -220,7 +226,7 @@ function planStub(extra?: {
         }
       }
       if (path === 'package.json' || path === 'packages/setup/package.json') {
-        return ok(JSON.stringify({ version: '1.2.3' }))
+        return ok(JSON.stringify({ version }))
       }
       return failed('missing')
     }
@@ -1057,6 +1063,125 @@ describe('backlog_release Host tool', () => {
       workflowRun: { id: 10, conclusion: 'failure', createdAt: failedAt },
       lastErrorStage: 'ci',
     })
+  })
+
+  it('plans 7.10.2 after a confirmed closeout recovery past the failed push boundary when a newer recovery skipped closeout', async () => {
+    const root = await tempRoot()
+    const failedAt = new Date(NOW - 2 * 60_000).toISOString()
+    await updateReleaseState(root, () => ({
+      ...initialReleaseState({
+        repository: 'owner/repo',
+        occurrence: '2026-12-13',
+        runId: 'run-old',
+        baseline: { tag: 'v7.10.0', commit: BASE, version: '7.10.0' },
+        head: HEAD,
+        version: '7.10.1',
+        expectedIssues: [7],
+        phase: 'failed',
+        now: NOW - 86_400_000,
+      }),
+      preparedCommit: COMMIT,
+      preparedTree: TREE,
+      workflowRun: {
+        id: 10,
+        status: 'completed',
+        conclusion: 'failure',
+        createdAt: failedAt,
+        url: 'https://github.com/owner/repo/actions/runs/10',
+        name: 'release',
+      },
+      lastErrorStage: 'ci',
+      lastError:
+        'the release workflow concluded failure (https://github.com/owner/repo/actions/runs/10)',
+    }))
+    const stub = planStub({
+      version: '7.10.1',
+      logSubject: 'fix: update',
+      releaseView: () =>
+        ok(
+          JSON.stringify({
+            tagName: 'v7.10.1',
+            url: 'https://github.com/owner/repo/releases/tag/v7.10.1',
+            isDraft: false,
+          }),
+        ),
+      tagTarget: () => COMMIT,
+      runList: () =>
+        ok(
+          JSON.stringify([
+            {
+              databaseId: 10,
+              status: 'completed',
+              conclusion: 'failure',
+              createdAt: failedAt,
+              url: 'https://github.com/owner/repo/actions/runs/10',
+              name: 'release',
+              headSha: COMMIT,
+              event: 'push',
+              displayTitle: 'release',
+            },
+          ]),
+        ),
+      recoveryRuns: [
+        {
+          databaseId: 12,
+          status: 'completed',
+          conclusion: 'success',
+          createdAt: new Date(NOW).toISOString(),
+          url: 'https://github.com/owner/repo/actions/runs/12',
+          name: 'release',
+          headSha: HEAD,
+          displayTitle: `release recovery ${COMMIT} close-issues`,
+          event: 'workflow_dispatch',
+        },
+        {
+          databaseId: 11,
+          status: 'completed',
+          conclusion: 'success',
+          createdAt: new Date(NOW - 60_000).toISOString(),
+          url: 'https://github.com/owner/repo/actions/runs/11',
+          name: 'release',
+          headSha: HEAD,
+          displayTitle: `release recovery ${COMMIT} close-issues`,
+          event: 'workflow_dispatch',
+        },
+      ],
+      runView: (args) => {
+        const conclusion =
+          args[2] === '10'
+            ? 'failure'
+            : args[2] === '11'
+              ? 'success'
+              : args[2] === '12'
+                ? 'skipped'
+                : undefined
+        return conclusion === undefined
+          ? failed('run jobs not found')
+          : ok(
+              JSON.stringify({
+                jobs: [{ name: 'close-issues', status: 'completed', conclusion }],
+              }),
+            )
+      },
+      issueView: () => ok(JSON.stringify({ number: 7, state: 'OPEN', labels: [] })),
+    })
+    const config = parseBacklogConfig(
+      JSON.stringify({ repository: 'owner/repo', jobs: [{ id: 'release', enabled: true }] }),
+      root,
+    )
+    const tool = toolFor(root, stub, config)
+    const result = (await tool.execute({ action: 'plan' }, EXEC)) as {
+      plan: {
+        decision: string
+        version?: string
+        blockers: string[]
+        recovery?: unknown
+      }
+    }
+    expect(result.plan.decision).toBe('planned')
+    expect(result.plan.version).toBe('7.10.2')
+    expect(result.plan.blockers).toEqual([])
+    expect(result.plan.recovery).toBeUndefined()
   })
 
   it('recovers an accepted release from remote evidence when a scheduled plan is blocked after lost state', async () => {
