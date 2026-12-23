@@ -192,11 +192,20 @@ export function proposalSummary(text) {
 }
 /** Explicit unresolved compatibility concerns recorded in commit or proposal text. */
 function compatibilityConcerns(text) {
+    const rawLines = text.split(/\r?\n/u);
+    const lines = markdownProseLines(text);
+    const continuation = declarationContinuation(rawLines, lines);
     const concerns = [];
-    for (const line of markdownProseLines(text)) {
-        const match = /^(?:unresolved\s+)?compatibility concern:\s*(.+)$/iu.exec(declarationLine(line));
-        if (match?.[1] !== undefined && match[1].trim() !== '')
-            concerns.push(match[1].trim());
+    for (let index = 0; index < lines.length; index += 1) {
+        const line = lines[index] ?? '';
+        const match = /^(?:unresolved\s+)?compatibility concern:\s*(.*)$/iu.exec(declarationLine(line));
+        if (match === null)
+            continue;
+        const listMarker = LIST_MARKER.exec(line);
+        const listIndent = listMarker === null ? undefined : (listMarker[1] ?? '').length;
+        const concern = continuation(index, match[1] ?? '', listIndent).trim();
+        if (concern !== '')
+            concerns.push(concern);
     }
     return concerns;
 }
@@ -226,11 +235,9 @@ function declarationProse(text) {
 function declarationLine(line) {
     return declarationProse(line.replace(LIST_MARKER, ''));
 }
-/** Whether text carries an explicit non-negated BREAKING declaration. */
-function hasBreakingDeclaration(text) {
-    const rawLines = text.split(/\r?\n/u);
-    const lines = markdownProseLines(text);
-    const continuation = (index, initial, listIndent) => {
+/** Extends an empty declaration with prose from the following lines of the same list item. */
+function declarationContinuation(rawLines, lines) {
+    return (index, initial, listIndent) => {
         let combined = initial;
         if (combined.replace(/^[\s:;,.—–-]+/u, '').trim() !== '')
             return combined;
@@ -254,6 +261,12 @@ function hasBreakingDeclaration(text) {
         }
         return combined;
     };
+}
+/** Whether text carries an explicit non-negated BREAKING declaration. */
+function hasBreakingDeclaration(text) {
+    const rawLines = text.split(/\r?\n/u);
+    const lines = markdownProseLines(text);
+    const continuation = declarationContinuation(rawLines, lines);
     for (let index = 0; index < lines.length; index += 1) {
         const line = lines[index] ?? '';
         const listMarker = LIST_MARKER.exec(line);
@@ -913,6 +926,7 @@ export async function planReleaseWindow(input) {
     for (const directory of [...archived].sort()) {
         const proposal = await readRevisionFile(input.git, head, `${directory}/proposal.md`, options);
         recordedConcerns.push(...compatibilityConcerns(proposal));
+        const supportingTexts = [];
         for (const artifact of ['design.md', 'tasks.md']) {
             const shownArtifact = await input.git.run('git', ['show', `${head}:${directory}/${artifact}`], options);
             if (shownArtifact.exitCode !== 0) {
@@ -923,6 +937,7 @@ export async function planReleaseWindow(input) {
                 });
             }
             recordedConcerns.push(...compatibilityConcerns(shownArtifact.stdout));
+            supportingTexts.push(shownArtifact.stdout);
         }
         const listed = await input.git.run('git', ['ls-tree', '-r', '--name-only', head, '--', `${directory}/specs`], options);
         if (listed.exitCode !== 0) {
@@ -960,7 +975,7 @@ export async function planReleaseWindow(input) {
         // Each delta is classified on its own, and removal wins unconditionally
         // over an addition in another delta: no joined text can hide a removal.
         let addsCapability = false;
-        let breaking = false;
+        let breaking = supportingTexts.some((text) => hasBreakingDeclaration(text));
         let removal;
         for (const text of [proposal, ...deltaTexts.values()]) {
             const classified = classifyChangeText(text);
