@@ -472,15 +472,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-async function workspacePackageNames(root: string): Promise<Set<string>> {
-  const packageDirs = await readdir(join(root, 'packages'), { withFileTypes: true }).catch(() => [])
+/** Workspace package names from the planned head H, before preparation can mutate the tree. */
+async function plannedWorkspacePackageNames(
+  input: { readonly root: string; readonly git: CommandRunner; readonly head: string },
+  options: { readonly cwd: string; readonly signal?: AbortSignal },
+): Promise<ReadonlySet<string>> {
+  const packageDirs = await readdir(join(input.root, 'packages'), { withFileTypes: true }).catch(
+    () => [],
+  )
   const names = new Set<string>()
   for (const entry of packageDirs) {
     if (!entry.isDirectory() || entry.name === 'setup') continue
+    const shown = await input.git.run(
+      'git',
+      ['show', `${input.head}:packages/${entry.name}/package.json`],
+      options,
+    )
+    if (shown.exitCode !== 0) continue
     try {
-      const parsed = JSON.parse(
-        await readFile(join(root, 'packages', entry.name, 'package.json'), 'utf8'),
-      ) as unknown
+      const parsed: unknown = JSON.parse(shown.stdout)
       if (isRecord(parsed) && typeof parsed.name === 'string') names.add(parsed.name)
     } catch {
       // A missing or unreadable manifest is reported by the version check.
@@ -578,12 +588,12 @@ async function expectedLockfileText(
 async function manifestChangeProblem(
   input: ReleasePreparationInput,
   entries: readonly ReleaseOutputEntry[],
+  workspaceNames: ReadonlySet<string>,
   options: { readonly cwd: string; readonly signal?: AbortSignal; readonly timeoutMs?: number },
   version: string,
 ): Promise<string | undefined> {
   const changed = entries.map((entry) => entry.path).filter((path) => MANIFEST_PATH.test(path))
   if (changed.length === 0) return undefined
-  const workspaceNames = await workspacePackageNames(input.root)
   for (const path of changed) {
     const expected = await expectedManifestText(input, path, workspaceNames, options, version)
     if (!expected.ok) return expected.problem
@@ -605,6 +615,7 @@ async function captureOwnedContent(input: {
   readonly root: string
   readonly git: CommandRunner
   readonly head: string
+  readonly workspaceNames: ReadonlySet<string>
   readonly version: string
   readonly notesPath: string
   readonly notesText: string | undefined
@@ -617,8 +628,7 @@ async function captureOwnedContent(input: {
   readonly approved: (path: string) => boolean
   readonly runtime: RuntimeDependencyOutputs
 }): Promise<Record<string, string>> {
-  const { approved, runtime } = input
-  const workspaceNames = await workspacePackageNames(input.root)
+  const { approved, runtime, workspaceNames } = input
   const owned: Record<string, string> = {}
   for (const entry of input.entries) {
     if (entry.status.includes('D') || entry.status.includes('R')) continue
@@ -781,6 +791,7 @@ export async function prepareReleaseTree(
       'the automation checkout has uncommitted changes; release preparation needs a clean checkout',
     )
   }
+  const workspaceNames = await plannedWorkspacePackageNames(input, options)
 
   if (!existsSync(join(input.root, 'node_modules'))) {
     const install = commandInvocation('pnpm', ['install', '--frozen-lockfile'])
@@ -807,6 +818,7 @@ export async function prepareReleaseTree(
       root: input.root,
       git: input.git,
       head: input.head,
+      workspaceNames,
       version,
       notesPath,
       notesText,
@@ -886,6 +898,7 @@ export async function prepareReleaseTree(
     root: input.root,
     git: input.git,
     head: input.head,
+    workspaceNames,
     version,
     notesPath,
     notesText,
@@ -951,7 +964,13 @@ export async function prepareReleaseTree(
   if (!entries.some((entry) => entry.path === 'package.json')) {
     return failed(input, notesPath, 'release:prepare changed no package version', [], owned)
   }
-  const manifestProblem = await manifestChangeProblem(input, entries, options, version)
+  const manifestProblem = await manifestChangeProblem(
+    input,
+    entries,
+    workspaceNames,
+    options,
+    version,
+  )
   if (manifestProblem !== undefined) {
     return failed(input, notesPath, manifestProblem, [], owned)
   }
