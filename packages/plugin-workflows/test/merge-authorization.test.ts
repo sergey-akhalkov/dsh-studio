@@ -18,6 +18,7 @@ import {
   runManagedBaseUpdate,
   updateMergeState,
   verifyArchiveTransition,
+  verifyCleanIntegrationCoverage,
   verifyIntegrationCoverage,
   verifyMergeCommit,
   writeMergeState,
@@ -1042,6 +1043,97 @@ Added body.
     })
     await updateIntegrationRecord(root, { conformance: rows })
     expect(await authorize()).toEqual({ ok: true })
+  })
+
+  it('keeps a conflict obligation when an archived PASS has an incomplete conformance ledger', async () => {
+    const root = await repository()
+    await write(root, 'openspec/specs/workflows/spec.md', MAIN_SPEC)
+    await plan(root)
+    await approval(root)
+    await write(root, 'openspec/changes/auth/specs/workflows/spec.md', DELTA)
+    const initial = await commit(root, 'reviewed change')
+    await specPass(root)
+    const derived = await readExpectedConformance(join(root, 'openspec', 'changes', 'auth'))
+    if (!derived.ok) throw new Error(derived.error)
+    const rows = derived.expected.ids.map((id) => ({
+      id,
+      status: 'met',
+      evidence: 'src/engine.ts; vitest',
+    }))
+    git(root, 'branch', 'work', initial)
+    git(root, 'checkout', '-b', 'base', initial)
+    await write(root, 'conflict.txt', 'base\n')
+    const baseHead = await commit(root, 'base conflict')
+    git(root, 'checkout', 'work')
+    await write(root, 'conflict.txt', 'work\n')
+    const branchHead = await commit(root, 'work edit')
+    await integrationPass(root, branchHead, { conformance: rows })
+    const conflictAt = { baseHead, branchHead }
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false, reason: expect.stringContaining('conflicts with the base') })
+    expect(await readMergeState(root, 'auth')).toMatchObject({
+      ok: true,
+      state: { state: 'review-required', conflictAt },
+    })
+    expect(() => git(root, 'merge', '--no-ff', '--no-edit', baseHead)).toThrow()
+    await write(root, 'conflict.txt', 'resolved\n')
+    const resolution = await commit(root, 'resolve conflict')
+    await integrationPass(root, resolution, {
+      conformance: rows,
+      resolutionRevision: { head: resolution, conflictAt },
+    })
+    await mkdir(join(root, 'openspec', 'changes', 'archive'), { recursive: true })
+    git(root, 'mv', 'openspec/changes/auth', 'openspec/changes/archive/2026-01-01-auth')
+    await write(root, 'openspec/specs/workflows/spec.md', EXPECTED)
+    const archivedHead = await commit(root, 'archive')
+    expect(git(root, 'rev-parse', 'HEAD')).toBe(archivedHead)
+    // The archived PASS lacks one expected conformance row.
+    await updateIntegrationRecord(root, { conformance: rows.slice(0, 1) })
+    const record = JSON.parse(
+      await readFile(
+        join(root, '.dsh/workflows/records/integration-review/auth/integration.json'),
+        'utf8',
+      ),
+    ) as Record<string, unknown>
+    expect(
+      await verifyCleanIntegrationCoverage({
+        workspace: root,
+        change: 'auth',
+        record,
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({
+      ok: false,
+      detail: expect.stringContaining('does not match the current expected IDs'),
+    })
+    const authorize = () =>
+      authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base',
+        runGit: defaultGit,
+      })
+    expect(await authorize()).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('does not match the current expected IDs'),
+    })
+    expect(await readMergeState(root, 'auth')).toMatchObject({
+      ok: true,
+      state: { state: 'review-required', conflictAt },
+    })
+    await updateIntegrationRecord(root, { conformance: rows })
+    expect(await authorize()).toEqual({ ok: true })
+    const cleared = await readMergeState(root, 'auth')
+    if (!cleared.ok) throw new Error(cleared.reason)
+    expect(cleared.state?.state).toBe('ready')
   })
 
   it('rejects an archived candidate with missing approvals or a wrong digest', async () => {
