@@ -9324,6 +9324,9 @@ export function apply(
             activePreparation !== undefined &&
             activePreparation.attempt === continuation.attempt &&
             activePreparation.generation === pendingGeneration
+          // An own protected-call retry keeps its prepared confirmation stable
+          // without being mistaken for a workflows-gate synthetic close.
+          const suppressOwnPendingActivity = syntheticPendingStep || retryingOwnPendingRefusal
           if (retryingOwnPendingRefusal) ownPendingRetryTurns.delete(pendingRetryKey)
           if (syntheticPendingStep) {
             syntheticCloseTurns.add(closeStepEpochKey(activeWorkspace, sessionId, payload.turn))
@@ -9334,11 +9337,11 @@ export function apply(
           const closeWarning = warningHealth.closeWarningFor(sessionId)
           if (
             closeWarning !== undefined &&
-            (closeWarning.turn !== payload.turn || !syntheticPendingStep)
+            (closeWarning.turn !== payload.turn || !suppressOwnPendingActivity)
           ) {
             warningHealth.clearCloseWarning(sessionId)
           }
-          if (!syntheticPendingStep) bumpExternalActivity(activeWorkspace, sessionId)
+          if (!suppressOwnPendingActivity) bumpExternalActivity(activeWorkspace, sessionId)
           recoveredTurns.delete(sessionId)
           turnSteps.set(sessionId, payload.step)
           metricsFor(sessionId, payload.turn)
