@@ -209,6 +209,40 @@ export type LaneHandoffWrite =
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: string }
 
+type LaneOwnerStatus =
+  | { readonly ok: true; readonly stale: boolean }
+  | { readonly ok: false; readonly reason: string }
+
+/**
+ * Match a delivery or confirmation to its exact saved reservation. A superseded
+ * launch, or one whose reservation is missing while peers own the lane, cannot
+ * write the handoff. Stores without any peer records keep the direct-write API.
+ */
+async function laneOwnerStatus(
+  workspace: string,
+  change: string,
+  lane: string,
+  reservation: string,
+): Promise<LaneOwnerStatus> {
+  let reservations: Awaited<ReturnType<typeof laneRootReservations>>
+  try {
+    reservations = await laneRootReservations(workspace)
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `the lane root reservation store could not be read: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    }
+  }
+  const peers = reservations.filter(
+    (entry) => entry.change === change && (entry.lane ?? entry.laneKey) === lane,
+  )
+  if (peers.length === 0) return { ok: true, stale: false }
+  const own = peers.find((entry) => entry.callId === reservation)
+  return { ok: true, stale: own === undefined || own.superseded === true }
+}
+
 async function writeHandoff(
   workspace: string,
   change: string,
@@ -301,6 +335,16 @@ export async function recordLaneDispatch(
     lane,
     ...(owner === undefined ? {} : { assignment: owner }),
     ...(reservation === undefined ? {} : { reservation }),
+  }
+  if (reservation !== undefined) {
+    const ownerStatus = await laneOwnerStatus(workspace, change, lane, reservation)
+    if (!ownerStatus.ok) {
+      return {
+        ok: false,
+        reason: `the lane handoff owner could not be verified: ${ownerStatus.reason}`,
+      }
+    }
+    if (ownerStatus.stale) return { ok: true }
   }
   let boundOwner = false
   const written = await writeHandoff(workspace, change, (lanes) => {
@@ -451,6 +495,16 @@ export async function recordLaneDelivery(
   }
   if (reservation !== undefined && !validOwner(reservation)) {
     return { ok: false, reason: 'the lane delivery has an invalid reservation identity' }
+  }
+  if (reservation !== undefined) {
+    const ownerStatus = await laneOwnerStatus(workspace, change, lane, reservation)
+    if (!ownerStatus.ok) {
+      return {
+        ok: false,
+        reason: `the lane delivery owner could not be verified: ${ownerStatus.reason}`,
+      }
+    }
+    if (ownerStatus.stale) return { ok: true }
   }
   return await writeHandoff(workspace, change, (lanes) => {
     const existing = lanes.find((entry) => entry.lane === lane)

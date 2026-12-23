@@ -410,7 +410,9 @@ export async function reserveLaneRoot(
     options.store ?? workspace,
     async (reservations, root) => {
       const sameCall = reservations.find(
-        (entry) => entry.callId === input.callId && entry.session === input.session,
+        (entry) =>
+          entry.session === input.session &&
+          (entry.callId === input.callId || entry.launchCallId === input.callId),
       )
       if (sameCall !== undefined) {
         if (sameCall.root === input.root && sameCall.laneKey === input.laneKey) {
