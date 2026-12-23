@@ -4803,15 +4803,28 @@ export function apply(
     const auth = storedAuth
     if (auth === undefined) return
     const key = workspaceStoreKey(workspace)
-    const revision = promptRunsRevisions.get(key) ?? 0
     try {
-      const runs = await loadPromptRuns(workspace, auth)
-      if (runs === undefined) return
-      if ((promptRunsRevisions.get(key) ?? 0) !== revision) return
-      const active = runs.filter(
-        (run) =>
-          run.status === 'running' || run.status === 'blocked' || run.status === 'interrupted',
-      )
+      let loaded: WorkflowRun[] | undefined
+      let moved = false
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const revision = promptRunsRevisions.get(key) ?? 0
+        const runs = await loadPromptRuns(workspace, auth)
+        if (runs !== undefined) loaded = runs
+        moved = (promptRunsRevisions.get(key) ?? 0) !== revision
+        if (!moved || attempt === 3) break
+        await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      const cached = promptRunsByWorkspace.get(workspace)
+      if (loaded === undefined && cached === undefined) return
+      const active =
+        loaded === undefined && cached !== undefined
+          ? [...cached]
+          : (loaded ?? []).filter(
+              (run) =>
+                run.status === 'running' ||
+                run.status === 'blocked' ||
+                run.status === 'interrupted',
+            )
       promptRunsByWorkspace.set(workspace, active)
       promptWorkspace = workspace
       const generation = (promptRenderGenerations.get(key) ?? 0) + 1
@@ -6100,7 +6113,7 @@ export function apply(
                         // never overwritten with a synthetic interrupt. A PASS
                         // proof publishes interrupted state so an explicit start
                         // can reconcile it from the authoritative record.
-                        if (record !== undefined && record.verdict !== 'PASS') return true
+                        if (record !== undefined && record.verdict === 'FINDINGS') return true
                       }
                       const replacement = setRunStatus(
                         current,

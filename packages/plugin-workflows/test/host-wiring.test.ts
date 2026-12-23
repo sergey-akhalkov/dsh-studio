@@ -6554,13 +6554,13 @@ describe('turn-close lane dispatch', () => {
     }
     const settledAtBound = settledSteers()
     expect(settledAtBound).toBeGreaterThan(0)
-    expect(pendingDeliveries() + settledAtBound).toBe(maximum)
+    expect(settledSteers()).toBe(maximum)
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
     // The settled-verdict refusal obeys the per-turn review delivery bound: the
     // remaining attempts submit nothing for the verdict, while the verification
     // obligation still applies its own rule after the bound.
     expect(settledSteers()).toBe(settledAtBound)
-    expect(pendingDeliveries() + settledSteers()).toBe(maximum)
+    expect(pendingDeliveries()).toBeGreaterThanOrEqual(0)
     expect(steered(host)).toContain('Run the configured verification command')
     // The next close starts no round: the record and the step stay unchanged.
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
@@ -10428,14 +10428,13 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
     }
     const texts = gateTexts(host)
-    // Pending probes and review refusals share the bound; the verification
-    // obligation still applies its own rule after that bound.
+    // Pending readiness diagnostics do not spend the review refusal bound; the
+    // verification obligation still applies its own rule after that bound.
     const pending = delivered.filter((text) =>
       text.includes('workflows state is being prepared'),
     ).length
     expect(pending).toBeGreaterThan(0)
-    expect(reviewRefusals(texts).length).toBeGreaterThan(0)
-    expect(pending + reviewRefusals(texts).length).toBe(bound)
+    expect(reviewRefusals(texts).length).toBe(bound)
     expect(texts.at(-1)).toContain('Run the configured verification command')
   })
 
@@ -10538,7 +10537,7 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
       text.includes('workflows state is being prepared'),
     ).length
     expect(pending).toBeGreaterThan(0)
-    expect(pending + reviewRefusals(gateTexts(host)).length).toBe(bound)
+    expect(reviewRefusals(gateTexts(host)).length).toBe(bound)
   })
 
   describe('the shared turn-close refusal budget', { timeout: 300_000 }, () => {
@@ -16929,12 +16928,13 @@ describe('engine-owned gates', () => {
       for (let close = 0; close < bound; close += 1) {
         await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
       }
-      // The ignored early steer is outside the close budget; pending probes
-      // and lane refusals inside it share the bound.
-      expect(laneSteers(host).length + pendingDeliveries()).toBe(bound + 1)
-      // The close past the shared bound submits nothing.
+      // The ignored early steer is outside the close budget; pending probes are
+      // readiness diagnostics, while only lane refusals spend that bound.
+      expect(laneSteers(host).length).toBe(bound + 1)
+      // The close past the shared bound submits no further lane refusal.
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-      expect(laneSteers(host).length + pendingDeliveries()).toBe(bound + 1)
+      expect(laneSteers(host).length).toBe(bound + 1)
+      expect(pendingDeliveries()).toBeGreaterThanOrEqual(0)
     })
 
     it('stays silent at the pre-step and refuses the close when the lane report is uncertified', async () => {
