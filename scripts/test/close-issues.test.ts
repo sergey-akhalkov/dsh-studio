@@ -844,6 +844,87 @@ describe('close-issues apply', () => {
     expect(lines.some((line) => line.includes('skipped, closeout already completed'))).toBe(false)
   })
 
+  it('applies closeout when the push run vanished and a skipped recovery follows an earlier successful recovery', () => {
+    const plan = planFromChanges([
+      {
+        name: 'demo',
+        date: '2026-11-24',
+        changePath: 'openspec/changes/archive/2026-11-24-demo',
+        fixes: [7],
+      },
+    ])
+    const issue: FakeIssue = {
+      state: 'OPEN',
+      labels: [],
+      comments: [],
+      url: 'https://github.com/o/r/issues/7',
+    }
+    const calls: string[][] = []
+    const command: Command = (name, args) => {
+      calls.push([name, ...args])
+      if (name === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (name === 'gh' && args[0] === 'release' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            tagName: args[2],
+            isDraft: false,
+            url: `https://github.com/o/r/releases/tag/${String(args[2])}`,
+          }),
+        )
+      }
+      if (name === 'gh' && isRecoveryHistoryApi(args)) {
+        return recoveryHistoryApi(args, [
+          {
+            id: 11,
+            status: 'completed',
+            conclusion: 'success',
+            html_url: 'https://github.com/o/r/actions/runs/11',
+            display_title: `release recovery ${SHA} close-issues`,
+            event: 'workflow_dispatch',
+            head_sha: SHA,
+            name: 'release',
+            run_attempt: 1,
+          },
+          {
+            id: 8,
+            status: 'completed',
+            conclusion: 'success',
+            html_url: 'https://github.com/o/r/actions/runs/8',
+            display_title: `release recovery ${SHA} close-issues`,
+            event: 'workflow_dispatch',
+            head_sha: SHA,
+            name: 'release',
+            run_attempt: 1,
+          },
+        ])
+      }
+      if (name === 'gh' && args[0] === 'run' && args[1] === 'list') return ok('[]')
+      if (name === 'gh' && args[0] === 'run' && args[1] === 'view') {
+        const conclusion = args[2] === '11' ? 'skipped' : 'success'
+        return ok(
+          JSON.stringify({
+            jobs: [{ name: 'close-issues', status: 'completed', conclusion }],
+          }),
+        )
+      }
+      if (name === 'gh' && args[0] === 'issue' && args[1] === 'view')
+        return ok(JSON.stringify(issue))
+      if (name === 'gh' && args[0] === 'issue' && args[1] === 'comment') {
+        issue.comments.push({ body: String(args[4]) })
+        return ok('')
+      }
+      if (name === 'gh' && args[0] === 'issue' && args[1] === 'close') {
+        issue.state = 'CLOSED'
+        return ok('')
+      }
+      return ok('')
+    }
+    const lines: string[] = []
+    applyPlan(plan, 'v2.0.0', command, (line) => lines.push(line))
+    expect(issue.state).toBe('CLOSED')
+    expect(calls.filter((call) => call[1] === 'issue' && call[2] === 'close')).toHaveLength(1)
+    expect(lines.some((line) => line.includes('skipped, closeout already completed'))).toBe(false)
+  })
   it.each([
     ['missing labels', '{"state":"OPEN","comments":[],"url":"https://github.com/o/r/issues/7"}'],
     ['missing comments', '{"state":"OPEN","labels":[],"url":"https://github.com/o/r/issues/7"}'],

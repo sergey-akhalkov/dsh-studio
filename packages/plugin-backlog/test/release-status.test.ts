@@ -2110,6 +2110,112 @@ describe('release reconciliation', () => {
     })
   })
 
+  it('keeps a confirmed push failure boundary across a vanished push run and skipped close-issues recovery', async () => {
+    const root = await tempRoot()
+    const advanced = 'f6'.repeat(20)
+    const failedAt = new Date(NOW - 2 * 60_000).toISOString()
+    const recoveredAt = new Date(NOW - 3 * 60_000).toISOString()
+    await updateReleaseState(root, () => stateFixture({ phase: 'ci_pending' }))
+    const runs: Array<Record<string, unknown>> = [
+      {
+        databaseId: 10,
+        status: 'completed',
+        conclusion: 'failure',
+        createdAt: failedAt,
+        url: 'https://github.com/owner/repo/actions/runs/10',
+        name: 'release',
+        headSha: COMMIT,
+        event: 'push',
+        displayTitle: 'release',
+      },
+    ]
+    const recoveryRuns: Array<Record<string, unknown>> = [
+      {
+        databaseId: 8,
+        status: 'completed',
+        conclusion: 'success',
+        createdAt: recoveredAt,
+        url: 'https://github.com/owner/repo/actions/runs/8',
+        name: 'release',
+        headSha: advanced,
+        displayTitle: `release recovery ${COMMIT} close-issues`,
+        event: 'workflow_dispatch',
+      },
+    ]
+    const stub = fixture({
+      remoteMain: advanced,
+      tag: COMMIT,
+      release: {},
+      runs,
+      recoveryRuns,
+      jobs: {
+        '8:1': [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+        '10:1': [{ name: 'close-issues', status: 'completed', conclusion: 'failure' }],
+        '11:1': [{ name: 'close-issues', status: 'completed', conclusion: 'skipped' }],
+      },
+      issues: { 7: { number: 7, state: 'OPEN', labels: [] } },
+    })
+    const first = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(first.phase).toBe('failed')
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'failed',
+      workflowRun: { id: 10, conclusion: 'failure', createdAt: failedAt },
+    })
+    // The failed push run disappears from the list; a later recovery's close-issues job is skipped.
+    runs.length = 0
+    recoveryRuns.unshift({
+      databaseId: 11,
+      status: 'completed',
+      conclusion: 'success',
+      createdAt: new Date(NOW).toISOString(),
+      url: 'https://github.com/owner/repo/actions/runs/11',
+      name: 'release',
+      headSha: advanced,
+      displayTitle: `release recovery ${COMMIT} close-issues`,
+      event: 'workflow_dispatch',
+    })
+    const second = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW + 60_000,
+    })
+    expect(second.phase).toBe('closing_issues')
+    expect(second.decision?.decision).not.toBe('none')
+    expect(second.observation.issues).toMatchObject({ open: [7] })
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'closing_issues',
+      workflowRun: { id: 10, conclusion: 'failure', createdAt: failedAt },
+    })
+    const third = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW + 120_000,
+    })
+    expect(third.phase).toBe('closing_issues')
+    expect(third.decision?.decision).not.toBe('none')
+    expect(third.observation.issues).toMatchObject({ open: [7] })
+    const saved = await readReleaseState(root)
+    expect(saved).toMatchObject({
+      phase: 'closing_issues',
+      workflowRun: { id: 10, conclusion: 'failure', createdAt: failedAt },
+    })
+    expect(
+      releaseMonitorDecision(saved as NonNullable<typeof saved>, NOW + 120_000).decision,
+    ).not.toBe('none')
+  })
   it('records and escalates a confirmed CI failure when recovery history is unavailable before the tag', async () => {
     const root = await tempRoot()
     await updateReleaseState(root, () => stateFixture({ phase: 'ci_pending' }))
