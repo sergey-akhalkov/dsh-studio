@@ -657,4 +657,196 @@ describe('release notes', () => {
     )
     expect(() => issueUrl('nope', 7)).toThrow(/owner\/name/)
   })
+  it('accepts canonical notes with file-path commit subjects and rejects genuine foreign issue links', () => {
+    const evidence = evidenceFixture({
+      changes: [],
+      pullRequests: [],
+      issues: [],
+      commits: [{ sha: DIRECT, subject: 'fix: read fixtures/issues/123.json', path: 'direct' }],
+    })
+    const notes = renderReleaseNotes(evidence, 'Fixed export.')
+    expect(notes).toContain('fix: read fixtures/issues/123.json')
+    expect(validateReleaseNotes(notes, evidence)).toEqual([])
+    const expectations = {
+      version: '6.1.1',
+      baselineTag: 'v6.1.0',
+      head: HEAD,
+      repository: REPOSITORY,
+      issues: [],
+    }
+    expect(validateReleaseNotesDocument(notes, expectations)).toEqual([])
+    const pathSummary = renderReleaseNotes(evidence, 'Fixed export. See fixtures/issues/123.json.')
+    expect(pathSummary).toContain('fixtures/issues/123.json')
+    expect(validateReleaseNotes(pathSummary, evidence)).toEqual([])
+    for (const summary of [
+      'Fixed export. See https://github.com/owner/repo/issues/9.',
+      'Fixed export. See https://github.com/other/repo/issues/9.',
+      'Fixed export. See github.com/owner/repo/issues/9.',
+    ]) {
+      const crafted = notes.replace('Fixed export.', summary)
+      expect(validateReleaseNotes(crafted, evidence).length).toBeGreaterThan(0)
+      expect(validateReleaseNotesDocument(crafted, expectations).length).toBeGreaterThan(0)
+    }
+    for (const repository of [REPOSITORY, 'other/repo']) {
+      const withIssueSection = notes.replace(
+        '## Direct commits',
+        `## Completed issues\n\n- [#9](https://github.com/${repository}/issues/9)\n\n## Direct commits`,
+      )
+      expect(validateReleaseNotes(withIssueSection, evidence)).toContain(
+        'the notes link an unexpected issue #9',
+      )
+    }
+  })
+
+  it('rejects inherited object property names as HTML entities', () => {
+    const evidence = evidenceFixture()
+    const notes = renderReleaseNotes(evidence, 'A patch release.')
+    const expectations = {
+      version: '6.1.1',
+      baselineTag: 'v6.1.0',
+      head: HEAD,
+      repository: REPOSITORY,
+      issues: [7, 8],
+    }
+    for (const entity of ['&constructor;', '&CONSTRUCTOR;', '&toString;', '&hasOwnProperty;']) {
+      const crafted = notes.replace('A patch release.', entity)
+      expect(validateReleaseNotes(crafted, evidence)).toContain(
+        'the notes omit a meaningful English summary',
+      )
+      expect(validateReleaseNotesDocument(crafted, expectations)).toContain(
+        'the notes omit a meaningful English summary',
+      )
+      expect(validateReleaseNotes(renderReleaseNotes(evidence, entity), evidence)).toContain(
+        'the notes omit a meaningful English summary',
+      )
+    }
+  })
+
+  it('removes entity-encoded URLs from drafts and rejects them in prepared notes', () => {
+    const evidence = evidenceFixture()
+    const canonical = renderReleaseNotes(evidence, 'A patch release.')
+    const expectations = {
+      version: '6.1.1',
+      baselineTag: 'v6.1.0',
+      head: HEAD,
+      repository: REPOSITORY,
+      issues: [7, 8],
+    }
+    for (const summary of [
+      'Fixed export. See www&period;example.com',
+      'Fixed export. See https&colon;//github.com/owner/project/issues&sol;999.',
+    ]) {
+      const rendered = renderReleaseNotes(evidence, summary)
+      expect(validateReleaseNotes(rendered, evidence)).toEqual([])
+      const summaryText = rendered.slice(rendered.indexOf('\n\n') + 2, rendered.indexOf('\n\n## '))
+      expect(summaryText).toBe('Fixed export. See')
+      expect(summaryText).not.toMatch(/www|https|github|example|issue|999|&/iu)
+      const crafted = canonical.replace('A patch release.', summary)
+      expect(validateReleaseNotes(crafted, evidence)).toContain(
+        'the notes carry a link in the summary',
+      )
+      expect(validateReleaseNotesDocument(crafted, expectations)).toContain(
+        'the notes carry a link in the summary',
+      )
+    }
+    const titled = evidenceFixture({
+      pullRequests: [
+        { number: 49, title: 'Fix export via www&period;example.com', automation: false },
+      ],
+    })
+    const notes = renderReleaseNotes(titled, 'Fixed export.')
+    expect(notes).toContain('- #49 Fix export via\n')
+    expect(validateReleaseNotes(notes, titled)).toEqual([])
+    const injected = notes.replace(
+      '- #49 Fix export via',
+      '- #49 Fix export via www&period;example.com',
+    )
+    expect(validateReleaseNotesDocument(injected, expectations).length).toBeGreaterThan(0)
+    expect(validateReleaseNotes(injected, titled).length).toBeGreaterThan(0)
+  })
+
+  it('shared validation enforces nonempty section bodies, blank-line separators, and empty issue sections', () => {
+    const evidence = evidenceFixture({ issues: [], excludedIssues: [] })
+    const notes = renderReleaseNotes(evidence, 'Fixed export.')
+    const expectations = {
+      version: '6.1.1',
+      baselineTag: 'v6.1.0',
+      head: HEAD,
+      repository: REPOSITORY,
+      issues: [],
+    }
+    const layoutProblem = 'the notes do not follow the canonical release-notes structure'
+    expect(validateReleaseNotesDocument(notes, expectations)).toEqual([])
+    const emptyCompleted = notes.replace(
+      '## Direct commits',
+      '## Completed issues\n\n## Direct commits',
+    )
+    const completedProblems = validateReleaseNotesDocument(emptyCompleted, expectations)
+    expect(completedProblems).toContain(
+      'the notes carry a completed-issues section although the release completed none',
+    )
+    expect(completedProblems).toContain(layoutProblem)
+    expect(validateReleaseNotes(emptyCompleted, evidence).length).toBeGreaterThan(0)
+    const missingBeforeComparison = notes.replace('\n\n## Comparison', '\n## Comparison')
+    expect(missingBeforeComparison).not.toBe(notes)
+    expect(validateReleaseNotesDocument(missingBeforeComparison, expectations)).toContain(
+      layoutProblem,
+    )
+    const directOnly = evidenceFixture({ pullRequests: [], changes: [], issues: [] })
+    const directOnlyNotes = renderReleaseNotes(directOnly, 'Fixed export.')
+    const emptyChanges = directOnlyNotes.replace(
+      '## Direct commits',
+      '## Changes\n\n## Direct commits',
+    )
+    expect(validateReleaseNotesDocument(emptyChanges, expectations)).toContain(
+      'the changes section carries no entries',
+    )
+    const bare = evidenceFixture({ commits: [], pullRequests: [], changes: [], issues: [] })
+    const bareNotes = renderReleaseNotes(bare, 'Fixed export.')
+    const emptyDirect = bareNotes.replace('## Comparison', '## Direct commits\n\n## Comparison')
+    expect(validateReleaseNotesDocument(emptyDirect, expectations)).toContain(
+      'the direct-commits section carries no entries',
+    )
+  })
+
+  it('strips Markdown emphasis from inventory titles and subjects and rejects it in prepared notes', () => {
+    const evidence = evidenceFixture({
+      pullRequests: [
+        { number: 42, title: '**Fix export**', automation: false },
+        { number: 43, title: 'Fix _export_ with **CSV**', automation: false },
+      ],
+      commits: [{ sha: DIRECT, subject: '**Fix export** for _CSV_', path: 'direct' }],
+    })
+    const notes = renderReleaseNotes(evidence, 'Fixed export.')
+    const directLine = `- \`${DIRECT.slice(0, 12)}\` Fix export for CSV`
+    expect(notes).toContain('- #42 Fix export\n')
+    expect(notes).toContain('- #43 Fix export with CSV\n')
+    expect(notes).toContain(`${directLine}\n`)
+    expect(notes).not.toContain('**')
+    expect(validateReleaseNotes(notes, evidence)).toEqual([])
+    const expectations = {
+      version: '6.1.1',
+      baselineTag: 'v6.1.0',
+      head: HEAD,
+      repository: REPOSITORY,
+      issues: [7, 8],
+    }
+    expect(validateReleaseNotesDocument(notes, expectations)).toEqual([])
+    for (const mutated of [
+      notes.replace('- #42 Fix export', '- #42 **Fix export**'),
+      notes.replace('- #43 Fix export with CSV', '- #43 Fix _export_ with **CSV**'),
+      notes.replace(directLine, `- \`${DIRECT.slice(0, 12)}\` **Fix export** for _CSV_`),
+    ]) {
+      expect(validateReleaseNotesDocument(mutated, expectations).length).toBeGreaterThan(0)
+      expect(validateReleaseNotes(mutated, evidence).length).toBeGreaterThan(0)
+    }
+    const bare = evidenceFixture({
+      pullRequests: [{ number: 44, title: '** **', automation: false }],
+      commits: [{ sha: DIRECT, subject: '_ _', path: 'direct' }],
+    })
+    const bareNotes = renderReleaseNotes(bare, 'Fixed export.')
+    expect(bareNotes).toContain('- #44\n')
+    expect(bareNotes).toContain(`- \`${DIRECT.slice(0, 12)}\`\n`)
+    expect(validateReleaseNotes(bareNotes, bare)).toEqual([])
+  })
 })

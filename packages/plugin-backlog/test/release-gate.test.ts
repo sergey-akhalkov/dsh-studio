@@ -583,6 +583,7 @@ describe('isolated release preparation preflight', () => {
     const root = await tempRoot()
     const head = 'a1'.repeat(20)
     const base = 'b0'.repeat(20)
+    const direct = 'c1'.repeat(20)
     const git = new Stub((command, args) => {
       if (command === process.execPath) {
         return ok(JSON.stringify({ from: 'v1.2.3', to: head, changes: [], issues: [] }))
@@ -644,7 +645,11 @@ describe('isolated release preparation preflight', () => {
         }
         return failed('missing')
       }
-      if (args[0] === 'log') return ok('')
+      if (args[0] === 'log') {
+        if (args.includes('--diff-filter=A')) return ok('')
+        if ((args[1] ?? '').includes('%b')) return ok('')
+        return ok(`${direct}\u001f fix: read fixtures/issues/123.json\u001e\n`)
+      }
       if (args[0] === 'diff') return ok('')
       if (args[0] === 'status') return ok('')
       if (args[0] === 'ls-tree') return ok('')
@@ -682,6 +687,22 @@ describe('isolated release preparation preflight', () => {
     for (const notes of [
       `<pre>\n${canonical}`,
       `${canonical}\n## Changes\n\n- [#8](/owner/repo/issues/8)\n`,
+      canonical.replace('## Direct commits', '## Completed issues\n\n## Direct commits'),
+      canonical.replace('\n\n## Comparison', '\n## Comparison'),
+      canonical.replace('A patch release.', '&constructor;'),
+      canonical.replace('A patch release.', 'Fixed export. See www&period;example.com'),
+      canonical.replace(
+        'A patch release.',
+        'Fixed export. See https&colon;//github.com/owner/project/issues&sol;999.',
+      ),
+      canonical.replace(
+        'A patch release.',
+        'Fixed export. See https://github.com/other/repo/issues/9.',
+      ),
+      canonical.replace(
+        `- \`${direct.slice(0, 12)}\` fix: read fixtures/issues/123.json`,
+        `- \`${direct.slice(0, 12)}\` **Fix export**`,
+      ),
       ...[
         'Fixed export.\n---',
         'Fixed export.\n===',
@@ -707,6 +728,8 @@ describe('isolated release preparation preflight', () => {
     for (const summary of [
       '&nbsp; &nbsp;',
       '&and; &or;',
+      '&constructor;',
+      '&toString;',
       'Windows Server',
       'Windows Server and Microsoft Excel.',
       'Windows Server. Windows Server.',
@@ -736,6 +759,10 @@ describe('isolated release preparation preflight', () => {
       canonical.replace('A patch release.', 'Windows Server update fixes export.'),
     )
     expect(productAccepted.reason ?? '').not.toContain('proposed release notes are invalid')
+    const pathAccepted = await attempt(
+      canonical.replace('A patch release.', 'Fixed export. See fixtures/issues/123.json.'),
+    )
+    expect(pathAccepted.reason ?? '').not.toContain('proposed release notes are invalid')
     expect(git.calls.some((call) => call.args[0] === 'rev-parse' && call.args[1] === 'HEAD')).toBe(
       true,
     )

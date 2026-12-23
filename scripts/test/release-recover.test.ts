@@ -1012,4 +1012,99 @@ describe('verified release recovery', () => {
     expect(result.errors.join(' ')).toMatch(/closeout completion .* could not be confirmed/u)
     expect(result.errors.join(' ')).toMatch(/could not be read/u)
   })
+  const canonicalPathNotes = `# dsh-studio 1.2.4\n\nFixed export.\n\n## Direct commits\n\n- \`${SHA.slice(0, 12)}\` fix: read fixtures/issues/123.json\n\n## Comparison\n\n[v1.2.3...${PARENT.slice(0, 12)}](https://github.com/owner/repo/compare/v1.2.3...${PARENT})\n`
+  const recoverBaseFiles = {
+    'packages/setup/package.json': JSON.stringify({ version: '1.2.4' }),
+    'package.json': JSON.stringify({ version: '1.2.4' }),
+  }
+  const recoverPublish = (notes: string) =>
+    check({
+      sha: SHA,
+      stage: 'publish',
+      command: fixture({
+        files: { ...recoverBaseFiles, 'docs/release-notes/v1.2.4.md': notes },
+      }),
+    })
+
+  it('recovers canonical notes with file-path commit subjects and rejects foreign issue links', () => {
+    const valid = recoverPublish(canonicalPathNotes)
+    expect(valid.code).toBe(0)
+    expect(valid.outputs).toMatchObject({ publish: 'true', resume: 'true' })
+    const validSummary = recoverPublish(
+      canonicalPathNotes.replace('Fixed export.', 'Fixed export. See fixtures/issues/123.json.'),
+    )
+    expect(validSummary.code).toBe(0)
+    expect(validSummary.outputs.publish).toBe('true')
+    for (const summary of [
+      'Fixed export. See https://github.com/owner/repo/issues/9.',
+      'Fixed export. See https://github.com/other/repo/issues/9.',
+      'Fixed export. See github.com/owner/repo/issues/9.',
+    ]) {
+      const result = recoverPublish(canonicalPathNotes.replace('Fixed export.', summary))
+      expect(result.code).toBe(1)
+      expect(result.outputs).toEqual({})
+    }
+  })
+
+  it('rejects prototype entities and entity-encoded URLs during recovery', () => {
+    for (const summary of [
+      '&constructor;',
+      '&CONSTRUCTOR;',
+      '&toString;',
+      'Fixed export. See www&period;example.com',
+      'Fixed export. See https&colon;//github.com/owner/project/issues&sol;999.',
+    ]) {
+      const result = recoverPublish(NOTES.replace('A patch release.', summary))
+      expect(result.code).toBe(1)
+      expect(result.outputs).toEqual({})
+    }
+    const entityInventory = canonicalPathNotes.replace(
+      'fix: read fixtures/issues/123.json',
+      'Fix export via www&period;example.com',
+    )
+    const rejected = recoverPublish(entityInventory)
+    expect(rejected.code).toBe(1)
+    expect(rejected.outputs).toEqual({})
+  })
+
+  it('enforces canonical section bodies and blank-line separators during recovery', () => {
+    for (const notes of [
+      canonicalPathNotes.replace('## Direct commits', '## Completed issues\n\n## Direct commits'),
+      canonicalPathNotes.replace('\n\n## Comparison', '\n## Comparison'),
+      canonicalPathNotes.replace('## Direct commits', '## Changes\n\n## Direct commits'),
+      canonicalPathNotes.replace(
+        `- \`${SHA.slice(0, 12)}\` fix: read fixtures/issues/123.json\n\n`,
+        '',
+      ),
+    ]) {
+      expect(notes).not.toBe(canonicalPathNotes)
+      const result = recoverPublish(notes)
+      expect(result.code).toBe(1)
+      expect(result.outputs).toEqual({})
+    }
+  })
+
+  it('rejects Markdown emphasis in inventory entries during recovery', () => {
+    const directEntry = `- \`${SHA.slice(0, 12)}\` fix: read fixtures/issues/123.json`
+    const emphasizedDirect = canonicalPathNotes.replace(
+      directEntry,
+      `- \`${SHA.slice(0, 12)}\` **Fix export** for _CSV_`,
+    )
+    const directResult = recoverPublish(emphasizedDirect)
+    expect(directResult.code).toBe(1)
+    expect(directResult.outputs).toEqual({})
+    const emphasizedPr = canonicalPathNotes.replace(
+      '## Direct commits',
+      '## Changes\n\n- #42 **Fix export**\n\n## Direct commits',
+    )
+    const prResult = recoverPublish(emphasizedPr)
+    expect(prResult.code).toBe(1)
+    expect(prResult.outputs).toEqual({})
+    const sanitized = canonicalPathNotes
+      .replace(directEntry, `- \`${SHA.slice(0, 12)}\` Fix export for CSV`)
+      .replace('## Direct commits', '## Changes\n\n- #42 Fix export\n\n## Direct commits')
+    const accepted = recoverPublish(sanitized)
+    expect(accepted.code).toBe(0)
+    expect(accepted.outputs).toMatchObject({ publish: 'true', resume: 'true' })
+  })
 })
