@@ -1249,6 +1249,49 @@ describe('release window planning', () => {
     expect(plan.blockers.length).toBeGreaterThan(0)
   })
 
+  it('blocks a removed requirement that follows an inline-code comment opener literal', async () => {
+    const fixture = scenarioFixture({
+      commits: DIRECT_COMMIT,
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-12-22-literal-comment',
+          proposal: '# Proposal\n\n## What Changes\n\n- update docs\n',
+          specs: {
+            'specs/core/spec.md': [
+              '## ADDED Requirements',
+              '',
+              '### Requirement: Literal opener',
+              '',
+              'The system SHALL ignore the literal opener `<!--`.',
+              '',
+              '## REMOVED Requirements',
+              '',
+              '### Requirement: Legacy API',
+              '',
+              '**Reason**: replaced.',
+              '',
+              '<!-- End of changes -->',
+            ].join('\n'),
+          },
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      appLogin: 'app/dsh-agent',
+      appAccountId: 4242,
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.classification).toBe('breaking')
+    expect(plan.version).toBeUndefined()
+    expect(plan.bump).toBeUndefined()
+    expect(plan.blockers.join(' ')).toContain('removes a removed requirement')
+  })
+
   it('blocks an explicit breaking proposal declaration even when it also adds a requirement', async () => {
     const fixture = scenarioFixture({
       commits: DIRECT_COMMIT,
