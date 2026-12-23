@@ -1089,9 +1089,29 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
   const accepted = tagAtCommit || contains
 
   if (!accepted) {
+    if (state.phase === 'failed' && commit !== undefined && workflowForState === undefined) {
+      const reason =
+        state.lastError ??
+        `the release commit ${commit.slice(0, 12)} was rejected and never published; a new plan is required`
+      const next = withObservedPhase(state, 'failed', nowIso, {
+        ...(state.lastErrorStage === undefined ? {} : { lastErrorStage: state.lastErrorStage }),
+        ...(state.lastError === undefined ? {} : { lastError: state.lastError }),
+      })
+      return {
+        found: true,
+        phase: 'failed',
+        reason,
+        head: remoteMain,
+        tag,
+        release,
+        uncertain,
+        state: next,
+      }
+    }
     if (
       (state.phase === 'push_pending' || state.phase === 'prepared') &&
-      state.head !== remoteMain
+      state.head !== remoteMain &&
+      workflowForState === undefined
     ) {
       const reason = `remote main advanced to ${remoteMain.slice(0, 12)} without the prepared release commit ${commit?.slice(0, 12) ?? 'unknown'}; the stale release attempt is retired and a new plan is required`
       const next = withObservedPhase(state, 'failed', nowIso, {

@@ -1603,7 +1603,101 @@ describe('release reconciliation', () => {
       lastErrorStage: 'push',
       preparedCommit: COMMIT,
     })
+    const repeated = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW + 60_000,
+    })
+    expect(repeated.phase).toBe('failed')
+    expect(repeated.reason).toBe(result.reason)
+    expect(repeated.observation.incident).toBeUndefined()
+    expect(repeated.observation.recoveryStage).toBeUndefined()
     expect(stub.git.calls.some((call) => call.args[0] === 'push')).toBe(false)
+  })
+
+  it('keeps a rejected stale attempt terminal across status checks and preserves its diagnostics', async () => {
+    const root = await tempRoot()
+    const failedReason = `remote main is at ${OTHER}, not the planned head ${HEAD}; the stale release commit is not published and a new plan is required`
+    await updateReleaseState(root, () =>
+      stateFixture({
+        phase: 'failed',
+        lastErrorStage: 'preflight',
+        lastError: failedReason,
+      }),
+    )
+    const stub = fixture({ remoteMain: OTHER, presentOnMain: false, release: undefined })
+    const first = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(first.phase).toBe('failed')
+    expect(first.reason).toBe(failedReason)
+    expect(first.observation.incident).toBeUndefined()
+    expect(first.observation.recoveryStage).toBeUndefined()
+    const second = await statusRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW + 60_000,
+    })
+    expect(second.phase).toBe('failed')
+    expect(second.reason).toBe(failedReason)
+    expect(second.observation.incident).toBeUndefined()
+    expect(second.observation.recoveryStage).toBeUndefined()
+    expect(await readReleaseState(root)).toMatchObject({
+      phase: 'failed',
+      lastErrorStage: 'preflight',
+      lastError: failedReason,
+      preparedCommit: COMMIT,
+    })
+  })
+
+  it('keeps a failed stale attempt blocked when CI evidence exists for its commit', async () => {
+    const root = await tempRoot()
+    await updateReleaseState(root, () =>
+      stateFixture({
+        phase: 'failed',
+        lastErrorStage: 'preflight',
+        lastError: 'the stale release commit was not published',
+      }),
+    )
+    const stub = fixture({
+      remoteMain: OTHER,
+      presentOnMain: false,
+      release: undefined,
+      run: {
+        databaseId: 5,
+        status: 'completed',
+        conclusion: 'success',
+        url: 'https://github.com/owner/repo/actions/runs/5',
+        name: 'release',
+        headSha: COMMIT,
+        event: 'push',
+        displayTitle: 'release',
+      },
+      jobs: {
+        '5:1': [{ name: 'close-issues', status: 'completed', conclusion: 'success' }],
+      },
+    })
+    const observation = await observeRelease({
+      root,
+      git: stub.git,
+      gh: stub.gh,
+      token: 'token',
+      repository: 'owner/repo',
+      now: NOW,
+    })
+    expect(observation.phase).toBe('failed')
+    expect(observation.incident).toBe('inconsistent')
   })
 
   it('serializes concurrent status observations across a slow GitHub search without duplicate escalation', async () => {
