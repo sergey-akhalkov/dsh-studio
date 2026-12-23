@@ -2596,6 +2596,132 @@ describe('integration readiness, base updates, and final merge authorization', (
     expect(current.api.calls.filter((call) => call.method === 'POST')).toHaveLength(0)
   })
 
+  it('migrates a legacy conflict escalation to its old pair before a new base conflict replaces it', async () => {
+    const previous = { baseHead: NEXT, branchHead: HEAD }
+    const resolution = 'c'.repeat(40)
+    const advancedBase = 'd'.repeat(40)
+    const nextConflict = { baseHead: advancedBase, branchHead: resolution }
+    let obligation = previous
+    let checkRuns: unknown[] = []
+    const current = await harness({
+      mergeable: 'CONFLICTING',
+      headRefOid: resolution,
+      baseRefOid: advancedBase,
+      apiHandler: (method, path) =>
+        method === 'GET' && path.includes('/check-runs')
+          ? { status: 200, data: { check_runs: checkRuns } }
+          : undefined,
+      mergeGate: {
+        authorize: () => Promise.resolve({ ok: true as const }),
+        baseUpdate: () => {
+          obligation = nextConflict
+          return Promise.resolve({
+            ok: false as const,
+            reason: 'the automatic merge conflicts with the base',
+            conflict: nextConflict,
+          })
+        },
+      },
+    })
+    await writePresentation(current.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    await writeMonitorRecord(current.root, 5, {
+      processedReviews: [5],
+      escalatedAt: new Date(NOW - 60_000).toISOString(),
+    })
+    current.reviews.integrationStatus = () =>
+      Promise.resolve({
+        readiness: {
+          ready: false,
+          state: 'incomplete',
+          detail: 'the recorded merge conflict has no completed resolution',
+          remedy: 'resolve the conflict on the branch',
+        },
+        state: 'review-required' as const,
+        conflictAt: obligation,
+      })
+    current.git.run = async (command, args) => {
+      const stub = new Stub((cmd, argv) => {
+        if (cmd === 'git' && argv[0] === 'worktree' && argv[1] === 'list') {
+          return worktreeListing(current.root)
+        }
+        if (cmd === 'git' && argv[0] === 'remote' && argv[1] === 'get-url') {
+          return ok('https://github.com/owner/repo.git\n')
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse' && argv[1] === '--abbrev-ref') {
+          return ok('automation/impl/auth\n')
+        }
+        if (cmd === 'git' && argv[0] === 'rev-parse') return ok(`${resolution}\n`)
+        if (cmd === 'git' && argv[0] === 'merge-base') return ok()
+        if (cmd === 'git' && argv[0] === 'ls-files') return ok('')
+        return ok()
+      })
+      const result = await stub.run(command, args)
+      current.git.calls.push(...stub.calls)
+      return result
+    }
+    const { acquireCheckoutLock } = await import('../src/host/state.ts')
+    await acquireCheckoutLock({
+      root: current.root,
+      job: 'monitor',
+      runId: 'run-1',
+      git: new Stub((command, args) =>
+        command === 'git' && args[0] === 'rev-parse' ? ok('automation/impl/auth\n') : ok(),
+      ),
+      ttlMs: 600_000,
+      waitMs: 0,
+      now: () => NOW,
+    })
+    expect(
+      await current.tool.execute({ action: 'update', pullRequest: 5, runId: 'run-1' }, EXEC),
+    ).toMatchObject({ ok: false, conflict: true, obligation: nextConflict })
+    const migrated = await readMonitorRecord(current.root, 5)
+    expect(migrated?.conflictEscalation).toEqual(previous)
+    expect(migrated?.escalatedAt).toBeUndefined()
+
+    const restarted = buildMonitorTool({
+      resolveRoot: () => current.root,
+      gh: current.gh,
+      git: current.git,
+      token: () => Promise.resolve('app-token'),
+      api: current.api,
+      receipts: () => current.receipts,
+      reviews: () => current.reviews,
+      readConfig: () => ({
+        ...parseBacklogConfig(undefined, current.root),
+        repository: 'owner/repo',
+      }),
+      now: () => NOW,
+    })
+    const empty = (await restarted.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(empty.decisions[0]?.action).toBe('escalate')
+    checkRuns = [{ name: 'ci', status: 'completed', conclusion: 'success' }]
+    const green = (await restarted.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(green.decisions[0]?.action).toBe('escalate')
+    expect(await restarted.execute({ action: 'escalate', pullRequest: 5 }, EXEC)).toMatchObject({
+      escalated: true,
+    })
+    expect(current.api.calls.filter((call) => call.method === 'POST')).toHaveLength(1)
+    const afterEscalation = await readMonitorRecord(current.root, 5)
+    expect(afterEscalation?.conflictEscalation).toEqual(nextConflict)
+    expect(afterEscalation?.escalatedAt).toBeDefined()
+    const waiting = (await restarted.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(waiting.decisions[0]?.action).toBe('wait')
+    expect(await restarted.execute({ action: 'escalate', pullRequest: 5 }, EXEC)).toMatchObject({
+      escalated: false,
+    })
+    expect(current.api.calls.filter((call) => call.method === 'POST')).toHaveLength(1)
+  })
+
   it('defers owner remark delivery and confirmation until the conflict is resolved', async () => {
     const obligation = { baseHead: NEXT, branchHead: HEAD }
     const ownerRemark = outstandingRemarks(
@@ -4943,6 +5069,7 @@ async function harness(
     readonly mergeable?: string
     /** A mergeable flag the test can move, for a branch a base merge repaired. */
     readonly mergeableHolder?: { value: string }
+    readonly baseRefOid?: string
     readonly body?: string
     readonly mergeFailure?: string
     /** Whether the workflows receipt check accepts the current head. */
@@ -5018,6 +5145,7 @@ async function harness(
             headRefName: options.headRefName ?? 'automation/impl/auth',
             headRefOid: options.headHolder?.value ?? options.headRefOid ?? HEAD,
             baseRefName: 'main',
+            ...(options.baseRefOid === undefined ? {} : { baseRefOid: options.baseRefOid }),
             author: {
               login: options.author ?? IDENTITY.appLogin,
               id:
