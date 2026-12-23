@@ -246,6 +246,10 @@ function normalizeControlWhitespace(text: string): string {
   return text.replace(WHITESPACE_CONTROL, ' ')
 }
 
+function stripShortIssueReferences(text: string): string {
+  return cleanupToFixedPoint(text, (current) => current.replace(SHORT_ISSUE_REFERENCES, ' '))
+}
+
 interface IssueLink {
   readonly repository: string
   readonly number: number
@@ -310,7 +314,7 @@ function stripSummaryPrefixes(text: string): string {
 }
 
 function canonicalSummaryLine(line: string): string {
-  const cleaned = stripSummaryPrefixes(plainText(line.trim())).replace(SHORT_ISSUE_REFERENCES, ' ')
+  const cleaned = stripShortIssueReferences(stripSummaryPrefixes(plainText(line.trim())))
   if (cleaned === '' || /^#{1,6}(?:\s|$)/u.test(cleaned) || isMarkdownRule(cleaned)) {
     return ''
   }
@@ -343,11 +347,13 @@ function summaryLines(draft: string): string[] {
  * newline, an HTML comment, or a link, but it can never add structure.
  */
 function oneLine(text: string): string {
-  return plainText(
-    text
-      .replace(/<!--[\s\S]*?-->/gu, '')
-      .replace(/<!--|-->/gu, '')
-      .replace(/\s+/gu, ' '),
+  return stripShortIssueReferences(
+    plainText(
+      text
+        .replace(/<!--[\s\S]*?-->/gu, '')
+        .replace(/<!--|-->/gu, '')
+        .replace(/\s+/gu, ' '),
+    ),
   )
     .replace(/\s+/gu, ' ')
     .trim()

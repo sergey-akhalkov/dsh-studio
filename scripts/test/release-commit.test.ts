@@ -1167,6 +1167,67 @@ describe('release workflow commit gate', () => {
       expect(rejected.errors.join(' ')).toContain('the notes carry a link in the summary')
     }
   })
+  it('rejects shortened GitHub issue references in inventory before publication and accepts rendered notes', () => {
+    const evidence = {
+      version: '1.2.4',
+      repository: 'owner/repo',
+      baseline: { tag: 'v1.2.3', commit: BASE, version: '1.2.3' },
+      head: PARENT,
+      changes: [],
+      pullRequests: [
+        { number: 42, title: 'Fix export for other/project#99', automation: false },
+        { number: 43, title: 'https://example.com/bug', automation: false },
+      ],
+      commits: [
+        { sha: SHA, subject: 'docs: refs #91', path: 'direct' as const },
+        { sha: BASE, subject: 'https://example.com/bug', path: 'direct' as const },
+      ],
+      changedFiles: [],
+      filesTruncated: false,
+      issues: [],
+    }
+    const rendered = renderReleaseNotes(evidence, 'Fixed export.')
+    expect(rendered).toContain(
+      '## Changes\n\n- #42 Fix export for\n- #43\n\n## Direct commits\n\n' +
+        `- \`${SHA.slice(0, 12)}\` docs: refs\n- \`${BASE.slice(0, 12)}\`\n`,
+    )
+    expect(rendered).not.toMatch(/#99|#91|other\/project|example\.com/u)
+    const base = {
+      trailers: { version: '1.2.4', baselineTag: 'v1.2.3', head: PARENT },
+      message: messageFor(),
+      version: '1.2.4',
+      parentVersion: '1.2.3',
+      baselineTagExists: true,
+      soleParent: true,
+      parentCommit: PARENT,
+      repository: 'owner/repo',
+      completedIssues: [],
+    }
+    expect(validateAutomatedReleaseCommit({ ...base, notesContent: rendered })).toEqual([])
+    const published = archivedCheck({ archived: {}, notes: rendered })
+    expect(published.code).toBe(0)
+    expect(published.outputs.publish).toBe('true')
+    for (const [canonical, injected, problem] of [
+      [
+        '- #42 Fix export for',
+        '- #42 Fix export for other/project#99',
+        'the changes section carries an unexpected line',
+      ],
+      [
+        `- \`${SHA.slice(0, 12)}\` docs: refs`,
+        `- \`${SHA.slice(0, 12)}\` docs: refs #91`,
+        'the direct-commits section carries an unexpected line',
+      ],
+    ] as const) {
+      const crafted = rendered.replace(canonical, injected)
+      expect(crafted).not.toBe(rendered)
+      expect(validateAutomatedReleaseCommit({ ...base, notesContent: crafted })).toContain(problem)
+      const rejected = archivedCheck({ archived: {}, notes: crafted })
+      expect(rejected.code).toBe(1)
+      expect(rejected.outputs).toEqual({})
+      expect(rejected.errors.join(' ')).toContain(problem)
+    }
+  })
   it('accepts exact issue links with exclusions pinned in the release commit metadata', () => {
     const rangeArchived = {
       'openspec/changes/archive/2026-11-24-alpha/proposal.md': '# Proposal\n\nFixes #7\n',
