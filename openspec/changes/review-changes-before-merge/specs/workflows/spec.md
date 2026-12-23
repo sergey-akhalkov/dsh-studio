@@ -111,10 +111,11 @@ remains the explicit human archive override and MUST NOT grant managed merge aut
 
 A review verdict SHALL settle its unit at the digest and coverage it reviewed. The publishing
 run records the verdict on its review step, and the engine MUST NOT start another reviewer for
-that unit while its reviewed digest and coverage still match the verdict's. For task and section
-units, coverage includes the covered checked-task set. For integration units, coverage includes
-the latest conflict resolution requiring review. A matching `PASS` MUST NOT be re-reviewed.
-A settled verdict is not liveness.
+that unit while its reviewed digest and coverage still match the verdict's, except for one
+explicitly owner-authorized fresh round for a unit settled on `FINDINGS` or a terminal `ERROR`.
+For task and section units, coverage includes the covered checked-task set. For integration
+units, coverage includes the latest conflict resolution requiring review. A matching `PASS`
+MUST NOT be re-reviewed. A settled verdict is not liveness.
 
 #### Scenario: A lane verdict is historical
 
@@ -124,7 +125,7 @@ A settled verdict is not liveness.
 #### Scenario: Verdict settles its unit
 
 - **WHEN** a review returns `FINDINGS` for the unit's current digest
-- **THEN** the run records the verdict with its record path and digest, and no reviewer starts for that unit while the digest and its coverage are unchanged
+- **THEN** the run records the verdict with its record path and digest, and no ordinary reviewer starts for that unit while the digest and its coverage are unchanged and no owner-authorized exception is recorded; one recorded owner-authorized exception permits one fresh round and the following ordinary start starts nothing
 
 #### Scenario: Matching PASS is not re-reviewed
 
