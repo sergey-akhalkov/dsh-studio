@@ -2791,6 +2791,12 @@ export function apply(ctx, config = {}, observers) {
             for (const [queueKey, obligation] of [...timeoutOutcomeQueue]) {
                 if (pluginDisposed)
                     return;
+                // Never compete with a close preparation for admission: pending
+                // historical writes must not delay the next turn's close into burning
+                // its fresh refusal budget on repeated pending probes.
+                if ([...closePreparations.values()].some((prepared) => prepared.state === 'preparing' || prepared.state === 'ready')) {
+                    continue;
+                }
                 let release;
                 try {
                     // Historical outcomes belong to an ended turn; acquire real shared
