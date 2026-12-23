@@ -2590,6 +2590,7 @@ export function apply(ctx, config = {}, observers) {
     /** Monotonic significant external activity; synthetic pending-close steps do not bump it. */
     const externalActivityEpochs = new Map();
     const workspaceExternalActivityEpochs = new Map();
+    const workspaceFsChangeEpochs = new Map();
     /** Review run/settlement changes that invalidate a prepared close decision. */
     const reviewStateEpochs = new Map();
     /** Durable review record/settlement changes that invalidate cached review facts. */
@@ -5827,10 +5828,11 @@ export function apply(ctx, config = {}, observers) {
     const inFlightReviewFactsRevision = (workspace) => [
         String(reviewFactInstance),
         String(mutationEpochs.get(workspace) ?? 0),
+        String(workspaceFsChangeEpochs.get(workspaceStoreKey(workspace)) ?? 0),
         String(reviewFactChanges.get(workspaceStoreKey(workspace)) ?? 0),
         String(definitionsRegistry.revision),
     ].join(':');
-    const persistentReviewFactsRevision = (workspace) => `${inFlightReviewFactsRevision(workspace)}:${String(_lifecycleEpoch)}:${String(reviewStateEpochs.get(workspaceStoreKey(workspace)) ?? 0)}:${String(workspaceExternalActivityEpochs.get(workspaceStoreKey(workspace)) ?? 0)}`;
+    const persistentReviewFactsRevision = (workspace) => `${inFlightReviewFactsRevision(workspace)}:${String(_lifecycleEpoch)}:${String(reviewStateEpochs.get(workspaceStoreKey(workspace)) ?? 0)}`;
     const recordNow = (workspace, input, event, cancelled, deferReviewDispatch = false, skipRecovery = false, requestedAt, appendGate, attemptSignal) => withReviewFacts(reviewFactsRevision, () => recordNowBody(workspace, input, event, cancelled, deferReviewDispatch, skipRecovery, requestedAt, appendGate, attemptSignal), (workspace) => `${persistentReviewFactsRevision(workspace)}\u0000${input.session}\u0000${String(input.turn ?? -1)}`, inFlightReviewFactsRevision);
     const recordNowBody = async (workspace, input, event, cancelled, deferReviewDispatch = false, skipRecovery = false, requestedAt, appendGate, attemptSignal) => {
         // A stopped turn starts no review: every asynchronous step below re-checks
@@ -7516,6 +7518,8 @@ export function apply(ctx, config = {}, observers) {
             onChange: measuredCallback(handlerLatency, 'fs/change', async (event) => {
                 if (pluginDisposed)
                     return;
+                const fsChangeKey = workspaceStoreKey(workspace);
+                workspaceFsChangeEpochs.set(fsChangeKey, (workspaceFsChangeEpochs.get(fsChangeKey) ?? 0) + 1);
                 const eventRequestedAt = journal.time();
                 // A live review must see any file mutation, including one restored
                 // before settle; the per-workspace epoch is its cheap proof.

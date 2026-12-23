@@ -3637,6 +3637,7 @@ export function apply(
   /** Monotonic significant external activity; synthetic pending-close steps do not bump it. */
   const externalActivityEpochs = new Map<string, number>()
   const workspaceExternalActivityEpochs = new Map<string, number>()
+  const workspaceFsChangeEpochs = new Map<string, number>()
   /** Review run/settlement changes that invalidate a prepared close decision. */
   const reviewStateEpochs = new Map<string, number>()
   /** Durable review record/settlement changes that invalidate cached review facts. */
@@ -7388,11 +7389,12 @@ export function apply(
     [
       String(reviewFactInstance),
       String(mutationEpochs.get(workspace) ?? 0),
+      String(workspaceFsChangeEpochs.get(workspaceStoreKey(workspace)) ?? 0),
       String(reviewFactChanges.get(workspaceStoreKey(workspace)) ?? 0),
       String(definitionsRegistry.revision),
     ].join(':')
   const persistentReviewFactsRevision = (workspace: string): string =>
-    `${inFlightReviewFactsRevision(workspace)}:${String(_lifecycleEpoch)}:${String(reviewStateEpochs.get(workspaceStoreKey(workspace)) ?? 0)}:${String(workspaceExternalActivityEpochs.get(workspaceStoreKey(workspace)) ?? 0)}`
+    `${inFlightReviewFactsRevision(workspace)}:${String(_lifecycleEpoch)}:${String(reviewStateEpochs.get(workspaceStoreKey(workspace)) ?? 0)}`
   const recordNow = (
     workspace: string,
     input: JournalInput,
@@ -9353,6 +9355,11 @@ export function apply(
       fs: services.fs,
       onChange: measuredCallback(handlerLatency, 'fs/change', async (event: FsChangeEvent) => {
         if (pluginDisposed) return
+        const fsChangeKey = workspaceStoreKey(workspace)
+        workspaceFsChangeEpochs.set(
+          fsChangeKey,
+          (workspaceFsChangeEpochs.get(fsChangeKey) ?? 0) + 1,
+        )
         const eventRequestedAt = journal.time()
         // A live review must see any file mutation, including one restored
         // before settle; the per-workspace epoch is its cheap proof.
