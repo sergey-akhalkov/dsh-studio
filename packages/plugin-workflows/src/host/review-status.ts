@@ -711,9 +711,12 @@ async function readIntegrationState(
     // The archive gate and managed merge share this decision: reviewer binding,
     // scoped or full digest, a verified clean base update, and any outstanding
     // review-required conflict resolution.
-    const coverage = await verifyIntegrationCoverage({ workspace, change, runGit }).catch(
-      () => undefined,
-    )
+    const coverage = await verifyIntegrationCoverage({
+      workspace,
+      change,
+      runGit,
+      allowScopedHeadAdvance: true,
+    }).catch(() => undefined)
     if (coverage?.ok === true) {
       const obligation = await conflictObligationStatus({ workspace, change, runGit }).catch(
         () => undefined,

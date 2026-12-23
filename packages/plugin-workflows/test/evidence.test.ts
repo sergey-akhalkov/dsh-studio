@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { Evidence } from '../src/host/definitions.ts'
+import { type Evidence, loadShippedDefinitions } from '../src/host/definitions.ts'
 import {
   currentSpecDigest,
   describeEvidence,
@@ -18,10 +18,12 @@ import { taskReviewCoverage } from '../src/host/parity.ts'
 import {
   localReviewRecordPath,
   type ReviewRecord,
+  readSettledReviewRound,
   writeLocalReviewRecord,
   writePortableApproval,
 } from '../src/host/review.ts'
 import { reviewInputTree } from '../src/host/review-snapshot.ts'
+import { integrationReviewEvidence, reviewSummary } from '../src/host/review-status.ts'
 import { taskIdOf } from '../src/host/tasks.ts'
 
 const TEMP_DIRECTORIES: string[] = []
@@ -1326,6 +1328,7 @@ describe('reviewed revision evidence', () => {
         scope: 'whole',
         digest,
         scopeDigest: digest,
+        workspace: root,
         reviewedHead: reviewed,
         verdict: 'PASS',
         conformance: [],
@@ -1346,7 +1349,7 @@ describe('reviewed revision evidence', () => {
   }
 
   it('accepts unchanged coverage and an unrelated later commit', async () => {
-    const { root } = await fixture()
+    const { root, digest } = await fixture()
     expect(
       (
         await verifyEvidence(integrationEvidence, {
@@ -1368,6 +1371,33 @@ describe('reviewed revision evidence', () => {
         })
       ).ok,
     ).toBe(true)
+    const definitions = loadShippedDefinitions()
+    const integration = integrationReviewEvidence(definitions, {
+      installed: new Set(),
+      enabled: new Set(),
+    })
+    if (integration === undefined) throw new Error('the integration evidence is missing')
+    const summary = await reviewSummary(root, 'auth', undefined, {
+      integration,
+      runGit: defaultGit,
+    })
+    expect(summary?.integration).toMatchObject({ verdict: 'PASS', current: true })
+    const definition = definitions.find((entry) => entry.id === 'integration-review')
+    const step = definition?.steps.find((entry) => entry.executor === 'review')
+    if (definition === undefined || step === undefined) {
+      throw new Error('the integration definition is missing')
+    }
+    // The settled round suppresses a repeated start at the same scoped digest.
+    expect(
+      await readSettledReviewRound({
+        workspace: root,
+        definition,
+        step,
+        change: 'auth',
+        digests: [],
+        scopeDigests: [digest],
+      }),
+    ).toMatchObject({ verdict: 'PASS' })
   })
 
   it('refuses explicit recovery of an unbound PASS but reuses a confirmed PASS', async () => {

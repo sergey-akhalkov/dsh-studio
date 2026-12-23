@@ -105,6 +105,7 @@ async function publishPass(workspace: string, digest: string, tree: string): Pro
       change: 'auth',
       phase: 'integration',
       scope: 'whole',
+      workspace,
       verdict: 'PASS',
       digest,
       worktreeDigest,

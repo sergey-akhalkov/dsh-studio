@@ -43,7 +43,7 @@ import { involvementSnapshot, mergeInvolvement, readInvolvement, readInvolvement
 import { Journal, MAX_RECORD_BYTES, workflowsDirectory, } from './journal.js';
 import { readLaneHandoffWithReservations, recordLaneDelivery, recordLaneDispatch, recordProvisionalLaneDispatch, rollbackProvisionalLaneDispatch, } from './lane-handoff.js';
 import { bindLaneRootLaunchCall, LaneRootStoreError, laneRootOfChild, laneRootReservationOfChild, laneRootReservations, laneRootStoreRoot, linkedWorktreeRoot, markLaneRootLive, releaseLaneRoot, releaseLaneRootByChild, reserveLaneRoot, reserveLaneRootWhenFree, } from './lane-roots.js';
-import { authorizeMerge, conflictObligationStatus, mergeStateStatusOf, readMergeState, reconcileConflictObligation, runManagedBaseUpdate, verifyCleanIntegrationCoverage, verifyIntegrationCoverage, writeMergeState, } from './merge-authorization.js';
+import { authorizeMerge, conflictObligationStatus, mergeStateStatusOf, readMergeState, reconcileConflictObligation, runManagedBaseUpdate, verifyCleanIntegrationCoverage, verifyIntegrationCoverage, verifyScopedIntegrationCurrent, writeMergeState, } from './merge-authorization.js';
 import { WorkflowMutationQueue, } from './mutation-receipts.js';
 import { writeProgressNote } from './notes.js';
 import { bindingAcceptsProvider, checkpointGateIssue, checkpointRecordDigest, parityLoadIssues, portableTaskReview, readCheckpointRecord, readParityReport, readPortableApproval, resolveVerifySettings, retiredGateIssue, reviewerBinding, shippedFallbackForRefusedOverrides, shippedParityReportPath, taskReviewCompletion, withVerifySettings, } from './parity.js';
@@ -3870,6 +3870,18 @@ export function apply(ctx, config = {}, observers) {
                         });
                         accepted = clean.ok;
                         cleanDetail = clean.detail;
+                        if (!accepted) {
+                            const currentScoped = await verifyScopedIntegrationCurrent({
+                                workspace,
+                                change,
+                                record,
+                                runGit: defaultGit,
+                            }).catch(() => ({ ok: false, detail: undefined }));
+                            if (currentScoped.ok)
+                                accepted = true;
+                            else
+                                cleanDetail = currentScoped.detail ?? clean.detail ?? cleanDetail;
+                        }
                     }
                     if (accepted) {
                         const reviewedRun = setRunStatus(settleStep(run, reviewStep.id, 'done', {
@@ -12412,9 +12424,19 @@ export function apply(ctx, config = {}, observers) {
                             branchHead: head,
                             runGit: defaultGit,
                             ...(input.signal === undefined ? {} : { signal: input.signal }),
-                        }).catch(() => ({ ok: false }));
-                        if (!clean.ok)
-                            return false;
+                        }).catch(() => ({ ok: false, detail: undefined }));
+                        if (!clean.ok) {
+                            const currentScoped = await verifyScopedIntegrationCurrent({
+                                workspace: input.workspace,
+                                change: name,
+                                record,
+                                branchHead: head,
+                                runGit: defaultGit,
+                                ...(input.signal === undefined ? {} : { signal: input.signal }),
+                            }).catch(() => ({ ok: false, detail: undefined }));
+                            if (!currentScoped.ok)
+                                return false;
+                        }
                     }
                 }
                 if (verdict === 'PASS') {

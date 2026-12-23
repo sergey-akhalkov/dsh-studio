@@ -727,6 +727,7 @@ describe('managed merge host services', () => {
         digest: scopeDigest,
         scopeDigest,
         reviewedHead,
+        workspace: source,
         verdict: 'PASS',
         findings: [],
         conformance: [],
@@ -23201,7 +23202,7 @@ describe('agent archive integration review requirement', () => {
     expect(currentFindings?.reason).not.toContain('concentrated classes')
     await writeFile(
       integrationPath,
-      `${JSON.stringify({ rule: 'integration-review', change: 'auth', phase: 'integration', scope: 'whole', verdict: 'PASS', digest: integrationDigest, findings: [], conformance: [], time: '2026-11-08T00:00:00.000Z', target: { provider: 'codex-subagent' } })}\n`,
+      `${JSON.stringify({ rule: 'integration-review', change: 'auth', phase: 'integration', scope: 'whole', workspace, verdict: 'PASS', digest: integrationDigest, findings: [], conformance: [], time: '2026-11-08T00:00:00.000Z', target: { provider: 'codex-subagent' } })}\n`,
       'utf8',
     )
     const allowed = await archive('archive-current-integration')
@@ -23254,7 +23255,7 @@ describe('review status service integration unit', () => {
     await mkdir(record, { recursive: true })
     await writeFile(
       join(record, 'integration.json'),
-      `${JSON.stringify({ rule: 'integration-review', change: 'auth', phase: 'integration', scope: 'whole', verdict: 'PASS', digest, findings: [], conformance: [], reviewer: 'codex', target: { provider: 'codex-subagent', model: 'gpt-5.1-codex' }, time: '2026-11-08T00:00:00.000Z' })}\n`,
+      `${JSON.stringify({ rule: 'integration-review', change: 'auth', phase: 'integration', scope: 'whole', workspace, verdict: 'PASS', digest, findings: [], conformance: [], reviewer: 'codex', target: { provider: 'codex-subagent', model: 'gpt-5.1-codex' }, time: '2026-11-08T00:00:00.000Z' })}\n`,
       'utf8',
     )
     const host = fakeHost(workspace)

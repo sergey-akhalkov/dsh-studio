@@ -8,7 +8,7 @@ import { retryReviewDefinitionId, reviewIdentityOf, reviewStoreOf, } from './def
 import { cleanTransitionWorktreeCurrent, currentSpecDigest, declaresSkipSpecs, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, reviewDigest, verifyEvidence, } from './evidence.js';
 import { isInside } from './fs-change.js';
 import { defaultGit, repositoryRoot, resolveCommit, worktreeDigest } from './git.js';
-import { verifyCleanIntegrationCoverage } from './merge-authorization.js';
+import { verifyCleanIntegrationCoverage, verifyScopedIntegrationCurrent, } from './merge-authorization.js';
 import { localRecordError } from './projection.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
 import { CYBER_POLICY_CODE, cyberPolicyError, cyberPolicyFailureError, cyberPolicyGuidance, isCyberPolicyDiagnostic, isCyberPolicyErrorText, isCyberPolicyRecord, policyRecordFingerprint, } from './review-policy.js';
@@ -2298,13 +2298,29 @@ export async function readSettledReviewRound(input) {
                     branchHead: head,
                     runGit: defaultGit,
                 });
-                if (!clean.ok)
+                if (clean.ok) {
+                    const currentDigest = await currentSpecDigest(input.workspace, input.change);
+                    const worktreeCurrent = await cleanTransitionWorktreeCurrent(input.workspace, input.change, currentDigest, record, defaultGit);
+                    if (!worktreeCurrent)
+                        return undefined;
+                    coveredByClean = true;
+                }
+                else if (scoped) {
+                    // A matching scoped PASS stays current across commits outside the
+                    // change's owned surface when no conflict obligation is uncovered.
+                    const currentScoped = await verifyScopedIntegrationCurrent({
+                        workspace: input.workspace,
+                        change: input.change,
+                        record: record,
+                        branchHead: head,
+                        runGit: defaultGit,
+                    }).catch(() => ({ ok: false, detail: undefined }));
+                    if (!currentScoped.ok)
+                        return undefined;
+                }
+                else {
                     return undefined;
-                const currentDigest = await currentSpecDigest(input.workspace, input.change);
-                const worktreeCurrent = await cleanTransitionWorktreeCurrent(input.workspace, input.change, currentDigest, record, defaultGit);
-                if (!worktreeCurrent)
-                    return undefined;
-                coveredByClean = true;
+                }
             }
         }
         if (!coveredByClean && !digests.includes(record.digest) && !scoped) {
@@ -2386,7 +2402,23 @@ export async function settleStoredReviewRound(input) {
                 }
             }
             else {
-                cleanDetail = clean.detail;
+                const currentScoped = await verifyScopedIntegrationCurrent({
+                    workspace: context.workspace,
+                    change: settled.record.change,
+                    record: settled.record,
+                    runGit: context.runGit ?? defaultGit,
+                }).catch(() => ({ ok: false, detail: undefined }));
+                if (currentScoped.ok) {
+                    accepted = true;
+                    acceptedEvidence = {
+                        kind: 'record',
+                        path: settled.recordPath,
+                        digest: settled.digest,
+                    };
+                }
+                else {
+                    cleanDetail = currentScoped.detail ?? clean.detail;
+                }
             }
         }
         if (accepted &&

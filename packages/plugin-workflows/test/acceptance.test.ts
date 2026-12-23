@@ -826,6 +826,7 @@ describe('local acceptance: restart conflict re-review', () => {
         change: 'auth',
         phase: 'integration',
         scope: 'whole',
+        workspace,
         digest: fullDigest,
         scopeDigest,
         reviewedHead,

@@ -228,6 +228,7 @@ import {
   runManagedBaseUpdate,
   verifyCleanIntegrationCoverage,
   verifyIntegrationCoverage,
+  verifyScopedIntegrationCurrent,
   writeMergeState,
   type WorkflowsMergeGateService,
 } from './merge-authorization.js'
@@ -5066,6 +5067,16 @@ export function apply(
             })
             accepted = clean.ok
             cleanDetail = clean.detail
+            if (!accepted) {
+              const currentScoped = await verifyScopedIntegrationCurrent({
+                workspace,
+                change,
+                record,
+                runGit: defaultGit,
+              }).catch(() => ({ ok: false as const, detail: undefined }))
+              if (currentScoped.ok) accepted = true
+              else cleanDetail = currentScoped.detail ?? clean.detail ?? cleanDetail
+            }
           }
           if (accepted) {
             const reviewedRun = setRunStatus(
@@ -15208,8 +15219,18 @@ export function apply(
               branchHead: head,
               runGit: defaultGit,
               ...(input.signal === undefined ? {} : { signal: input.signal }),
-            }).catch(() => ({ ok: false as const }))
-            if (!clean.ok) return false
+            }).catch(() => ({ ok: false as const, detail: undefined }))
+            if (!clean.ok) {
+              const currentScoped = await verifyScopedIntegrationCurrent({
+                workspace: input.workspace,
+                change: name,
+                record,
+                branchHead: head,
+                runGit: defaultGit,
+                ...(input.signal === undefined ? {} : { signal: input.signal }),
+              }).catch(() => ({ ok: false as const, detail: undefined }))
+              if (!currentScoped.ok) return false
+            }
           }
         }
         if (verdict === 'PASS') {

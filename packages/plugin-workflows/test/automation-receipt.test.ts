@@ -528,6 +528,7 @@ describe('archive gate refusal with an open required step', () => {
         change: 'auth',
         phase: 'integration',
         scope: 'whole',
+        workspace,
         verdict: 'PASS',
         digest,
         findings: [],

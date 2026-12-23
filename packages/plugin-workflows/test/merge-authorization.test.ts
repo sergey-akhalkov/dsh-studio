@@ -141,6 +141,7 @@ async function integrationPass(
       conformance: [],
       target: { provider: 'spawn' },
       time: '2026-01-01T00:00:00.000Z',
+      workspace: root,
       ...extra,
     }),
   )
@@ -694,6 +695,53 @@ describe('managed base update', () => {
     expect(await conflictObligationStatus({ workspace: root, change: 'auth' })).toMatchObject({
       conflict: true,
       covered: false,
+    })
+  })
+
+  it('records a conflict and restores the branch when the caller aborts the failed merge', async () => {
+    const { root } = await approvedChange()
+    git(root, 'branch', 'work')
+    git(root, 'checkout', 'work')
+    await write(root, 'conflict.txt', 'branch\n')
+    const attempted = await commit(root, 'branch edit')
+    git(root, 'checkout', 'main')
+    await write(root, 'conflict.txt', 'main\n')
+    const baseHead = await commit(root, 'base edit')
+    git(root, 'checkout', 'work')
+    const controller = new AbortController()
+    // Report the automatic check as clean so the real merge exercises the
+    // failed-attempt path; abort the caller after that merge command errors.
+    const forcing: GitRunner = async (args, cwd, signal, env, stdin) => {
+      if (args[0] === 'merge-tree') return Buffer.from(`${attempted}\n`)
+      try {
+        return await defaultGit(args, cwd, signal, env, stdin)
+      } catch (error) {
+        if (args[0] === 'merge' && !args.includes('--abort')) controller.abort()
+        throw error
+      }
+    }
+    const failed = await runManagedBaseUpdate({
+      workspace: root,
+      change: 'auth',
+      branch: 'work',
+      base: 'main',
+      runGit: forcing,
+      signal: controller.signal,
+    })
+    expect(failed).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('conflicts'),
+      conflict: { baseHead, branchHead: attempted },
+    })
+    expect(git(root, 'rev-parse', 'HEAD')).toBe(attempted)
+    expect(git(root, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe('work')
+    expect(() => git(root, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD')).toThrow()
+    expect(await readMergeState(root, 'auth')).toMatchObject({
+      ok: true,
+      state: {
+        state: 'review-required',
+        conflictAt: { baseHead, branchHead: attempted },
+      },
     })
   })
 
@@ -1447,6 +1495,75 @@ describe('managed merge authorization', () => {
     expect(await readFile(statePath, 'utf8')).toBe(before)
     expect(JSON.parse(await readFile(statePath, 'utf8'))).toMatchObject({
       state: 'review-required',
+    })
+  })
+
+  it('refuses an integration PASS bound to another worktree on the same revision', async () => {
+    const { root, head } = await approvedChange()
+    git(root, 'branch', 'work', head)
+    git(root, 'branch', 'base', head)
+    git(root, 'checkout', 'work')
+    const container = await mkdtemp(join(tmpdir(), 'workflows-merge-alias-'))
+    roots.push(container)
+    const other = join(container, 'other')
+    git(root, 'worktree', 'add', '--detach', other, head)
+    await integrationPass(root, head, { workspace: other })
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false, reason: expect.stringContaining('workspace') })
+    // A missing or relative workspace binding is ambiguous and refused too.
+    for (const workspace of ['', 'relative-workspace']) {
+      await integrationPass(root, head, { workspace })
+      expect(
+        await authorizeMerge({
+          workspace: root,
+          change: 'auth',
+          branch: 'work',
+          base: 'base',
+          runGit: defaultGit,
+        }),
+      ).toMatchObject({ ok: false, reason: expect.stringContaining('workspace') })
+    }
+  })
+
+  it('keeps a conflict obligation uncovered when the PASS belongs to another worktree', async () => {
+    const { root, head } = await approvedChange()
+    await write(root, 'notes/resolution.md', 'resolved\n')
+    const resolved = await commit(root, 'resolve conflict')
+    const conflict = { baseHead: head, branchHead: head }
+    await writeMergeState(root, 'auth', {
+      version: 1,
+      baseRef: 'main',
+      baseHead: head,
+      branchHead: head,
+      state: 'review-required',
+      conflictAt: conflict,
+    })
+    const container = await mkdtemp(join(tmpdir(), 'workflows-merge-alias-'))
+    roots.push(container)
+    const other = join(container, 'other')
+    git(root, 'worktree', 'add', '--detach', other, resolved)
+    await integrationPass(root, resolved, {
+      workspace: other,
+      resolutionRevision: { head: resolved, conflictAt: conflict },
+    })
+    expect(await conflictObligationStatus({ workspace: root, change: 'auth' })).toMatchObject({
+      conflict: true,
+      covered: false,
+      reason: expect.stringContaining('workspace'),
+    })
+    expect(await reconcileConflictObligation({ workspace: root, change: 'auth' })).toMatchObject({
+      cleared: false,
+    })
+    expect(await readMergeState(root, 'auth')).toMatchObject({
+      ok: true,
+      state: { state: 'review-required', conflictAt: conflict },
     })
   })
 
