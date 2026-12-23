@@ -627,7 +627,7 @@ Until a success status is recorded, the newest failed closeout status SHALL supp
 
 ### Requirement: Ambiguous recovery history
 
-Without a visible original run or persisted status boundary, the newest verified recovery dispatch decides. An older confirmed success followed only by skipped closeout SHALL be treated as ambiguous and SHALL NOT re-close an already released or reopened issue, while a genuinely interrupted closeout after its marked comment may still close without a second comment.
+Without a visible original run or persisted status boundary, the newest verified recovery dispatch decides. An older confirmed success followed only by skipped closeout SHALL be treated as ambiguous and SHALL NOT re-close an already released or reopened issue, including an issue originally closed without a closeout comment, while a genuinely interrupted closeout after its marked comment may still close without a second comment.
 
 #### Scenario: Ambiguous history does not re-close a reopened issue
 
@@ -636,6 +636,11 @@ Without a visible original run or persisted status boundary, the newest verified
 - **AND** an eligible released issue is open again with its release marker
 - **THEN** closeout does not call issue close or post another comment
 
+#### Scenario: Ambiguous history protects an originally closed unmarked issue
+
+- **WHEN** an eligible issue was originally closed without a release comment and later reopened
+- **AND** recovery history is ambiguous without a visible push run or persisted status boundary
+- **THEN** closeout does not comment on or close that issue
 #### Scenario: Interrupted closeout finishes after its comment
 
 - **WHEN** closeout posted its marked comment and stopped before closing an eligible issue

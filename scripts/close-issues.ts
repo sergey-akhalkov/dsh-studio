@@ -353,7 +353,7 @@ export function applyPlan(
     const marked = snapshot.comments.some((comment) =>
       markers.some((marker) => comment.includes(marker)),
     )
-    if (completion.ambiguous === true && marked) {
+    if (completion.ambiguous === true) {
       out(`#${entry.issue}: skipped, closeout history is ambiguous`)
       continue
     }
