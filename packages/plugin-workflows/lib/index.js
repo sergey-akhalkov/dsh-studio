@@ -9252,6 +9252,9 @@ export function apply(ctx, config = {}, observers) {
             const published = await writeCommit(workspace, merged, auth, cancelled);
             if (!published)
                 return current;
+            // Refresh after this write: an earlier refresh that overlapped it may have
+            // dropped an incomplete listing and left the active-run prompt stale.
+            void refreshPromptRuns(workspace);
         }
         // A disposal can fence the session during the write; the lock serializes
         // the writers, but the fence and the session generation are set
@@ -9260,8 +9263,10 @@ export function apply(ctx, config = {}, observers) {
             const replacement = interruptedFrom();
             // The compensating interrupted state must land after a disposal raced the
             // successful rename, even though the cancelled predicate is now true.
-            if (replacement !== merged)
+            if (replacement !== merged) {
                 await writeCommit(workspace, replacement, auth);
+                void refreshPromptRuns(workspace);
+            }
             return replacement;
         }
         return merged;
