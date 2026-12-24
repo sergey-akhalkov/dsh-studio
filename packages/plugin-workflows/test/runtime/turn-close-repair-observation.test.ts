@@ -429,7 +429,7 @@ describe('turn-close repair observation pipeline', () => {
         expect(
           steerTexts(host).some((text) => text.includes('workflows state is being prepared')),
         ).toBe(true)
-        await vi.advanceTimersByTimeAsync(30_500)
+        await vi.advanceTimersByTimeAsync(120_500)
         await sleep(100)
         expect(observer.count('failed')).toBe(1)
         expect(

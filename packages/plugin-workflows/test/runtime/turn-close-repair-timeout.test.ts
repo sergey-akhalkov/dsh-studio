@@ -331,7 +331,7 @@ describe('turn-close timeout repair', () => {
       try {
         const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
         turnStopping?.({ agent: host.agent, turn: 1, signal: stop.signal })
-        await vi.advanceTimersByTimeAsync(30_500)
+        await vi.advanceTimersByTimeAsync(120_500)
         await new Promise((resolve) => realSetTimeout(resolve, 100))
         expect(
           steerTexts(host.steers).filter((text) => text.includes('close preparation timeout')),
@@ -382,7 +382,7 @@ describe('turn-close timeout repair', () => {
       try {
         const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
         turnStopping?.({ agent: host.agent, turn: 1, signal: stop.signal })
-        await vi.advanceTimersByTimeAsync(30_500)
+        await vi.advanceTimersByTimeAsync(120_500)
         await new Promise((resolve) => realSetTimeout(resolve, 100))
         expect(
           steerTexts(host.steers).filter((text) => text.includes('close preparation timeout')),
@@ -522,7 +522,7 @@ describe('turn-close timeout repair', () => {
       try {
         const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
         turnStopping?.({ agent: host.agent, turn: 1, signal: stop.signal })
-        await vi.advanceTimersByTimeAsync(30_500)
+        await vi.advanceTimersByTimeAsync(120_500)
         await new Promise((resolve) => realSetTimeout(resolve, 100))
         await emitIdle(host)
         await vi.advanceTimersByTimeAsync(100)
@@ -590,7 +590,7 @@ describe('turn-close timeout repair', () => {
       try {
         const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
         turnStopping?.({ agent: host.agent, turn: 1, signal: stop.signal })
-        await vi.advanceTimersByTimeAsync(30_500)
+        await vi.advanceTimersByTimeAsync(120_500)
         await new Promise((resolve) => realSetTimeout(resolve, 100))
         await emitIdle(host)
         await release().catch(() => undefined)

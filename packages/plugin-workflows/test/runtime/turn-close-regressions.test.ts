@@ -452,7 +452,7 @@ describe('turn-close regressions', () => {
         expect(turnStopping).toBeDefined()
         turnStopping?.({ agent: host.agent, turn: 1, signal: stop.signal })
         expect(pendingSteers(steerTexts(host.steers))).toHaveLength(1)
-        await vi.advanceTimersByTimeAsync(30_500)
+        await vi.advanceTimersByTimeAsync(120_500)
         await new Promise((resolve) => realSetTimeout(resolve, 100))
         expect(
           steerTexts(host.steers).filter((text) => text.includes('close preparation timeout')),

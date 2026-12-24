@@ -289,9 +289,10 @@ export async function conflictResolution(input, runGit, signal) {
     const head = await resolveCommit(input.workspace, input.branchHead, runGit, signal);
     if (head === undefined)
         return 'unverifiable';
-    if (head === conflict.branchHead)
+    const attemptedHead = input.state.branchHead === conflict.branchHead ? conflict.branchHead : input.state.branchHead;
+    if (head === attemptedHead)
         return 'unresolved';
-    const attempted = await isAncestor(input.workspace, conflict.branchHead, head, runGit, signal);
+    const attempted = await isAncestor(input.workspace, attemptedHead, head, runGit, signal);
     if (attempted === undefined)
         return 'unverifiable';
     const base = await isAncestor(input.workspace, conflict.baseHead, head, runGit, signal);

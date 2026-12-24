@@ -2011,12 +2011,31 @@ describe('findings routing and code-only corrections', () => {
       expect(published.verdict).toBe('PASS')
       expect(published.digest).toBe(correctedDigest)
       expect(published.attempts).toBe(2)
+      // Publication writes the portable approval beside the local record; wait
+      // until both exist before simulating the clean corrected checkout.
+      const approvalPath = join(
+        root,
+        'openspec',
+        'changes',
+        'auth',
+        'reviews',
+        `${taskIdOf('Fix the bug')}.json`,
+      )
+      const approvalDeadline = Date.now() + 30_000
+      while (Date.now() < approvalDeadline) {
+        if (
+          await readFile(approvalPath, 'utf8').then(
+            () => true,
+            () => false,
+          )
+        )
+          break
+        await new Promise<void>((resolve) => setTimeout(resolve, 25))
+      }
       // The engine's portable approval is separate committed evidence; remove
       // the uncommitted file so the correction checkout is clean at its handed-off
       // revision for the restart reconciliation.
-      await unlink(
-        join(root, 'openspec', 'changes', 'auth', 'reviews', `${taskIdOf('Fix the bug')}.json`),
-      ).catch(() => undefined)
+      await unlink(approvalPath).catch(() => undefined)
       await new Promise<void>((resolve) => setTimeout(resolve, 100))
       firstHost.dispose()
       firstHost = undefined

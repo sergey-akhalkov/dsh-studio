@@ -5829,7 +5829,7 @@ export function apply(ctx, config = {}, observers) {
      * Finish a launch whose worker exited before its start response arrived:
      * confirm the handoff and deliver its commit without restoring a live writer.
      */
-    const settleCompletedLaneStart = async (workspace, session, pending, handle, root) => {
+    const settleCompletedLaneStartInner = async (workspace, session, pending, handle, root) => {
         const reservation = pending.reservationCallId ?? pending.callId;
         const change = pending.mode === 'write' && pending.change !== '' ? pending.change : undefined;
         const lane = change === undefined ? undefined : (pending.planTag ?? pending.laneKey);
@@ -5854,6 +5854,19 @@ export function apply(ctx, config = {}, observers) {
         });
         if (saved) {
             await releaseLaneRoot(workspace, reservation, session, pending.store).catch(() => undefined);
+        }
+    };
+    const laneStartSettlements = new Map();
+    const settleCompletedLaneStart = async (workspace, session, pending, handle, root) => {
+        const key = `${session}\u0000${handle}`;
+        const promise = settleCompletedLaneStartInner(workspace, session, pending, handle, root);
+        laneStartSettlements.set(key, promise);
+        try {
+            await promise;
+        }
+        finally {
+            if (laneStartSettlements.get(key) === promise)
+                laneStartSettlements.delete(key);
         }
     };
     /** Join a stored result text and a start event for one call. */
@@ -9849,6 +9862,18 @@ export function apply(ctx, config = {}, observers) {
                             const durableRoot = reserved?.root ??
                                 durable?.root ??
                                 (await laneRootOfChild(workspace, handle, ownerSession));
+                            const settlementKey = `${session}\u0000${handle}`;
+                            const activeSettlement = laneStartSettlements.get(settlementKey);
+                            if (activeSettlement !== undefined) {
+                                await activeSettlement.catch(() => undefined);
+                                return;
+                            }
+                            const settlementRoot = reserved?.root ?? durableRoot;
+                            const pendingSettlement = [...(pendingLaneStarts.get(session) ?? [])].some((entry) => entry.admitted === true &&
+                                entry.root !== undefined &&
+                                (settlementRoot === undefined || entry.root === settlementRoot));
+                            if (pendingSettlement)
+                                return;
                             let saved = durableRoot === undefined;
                             if (durableRoot !== undefined) {
                                 const linkChange = exitingLanes[0]?.change ?? reserved?.change ?? durable?.change;
@@ -21358,7 +21383,7 @@ export function apply(ctx, config = {}, observers) {
         cancelReviewFactWork();
     }
     let closeAttempts = 0;
-    const TURN_CLOSE_PREPARATION_TIMEOUT_MS = 30_000;
+    const TURN_CLOSE_PREPARATION_TIMEOUT_MS = 120_000;
     const closeRequestGenerations = new Map();
     const closeExternalRevision = (workspace, sessionId, turn) => {
         const workspaceKey = workspaceStoreKey(workspace);
@@ -21694,7 +21719,7 @@ export function apply(ctx, config = {}, observers) {
                     prepared.timedOut = true;
                     retireClosePreparation(prepared, 'failed');
                     const elapsedMs = Date.now() - startedAt;
-                    const reason = `close preparation timed out after 30 seconds (${prepared.phase})`;
+                    const reason = `close preparation timed out after ${String(TURN_CLOSE_PREPARATION_TIMEOUT_MS / 1000)} seconds (${prepared.phase})`;
                     const warning = `workflows close preparation timeout: turn ${String(turn)} still unresolved after 30s at phase ${prepared.phase}; processed ${String(prepared.processedChanges)}/${String(prepared.totalChanges)} involved changes; queue wait ${String(prepared.queueWaitMs)}ms; ${reason}. Unresolved obligations remain open; review and checkpoint work is not approved.`;
                     healthFor(workspace).setCloseWarning({
                         session: sessionId,

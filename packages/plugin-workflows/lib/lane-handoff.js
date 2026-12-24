@@ -232,7 +232,21 @@ async function writeHandoff(workspace, change, update) {
             await mkdir(dirname(file), { recursive: true });
             const value = { version: 1, change, lanes: next };
             await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
-            await rename(temporary, file);
+            // Windows can transiently refuse the replace while another reader or the
+            // scanner holds the destination; retry only those sharing failures.
+            for (let attempt = 0;; attempt += 1) {
+                try {
+                    await rename(temporary, file);
+                    break;
+                }
+                catch (error) {
+                    const code = error.code;
+                    if (attempt >= 8 || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) {
+                        throw error;
+                    }
+                    await new Promise((resolve) => setTimeout(resolve, 15 * (attempt + 1)));
+                }
+            }
             return { ok: true };
         }
         catch (error) {

@@ -286,7 +286,7 @@ describe('turn-close review admission repair', () => {
       }
       await paused
       expect(settlementFaults.paused).toBe(true)
-      await vi.advanceTimersByTimeAsync(30_500)
+      await vi.advanceTimersByTimeAsync(120_500)
       releaseGate?.()
       await waitFor(() => closeStates.includes('failed'), 10_000)
       expect(persisted).not.toContain('task-review')

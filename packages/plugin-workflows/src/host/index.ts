@@ -7458,7 +7458,7 @@ export function apply(
    * Finish a launch whose worker exited before its start response arrived:
    * confirm the handoff and deliver its commit without restoring a live writer.
    */
-  const settleCompletedLaneStart = async (
+  const settleCompletedLaneStartInner = async (
     workspace: string,
     session: string,
     pending: PendingLaneStart,
@@ -7498,6 +7498,23 @@ export function apply(
     }
   }
 
+  const laneStartSettlements = new Map<string, Promise<void>>()
+  const settleCompletedLaneStart = async (
+    workspace: string,
+    session: string,
+    pending: PendingLaneStart,
+    handle: string,
+    root: string | undefined,
+  ): Promise<void> => {
+    const key = `${session}\u0000${handle}`
+    const promise = settleCompletedLaneStartInner(workspace, session, pending, handle, root)
+    laneStartSettlements.set(key, promise)
+    try {
+      await promise
+    } finally {
+      if (laneStartSettlements.get(key) === promise) laneStartSettlements.delete(key)
+    }
+  }
   /** Join a stored result text and a start event for one call. */
   const joinLaneStart = (
     session: string,
@@ -12135,6 +12152,20 @@ export function apply(
                   reserved?.root ??
                   durable?.root ??
                   (await laneRootOfChild(workspace, handle, ownerSession))
+                const settlementKey = `${session}\u0000${handle}`
+                const activeSettlement = laneStartSettlements.get(settlementKey)
+                if (activeSettlement !== undefined) {
+                  await activeSettlement.catch(() => undefined)
+                  return
+                }
+                const settlementRoot = reserved?.root ?? durableRoot
+                const pendingSettlement = [...(pendingLaneStarts.get(session) ?? [])].some(
+                  (entry) =>
+                    entry.admitted === true &&
+                    entry.root !== undefined &&
+                    (settlementRoot === undefined || entry.root === settlementRoot),
+                )
+                if (pendingSettlement) return
                 let saved = durableRoot === undefined
                 if (durableRoot !== undefined) {
                   const linkChange = exitingLanes[0]?.change ?? reserved?.change ?? durable?.change
@@ -26069,7 +26100,7 @@ export function apply(
     cancelReviewFactWork()
   }
   let closeAttempts = 0
-  const TURN_CLOSE_PREPARATION_TIMEOUT_MS = 30_000
+  const TURN_CLOSE_PREPARATION_TIMEOUT_MS = 120_000
   const closeRequestGenerations = new Map<string, number>()
   const closeExternalRevision = (workspace: string, sessionId: string, turn: number): string => {
     const workspaceKey = workspaceStoreKey(workspace)
@@ -26417,7 +26448,7 @@ export function apply(
             prepared.timedOut = true
             retireClosePreparation(prepared, 'failed')
             const elapsedMs = Date.now() - startedAt
-            const reason = `close preparation timed out after 30 seconds (${prepared.phase})`
+            const reason = `close preparation timed out after ${String(TURN_CLOSE_PREPARATION_TIMEOUT_MS / 1000)} seconds (${prepared.phase})`
             const warning = `workflows close preparation timeout: turn ${String(turn)} still unresolved after 30s at phase ${prepared.phase}; processed ${String(prepared.processedChanges)}/${String(prepared.totalChanges)} involved changes; queue wait ${String(prepared.queueWaitMs)}ms; ${reason}. Unresolved obligations remain open; review and checkpoint work is not approved.`
             healthFor(workspace).setCloseWarning({
               session: sessionId,

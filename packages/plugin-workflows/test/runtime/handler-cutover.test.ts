@@ -368,7 +368,7 @@ describe('handler zero-latency cutover', () => {
       try {
         const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
         turnStopping?.({ agent: host.agent, turn: 1, signal: stop.signal })
-        await vi.advanceTimersByTimeAsync(30_500)
+        await vi.advanceTimersByTimeAsync(120_500)
         await new Promise((resolve) => realSetTimeout(resolve, 100))
         expect(
           steerTexts(host.steers).some((text) => text.includes('close preparation timeout')),
