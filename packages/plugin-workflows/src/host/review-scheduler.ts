@@ -1575,10 +1575,18 @@ export class ReviewScheduler {
           state === 'completed' &&
           entry.request.step.review?.phase === 'integration'
         ) {
-          await reconcileConflictObligation({
+          const reconciled = await reconcileConflictObligation({
             workspace: entry.workspace,
             change: entry.change,
-          }).catch(() => undefined)
+          }).catch((error: unknown) => ({
+            cleared: false,
+            reason: error instanceof Error ? error.message : String(error),
+          }))
+          // A failed write leaves the durable marker in place; the next status
+          // read or stored-PASS reuse retries the same reconciliation.
+          if (!reconciled.cleared && reconciled.reason !== undefined) {
+            entry.file.detail = reconciled.reason.slice(0, 500)
+          }
         }
         if (!this.disposed) {
           this.host.onSettled?.({

@@ -3244,6 +3244,10 @@ export function apply(
         (await integrationArchiveRefusal(workspace, change, await definitionsFor(workspace))) ===
         undefined,
       integrationStatus: async (workspace, change) => {
+        // An uncleared review-required marker is reconciled against the
+        // published integration PASS on every read, so a crash or failed
+        // settlement write recovers without another reviewer round.
+        await reconcileConflictObligation({ workspace, change, runGit: defaultGit })
         const readiness = await integrationReadinessOf(workspace, change)
         const merge = await readMergeState(workspace, change).catch(() => undefined)
         const conversion = mergeStateStatusOf(merge)
@@ -12784,6 +12788,26 @@ export function apply(
         )
       }
     }
+    // A published covering PASS reconciles a leftover conflict marker before
+    // any stored-PASS settlement, including the intake fast path.
+    const integrationReviewStep = definition.steps.find(
+      (entry) =>
+        entry.executor === 'review' &&
+        entry.review?.phase === 'integration' &&
+        entry.review.scope !== 'task',
+    )
+    const integrationChange = run.context.name
+    if (
+      integrationReviewStep !== undefined &&
+      typeof integrationChange === 'string' &&
+      CHANGE_NAME.test(integrationChange)
+    ) {
+      await reconcileConflictObligation({
+        workspace,
+        change: integrationChange,
+        runGit: defaultGit,
+      })
+    }
     const pending = run.steps.find((step) => step.state === 'open' || step.state === 'blocked')
     const sessionId = String(agent.session.id)
     // The host dispatch records into these live arrays, and the verifier must
@@ -13156,6 +13180,13 @@ export function apply(
               storedRound.verdict === 'PASS' &&
               settledRun.steps.find((entry) => entry.id === step.id)?.state !== 'done'
             if (!refusedPass) {
+              if (
+                storedRound.verdict === 'PASS' &&
+                spec.phase === 'integration' &&
+                spec.scope !== 'task'
+              ) {
+                await reconcileConflictObligation({ workspace, change, runGit: defaultGit })
+              }
               forgetResumedUnit()
               return consumeReviewRequest(settledRun)
             }
