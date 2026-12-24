@@ -26,7 +26,11 @@ import {
 } from './command.js'
 import { type BacklogConfig, readBacklogConfig } from './config.js'
 import { appTokenEnv, type GithubAccount, isAppAccount, isAppLogin } from './github.js'
-import { deliverPublishedChange, type IssueSessionApi } from './issue-delivery.js'
+import {
+  deliverPublishedChange,
+  ISSUE_SESSION_SERVICE_UNAVAILABLE,
+  type IssueSessionApi,
+} from './issue-delivery.js'
 import {
   CLOSING_KEYWORD,
   githubHttpsUrl,
@@ -7480,7 +7484,9 @@ export function buildImplementationTool(deps: ImplementationToolDeps): ToolDefin
           ...(signal === undefined ? {} : { signal }),
         })
         const session = deps.sessions?.()
-        if (session === undefined) return opened
+        if (session === undefined) {
+          return { ...opened, deliveryError: ISSUE_SESSION_SERVICE_UNAVAILABLE }
+        }
         let repository: string
         try {
           repository = await expectedRepository({

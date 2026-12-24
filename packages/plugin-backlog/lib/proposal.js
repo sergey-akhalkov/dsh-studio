@@ -4,7 +4,7 @@ import { samePath } from './checkout.js';
 import { commandInvocation } from './command.js';
 import { jobById, readBacklogConfig, trackerBoundaryError } from './config.js';
 import { appTokenEnv, isAppAccount } from './github.js';
-import { assignSharedChange, deliverPublishedChange, } from './issue-delivery.js';
+import { assignSharedChange, deliverPublishedChange, ISSUE_SESSION_SERVICE_UNAVAILABLE, } from './issue-delivery.js';
 import { transitionIssueLabels } from './publisher.js';
 import { markdownProseLines } from './release-markdown.js';
 import { listIssueBindings, readCheckoutLock, readIdentity, readIssueBinding, readProposalRun, readSelection, readTaskBinding, updateIssueBinding, writeProposalRun, writeSelection, } from './state.js';
@@ -1022,20 +1022,24 @@ async function finalizeProposalIssues(input, opened, issues) {
         const binding = await readIssueBinding(input.root, issue);
         if (binding !== undefined) {
             const at = new Date().toISOString();
+            const event = `pull-request:${String(opened.number)}`;
             await updateIssueBinding(input.root, issue, (current) => ({
                 ...current,
                 change,
                 stage: 'propose',
-                stageHistory: [
-                    ...current.stageHistory,
-                    {
-                        stage: 'propose',
-                        event: `pull-request:${String(opened.number)}`,
-                        status: 'completed',
-                        at,
-                        change,
-                    },
-                ],
+                stageHistory: current.stageHistory.some((entry) => entry.stage === 'propose' && entry.event === event)
+                    ? current.stageHistory
+                    : [
+                        ...current.stageHistory,
+                        {
+                            stage: 'propose',
+                            event,
+                            status: 'completed',
+                            at,
+                            change,
+                            pullRequest: opened.number,
+                        },
+                    ],
                 updatedAt: at,
             }));
         }
@@ -1417,6 +1421,29 @@ function stringArray(value) {
         return [];
     return value.filter((entry) => typeof entry === 'number' && Number.isSafeInteger(entry) && entry > 0);
 }
+/**
+ * Keep a published proposal recoverable when its issue-session delivery did
+ * not settle: the next open resolves the same pull request through the
+ * existing pending-publication path, then retries the idempotent delivery.
+ */
+async function retainProposalDelivery(input) {
+    const run = await readProposalRun(input.root, input.runId);
+    if (run === undefined)
+        return;
+    await writeProposalRun(input.root, {
+        runId: input.runId,
+        used: run.used,
+        published: run.published,
+        pending: {
+            change: input.change,
+            branch: input.opened.branch,
+            issues: [...input.issues],
+            usedBefore: run.used.filter((issue) => !input.issues.includes(issue)),
+            publishedBefore: Math.max(0, run.published - 1),
+            startedAt: input.now(),
+        },
+    });
+}
 /** The proposal job tool: select, prepare, and open. */
 export function buildProposalTool(deps) {
     const readConfig = deps.readConfig ?? readBacklogConfig;
@@ -1519,12 +1546,29 @@ export function buildProposalTool(deps) {
                 ...(signal === undefined ? {} : { signal }),
             });
             const session = deps.sessions?.();
-            if (session === undefined)
-                return opened;
-            const repository = config.repository ?? (await repositoryFromOrigin(root, deps.git, signal));
-            if (repository === undefined)
-                return opened;
             const schedule = deps.schedule?.();
+            const bindings = schedule === undefined ? await listIssueBindings(root) : [];
+            const retainsDelivery = schedule !== undefined || bindings.some((binding) => issues.includes(binding.issue));
+            const deliveryError = async (message) => {
+                if (retainsDelivery) {
+                    await retainProposalDelivery({
+                        root,
+                        runId,
+                        change: name,
+                        opened,
+                        issues,
+                        now: deps.now ?? Date.now,
+                    });
+                }
+                return { ...opened, deliveryError: message };
+            };
+            if (session === undefined) {
+                return deliveryError(ISSUE_SESSION_SERVICE_UNAVAILABLE);
+            }
+            const repository = config.repository ?? (await repositoryFromOrigin(root, deps.git, signal));
+            if (repository === undefined) {
+                return deliveryError('the repository identity of this checkout could not be verified; the published proposal pull request result was not delivered');
+            }
             try {
                 const delivered = await deliverPublishedChange({
                     root,
@@ -1558,10 +1602,7 @@ export function buildProposalTool(deps) {
                     };
             }
             catch (error) {
-                return {
-                    ...opened,
-                    deliveryError: error instanceof Error ? error.message : String(error),
-                };
+                return deliveryError(error instanceof Error ? error.message : String(error));
             }
         },
     };

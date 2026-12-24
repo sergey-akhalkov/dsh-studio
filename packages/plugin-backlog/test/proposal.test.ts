@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { type CommandResult, type CommandRunner, commandInvocation } from '../src/host/command.ts'
 import { type BacklogConfig, parseBacklogConfig } from '../src/host/config.ts'
 import type { GithubApi } from '../src/host/github.ts'
+import type { IssueSessionApi } from '../src/host/issue-delivery.ts'
 import {
   buildProposalTool,
   githubHttpsUrl,
@@ -1682,6 +1683,109 @@ describe('proposal pull request', () => {
         }),
       )
     }
+  })
+
+  it('reports an unavailable session service or repository and recovers the same published proposal pull request', async () => {
+    const directory = await lockedPlan({ candidates: [7] })
+    await reserveIssueBinding({
+      root: directory,
+      repository: 'owner/name',
+      issue: 7,
+      checkout: directory,
+      now: () => NOW,
+    })
+    await updateIssueBinding(directory, 7, (binding) => ({
+      ...binding,
+      taskId: 'task-7',
+      sessionId: 'session-7',
+      participation: 'nightly',
+    }))
+    const state: CapState = { branch: 'automation/change/add-thing', created: [] }
+    const base = capRunner(state)
+    let failRemote = false
+    const runner: CommandRunner = {
+      run: async (command, args, options) => {
+        if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url' && failRemote) {
+          return failed('origin remote unavailable')
+        }
+        const result = await base.run(command, args, options)
+        if (command === 'gh' && args[0] === 'pr' && args[1] === 'create' && result.exitCode === 0) {
+          failRemote = true
+        }
+        return result
+      },
+    }
+    const prompts: Array<{ sessionId: string; text: string }> = []
+    let session: IssueSessionApi | undefined = {
+      prompt: (request) => {
+        prompts.push({ sessionId: request.sessionId, text: request.content[0]?.text ?? '' })
+        return Promise.resolve({ accepted: true })
+      },
+    }
+    const tool = buildProposalTool({
+      resolveRoot: () => directory,
+      gh: runner,
+      git: runner,
+      openspec: runner,
+      token: () => Promise.resolve('installation-token'),
+      reviews: () => passReviews(),
+      readConfig: () => configAt(directory),
+      now: () => NOW,
+      sessions: () => session,
+    })
+    const args = {
+      action: 'open',
+      name: 'add-thing',
+      runId: 'run-1',
+      title: 'Proposal: add thing',
+      issues: [7],
+    }
+    const missingRepository = (await tool.execute(args, exec)) as {
+      number: number
+      deliveryError?: string
+    }
+    expect(missingRepository.number).toBe(20)
+    expect(missingRepository.deliveryError).toMatch(
+      /repository identity of this checkout could not be verified/u,
+    )
+    expect(state.created).toHaveLength(1)
+    expect(prompts).toHaveLength(0)
+    expect((await readProposalRun(directory, 'run-1'))?.pending).toBeDefined()
+
+    failRemote = false
+    session = undefined
+    const missingSession = (await tool.execute(args, exec)) as {
+      number: number
+      deliveryError?: string
+    }
+    expect(missingSession.number).toBe(20)
+    expect(missingSession.deliveryError).toMatch(/session controller service is unavailable/u)
+    expect(state.created).toHaveLength(1)
+    expect(prompts).toHaveLength(0)
+
+    session = {
+      prompt: (request) => {
+        prompts.push({ sessionId: request.sessionId, text: request.content[0]?.text ?? '' })
+        return Promise.resolve({ accepted: true })
+      },
+    }
+    const recovered = (await tool.execute(args, exec)) as {
+      number: number
+      deliveryError?: string
+      deliveries?: Array<{ issue: number; status: string; repeated: boolean }>
+    }
+    expect(recovered.number).toBe(20)
+    expect(recovered.deliveryError).toBeUndefined()
+    expect(recovered.deliveries).toEqual([{ issue: 7, status: 'confirmed', repeated: false }])
+    expect(state.created).toHaveLength(1)
+    expect(prompts).toHaveLength(1)
+    expect(prompts[0]?.sessionId).toBe('session-7')
+    expect(prompts[0]?.text).toContain('pull request #20')
+    const binding = await readIssueBinding(directory, 7)
+    expect(binding?.deliveries).toHaveLength(1)
+    expect(binding?.stageHistory.filter((entry) => entry.event === 'pull-request:20')).toHaveLength(
+      1,
+    )
   })
 
   it('refuses every GitHub closing keyword in the extra body', async () => {

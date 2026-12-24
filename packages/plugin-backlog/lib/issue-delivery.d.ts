@@ -52,6 +52,7 @@ export declare function verifyIssueSessionMarker(input: {
     readonly reason: string;
 };
 /** One delivery destination: the Host session controller prompt seam. */
+export declare const ISSUE_SESSION_SERVICE_UNAVAILABLE = "The Host session controller service is unavailable; enable the Host session service and start a fresh session before dispatching the owner request";
 export interface IssueSessionApi {
     readonly prompt: (request: {
         readonly requestId: string;
