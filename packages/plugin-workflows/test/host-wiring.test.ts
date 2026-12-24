@@ -18240,7 +18240,7 @@ describe('lane root guard and liveness', { timeout: 120_000 }, () => {
         },
         async () => ({ kind: 'continue' }),
       )
-      await gateWrite(host, 'openspec/changes/auth/proposal.md')
+      await gateWrite(host, 'src/engine.ts')
     }
     const beforeLive = host.steers.length
     await startTurn(2)

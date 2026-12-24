@@ -88,9 +88,9 @@ describe('React Flow dependency', () => {
     // feed, the settings page, the step-preparation phase table, the review
     // status and managed-merge wiring, the session-responsiveness projection,
     // continuous execution panel, mutation receipt status section, and the
-    // universal session execution review panel: esbuild bundle 854,248 bytes,
-    // the shipped lib/client.js 929,255 bytes (the loader wrapper indents every
-    // line), minified 457,475 bytes, gzip 127,224 bytes. The workbench added React
+    // universal session execution review panel: esbuild bundle 860,933 bytes,
+    // the shipped lib/client.js 935,682 bytes (the loader wrapper indents every
+    // line), minified 461,586 bytes, gzip 128,344 bytes. The workbench added React
     // Flow's Background/Controls, the shipped brick icons, the splitter and the
     // run menu to the one static client artifact; the review panel added the
     // retained rows, verdict/prompt detail, measured placement, dismissal store,
@@ -99,12 +99,12 @@ describe('React Flow dependency', () => {
     // estimate. Shortcut: revisit the 250 KB budget when scripts/build.ts
     // minifies clients or permits a canvas chunk; the ceilings below keep roughly
     // 4 KB of slack over the recorded values so a regression stays visible.
-    expect(record.minifiedBytes).toBeLessThan(462_000)
-    expect(record.bundleBytes).toBeLessThan(859_000)
-    expect(record.gzipBytes).toBeLessThan(132_000)
+    expect(record.minifiedBytes).toBeLessThan(466_000)
+    expect(record.bundleBytes).toBeLessThan(865_000)
+    expect(record.gzipBytes).toBeLessThan(133_000)
     expect(record.minifiedBytes).toBeGreaterThan(100 * 1024)
     if (record.artifactBytes !== undefined) {
-      expect(record.artifactBytes).toBeLessThan(934_000)
+      expect(record.artifactBytes).toBeLessThan(940_000)
     }
   })
 

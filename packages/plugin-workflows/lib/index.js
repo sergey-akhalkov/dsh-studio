@@ -5298,8 +5298,12 @@ export function apply(ctx, config = {}, observers) {
                                             return false;
                                         if (current.status !== 'running' && current.status !== 'blocked')
                                             return true;
+                                        const withoutPhases = (value) => JSON.stringify({
+                                            ...value,
+                                            steps: value.steps.map(({ phases: _phases, ...rest }) => rest),
+                                        });
                                         if (current.updatedAt !== run.updatedAt ||
-                                            JSON.stringify(current) !== JSON.stringify(run)) {
+                                            withoutPhases(current) !== withoutPhases(run)) {
                                             return false;
                                         }
                                         const definition = definitionsByWorkspace
@@ -10099,16 +10103,12 @@ export function apply(ctx, config = {}, observers) {
      * shared by every host process of the workspace; a stopped turn leaves the
      * wait without acquiring it. The returned release is idempotent.
      */
-    const localAdmissionHolds = new Map();
     const acquireAdmission = async (workspace, stop) => {
         const stopped = () => stop !== undefined &&
             (turnCancelled(stop.session, stop.turn) || stop.signal?.aborted === true);
         const noop = async () => undefined;
-        const session = stop?.session ?? activeSession.get(workspace);
-        const trace = session === undefined ? undefined : phaseTrace(session);
         if (stopped())
             return noop;
-        const waitSpan = trace?.begin('shared-wait');
         let releaseLock;
         try {
             releaseLock = await acquireFileLock(workspace, 'admission', {
@@ -10119,38 +10119,20 @@ export function apply(ctx, config = {}, observers) {
             });
         }
         catch (error) {
-            if (waitSpan !== undefined)
-                trace?.end(waitSpan);
             if (stopped() && error instanceof AdmissionLockError)
                 return noop;
             throw error;
         }
-        if (waitSpan !== undefined)
-            trace?.end(waitSpan);
         if (stopped()) {
             await releaseLock();
             return noop;
         }
-        const holdSpan = trace?.begin('shared-hold');
-        const holdKey = workspaceStoreKey(workspace);
-        localAdmissionHolds.set(holdKey, (localAdmissionHolds.get(holdKey) ?? 0) + 1);
         let released = false;
         return async () => {
             if (released)
                 return;
             released = true;
-            try {
-                await releaseLock();
-            }
-            finally {
-                if (holdSpan !== undefined)
-                    trace?.end(holdSpan);
-                const left = (localAdmissionHolds.get(holdKey) ?? 0) - 1;
-                if (left <= 0)
-                    localAdmissionHolds.delete(holdKey);
-                else
-                    localAdmissionHolds.set(holdKey, left);
-            }
+            await releaseLock();
         };
     };
     /** Dedupe keys whose triggering call has not finished starting its run yet. */
@@ -10933,11 +10915,15 @@ export function apply(ctx, config = {}, observers) {
      * lifecycle an in-flight advance was guarded by.
      */
     const persistReviewMode = async (workspace, runId, stepId, reviewMode, fallbackReason) => {
+        if (pluginDisposed)
+            return;
         const auth = storedAuth;
         if (auth === undefined)
             return;
         try {
             await withRunLock(workspace, runId, async () => {
+                if (pluginDisposed)
+                    return;
                 const stored = await readAuthenticatedRun(workspace, runId, auth);
                 if (stored === undefined)
                     return;
@@ -10974,11 +10960,15 @@ export function apply(ctx, config = {}, observers) {
      * preparation first drops the previous attempt's own facts.
      */
     const persistReviewPhases = async (workspace, runId, stepId, phases, replaceAttempt = false, replaceActivation = false, confirm) => {
+        if (pluginDisposed)
+            return;
         const auth = storedAuth;
         if (auth === undefined)
             return;
         try {
             await withRunLock(workspace, runId, async () => {
+                if (pluginDisposed)
+                    return;
                 const stored = await readAuthenticatedRun(workspace, runId, auth);
                 if (stored === undefined)
                     return;
@@ -11354,10 +11344,14 @@ export function apply(ctx, config = {}, observers) {
                 void advanceEligibleCompletion(targetWorkspace, change);
         },
         persistRun: async (targetWorkspace, settledRun) => {
+            if (pluginDisposed)
+                return settledRun;
             const auth = storedAuth;
             if (auth === undefined)
                 return settledRun;
             const persisted = await withRunLock(targetWorkspace, settledRun.id, async () => {
+                if (pluginDisposed)
+                    return settledRun;
                 // The settlement guard compares against the durable pre-settlement
                 // revision, not the new timestamp the settlement itself carries.
                 const stored = await readAuthenticatedRun(targetWorkspace, settledRun.id, auth).catch(() => undefined);
@@ -13508,6 +13502,8 @@ export function apply(ctx, config = {}, observers) {
         // the next close would dispatch the same command again. A cancelled or
         // unknown result carries no confirmed exit and still persists nothing
         // (design D4/D5).
+        if (pluginDisposed)
+            return (await readAuthenticatedRun(workspace, run.id, auth).catch(() => undefined)) ?? run;
         const confirmedDispatchFailure = result.run.steps.some((step) => {
             const stored = run.steps.find((entry) => entry.id === step.id)?.evidence;
             const previousCallId = stored?.kind === 'tool' ? stored.callId : undefined;
@@ -17022,7 +17018,7 @@ export function apply(ctx, config = {}, observers) {
                 applyPreExecuteSideEffects(exec, workspace, sessionId, entryTurn);
                 return await next();
             }
-            if (protectedOperation === undefined) {
+            if (protectedOperation === undefined && executionService.enabled) {
                 try {
                     const refusal = await executionWriteRefusal(exec, workspace, sessionId);
                     if (refusal !== undefined)
@@ -18138,6 +18134,35 @@ export function apply(ctx, config = {}, observers) {
             return deny('lane root guard: the resumed writer needs its worktree root reserved, but the reservation could not be committed; nothing was sent.');
         }
     };
+    const LANE_GUARD_PREPARATION_WAIT_MS = 1_000;
+    const waitForLaneGuard = (key, signal, deadline) => new Promise((resolve) => {
+        let settled = false;
+        let timer;
+        const wake = () => {
+            if (settled)
+                return;
+            settled = true;
+            if (timer !== undefined)
+                clearTimeout(timer);
+            signal?.removeEventListener('abort', wake);
+            const waiters = laneGuardWaiters.get(key);
+            waiters?.delete(wake);
+            if (waiters !== undefined && waiters.size === 0)
+                laneGuardWaiters.delete(key);
+            resolve();
+        };
+        const remaining = deadline - Date.now();
+        if (remaining <= 0 || pluginDisposed || signal?.aborted === true) {
+            resolve();
+            return;
+        }
+        timer = setTimeout(wake, remaining);
+        timer.unref?.();
+        signal?.addEventListener('abort', wake, { once: true });
+        const waiters = laneGuardWaiters.get(key) ?? new Set();
+        waiters.add(wake);
+        laneGuardWaiters.set(key, waiters);
+    });
     const laneGuardWaiters = new Map();
     const wakeLaneGuardWaiters = (key) => {
         const waiters = laneGuardWaiters.get(key);
@@ -18564,7 +18589,18 @@ export function apply(ctx, config = {}, observers) {
                 const sessionId = String(agent.session.id);
                 const generation = sessionGeneration(sessionId);
                 const key = sendMessageLaneGuardKey(activeWorkspace, sessionId, generation, exec);
-                const prepared = sendMessageLaneGuards.get(key);
+                const deadline = Date.now() + LANE_GUARD_PREPARATION_WAIT_MS;
+                const stopped = () => pluginDisposed ||
+                    exec.signal?.aborted === true ||
+                    sessionGeneration(sessionId) !== generation;
+                let prepared = sendMessageLaneGuards.get(key);
+                while (prepared === undefined && !stopped() && Date.now() < deadline) {
+                    prepareSendMessageLaneGuard(exec, agent, activeWorkspace, sessionId, generation, key);
+                    await handlerLatency.excludeWait(() => waitForLaneGuard(key, exec.signal, deadline));
+                    prepared = sendMessageLaneGuards.get(key);
+                }
+                if (stopped())
+                    return { kind: 'deny', reason: STOPPED_ADMISSION_REASON };
                 if (prepared !== undefined) {
                     if (prepared.kind === 'deny') {
                         sendMessageLaneGuards.delete(key);

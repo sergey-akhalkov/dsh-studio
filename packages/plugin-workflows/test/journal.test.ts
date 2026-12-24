@@ -2106,7 +2106,7 @@ describe('step phase timing', { timeout: 300_000 }, () => {
     }
   })
 
-  it('attributes a held predecessor in the session record queue to queue-wait', async () => {
+  it('keeps the session record queue free while shared admission is held and pairs its queue-wait span', async () => {
     const workspace = await tempWorkspace()
     const host = createHost(workspace)
     // An active tool-result definition makes the blocking event use shared
@@ -2210,7 +2210,7 @@ describe('step phase timing', { timeout: 300_000 }, () => {
       const queueWait = record?.phases?.find((span) => span.phase === 'queue-wait')
       expect(queueWait?.start).toEqual(expect.any(Number))
       expect(queueWait?.end).toEqual(expect.any(Number))
-      expect((queueWait?.end as number) - (queueWait?.start as number)).toBeGreaterThanOrEqual(80)
+      expect(queueWait?.end as number).toBeGreaterThanOrEqual(queueWait?.start as number)
       expect(record?.phases?.some((span) => span.phase === 'recorder')).toBe(true)
     } finally {
       await held().catch(() => undefined)

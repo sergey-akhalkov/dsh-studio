@@ -6749,9 +6749,14 @@ export function apply(
                       )
                       if (current === undefined) return false
                       if (current.status !== 'running' && current.status !== 'blocked') return true
+                      const withoutPhases = (value: WorkflowRun): string =>
+                        JSON.stringify({
+                          ...value,
+                          steps: value.steps.map(({ phases: _phases, ...rest }) => rest),
+                        })
                       if (
                         current.updatedAt !== run.updatedAt ||
-                        JSON.stringify(current) !== JSON.stringify(run)
+                        withoutPhases(current) !== withoutPhases(run)
                       ) {
                         return false
                       }
@@ -12403,7 +12408,6 @@ export function apply(
    * shared by every host process of the workspace; a stopped turn leaves the
    * wait without acquiring it. The returned release is idempotent.
    */
-  const localAdmissionHolds = new Map<string, number>()
   const acquireAdmission = async (
     workspace: string,
     stop?: { readonly session: string; readonly turn?: number; readonly signal?: AbortSignal },
@@ -12412,10 +12416,7 @@ export function apply(
       stop !== undefined &&
       (turnCancelled(stop.session, stop.turn) || stop.signal?.aborted === true)
     const noop = async (): Promise<void> => undefined
-    const session = stop?.session ?? activeSession.get(workspace)
-    const trace = session === undefined ? undefined : phaseTrace(session)
     if (stopped()) return noop
-    const waitSpan = trace?.begin('shared-wait')
     let releaseLock: (() => Promise<void>) | undefined
     try {
       releaseLock = await acquireFileLock(workspace, 'admission', {
@@ -12425,30 +12426,18 @@ export function apply(
         stopped,
       })
     } catch (error) {
-      if (waitSpan !== undefined) trace?.end(waitSpan)
       if (stopped() && error instanceof AdmissionLockError) return noop
       throw error
     }
-    if (waitSpan !== undefined) trace?.end(waitSpan)
     if (stopped()) {
       await releaseLock()
       return noop
     }
-    const holdSpan = trace?.begin('shared-hold')
-    const holdKey = workspaceStoreKey(workspace)
-    localAdmissionHolds.set(holdKey, (localAdmissionHolds.get(holdKey) ?? 0) + 1)
     let released = false
     return async (): Promise<void> => {
       if (released) return
       released = true
-      try {
-        await releaseLock()
-      } finally {
-        if (holdSpan !== undefined) trace?.end(holdSpan)
-        const left = (localAdmissionHolds.get(holdKey) ?? 0) - 1
-        if (left <= 0) localAdmissionHolds.delete(holdKey)
-        else localAdmissionHolds.set(holdKey, left)
-      }
+      await releaseLock()
     }
   }
   /** Dedupe keys whose triggering call has not finished starting its run yet. */
@@ -13362,10 +13351,12 @@ export function apply(
     reviewMode: ReviewMode,
     fallbackReason?: SnapshotFallbackCategory,
   ): Promise<void> => {
+    if (pluginDisposed) return
     const auth = storedAuth
     if (auth === undefined) return
     try {
       await withRunLock(workspace, runId, async () => {
+        if (pluginDisposed) return
         const stored = await readAuthenticatedRun(workspace, runId, auth)
         if (stored === undefined) return
         // A completed run is terminal: a losing advance resuming after the
@@ -13409,10 +13400,12 @@ export function apply(
     replaceActivation = false,
     confirm?: (stored: WorkflowRun) => boolean,
   ): Promise<void> => {
+    if (pluginDisposed) return
     const auth = storedAuth
     if (auth === undefined) return
     try {
       await withRunLock(workspace, runId, async () => {
+        if (pluginDisposed) return
         const stored = await readAuthenticatedRun(workspace, runId, auth)
         if (stored === undefined) return
         if (stored.status === 'completed') return
@@ -13852,9 +13845,11 @@ export function apply(
       if (typeof change === 'string') void advanceEligibleCompletion(targetWorkspace, change)
     },
     persistRun: async (targetWorkspace, settledRun) => {
+      if (pluginDisposed) return settledRun
       const auth = storedAuth
       if (auth === undefined) return settledRun
       const persisted = await withRunLock(targetWorkspace, settledRun.id, async () => {
+        if (pluginDisposed) return settledRun
         // The settlement guard compares against the durable pre-settlement
         // revision, not the new timestamp the settlement itself carries.
         const stored = await readAuthenticatedRun(targetWorkspace, settledRun.id, auth).catch(
@@ -16436,6 +16431,7 @@ export function apply(
     // the next close would dispatch the same command again. A cancelled or
     // unknown result carries no confirmed exit and still persists nothing
     // (design D4/D5).
+    if (pluginDisposed) return (await readAuthenticatedRun(workspace, run.id, auth).catch(() => undefined)) ?? run
     const confirmedDispatchFailure = result.run.steps.some((step) => {
       const stored = run.steps.find((entry) => entry.id === step.id)?.evidence
       const previousCallId = stored?.kind === 'tool' ? stored.callId : undefined
@@ -20605,7 +20601,7 @@ export function apply(
           applyPreExecuteSideEffects(exec, workspace, sessionId, entryTurn)
           return await next()
         }
-        if (protectedOperation === undefined) {
+        if (protectedOperation === undefined && executionService.enabled) {
           try {
             const refusal = await executionWriteRefusal(exec, workspace, sessionId)
             if (refusal !== undefined) return { kind: 'deny', reason: refusal }
@@ -22030,6 +22026,37 @@ export function apply(
       )
     }
   }
+  const LANE_GUARD_PREPARATION_WAIT_MS = 1_000
+  const waitForLaneGuard = (
+    key: string,
+    signal: AbortSignal | undefined,
+    deadline: number,
+  ): Promise<void> =>
+    new Promise<void>((resolve) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const wake = (): void => {
+        if (settled) return
+        settled = true
+        if (timer !== undefined) clearTimeout(timer)
+        signal?.removeEventListener('abort', wake)
+        const waiters = laneGuardWaiters.get(key)
+        waiters?.delete(wake)
+        if (waiters !== undefined && waiters.size === 0) laneGuardWaiters.delete(key)
+        resolve()
+      }
+      const remaining = deadline - Date.now()
+      if (remaining <= 0 || pluginDisposed || signal?.aborted === true) {
+        resolve()
+        return
+      }
+      timer = setTimeout(wake, remaining)
+      timer.unref?.()
+      signal?.addEventListener('abort', wake, { once: true })
+      const waiters = laneGuardWaiters.get(key) ?? new Set<() => void>()
+      waiters.add(wake)
+      laneGuardWaiters.set(key, waiters)
+    })
   const laneGuardWaiters = new Map<string, Set<() => void>>()
   const wakeLaneGuardWaiters = (key: string): void => {
     const waiters = laneGuardWaiters.get(key)
@@ -22574,7 +22601,18 @@ export function apply(
           const sessionId = String(agent.session.id)
           const generation = sessionGeneration(sessionId)
           const key = sendMessageLaneGuardKey(activeWorkspace, sessionId, generation, exec)
-          const prepared = sendMessageLaneGuards.get(key)
+          const deadline = Date.now() + LANE_GUARD_PREPARATION_WAIT_MS
+          const stopped = (): boolean =>
+            pluginDisposed ||
+            exec.signal?.aborted === true ||
+            sessionGeneration(sessionId) !== generation
+          let prepared = sendMessageLaneGuards.get(key)
+          while (prepared === undefined && !stopped() && Date.now() < deadline) {
+            prepareSendMessageLaneGuard(exec, agent, activeWorkspace, sessionId, generation, key)
+            await handlerLatency.excludeWait(() => waitForLaneGuard(key, exec.signal, deadline))
+            prepared = sendMessageLaneGuards.get(key)
+          }
+          if (stopped()) return { kind: 'deny' as const, reason: STOPPED_ADMISSION_REASON }
           if (prepared !== undefined) {
             if (prepared.kind === 'deny') {
               sendMessageLaneGuards.delete(key)
