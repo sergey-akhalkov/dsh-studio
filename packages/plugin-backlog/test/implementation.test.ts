@@ -48,6 +48,7 @@ import {
   unarchiveChange,
   writeCloseoutPlan,
 } from '../src/host/implementation.ts'
+import type { IssueSessionApi } from '../src/host/issue-delivery.ts'
 import { planReleaseWindow } from '../src/host/release.ts'
 import {
   acquireCheckoutLock,
@@ -7870,6 +7871,76 @@ describe('publication result delivery to issue sessions', () => {
     )) as { number: number; deliveries?: Array<{ issue: number; status: string }> }
     expect(opened.number).toBe(77)
     expect(opened.deliveries).toMatchObject([{ issue: 7, status: 'confirmed' }])
+    expect(prompts).toHaveLength(1)
+    expect(prompts[0]?.sessionId).toBe('session-7')
+    expect(prompts[0]?.text).toContain('pull request #77')
+    expect(await readIssueBinding(root, 7)).toMatchObject({ change: 'auth' })
+  })
+
+  it('reports an unavailable session service and delivers the already published implementation pull request after recovery', async () => {
+    const root = await implementationWorkspace()
+    await reserveIssueBinding({
+      root,
+      repository: 'owner/repo',
+      issue: 7,
+      checkout: root,
+      now: () => NOW,
+    })
+    await updateIssueBinding(root, 7, (binding) => ({
+      ...binding,
+      taskId: 'task-7',
+      sessionId: 'session-7',
+      participation: 'nightly',
+    }))
+    const gh = pullRequestStub()
+    const prompts: Array<{ sessionId: string; text: string }> = []
+    let session: IssueSessionApi | undefined
+    const tool = buildImplementationTool({
+      resolveRoot: () => root,
+      gh,
+      git: gh,
+      openspec: gh,
+      token: () => Promise.resolve('token'),
+      reviews: () => taskReviewApi({ checked: 1, passed: 1, missing: [] }),
+      receipts: () => receiptApi(),
+      readConfig: () => configAt(root),
+      now: () => NOW,
+      sessions: () => session,
+    })
+    const args = {
+      action: 'open',
+      change: 'auth',
+      title: 'Implement auth',
+      runId: 'run-1',
+    }
+    const missing = (await tool.execute(args, EXEC)) as {
+      number: number
+      deliveryError?: string
+    }
+    expect(missing.number).toBe(77)
+    expect(missing.deliveryError).toMatch(/session controller service is unavailable/u)
+    const creates = (): number =>
+      gh.calls.filter(
+        (call) => call.command === 'gh' && call.args[0] === 'pr' && call.args[1] === 'create',
+      ).length
+    expect(creates()).toBe(1)
+    expect(prompts).toHaveLength(0)
+
+    session = {
+      prompt: (request) => {
+        prompts.push({ sessionId: request.sessionId, text: request.content[0]?.text ?? '' })
+        return Promise.resolve({ accepted: true })
+      },
+    }
+    const recovered = (await tool.execute(args, EXEC)) as {
+      number: number
+      deliveryError?: string
+      deliveries?: Array<{ issue: number; status: string }>
+    }
+    expect(recovered.number).toBe(77)
+    expect(recovered.deliveryError).toBeUndefined()
+    expect(recovered.deliveries).toMatchObject([{ issue: 7, status: 'confirmed' }])
+    expect(creates()).toBe(1)
     expect(prompts).toHaveLength(1)
     expect(prompts[0]?.sessionId).toBe('session-7')
     expect(prompts[0]?.text).toContain('pull request #77')

@@ -8,7 +8,7 @@ import { DEFAULT_CLAIM_TTL_MS, renewClaim } from './claim.js';
 import { commandInvocation, RELEASE_TIMEOUT_MS, withTimeout, } from './command.js';
 import { readBacklogConfig } from './config.js';
 import { appTokenEnv, isAppAccount, isAppLogin } from './github.js';
-import { deliverPublishedChange } from './issue-delivery.js';
+import { deliverPublishedChange, ISSUE_SESSION_SERVICE_UNAVAILABLE, } from './issue-delivery.js';
 import { CLOSING_KEYWORD, githubHttpsUrl, readIssueDiscussion, } from './proposal.js';
 import { attributedIssues, planReleaseWindow, } from './release.js';
 import { markdownProseLines } from './release-markdown.js';
@@ -5904,8 +5904,9 @@ export function buildImplementationTool(deps) {
                     ...(signal === undefined ? {} : { signal }),
                 });
                 const session = deps.sessions?.();
-                if (session === undefined)
-                    return opened;
+                if (session === undefined) {
+                    return { ...opened, deliveryError: ISSUE_SESSION_SERVICE_UNAVAILABLE };
+                }
                 let repository;
                 try {
                     repository = await expectedRepository({

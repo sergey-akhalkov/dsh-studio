@@ -173,6 +173,8 @@ export function verifyIssueSessionMarker(input) {
     }
     return { ok: true };
 }
+/** One delivery destination: the Host session controller prompt seam. */
+export const ISSUE_SESSION_SERVICE_UNAVAILABLE = 'The Host session controller service is unavailable; enable the Host session service and start a fresh session before dispatching the owner request';
 function deliveryIdOf(issue, stage, event) {
     const digest = createHash('sha256').update(`${stage}\n${event}`).digest('hex').slice(0, 16);
     return `${String(issue)}/${stage}/${digest}`;
