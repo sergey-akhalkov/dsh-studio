@@ -1,11 +1,15 @@
 # Tasks
 
-The 39 previously checked tasks retain their original wording and current portable task-review approvals.
+The change has 84 numbered tasks: 78 checked and 6 unchecked. Of the 78 checked tasks, 38 currently
+have a portable task-review `PASS` and 40 are missing one (all checked tasks in sections 5, 8,
+11–13, 15, and 16). The two orphan approval records that matched no current task were removed. The
+wording corrections to tasks 4.4 and 8.5 changed only continuation lines, so their taskIds are
+unchanged; task 4.4 retains its current PASS and task 8.5 remains missing.
 
-The 40 tasks in sections 5, 8, 11–13, 15, and 16 were reopened after the 2026-12-18 audit. The audit
-repaired the single-approval monitor merge, the `backlog_issue` exploration completion action,
-multi-issue proposal coordinator assignment, the label-driven apply binding, and the shipped skill
-contracts, with focused regressions. The remaining production wiring gaps are now closed: the
+The 40 checked tasks in sections 5, 8, 11–13, 15, and 16 were re-audited after the 2026-12-18 audit.
+The audit repaired the single-approval monitor merge, the `backlog_issue` exploration completion
+action, multi-issue proposal coordinator assignment, the label-driven apply binding, and the shipped
+skill contracts, with focused regressions. The remaining production wiring gaps are now closed: the
 monitor reads the issue description for marker verification and invokes the optional Host-generated
 `sessionId` marker writer after a confirmed delivery (11.3); `deliverSharedDecision` has production
 callers for confirmed shared outcomes and published results, and approved shared proposals establish
@@ -13,18 +17,20 @@ persistent issue tasks and a coordinator (11.5); and nightly proposal and implem
 results are delivered into the original persistent issue sessions (16.2). These tasks have focused
 regression coverage; their current task-review PASS remains to be recorded by the review workflow.
 
-The section 10 integration and operator acceptance tasks remain open:
+The section 10 integration and operator acceptance tasks 10.1, 10.2, 10.3, 10.5, and 10.6 remain open:
 
-- 10.1: the full `pnpm check`, strict OpenSpec validation result, and pinned integrated revision still
-  need the lead's integration verification round. `openspec validate add-backlog-automation --strict`
-  currently reports only long-requirement warnings and exits non-zero.
+- 10.1: the full `pnpm check` and pinned integrated revision still need the lead's integration
+  verification round. `openspec validate add-backlog-automation --strict` currently exits 0 with no
+  errors or warnings at this revision, but the full gate and recorded revision remain open.
+- 10.2: the exact final integrated revision checks depend on 10.1 and have not been run yet.
 - 10.3, 10.5, 10.6: isolated end-to-end operator acceptance, concurrent monitor/nightly exercise, and
   the integrated #55/migration regression round have not been performed.
 
-Section 8's original acceptance is superseded by sections 13 and 15 where the wording conflicts; its
-tasks remain reopened until the replacement acceptance and a current review PASS exist. The `workflows`
-review/gate ownership and the section 10 serial integration tail are unchanged. Do not tick a reopened
-task without its current PASS.
+Section 8's checked tasks remain checked and follow the revised single-approval acceptance in
+sections 13 and 15; no separate H2 approval is required. Their current task-review PASS evidence is
+still missing, as it is for sections 5, 11–13, 15, and 16. The `workflows` review/gate
+ownership and the section 10 serial integration tail are unchanged. Do not rely on a missing or stale
+PASS, and do not tick task 17.1 until the final conformance verification is complete.
 
 ## 1. Package, registry, GitHub App, and host foundation — `packages/plugin-backlog/`, `packages/setup/`
 
@@ -99,9 +105,9 @@ task without its current PASS.
       it with the same task and integration evidence.
 - [x] 4.4 Implement the monitor's proposal path (the owner's review, the receipt, the merge) and
       implementation path (the owner's H1 review as the archive permission, the integration review, the archive
-      through the standard shell command, the H2 archive-commit approval, the check wait, the merge, the
-      unarchive on a late remark); verify the archive commit waits for its own approval and an unknown branch
-      prefix merges nothing.
+      through the standard shell command, the archive commit's check wait, the merge without a second
+      approval, the unarchive on a late remark); verify the archive commit requires no second owner approval
+      and an unknown branch prefix merges nothing.
 - [x] 4.5 Implement the re-presentation path for an active change whose receipt is stale: present plan B's
       implementation head, take the owner's APPROVED review, sign the B receipt, and resume the archive; verify
       the transition from the A/B refusal through the B approval to the archive.
@@ -156,9 +162,10 @@ task without its current PASS.
       code, refreshed generated files, checked tasks, review records, the `Refs #<n>` body, no archive, and no
       version change; verify the argument shape against a stubbed `gh`.
 - [x] 8.5 Implement the owner's H1 approval as the archive permission, the integration review, the archive-time
-      digest check, the standard shell `openspec archive` path, the H2 archive-commit approval, the check wait,
-      the merge, and the unarchive on a late remark; verify a re-planned branch is not archived, the archive
-      commit waits for its own approval, a red check refuses the merge, and a late remark restores the change.
+      digest check, the standard shell `openspec archive` path, the archive commit's check wait, the merge
+      without a second approval, and the unarchive on a late remark; verify a re-planned branch is not archived,
+      the archive commit requires no second owner approval, a red check refuses the merge, and a late remark
+      restores the change.
 - [x] 8.6 Implement the release pull request only when a new implementation merge exists after the last
       release and no release PR is open, authored by the app and owner-merged, with patch for
       fixes/documentation, minor for a new capability, and a major stop; verify a repeated quiet interval opens
@@ -499,6 +506,13 @@ task without its current PASS.
       pull request updated from patch to minor or stopped by an archived removed requirement. Verify legacy
       H2 waits resume only with valid evidence and incompatible branch protection blocks the merge.
       Record the acceptance results and remaining deployment prerequisites before lifting the activation hold.
+
+## 17. Final conformance verification (serial) — `openspec/changes/add-backlog-automation/acceptance.md`
+
+- [ ] 17.1 Verify the final implementation against every proposal goal, design decision, requirement, and
+      scenario in all three delta specs (`backlog-automation`, `session-retro`, and `workflows`). Record the
+      code, test, and check confirmations in `openspec/changes/add-backlog-automation/acceptance.md` and fix
+      every discrepancy before closing this task.
 
 ### Workflow follow-up
 
