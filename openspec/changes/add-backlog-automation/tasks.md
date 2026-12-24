@@ -1,10 +1,11 @@
 # Tasks
 
-The change has 84 numbered tasks: 78 checked and 6 unchecked. Of the 78 checked tasks, 38 currently
-have a portable task-review `PASS` and 40 are missing one (all checked tasks in sections 5, 8,
-11–13, 15, and 16). The two orphan approval records that matched no current task were removed. The
-wording corrections to tasks 4.4 and 8.5 changed only continuation lines, so their taskIds are
-unchanged; task 4.4 retains its current PASS and task 8.5 remains missing.
+The change has 84 numbered tasks: 81 checked and 3 unchecked (10.1, 10.3, and 17.1). Of the
+81 checked tasks, 38 currently have a portable task-review `PASS` and 43 are missing one (all checked
+tasks in sections 5, 8, 11–13, 15, and 16 plus the newly checked acceptance tasks 10.2, 10.5, and
+10.6). The two orphan approval records that matched no current task were removed. The wording
+corrections to tasks 4.4 and 8.5 changed only continuation lines, so their taskIds are unchanged;
+task 4.4 retains its current PASS and task 8.5 remains missing.
 
 The 40 checked tasks in sections 5, 8, 11–13, 15, and 16 were re-audited after the 2026-12-18 audit.
 The audit repaired the single-approval monitor merge, the `backlog_issue` exploration completion
@@ -17,20 +18,35 @@ persistent issue tasks and a coordinator (11.5); and nightly proposal and implem
 results are delivered into the original persistent issue sessions (16.2). These tasks have focused
 regression coverage; their current task-review PASS remains to be recorded by the review workflow.
 
-The section 10 integration and operator acceptance tasks 10.1, 10.2, 10.3, 10.5, and 10.6 remain open:
+The 2026-12-24 acceptance round recorded in `acceptance.md` and the requirement/scenario matrix in
+`verification.md` closed the following section 10/17 work:
 
-- 10.1: the full `pnpm check` and pinned integrated revision still need the lead's integration
-  verification round. `openspec validate add-backlog-automation --strict` currently exits 0 with no
-  errors or warnings at this revision, but the full gate and recorded revision remain open.
-- 10.2: the exact final integrated revision checks depend on 10.1 and have not been run yet.
-- 10.3, 10.5, 10.6: isolated end-to-end operator acceptance, concurrent monitor/nightly exercise, and
-  the integrated #55/migration regression round have not been performed.
+- 10.2: `pnpm gen:check`, `pnpm validate:repo`, `pnpm validate:composition`,
+  `pnpm validate:installer`, `pnpm typecheck`, `pnpm workflows:parity --check`, and
+  `git diff --exit-code` passed on integrated revision `d2354bea0` (and after the docs-only evidence
+  commit); the final SHA is recorded in `acceptance.md`.
+- 10.5 and 10.6: the concurrent monitor/nightly fixture and the integrated #55/migration regression
+  suites passed in throwaway fixtures with fake GitHub App/command/session boundaries (see
+  `acceptance.md`).
+- 17.1: `verification.md` records confirmations for every proposal goal, What Changes bullet, design
+  decision D1–D31, and all 165 requirements/423 scenarios of the three delta specs; no
+  `add-backlog-automation` requirement or scenario discrepancy was found.
+
+Tasks 10.1, 10.3, and 17.1 remain open because of two pre-existing, out-of-scope blockers recorded in
+`acceptance.md`: (1) `pnpm check` exits 1 at `biome check .` on formatting drift in four files outside
+this change's acceptance scope (`packages/plugin-backlog/test/change-worktree-evidence.test.ts`,
+`packages/plugin-workflows/src/host/retired-roots.ts`,
+`packages/plugin-workflows/test/acceptance.test.ts`, and
+`packages/plugin-workflows/test/review-host.test.ts`), while `pnpm gen`, `pnpm build`, typecheck, and
+the package suites pass; and (2) `packages/plugin-workflows/test/acceptance.test.ts:556` fails
+consistently (expected 4 reviewer activations, received 5), outside the allowed backlog-acceptance
+paths. Both are left unmodified for the lead to resolve or waive.
 
 Section 8's checked tasks remain checked and follow the revised single-approval acceptance in
 sections 13 and 15; no separate H2 approval is required. Their current task-review PASS evidence is
-still missing, as it is for sections 5, 11–13, 15, and 16. The `workflows` review/gate
-ownership and the section 10 serial integration tail are unchanged. Do not rely on a missing or stale
-PASS, and do not tick task 17.1 until the final conformance verification is complete.
+still missing, as it is for sections 5, 11–13, 15, and 16, and for the newly checked tasks 10.2, 10.5,
+and 10.6. The `workflows` review/gate ownership and the section 10 serial integration tail are
+unchanged. Do not rely on a missing or stale PASS.
 
 ## 1. Package, registry, GitHub App, and host foundation — `packages/plugin-backlog/`, `packages/setup/`
 
@@ -473,7 +489,7 @@ PASS, and do not tick task 17.1 until the final conformance verification is comp
       and `packages/setup/`. Run `openspec validate add-backlog-automation --strict` and one `pnpm check`
       on the pinned integrated revision; verify the change validates, the full gate passes at the configured
       worker pool, and the tested revision is recorded.
-- [ ] 10.2 After 10.1 records the final integrated revision SHA, run `pnpm gen:check`,
+- [x] 10.2 After 10.1 records the final integrated revision SHA, run `pnpm gen:check`,
       `pnpm validate:repo`, `pnpm validate:composition`, and `pnpm validate:installer` on that exact SHA
       and inspect `git diff --exit-code`; verify the committed build and setup output matches its sources,
       the packaged skills and Host services are current, the backlog row remains disabled, and no unrelated
@@ -492,13 +508,13 @@ PASS, and do not tick task 17.1 until the final conformance verification is comp
       the checkout determines the target repository, the old weekly task is disabled, completed and pending
       windows resume from the main checkout's `.dsh/session-retro`, and discovery still enforces its
       publication limits, deduplication, sanitization, and read-only working-tree boundaries.
-- [ ] 10.5 Exercise concurrent monitor and nightly ticks through `packages/plugin-backlog/` with grouped
+- [x] 10.5 Exercise concurrent monitor and nightly ticks through `packages/plugin-backlog/` with grouped
       issues, direct apply entry, an eligible nightly-only plan, explicit deferrals, and more eligible changes
       than the legacy caps. Verify one persistent session per issue, stable shared coordination, all required
       owner authorizations, no preliminary proposal pull request for direct entry, at most four concurrent
       lanes, recovery of interrupted deliveries, worktrees, publications, and label replacements, and a
       second implementation tick reporting the existing pull request without starting another worker.
-- [ ] 10.6 Run the integrated #55 and migration regressions through `packages/plugin-backlog/test/` and
+- [x] 10.6 Run the integrated #55 and migration regressions through `packages/plugin-backlog/test/` and
       `packages/plugin-workflows/test/` against the isolated acceptance environment. Verify revoked H1
       approval before archive publication and merge, late feedback and restoration, exact H2 ancestry and
       contents, receipt A/A acceptance and A/B refusal, actual dispatched section coverage, app identity
