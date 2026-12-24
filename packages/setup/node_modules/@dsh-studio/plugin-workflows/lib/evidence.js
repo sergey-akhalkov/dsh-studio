@@ -535,6 +535,35 @@ function ownedPathMatches(path, owned) {
         return new RegExp(`^${regexText}(?:/.*)?$`, 'u').test(path);
     });
 }
+/** The canonical case-folded workspace path, or undefined when it cannot be resolved. */
+async function canonicalWorkspacePath(value) {
+    if (!isAbsolute(value))
+        return undefined;
+    const real = await realpath(value).catch(() => undefined);
+    if (real === undefined)
+        return undefined;
+    const unified = real.replaceAll('\\', '/').replace(/\/+$/u, '');
+    return process.platform === 'win32' ? unified.toLowerCase() : unified;
+}
+/** Why an integration record does not belong to this canonical worktree, if it does not. */
+export async function integrationWorkspaceError(record, workspace) {
+    const recorded = record.workspace;
+    if (typeof recorded !== 'string' || recorded.trim() === '') {
+        return 'the integration record names no workspace';
+    }
+    const [current, owning] = await Promise.all([
+        canonicalWorkspacePath(workspace),
+        canonicalWorkspacePath(recorded),
+    ]);
+    if (current === undefined)
+        return 'the current workspace cannot be resolved canonically';
+    if (owning === undefined) {
+        return 'the integration record workspace cannot be resolved canonically';
+    }
+    if (current !== owning)
+        return 'the integration record belongs to another workspace';
+    return undefined;
+}
 /**
  * The committed-input check for an integration record that names its reviewed
  * revision. The reviewed commit must be contained in the current branch, and no
@@ -758,6 +787,11 @@ async function recordCheck(evidence, context, item) {
     }
     if (task !== undefined && record.taskId !== task.text) {
         return mismatch(`the record task is not "${task.text}"`, path.text, item);
+    }
+    if (record.rule === 'integration-review') {
+        const ownership = await integrationWorkspaceError(record, context.workspace);
+        if (ownership !== undefined)
+            return mismatch(ownership, path.text, item);
     }
     // A section record binds the submitted checked-task set: the section key
     // keeps the path stable, so a changed coverage must not reuse the old verdict.

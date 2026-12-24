@@ -153,6 +153,8 @@ export declare function scopedCurrentWorktreeDigest(workspace: string, change: s
  * self edit to the reviewed scope is not part of that automatic merge.
  */
 export declare function cleanTransitionWorktreeCurrent(workspace: string, change: string, currentDigest: string | undefined, record: Readonly<Record<string, unknown>>, runGit: GitRunner): Promise<boolean>;
+/** Why an integration record does not belong to this canonical worktree, if it does not. */
+export declare function integrationWorkspaceError(record: Readonly<Record<string, unknown>>, workspace: string): Promise<string | undefined>;
 /**
  * The committed-input check for an integration record that names its reviewed
  * revision. The reviewed commit must be contained in the current branch, and no

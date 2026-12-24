@@ -18,6 +18,7 @@ import {
   currentSpecDigest,
   declaresSkipSpecs,
   type EvidenceContext,
+  integrationWorkspaceError,
   MAX_REVIEW_RECORD_BYTES,
   readWorkspaceFile,
   reviewDigest,
@@ -3035,6 +3036,13 @@ export async function readSettledReviewRound(input: {
   // A record at the unit's path for another phase is a different round: it must
   // never suppress this phase's trigger.
   if (record.phase !== reviewPhase(spec.scope, spec.phase)) return undefined
+  if (spec.phase === 'integration' || record.rule === 'integration-review') {
+    const ownership = await integrationWorkspaceError(
+      record as unknown as Readonly<Record<string, unknown>>,
+      input.workspace,
+    )
+    if (ownership !== undefined) return undefined
+  }
   if (spec.scope === 'task' && record.taskId !== input.recordId) return undefined
   if (record.verdict === 'ERROR' && !isTerminalReviewRecord(record)) return undefined
   if (spec.scope === 'task') {

@@ -9,6 +9,7 @@ import { type Definition, reviewIdentityOf, type Step } from '../definitions.js'
 import {
   currentSpecDigest,
   declaresSkipSpecs,
+  integrationWorkspaceError,
   MAX_REVIEW_RECORD_BYTES,
   readWorkspaceFile,
   reviewedDigestError,
@@ -4986,6 +4987,10 @@ export async function verifyArchivedChangeLeadCandidate(input: {
       reason:
         'the canonical workspace does not hold a current whole-scope integration-review PASS in the integration phase',
     }
+  }
+  const ownership = await integrationWorkspaceError(parsed, input.workspace)
+  if (ownership !== undefined) {
+    return { ok: false, code: 'MISSING_INTEGRATION_PASS', reason: ownership }
   }
   if (
     Array.isArray(parsed.findings) &&

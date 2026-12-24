@@ -3470,6 +3470,32 @@ describe('Change Lead delivery, review handoffs and archive readiness', () => {
       archivedPath: 'openspec/changes/archive/2026-12-17-auth',
       readyForMergeReport: true,
     })
+    const foreignWorktree = join(container, 'foreign-archive-workspace')
+    git(root, 'worktree', 'add', '--detach', foreignWorktree, archivedHead)
+    const validRecord = JSON.parse(
+      await readFile(join(root, ...integrationRecordPath.split('/')), 'utf8'),
+    ) as Record<string, unknown>
+    for (const workspace of [
+      foreignWorktree,
+      '',
+      'relative-workspace',
+      join(container, 'missing-workspace'),
+    ]) {
+      await write(root, integrationRecordPath, JSON.stringify({ ...validRecord, workspace }))
+      expect(
+        await verifyArchivedChangeLeadCandidate({
+          workspace: root,
+          change: 'auth',
+          changeLead: binding,
+          reviewedHead,
+          archivedHead,
+        }),
+      ).toMatchObject({
+        ok: false,
+        code: 'MISSING_INTEGRATION_PASS',
+        reason: expect.stringContaining('workspace'),
+      })
+    }
     // A record naming another reviewed revision is rejected as stale.
     await write(
       root,

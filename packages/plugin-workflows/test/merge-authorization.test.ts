@@ -1498,7 +1498,7 @@ describe('managed merge authorization', () => {
     })
   })
 
-  it('refuses an integration PASS bound to another worktree on the same revision', async () => {
+  it('refuses an integration PASS bound to another or unresolvable worktree on the same revision', async () => {
     const { root, head } = await approvedChange()
     git(root, 'branch', 'work', head)
     git(root, 'branch', 'base', head)
@@ -1507,19 +1507,28 @@ describe('managed merge authorization', () => {
     roots.push(container)
     const other = join(container, 'other')
     git(root, 'worktree', 'add', '--detach', other, head)
-    await integrationPass(root, head, { workspace: other })
-    expect(
-      await authorizeMerge({
-        workspace: root,
-        change: 'auth',
-        branch: 'work',
-        base: 'base',
-        runGit: defaultGit,
-      }),
-    ).toMatchObject({ ok: false, reason: expect.stringContaining('workspace') })
-    // A missing or relative workspace binding is ambiguous and refused too.
-    for (const workspace of ['', 'relative-workspace']) {
+    const recordPath = '.dsh/workflows/records/integration-review/auth/integration.json'
+    const readRecord = async (): Promise<Record<string, unknown>> =>
+      JSON.parse(await readFile(join(root, ...recordPath.split('/')), 'utf8')) as Record<
+        string,
+        unknown
+      >
+    for (const workspace of [
+      other,
+      '',
+      'relative-workspace',
+      join(container, 'missing-workspace'),
+    ]) {
       await integrationPass(root, head, { workspace })
+      const record = await readRecord()
+      expect(
+        await verifyCleanIntegrationCoverage({
+          workspace: root,
+          change: 'auth',
+          record,
+          runGit: defaultGit,
+        }),
+      ).toMatchObject({ ok: false, detail: expect.stringContaining('workspace') })
       expect(
         await authorizeMerge({
           workspace: root,
@@ -1530,6 +1539,26 @@ describe('managed merge authorization', () => {
         }),
       ).toMatchObject({ ok: false, reason: expect.stringContaining('workspace') })
     }
+    // The record bound to its own canonical workspace is accepted.
+    await integrationPass(root, head)
+    const own = await readRecord()
+    expect(
+      await verifyCleanIntegrationCoverage({
+        workspace: root,
+        change: 'auth',
+        record: own,
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false, detail: expect.stringContaining('branch head equals') })
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base',
+        runGit: defaultGit,
+      }),
+    ).toEqual({ ok: true })
   })
 
   it('keeps a conflict obligation uncovered when the PASS belongs to another worktree', async () => {
