@@ -32,15 +32,13 @@ The 2026-12-24 acceptance round recorded in `acceptance.md` and the requirement/
   decision D1–D31, and all 165 requirements/423 scenarios of the three delta specs; no
   `add-backlog-automation` requirement or scenario discrepancy was found.
 
-Tasks 10.1, 10.3, and 17.1 remain open because of two pre-existing, out-of-scope blockers recorded in
-`acceptance.md`: (1) `pnpm check` exits 1 at `biome check .` on formatting drift in four files outside
-this change's acceptance scope (`packages/plugin-backlog/test/change-worktree-evidence.test.ts`,
-`packages/plugin-workflows/src/host/retired-roots.ts`,
-`packages/plugin-workflows/test/acceptance.test.ts`, and
-`packages/plugin-workflows/test/review-host.test.ts`), while `pnpm gen`, `pnpm build`, typecheck, and
-the package suites pass; and (2) `packages/plugin-workflows/test/acceptance.test.ts:556` fails
-consistently (expected 4 reviewer activations, received 5), outside the allowed backlog-acceptance
-paths. Both are left unmodified for the lead to resolve or waive.
+Tasks 10.1, 10.3, and 17.1 remain open pending a fully green final gate on the pinned revision.
+The earlier formatting drift was fixed in `46cb16ebd`, the close-timing race in
+`packages/plugin-workflows/test/acceptance.test.ts` was stabilized there, and that acceptance test
+now passes. The latest full `pnpm check` (`a6ecc9c92`) passed typecheck, lint, and build and reported
+10270 tests passed with two load-sensitive failures (`host-wiring` active-runs timeout and
+`lane-guard-cutover` retry window); the lane-guard suite passes 6/6 in isolation after `92cd92388`.
+Record the final green rerun and update `acceptance.md` before closing these tasks.
 
 Section 8's checked tasks remain checked and follow the revised single-approval acceptance in
 sections 13 and 15; no separate H2 approval is required. Their current task-review PASS evidence is
