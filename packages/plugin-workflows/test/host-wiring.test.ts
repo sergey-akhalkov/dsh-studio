@@ -47,6 +47,138 @@ vi.mock('../src/host/parity.ts', async (importOriginal) => {
   }
 })
 
+async function recoveredConflictWorkspace(): Promise<{
+  readonly workspace: string
+  readonly integrationPath: string
+  readonly mergePath: string
+  readonly writeRequired: () => Promise<void>
+}> {
+  const workspace = await tempWorkspace()
+  const git = (...args: string[]): string =>
+    execFileSync('git', args, { cwd: workspace, encoding: 'utf8' }).trim()
+  await writeFile(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
+  await mkdir(join(workspace, 'openspec', 'changes', 'auth', 'reviews'), { recursive: true })
+  await writeFile(
+    join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+    '# Tasks\n\n## 1. Lane (lane 1, owns `src/**`)\n\n- [x] 1.1 Add the engine\n',
+    'utf8',
+  )
+  const taskId = taskIdOf('Add the engine')
+  await writeFile(
+    join(workspace, 'openspec', 'changes', 'auth', 'reviews', `${taskId}.json`),
+    JSON.stringify({
+      rule: 'task-review',
+      change: 'auth',
+      scope: 'task',
+      taskId,
+      digest: 'a'.repeat(64),
+      verdict: 'PASS',
+      findings: [],
+      target: { provider: 'spawn' },
+      time: '2026-01-01T00:00:00.000Z',
+    }),
+    'utf8',
+  )
+  git('init', '-b', 'main')
+  git('config', 'user.email', 'test@example.com')
+  git('config', 'user.name', 'Test')
+  git('add', '-A')
+  git('commit', '-m', 'base')
+  const attemptedHead = git('rev-parse', 'HEAD')
+  await mkdir(join(workspace, 'src'), { recursive: true })
+  await writeFile(join(workspace, 'src', 'resolved.ts'), 'export const resolved = 1\n', 'utf8')
+  git('add', '-A')
+  git('commit', '-m', 'resolve conflict')
+  const resolvedHead = git('rev-parse', 'HEAD')
+  const { currentSpecDigest, scopedCurrentWorktreeDigest } = await import('../src/host/evidence.ts')
+  const { defaultGit } = await import('../src/host/git.ts')
+  const specDigest = await currentSpecDigest(workspace, 'auth')
+  if (specDigest === undefined) throw new Error('missing spec digest')
+  const scopeDigest = await scopedCurrentWorktreeDigest(workspace, 'auth', specDigest, defaultGit)
+  if (scopeDigest === undefined) throw new Error('missing scope digest')
+  const records = join(workspace, '.dsh', 'workflows', 'records')
+  await mkdir(join(records, 'spec-review', 'auth'), { recursive: true })
+  await writeFile(
+    join(records, 'spec-review', 'auth', 'spec.json'),
+    JSON.stringify({
+      rule: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest: specDigest,
+      verdict: 'PASS',
+      findings: [],
+      target: { provider: 'spawn' },
+      time: '2026-01-01T00:00:00.000Z',
+    }),
+    'utf8',
+  )
+  const integrationDir = join(records, 'integration-review', 'auth')
+  await mkdir(integrationDir, { recursive: true })
+  const integrationPath = join(integrationDir, 'integration.json')
+  const conflict = { baseHead: attemptedHead, branchHead: attemptedHead }
+  await writeFile(
+    integrationPath,
+    JSON.stringify({
+      rule: 'integration-review',
+      change: 'auth',
+      phase: 'integration',
+      scope: 'whole',
+      digest: scopeDigest,
+      scopeDigest,
+      reviewedHead: resolvedHead,
+      verdict: 'PASS',
+      findings: [],
+      conformance: [],
+      target: { provider: 'spawn' },
+      time: '2026-01-01T00:00:00.000Z',
+      workspace,
+      resolutionRevision: { head: resolvedHead, conflictAt: conflict },
+    }),
+    'utf8',
+  )
+  const mergePath = join(integrationDir, 'merge.json')
+  const writeRequired = async (): Promise<void> =>
+    await writeFile(
+      mergePath,
+      JSON.stringify({
+        version: 1,
+        baseRef: 'main',
+        baseHead: attemptedHead,
+        branchHead: attemptedHead,
+        state: 'review-required',
+        conflictAt: conflict,
+      }),
+      'utf8',
+    )
+  await writeRequired()
+  const runs = await import('../src/host/runs.ts')
+  const { HostAuth } = await import('../src/host/host-auth.ts')
+  const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+  const created = runs.createRun({
+    definition: 'integration-review',
+    trigger: 'turn.stopping',
+    session: 'session-1',
+    workspace,
+    context: { name: 'auth' },
+    steps: ['review'],
+    now: 1_000,
+  })
+  const completed = runs.setRunStatus(
+    runs.settleStep(created, 'review', 'done', {
+      at: 2_000,
+      evidence: {
+        kind: 'record',
+        path: '.dsh/workflows/records/integration-review/auth/integration.json',
+        digest: scopeDigest,
+      },
+    }),
+    'completed',
+    2_000,
+  )
+  await runs.writeRun(workspace, completed, auth)
+  return { workspace, integrationPath, mergePath, writeRequired }
+}
 describe('managed merge host services', () => {
   it('provides the merge gate and the shared integration status service', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -367,6 +499,106 @@ describe('managed merge host services', () => {
       }),
     ).toMatchObject({ ok: false })
   })
+
+  it('reconciles an uncleared conflict obligation from status and a reused stored PASS', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { workspace, integrationPath, writeRequired } = await recoveredConflictWorkspace()
+    const { readMergeState } = await import('../src/host/merge-authorization.ts')
+    const host = fakeHost(workspace)
+    apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+    const service = (host.ctx.get as (name: string) => unknown)('workflowsReviewStatus') as
+      | {
+          integrationStatus: (
+            workspace: string,
+            change: string,
+          ) => Promise<{
+            readonly state?: string
+            readonly readiness?: { readonly ready?: boolean }
+          }>
+        }
+      | undefined
+    if (service === undefined) throw new Error('the integration status service is missing')
+    const record = JSON.parse(await readFile(integrationPath, 'utf8')) as Record<string, unknown>
+    // A PASS bound to another workspace cannot clear the obligation.
+    await writeFile(
+      integrationPath,
+      JSON.stringify({ ...record, workspace: join(workspace, 'foreign') }),
+      'utf8',
+    )
+    expect(await service.integrationStatus(workspace, 'auth')).toMatchObject({
+      state: 'review-required',
+    })
+    expect(await readMergeState(workspace, 'auth')).toMatchObject({
+      ok: true,
+      state: { state: 'review-required' },
+    })
+    // The covering PASS clears the leftover marker on the next status read.
+    await writeFile(integrationPath, JSON.stringify(record), 'utf8')
+    expect(await service.integrationStatus(workspace, 'auth')).toMatchObject({
+      state: 'ready',
+      readiness: { ready: true },
+    })
+    expect(await readMergeState(workspace, 'auth')).toMatchObject({
+      ok: true,
+      state: { state: 'ready' },
+    })
+    // Reusing the stored PASS also reconciles a marker left by a failed write.
+    await writeRequired()
+    const runs = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const pending = runs.createRun({
+      definition: 'integration-review',
+      trigger: 'turn.stopping',
+      session: 'session-1',
+      workspace,
+      context: { name: 'auth', explicitReview: true },
+      steps: ['review'],
+      now: 3_000,
+    })
+    await runs.writeRun(workspace, pending, auth)
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+    const advanced = await runs.readAuthenticatedRun(workspace, pending.id, auth)
+    expect(advanced?.status).toBe('completed')
+    expect(await readMergeState(workspace, 'auth')).toMatchObject({
+      ok: true,
+      state: { state: 'ready' },
+    })
+  }, 120_000)
+
+  it('keeps and retries a conflict obligation when its reconciliation write fails', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { workspace } = await recoveredConflictWorkspace()
+    const { readMergeState } = await import('../src/host/merge-authorization.ts')
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const service = (host.ctx.get as (name: string) => unknown)('workflowsReviewStatus') as
+      | {
+          integrationStatus: (
+            workspace: string,
+            change: string,
+          ) => Promise<{ readonly state?: string }>
+        }
+      | undefined
+    if (service === undefined) throw new Error('the integration status service is missing')
+    runStoreFaults.mergeStateWrite = 'EIO'
+    try {
+      expect(await service.integrationStatus(workspace, 'auth')).toMatchObject({
+        state: 'review-required',
+      })
+      expect(await readMergeState(workspace, 'auth')).toMatchObject({
+        ok: true,
+        state: { state: 'review-required' },
+      })
+    } finally {
+      runStoreFaults.mergeStateWrite = undefined
+    }
+    expect(await service.integrationStatus(workspace, 'auth')).toMatchObject({ state: 'ready' })
+    expect(await readMergeState(workspace, 'auth')).toMatchObject({
+      ok: true,
+      state: { state: 'ready' },
+    })
+  }, 60_000)
 
   it('refuses a managed merge when its initial classification changes before execution', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -969,6 +1201,8 @@ const runStoreFaults = vi.hoisted(() => ({
   syncWriteFile: undefined as string | undefined,
   /** A rename failure code injected for lane-handoff publication. */
   handoffRename: undefined as string | undefined,
+  /** A write failure code injected for the conflict merge-state record. */
+  mergeStateWrite: undefined as string | undefined,
   /** A rename failure code injected for lane-root reservation publication. */
   laneRootsRename: undefined as string | undefined,
 }))
@@ -1092,6 +1326,13 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       if (runStoreFaults.recordWriteFile !== undefined && target.includes('/workflows/records/')) {
         return reject(runStoreFaults.recordWriteFile)
       }
+      if (
+        runStoreFaults.mergeStateWrite !== undefined &&
+        target.includes('/workflows/records/integration-review/') &&
+        target.includes('/merge.json')
+      ) {
+        return reject(runStoreFaults.mergeStateWrite)
+      }
       const inRunStore = target.includes('/workflows/runs/') && target.endsWith('.tmp')
       if (
         inRunStore &&
@@ -1159,6 +1400,7 @@ afterEach(async () => {
   runStoreFaults.onTargetPaused = undefined
   runStoreFaults.syncWriteFile = undefined
   runStoreFaults.handoffRename = undefined
+  runStoreFaults.mergeStateWrite = undefined
   runStoreFaults.laneRootsRename = undefined
   for (const cleanup of DEFINITION_CLEANUPS.splice(0)) cleanup()
   for (const host of HOSTS.splice(0)) host.dispose()
