@@ -310,6 +310,19 @@ export declare function laneBranch(change: string, lane: number): string;
 export declare function implementationBranch(change: string): string;
 /** The workflows lane-handoff record stored in a change worktree. */
 export declare function laneHandoffFile(workspace: string, change: string): string;
+/**
+ * Carry the automation checkout's current whole-spec PASS into a dedicated
+ * change worktree, rebound to its canonical path. Integration records and merge
+ * state are never carried; a worktree-local record is never overwritten.
+ */
+export declare function seedChangeSpecPass(input: {
+    readonly root: string;
+    readonly workspace: string;
+    readonly change: string;
+    readonly commit: string;
+    readonly receipts: AutomationReceiptApi;
+    readonly signal?: AbortSignal;
+}): Promise<boolean>;
 export declare function resolveChangeWorkspace(input: {
     readonly root: string;
     readonly change: string;

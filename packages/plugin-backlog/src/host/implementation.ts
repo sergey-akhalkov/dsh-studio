@@ -1,8 +1,20 @@
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import {
+  access,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { samePath } from './checkout.js'
 import { DEFAULT_CLAIM_TTL_MS, renewClaim } from './claim.js'
@@ -1395,6 +1407,123 @@ export function laneHandoffFile(workspace: string, change: string): string {
   return join(workspace, '.dsh', 'workflows', 'lane-handoff', `${change}.json`)
 }
 
+const MAX_SPEC_RECORD_BYTES = 4 * 1024 * 1024
+
+function insideRealPath(root: string, target: string): boolean {
+  const rel = relative(root, target)
+  return (
+    rel === '' ||
+    (!isAbsolute(rel) &&
+      rel !== '..' &&
+      !rel.startsWith(`..${sep}`) &&
+      !rel.startsWith('../') &&
+      !rel.startsWith('..\\'))
+  )
+}
+
+/**
+ * Carry the automation checkout's current whole-spec PASS into a dedicated
+ * change worktree, rebound to its canonical path. Integration records and merge
+ * state are never carried; a worktree-local record is never overwritten.
+ */
+export async function seedChangeSpecPass(input: {
+  readonly root: string
+  readonly workspace: string
+  readonly change: string
+  readonly commit: string
+  readonly receipts: AutomationReceiptApi
+  readonly signal?: AbortSignal
+}): Promise<boolean> {
+  if (!CHANGE_NAME.test(input.change) || samePath(input.root, input.workspace)) return false
+  const rootReal = await realpath(input.root).catch(() => undefined)
+  const workspaceReal = await realpath(input.workspace).catch(() => undefined)
+  if (rootReal === undefined || workspaceReal === undefined) return false
+  const recordPath = ['.dsh', 'workflows', 'records', 'spec-review', input.change, 'spec.json']
+  const source = join(rootReal, ...recordPath)
+  const target = join(workspaceReal, ...recordPath)
+  const sourceReal = await realpath(source).catch(() => undefined)
+  if (sourceReal === undefined || !insideRealPath(rootReal, sourceReal)) return false
+  const sourceInfo = await stat(sourceReal).catch(() => undefined)
+  if (sourceInfo?.isFile() !== true || sourceInfo.size > MAX_SPEC_RECORD_BYTES) return false
+  // A worktree-local record, whatever its verdict, is authoritative.
+  if ((await lstat(target).catch(() => undefined)) !== undefined) return false
+  // Refuse a linked or escaping ancestor before creating anything beneath it.
+  let ancestor = workspaceReal
+  for (const segment of recordPath.slice(0, -1)) {
+    ancestor = join(ancestor, segment)
+    const info = await lstat(ancestor).catch(() => undefined)
+    if (info === undefined) break
+    if (info.isSymbolicLink()) return false
+    const real = await realpath(ancestor).catch(() => undefined)
+    if (real === undefined || !insideRealPath(workspaceReal, real)) return false
+    if ((await stat(real).catch(() => undefined))?.isDirectory() !== true) return false
+  }
+  let record: unknown
+  try {
+    record = JSON.parse(await readFile(sourceReal, 'utf8'))
+  } catch {
+    return false
+  }
+  const digest = isRecord(record) ? record['digest'] : undefined
+  const targetBinding = isRecord(record) ? record['target'] : undefined
+  if (
+    !isRecord(record) ||
+    record['rule'] !== 'spec-review' ||
+    record['change'] !== input.change ||
+    record['phase'] !== 'spec' ||
+    record['scope'] !== 'whole' ||
+    record['verdict'] !== 'PASS' ||
+    typeof digest !== 'string' ||
+    !/^[a-f0-9]{64}$/u.test(digest) ||
+    typeof record['time'] !== 'string' ||
+    !Array.isArray(record['findings']) ||
+    !isRecord(targetBinding) ||
+    typeof targetBinding['provider'] !== 'string' ||
+    targetBinding['provider'] === ''
+  ) {
+    return false
+  }
+  const planDigest = await input.receipts
+    .planDigest({
+      workspace: rootReal,
+      change: input.change,
+      commit: input.commit,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    .catch(() => undefined)
+  if (planDigest !== digest) return false
+  const rebound = {
+    ...record,
+    workspace: workspaceReal,
+    reviewedWorktree: workspaceReal,
+    reviewedRevision: digest,
+  }
+  const directory = dirname(target)
+  try {
+    await mkdir(directory, { recursive: true })
+    const directoryReal = await realpath(directory).catch(() => undefined)
+    if (directoryReal === undefined || !insideRealPath(workspaceReal, directoryReal)) return false
+    const temporary = `${target}.${String(process.pid)}.${randomUUID()}.tmp`
+    await writeFile(temporary, `${JSON.stringify(rebound, null, 2)}\n`, {
+      encoding: 'utf8',
+      flag: 'wx',
+    })
+    try {
+      if ((await lstat(target).catch(() => undefined)) !== undefined) {
+        await rm(temporary, { force: true })
+        return false
+      }
+      await rename(temporary, target)
+    } catch (error) {
+      await rm(temporary, { force: true }).catch(() => undefined)
+      throw error
+    }
+  } catch {
+    return false
+  }
+  return true
+}
+
 /**
  * Resolve the dedicated change worktree that owns the implementation branch,
  * keeping the automation root for claims, receipts, and monitor records.
@@ -1920,6 +2049,14 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
     change: input.change,
     git: input.git,
     guard: guardRefs,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  await seedChangeSpecPass({
+    root: input.root,
+    workspace,
+    change: input.change,
+    commit: baseRevision,
+    receipts: input.receipts,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
   if (isDirect) {
@@ -5715,7 +5852,9 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
       workspace,
     )
     if (beforeCommit !== undefined) return { ok: false, reason: beforeCommit }
-    const staged = await input.git.run('git', ['add', '-A', '--', ...allowed], {
+    // The standard archive removes the active directory; staging all verified
+    // paths avoids a git add pathspec that no longer exists.
+    const staged = await input.git.run('git', ['add', '-A', '--', '.'], {
       cwd: workspace,
     })
     if (staged.exitCode !== 0) return { ok: false, reason: firstLine(staged.stderr) }
