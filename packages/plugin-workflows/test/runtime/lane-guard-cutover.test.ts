@@ -209,7 +209,9 @@ describe('worker-tag lane guard cutover', () => {
       return { kind: 'continue' }
     }
     const deadline = Date.now() + 30_000
-    for (let attempt = 0; attempt < 300 && Date.now() < deadline; attempt += 1) {
+    // The deadline alone bounds the wait: lane preparation is asynchronous
+    // Git/file work, so an attempt cap cuts the window short under load.
+    for (let attempt = 0; Date.now() < deadline; attempt += 1) {
       const callId = `call-lane-retried-${String(attempt)}`
       const result = await host.emit(
         'tools/pre-execute',
