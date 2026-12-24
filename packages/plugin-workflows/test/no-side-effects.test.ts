@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs'
 import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mutation = vi.hoisted(() => ({ paths: [] as string[] }))
@@ -176,14 +176,39 @@ async function tempWorkspace(): Promise<string> {
 }
 
 async function walk(directory: string, prefix = ''): Promise<string[]> {
-  const entries = await readdir(directory, { withFileTypes: true })
+  const entries = await readdir(directory, { withFileTypes: true }).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw error
+  })
   const paths: string[] = []
   for (const entry of entries) {
     const relative = prefix === '' ? entry.name : `${prefix}/${entry.name}`
-    if (entry.isDirectory()) paths.push(...(await walk(join(directory, entry.name), relative)))
-    else paths.push(relative)
+    if (entry.isDirectory()) {
+      try {
+        paths.push(...(await walk(join(directory, entry.name), relative)))
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      }
+    } else paths.push(relative)
   }
   return paths
+}
+
+/** Canonicalise the longest existing ancestor, so 8.3 and long temp paths compare equal. */
+function canonicalPath(target: string): string {
+  const absolute = resolve(target)
+  let current = absolute
+  const suffix: string[] = []
+  for (;;) {
+    try {
+      return join(realpathSync.native(current), ...suffix.reverse())
+    } catch {
+      const parent = dirname(current)
+      if (parent === current) return absolute
+      suffix.push(basename(current))
+      current = parent
+    }
+  }
 }
 
 beforeEach(() => {
@@ -267,29 +292,37 @@ describe('read-only safety', () => {
     expect(paths.length).toBeGreaterThan(0)
     // CI's temp path can use an 8.3 short name while the plugin resolves the
     // long path (or the reverse), so both forms are the same workspace.
-    const bases = [resolve(workspace), realpathSync.native(workspace)]
-    const resolveTarget = (target: string): string =>
-      isAbsolute(target) || /^[A-Za-z]:[\\/]/u.test(target)
-        ? resolve(target)
-        : resolve(workspace, target)
+    const fold = (value: string): string =>
+      process.platform === 'win32' ? value.toLowerCase() : value
+    const bases = [resolve(workspace), realpathSync.native(workspace)].map((base) =>
+      fold(canonicalPath(base)),
+    )
+    const resolvedTarget = (target: string): string =>
+      fold(
+        canonicalPath(
+          isAbsolute(target) || /^[A-Za-z]:[\\/]/u.test(target)
+            ? target
+            : resolve(workspace, target),
+        ),
+      )
     const inside = (target: string): boolean =>
       bases.some((base) => {
-        const rel = relative(join(base, '.dsh', 'workflows'), resolveTarget(target))
+        const rel = relative(join(base, '.dsh', 'workflows'), resolvedTarget(target))
         return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
       })
     // The lane guard keeps its shared reservation store under the workspace .dsh;
     // it is the one documented write outside the plugin's own journal.
     const laneRootStore = (target: string): boolean =>
       bases.some((base) => {
-        const rel = relative(base, resolveTarget(target))
+        const rel = relative(base, resolvedTarget(target))
         return rel === '.dsh' || /^\.dsh[\\/]lane-roots\.(?:json|lock)(?:[.\\/].*)?$/u.test(rel)
       })
     // A failed attempt leaves queued journal/health writes behind; Vitest retries
     // in the same module, so such a write can land after this attempt started.
     // It names another test workspace, never the plugin's host home.
-    const tempPrefixes = [join(tmpdir(), 'workflows-side-effects-')]
+    const tempPrefixes = [fold(canonicalPath(join(tmpdir(), 'workflows-side-effects-')))]
     const foreignAttempt = (target: string): boolean => {
-      const resolved = resolveTarget(target)
+      const resolved = resolvedTarget(target)
       if (!tempPrefixes.some((prefix) => resolved.startsWith(prefix))) return false
       return !bases.some((base) => resolved === base || resolved.startsWith(`${base}${sep}`))
     }
