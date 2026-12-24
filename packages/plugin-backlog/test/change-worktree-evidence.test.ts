@@ -665,10 +665,10 @@ describe('dedicated change worktree evidence', () => {
       readConfig: () => config,
       now: () => NOW,
     })
-    const scanned = (await monitor.execute(
-      { action: 'scan', runId: 'run-monitor' },
-      { ...EXEC, agent: { session: { id: 'session-1', header: { cwd: root } } } } as never,
-    )) as {
+    const scanned = (await monitor.execute({ action: 'scan', runId: 'run-monitor' }, {
+      ...EXEC,
+      agent: { session: { id: 'session-1', header: { cwd: root } } },
+    } as never)) as {
       decisions?: Array<{ action: string; reasons?: string[] }>
     }
     expect(scanned.decisions?.[0]?.action).toBe('approve')
@@ -686,10 +686,10 @@ describe('dedicated change worktree evidence', () => {
     const receipt = await readReceipt(workspace, 'auth', AUTH)
     expect(receipt).toMatchObject({ kind: 'adoption', change: 'auth', digest })
     expect(await verifyWholeSpecRecord(workspace, 'auth')).toMatchObject({ ok: true })
-    const waiting = (await monitor.execute(
-      { action: 'scan', runId: 'run-monitor-2' },
-      { ...EXEC, agent: { session: { id: 'session-1', header: { cwd: root } } } } as never,
-    )) as { decisions?: Array<{ action: string; reasons?: string[] }> }
+    const waiting = (await monitor.execute({ action: 'scan', runId: 'run-monitor-2' }, {
+      ...EXEC,
+      agent: { session: { id: 'session-1', header: { cwd: root } } },
+    } as never)) as { decisions?: Array<{ action: string; reasons?: string[] }> }
     expect(waiting.decisions?.[0]?.action).toBe('review')
     await write(
       workspace,

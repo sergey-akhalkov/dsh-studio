@@ -6797,14 +6797,26 @@ describe('host-level integration review acceptance', { timeout: 300_000 }, () =>
     await writeFile(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
     await writeFile(join(workspace, 'conflict.txt'), 'base\n', 'utf8')
     await writeFile(join(workspace, 'src', 'engine.ts'), 'export const engine = 1\n', 'utf8')
-    await writeFile(join(workspace, 'openspec', 'changes', 'auth', 'proposal.md'), '# Proposal\n', 'utf8')
-    await writeFile(join(workspace, 'openspec', 'changes', 'auth', 'design.md'), '# Design\n', 'utf8')
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'proposal.md'),
+      '# Proposal\n',
+      'utf8',
+    )
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'design.md'),
+      '# Design\n',
+      'utf8',
+    )
     await writeFile(
       join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
       '# Tasks\n\n## 1. Engine (lane 1, owns `src/**`)\n\n- [x] 1.1 Task\n',
       'utf8',
     )
-    await writeFile(join(workspace, 'openspec', 'changes', 'auth', 'specs', 'auth', 'spec.md'), '# Spec\n', 'utf8')
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'specs', 'auth', 'spec.md'),
+      '# Spec\n',
+      'utf8',
+    )
     await writeTaskApproval(workspace, TASK_ID)
     const gitIn = (cwd: string, ...args: string[]): string =>
       execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
@@ -6920,8 +6932,9 @@ describe('host-level integration review acceptance', { timeout: 300_000 }, () =>
         ok: true,
         state: { state: 'review-required', conflictAt: { baseHead: mainB, branchHead: resolvedA } },
       })
-      expect(await conflictObligationStatus({ workspace, change: 'auth', runGit: defaultGit }))
-        .toMatchObject({ conflict: true, covered: false })
+      expect(
+        await conflictObligationStatus({ workspace, change: 'auth', runGit: defaultGit }),
+      ).toMatchObject({ conflict: true, covered: false })
       expect(
         await authorizeMerge({
           workspace,

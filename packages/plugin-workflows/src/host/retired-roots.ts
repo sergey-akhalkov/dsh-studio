@@ -170,7 +170,10 @@ export async function retiredRootOf(
 export async function retiredLaneAssignments(
   workspace: string,
   change: string,
-): Promise<{ readonly ok: true; readonly lanes: readonly string[] } | { readonly ok: false; readonly reason: string }> {
+): Promise<
+  | { readonly ok: true; readonly lanes: readonly string[] }
+  | { readonly ok: false; readonly reason: string }
+> {
   let names: string[]
   try {
     names = await readdir(join(workspace, DIR))

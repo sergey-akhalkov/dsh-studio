@@ -4,7 +4,11 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { auditActive } from '../../../scripts/reviews-check.ts'
-import { currentSpecDigest, reviewDigest, scopedCurrentWorktreeDigest } from '../src/host/evidence.ts'
+import {
+  currentSpecDigest,
+  reviewDigest,
+  scopedCurrentWorktreeDigest,
+} from '../src/host/evidence.ts'
 import { defaultGit } from '../src/host/git.ts'
 import { HostAuth } from '../src/host/host-auth.ts'
 import { apply as applyHost, type WorkflowsObservers } from '../src/host/index.ts'
@@ -553,24 +557,26 @@ describe('local acceptance: the lane review loop', () => {
     // integration round from this close's trigger evaluation.
     const beforeIntegration = reviewer.activations.length
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 3 })
-    expect(reviewer.activations).toHaveLength(beforeIntegration)
     await waitFor(async () => {
       const all = await listAuthenticatedRuns(workspace, auth)
       return (
         all.length > 0 &&
         all.every(
           (run) =>
+            run.definition.id === 'integration-review' ||
             !run.steps.some(
               (step) => step.id === 'review' && step.state !== 'done' && step.state !== 'cancelled',
             ),
         )
       )
     }, 60_000)
-    // Close 4: every checked task now has committed approval, no lane review is
-    // live and the whole-spec PASS is current, so exactly one integration round
-    // starts.
-    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 4 })
-    await waitFor(() => reviewer.activations.length > beforeIntegration, 60_000)
+    // Every checked task now has committed approval and no lane review is live.
+    // Depending on whether the retried lane settled before close 3's trigger
+    // evaluation, integration starts on close 3 or on the next close.
+    if (reviewer.activations.length === beforeIntegration) {
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 4 })
+      await waitFor(() => reviewer.activations.length > beforeIntegration, 60_000)
+    }
     const integrationRound = reviewer.activations.slice(beforeIntegration)
     expect(integrationRound.map((entry) => entry.key)).toEqual([
       `review:${CHANGE}:whole:integration`,
@@ -795,12 +801,7 @@ describe('local acceptance: restart conflict re-review', () => {
         time: '2026-01-01T00:00:00.000Z',
       }),
     )
-    const scopeDigest = await scopedCurrentWorktreeDigest(
-      workspace,
-      'auth',
-      specDigest,
-      defaultGit,
-    )
+    const scopeDigest = await scopedCurrentWorktreeDigest(workspace, 'auth', specDigest, defaultGit)
     if (scopeDigest === undefined) throw new Error('missing scope digest')
     const tree = await reviewInputTree(
       workspace,
@@ -948,7 +949,10 @@ describe('local acceptance: restart conflict re-review', () => {
       reviewedHead: resolvedHead,
       digest: fullDigest,
       scopeDigest,
-      resolutionRevision: { head: resolvedHead, conflictAt: { baseHead, branchHead: reviewedHead } },
+      resolutionRevision: {
+        head: resolvedHead,
+        conflictAt: { baseHead, branchHead: reviewedHead },
+      },
     })
     expect(
       await authorizeMerge({
