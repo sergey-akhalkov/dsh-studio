@@ -126,6 +126,24 @@ type EventHub = {
   on(event: string, listener: (...args: any[]) => void): (() => boolean) | void
 }
 
+/**
+ * Resolve the root event hub for an Agent across Cordis versions. Cordis 4.1
+ * exposes the root context as `ctx.root`; 4.2+ moved it to
+ * `Symbol.for("cordis.root")` and rejects the legacy property read.
+ */
+export function eventRootOf(agent: Agent): EventHub | undefined {
+  const agentCtx = (agent as { ctx?: unknown }).ctx
+  if (typeof agentCtx !== 'object' || agentCtx === null) return undefined
+  const context = agentCtx as { [key: symbol]: unknown; root?: unknown }
+  const symbolRoot = context[Symbol.for('cordis.root')]
+  if (symbolRoot !== undefined && symbolRoot !== null) return symbolRoot as EventHub
+  try {
+    return (context.root ?? agentCtx) as EventHub
+  } catch {
+    return agentCtx as EventHub
+  }
+}
+
 const CANDIDATE_LIMIT = 256
 
 interface TurnClaim {
@@ -437,10 +455,7 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
     }
   })()
   const owner = String(rootAgent.id)
-  const agentCtx = (rootAgent as { ctx?: { root?: unknown } }).ctx
-  const eventRoot = (agentCtx?.root ?? agentCtx) as
-    | { on(event: string, listener: (...args: any[]) => void): (() => boolean) | void }
-    | undefined
+  const eventRoot = eventRootOf(rootAgent)
 
   const settleStart = (error?: unknown): void => {
     startState = error === undefined ? 'started' : 'failed'
