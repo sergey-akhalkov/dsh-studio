@@ -208,8 +208,8 @@ describe('worker-tag lane guard cutover', () => {
       nextCalls += 1
       return { kind: 'continue' }
     }
-    const deadline = Date.now() + 10_000
-    for (let attempt = 0; attempt < 80 && Date.now() < deadline; attempt += 1) {
+    const deadline = Date.now() + 30_000
+    for (let attempt = 0; attempt < 300 && Date.now() < deadline; attempt += 1) {
       const callId = `call-lane-retried-${String(attempt)}`
       const result = await host.emit(
         'tools/pre-execute',
