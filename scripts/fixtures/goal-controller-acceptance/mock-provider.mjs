@@ -71,10 +71,38 @@ class AcceptanceAdapter extends LlmAdapter {
         .find((message) => !rawText(message).trim().startsWith('<system-reminder>')) ??
       userMessages.at(-1)
     const userText = rawText(lastUser)
+    const scenario = process.env.GC_SCENARIO ?? 'basic'
     const isGoalRound = userText.includes('Goal Controller round')
+    const isBlockerEvaluator = userText.includes('GOAL_EVALUATOR:BLOCKER_CONFIRMATION')
+    const isCompletionEvaluator = userText.includes('GOAL_EVALUATOR:COMPLETION_CHECK')
+    if (isBlockerEvaluator || isCompletionEvaluator) {
+      const kind = isBlockerEvaluator ? 'blocker' : 'completion'
+      log(`EVALUATOR ${kind} scenario=${scenario}`)
+      if (isBlockerEvaluator) {
+        const ok = scenario !== 'blocker_refused'
+        for (const chunk of textResult(
+          JSON.stringify(
+            ok ? { ok: true } : { ok: false, reason: 'authorized alternatives remain available' },
+          ),
+        ))
+          yield chunk
+        return
+      }
+      if (scenario === 'assessment_refused_once' && globalThis.__assessmentRefused !== true) {
+        globalThis.__assessmentRefused = true
+        log('EVALUATOR completion refused once')
+        for (const chunk of textResult(
+          JSON.stringify({ verified: false, missing: ['assessment evidence is insufficient'] }),
+        ))
+          yield chunk
+        return
+      }
+      log('EVALUATOR completion verified=true')
+      for (const chunk of textResult(JSON.stringify({ verified: true }))) yield chunk
+      return
+    }
     const lastText = rawText(last)
     const info = isGoalRound ? parseGoalRound(userText) : undefined
-    const scenario = process.env.GC_SCENARIO ?? 'basic'
     log(
       `STREAM role=${String(lastRole)} goalRound=${String(isGoalRound)} pending=${this.pending} scenario=${scenario}` +
         (info
@@ -263,6 +291,37 @@ class AcceptanceAdapter extends LlmAdapter {
       return
     }
 
+    if (scenario === 'semantic_assessment' || scenario === 'assessment_refused_once') {
+      const workspace = process.env.GC_WORKSPACE ?? process.cwd()
+      const artifact = join(workspace, 'goal-artifact.txt')
+      if (!existsSync(artifact)) {
+        log(`WRITE_ARTIFACT round=${round} objective=${objective}`)
+        for (const chunk of toolCall(`call-${randomUUID()}`, 'write', {
+          file_path: 'goal-artifact.txt',
+          content: `verified artifact for objective: ${objective}\n`,
+        }))
+          yield chunk
+        return
+      }
+      this.pending = 'propose'
+      log(`PROPOSE_ASSESSMENT round=${round} rev=${info?.revision}`)
+      for (const chunk of toolCall(`call-${randomUUID()}`, 'goal_controller_propose_completion', {
+        goal_id: info?.goalId,
+        revision: info?.revision,
+        evidence: [
+          {
+            criterion: objective,
+            evidence: 'independent assessment is required for this non-mechanical criterion',
+            kind: 'assessment',
+            current: true,
+            revision: info?.revision,
+          },
+        ],
+      }))
+        yield chunk
+      return
+    }
+
     if (scenario === 'blocked_mfa' && round === 1) {
       this.pending = 'blocked'
       const blocked = {
@@ -363,6 +422,9 @@ class AcceptanceAdapter extends LlmAdapter {
 export function apply(ctx) {
   log('APPLIED')
   ctx.llm.registerAdapter(['spike'], new AcceptanceAdapter())
+  ctx.on('agent/error', ({ agent, error }) => {
+    log(`AGENT_ERROR id=${String(agent?.id)} detail=${String(error?.stack ?? error).slice(0, 800)}`)
+  })
   ctx.on('session/event', (_session, event) => {
     if (event.type === 'user/message' && event.data.source?.kind === 'goal') {
       log(
@@ -371,7 +433,7 @@ export function apply(ctx) {
     } else if (event.type === 'turn/end') {
       const reason = event.data.reason
       log(
-        `TURN_END ${String(reason?.kind)}${reason?.reason?.kind ? `:${String(reason.reason.kind)}` : ''}`,
+        `TURN_END ${String(reason?.kind)}${reason?.reason?.kind ? `:${String(reason.reason.kind)}` : ''} detail=${JSON.stringify(reason?.error ?? reason?.reason ?? {}).slice(0, 400)}`,
       )
     } else if (event.type === 'goal/change') {
       log(

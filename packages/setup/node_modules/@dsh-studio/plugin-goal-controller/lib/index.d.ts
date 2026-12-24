@@ -6,6 +6,7 @@ import type { Session, SessionEvent } from '@deepseek-ai/dsh-session';
 import type { PreToolDecision, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools';
 import z from '@deepseek-ai/schemastery';
 import { type AdmissionEvidence, type BlockerCheck, type CompletionEvidence, type ControllerEvent, type DependencyReference, type ExecutionRecord, type GoalLike, type GoalStatusProjection, type VerificationResult } from './core.js';
+import { type OwnerDependencyProbe, type ResolvedEvaluatorConfig } from './services.js';
 export * from './core.js';
 export declare const name = "@dsh-studio/plugin-goal-controller";
 export declare const inject: string[];
@@ -16,6 +17,19 @@ export interface Config {
     reconcileIntervalMs?: number;
     roundCeilingIncrement?: number;
     verificationTimeoutMs?: number;
+    mountProviders?: boolean;
+    evaluator?: {
+        provider?: string;
+        model?: string;
+        reasoningEffort?: string;
+        preset?: string;
+    };
+    ownerDependencyProbes?: ReadonlyArray<{
+        category?: string;
+        command?: string;
+        args?: readonly string[];
+        timeoutMs?: number;
+    }>;
 }
 export interface ResolvedConfig {
     readonly enabled: boolean;
@@ -24,6 +38,9 @@ export interface ResolvedConfig {
     readonly reconcileIntervalMs: number;
     readonly roundCeilingIncrement: number;
     readonly verificationTimeoutMs: number;
+    readonly mountProviders: boolean;
+    readonly evaluator: ResolvedEvaluatorConfig;
+    readonly ownerDependencyProbes: readonly OwnerDependencyProbe[];
 }
 export declare const DEFAULT_CONFIG: ResolvedConfig;
 export declare const Config: z<Config>;

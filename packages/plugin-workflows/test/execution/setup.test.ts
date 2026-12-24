@@ -67,8 +67,8 @@ const EXPECTED_WORKFLOWS_CONFIG = {
 
 const EXPECTED_GOAL_CONTINUITY_CONFIG = {
   enabled: true,
-  // The previous verified stack remains active while the controller row is disabled.
-  supervise: true,
+  // The controller owns execution; continuity stays mounted only for its checkpoint.
+  supervise: false,
   resumeAfterRestart: 'unattended',
   resumeAfterUserStop: 'never',
   autoGoal: 'substantial',
@@ -146,8 +146,14 @@ describe('continuous execution setup defaults', () => {
   it('preserves every unrelated Workflows, reviewer, checkpoint and continuity setting', () => {
     expect(row('dsh-studio-workflows')).toEqual(EXPECTED_WORKFLOWS_CONFIG)
     expect(row('dsh-studio-goal-continuity')).toEqual(EXPECTED_GOAL_CONTINUITY_CONFIG)
-    expect(defaults.find((entry) => entry.id === 'dsh-studio-goal-controller')?.disabled).toBe(true)
-    expect(defaults.find((entry) => entry.id === 'goal-round-driver')).toBeUndefined()
+    expect(row('dsh-studio-goal-controller')).toMatchObject({
+      enabled: true,
+      verificationTimeoutMs: 60000,
+      mountProviders: true,
+      evaluator: { provider: 'spawn', preset: 'goal-evaluator' },
+      ownerDependencyProbes: [],
+    })
+    expect(defaults.find((entry) => entry.id === 'goal-round-driver')?.disabled).toBe(true)
     // The setup adds no shared child-pool override; the existing runtime and Team policy stay as shipped.
     expect(row('agent-team')).toEqual({ defaultEnabled: true, maxTasks: 256 })
   })

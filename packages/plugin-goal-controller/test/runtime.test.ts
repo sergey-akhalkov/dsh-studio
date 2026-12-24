@@ -1906,6 +1906,22 @@ describe('goal-controller helpers', () => {
     expect(() => resolveConfig({ enabled: true, reconcileIntervalMs: -1 })).toThrow(
       /reconcileIntervalMs/u,
     )
+    expect(
+      resolveConfig({
+        mountProviders: false,
+        evaluator: { provider: 'spawn', preset: 'goal-evaluator', model: 'deepseek-flash' },
+        ownerDependencyProbes: [{ category: 'mfa', command: 'probe', args: ['--check'] }],
+      }).mountProviders,
+    ).toBe(false)
+    expect(() => resolveConfig({ evaluator: { unknown: true } as never })).toThrow(/evaluator/u)
+    expect(() =>
+      resolveConfig({
+        ownerDependencyProbes: [{ category: 'unknown', command: 'probe' }] as never,
+      }),
+    ).toThrow(/category/u)
+    expect(() => resolveConfig({ ownerDependencyProbes: [{ command: 'probe' }] as never })).toThrow(
+      /category/u,
+    )
   })
 
   it('exposes progress and attempt inspection helpers', () => {

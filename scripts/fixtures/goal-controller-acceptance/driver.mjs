@@ -32,82 +32,84 @@ function roundsEnv(name) {
 
 export function apply(ctx) {
   const workspace = process.env.GC_WORKSPACE
-  ctx.provide('goalControllerBlockerVerifier', {
-    verify: async (input) => {
-      const proposal = input?.proposal ?? {}
-      const ok =
-        proposal.category === 'mfa' &&
-        typeof proposal.action === 'string' &&
-        proposal.action.includes('MFA') &&
-        typeof proposal.ownerOnlyReason === 'string' &&
-        proposal.ownerOnlyReason.length >= 12 &&
-        Array.isArray(proposal.alternativesChecked) &&
-        proposal.alternativesChecked.length > 0 &&
-        Array.isArray(proposal.dependentWork) &&
-        proposal.dependentWork.length > 0 &&
-        Array.isArray(proposal.evidence) &&
-        proposal.evidence.length > 0 &&
-        proposal.independentWorkRemaining === false
-      return ok
-        ? { ok: true }
-        : { ok: false, reason: 'the proposal does not prove an owner-only dependency' }
-    },
-  })
-  ctx.provide('goalControllerBlockerResolver', {
-    resolve: async () => {
-      if (workspace === undefined) return 'unresolved'
-      const marker = join(workspace, '.local-owner-mfa-approval.json')
-      if (!existsSync(marker)) return 'unresolved'
-      try {
-        const approval = JSON.parse(readFileSync(marker, 'utf8'))
-        return approval?.approvedBy === 'local-owner' ? 'resolved' : 'unresolved'
-      } catch {
-        return 'unresolved'
-      }
-    },
-  })
   const verifier = process.env.GC_VERIFIER
   let verifierCalled = false
-  if (verifier === 'outage_then_ok') {
-    let calls = 0
-    ctx.provide('goalControllerVerifier', {
-      get called() {
-        return verifierCalled
-      },
+  if (process.env.GC_TEST_PROVIDERS === '1') {
+    ctx.provide('goalControllerBlockerVerifier', {
       verify: async (input) => {
-        if (!Array.isArray(input.evidence) || input.evidence.length === 0) {
-          log('VERIFIER_MISSING_EVIDENCE')
-          return { verified: false, missing: [...input.criteria] }
-        }
-        calls += 1
-        log(`VERIFIER_CALL ${calls}`)
-        if (calls === 1) {
-          return {
-            verified: false,
-            unavailable: true,
-            missing: ['simulated verifier quota outage'],
-          }
-        }
-        if (calls === 2) {
-          return {
-            verified: false,
-            malformed: true,
-            missing: ['simulated malformed verifier output'],
-          }
-        }
-        return { verified: true }
+        const proposal = input?.proposal ?? {}
+        const ok =
+          proposal.category === 'mfa' &&
+          typeof proposal.action === 'string' &&
+          proposal.action.includes('MFA') &&
+          typeof proposal.ownerOnlyReason === 'string' &&
+          proposal.ownerOnlyReason.length >= 12 &&
+          Array.isArray(proposal.alternativesChecked) &&
+          proposal.alternativesChecked.length > 0 &&
+          Array.isArray(proposal.dependentWork) &&
+          proposal.dependentWork.length > 0 &&
+          Array.isArray(proposal.evidence) &&
+          proposal.evidence.length > 0 &&
+          proposal.independentWorkRemaining === false
+        return ok
+          ? { ok: true }
+          : { ok: false, reason: 'the proposal does not prove an owner-only dependency' }
       },
     })
-  } else if (verifier === 'slow') {
-    let calls = 0
-    ctx.provide('goalControllerVerifier', {
-      verify: () => {
-        calls += 1
-        verifierCalled = true
-        log(`VERIFIER_CALL ${calls} slow`)
-        return new Promise(() => undefined)
+    ctx.provide('goalControllerBlockerResolver', {
+      resolve: async () => {
+        if (workspace === undefined) return 'unresolved'
+        const marker = join(workspace, '.local-owner-mfa-approval.json')
+        if (!existsSync(marker)) return 'unresolved'
+        try {
+          const approval = JSON.parse(readFileSync(marker, 'utf8'))
+          return approval?.approvedBy === 'local-owner' ? 'resolved' : 'unresolved'
+        } catch {
+          return 'unresolved'
+        }
       },
     })
+    if (verifier === 'outage_then_ok') {
+      let calls = 0
+      ctx.provide('goalControllerVerifier', {
+        get called() {
+          return verifierCalled
+        },
+        verify: async (input) => {
+          if (!Array.isArray(input.evidence) || input.evidence.length === 0) {
+            log('VERIFIER_MISSING_EVIDENCE')
+            return { verified: false, missing: [...input.criteria] }
+          }
+          calls += 1
+          log(`VERIFIER_CALL ${calls}`)
+          if (calls === 1) {
+            return {
+              verified: false,
+              unavailable: true,
+              missing: ['simulated verifier quota outage'],
+            }
+          }
+          if (calls === 2) {
+            return {
+              verified: false,
+              malformed: true,
+              missing: ['simulated malformed verifier output'],
+            }
+          }
+          return { verified: true }
+        },
+      })
+    } else if (verifier === 'slow') {
+      let calls = 0
+      ctx.provide('goalControllerVerifier', {
+        verify: () => {
+          calls += 1
+          verifierCalled = true
+          log(`VERIFIER_CALL ${calls} slow`)
+          return new Promise(() => undefined)
+        },
+      })
+    }
   }
 
   setTimeout(() => {
@@ -315,9 +317,9 @@ export function apply(ctx) {
         lastRetryAction = ''
       }
       if (
-        process.env.GC_GOAL_STATUS === '1' &&
+        (process.env.GC_GOAL_STATUS === '1' || process.env.GC_GOAL_STATUS === 'waiting') &&
         !statusProbeSent &&
-        record?.state === 'RETRY_WAIT'
+        (record?.state === 'RETRY_WAIT' || record?.state === 'WAITING_USER')
       ) {
         statusProbeSent = true
         const commands = ctx.get('commands')
@@ -402,11 +404,13 @@ export function apply(ctx) {
           return
         }
         log(`LOCAL_OWNER_MFA_APPROVED nonce=${nonce}`)
-        await gc.notify(agent.id, {
-          kind: 'dependency-cleared',
-          blockerResolved: true,
-          evidence: [`local owner approved the MFA prompt (${nonce})`],
-        })
+        if (process.env.GC_NO_DEPENDENCY_NOTIFY !== '1') {
+          await gc.notify(agent.id, {
+            kind: 'dependency-cleared',
+            blockerResolved: true,
+            evidence: [`local owner approved the MFA prompt (${nonce})`],
+          })
+        }
       }
 
       if (
@@ -444,7 +448,7 @@ export function apply(ctx) {
       }
       const done =
         (exitOn === 'completed' && goal?.phase === 'complete') ||
-        (exitOn === 'blocked' && goal?.phase === 'blocked') ||
+        (exitOn === 'blocked' && goal?.phase === 'blocked' && record?.state === 'WAITING_USER') ||
         (exitOn === 'paused' && goal?.phase === 'paused' && record?.state === 'PAUSED') ||
         (exitOn === 'retry' && record?.state === 'RETRY_WAIT') ||
         (exitOn === 'rounds' &&

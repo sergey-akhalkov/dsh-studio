@@ -10,6 +10,8 @@ import type { PreToolDecision, ToolExecution, ToolExecutionResult } from '@deeps
 import z from '@deepseek-ai/schemastery'
 import {
   type AdmissionEvidence,
+  BLOCKER_CATEGORIES,
+  type BlockerCategory,
   type BlockerCheck,
   buildRoundContext,
   type CompletionEvidence,
@@ -35,6 +37,11 @@ import {
   validateBlockerProposal,
   validatePersistedRecord,
 } from './core.js'
+import {
+  createGoalEvaluatorServices,
+  type OwnerDependencyProbe,
+  type ResolvedEvaluatorConfig,
+} from './services.js'
 
 export * from './core.js'
 
@@ -48,6 +55,19 @@ export interface Config {
   reconcileIntervalMs?: number
   roundCeilingIncrement?: number
   verificationTimeoutMs?: number
+  mountProviders?: boolean
+  evaluator?: {
+    provider?: string
+    model?: string
+    reasoningEffort?: string
+    preset?: string
+  }
+  ownerDependencyProbes?: ReadonlyArray<{
+    category?: string
+    command?: string
+    args?: readonly string[]
+    timeoutMs?: number
+  }>
 }
 
 export interface ResolvedConfig {
@@ -57,6 +77,9 @@ export interface ResolvedConfig {
   readonly reconcileIntervalMs: number
   readonly roundCeilingIncrement: number
   readonly verificationTimeoutMs: number
+  readonly mountProviders: boolean
+  readonly evaluator: ResolvedEvaluatorConfig
+  readonly ownerDependencyProbes: readonly OwnerDependencyProbe[]
 }
 
 export const DEFAULT_CONFIG: ResolvedConfig = Object.freeze({
@@ -66,6 +89,9 @@ export const DEFAULT_CONFIG: ResolvedConfig = Object.freeze({
   reconcileIntervalMs: 30000,
   roundCeilingIncrement: 1000,
   verificationTimeoutMs: 60000,
+  mountProviders: true,
+  evaluator: Object.freeze({ provider: 'spawn', preset: 'goal-evaluator' }),
+  ownerDependencyProbes: Object.freeze([]),
 })
 
 export const Config: z<Config> = z.object({
@@ -75,6 +101,9 @@ export const Config: z<Config> = z.object({
   reconcileIntervalMs: z.number().default(DEFAULT_CONFIG.reconcileIntervalMs),
   roundCeilingIncrement: z.number().default(DEFAULT_CONFIG.roundCeilingIncrement),
   verificationTimeoutMs: z.number().default(DEFAULT_CONFIG.verificationTimeoutMs),
+  mountProviders: z.boolean().default(DEFAULT_CONFIG.mountProviders),
+  evaluator: z.any(),
+  ownerDependencyProbes: z.any(),
 })
 
 function positiveInteger(value: unknown, field: string): number {
@@ -82,6 +111,81 @@ function positiveInteger(value: unknown, field: string): number {
     throw new TypeError(`${field} must be a positive safe integer`)
   }
   return value
+}
+
+function resolveEvaluator(raw: unknown): ResolvedEvaluatorConfig {
+  if (raw === undefined) return DEFAULT_CONFIG.evaluator
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new TypeError('evaluator must be an object')
+  }
+  const input = raw as Record<string, unknown>
+  const allowed = ['provider', 'model', 'reasoningEffort', 'preset']
+  for (const key of Object.keys(input)) {
+    if (!allowed.includes(key)) throw new TypeError(`evaluator: unknown config field "${key}"`)
+  }
+  const text = (field: 'provider' | 'model' | 'reasoningEffort' | 'preset'): string | undefined => {
+    const value = input[field]
+    if (value === undefined) return undefined
+    if (typeof value !== 'string' || value.trim() === '') {
+      throw new TypeError(`evaluator.${field} must be a non-empty string`)
+    }
+    return value.trim()
+  }
+  const provider = text('provider') ?? DEFAULT_CONFIG.evaluator.provider
+  const preset = text('preset') ?? DEFAULT_CONFIG.evaluator.preset
+  const model = text('model')
+  const reasoningEffort = text('reasoningEffort')
+  return Object.freeze({
+    provider,
+    preset,
+    ...(model === undefined ? {} : { model }),
+    ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+  })
+}
+
+function resolveProbes(raw: unknown): readonly OwnerDependencyProbe[] {
+  if (raw === undefined) return DEFAULT_CONFIG.ownerDependencyProbes
+  if (!Array.isArray(raw)) throw new TypeError('ownerDependencyProbes must be an array')
+  return Object.freeze(
+    raw.map((entry, index) => {
+      if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+        throw new TypeError(`ownerDependencyProbes[${index}] must be an object`)
+      }
+      const input = entry as Record<string, unknown>
+      for (const key of Object.keys(input)) {
+        if (!['category', 'command', 'args', 'timeoutMs'].includes(key)) {
+          throw new TypeError(`ownerDependencyProbes[${index}]: unknown field "${key}"`)
+        }
+      }
+      if (
+        typeof input.category !== 'string' ||
+        !(BLOCKER_CATEGORIES as readonly string[]).includes(input.category)
+      ) {
+        throw new TypeError(
+          `ownerDependencyProbes[${index}].category must be one of ${BLOCKER_CATEGORIES.join(', ')}`,
+        )
+      }
+      if (typeof input.command !== 'string' || input.command.trim() === '') {
+        throw new TypeError(`ownerDependencyProbes[${index}].command must be a non-empty string`)
+      }
+      if (
+        input.args !== undefined &&
+        (!Array.isArray(input.args) || !input.args.every((arg) => typeof arg === 'string'))
+      ) {
+        throw new TypeError(`ownerDependencyProbes[${index}].args must be a string array`)
+      }
+      const timeoutMs =
+        input.timeoutMs === undefined
+          ? undefined
+          : positiveInteger(input.timeoutMs, `ownerDependencyProbes[${index}].timeoutMs`)
+      return Object.freeze({
+        category: input.category as BlockerCategory,
+        command: input.command.trim(),
+        ...(input.args === undefined ? {} : { args: Object.freeze([...(input.args as string[])]) }),
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      })
+    }),
+  )
 }
 
 export function resolveConfig(config?: Config): ResolvedConfig {
@@ -106,6 +210,9 @@ export function resolveConfig(config?: Config): ResolvedConfig {
       config?.verificationTimeoutMs ?? DEFAULT_CONFIG.verificationTimeoutMs,
       'verificationTimeoutMs',
     ),
+    mountProviders: config?.mountProviders ?? DEFAULT_CONFIG.mountProviders,
+    evaluator: resolveEvaluator(config?.evaluator),
+    ownerDependencyProbes: resolveProbes(config?.ownerDependencyProbes),
   })
 }
 
@@ -3002,9 +3109,111 @@ function hostFromContext(ctx: Context): RuntimeHost {
   }
 }
 
+/**
+ * Decorate the existing `/goal` result with controller execution state.
+ * The command stays owned by the native command-goal plugin; only its
+ * rendered success text gains read-only projection lines.
+ *
+ * shortcut: wraps the public command service's execute method until DSH
+ * exposes a native command-status extension; upgrade when that hook exists.
+ */
+function installGoalStatusExtension(ctx: Context, runtime: GoalControllerRuntime): void {
+  const injectable = ctx as unknown as {
+    inject?: (deps: string[], callback: (scope: Context) => void) => void
+  }
+  const install = (scope: Context): void => {
+    const commands = scope.get('commands') as
+      | {
+          execute?: (
+            agent: Agent,
+            line: string,
+            attachments: readonly unknown[],
+            signal: AbortSignal,
+          ) => Promise<
+            | {
+                readonly commandId: string
+                readonly result: {
+                  readonly kind: 'success' | 'error'
+                  readonly text?: string
+                  readonly sourceEventSeq?: unknown
+                }
+              }
+            | undefined
+          >
+        }
+      | undefined
+    if (commands === undefined || typeof commands.execute !== 'function') return
+    const original = commands.execute
+    const wrapped = async function (
+      this: unknown,
+      agent: Agent,
+      line: string,
+      attachments: readonly unknown[],
+      signal: AbortSignal,
+    ) {
+      const execution = await original.call(this, agent, line, attachments, signal)
+      if (execution === undefined || execution.result.kind !== 'success') return execution
+      if (typeof line !== 'string' || !/^\/goal(?:\s|$)/u.test(line)) return execution
+      const text = execution.result.text
+      if (
+        typeof text !== 'string' ||
+        !/^Goal(?: created| updated| paused| resumed)?\nStatus: /u.test(text)
+      ) {
+        return execution
+      }
+      const status = runtime.status(agent.id)
+      if (status.state === 'absent') return execution
+      const lines = [`Execution: ${status.state}`]
+      if (status.state === 'RETRY_WAIT' && status.nextDueAt !== undefined) {
+        lines.push(`Next automatic attempt: ${new Date(status.nextDueAt).toISOString()}`)
+      }
+      if (status.state === 'READY' && status.nextDueAt !== undefined) {
+        lines.push(`Attempt due: ${new Date(status.nextDueAt).toISOString()}`)
+      }
+      if (status.requiredOwnerAction !== undefined) {
+        lines.push(`Required owner action: ${status.requiredOwnerAction}`)
+      }
+      return {
+        ...execution,
+        result: { ...execution.result, text: `${text}\n${lines.join('\n')}` },
+      }
+    }
+    commands.execute = wrapped
+    scope.effect(() => () => {
+      if (commands.execute === wrapped) commands.execute = original
+    })
+  }
+  if (typeof injectable.inject === 'function') injectable.inject(['commands'], install)
+  else install(ctx)
+}
+
 export function apply(ctx: Context, config?: Config): void {
   const resolved = resolveConfig(config)
   if (!resolved.enabled) return
+  const evaluatorServices = createGoalEvaluatorServices({
+    policy: resolved.evaluator,
+    timeoutMs: resolved.verificationTimeoutMs,
+    probes: resolved.ownerDependencyProbes,
+    getAgent: (sessionId) => (ctx.agents as unknown as AgentsLike).get(sessionId),
+    getSubagents: () => ctx.get('subagents'),
+    mechanicalVerify: verifyMechanicalEvidence,
+    workspaceOf: (agent) => {
+      const cwd = (agent as { session?: { header?: { cwd?: unknown } } })?.session?.header?.cwd
+      return typeof cwd === 'string' && cwd.length > 0 ? cwd : undefined
+    },
+  })
+  if (resolved.mountProviders) {
+    const provideIfAbsent = (serviceName: string, value: unknown): void => {
+      try {
+        if (ctx.get(serviceName) === undefined) ctx.provide(serviceName, value)
+      } catch {
+        // A mounted provider owns the service; keep this instance contained.
+      }
+    }
+    provideIfAbsent('goalControllerVerifier', evaluatorServices.verifier)
+    provideIfAbsent('goalControllerBlockerVerifier', evaluatorServices.blockerVerifier)
+    provideIfAbsent('goalControllerBlockerResolver', evaluatorServices.blockerResolver)
+  }
   const runtime = new GoalControllerRuntime(hostFromContext(ctx), config, {
     storeFactory: () => {
       const facility = ctx.get('storageDomain') as unknown as DomainFacilityLike | undefined
@@ -3078,6 +3287,7 @@ export function apply(ctx: Context, config?: Config): void {
     // A duplicate provider is contained: the existing instance owns the service.
   }
   installCompletionTool(ctx, runtime)
+  installGoalStatusExtension(ctx, runtime)
 
   ctx.on('agent/created', async ({ agent }) => {
     await runtime.attach(agent)
