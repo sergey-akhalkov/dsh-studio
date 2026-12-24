@@ -85,6 +85,7 @@ describe('conflict identity in integration coverage', () => {
         change: 'auth',
         phase: 'integration',
         scope: 'whole',
+        workspace: root,
         digest,
         verdict: 'PASS',
         findings: [],

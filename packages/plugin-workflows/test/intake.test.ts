@@ -1555,6 +1555,7 @@ describe('integration review conflict coverage', () => {
         change: 'auth',
         phase: 'integration',
         scope: 'whole',
+        workspace,
         digest,
         verdict: 'PASS',
         findings: [],
