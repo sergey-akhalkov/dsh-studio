@@ -43,9 +43,18 @@ async function loadPlugin(): Promise<PluginModule> {
 
 describe('answer-page provenance', () => {
   it('pins the upstream release at a 40-hex commit', () => {
+    const inventory = readFileSync(
+      new URL('../../plugin-dependencies/dependencies.yml', import.meta.url),
+      'utf8',
+    )
+    const start = inventory.indexOf('  - id: answer-page-assets\n')
+    const end = inventory.indexOf('\n  - id: ', start + 1)
+    const block = inventory.slice(start, end === -1 ? undefined : end)
+    const pin = /^ {4}pinned: (.+)$/mu.exec(block)?.[1]
+    expect(pin).toBeDefined()
     expect(lock.upstream.repository).toBe('https://github.com/QingYunA/answer-me-with-html')
-    expect(lock.upstream.version).toBe('0.5.10')
-    expect(lock.upstream.tag).toBe('v0.5.10')
+    expect(lock.upstream.version).toBe(pin)
+    expect(lock.upstream.tag).toBe(`v${String(pin)}`)
     expect(lock.upstream.commit).toMatch(/^[0-9a-f]{40}$/)
     expect(lock.skill.name).toBe('answer-me-with-html')
   })

@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
@@ -588,6 +588,36 @@ describe('public draft, recurrence comment, and commercial disclosure boundary',
       })
       expect(result.ok, label).toBe(false)
     }
+    for (const mode of ['estimated', 'billed'] as const) {
+      for (const body of [
+        'Input fee: 2.50 dollars per 1M tokens.',
+        'Input fee: 2.50 per 1M tokens.',
+        'Input fee: 2.50 euros per million tokens.',
+        'Input fee: 2.50 pounds per 1K tokens.',
+        'Input fee: 2.50 USD per 1M tokens.',
+      ]) {
+        const result = checkTokenomicsDisclosure({
+          title: '[Tokenomics][Optimize] Workflows - avoid repeated reads',
+          body,
+          mode,
+        })
+        expect(result.ok, `${mode}: ${body}`).toBe(false)
+      }
+    }
+    expect(
+      checkTokenomicsDisclosure({
+        title: '[Tokenomics][Optimize] Workflows - avoid repeated reads',
+        body: `${SAFE_BODY}\nRelative saving 20%; native use 1000000 uncached input tokens/day.`,
+        mode: 'estimated',
+      }),
+    ).toEqual({ ok: true })
+    expect(
+      checkTokenomicsDisclosure({
+        title: '[Tokenomics][Optimize] Workflows - avoid repeated context transmission',
+        body: frozenTokenomicsIntent({ mode: 'estimated' }).body,
+        mode: 'estimated',
+      }),
+    ).toEqual({ ok: true })
     const reconstructible = checkTokenomicsDisclosure({
       title: '[Tokenomics][Optimize] Workflows - avoid repeated reads',
       body: 'Resource 1000 tokens/day and 20% relative reduction.',
@@ -1205,6 +1235,398 @@ describe('publisher wiring security regressions', () => {
     expect((await readTokenomicsWindowRecords(root))[0]?.state).toBe('pending')
   })
 
+  it('withholds estimated-mode currency names and abbreviated rate units before any GitHub call', async () => {
+    const reproducedBody = frozenTokenomicsIntent({ mode: 'estimated' }).body.replace(
+      'Synthetic rationale.',
+      'Input fee: 2.50 dollars per 1M tokens.',
+    )
+    const directRoot = await tempRoot()
+    const directIntent = await freezePending(
+      directRoot,
+      frozenTokenomicsIntent({ mode: 'estimated', body: reproducedBody, runId: 'run-1' }),
+    )
+    const directRefusal = await tokenomicsPublishGuard({
+      root: directRoot,
+      config: TOKENOMICS_CONFIG,
+      jobId: 'tokenomics',
+      title: directIntent.title,
+      body: reproducedBody,
+      labels: ['tokenomics'],
+      occurrence: directIntent.occurrence,
+      runId: directIntent.runId,
+      callerSessionId: 'session-1',
+      now: T + 60_000,
+    })
+    expect(directRefusal).toMatch(/disclosure check rejected|withheld/u)
+    expect((await readTokenomicsWindowRecords(directRoot))[0]).toMatchObject({
+      state: 'withheld',
+      outcome: 'withheld',
+    })
+    const wiringRoot = await tempRoot()
+    const intent = await freezePending(
+      wiringRoot,
+      frozenTokenomicsIntent({ mode: 'estimated', body: reproducedBody, runId: 'run-1' }),
+    )
+    const wiring = guardedPublishTool(wiringRoot, { now: () => T + 60_000 })
+    await expect(
+      wiring.tool.execute(
+        {
+          job: 'tokenomics',
+          title: intent.title,
+          body: intent.body,
+          labels: ['tokenomics'],
+          occurrence: intent.occurrence,
+          runId: intent.runId,
+        },
+        sessionExec('session-1'),
+      ),
+    ).rejects.toThrow(/disclosure check rejected|withheld/u)
+    expect(wiring.ghCalls()).toBe(0)
+    expect(wiring.tokenCalls()).toBe(0)
+    expect((await readTokenomicsWindowRecords(wiringRoot))[0]).toMatchObject({
+      state: 'withheld',
+      outcome: 'withheld',
+    })
+  })
+
+  it('wires structured disclosure inputs and machine-local tariff values into the guard', async () => {
+    const tariffRoot = await tempRoot()
+    await mkdir(join(tariffRoot, '.dsh'), { recursive: true })
+    await writeFile(
+      join(tariffRoot, '.dsh', 'tokenomics.json'),
+      JSON.stringify({
+        tariffs: [
+          {
+            provider: 'synthetic-provider',
+            model: 'synthetic-model',
+            billingMode: 'metered',
+            currency: 'SYN',
+            effectiveFrom: '2026-01-01T00:00:00Z',
+            inputPerMillion: 2,
+          },
+        ],
+      }),
+    )
+    const tariffIntent = await freezePending(
+      tariffRoot,
+      frozenTokenomicsIntent({
+        mode: 'estimated',
+        body: 'The route synthetic-provider is disclosed here.',
+        runId: 'run-1',
+      }),
+    )
+    const tariffRefusal = await tokenomicsPublishGuard({
+      root: tariffRoot,
+      config: TOKENOMICS_CONFIG,
+      jobId: 'tokenomics',
+      title: tariffIntent.title,
+      body: tariffIntent.body,
+      labels: ['tokenomics'],
+      occurrence: tariffIntent.occurrence,
+      runId: tariffIntent.runId,
+      callerSessionId: 'session-1',
+      now: T + 60_000,
+    })
+    expect(tariffRefusal).toMatch(/private-value|disclosure check rejected|withheld/u)
+    expect((await readTokenomicsWindowRecords(tariffRoot))[0]).toMatchObject({
+      state: 'withheld',
+      outcome: 'withheld',
+    })
+    const structuredRoot = await tempRoot()
+    const structuredBody = 'Resource 1000 tokens/day and 20% relative reduction.'
+    const structuredIntent = await freezePending(
+      structuredRoot,
+      frozenTokenomicsIntent({ mode: 'estimated', body: structuredBody, runId: 'run-1' }),
+    )
+    const structuredRefusal = await tokenomicsPublishGuard({
+      root: structuredRoot,
+      config: TOKENOMICS_CONFIG,
+      jobId: 'tokenomics',
+      title: structuredIntent.title,
+      body: structuredBody,
+      labels: ['tokenomics'],
+      occurrence: structuredIntent.occurrence,
+      runId: structuredIntent.runId,
+      callerSessionId: 'session-1',
+      now: T + 60_000,
+      substitutedRates: [2],
+      resourceQuantities: [1000],
+    })
+    expect(structuredRefusal).toMatch(/reconstructible-disclosure|disclosure check rejected/u)
+    expect((await readTokenomicsWindowRecords(structuredRoot))[0]).toMatchObject({
+      state: 'withheld',
+      outcome: 'withheld',
+    })
+  })
+
+  it('allows safe create, comment, and reopen drafts when a quota tariff unit is an ordinary template word', async () => {
+    const draftInput = {
+      type: 'optimization' as const,
+      mode: 'resource' as const,
+      unit: 'tokens/day',
+      component: 'Workflows',
+      mechanism: 'avoid repeated context transmission',
+      impact: {
+        supportedSaving: '1200 tokens/day',
+        affectedResults: 5,
+        rank: 1,
+        totalRanked: 3,
+        evidenceQuality: 'measured',
+        causeConfidence: 'controlled',
+      },
+      selection: {
+        rationale: 'Highest conservative resource saving inside the comparable population.',
+        candidates: [
+          { label: 'Candidate A', summary: 'repeated context', impact: '1200 tokens/day' },
+        ],
+      },
+      evidence: {
+        window: {
+          from: '2026-12-07T04:00:00Z',
+          to: '2026-12-14T04:00:00Z',
+          label: 'recent' as const,
+        },
+        occurrences: 5,
+        independentSamples: 3,
+        coverage: '100% of applicable component usage',
+        baseline: 'controlled removal',
+        baselineProvenance: 'controlled',
+        calculationMethod: 'observed resource minus controlled baseline per current execution',
+        publicSafeValues: '1200 tokens/day',
+      },
+      cause: 'Repeated unchanged context was transmitted in observed executions.',
+      direction: 'Reuse the verified unchanged context for the next comparable execution.',
+      acceptance: ['resource usage per verified result falls over 7 comparable days'],
+      guardrails: ['verified completion preserved', 'active time p50 and p90 do not worsen'],
+      related: { issues: [9], activeChanges: ['related-change'] },
+    }
+    const quotaTariff = async (root: string): Promise<void> => {
+      await mkdir(join(root, '.dsh'), { recursive: true })
+      await writeFile(
+        join(root, '.dsh', 'tokenomics.json'),
+        JSON.stringify({
+          tariffs: [
+            {
+              provider: 'synthetic-provider',
+              model: 'synthetic-model',
+              billingMode: 'quota',
+              quotaUnit: 'requests',
+              effectiveFrom: '2026-01-01T00:00:00Z',
+            },
+          ],
+        }),
+      )
+    }
+    for (const type of ['optimization', 'measurement-gap'] as const) {
+      const draft = buildPublicDraft(
+        type === 'optimization'
+          ? { ...draftInput, type }
+          : {
+              ...draftInput,
+              type,
+              unit: 'tokens',
+              mechanism: 'attribute unlinked child work',
+              missingMeasurement: 'originating task ownership for unlinked child sessions',
+              impact: {
+                observedExposure: '5000 tokens',
+                affectedResults: 4,
+                evidenceQuality: 'observed',
+                causeConfidence: 'unknown',
+              },
+              evidence: { ...draftInput.evidence, observedExposure: '5000 tokens' },
+            },
+      )
+      const recurrence = buildRecurrenceComment({
+        type,
+        metrics: [
+          {
+            label: 'Spend',
+            previous: '4000 tokens',
+            current: '5000 tokens',
+            delta: '+1000 tokens',
+          },
+        ],
+        affectedResults: { previous: 3, current: 4, delta: 1 },
+        coverageDelta: 'coverage fell from 90% to 85%',
+      })
+      for (const [intent, body] of [
+        ['create', draft.body],
+        ['comment', recurrence],
+        ['reopen', recurrence],
+      ] as const) {
+        const root = await tempRoot()
+        await quotaTariff(root)
+        const frozen = await freezePending(
+          root,
+          frozenTokenomicsIntent({
+            type,
+            title: draft.title,
+            mode: 'resource',
+            body,
+            intent,
+            runId: 'run-1',
+          }),
+        )
+        expect(
+          await tokenomicsPublishGuard({
+            root,
+            config: TOKENOMICS_CONFIG,
+            jobId: 'tokenomics',
+            title: frozen.title,
+            body: frozen.body,
+            labels: ['tokenomics'],
+            occurrence: frozen.occurrence,
+            runId: frozen.runId,
+            callerSessionId: 'session-1',
+            now: T + 60_000,
+          }),
+          `${type} ${intent}`,
+        ).toBeUndefined()
+        expect((await readTokenomicsWindowRecords(root))[0]?.state).toBe('pending')
+      }
+    }
+    // The same tariff unit remains private when it appears in user-authored content.
+    const root = await tempRoot()
+    await quotaTariff(root)
+    const leaking = buildPublicDraft({
+      ...draftInput,
+      selection: {
+        ...draftInput.selection,
+        rationale: 'Synthetic rationale mentioning pull requests in prose.',
+      },
+    })
+    const leaked = await freezePending(
+      root,
+      frozenTokenomicsIntent({ title: leaking.title, body: leaking.body, runId: 'run-1' }),
+    )
+    expect(
+      await tokenomicsPublishGuard({
+        root,
+        config: TOKENOMICS_CONFIG,
+        jobId: 'tokenomics',
+        title: leaked.title,
+        body: leaked.body,
+        labels: ['tokenomics'],
+        occurrence: leaked.occurrence,
+        runId: leaked.runId,
+        callerSessionId: 'session-1',
+        now: T + 60_000,
+      }),
+    ).toMatch(/private-value|disclosure check rejected|withheld/u)
+    expect((await readTokenomicsWindowRecords(root))[0]).toMatchObject({
+      state: 'withheld',
+      outcome: 'withheld',
+    })
+  })
+
+  it('allows safe recurrence comments and percentile metrics in monetary modes while refusing unqualified rates', async () => {
+    for (const mode of ['estimated', 'billed'] as const) {
+      for (const type of ['optimization', 'measurement-gap'] as const) {
+        const title =
+          type === 'optimization'
+            ? '[Tokenomics][Optimize] Workflows - avoid repeated context transmission'
+            : '[Tokenomics][Measure] Observability - attribute unlinked child usage'
+        const recurrence = buildRecurrenceComment({
+          type,
+          metrics: [
+            {
+              label: 'Spend',
+              previous: '4000 tokens',
+              current: '5000 tokens',
+              delta: '+1000 tokens',
+            },
+          ],
+          affectedResults: { previous: 3, current: 4, delta: 1 },
+          coverageDelta: 'coverage fell from 90% to 85%',
+        })
+        const root = await tempRoot()
+        const intent = await freezePending(
+          root,
+          frozenTokenomicsIntent({
+            type,
+            title,
+            mode,
+            body: recurrence,
+            intent: 'comment',
+            runId: 'run-1',
+          }),
+        )
+        expect(
+          await tokenomicsPublishGuard({
+            root,
+            config: TOKENOMICS_CONFIG,
+            jobId: 'tokenomics',
+            title: intent.title,
+            body: intent.body,
+            labels: ['tokenomics'],
+            occurrence: intent.occurrence,
+            runId: intent.runId,
+            callerSessionId: 'session-1',
+            now: T + 60_000,
+          }),
+          `${mode} ${type} recurrence`,
+        ).toBeUndefined()
+        expect((await readTokenomicsWindowRecords(root))[0]?.state).toBe('pending')
+      }
+      const percentileBody = frozenTokenomicsIntent({ mode }).body.replace(
+        '- guardrails preserved',
+        '- active time p50 and p90 do not worsen',
+      )
+      const percentileRoot = await tempRoot()
+      const percentileIntent = await freezePending(
+        percentileRoot,
+        frozenTokenomicsIntent({ mode, body: percentileBody, runId: 'run-1' }),
+      )
+      expect(
+        await tokenomicsPublishGuard({
+          root: percentileRoot,
+          config: TOKENOMICS_CONFIG,
+          jobId: 'tokenomics',
+          title: percentileIntent.title,
+          body: percentileIntent.body,
+          labels: ['tokenomics'],
+          occurrence: percentileIntent.occurrence,
+          runId: percentileIntent.runId,
+          callerSessionId: 'session-1',
+          now: T + 60_000,
+        }),
+        `${mode} percentile`,
+      ).toBeUndefined()
+      expect((await readTokenomicsWindowRecords(percentileRoot))[0]?.state).toBe('pending')
+      const rateRoot = await tempRoot()
+      const rateIntent = await freezePending(
+        rateRoot,
+        frozenTokenomicsIntent({
+          mode,
+          body: frozenTokenomicsIntent({ mode }).body.replace(
+            'Synthetic rationale.',
+            'Input fee: 2.50 dollars per 1M tokens.',
+          ),
+          runId: 'run-1',
+        }),
+      )
+      expect(
+        await tokenomicsPublishGuard({
+          root: rateRoot,
+          config: TOKENOMICS_CONFIG,
+          jobId: 'tokenomics',
+          title: rateIntent.title,
+          body: rateIntent.body,
+          labels: ['tokenomics'],
+          occurrence: rateIntent.occurrence,
+          runId: rateIntent.runId,
+          callerSessionId: 'session-1',
+          now: T + 60_000,
+        }),
+        `${mode} rate`,
+      ).toMatch(/disclosure check rejected|withheld/u)
+      expect((await readTokenomicsWindowRecords(rateRoot))[0]).toMatchObject({
+        state: 'withheld',
+        outcome: 'withheld',
+      })
+    }
+  })
+
   it('allows the new owner session to replay the original frozen logical runId after an accepted create with a lost response', async () => {
     const root = await tempRoot()
     await writeIdentity(root, {
@@ -1366,5 +1788,473 @@ describe('publisher wiring security regressions', () => {
       ctx(root, { callerSessionId: 'session-b', now: T + 62_100 }),
     )
     expect(completed.ok && completed.record?.state).toBe('published')
+  })
+
+  it('withholds a subscription price written with P50 in both monetary modes while keeping scoped measured percentiles', async () => {
+    for (const mode of ['estimated', 'billed'] as const) {
+      const body = frozenTokenomicsIntent({ mode }).body.replace(
+        'Synthetic rationale.',
+        'Monthly subscription price (Botswana pula): P50.',
+      )
+      const root = await tempRoot()
+      const intent = await freezePending(
+        root,
+        frozenTokenomicsIntent({ mode, body, runId: 'run-1' }),
+      )
+      const wiring = guardedPublishTool(root, { now: () => T + 60_000 })
+      await expect(
+        wiring.tool.execute(
+          {
+            job: 'tokenomics',
+            title: intent.title,
+            body: intent.body,
+            labels: ['tokenomics'],
+            occurrence: intent.occurrence,
+            runId: intent.runId,
+          },
+          sessionExec('session-1'),
+        ),
+      ).rejects.toThrow(/disclosure check rejected|withheld/u)
+      expect(wiring.ghCalls()).toBe(0)
+      expect(wiring.tokenCalls()).toBe(0)
+      const records = await readTokenomicsWindowRecords(root)
+      expect(records[0]).toMatchObject({
+        state: 'withheld',
+        outcome: 'withheld',
+        selection: intent,
+      })
+      expect(records[0]?.rejection).toMatch(/disclosure/u)
+      for (const rejected of [
+        'Monthly subscription price (Botswana pula): P50.',
+        'Monthly subscription price (Botswana pula): p50.',
+        'active time P50 monthly subscription price.',
+      ]) {
+        expect(
+          checkTokenomicsDisclosure({ title: intent.title, body: rejected, mode }).ok,
+          rejected,
+        ).toBe(false)
+      }
+      for (const safe of [
+        '- active time p50 and p90 do not worsen',
+        '| Active time p50 | 20 minutes | 18 minutes | -2 minutes |',
+      ]) {
+        expect(checkTokenomicsDisclosure({ title: intent.title, body: safe, mode }).ok, safe).toBe(
+          true,
+        )
+      }
+    }
+  })
+})
+
+describe('follow-up verdict reconciliation and guarded recurrence publication', () => {
+  it('persists a confirmed improvement, suppresses routine recurrence, and keeps missed target and regression eligible', async () => {
+    const leader = tokenomicsCandidate({
+      id: 'leader',
+      component: 'Workflows',
+      mechanism: 'avoid repeated context transmission',
+      supportedRange: { lower: 450, upper: 500 },
+    })
+    const next = tokenomicsCandidate({
+      id: 'next',
+      component: 'Observability',
+      mechanism: 'avoid repeated child recomputation',
+      supportedRange: { lower: 300, upper: 400 },
+    })
+    const leaderTitle = canonicalTitleFor({
+      type: 'optimization',
+      component: leader.component,
+      mechanism: leader.mechanism,
+    })
+    const leaderFingerprint = tokenomicsFingerprint(leaderTitle)
+    const recurrence = buildRecurrenceComment({
+      type: 'optimization',
+      metrics: [{ label: 'Tokens/day', previous: '1400', current: '1200', delta: '-200' }],
+      affectedResults: { previous: 5, current: 5, delta: 0 },
+      coverageDelta: 'unchanged',
+    })
+    const target = {
+      candidateId: leader.id,
+      baselineCost: 100,
+      targetCost: 80,
+      unit: 'tokens',
+      mode: 'resource' as const,
+      guardrails: preservedGuardrails(),
+    }
+    const observation = {
+      comparable: true,
+      observedCost: 70,
+      samples: 3,
+      unit: 'tokens',
+      mode: 'resource' as const,
+      guardrails: preservedGuardrails(),
+    }
+    const improved = verifyTokenomicsFollowUp(target, observation)
+    const missed = verifyTokenomicsFollowUp(target, { ...observation, observedCost: 90 })
+    const regressed = verifyTokenomicsFollowUp(target, { ...observation, observedCost: 120 })
+    expect(improved).toMatchObject({ status: 'improved', stopRecurrence: true })
+    expect(missed).toMatchObject({ status: 'missed-target', stopRecurrence: false })
+    expect(regressed).toMatchObject({ status: 'regressed', stopRecurrence: false })
+
+    // The durable window record persists the verdict for a fresh session.
+    const savedRoot = await tempRoot()
+    expect(
+      (
+        await executeTokenomicsWindow(
+          { action: 'claim', runId: 'run-1', attempt: 'attempt-1' },
+          ctx(savedRoot, { now: T + 60_000, runStart: T + 60_000 }),
+        )
+      ).ok,
+    ).toBe(true)
+    const saved = await executeTokenomicsWindow(
+      {
+        action: 'complete',
+        runId: 'run-1',
+        attempt: 'attempt-1',
+        outcome: 'quiet',
+        followUps: [
+          {
+            candidateId: leader.id,
+            type: 'optimization',
+            component: leader.component,
+            mechanism: leader.mechanism,
+            issue: 100,
+            followUp: improved,
+          },
+        ],
+      },
+      ctx(savedRoot, { now: T + 120_000 }),
+    )
+    expect(saved.ok).toBe(true)
+    const storedFollowUps = (await readTokenomicsWindowRecords(savedRoot)).flatMap(
+      (record) => record.followUps ?? [],
+    )
+    expect(storedFollowUps).toHaveLength(1)
+    expect(storedFollowUps[0]).toMatchObject({
+      component: leader.component,
+      mechanism: leader.mechanism,
+      issue: 100,
+      followUp: { status: 'improved', stopRecurrence: true },
+    })
+
+    const issueRecord = (state: 'OPEN' | 'CLOSED') => ({
+      number: 100,
+      title: leaderTitle,
+      body: `Canonical recurrence body.\n\n<!-- dsh-studio:backlog job=tokenomics fingerprint=${leaderFingerprint} -->`,
+      appAuthor: true,
+      author: 'synthetic-app[bot]',
+      state,
+      labels: ['tokenomics'],
+    })
+    const nextReconciled = {
+      candidateId: next.id,
+      identity: canonicalFindingIdentity({
+        type: 'optimization',
+        component: next.component,
+        mechanism: next.mechanism,
+      }),
+      status: 'eligible' as const,
+      action: 'create' as const,
+      coverage: 'none' as const,
+      reason: 'no existing work covers this finding',
+      references: [],
+    }
+    const ranking = rankCandidates([leader, next])
+    expect(ranking.order.map((entry) => entry.id)).toEqual(['leader', 'next'])
+    for (const state of ['OPEN', 'CLOSED'] as const) {
+      const improvedReconciled = reconcileExistingWork(leader, {
+        issues: [issueRecord(state)],
+        followUps: storedFollowUps,
+      })
+      expect(improvedReconciled).toMatchObject({
+        status: 'improved',
+        action: 'none',
+        canonicalIssue: 100,
+      })
+      expect(
+        reconcileExistingWork(leader, {
+          issues: [{ ...issueRecord(state), followUp: improved }],
+        }),
+      ).toMatchObject({ status: 'improved', action: 'none', canonicalIssue: 100 })
+      expect(
+        reconcileExistingWork(leader, {
+          issues: [issueRecord(state)],
+          privateRecords: [
+            {
+              id: 'private-follow-up',
+              component: leader.component,
+              mechanism: leader.mechanism,
+              issue: 100,
+              followUp: improved,
+            },
+          ],
+        }),
+      ).toMatchObject({ status: 'improved', action: 'none', canonicalIssue: 100 })
+      // The suppressed leader is skipped and the next candidate is selected at its actual rank.
+      expect(
+        selectNextEligible(ranking, [leader, next], [improvedReconciled, nextReconciled]),
+      ).toMatchObject({ candidate: { id: next.id }, rank: 2 })
+      expect(
+        selectNextEligible(rankCandidates([leader]), [leader], [improvedReconciled]),
+      ).toBeUndefined()
+    }
+
+    // A missed target or demonstrated regression stays eligible for its canonical recurrence.
+    for (const verdict of [missed, regressed]) {
+      for (const state of ['OPEN', 'CLOSED'] as const) {
+        const reconciled = reconcileExistingWork(leader, {
+          issues: [issueRecord(state)],
+          followUps: [
+            {
+              candidateId: leader.id,
+              type: 'optimization',
+              component: leader.component,
+              mechanism: leader.mechanism,
+              issue: 100,
+              followUp: verdict,
+            },
+          ],
+        })
+        expect(reconciled).toMatchObject({
+          status: 'full',
+          action: state === 'OPEN' ? 'comment' : 'reopen',
+          canonicalIssue: 100,
+        })
+        expect(
+          selectNextEligible(ranking, [leader, next], [reconciled, nextReconciled]),
+        ).toMatchObject({ candidate: { id: leader.id }, rank: 1 })
+
+        const root = await tempRoot()
+        await writeIdentity(root, {
+          appLogin: 'synthetic-app[bot]',
+          ownerLogin: 'owner',
+          monitorLogin: 'synthetic-app[bot]',
+        })
+        const intent = buildFrozenIntent({
+          window: { instant: T, from: T - DAY, to: T, label: 'current' },
+          mode: 'resource',
+          type: 'optimization',
+          candidateId: leader.id,
+          title: leaderTitle,
+          runId: 'run-1',
+          intent: state === 'OPEN' ? 'comment' : 'reopen',
+          body: recurrence,
+          labels: ['tokenomics'],
+        })
+        await freezePending(root, intent)
+        const githubIssue = {
+          number: 100,
+          title: leaderTitle,
+          body: issueRecord(state).body,
+          state,
+          labels: ['tokenomics'],
+          author: { login: 'synthetic-app[bot]', type: 'Bot' },
+          comments: [] as Array<{ body: string; author: { login: string; type: string } }>,
+        }
+        const wiring = guardedPublishTool(root, {
+          now: () => T + 60_000,
+          ghRun: (args) => {
+            if (args[0] === 'issue' && args[1] === 'list') {
+              const labelIndex = args.indexOf('--label')
+              const label = labelIndex === -1 ? undefined : args[labelIndex + 1]
+              const issues =
+                label === undefined || githubIssue.labels.includes(label) ? [githubIssue] : []
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify(
+                  issues.map((issue) => ({
+                    number: issue.number,
+                    title: issue.title,
+                    body: issue.body,
+                    state: issue.state,
+                    labels: issue.labels.map((name) => ({ name })),
+                    author: issue.author,
+                  })),
+                ),
+                stderr: '',
+              }
+            }
+            if (args[0] === 'issue' && args[1] === 'view') {
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify({
+                  number: githubIssue.number,
+                  title: githubIssue.title,
+                  body: githubIssue.body,
+                  state: githubIssue.state,
+                  labels: githubIssue.labels.map((name) => ({ name })),
+                  author: githubIssue.author,
+                  comments: githubIssue.comments,
+                }),
+                stderr: '',
+              }
+            }
+            if (args[0] === 'issue' && args[1] === 'comment') {
+              githubIssue.comments.push({
+                body: args[args.indexOf('--body') + 1] ?? '',
+                author: { login: 'synthetic-app[bot]', type: 'Bot' },
+              })
+              return { exitCode: 0, stdout: 'ok', stderr: '' }
+            }
+            if (args[0] === 'issue' && args[1] === 'reopen') {
+              githubIssue.state = 'OPEN'
+              return { exitCode: 0, stdout: 'ok', stderr: '' }
+            }
+            if (args[0] === 'issue' && args[1] === 'edit') {
+              return { exitCode: 0, stdout: 'ok', stderr: '' }
+            }
+            return { exitCode: 1, stdout: '', stderr: `unexpected ${args.join(' ')}` }
+          },
+        })
+        const published = await wiring.tool.execute(
+          {
+            job: 'tokenomics',
+            title: intent.title,
+            body: intent.body,
+            labels: ['tokenomics'],
+            occurrence: intent.occurrence,
+            runId: intent.runId,
+          },
+          sessionExec('session-1'),
+        )
+        expect(published).toMatchObject({
+          action: state === 'OPEN' ? 'commented' : 'reopened',
+          issue: 100,
+        })
+        expect(githubIssue.comments).toHaveLength(1)
+        expect(githubIssue.state).toBe('OPEN')
+        expect(wiring.ghCalls()).toBeGreaterThan(0)
+      }
+    }
+
+    // With no eligible candidate the improved recurrence never freezes; an attempted guarded
+    // publication for that occurrence is refused before any GitHub or token call.
+    const improvedRoot = await tempRoot()
+    await writeIdentity(improvedRoot, {
+      appLogin: 'synthetic-app[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'synthetic-app[bot]',
+    })
+    const improvedWiring = guardedPublishTool(improvedRoot, { now: () => T + 60_000 })
+    await expect(
+      improvedWiring.tool.execute(
+        {
+          job: 'tokenomics',
+          title: leaderTitle,
+          body: recurrence,
+          labels: ['tokenomics'],
+          occurrence: '20261214T040000Z',
+          runId: 'run-1',
+        },
+        sessionExec('session-1'),
+      ),
+    ).rejects.toThrow(/no frozen tokenomics publication intent/u)
+    expect(improvedWiring.ghCalls()).toBe(0)
+    expect(improvedWiring.tokenCalls()).toBe(0)
+  })
+  it('reconciles the latest confirmed follow-up verdict ahead of merged implementation flags', () => {
+    const leader = tokenomicsCandidate({
+      id: 'leader',
+      component: 'Workflows',
+      mechanism: 'avoid repeated context transmission',
+      supportedRange: { lower: 450, upper: 500 },
+    })
+    const leaderTitle = canonicalTitleFor({
+      type: 'optimization',
+      component: leader.component,
+      mechanism: leader.mechanism,
+    })
+    const closedIssue = {
+      number: 100,
+      title: leaderTitle,
+      body: `Canonical recurrence body.\n\n<!-- dsh-studio:backlog job=tokenomics fingerprint=${tokenomicsFingerprint(leaderTitle)} -->`,
+      appAuthor: true,
+      author: 'synthetic-app[bot]',
+      state: 'CLOSED' as const,
+      labels: ['tokenomics'],
+    }
+    const mergedPr = { number: 42, title: `Implement ${leaderTitle}`, merged: true }
+    const target = {
+      candidateId: leader.id,
+      baselineCost: 100,
+      targetCost: 80,
+      unit: 'tokens',
+      mode: 'resource' as const,
+      guardrails: preservedGuardrails(),
+    }
+    const observation = {
+      comparable: true,
+      observedCost: 70,
+      samples: 10,
+      unit: 'tokens',
+      mode: 'resource' as const,
+      guardrails: preservedGuardrails(),
+    }
+    const improved = verifyTokenomicsFollowUp(target, observation)
+    const missed = verifyTokenomicsFollowUp(target, { ...observation, observedCost: 90 })
+    const regressed = verifyTokenomicsFollowUp(target, { ...observation, observedCost: 120 })
+    const pending = verifyTokenomicsFollowUp(target, {
+      ...observation,
+      observedCost: 120,
+      samples: 1,
+    })
+    expect(improved).toMatchObject({ status: 'improved', stopRecurrence: true })
+    expect(regressed).toMatchObject({ status: 'regressed', stopRecurrence: false })
+    expect(pending).toMatchObject({ status: 'pending', stopRecurrence: false })
+    const record = (followUp: typeof improved) => ({
+      candidateId: leader.id,
+      type: 'optimization' as const,
+      component: leader.component,
+      mechanism: leader.mechanism,
+      issue: 100,
+      followUp,
+    })
+    expect(
+      reconcileExistingWork(leader, {
+        issues: [closedIssue],
+        pullRequests: [mergedPr],
+        followUps: [record(improved), record(regressed)],
+      }),
+    ).toMatchObject({ status: 'full', action: 'reopen', canonicalIssue: 100 })
+    expect(
+      reconcileExistingWork(leader, {
+        issues: [closedIssue],
+        pullRequests: [mergedPr],
+        followUps: [record(missed)],
+      }),
+    ).toMatchObject({ status: 'full', action: 'reopen', canonicalIssue: 100 })
+    expect(
+      reconcileExistingWork(leader, {
+        issues: [closedIssue],
+        pullRequests: [mergedPr],
+        followUps: [record(regressed), record(improved)],
+      }),
+    ).toMatchObject({ status: 'improved', action: 'none', canonicalIssue: 100 })
+    const pendingLatest = reconcileExistingWork(leader, {
+      issues: [closedIssue],
+      pullRequests: [mergedPr],
+      followUps: [record(regressed), record(pending)],
+    })
+    expect(pendingLatest).toMatchObject({
+      status: 'implemented',
+      action: 'none',
+      canonicalIssue: 100,
+    })
+    expect(pendingLatest.reason).toMatch(/pending/u)
+    const pendingIssue = reconcileExistingWork(leader, {
+      issues: [{ ...closedIssue, followUp: pending }],
+      pullRequests: [mergedPr],
+    })
+    expect(pendingIssue).toMatchObject({
+      status: 'implemented',
+      action: 'none',
+      canonicalIssue: 100,
+    })
+    expect(pendingIssue.reason).toMatch(/pending/u)
+    expect(
+      reconcileExistingWork(leader, {
+        pullRequests: [mergedPr],
+        followUps: [record(regressed)],
+      }),
+    ).toMatchObject({ status: 'eligible', action: 'create' })
   })
 })

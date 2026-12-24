@@ -336,6 +336,7 @@ export function buildAssessmentLaunch(request) {
         delivery: 'caller',
         readOnly: true,
         reviewAuthority: false,
+        delegation: 'none',
         bounds: request.bounds,
         ...(effectiveModel === undefined ? {} : { model: effectiveModel }),
         ...(effectiveReasoningEffort === undefined
@@ -549,16 +550,6 @@ const ASSIGNABLE_ROUTE_STATES = new Set([
     'planned',
     'ready',
     'capacity_wait',
-]);
-const EXECUTING_STATES = new Set([
-    'reserved',
-    'preparing',
-    'starting',
-    'running',
-    'awaiting_review',
-    'needs_correction',
-    'awaiting_integration',
-    'recovering',
 ]);
 function pathCoveredByAny(path, scopes) {
     return scopes.some((scope) => isPathWithin(path, scope));
@@ -1236,29 +1227,6 @@ function parseUncoveredObligation(entry, inventoryIds) {
     }
     return null;
 }
-function confirmedAttemptForLane(context, lane) {
-    for (const attempt of context.assignments ?? []) {
-        if (attempt.executionId !== context.executionId)
-            continue;
-        if (attempt.laneId !== lane.id)
-            continue;
-        if (attempt.generation !== context.authorization.generation)
-            continue;
-        if (attempt.attemptState !== 'confirmed')
-            continue;
-        if (attempt.endedAt !== undefined)
-            continue;
-        if (attempt.fingerprint !== lane.fingerprint)
-            continue;
-        if (typeof attempt.confirmedAt !== 'number' || !Number.isFinite(attempt.confirmedAt)) {
-            continue;
-        }
-        if (attempt.startedAt !== undefined && attempt.confirmedAt < attempt.startedAt)
-            continue;
-        return attempt;
-    }
-    return undefined;
-}
 function obligationCoveredByLane(obligation, lane, units, inventoryIds) {
     const coverageEntries = [
         ...lane.taskCoverage,
@@ -1502,17 +1470,11 @@ export function validateAssessmentResult(context, value) {
     for (const lane of context.lanes ?? []) {
         if (lane.executionId !== executionId)
             continue;
-        const isAssignableRoute = ASSIGNABLE_ROUTE_STATES.has(lane.state);
-        const isExecuting = EXECUTING_STATES.has(lane.state);
-        const hasConfirmed = confirmedAttemptForLane(context, lane) !== undefined;
-        if (!isAssignableRoute && !(isExecuting && hasConfirmed))
-            continue;
-        if (isAssignableRoute && isExecuting)
+        if (!ASSIGNABLE_ROUTE_STATES.has(lane.state))
             continue;
         for (const obligation of remaining) {
-            if (confirmedIdsCanCover(obligation, lane, context.units, inventoryIds)) {
+            if (obligationCoveredByLane(obligation, lane, context.units, inventoryIds))
                 coveredIds.add(obligation.id);
-            }
         }
     }
     const explicitGaps = [];
@@ -1569,6 +1531,7 @@ export function validateAssessmentResult(context, value) {
     }
     // Outcome obligations follow their linked unit's task obligations.
     const accounted = new Set([
+        ...settled,
         ...coveredIds,
         ...validConstraints.keys(),
         ...explicitGapIds,
@@ -1689,9 +1652,6 @@ export function validateAssessmentResult(context, value) {
 }
 function contextScopeRevision(context) {
     return context.scopeRevision ?? context.authorization.scopeRevision;
-}
-function confirmedIdsCanCover(obligation, lane, units, inventoryIds) {
-    return obligationCoveredByLane(obligation, lane, units, inventoryIds);
 }
 /** Synchronous empty-remainder assessment: no planner is started. */
 export function recordEmptyRemainderAssessment(context) {
@@ -1861,22 +1821,15 @@ function appendTrigger(schedule, kind, observedAt, triggerId) {
     };
 }
 /**
- * Freeze all triggers recorded before this snapshot, plus a due quiet-interval
- * expiry. A distinct initiation moves the next quiet deadline one interval
- * forward, anchored to the due time for expiries so polling cannot push it back.
+ * Freeze every event-driven trigger recorded before this snapshot. The legacy
+ * quiet-interval timer never fires a periodic expiry; Session Execution Review
+ * owns the unified periodic schedule.
  */
 export function captureAssessmentInputs(schedule, now, input) {
     if (schedule.terminal !== null || schedule.suspended !== null) {
         return { schedule, capture: null, triggers: [] };
     }
-    let next = schedule;
-    let expiryDueAt = null;
-    if (next.nextAssessmentAt !== null && now >= next.nextAssessmentAt) {
-        expiryDueAt = next.nextAssessmentAt;
-        const expiryId = uniqueTriggerId(next, `${next.executionId}:progress_expiry:${String(next.expiryCount + 1)}`);
-        next = appendTrigger(next, 'progress_expiry', expiryDueAt, expiryId);
-        next = { ...next, expiryCount: next.expiryCount + 1 };
-    }
+    const next = schedule.nextAssessmentAt === null ? schedule : { ...schedule, nextAssessmentAt: null };
     if (next.pendingTriggerIds.length === 0) {
         return { schedule: next, capture: null, triggers: [] };
     }
@@ -1891,16 +1844,15 @@ export function captureAssessmentInputs(schedule, now, input) {
         capturedAt: now,
         inputDigest: input.inputDigest,
     };
-    const anchor = expiryDueAt ?? now;
-    next = {
+    const captured = {
         ...next,
         initiatedCount: next.initiatedCount + 1,
         lastInitiatedAt: now,
-        nextAssessmentAt: anchor + next.intervalSeconds * 1_000,
+        nextAssessmentAt: null,
         pendingTriggerIds: [],
         captured: [...next.captured, capture],
     };
-    return { schedule: next, capture, triggers };
+    return { schedule: captured, capture, triggers };
 }
 /** Clear captured trigger debt only when the assessment validated. */
 export function completeAssessment(schedule, assessment, validation, now) {
@@ -2081,8 +2033,8 @@ export function evaluateAssessmentStatus(schedule, now, options = {}) {
         executionId: schedule.executionId,
         uncoveredTriggerIds,
         oldestUncoveredAt,
-        nextAssessmentAt: schedule.nextAssessmentAt,
-        nextReviewAt: schedule.nextAssessmentAt,
+        nextAssessmentAt: null,
+        nextReviewAt: null,
         overdue,
         suspension: null,
         initiatedCount: schedule.initiatedCount,
@@ -2095,9 +2047,7 @@ export function assessmentSummaryFields(schedule, now, options = {}) {
     return {
         assessmentsDue: schedule.triggers.filter((trigger) => !schedule.coveredTriggerIds.includes(trigger.triggerId)),
         ...(schedule.lastInitiatedAt === null ? {} : { lastAssessmentAt: schedule.lastInitiatedAt }),
-        nextAssessmentAt: status.state === 'disarmed' || status.state === 'suspended'
-            ? null
-            : schedule.nextAssessmentAt,
+        nextAssessmentAt: null,
         status,
     };
 }

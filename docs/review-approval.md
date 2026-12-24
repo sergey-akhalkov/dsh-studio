@@ -12,11 +12,15 @@ that produces and evaluates the records is described in
   `taskId`, and `verdict` match and whose findings are empty.
 - `ERROR`, `FINDINGS`, a missing or malformed record, and a checked line that is not a numbered task
   are not approval. Unchecked tasks are reported but not required.
-- Acceptance is P0-only on every round and scope: only a reproduced in-envelope P0 blocks, and a
-  `PASS` may carry P1 observations retained in the local review record. A focused `PASS` must close
-  every prior P0 and add no new P0; open and new P1 observations are permitted. Every open prior
-  finding preserves its recorded severity through intermediate `FINDINGS` and `PASS`, and a
-  severity mismatch is invalid output with no approval.
+- Acceptance is P0-only for ordinary defects on every round and scope: only a reproduced in-envelope
+  P0 blocks, and a `PASS` may carry non-blocking P1 observations retained in the local review record.
+  A focused `PASS` must close every prior P0 and add no new P0; open and new P1 observations are
+  permitted. Every open prior finding preserves its recorded severity through intermediate `FINDINGS`
+  and `PASS`, and a severity mismatch is invalid output with no approval. Integration review has one
+  additional blocking exception: a demonstrated mismatch with an approved requirement/scenario,
+  proposal goal, or design decision is a blocking conformance gap that forces `FINDINGS` even at P1
+  severity and is never deferred as an ordinary P1 observation; general P1 observations outside
+  approved change commitments remain non-blocking.
 - The task id is `sha256(<whitespace-normalized task text>)` truncated to 16 hex characters, so
   editing a checked task's text loses its approval and requires a re-review.
 - The engine computes approval from the change, independent of which session ticked a task. A
@@ -83,6 +87,17 @@ in the change worktree, is Git-ignored, and is never committed, copied between w
 into the archived change. The portable audit and the owner's click-archive authorization cannot
 create it and cannot replace it.
 
+For a complete non-empty plan the agent archive gate also requires the current integration `PASS`
+to carry a `conformance` ledger covering every expected requirement and scenario ID derived from the
+frozen delta specs exactly once, each with sanitized, bounded, non-empty evidence and status `met`
+(an empty ledger for `skip_specs: true`), bound to the current plan and worktree digest. A `gap`
+row, a dropped or unknown ID, or missing evidence is not a `PASS`. The conformance gate is
+independent of `openspec/review-approval.json`, including an explicit `archiveGate: false`: a
+missing, stale, malformed, old-schema, or gap-carrying integration record is refused with the fresh
+integration-review remedy. Active changes whose current integration record predates the ledger need
+one fresh integration review before an agent archive; the explicit user-click archive remains the
+override, and archived history and old review records are neither rewritten nor invalidated.
+
 The engine also keeps a companion merge record at
 `.dsh/workflows/records/integration-review/<change>/merge.json`. It is versioned
 (`{ "version": 1, "baseRef", "baseHead", "branchHead", "state": "ready" | "review-required",
@@ -99,10 +114,12 @@ inputs to be established unambiguously; otherwise it refuses and asks for a fres
 
 ## Deferred P1 observations
 
-A current `PASS` may carry P1 observations; they never block approval and stay out of portable task
-approvals, whose `findings` array remains empty. Before archive, the lead defers a P1 by keeping it
-in the existing local review record under `.dsh/workflows/records/` and leaving the reviewed inputs
-unchanged; no additional write is required. Do not create or edit the active change's `issues.md`
+A current `PASS` may carry only non-blocking P1 observations; they never block approval and stay out
+of portable task approvals, whose `findings` array remains empty. A blocking conformance gap is
+never deferred as a scheduled observation: no current `PASS` exists for it, the agent archive is
+refused, and it remains a repair obligation. Before archive, the lead defers a non-blocking P1 by
+keeping it in the existing local review record under `.dsh/workflows/records/` and leaving the
+reviewed inputs unchanged; no additional write is required. Do not create or edit the active change's `issues.md`
 (or any other reviewed file) to record a deferral: the artifact and worktree digests bind those
 inputs, so the edit invalidates the whole-spec and integration evidence, and no digest exclusion
 applies.
@@ -131,8 +148,9 @@ A verified clean transition preserves the integration `PASS` instead of asking f
   identical content and synchronizes exactly the reviewed delta specs, and nothing else.
 
 Anything else — an implementation edit, a plan edit, an extra path in the archive commit, an
-unexpected merge parent or tree — invalidates the verdict. A clean retry cannot erase a recorded
-conflict: the resolution needs its own current covering `PASS`.
+unexpected merge parent or tree — invalidates the verdict. The conformance ledger must also remain
+complete and all `met` for the current expected IDs; a clean retry cannot erase a recorded conflict
+or conformance gap: each needs its own current covering `PASS`.
 
 Managed merge authorization is a separate decision obtained immediately before execution against the
 exact branch and base heads. It re-reads the live pair, requires the current integration `PASS`,
@@ -146,7 +164,7 @@ or human archive authorization substitutes for it.
 pnpm reviews:check --change <name>   # one active change
 pnpm reviews:check --all             # every archived change, cutoff and exception reported
 pnpm reviews:check --push            # the archived changes a push adds or modifies (stdin refs)
-pnpm reviews:check --staged          # the archived changes this commit stages
+pnpm reviews:check --staged          # staged archive changes and staged portable approvals
 pnpm hooks:install                   # select the checked-in .githooks as core.hooksPath (once per clone)
 ```
 
@@ -166,9 +184,22 @@ the pushed commit tree, not the working directory, including deletions and merge
 closed with `pnpm reviews:check --all` when it cannot determine the range or read the evidence.
 `--staged` reads `git diff --cached --name-status` and audits every archived change the index adds,
 modifies, copies, or renames into `openspec/changes/archive/`; a commit that stages no archive path
-passes without an archive audit, and an unreadable staged range or unreadable evidence fails closed
-with the same `pnpm reviews:check --all` hint. It reads the worktree, so an index-only edit that has
-no worktree file is reported as unreadable and the committed audit remains the authority.
+or portable approval passes without an archive audit, and an unreadable staged range or unreadable
+evidence fails closed with the same `pnpm reviews:check --all` hint. It reads the worktree, so an
+index-only edit that has no worktree file is reported as unreadable and the committed audit remains
+the authority. `--change <name>` also reads the durable pending exceptional-publication rollback
+journal `.dsh/workflows/pending-publications.json` and reports portable approvals covered by an
+unfinished publication as withheld/missing until the new local verdict commits or rollback
+completes. Rollback remains unfinished and the journal entry is retained while the Git index still
+contains the interrupted publication's approval, even after the working file is removed, restored,
+or restored from the index; recovery and audit never modify the index. A missing journal means no
+pending publication, while an unreadable or malformed journal fails closed. `--staged` maps an archived or active approval path to its change, refuses a staged
+approval covered by pending rollback before it can be committed or carried to another worktree, and
+requires every added or modified approval in the index to match the currently accepted on-disk
+bytes; a missing or mismatched on-disk approval (including a stale staged blob left after rollback)
+is refused without changing the index. Matching staged and on-disk bytes do not override a
+pending rollback, including after restoring the working file from the index. Archived-change audits
+and portable record formats stay unchanged.
 
 ## The marker and the opt-in boundary
 
@@ -236,6 +267,16 @@ configuration it wrote.
   `run_code` move into `changes/archive/` is audited before the commit exists.
 - `.githooks/pre-push` runs `pnpm reviews:check --push`; a missing approval refuses the push and names
   the change, the commit, the missing tasks, and the review calls.
+
+An owner-authorized exceptional unchanged review round refuses before its first portable approval
+write unless this pre-commit staged-approval guard is selected and verifiable (`core.hooksPath`
+points at the tracked hooks and the hook runs the staged audit); a fresh clone without the hook gets
+the `pnpm hooks:install` remedy instead of risking an unchecked commit. A manual archive completes
+pending exceptional-publication rollback for the change before moving its directory, and refuses the
+move while the Git index still contains an approval from the interrupted publication. Because an
+older bundle cannot read the new pending-rollback data, a downgrade must first complete recovery
+under the current version and verify that no pending rollback remains before the older version
+reads portable approvals.
 
 If a hook cannot find `pnpm`, determine the range, or read the evidence, it fails closed with
 `pnpm reviews:check --all` as the manual command. A hook can be skipped with `--no-verify`

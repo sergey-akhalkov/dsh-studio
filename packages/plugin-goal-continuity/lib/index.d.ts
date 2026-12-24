@@ -159,6 +159,13 @@ export interface Config {
     /** Supervise goals at all (default true). */
     enabled?: boolean;
     /**
+     * Run the legacy continuity supervisor (default true). When false, the
+     * supervisor, assumptions, and blocker review are retired while the
+     * work_checkpoint tool and checkpoint close gates remain available for the
+     * Goal Controller.
+     */
+    supervise?: boolean;
+    /**
      * Resume an active goal observed after process start (default `unattended`):
      * `false` never resumes, `true` and `unattended` resume under the restart table.
      */
@@ -237,6 +244,7 @@ export interface ResolvedRecoveryConfig {
 /** Fully resolved configuration; the plugin never runs on partial values. */
 export interface ResolvedConfig {
     readonly enabled: boolean;
+    readonly supervise: boolean;
     readonly resumeAfterRestart: boolean | 'unattended';
     readonly resumeAfterUserStop: 'non-goal' | 'never';
     readonly autoGoal: 'checkpoint' | 'substantial' | 'off';

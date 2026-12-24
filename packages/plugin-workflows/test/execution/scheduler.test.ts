@@ -20,6 +20,7 @@ import {
   ExecutionScheduler,
   ManualSchedulerClock,
   releaseInactiveChangeLeads,
+  replaceChangeLeadOwner,
   resumeChangeLeadSession,
   runtimeSlotsForRole,
   type SchedulerEnvironment,
@@ -234,6 +235,44 @@ describe('shared Change Lead capacity accounting', () => {
       repositoryWritingLimit: 8,
     })
     expect(withObservedLead.trees[ROOT]?.occupied).toBe(15)
+  })
+
+  it('does not count logical assignments without physical lead sessions as resident runtime sessions', () => {
+    const leads = Array.from({ length: 15 }, (_, index) => {
+      const { leadSessionId: _omitted, ...rest } = leadFixture(index, false)
+      return rest as ChangeLeadAssignment
+    })
+    const state = stateWithLeads(leads)
+    const environment: SchedulerEnvironment = {
+      runtime: [{ treeId: ROOT, limit: 12, occupants: [] }],
+      repositoryWritingLimit: 8,
+    }
+    const capacity = computeSchedulingCapacity(state, environment)
+    expect(capacity.trees[ROOT]).toMatchObject({
+      limit: 12,
+      occupied: 0,
+      assessmentReserved: 1,
+      reviewReserved: 1,
+      newSlots: 10,
+    })
+    const activated = replaceChangeLeadOwner({
+      state,
+      change: 'change-00',
+      leadSessionId: 'lead-change-00-activated',
+      confirmedInactiveAssignmentIds: [leads[0]?.assignmentId ?? ''],
+      environment,
+      now: 30_000,
+    })
+    expect(activated).toMatchObject({ ok: true })
+    if (!activated.ok) return
+    expect(computeSchedulingCapacity(activated.state, environment).trees[ROOT]).toMatchObject({
+      occupied: 1,
+      newSlots: 9,
+    })
+    const activatedLeads = Array.from({ length: 15 }, (_, index) => leadFixture(index, false))
+    expect(
+      computeSchedulingCapacity(stateWithLeads(activatedLeads), environment).trees[ROOT],
+    ).toMatchObject({ occupied: 15, newSlots: 0 })
   })
 
   it('releases confirmed inactive lead sessions while keeping obligations recoverable and prevents overlapping resumed sessions', () => {
@@ -789,6 +828,45 @@ describe('shared Change Lead capacity accounting', () => {
       now: 31_000,
     })
     expect(manual.ok).toBe(true)
+    const writing = {
+      ...state,
+      changeLeads: { 'change-00': { ...leadFixture(0, false), writing: false } },
+    }
+    const lowered = replaceChangeLeadOwner({
+      state: writing,
+      change: 'change-00',
+      leadSessionId: 'lead-change-00-replacement',
+      confirmedInactiveSessions: ['lead-change-00'],
+      writing: true,
+      environment: {
+        runtime: [{ treeId: ROOT, limit: 1, occupants: [] }],
+        repositoryWritingLimit: 8,
+      },
+      requireRuntimeObservation: true,
+      now: 31_500,
+    })
+    expect(lowered).toMatchObject({ ok: false, code: 'CAPACITY_WAIT' })
+    expect(lowered.ok ? undefined : lowered.existingAssignment).toMatchObject({
+      leadSessionId: 'lead-change-00',
+      writing: false,
+    })
+    const noWritePermit = replaceChangeLeadOwner({
+      state: writing,
+      change: 'change-00',
+      leadSessionId: 'lead-change-00-replacement',
+      confirmedInactiveSessions: ['lead-change-00'],
+      writing: true,
+      environment: {
+        runtime: [{ treeId: ROOT, limit: 32, occupants: [] }],
+        repositoryWritingLimit: 0,
+      },
+      requireRuntimeObservation: true,
+      now: 31_600,
+    })
+    expect(noWritePermit).toMatchObject({ ok: false, code: 'CAPACITY_WAIT' })
+    expect(noWritePermit.ok ? undefined : noWritePermit.existingAssignment).toMatchObject({
+      writing: false,
+    })
   })
 
   it('evaluates each candidate checkout independently of order without substituting the pinned revision', async () => {

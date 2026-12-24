@@ -164,6 +164,8 @@ describe('backlog job skills', () => {
     expect(text).toContain('action: "check"')
     expect(text).toContain('action: "prepare"')
     expect(text).toContain('action: "open"')
+    expect(text).toContain('preserved: true')
+    expect(text).toContain('do not call `prepare` or `open`')
     expect(text).toContain('upstream release notes, changelogs, documentation, or source diffs')
     expect(text).toContain('current value through the target')
     expect(text).toContain('supported versions, platforms, and bundle selections')
@@ -189,8 +191,19 @@ describe('backlog job skills', () => {
     expect(text).toContain('carried gate failure')
     expect(text).toContain('changes documented behavior or a documented requirement')
     expect(text).toContain('mandatory and independent of `comparison`')
-    expect(text).toContain('stop automatic processing for that update')
-    expect(text).toContain('route it to the normal OpenSpec process')
+    expect(text).toContain('stop the entire automatic package before `prepare` and `open`')
+    expect(text).toContain('do not treat a saved `no-overlap` assessment as permission to continue')
+    expect(text).toContain('independent routine rows may proceed when `retire` already defers')
+    expect(text).toContain('Route the behavior-changing update to the normal OpenSpec process')
+    expect(text).toContain('Every finding object requires `capability`, `local`, `decision`')
+    expect(text).toContain('`retire` additionally requires `replacement`')
+    expect(text).toContain(
+      '`retain` additionally requires the required workflow `gap` and `evidence`',
+    )
+    expect(text).toContain('adapter description')
+    expect(text).toContain('refuses `huashu-design` readiness without this finding')
+    expect(text).toContain('compatible maintenance classified as a patch')
+    expect(text).not.toContain('A merged dependency pull request is not a release candidate')
     expect(text).toContain('APPROVED')
     expect(text).toContain('green')
     expect(text).toContain('no receipt')
@@ -246,5 +259,39 @@ describe('backlog job skills', () => {
     expect(text).toContain('two hours')
     expect(text).toContain('at most one escalation')
     expect(text).toContain('Disabling the release job stops new initiation')
+  })
+
+  it('monitor: names the real archive actions, runId, h1, and the dedicated change worktree', () => {
+    const text = prose(skill('backlog-monitor'))
+    expect(text).toContain('`action: "archive"`')
+    expect(text).toContain('`action: "commit-archive"`')
+    expect(text).not.toContain('`archive-prepare`')
+    expect(text).not.toContain('`commit-archive` reads')
+    expect(text).toContain('checkout-lock `runId` and the owner-approved `h1`')
+    expect(text).toContain('the same `runId` and `h1`')
+    expect(text).toContain('standard shell `openspec archive <name> --yes` in that change worktree')
+    expect(text).toContain(
+      'lets the Host read the whole-spec `PASS`, strict validation, and H1 adoption receipt there, never in the automation root',
+    )
+    expect(text).toContain(
+      'Owner remarks stay in the decision but are neither delivered nor confirmed',
+    )
+    expect(text).toContain('not cleared by a CI result change')
+  })
+
+  it('implementation: separates reviewer waits from the checkout lock and keeps review evidence per change worktree', () => {
+    const text = prose(skill('backlog-implementation'))
+    expect(text).toContain(
+      'Waiting for an owner or reviewer response never retains the checkout lock: release it before waiting on an independent review',
+    )
+    expect(text).toContain(
+      "keep each change's task-review and integration-review evidence in its own change worktree, never shared between independent changes",
+    )
+    expect(text).toContain(
+      'Run `openspec archive <name> --yes` in the dedicated change worktree, not the automation root',
+    )
+    expect(text).toContain(
+      'H1 adoption receipt is issued and verified, never in the automation root',
+    )
   })
 })

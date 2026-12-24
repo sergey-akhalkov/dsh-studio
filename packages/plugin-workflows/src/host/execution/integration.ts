@@ -8,17 +8,18 @@ import { decideArchiveAuthorization } from '../archive-authorization.js'
 import { CHANGE_NAME } from '../command-parse.js'
 import type { Definition } from '../definitions.js'
 import { MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, verifyEvidence } from '../evidence.js'
-import { defaultGit, type GitRunner, isAncestor, resolveCommit } from '../git.js'
+import { defaultGit, type GitRunner, isAncestor, resolveCommit, unmergedPaths } from '../git.js'
 import type { HostAuth } from '../host-auth.js'
 import {
   evaluateIntegrationReadiness,
   type IntegrationLaneDelivery,
 } from '../integration-readiness.js'
-import { readLaneHandoff } from '../lane-handoff.js'
+import { readLaneHandoffWithReservations } from '../lane-handoff.js'
 import { laneRootStoreRoot } from '../lane-roots.js'
 import {
   authorizeMerge,
   resolveChangeDirectory,
+  updateMergeState,
   verifyArchiveTransition,
   verifyMergeCommit,
 } from '../merge-authorization.js'
@@ -413,7 +414,7 @@ export async function verifyBoundaryEvidence(
   if (input.lanes !== undefined) {
     deliveries = input.lanes
   } else {
-    const handoff = await readLaneHandoff(workspace, change)
+    const handoff = await readLaneHandoffWithReservations(workspace, change)
     if (!handoff.ok) {
       return boundaryFailure(boundary, 'UNVERIFIABLE', handoff.reason, { head: headBefore })
     }
@@ -682,6 +683,10 @@ export function computeIntegrationBatchDigest(input: {
       hash.update('\0')
       hash.update(inputs[key] ?? '')
     }
+    for (const obligation of [...(candidate.obligations ?? [])].sort()) {
+      hash.update('\0obligation\0')
+      hash.update(obligation)
+    }
   }
   return hash.digest('hex')
 }
@@ -845,15 +850,10 @@ export async function freezeIntegrationBatch(input: {
         reason: 'the frozen integration revision cannot be resolved',
       }
     }
-    const batchId = `batch-${createHash('sha256')
-      .update(
-        `${base}\0${input.candidates
-          .map((entry) => `${entry.change}:${entry.head}`)
-          .sort()
-          .join('\0')}`,
-      )
-      .digest('hex')
-      .slice(0, 20)}`
+    const batchId = `batch-${computeIntegrationBatchDigest({
+      baseHead: base,
+      candidates: resolvedCandidates,
+    }).slice(0, 20)}`
     return {
       ok: true,
       batch: {
@@ -1207,6 +1207,208 @@ function allowedAdministrativePath(
   )
 }
 
+function isPreservedBaseTransitionPath(path: string): boolean {
+  const normalized = path.replaceAll('\\', '/')
+  // Only non-shipped documentation changes preserve coverage; shipped
+  // instruction assets, generated copies, manifests and code require a batch.
+  if (
+    normalized.startsWith('packages/') ||
+    normalized.startsWith('assets/') ||
+    normalized.includes('/assets/') ||
+    normalized.startsWith('scripts/') ||
+    normalized.startsWith('.github/') ||
+    normalized.startsWith('openspec/') ||
+    normalized.includes('/lib/') ||
+    normalized.startsWith('node_modules/')
+  ) {
+    return false
+  }
+  return normalized.startsWith('docs/') || /\.(?:md|mdx)$/iu.test(normalized)
+}
+
+async function changedPathsBetween(
+  workspace: string,
+  from: string,
+  to: string,
+  runGit: GitRunner,
+  signal?: AbortSignal,
+): Promise<readonly string[] | undefined> {
+  try {
+    const raw = await runGit(['diff', '--name-only', from, to], workspace, signal)
+    return raw
+      .toString('utf8')
+      .split(/\r?\n/u)
+      .map((line) => line.trim())
+      .filter((line) => line !== '')
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Confirm that a target-base descendant preserves covered batch inputs. A
+ * batch merge whose exact parents are merged changes, a verified administrative
+ * archive/task/approval transition, or non-shipped documentation changes may
+ * preserve coverage; implementation, dependency, lockfile and generated output
+ * changes require a replacement batch.
+ */
+export async function verifyBaseTransitionForBatch(input: {
+  readonly targetWorkspace: string
+  readonly batch: IntegrationBatchRecord
+  readonly currentBase: string
+  readonly inputChange: string
+  readonly runGit?: GitRunner
+  readonly signal?: AbortSignal
+}): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+  const runGit = input.runGit ?? defaultGit
+  let commits: string[]
+  try {
+    const raw = await runGit(
+      [
+        'rev-list',
+        '--reverse',
+        '--first-parent',
+        `${input.batch.targetBaseHead}..${input.currentBase}`,
+      ],
+      input.targetWorkspace,
+      input.signal,
+    )
+    commits = raw
+      .toString('utf8')
+      .split(/\r?\n/u)
+      .map((line) => line.trim())
+      .filter((line) => line !== '')
+  } catch {
+    return { ok: false, reason: 'the target base commits cannot be inspected' }
+  }
+  if (commits.length === 0) {
+    return { ok: false, reason: 'the target base transition has no inspectable commit' }
+  }
+  const batchHeads = new Map(
+    input.batch.candidates.map((candidate) => [candidate.head, candidate.change]),
+  )
+  const coversBatchHead = async (head: string): Promise<boolean> => {
+    if (batchHeads.has(head)) return true
+    for (const candidate of input.batch.candidates) {
+      if (candidate.head === head) continue
+      let branchHead: string | undefined
+      try {
+        branchHead = await resolveCommit(
+          candidate.workspace,
+          candidate.branch,
+          runGit,
+          input.signal,
+        )
+      } catch {
+        branchHead = undefined
+      }
+      if (branchHead !== head) continue
+      const transition = await verifyAdministrativeTransition({
+        workspace: candidate.workspace,
+        change: candidate.change,
+        reviewedHead: candidate.head,
+        head,
+        runGit,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      if (transition?.verified === true) return true
+    }
+    return false
+  }
+  const batchChanges = new Set([
+    input.inputChange,
+    ...input.batch.candidates.map((candidate) => candidate.change),
+  ])
+  for (const commit of commits) {
+    let parents: string[]
+    try {
+      const raw = await runGit(
+        ['rev-list', '--parents', '-n', '1', commit],
+        input.targetWorkspace,
+        input.signal,
+      )
+      parents = raw.toString('utf8').trim().split(/\s+/u).slice(1)
+    } catch {
+      return { ok: false, reason: `target base commit ${commit} parents cannot be read` }
+    }
+    const previous = parents[0]
+    if (previous === undefined) {
+      return { ok: false, reason: `target base commit ${commit} has no parent` }
+    }
+    const mergedHeads = parents.slice(1)
+    let allBatchHeads = mergedHeads.length > 0
+    for (const head of mergedHeads) {
+      if (!(await coversBatchHead(head))) {
+        allBatchHeads = false
+        break
+      }
+    }
+    if (allBatchHeads) {
+      let verified = true
+      for (const head of mergedHeads) {
+        const invalid = await verifyMergeCommit(
+          {
+            workspace: input.targetWorkspace,
+            previousHead: previous,
+            baseHead: head,
+            commit,
+          },
+          runGit,
+        )
+        if (invalid !== undefined) {
+          verified = false
+          break
+        }
+      }
+      if (verified) continue
+    }
+    const changed = await changedPathsBetween(
+      input.targetWorkspace,
+      previous,
+      commit,
+      runGit,
+      input.signal,
+    )
+    if (changed === undefined) {
+      return { ok: false, reason: `target base commit ${commit} changed paths cannot be read` }
+    }
+    for (const path of changed) {
+      const activeMatch = /^openspec\/changes\/([a-z0-9][a-z0-9-]*)\//u.exec(path)
+      if (activeMatch?.[1] !== undefined && activeMatch[1] !== 'archive') {
+        batchChanges.add(activeMatch[1])
+      }
+      const archiveMatch =
+        /^openspec\/changes\/archive\/\d{4}-\d{2}-\d{2}-([a-z0-9][a-z0-9-]*)\//u.exec(path)
+      if (archiveMatch?.[1] !== undefined) batchChanges.add(archiveMatch[1])
+    }
+    let adminVerified = false
+    for (const change of batchChanges) {
+      const transition = await verifyAdministrativeTransition({
+        workspace: input.targetWorkspace,
+        change,
+        reviewedHead: previous,
+        head: commit,
+        runGit,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      if (transition?.verified === true) {
+        adminVerified = true
+        break
+      }
+    }
+    if (adminVerified) continue
+    if (changed.every(isPreservedBaseTransitionPath)) continue
+    return {
+      ok: false,
+      reason: `target base commit ${commit} changed covered inputs: ${changed
+        .filter((path) => !isPreservedBaseTransitionPath(path))
+        .slice(0, 5)
+        .join(', ')}`,
+    }
+  }
+  return { ok: true }
+}
+
 /**
  * Check whether one successful frozen-batch verification still covers a
  * candidate. Tested base, heads, revision and verification inputs bind the
@@ -1460,9 +1662,25 @@ export async function integrateRootCandidate(input: {
         { failedChange: input.change },
       )
     }
+  }
+  if (baseHead !== input.batch.targetBaseHead) {
+    const transition = await verifyBaseTransitionForBatch({
+      targetWorkspace: input.targetWorkspace,
+      batch: input.batch,
+      currentBase: baseHead,
+      inputChange: input.change,
+      runGit,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    if (!transition.ok) {
+      return fail(
+        'INPUTS_CHANGED',
+        `the target base moved through an unverified transition: ${transition.reason}; renewed coverage is required`,
+        true,
+        { failedChange: input.change },
+      )
+    }
     boundBaseTransition = true
-  } else {
-    boundBaseTransition = input.verifiedBaseTransition
   }
   const coverage = validateBatchCoverage({
     batch: input.batch,
@@ -1587,7 +1805,7 @@ export async function integrateRootCandidate(input: {
         return fail(
           'STALE_HEADS',
           'the candidate branch or target base moved before authorization; re-evaluate the new exact heads',
-          false,
+          liveBranch !== branchHead,
         )
       }
       const expectedTargetRef = `refs/heads/${input.base.replace(/^refs\/heads\//u, '')}`
@@ -1609,6 +1827,75 @@ export async function integrateRootCandidate(input: {
         return fail(
           'TARGET_CHECKOUT_MISMATCH',
           `the target checkout is not on branch "${input.base}" at the authorized base head; no merge was executed`,
+          false,
+        )
+      }
+      const readMergeHead = async (
+        signal: AbortSignal | undefined = input.signal,
+      ): Promise<
+        { readonly readable: true; readonly head?: string } | { readonly readable: false }
+      > => {
+        try {
+          const raw = (
+            await runGit(
+              ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'],
+              input.targetWorkspace,
+              signal,
+            )
+          )
+            .toString('utf8')
+            .trim()
+          return raw === '' ? { readable: true } : { readable: true, head: raw }
+        } catch (error) {
+          if (signal?.aborted === true) throw error
+          const exitCode = (error as { readonly exitCode?: number }).exitCode
+          return exitCode === 1 ? { readable: true } : { readable: false }
+        }
+      }
+      const readTargetDirty = async (
+        signal: AbortSignal | undefined = input.signal,
+      ): Promise<
+        { readonly readable: true; readonly dirty: boolean } | { readonly readable: false }
+      > => {
+        try {
+          const raw = await runGit(
+            ['status', '--porcelain', '--untracked-files=no'],
+            input.targetWorkspace,
+            signal,
+          )
+          return { readable: true, dirty: raw.toString('utf8').trim() !== '' }
+        } catch (error) {
+          if (signal?.aborted === true) throw error
+          return { readable: false }
+        }
+      }
+      const pendingBefore = await readMergeHead()
+      if (!pendingBefore.readable) {
+        return fail(
+          'UNVERIFIABLE',
+          'the target worktree merge state cannot be read; no merge was executed',
+          false,
+        )
+      }
+      if (pendingBefore.head !== undefined) {
+        return fail(
+          'MERGE_IN_PROGRESS',
+          'the target worktree already has an unfinished merge; the pre-existing merge was left untouched and no authorization was requested',
+          false,
+        )
+      }
+      const dirtyBefore = await readTargetDirty()
+      if (!dirtyBefore.readable) {
+        return fail(
+          'UNVERIFIABLE',
+          'the target worktree index state cannot be read; no merge was executed',
+          false,
+        )
+      }
+      if (dirtyBefore.dirty) {
+        return fail(
+          'DIRTY_WORKTREE',
+          'the target worktree has staged or unstaged changes; no authorization or merge was executed',
           false,
         )
       }
@@ -1652,7 +1939,7 @@ export async function integrateRootCandidate(input: {
         return fail(
           'STALE_HEADS',
           'the branch or base moved during authorization; no merge was executed',
-          false,
+          finalBranch !== branchHead,
         )
       }
       const finalSymbolic = await readTargetSymbolic()
@@ -1669,40 +1956,33 @@ export async function integrateRootCandidate(input: {
           false,
         )
       }
-      const readMergeHead = async (
-        signal: AbortSignal | undefined = input.signal,
-      ): Promise<
-        { readonly readable: true; readonly head?: string } | { readonly readable: false }
-      > => {
-        try {
-          const raw = (
-            await runGit(
-              ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'],
-              input.targetWorkspace,
-              signal,
-            )
-          )
-            .toString('utf8')
-            .trim()
-          return raw === '' ? { readable: true } : { readable: true, head: raw }
-        } catch (error) {
-          if (signal?.aborted === true) throw error
-          const exitCode = (error as { readonly exitCode?: number }).exitCode
-          return exitCode === 1 ? { readable: true } : { readable: false }
-        }
-      }
-      const pendingBefore = await readMergeHead()
-      if (!pendingBefore.readable) {
+      const pendingAfterAuth = await readMergeHead()
+      if (!pendingAfterAuth.readable) {
         return fail(
           'UNVERIFIABLE',
           'the target worktree merge state cannot be read; no merge was executed',
           false,
         )
       }
-      if (pendingBefore.head !== undefined) {
+      if (pendingAfterAuth.head !== undefined) {
         return fail(
           'MERGE_IN_PROGRESS',
           'the target worktree already has an unfinished merge; the pre-existing merge was left untouched',
+          false,
+        )
+      }
+      const dirtyAfterAuth = await readTargetDirty()
+      if (!dirtyAfterAuth.readable) {
+        return fail(
+          'UNVERIFIABLE',
+          'the target worktree index state cannot be read; no merge was executed',
+          false,
+        )
+      }
+      if (dirtyAfterAuth.dirty) {
+        return fail(
+          'DIRTY_WORKTREE',
+          'the target worktree has staged or unstaged changes; no merge was executed',
           false,
         )
       }
@@ -1711,6 +1991,26 @@ export async function integrateRootCandidate(input: {
           'CANCELLED',
           'the integration merge was stopped before the merge; no merge was executed',
           false,
+          { failedChange: input.change },
+        )
+      }
+      // Persist the attempted pair atomically before touching the target so a
+      // crash or unexpected conflict never loses the obligation attached to it.
+      const attempted = await updateMergeState(input.workspace, input.change, (current) => ({
+        version: 1,
+        baseRef: input.base,
+        baseHead,
+        branchHead,
+        state: current?.state === 'review-required' ? 'review-required' : 'ready',
+        ...(current?.state === 'review-required' && current.conflictAt !== undefined
+          ? { conflictAt: current.conflictAt }
+          : {}),
+      }))
+      if (!attempted.ok) {
+        return fail(
+          'UNVERIFIABLE',
+          `the integration attempt could not be recorded: ${attempted.reason}; no merge was executed`,
+          true,
           { failedChange: input.change },
         )
       }
@@ -1733,9 +2033,35 @@ export async function integrateRootCandidate(input: {
         const pendingAfter = await readMergeHead(cleanupSignal).catch(() => ({
           readable: false as const,
         }))
+        const ownPending = pendingAfter.readable && pendingAfter.head === branchHead
+        const unmergedAfter = ownPending
+          ? await unmergedPaths(input.targetWorkspace, runGit, cleanupSignal).catch(() => undefined)
+          : undefined
+        const confirmedConflict =
+          ownPending && (unmergedAfter === undefined || unmergedAfter.length > 0)
+        if (confirmedConflict) {
+          // The obligation belongs to the original change workspace and must be
+          // durable before the confirmed conflict attempt is aborted.
+          const recorded = await updateMergeState(input.workspace, input.change, () => ({
+            version: 1,
+            baseRef: input.base,
+            baseHead,
+            branchHead,
+            state: 'review-required',
+            conflictAt: { baseHead, branchHead },
+          }))
+          if (!recorded.ok) {
+            return fail(
+              'RESULT_UNVERIFIED',
+              `the merge conflict could not be recorded: ${recorded.reason}; the worktree needs recovery`,
+              true,
+              { failedChange: input.change },
+            )
+          }
+        }
         // Abort only the merge this attempt started; a pre-existing merge state
         // must never be destroyed by a failed integration.
-        if (pendingAfter.readable && pendingAfter.head === branchHead) {
+        if (ownPending) {
           try {
             await runGit(['merge', '--abort'], input.targetWorkspace, cleanupSignal)
           } catch (error) {

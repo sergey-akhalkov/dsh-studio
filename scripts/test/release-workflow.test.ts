@@ -24,6 +24,7 @@ interface Job {
 const root = join(import.meta.dirname, '..', '..')
 const workflowDir = join(root, '.github', 'workflows')
 const document = parse(readFileSync(join(workflowDir, 'release.yml'), 'utf8')) as {
+  'run-name'?: string
   on?: Record<string, unknown>
   jobs?: Record<string, Job>
   permissions?: Record<string, string>
@@ -50,6 +51,9 @@ describe('release workflow', () => {
     expect(jobs.publish?.needs).toBe('gate')
     expect(jobs.release?.needs).toEqual(['gate', 'publish'])
     expect(jobs['close-issues']?.needs).toEqual(['gate', 'release'])
+    expect(document['run-name']).toContain(
+      "format('release recovery {0} {1}', inputs.resume_sha, inputs.resume_stage)",
+    )
   })
 
   it('publishes only a version whose tag does not exist yet', () => {
@@ -67,9 +71,31 @@ describe('release workflow', () => {
       version: '${{ steps.check.outputs.version }}',
       publish: '${{ steps.check.outputs.publish }}',
       automated: '${{ steps.check.outputs.automated }}',
+      baseline_tag: '${{ steps.check.outputs.baseline_tag }}',
+      release_head: '${{ steps.check.outputs.release_head }}',
       release_sha: '${{ steps.check.outputs.release_sha }}',
       resume_stage: '${{ steps.check.outputs.resume_stage }}',
+      closeout_completed: '${{ steps.check.outputs.closeout_completed }}',
     })
+  })
+
+  it('installs the pinned pnpm dependencies before the gate runs either release script', () => {
+    const steps = jobs.gate?.steps ?? []
+    const pnpmIndex = steps.findIndex((step) => step.uses === 'pnpm/action-setup@v4')
+    const nodeIndex = steps.findIndex((step) => step.uses === 'actions/setup-node@v4')
+    const installIndex = steps.findIndex(
+      (step) => step.run?.trim() === 'pnpm install --frozen-lockfile',
+    )
+    const checkIndex = steps.findIndex((step) => step.id === 'check')
+    expect(pnpmIndex).toBeGreaterThanOrEqual(0)
+    expect(steps[pnpmIndex]?.with?.version).toBe('11.28.5')
+    expect(steps[nodeIndex]?.with).toMatchObject({ 'node-version': 24, cache: 'pnpm' })
+    expect(nodeIndex).toBeGreaterThan(pnpmIndex)
+    expect(installIndex).toBeGreaterThan(nodeIndex)
+    expect(checkIndex).toBeGreaterThan(installIndex)
+    const run = steps[checkIndex]?.run ?? ''
+    expect(run).toContain('scripts/check-automated-release.ts')
+    expect(run).toContain('scripts/release-recover.ts')
   })
 
   it('classifies automated trailers and preserves manual notes paths in the release job', () => {
@@ -106,6 +132,7 @@ describe('release workflow', () => {
     expect(jobs['close-issues']?.needs).toEqual(['gate', 'release'])
     expect(jobs['close-issues']?.if).toContain("needs.release.result == 'success'")
     expect(jobs['close-issues']?.if).toContain("needs.gate.outputs.resume_stage == 'close-issues'")
+    expect(jobs['close-issues']?.if).toContain("needs.gate.outputs.closeout_completed != 'true'")
     for (const job of ['publish', 'release', 'close-issues']) {
       const checkout = jobs[job]?.steps?.find((step) => step.uses === 'actions/checkout@v4')
       expect(checkout?.with?.ref).toBe('${{ needs.gate.outputs.release_sha }}')
@@ -202,15 +229,70 @@ describe('release workflow', () => {
   })
 
   it('closes issues for the computed tag after the Release', () => {
-    expect(jobs['close-issues']?.permissions).toEqual({ contents: 'read', issues: 'write' })
+    expect(jobs['close-issues']?.permissions).toEqual({
+      actions: 'read',
+      contents: 'read',
+      issues: 'write',
+      statuses: 'write',
+    })
     const checkout = jobs['close-issues']?.steps?.find(
       (step) => step.uses === 'actions/checkout@v4',
     )
     expect(checkout?.with?.['fetch-depth']).toBe(0)
-    expect(runOf('close-issues', 'close-issues.ts')).toContain(
+    const close = jobs['close-issues']?.steps?.find(
+      (step) => step.name === 'Close the issues the release fixes',
+    )
+    expect(close?.env?.AUTOMATED).toBe('${{ needs.gate.outputs.automated }}')
+    expect(close?.env?.BASELINE_TAG).toBe('${{ needs.gate.outputs.baseline_tag }}')
+    expect(close?.env?.RELEASE_HEAD).toBe('${{ needs.gate.outputs.release_head }}')
+    const run = runOf('close-issues', 'close-issues.ts')
+    expect(run).toContain(
       // biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression syntax, not a template.
       '--apply --version "v${{ needs.gate.outputs.version }}"',
     )
+    const automatedBranch = run.slice(
+      run.indexOf('if [ "$AUTOMATED" = "true" ]'),
+      run.indexOf('else'),
+    )
+    expect(automatedBranch).toContain('-z "$BASELINE_TAG"')
+    expect(automatedBranch).toContain('-z "$RELEASE_HEAD"')
+    expect(automatedBranch).toContain('exit 1')
+    expect(automatedBranch).toContain('--from "$BASELINE_TAG" --to "$RELEASE_HEAD"')
+    const manualBranch = run.slice(run.indexOf('else'))
+    expect(manualBranch).toContain('--apply --version "v${{ needs.gate.outputs.version }}"')
+    expect(manualBranch).not.toContain('--from')
+    expect(manualBranch).not.toContain('--to')
+  })
+
+  it('publishes the closeout outcome as a commit status on the release SHA', () => {
+    const steps = jobs['close-issues']?.steps ?? []
+    const closeIndex = steps.findIndex((step) => step.name === 'Close the issues the release fixes')
+    const successIndex = steps.findIndex((step) => step.name === 'Record closeout success status')
+    const failureIndex = steps.findIndex((step) => step.name === 'Record closeout failure status')
+    expect(closeIndex).toBeGreaterThanOrEqual(0)
+    expect(successIndex).toBeGreaterThan(closeIndex)
+    expect(failureIndex).toBeGreaterThan(closeIndex)
+    const success = steps[successIndex]
+    const failure = steps[failureIndex]
+    expect(success?.if).toBe('success()')
+    expect(failure?.if).toBe('failure()')
+    for (const [step, state, description] of [
+      [success, 'success', 'Issue closeout completed'],
+      [failure, 'failure', 'Issue closeout failed; recovery required'],
+    ] as const) {
+      expect(step?.env).toMatchObject({
+        GH_TOKEN: '${{ github.token }}',
+        GH_REPO: '${{ github.repository }}',
+      })
+      expect(step?.run).toContain(
+        // biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression syntax, not a template.
+        'gh api -X POST "repos/$GH_REPO/statuses/${{ needs.gate.outputs.release_sha }}"',
+      )
+      expect(step?.run).toContain(`-f state=${state}`)
+      expect(step?.run).toContain('-f context=dsh-studio/closeout')
+      expect(step?.run).toContain(`-f description="${description}"`)
+      expect(step?.if).not.toContain('always()')
+    }
   })
 
   it('keeps the workflow default read-only', () => {
@@ -245,6 +327,7 @@ describe('release workflow', () => {
       actions: 'read',
       contents: 'read',
       issues: 'read',
+      statuses: 'read',
     })
     expect(runOf('gate', 'release-recover.ts')).not.toBe('')
     const check = jobs.gate?.steps?.find((step) => step.id === 'check')

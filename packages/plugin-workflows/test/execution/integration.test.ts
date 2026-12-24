@@ -29,6 +29,7 @@ import {
 } from '../../src/host/execution/reviews.ts'
 import { defaultGit } from '../../src/host/git.ts'
 import { HostAuth } from '../../src/host/host-auth.ts'
+import { readMergeState } from '../../src/host/merge-authorization.ts'
 import { writeReceipt } from '../../src/host/receipts.ts'
 import { type ReviewRecord, writePortableApproval } from '../../src/host/review.ts'
 import type { ReviewLiveEntry } from '../../src/host/review-status.ts'
@@ -131,11 +132,13 @@ async function integrationPass(root: string, reviewedHead: string): Promise<void
       change: 'auth',
       phase: 'integration',
       scope: 'whole',
+      workspace: root,
       digest: scopeDigest,
       scopeDigest,
       reviewedHead,
       verdict: 'PASS',
       findings: [],
+      conformance: [],
       target: { provider: 'spawn' },
       time: '2026-01-01T00:00:00.000Z',
     }),
@@ -243,6 +246,7 @@ function handoffReport(input: {
         passed: true,
         result: 'ok',
         revision: input.implHead,
+        observedByHost: true,
       },
     ],
     relinquished: true,
@@ -1269,6 +1273,7 @@ describe('root integration queue and frozen batches', () => {
         change,
         phase: 'integration',
         scope: 'whole',
+        workspace: worktree,
         digest: 'scope',
         verdict: 'PASS',
         findings: [],
@@ -1308,7 +1313,7 @@ describe('root integration queue and frozen batches', () => {
     await write(root, 'src/gamma.ts', 'export const gamma = 1\n')
     const base = await commit(root, 'base')
     const auth = await archivedCandidate(root, container, 'auth', {
-      'src/shared.ts': 'export const shared = 2\n',
+      'docs/shared.md': 'auth change\n',
     })
     const gamma = await archivedCandidate(root, container, 'gamma', {
       'src/gamma.ts': 'export const gamma = 2\n',
@@ -1330,6 +1335,7 @@ describe('root integration queue and frozen batches', () => {
         change: 'beta',
         phase: 'integration',
         scope: 'whole',
+        workspace: activeBetaWorktree,
         digest: 'scope',
         verdict: 'PASS',
         findings: [],
@@ -1536,7 +1542,7 @@ describe('root integration queue and frozen batches', () => {
     expect(git(root, 'rev-parse', 'main')).toBe(base)
 
     // Advance the target in a way that conflicts with auth but not with gamma.
-    await write(root, 'src/shared.ts', 'export const shared = 3\n')
+    await write(root, 'docs/shared.md', 'advance target\n')
     const advancedBase = await commit(root, 'advance target')
     const authorizeCalls: unknown[] = []
     const conflict = await integrateRootCandidate({
@@ -1564,6 +1570,17 @@ describe('root integration queue and frozen batches', () => {
     ])
     expect(git(root, 'rev-parse', 'main')).toBe(advancedBase)
     expect(git(root, 'status', '--porcelain')).toBe('')
+    expect(await readMergeState(auth.worktree, 'auth')).toMatchObject({
+      ok: true,
+      state: {
+        version: 1,
+        baseRef: 'main',
+        baseHead: advancedBase,
+        branchHead: auth.head,
+        state: 'review-required',
+        conflictAt: { baseHead: advancedBase, branchHead: auth.head },
+      },
+    })
 
     // The unaffected compatible candidate proceeds on the advanced target.
     const gammaAuthorize: unknown[] = []
@@ -1589,7 +1606,7 @@ describe('root integration queue and frozen batches', () => {
     expect(integrated.baseHead).toBe(advancedBase)
     expect(integrated.mergedHead).toBe(git(root, 'rev-parse', 'main'))
     expect(git(root, 'show', `${integrated.mergedHead}:src/gamma.ts`)).toContain('gamma = 2')
-    expect(git(root, 'show', `${integrated.mergedHead}:src/shared.ts`)).toContain('shared = 3')
+    expect(git(root, 'show', `${integrated.mergedHead}:docs/shared.md`)).toContain('advance target')
     expect(git(root, 'status', '--porcelain')).toBe('')
 
     // Implementation edits after batch verification require renewed coverage.
@@ -1608,7 +1625,12 @@ describe('root integration queue and frozen batches', () => {
     })
     expect(edited.ok).toBe(false)
     if (!edited.ok) {
-      expect(['BATCH_UNVERIFIED', 'IMPLEMENTATION_CHANGED', 'STALE_HEADS']).toContain(edited.code)
+      expect([
+        'BATCH_UNVERIFIED',
+        'IMPLEMENTATION_CHANGED',
+        'STALE_HEADS',
+        'INPUTS_CHANGED',
+      ]).toContain(edited.code)
       expect(edited.returnedToLead).toBe(true)
     }
     expect(git(root, 'rev-parse', 'main')).toBe(integrated.mergedHead)
@@ -1805,6 +1827,7 @@ describe('root integration queue and frozen batches', () => {
     expect(authorizeCalls).toBe(0)
     git(target, 'checkout', 'main')
     await writeFile(join(target, '.git', 'MERGE_HEAD'), `${targetBase}\n`, 'utf8')
+    let pendingMergeCalls = 0
     const pendingMerge = await integrateRootCandidate({
       workspace: auth.worktree,
       targetWorkspace: target,
@@ -1813,11 +1836,37 @@ describe('root integration queue and frozen batches', () => {
       base: 'main',
       batch,
       dependenciesSatisfied: true,
-      authorize: async () => ({ ok: true }),
+      authorize: async () => {
+        pendingMergeCalls += 1
+        return { ok: true }
+      },
     })
     expect(pendingMerge).toMatchObject({ ok: false, code: 'MERGE_IN_PROGRESS' })
+    expect(pendingMergeCalls).toBe(0)
     expect(git(target, 'rev-parse', '--verify', 'MERGE_HEAD')).toBe(targetBase)
     expect(git(target, 'rev-parse', 'main')).toBe(targetBase)
+    await unlink(join(target, '.git', 'MERGE_HEAD'))
+    await write(target, 'src/staged.ts', 'export const staged = 1\n')
+    git(target, 'add', 'src/staged.ts')
+    let dirtyCalls = 0
+    const dirtyWorktree = await integrateRootCandidate({
+      workspace: auth.worktree,
+      targetWorkspace: target,
+      change: 'auth',
+      branch: 'change/auth',
+      base: 'main',
+      batch,
+      dependenciesSatisfied: true,
+      authorize: async () => {
+        dirtyCalls += 1
+        return { ok: true }
+      },
+    })
+    expect(dirtyWorktree).toMatchObject({ ok: false, code: 'DIRTY_WORKTREE' })
+    expect(dirtyCalls).toBe(0)
+    expect(git(target, 'rev-parse', 'main')).toBe(targetBase)
+    git(target, 'reset', '--hard', targetBase)
+    git(target, 'clean', '-fd')
   }, 120_000)
 
   it('binds verified transitions to exact revisions and rejects branch movement during authorization', async () => {
@@ -1865,7 +1914,42 @@ describe('root integration queue and frozen batches', () => {
       },
     })
     expect(moved).toMatchObject({ ok: false, code: 'STALE_HEADS' })
+    expect(moved).toMatchObject({ returnedToLead: true })
     expect(calls).toBe(1)
     expect(git(root, 'rev-parse', 'main')).toBe(base)
+  }, 120_000)
+
+  it('rejects a base descendant that changes covered inputs even with a caller transition claim', async () => {
+    const { root, container } = await repository()
+    await write(root, 'README.md', 'base\n')
+    await write(root, 'pnpm-lock.yaml', 'lockfileVersion: 9\n')
+    const base = await commit(root, 'base')
+    const auth = await archivedCandidate(root, container, 'auth', {
+      'src/auth.ts': 'export const auth = 1\n',
+    })
+    const batch = await passedBatchFor(root, base, [
+      { change: 'auth', workspace: auth.worktree, branch: 'change/auth', head: auth.head },
+    ])
+    await write(root, 'pnpm-lock.yaml', 'lockfileVersion: 9\n# dependency change\n')
+    const movedBase = await commit(root, 'change covered lockfile input')
+    let authorizeCalls = 0
+    const result = await integrateRootCandidate({
+      workspace: auth.worktree,
+      targetWorkspace: root,
+      change: 'auth',
+      branch: 'change/auth',
+      base: 'main',
+      batch,
+      dependenciesSatisfied: true,
+      verifiedBaseTransition: true,
+      authorize: async () => {
+        authorizeCalls += 1
+        return { ok: true }
+      },
+    })
+    expect(result).toMatchObject({ ok: false, code: 'INPUTS_CHANGED' })
+    expect(authorizeCalls).toBe(0)
+    expect(git(root, 'rev-parse', 'main')).toBe(movedBase)
+    expect(git(root, 'status', '--porcelain')).toBe('')
   }, 120_000)
 })

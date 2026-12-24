@@ -119,6 +119,44 @@ export async function retiredRootOf(workspace, child, session) {
         return { status: 'unreadable' };
     }
 }
+/**
+ * Lanes whose settled workers were recorded for a change. A lost handoff file
+ * still cannot hide these completed assignments from readiness.
+ */
+export async function retiredLaneAssignments(workspace, change) {
+    let names;
+    try {
+        names = await readdir(join(workspace, DIR));
+    }
+    catch (error) {
+        return error.code === 'ENOENT'
+            ? { ok: true, lanes: [] }
+            : { ok: false, reason: `the retired lane roots could not be read: ${String(error)}` };
+    }
+    const lanes = new Set();
+    for (const name of names) {
+        if (!name.endsWith('.json'))
+            continue;
+        let parsed;
+        try {
+            parsed = JSON.parse(await readFile(join(workspace, DIR, name), 'utf8'));
+        }
+        catch {
+            return { ok: false, reason: `the retired lane root "${name}" is unreadable` };
+        }
+        if (typeof parsed !== 'object' || parsed === null) {
+            return { ok: false, reason: `the retired lane root "${name}" is malformed` };
+        }
+        const record = parsed;
+        if (record.change !== change)
+            continue;
+        if (typeof record.lane !== 'string' || record.lane === '') {
+            return { ok: false, reason: `the retired lane root "${name}" has no lane identity` };
+        }
+        lanes.add(record.lane);
+    }
+    return { ok: true, lanes: [...lanes] };
+}
 /** Record that a child settled in a checkout; false means the record is missing. */
 export async function rememberRetiredRoot(workspace, child, root, session, link = {}) {
     for (let attempt = 0; attempt < 3; attempt += 1) {

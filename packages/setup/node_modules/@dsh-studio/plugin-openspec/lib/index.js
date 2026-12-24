@@ -294,6 +294,71 @@ function archiveGateOf(ctx) {
         return undefined;
     }
 }
+/**
+ * Pending exceptional-publication rollback data is a workspace-local journal
+ * owned by the workflows plugin. The archive route must fail closed on it even
+ * when the engine service is absent; a missing journal blocks nothing, while
+ * malformed data or an entry for this change refuses the move.
+ */
+function pendingRollbackRefusal(workspace, change) {
+    const journal = join(workspace, '.dsh', 'workflows', 'pending-publications.json');
+    let raw;
+    try {
+        raw = readFileSync(journal, 'utf8');
+    }
+    catch (error) {
+        if (error.code === 'ENOENT')
+            return undefined;
+        return 'pending exceptional-publication rollback data is unreadable';
+    }
+    try {
+        const parsed = JSON.parse(raw);
+        if (typeof parsed !== 'object' ||
+            parsed === null ||
+            Array.isArray(parsed) ||
+            parsed.v !== 1 ||
+            !Array.isArray(parsed.publications)) {
+            return 'pending exceptional-publication rollback data is malformed';
+        }
+        const publications = parsed.publications;
+        let pending = false;
+        for (const candidate of publications) {
+            if (typeof candidate !== 'object' || candidate === null || Array.isArray(candidate)) {
+                return 'pending exceptional-publication rollback data is malformed';
+            }
+            const entry = candidate;
+            if (typeof entry.change !== 'string' ||
+                entry.change === '' ||
+                typeof entry.runId !== 'string' ||
+                entry.runId === '' ||
+                !Array.isArray(entry.paths) ||
+                (entry.recordPath !== undefined && typeof entry.recordPath !== 'string') ||
+                (entry.approvalTime !== undefined && typeof entry.approvalTime !== 'string')) {
+                return 'pending exceptional-publication rollback data is malformed';
+            }
+            for (const rawPath of entry.paths) {
+                if (typeof rawPath !== 'object' || rawPath === null || Array.isArray(rawPath)) {
+                    return 'pending exceptional-publication rollback data is malformed';
+                }
+                const pathEntry = rawPath;
+                if (typeof pathEntry.path !== 'string' ||
+                    !/^openspec\/changes\/[A-Za-z0-9._-]+\/reviews\/[0-9a-f]{16}\.json$/u.test(pathEntry.path.replaceAll('\\', '/')) ||
+                    pathEntry.path.replaceAll('\\', '/').split('/').includes('..') ||
+                    (pathEntry.prior !== undefined && typeof pathEntry.prior !== 'string')) {
+                    return 'pending exceptional-publication rollback data is malformed';
+                }
+            }
+            if (entry.change === change)
+                pending = true;
+        }
+        return pending
+            ? `an exceptional publication rollback is pending for change "${change}"`
+            : undefined;
+    }
+    catch {
+        return 'pending exceptional-publication rollback data is malformed';
+    }
+}
 /** Read the optional review service at request time; absent means no review field. */
 function reviewStatusOf(ctx) {
     try {
@@ -1058,6 +1123,15 @@ function registerRoutes(ctx) {
                     }
                     if (!decision.ok)
                         return jsonResponse(409, { error: boundedReason(decision.reason) });
+                }
+                // The engine gate above may have completed pending rollback recovery.
+                // Any remaining pending/malformed journal data, or the same guard when
+                // the engine service is absent, refuses the move here.
+                const pendingRefusal = pendingRollbackRefusal(workspace, name);
+                if (pendingRefusal !== undefined) {
+                    return jsonResponse(409, {
+                        error: boundedReason(`The archive of "${name}" is refused: ${pendingRefusal}.`),
+                    });
                 }
                 // The archive family before the CLI call distinguishes the newly added
                 // row from a pre-existing archive with the same base name.

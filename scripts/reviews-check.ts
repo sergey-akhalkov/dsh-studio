@@ -14,6 +14,12 @@ import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
+  pendingApprovalPathsOf,
+  portableApprovalChangeOf,
+  readPendingPublications,
+  stagedApprovalPending,
+} from '../packages/plugin-workflows/src/host/publication-journal.ts'
+import {
   APPROVAL_MARKER_FILE,
   type ApprovalCoverage,
   type ApprovalRecordState,
@@ -153,6 +159,7 @@ async function auditChange(
   change: string,
   rule: string,
   reviewer?: ReviewerBinding,
+  withheldTaskIds?: ReadonlySet<string>,
 ): Promise<ChangeAudit> {
   let markdown: string
   try {
@@ -167,7 +174,10 @@ async function auditChange(
     tasks: parseTasksText(markdown),
     unparseable: unparseableCheckedLines(markdown),
     recordPath: (taskId) => `${displayDir}/${REVIEWS_DIRECTORY}/${taskId}.json`,
-    inspect: (taskId) => inspectPortableRecord(changeDir, taskId),
+    inspect: (taskId) =>
+      withheldTaskIds?.has(taskId) === true
+        ? { kind: 'missing' }
+        : inspectPortableRecord(changeDir, taskId),
   })
   const lines = [`${displayDir}: ${approvalSummaryLine(coverage)}`]
   for (const gap of formatApprovalGapLines(coverage)) lines.push(`  ${gap}`)
@@ -282,16 +292,35 @@ export async function auditActive(cwd: string, change: string): Promise<AuditRes
   const marker = readMarker(openspecRoot)
   if (marker.kind === 'malformed') return invalidLocalAudit(marker.error)
   const rule = approvalRuleOf(marker)
+  // Pending exceptional-publication rollback data withholds affected portable
+  // approvals until the local verdict commits or rollback completes.
+  const pending = readPendingPublications(dirname(openspecRoot))
+  if (pending.kind === 'malformed') return invalidLocalAudit(pending.error)
+  const withheld = pendingApprovalPathsOf(pending, change)
+  const withheldTaskIds = new Set<string>()
+  for (const path of withheld) {
+    const name = path.slice(path.lastIndexOf('/') + 1)
+    if (name.endsWith('.json')) withheldTaskIds.add(name.slice(0, -'.json'.length))
+  }
   const audit = await auditChange(
     changeDir,
     `openspec/changes/${change}`,
     change,
     rule,
     reviewerOf(marker),
+    withheldTaskIds,
   )
   return {
     ok: audit.ok,
-    lines: [`review approval: change "${change}" (rule "${rule}")`, ...audit.lines],
+    lines: [
+      `review approval: change "${change}" (rule "${rule}")`,
+      ...(withheld.size === 0
+        ? []
+        : [
+            `review approval: ${String(withheld.size)} portable approval(s) withheld while exceptional publication rollback is pending`,
+          ]),
+      ...audit.lines,
+    ],
   }
 }
 
@@ -652,6 +681,22 @@ function stagedArchives(nameStatus: string): string[] {
   return [...directories].sort()
 }
 
+/** Portable approval paths one staged NUL-delimited name-status adds or modifies. */
+function stagedApprovalPaths(nameStatus: string): string[] {
+  const paths = new Set<string>()
+  const fields = nameStatus.split('\0')
+  for (let index = 0; index < fields.length; ) {
+    const status = fields[index++] ?? ''
+    if (status === '') continue
+    const source = fields[index++] ?? ''
+    const destination = /^[RC]/u.test(status) ? fields[index++] : undefined
+    const candidate = /^[AMRC]/u.test(status) ? (destination ?? source) : undefined
+    if (candidate === undefined || candidate === '') continue
+    if (portableApprovalChangeOf(candidate) !== undefined) paths.add(candidate)
+  }
+  return [...paths].sort()
+}
+
 /** Audit every archived change a staged commit touches. */
 export async function auditStaged(cwd: string): Promise<AuditResult> {
   let nameStatus: string
@@ -661,8 +706,12 @@ export async function auditStaged(cwd: string): Promise<AuditResult> {
     return failClosed(`cannot read the staged changes (${message(error)})`)
   }
   const directories = stagedArchives(nameStatus)
-  if (directories.length === 0) {
-    return { ok: true, lines: ['review approval: no archived change is staged'] }
+  const stagedApprovals = stagedApprovalPaths(nameStatus)
+  if (directories.length === 0 && stagedApprovals.length === 0) {
+    return {
+      ok: true,
+      lines: ['review approval: no archived change or portable approval is staged'],
+    }
   }
   const openspecRoot = findOpenSpecRoot(cwd)
   if (openspecRoot === undefined) {
@@ -670,11 +719,42 @@ export async function auditStaged(cwd: string): Promise<AuditResult> {
   }
   const marker = readMarker(openspecRoot)
   if (marker.kind === 'malformed') return failClosed(marker.error)
+  const pending = readPendingPublications(dirname(openspecRoot))
+  if (pending.kind === 'malformed') return failClosed(pending.error)
   const rule = approvalRuleOf(marker)
   const lines = [
     `review approval: ${directories.length} staged archived change(s) (rule "${rule}")`,
   ]
   let ok = true
+  for (const path of stagedApprovals) {
+    if (stagedApprovalPending(pending, path)) {
+      ok = false
+      lines.push(
+        `review approval: staged approval ${path} is refused: exceptional publication rollback is pending for its change`,
+      )
+      continue
+    }
+    // The staged blob must equal the currently accepted on-disk approval: a
+    // stale index left behind by rollback can never carry an unfinished approval.
+    let disk: string | undefined
+    try {
+      disk = readFileSync(join(cwd, path), 'utf8')
+    } catch {
+      disk = undefined
+    }
+    let staged: string | undefined
+    try {
+      staged = git(cwd, ['show', `:${path}`])
+    } catch {
+      staged = undefined
+    }
+    if (disk === undefined || staged === undefined || disk !== staged) {
+      ok = false
+      lines.push(
+        `review approval: staged approval ${path} does not match the currently accepted on-disk approval; unstage or restage it`,
+      )
+    }
+  }
   const archiveRoot = join(openspecRoot, 'changes', 'archive')
   for (const directory of directories) {
     const changeDir = join(archiveRoot, directory)
@@ -688,7 +768,7 @@ export async function auditStaged(cwd: string): Promise<AuditResult> {
   }
   lines.push(
     ok
-      ? 'review approval: the staged archived changes are approved'
+      ? 'review approval: the staged archived changes and portable approvals are approved'
       : `review approval: refusing the commit; fix the lines above; ${MANUAL_AUDIT}`,
   )
   return { ok, lines }

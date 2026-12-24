@@ -4,8 +4,9 @@ import { samePath } from './checkout.js';
 import { commandInvocation } from './command.js';
 import { jobById, readBacklogConfig, trackerBoundaryError } from './config.js';
 import { appTokenEnv, isAppAccount } from './github.js';
-import { assignSharedChange } from './issue-delivery.js';
+import { assignSharedChange, deliverPublishedChange, ISSUE_SESSION_SERVICE_UNAVAILABLE, } from './issue-delivery.js';
 import { transitionIssueLabels } from './publisher.js';
+import { markdownProseLines } from './release-markdown.js';
 import { listIssueBindings, readCheckoutLock, readIdentity, readIssueBinding, readProposalRun, readSelection, readTaskBinding, updateIssueBinding, writeProposalRun, writeSelection, } from './state.js';
 /**
  * The proposal job: approved-only issue selection, change artifact creation on
@@ -160,7 +161,7 @@ async function readLiveProposals(input) {
 }
 function fixesOf(text) {
     const issues = [];
-    for (const line of text.split(/\r?\n/u)) {
+    for (const line of markdownProseLines(text)) {
         const issue = FIXES_LINE.exec(line)?.[1];
         if (issue !== undefined)
             issues.push(Number(issue));
@@ -987,54 +988,58 @@ async function finalizeProposalIssues(input, opened, issues) {
             env: appTokenEnv(input.token),
             ...(input.signal === undefined ? {} : { signal: input.signal }),
         });
-        if (viewed.exitCode !== 0)
-            continue;
         let labels = [];
-        try {
-            const parsed = JSON.parse(viewed.stdout);
-            if (typeof parsed === 'object' &&
-                parsed !== null &&
-                Array.isArray(parsed.labels)) {
-                labels = (parsed.labels ?? []).flatMap((entry) => typeof entry === 'string'
-                    ? [entry]
-                    : typeof entry === 'object' &&
-                        entry !== null &&
-                        typeof entry.name === 'string'
-                        ? [entry.name]
-                        : []);
+        if (viewed.exitCode === 0) {
+            try {
+                const parsed = JSON.parse(viewed.stdout);
+                if (typeof parsed === 'object' &&
+                    parsed !== null &&
+                    Array.isArray(parsed.labels)) {
+                    labels = (parsed.labels ?? []).flatMap((entry) => typeof entry === 'string'
+                        ? [entry]
+                        : typeof entry === 'object' &&
+                            entry !== null &&
+                            typeof entry.name === 'string'
+                            ? [entry.name]
+                            : []);
+                }
+            }
+            catch {
+                labels = [];
             }
         }
-        catch {
-            continue;
+        if (labels.includes(input.config.labels.propose)) {
+            await transitionIssueLabels({
+                root: input.root,
+                issue,
+                add: [input.config.labels.proposeDone],
+                remove: [input.config.labels.propose],
+                token: input.token,
+                gh: input.gh,
+                ...(input.signal === undefined ? {} : { signal: input.signal }),
+            });
         }
-        if (!labels.includes(input.config.labels.propose))
-            continue;
-        await transitionIssueLabels({
-            root: input.root,
-            issue,
-            add: [input.config.labels.proposeDone],
-            remove: [input.config.labels.propose],
-            token: input.token,
-            gh: input.gh,
-            ...(input.signal === undefined ? {} : { signal: input.signal }),
-        });
         const binding = await readIssueBinding(input.root, issue);
         if (binding !== undefined) {
             const at = new Date().toISOString();
+            const event = `pull-request:${String(opened.number)}`;
             await updateIssueBinding(input.root, issue, (current) => ({
                 ...current,
                 change,
                 stage: 'propose',
-                stageHistory: [
-                    ...current.stageHistory,
-                    {
-                        stage: 'propose',
-                        event: `pull-request:${String(opened.number)}`,
-                        status: 'completed',
-                        at,
-                        change,
-                    },
-                ],
+                stageHistory: current.stageHistory.some((entry) => entry.stage === 'propose' && entry.event === event)
+                    ? current.stageHistory
+                    : [
+                        ...current.stageHistory,
+                        {
+                            stage: 'propose',
+                            event,
+                            status: 'completed',
+                            at,
+                            change,
+                            pullRequest: opened.number,
+                        },
+                    ],
                 updatedAt: at,
             }));
         }
@@ -1416,6 +1421,29 @@ function stringArray(value) {
         return [];
     return value.filter((entry) => typeof entry === 'number' && Number.isSafeInteger(entry) && entry > 0);
 }
+/**
+ * Keep a published proposal recoverable when its issue-session delivery did
+ * not settle: the next open resolves the same pull request through the
+ * existing pending-publication path, then retries the idempotent delivery.
+ */
+async function retainProposalDelivery(input) {
+    const run = await readProposalRun(input.root, input.runId);
+    if (run === undefined)
+        return;
+    await writeProposalRun(input.root, {
+        runId: input.runId,
+        used: run.used,
+        published: run.published,
+        pending: {
+            change: input.change,
+            branch: input.opened.branch,
+            issues: [...input.issues],
+            usedBefore: run.used.filter((issue) => !input.issues.includes(issue)),
+            publishedBefore: Math.max(0, run.published - 1),
+            startedAt: input.now(),
+        },
+    });
+}
 /** The proposal job tool: select, prepare, and open. */
 export function buildProposalTool(deps) {
     const readConfig = deps.readConfig ?? readBacklogConfig;
@@ -1499,11 +1527,13 @@ export function buildProposalTool(deps) {
             }
             const token = await deps.token(root, signal);
             const reviews = deps.reviews();
-            return openProposal({
+            const issues = stringArray(args.issues);
+            const name = typeof args.name === 'string' ? args.name : '';
+            const opened = await openProposal({
                 root,
                 config,
-                name: typeof args.name === 'string' ? args.name : '',
-                issues: stringArray(args.issues),
+                name,
+                issues,
                 title: typeof args.title === 'string' ? args.title : '',
                 ...(typeof args.body === 'string' ? { body: args.body } : {}),
                 gh: deps.gh,
@@ -1515,6 +1545,65 @@ export function buildProposalTool(deps) {
                 ...(deps.now === undefined ? {} : { now: deps.now }),
                 ...(signal === undefined ? {} : { signal }),
             });
+            const session = deps.sessions?.();
+            const schedule = deps.schedule?.();
+            const bindings = schedule === undefined ? await listIssueBindings(root) : [];
+            const retainsDelivery = schedule !== undefined || bindings.some((binding) => issues.includes(binding.issue));
+            const deliveryError = async (message) => {
+                if (retainsDelivery) {
+                    await retainProposalDelivery({
+                        root,
+                        runId,
+                        change: name,
+                        opened,
+                        issues,
+                        now: deps.now ?? Date.now,
+                    });
+                }
+                return { ...opened, deliveryError: message };
+            };
+            if (session === undefined) {
+                return deliveryError(ISSUE_SESSION_SERVICE_UNAVAILABLE);
+            }
+            const repository = config.repository ?? (await repositoryFromOrigin(root, deps.git, signal));
+            if (repository === undefined) {
+                return deliveryError('the repository identity of this checkout could not be verified; the published proposal pull request result was not delivered');
+            }
+            try {
+                const delivered = await deliverPublishedChange({
+                    root,
+                    repository,
+                    change: name,
+                    issues,
+                    ...(schedule === undefined ? {} : { schedule }),
+                    stage: 'proposal-result',
+                    stageRecord: { stage: 'propose', pullRequest: opened.number },
+                    participation: 'nightly',
+                    event: `proposal-pull-request:${String(opened.number)}@${opened.head}`,
+                    session,
+                    promptForIssue: (binding) => `Proposal pull request #${String(opened.number)} (${opened.url}) was published for change "${name}", which covers issue #${String(binding.issue)}. The owner reviews the plan on the pull request; wait for further requests.`,
+                    ...(deps.callerSessionId?.(exec) === undefined
+                        ? {}
+                        : { excludeSessionId: deps.callerSessionId?.(exec) }),
+                    ...(deps.now === undefined ? {} : { now: deps.now }),
+                    ...(signal === undefined ? {} : { signal }),
+                });
+                const deliveries = delivered.deliveries;
+                return deliveries.length === 0 && delivered.errors.length === 0
+                    ? opened
+                    : {
+                        ...opened,
+                        deliveries: deliveries.map((entry) => ({
+                            issue: entry.issue,
+                            status: entry.result.status,
+                            repeated: entry.result.repeated,
+                        })),
+                        ...(delivered.errors.length === 0 ? {} : { bindingErrors: delivered.errors }),
+                    };
+            }
+            catch (error) {
+                return deliveryError(error instanceof Error ? error.message : String(error));
+            }
         },
     };
 }

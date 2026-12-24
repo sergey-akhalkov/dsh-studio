@@ -88,6 +88,12 @@ A successful evidence call SHALL return one size-bounded aggregate containing `w
 - **THEN** the response reports omitted counts and the resulting coverage limitation without
   returning an unbounded event dump
 
+#### Scenario: The episode detail sample is capped
+
+- **WHEN** the eligible cohort contains more episodes than the returned episode detail limit
+- **THEN** the response reports the omitted episode count while outcome counts, verified results,
+  percentiles, and cost per verified result remain computed over the complete eligible cohort
+
 #### Scenario: A required source fails
 
 - **WHEN** the authorized session trajectories cannot be read
@@ -156,6 +162,59 @@ incompatible currencies, billing arrangements, or resource units into one rankin
 
 - **WHEN** attributable confirmed billing evidence and a tariff estimate cover the same consumption
 - **THEN** the confirmed charge takes precedence and the consumption contributes once
+
+#### Scenario: Confirmed charges establish cost per verified result
+
+- **WHEN** a comparable cohort has full coverage, sufficient verified results, and attributable
+  confirmed provider charges in one compatible currency
+- **THEN** its cost per verified result uses the full comparable confirmed charges and the cohort's
+  verified-result denominator, while native resource quantities remain separately reported
+
+#### Scenario: A general invoice and its route detail cover the same expenses
+
+- **WHEN** an unqualified confirmed charge and its route-qualified detail charges reference the same
+  expenses for a fully covered cohort and reconcile to one compatible total
+- **THEN** the overlapping detail is counted once, billing coverage remains complete, and cost per
+  verified result uses the comparable total once
+
+#### Scenario: Charge independence cannot be established
+
+- **WHEN** confirmed charges overlap or a general charge coexists with detail without references
+  and amounts proving whether the detail duplicates or adds to the general charge
+- **THEN** monetary cost per verified result remains unknown and no combined total is fabricated,
+  while native resource metrics remain separately reported
+
+#### Scenario: Confirmed charges are incompatible
+
+- **WHEN** supported confirmed charges for a cohort use incompatible currencies or cannot establish
+  a complete comparable basis
+- **THEN** the monetary cost per verified result remains unknown and no fabricated combined total is
+  returned
+
+#### Scenario: Confirmed charge populations scope measured coverage
+
+- **WHEN** confirmed charges use an unqualified `default` population, a measured route population,
+  an `attempts` population, or a population matching no measured cohort member
+- **THEN** `default` covers the whole measured cohort, route-qualified charges cover only their
+  measured routes, `attempts` covers only attributed independent attempts, and an unmatched
+  population establishes no coverage; route-qualified charges establish complete coverage only when
+  every measured route and attributed attempt population is covered in one compatible currency, with
+  every confirmed charge population matching a measured route or attributed attempt population
+
+#### Scenario: Confirmed charges cover only part of the measured cohort
+
+- **WHEN** attributable confirmed charges leave any measured route or attributed attempt population
+  without a confirmed charge, or a charge population matches no measured cohort population
+- **THEN** billing coverage relative to the measured cohort is incomplete, the monetary cost per
+  verified result remains unknown, and native resource metrics remain separately reported
+
+#### Scenario: Fully covered routes have an extra unmatched charge
+
+- **WHEN** confirmed charges cover every measured route in one currency but an additional confirmed
+  charge names a route outside the measured cohort
+- **THEN** billing coverage is incomplete, the unmatched charge cannot enter whole-cohort monetary
+  effectiveness, monetary cost per verified result remains unknown, and native resource metrics stay
+  separately reported
 
 #### Scenario: Only tariff-based evidence is available
 
@@ -278,8 +337,9 @@ It MUST NOT bundle commercial values, substitute another route's price, or acces
 #### Scenario: Consumption occurs at a tariff boundary
 
 - **WHEN** one interval ends at the instant another interval for the same route begins
-- **THEN** consumption at that instant uses the new interval and consumption immediately before it
-  uses the earlier interval
+- **THEN** each message's consumption is priced at its own timestamp: consumption at that instant
+  uses the new interval and consumption immediately before it uses the earlier interval, so the
+  complete cost changes when volume is redistributed across the boundary
 
 #### Scenario: An open-ended interval applies
 
@@ -430,6 +490,29 @@ and cutoff.
 - **WHEN** an episode completes without a `done` checkpoint carrying non-empty verification evidence
 - **THEN** the episode remains a completed unverified result and does not increase the denominator
 
+#### Scenario: The episode sample is smaller than the cohort
+
+- **WHEN** the bounded response carries only a capped sample of the eligible episodes
+- **THEN** the cost numerator, verified-result denominator, outcome distribution, and percentiles
+  still cover the complete eligible cohort
+
+#### Scenario: An episode starts before the window and spends inside it
+
+- **WHEN** an episode started before the observation window records consumption, completes, and has
+  verified evidence inside the window
+- **THEN** its in-window consumption remains in event-time window totals and is reported separately
+  as outside the start-time eligible cohort, while cohort outcome counts, verified-result
+  denominator, distributions, and the cost numerator and denominator cover only episodes that
+  started in the window; an otherwise complete eligible cohort remains measurable
+
+#### Scenario: Crossing work has incomplete usage components
+
+- **WHEN** an episode started before the observation window records incomplete component usage inside
+  it while the start-time eligible cohort's assistant messages have complete components
+- **THEN** the effectiveness resource basis uses component coverage of the eligible cohort and stays
+  measurable, while event-time window component coverage and the missing diagnostic disclose the
+  incomplete crossing record separately from cohort efficiency
+
 #### Scenario: A checkpoint continues work
 
 - **WHEN** a checkpoint carries verification entries with outcome `continue`
@@ -466,8 +549,9 @@ and cutoff.
 
 For scheduled UTC instant `T`, the investigation SHALL use `current` `[T-24h, T)`, `previous`
 `[T-48h, T-24h)`, `recent` `[T-7d, T)`, and `historical` `[T-30d, T)`. It SHALL attribute work by event
-time, select episodes by start, and evaluate effectiveness over comparable seven- to thirty-day
-observations with stated cutoffs.
+time, select episodes by start, report event-time window spend separately from start-time
+eligible-cohort effectiveness aggregates, and evaluate effectiveness over comparable seven- to
+thirty-day observations with stated cutoffs.
 
 #### Scenario: Consumption crosses a daily boundary
 
@@ -499,8 +583,31 @@ observations with stated cutoffs.
 #### Scenario: Historical frequency exceeds current exposure
 
 - **WHEN** a scenario occurred frequently in the historical window and once in the current window
-- **THEN** today's ranking uses the single current occurrence and preserves the historical frequency
-  as supporting context
+- **THEN** today's ranking uses the single confirmed current occurrence and preserves the
+  requested-window and historical frequency as supporting context
+
+#### Scenario: A single current firing has no matched current control
+
+- **WHEN** a signal fires once in the current window without an eligible control episode today while
+  requested-window historical matched cohorts satisfy the comparative sample requirement
+- **THEN** confirmed current exposure is one actual current firing, the matched sample counts and
+  median comparison remain from the requested window, and the comparative candidate qualifies for
+  daily ranking without treating the current matched sample size as occurrence frequency
+
+#### Scenario: Longer-window selectors have no current manifestation
+
+- **WHEN** current, previous, recent, and historical evidence selectors are collected while the
+  scenario has no manifestation in the current `[T-24h, T)` window
+- **THEN** every selector reports zero confirmed current exposure for the historical-only candidate
+  or gap, preserves requested-window observed exposure and sample counts as history, ranks nothing
+  from that candidate as current, and selects no public finding
+
+#### Scenario: A boundary-start episode spends inside a daily window
+
+- **WHEN** an episode starts before a window and records consumption inside it
+- **THEN** event-time window totals include that in-window consumption, the episode stays outside the
+  start-time eligible cohort, and cohort outcome counts, distributions, and effectiveness remain
+  measured over the complete eligible cohort
 
 ### Requirement: Scheduled occurrence derivation
 
@@ -572,6 +679,21 @@ measurement unit.
 - **WHEN** cached input dominates aggregate usage without a demonstrated removable cause
 - **THEN** the investigation reports measured exposure and leaves recoverable savings unknown
 
+#### Scenario: Comparative daily saving sums current executions
+
+- **WHEN** two comparative candidates have the same matched per-episode median cost difference but
+  different confirmed current-window firing counts
+- **THEN** `DailySaving` sums the difference over each candidate's confirmed current-window affected
+  executions, the per-episode median difference remains the comparative metric, ranking orders by
+  conservative daily saving, and daily saving stays unknown when current exposure is unconfirmed
+
+#### Scenario: Different signals share one measured population
+
+- **WHEN** two comparative candidates come from different signals but the same measured episode
+  population and measurement basis, with different confirmed current-window firing counts
+- **THEN** they rank together by conservative daily saving and the higher-saving candidate leads
+  without withholding a global winner, while truly different measured populations remain incompatible
+
 ### Requirement: Evidence qualification and deterministic ranking
 
 The investigation SHALL distinguish private `signal`, rankable `measured`, and publishable `verified`
@@ -633,8 +755,16 @@ MUST NOT increase. A missing material guardrail SHALL block the optimization cla
 #### Scenario: Scorecard cohorts are compared
 
 - **WHEN** eligible episodes with and without a signal are available
-- **THEN** the comparison preserves tool-call size matching, week matching, sample counts, and
-  disclosure of any relaxed week matching
+- **THEN** the shared evidence response carries the bounded matched scorecard comparison preserving
+  tool-call size matching, week matching, sample counts, deltas, and disclosure of any relaxed week
+  matching, and those results feed the guardrail checks and comparative candidate qualification
+
+#### Scenario: A matched speed regression blocks an optimization
+
+- **WHEN** a matched signal cohort shows lower token consumption but slower comparable p50 or p90
+  active time
+- **THEN** the comparison identifies the active-time guardrail regression and candidate
+  qualification cannot produce a verified optimization from that association
 
 #### Scenario: Workload conditions differ
 
@@ -698,8 +828,10 @@ of an alternative finding.
 
 #### Scenario: A historical candidate has no current exposure
 
-- **WHEN** recent history supports a candidate but its scenario does not occur in the current window
-- **THEN** the candidate remains private and cannot consume the current publication allowance
+- **WHEN** recent history supports a comparative or measurement-gap candidate but its scenario does
+  not occur in the current window
+- **THEN** the candidate has zero confirmed current exposure, remains private, and cannot consume the
+  current publication allowance
 
 ### Requirement: Actionable measurement gaps and initial child attribution investigation
 
@@ -791,6 +923,13 @@ and performance findings before selecting a public action.
 - **WHEN** the ranking leader cannot receive a public update and another candidate qualifies
 - **THEN** the investigation selects the highest-ranked eligible candidate, preserves its actual rank,
   and explains the selection
+
+#### Scenario: A covered measurement request is not republished
+
+- **WHEN** the highest-ranked measurement request is fully covered by existing work and a lower-ranked
+  request remains eligible
+- **THEN** selection skips the covered request, chooses the highest-ranked eligible request with its
+  actual rank, and returns quiet when no request is eligible
 
 ### Requirement: Durable one-finding window decision
 
@@ -958,3 +1097,16 @@ archive, lower token volume, or missing observations, and MUST NOT close issues 
 - **WHEN** the affected scenario has not occurred or its workload, route, tariff, or observation
   horizon prevents a supported comparison
 - **THEN** verification remains pending and the existing issue stays unchanged
+
+#### Scenario: A later regression supersedes an earlier improvement
+
+- **WHEN** stored follow-up verdicts for the same identity record an improvement followed by a
+  confirmed regression, and the canonical issue is closed with a merged implementing pull request
+- **THEN** reconciliation uses the latest regressed verdict, reopens the canonical issue with its
+  occurrence comment, and does not treat the merged pull request as suppressing recurrence
+
+#### Scenario: A pending follow-up verdict keeps the issue unchanged
+
+- **WHEN** reconciliation sees implemented work and the latest stored follow-up verdict is pending
+  because comparable observations are insufficient
+- **THEN** verification stays pending and the existing issue receives no comment, reopen, or create

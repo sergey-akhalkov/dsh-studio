@@ -7,6 +7,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  realpath,
   rename,
   rm,
   stat,
@@ -16,7 +17,15 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { sectionRecordId } from '../src/host/tasks.ts'
+import { apply as applyGoalContinuity } from '../../plugin-goal-continuity/src/host/index.ts'
+import {
+  readLaneHandoff,
+  recordLaneDelivery,
+  recordLaneDispatch,
+} from '../src/host/lane-handoff.ts'
+import { laneRootReservations, laneRootStoreRoot } from '../src/host/lane-roots.ts'
+import { rememberRetiredRoot } from '../src/host/retired-roots.ts'
+import { sectionRecordId, taskIdOf } from '../src/host/tasks.ts'
 
 const parityMock = vi.hoisted(() => ({
   active: false,
@@ -38,6 +47,138 @@ vi.mock('../src/host/parity.ts', async (importOriginal) => {
   }
 })
 
+async function recoveredConflictWorkspace(): Promise<{
+  readonly workspace: string
+  readonly integrationPath: string
+  readonly mergePath: string
+  readonly writeRequired: () => Promise<void>
+}> {
+  const workspace = await tempWorkspace()
+  const git = (...args: string[]): string =>
+    execFileSync('git', args, { cwd: workspace, encoding: 'utf8' }).trim()
+  await writeFile(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
+  await mkdir(join(workspace, 'openspec', 'changes', 'auth', 'reviews'), { recursive: true })
+  await writeFile(
+    join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+    '# Tasks\n\n## 1. Lane (lane 1, owns `src/**`)\n\n- [x] 1.1 Add the engine\n',
+    'utf8',
+  )
+  const taskId = taskIdOf('Add the engine')
+  await writeFile(
+    join(workspace, 'openspec', 'changes', 'auth', 'reviews', `${taskId}.json`),
+    JSON.stringify({
+      rule: 'task-review',
+      change: 'auth',
+      scope: 'task',
+      taskId,
+      digest: 'a'.repeat(64),
+      verdict: 'PASS',
+      findings: [],
+      target: { provider: 'spawn' },
+      time: '2026-01-01T00:00:00.000Z',
+    }),
+    'utf8',
+  )
+  git('init', '-b', 'main')
+  git('config', 'user.email', 'test@example.com')
+  git('config', 'user.name', 'Test')
+  git('add', '-A')
+  git('commit', '-m', 'base')
+  const attemptedHead = git('rev-parse', 'HEAD')
+  await mkdir(join(workspace, 'src'), { recursive: true })
+  await writeFile(join(workspace, 'src', 'resolved.ts'), 'export const resolved = 1\n', 'utf8')
+  git('add', '-A')
+  git('commit', '-m', 'resolve conflict')
+  const resolvedHead = git('rev-parse', 'HEAD')
+  const { currentSpecDigest, scopedCurrentWorktreeDigest } = await import('../src/host/evidence.ts')
+  const { defaultGit } = await import('../src/host/git.ts')
+  const specDigest = await currentSpecDigest(workspace, 'auth')
+  if (specDigest === undefined) throw new Error('missing spec digest')
+  const scopeDigest = await scopedCurrentWorktreeDigest(workspace, 'auth', specDigest, defaultGit)
+  if (scopeDigest === undefined) throw new Error('missing scope digest')
+  const records = join(workspace, '.dsh', 'workflows', 'records')
+  await mkdir(join(records, 'spec-review', 'auth'), { recursive: true })
+  await writeFile(
+    join(records, 'spec-review', 'auth', 'spec.json'),
+    JSON.stringify({
+      rule: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest: specDigest,
+      verdict: 'PASS',
+      findings: [],
+      target: { provider: 'spawn' },
+      time: '2026-01-01T00:00:00.000Z',
+    }),
+    'utf8',
+  )
+  const integrationDir = join(records, 'integration-review', 'auth')
+  await mkdir(integrationDir, { recursive: true })
+  const integrationPath = join(integrationDir, 'integration.json')
+  const conflict = { baseHead: attemptedHead, branchHead: attemptedHead }
+  await writeFile(
+    integrationPath,
+    JSON.stringify({
+      rule: 'integration-review',
+      change: 'auth',
+      phase: 'integration',
+      scope: 'whole',
+      digest: scopeDigest,
+      scopeDigest,
+      reviewedHead: resolvedHead,
+      verdict: 'PASS',
+      findings: [],
+      conformance: [],
+      target: { provider: 'spawn' },
+      time: '2026-01-01T00:00:00.000Z',
+      workspace,
+      resolutionRevision: { head: resolvedHead, conflictAt: conflict },
+    }),
+    'utf8',
+  )
+  const mergePath = join(integrationDir, 'merge.json')
+  const writeRequired = async (): Promise<void> =>
+    await writeFile(
+      mergePath,
+      JSON.stringify({
+        version: 1,
+        baseRef: 'main',
+        baseHead: attemptedHead,
+        branchHead: attemptedHead,
+        state: 'review-required',
+        conflictAt: conflict,
+      }),
+      'utf8',
+    )
+  await writeRequired()
+  const runs = await import('../src/host/runs.ts')
+  const { HostAuth } = await import('../src/host/host-auth.ts')
+  const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+  const created = runs.createRun({
+    definition: 'integration-review',
+    trigger: 'turn.stopping',
+    session: 'session-1',
+    workspace,
+    context: { name: 'auth' },
+    steps: ['review'],
+    now: 1_000,
+  })
+  const completed = runs.setRunStatus(
+    runs.settleStep(created, 'review', 'done', {
+      at: 2_000,
+      evidence: {
+        kind: 'record',
+        path: '.dsh/workflows/records/integration-review/auth/integration.json',
+        digest: scopeDigest,
+      },
+    }),
+    'completed',
+    2_000,
+  )
+  await runs.writeRun(workspace, completed, auth)
+  return { workspace, integrationPath, mergePath, writeRequired }
+}
 describe('managed merge host services', () => {
   it('provides the merge gate and the shared integration status service', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -64,6 +205,34 @@ describe('managed merge host services', () => {
       | undefined
     expect(typeof gate?.authorize).toBe('function')
     expect(typeof gate?.baseUpdate).toBe('function')
+  })
+
+  it('does not leave a merge gate reference when its service registration fails', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    await mkdir(join(workspace, 'openspec', 'changes', 'auth'), { recursive: true })
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+      '- [x] 1.1 Task\n',
+      'utf8',
+    )
+    const host = fakeHost(workspace)
+    const ctx = host.ctx as unknown as {
+      provide: (name: string, value: unknown) => void
+      get: (name: string) => unknown
+    }
+    const provide = ctx.provide.bind(ctx)
+    ctx.provide = (name: string, value: unknown): void => {
+      if (name === 'workflowsMergeGate') throw new Error('registration failed')
+      provide(name, value)
+    }
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      apply(host.ctx as never)
+      expect(ctx.get('workflowsMergeGate')).toBeUndefined()
+    } finally {
+      error.mockRestore()
+    }
   })
 
   it('denies an unauthorized final change merge before execution', async () => {
@@ -227,6 +396,209 @@ describe('managed merge host services', () => {
       gate.authorize = original
     }
   })
+
+  it('records review-required before aborting an actual managed merge conflict', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const baseDir = await tempWorkspace()
+    const workspace = join(baseDir, 'target')
+    const source = join(baseDir, 'source')
+    await mkdir(workspace, { recursive: true })
+    const git = (cwd: string, ...args: string[]): string =>
+      execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+    git(workspace, 'init', '-b', 'main')
+    git(workspace, 'config', 'user.email', 'test@example.com')
+    git(workspace, 'config', 'user.name', 'Test')
+    await writeFile(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
+    await writeFile(join(workspace, 'conflict.txt'), 'base\n', 'utf8')
+    await mkdir(join(workspace, 'openspec', 'changes', 'auth'), { recursive: true })
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+      '- [ ] 1.1 Task\n',
+      'utf8',
+    )
+    git(workspace, 'add', '-A')
+    git(workspace, 'commit', '-m', 'base')
+    git(workspace, 'worktree', 'add', '-b', 'automation/impl/auth', source, 'main')
+    await writeFile(join(source, 'conflict.txt'), 'branch side\n', 'utf8')
+    git(source, 'add', '-A')
+    git(source, 'commit', '-m', 'branch edit')
+    const branchHead = git(source, 'rev-parse', 'HEAD')
+    await writeFile(join(workspace, 'conflict.txt'), 'main side\n', 'utf8')
+    git(workspace, 'add', '-A')
+    git(workspace, 'commit', '-m', 'main edit')
+    const baseHead = git(workspace, 'rev-parse', 'HEAD')
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const gate = (host.ctx.get as (name: string) => unknown)('workflowsMergeGate') as {
+      authorize: (input: unknown) => Promise<{ ok: boolean }>
+    }
+    const original = gate.authorize
+    gate.authorize = async () => ({ ok: true })
+    try {
+      const payload = {
+        agent: host.agent,
+        callId: 'call-managed-conflict',
+        name: 'pwsh',
+        arguments: { command: 'git merge automation/impl/auth' },
+      }
+      expect(
+        await host.emit('tools/pre-execute', payload, async () => ({ kind: 'continue' })),
+      ).toEqual({ kind: 'continue' })
+      const result = await host.emit(
+        'tools/execute',
+        { ...payload, signal: new AbortController().signal },
+        async () => ({ isError: false }),
+      )
+      expect(result).toMatchObject({ isError: true })
+    } finally {
+      gate.authorize = original
+    }
+    expect(() => git(workspace, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD')).toThrow()
+    const { readMergeState } = await import('../src/host/merge-authorization.ts')
+    const obligation = {
+      ok: true,
+      state: {
+        state: 'review-required',
+        baseRef: 'main',
+        baseHead,
+        branchHead,
+        conflictAt: { baseHead, branchHead },
+      },
+    }
+    expect(await readMergeState(source, 'auth')).toMatchObject(obligation)
+    expect(await readMergeState(workspace, 'auth')).toEqual({ ok: true })
+    const restarted = fakeHost(workspace)
+    apply(restarted.ctx as never)
+    expect(await readMergeState(source, 'auth')).toMatchObject(obligation)
+    const statusService = (restarted.ctx.get as (name: string) => unknown)(
+      'workflowsReviewStatus',
+    ) as
+      | {
+          integrationStatus?: (
+            workspace: string,
+            change: string,
+          ) => Promise<{ state?: string } | undefined>
+        }
+      | undefined
+    if (statusService?.integrationStatus !== undefined) {
+      expect(await statusService.integrationStatus(source, 'auth')).toMatchObject({
+        state: 'review-required',
+      })
+    }
+    const restartedGate = (restarted.ctx.get as (name: string) => unknown)(
+      'workflowsMergeGate',
+    ) as {
+      authorize: (input: unknown) => Promise<{ ok: boolean }>
+    }
+    expect(
+      await restartedGate.authorize({
+        workspace: source,
+        change: 'auth',
+        branch: 'automation/impl/auth',
+        base: 'main',
+      }),
+    ).toMatchObject({ ok: false })
+  })
+
+  it('reconciles an uncleared conflict obligation from status and a reused stored PASS', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { workspace, integrationPath, writeRequired } = await recoveredConflictWorkspace()
+    const { readMergeState } = await import('../src/host/merge-authorization.ts')
+    const host = fakeHost(workspace)
+    apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+    const service = (host.ctx.get as (name: string) => unknown)('workflowsReviewStatus') as
+      | {
+          integrationStatus: (
+            workspace: string,
+            change: string,
+          ) => Promise<{
+            readonly state?: string
+            readonly readiness?: { readonly ready?: boolean }
+          }>
+        }
+      | undefined
+    if (service === undefined) throw new Error('the integration status service is missing')
+    const record = JSON.parse(await readFile(integrationPath, 'utf8')) as Record<string, unknown>
+    // A PASS bound to another workspace cannot clear the obligation.
+    await writeFile(
+      integrationPath,
+      JSON.stringify({ ...record, workspace: join(workspace, 'foreign') }),
+      'utf8',
+    )
+    expect(await service.integrationStatus(workspace, 'auth')).toMatchObject({
+      state: 'review-required',
+    })
+    expect(await readMergeState(workspace, 'auth')).toMatchObject({
+      ok: true,
+      state: { state: 'review-required' },
+    })
+    // The covering PASS clears the leftover marker on the next status read.
+    await writeFile(integrationPath, JSON.stringify(record), 'utf8')
+    expect(await service.integrationStatus(workspace, 'auth')).toMatchObject({
+      state: 'ready',
+      readiness: { ready: true },
+    })
+    expect(await readMergeState(workspace, 'auth')).toMatchObject({
+      ok: true,
+      state: { state: 'ready' },
+    })
+    // Reusing the stored PASS also reconciles a marker left by a failed write.
+    await writeRequired()
+    const runs = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const pending = runs.createRun({
+      definition: 'integration-review',
+      trigger: 'turn.stopping',
+      session: 'session-1',
+      workspace,
+      context: { name: 'auth', explicitReview: true },
+      steps: ['review'],
+      now: 3_000,
+    })
+    await runs.writeRun(workspace, pending, auth)
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+    const advanced = await runs.readAuthenticatedRun(workspace, pending.id, auth)
+    expect(advanced?.status).toBe('completed')
+    expect(await readMergeState(workspace, 'auth')).toMatchObject({
+      ok: true,
+      state: { state: 'ready' },
+    })
+  }, 120_000)
+
+  it('keeps and retries a conflict obligation when its reconciliation write fails', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { workspace } = await recoveredConflictWorkspace()
+    const { readMergeState } = await import('../src/host/merge-authorization.ts')
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    const service = (host.ctx.get as (name: string) => unknown)('workflowsReviewStatus') as
+      | {
+          integrationStatus: (
+            workspace: string,
+            change: string,
+          ) => Promise<{ readonly state?: string }>
+        }
+      | undefined
+    if (service === undefined) throw new Error('the integration status service is missing')
+    runStoreFaults.mergeStateWrite = 'EIO'
+    try {
+      expect(await service.integrationStatus(workspace, 'auth')).toMatchObject({
+        state: 'review-required',
+      })
+      expect(await readMergeState(workspace, 'auth')).toMatchObject({
+        ok: true,
+        state: { state: 'review-required' },
+      })
+    } finally {
+      runStoreFaults.mergeStateWrite = undefined
+    }
+    expect(await service.integrationStatus(workspace, 'auth')).toMatchObject({ state: 'ready' })
+    expect(await readMergeState(workspace, 'auth')).toMatchObject({
+      ok: true,
+      state: { state: 'ready' },
+    })
+  }, 60_000)
 
   it('refuses a managed merge when its initial classification changes before execution', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -426,7 +798,8 @@ describe('managed merge host services', () => {
     )
     await writeFile(tasksFile, checkedPlan, 'utf8')
     // Ready, but the stored run names conflict A while the workspace moved to B.
-    const conflictB = { baseHead, branchHead: currentHead }
+    // B is resolved on the current head (attempted branch head is an ancestor).
+    const conflictB = { baseHead: currentHead, branchHead: baseHead }
     await writeConflict(conflictB)
     expect(
       await failedMutation(
@@ -586,8 +959,10 @@ describe('managed merge host services', () => {
         digest: scopeDigest,
         scopeDigest,
         reviewedHead,
+        workspace: source,
         verdict: 'PASS',
         findings: [],
+        conformance: [],
         target: { provider: 'spawn' },
         time: '2026-01-01T00:00:00.000Z',
       }),
@@ -826,6 +1201,12 @@ const runStoreFaults = vi.hoisted(() => ({
   onTargetPaused: undefined as (() => void) | undefined,
   /** The message a synchronous run-store write throws; `undefined` passes through. */
   syncWriteFile: undefined as string | undefined,
+  /** A rename failure code injected for lane-handoff publication. */
+  handoffRename: undefined as string | undefined,
+  /** A write failure code injected for the conflict merge-state record. */
+  mergeStateWrite: undefined as string | undefined,
+  /** A rename failure code injected for lane-root reservation publication. */
+  laneRootsRename: undefined as string | undefined,
 }))
 
 // `writeRunSync` persists a run with the synchronous fs API, so the async
@@ -947,6 +1328,13 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       if (runStoreFaults.recordWriteFile !== undefined && target.includes('/workflows/records/')) {
         return reject(runStoreFaults.recordWriteFile)
       }
+      if (
+        runStoreFaults.mergeStateWrite !== undefined &&
+        target.includes('/workflows/records/integration-review/') &&
+        target.includes('/merge.json')
+      ) {
+        return reject(runStoreFaults.mergeStateWrite)
+      }
       const inRunStore = target.includes('/workflows/runs/') && target.endsWith('.tmp')
       if (
         inRunStore &&
@@ -963,6 +1351,22 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       }
       return actual.writeFile(...args)
     }) as typeof actual.writeFile,
+    rename: (async (...args: Parameters<typeof actual.rename>) => {
+      const target = String(args[1]).replaceAll('\\', '/')
+      if (
+        runStoreFaults.handoffRename !== undefined &&
+        target.includes('/workflows/lane-handoff/')
+      ) {
+        return reject(runStoreFaults.handoffRename)
+      }
+      if (
+        runStoreFaults.laneRootsRename !== undefined &&
+        target.includes('/.dsh/lane-roots.json')
+      ) {
+        return reject(runStoreFaults.laneRootsRename)
+      }
+      return actual.rename(...args)
+    }) as typeof actual.rename,
   }
 })
 
@@ -997,6 +1401,9 @@ afterEach(async () => {
   runStoreFaults.pauseTargetFor = undefined
   runStoreFaults.onTargetPaused = undefined
   runStoreFaults.syncWriteFile = undefined
+  runStoreFaults.handoffRename = undefined
+  runStoreFaults.mergeStateWrite = undefined
+  runStoreFaults.laneRootsRename = undefined
   for (const cleanup of DEFINITION_CLEANUPS.splice(0)) cleanup()
   for (const host of HOSTS.splice(0)) host.dispose()
   await Promise.all(
@@ -1020,6 +1427,18 @@ function fakeHost(
     readonly toolExecute?: boolean
     readonly userQuestions?: boolean
     readonly answer?: string
+    /** Raw DSH question answerer override for owner-confirmation tests. */
+    readonly userQuestionsAsk?: (request: {
+      readonly questions: ReadonlyArray<{ readonly id: string; readonly question: string }>
+      readonly agent?: unknown
+      readonly signal?: AbortSignal
+    }) => Promise<{
+      readonly answers: ReadonlyArray<{
+        readonly id: string
+        readonly selected?: readonly string[]
+        readonly custom?: string
+      }>
+    }>
     readonly workspaces?: Readonly<Record<string, string>>
     readonly automation?: boolean
     /** Default true: the retained whole-spec signal; false restores the owned step. */
@@ -1057,6 +1476,8 @@ function fakeHost(
     readonly amendmentJournalState?: 'ok' | 'missing' | 'unreadable'
     /** Omit the goal-continuity supervisor service from the host. */
     readonly noGoalContinuity?: boolean
+    /** Default true: probe again while a prepared decision is still pending. */
+    readonly loopPrepared?: boolean
   } = {},
 ): {
   readonly ctx: Record<string, unknown>
@@ -1438,13 +1859,23 @@ function fakeHost(
             : { amendmentJournalStateFor: () => options.amendmentJournalState }),
         }
       }
-      if (name === 'userQuestions' && options.userQuestions === true) {
+      if (
+        name === 'userQuestions' &&
+        (options.userQuestions === true || options.userQuestionsAsk !== undefined)
+      ) {
         return {
-          ask: async (request: { questions: Array<{ id: string }>; agent?: unknown }) => {
+          ask: async (request: {
+            questions: Array<{ id: string; question: string }>
+            agent?: unknown
+            signal?: AbortSignal
+          }) => {
             // The live service scopes the answerer by the live agent; without it
             // no answerer accepts the question.
             if (request.agent === undefined) {
               throw new Error('no user-questions answerer accepted the request')
+            }
+            if (options.userQuestionsAsk !== undefined) {
+              return await options.userQuestionsAsk(request)
             }
             return {
               answers: request.questions.map((question) => ({
@@ -1509,6 +1940,7 @@ function fakeHost(
       if (typeof disposer === 'function') disposers.push(disposer)
       return () => {}
     },
+    inject(): void {},
   }
   const host = {
     ctx,
@@ -1578,6 +2010,7 @@ function fakeHost(
           .slice(steerStart)
           .some((message) => JSON.stringify(message).includes('workflows state is being prepared'))
         const transient = reason.includes('workflows state is being prepared')
+        if (options.loopPrepared === false) return outcome
         for (let index = steers.length - 1; index >= steerStart; index -= 1) {
           if (JSON.stringify(steers[index]).includes('workflows state is being prepared')) {
             steers.splice(index, 1)
@@ -1708,6 +2141,103 @@ describe('engine host wiring', () => {
     const hint = command?.input?.hint
     expect(typeof hint).toBe('string')
     expect(hint).toContain('adopt <name>')
+    expect(hint).toContain('retry-policy <runId>')
+  })
+
+  it('never prompts ordinary status calls and asks once for a refused policy recovery', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const changeDir = join(workspace, 'openspec', 'changes', 'auth')
+    await mkdir(changeDir, { recursive: true })
+    await writeFile(join(changeDir, 'proposal.md'), '# Proposal\n', 'utf8')
+    const [{ HostAuth }, runs, { currentSpecDigest }, review] = await Promise.all([
+      import('../src/host/host-auth.ts'),
+      import('../src/host/runs.ts'),
+      import('../src/host/evidence.ts'),
+      import('../src/host/review.ts'),
+    ])
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const run = runs.createRun({
+      definition: { id: 'spec-review', name: 'Whole-spec review', version: 1 },
+      trigger: 'turn.stopping',
+      session: 'session-1',
+      workspace,
+      context: { name: 'auth' },
+      steps: ['review'],
+      now: 1_000,
+    })
+    await runs.writeRun(workspace, run, auth)
+    const digest = await currentSpecDigest(workspace, 'auth')
+    if (digest === undefined) throw new Error('the change digest is unavailable')
+    const written = await review.writeLocalReviewRecord(workspace, {
+      definition: 'spec-review',
+      rule: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest,
+      verdict: 'ERROR',
+      failureClass: 'permission',
+      error:
+        'CYBER_POLICY: the provider refused this review under its cybersecurity policy (Subagent failure (code: CYBER_POLICY)); no approval was produced',
+      findings: [],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      runId: run.id,
+      time: new Date().toISOString(),
+    })
+    expect(written.ok).toBe(true)
+    const asked: unknown[] = []
+    const host = fakeHost(workspace)
+    ;(host.ctx as { provide: (name: string, value: unknown) => void }).provide('userQuestions', {
+      ask: async (request: {
+        questions: ReadonlyArray<{ id: string }>
+      }): Promise<{ answers: Array<{ id: string; selected: string[] }> }> => {
+        asked.push(request)
+        return {
+          answers: request.questions.map((question) => ({
+            id: question.id,
+            selected: ['no'],
+          })),
+        }
+      },
+    })
+    apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    const command = host.commands.find((entry) => entry.name === 'workflows') as {
+      handler: (invocation: unknown) => Promise<{ kind?: string; text?: string }>
+    }
+    const status = await command.handler({
+      agent: host.agent,
+      commandId: 'cmd-policy-status',
+      rawInput: ' status',
+      attachments: [],
+      signal: new AbortController().signal,
+    })
+    expect(status.kind).not.toBe('error')
+    expect(asked).toHaveLength(0)
+    const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as {
+      execute: (
+        args: Record<string, unknown>,
+        context: { agent: unknown; signal?: AbortSignal },
+      ) => Promise<{ text?: string }>
+    }
+    await tool.execute({ action: 'status', runId: run.id }, { agent: host.agent })
+    expect(asked).toHaveLength(0)
+    const refused = await command.handler({
+      agent: host.agent,
+      commandId: 'cmd-policy-recover',
+      rawInput: ` retry-policy ${run.id}`,
+      attachments: [],
+      signal: new AbortController().signal,
+    })
+    expect(refused.kind).toBe('error')
+    expect(refused.text).toContain('not confirmed')
+    expect(asked).toHaveLength(1)
+    const serialized = JSON.stringify(asked[0])
+    expect(serialized).toContain('CYBER_POLICY')
+    expect(serialized).toContain(run.id)
+    delete process.env.DSH_WORKFLOWS_HOST_KEY
   })
 })
 
@@ -6446,7 +6976,7 @@ describe('turn-close lane dispatch', () => {
     runStoreFaults.syncWriteFile = 'simulated run-store write failure'
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
     const refusal = steered(host)
-    expect(refusal).toContain('settled on FINDINGS')
+    expect(refusal).toContain('review start failed')
     expect(refusal).toContain('simulated run-store write failure')
     expect(await taskRuns(workspace)).toHaveLength(0)
     // The next close retries the unit once the write fault is gone.
@@ -6536,35 +7066,18 @@ describe('turn-close lane dispatch', () => {
       auth,
     )
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-    expect(steered(host)).toContain('settled on FINDINGS')
-    // The delivered close refusal names the concentrated class and both next actions.
-    expect(steered(host)).toContain('concentrated classes: path-boundary (2)')
-    expect(steered(host)).toContain('design change')
-    expect(steered(host)).toContain('owner decision')
-    expect(steered(host)).toContain('filed issue')
-    const maximum = definitionsRegistry.installed('spec-review')?.definition.settings.maxBlocks ?? 3
-    const settledSteers = (): number => steered(host).split('settled on FINDINGS').length - 1
-    const pendingDeliveries = (): number =>
-      delivered.filter((text) => text.includes('workflows state is being prepared')).length
-    // A code write makes the verification obligation due; the settled review
-    // keeps the ownership, so verification is evaluated only after the bound.
+    // Whole-scope FINDINGS is a repair handoff: the close is allowed silently,
+    // starts no reviewer, and records no violation.
+    expect(host.steers).toHaveLength(0)
+    expect(steered(host)).not.toContain('settled on FINDINGS')
+    // A code write makes the verification obligation due; the repair handoff
+    // releases only the review obligation, so verification still refuses.
     await gateWrite(host, 'src/app.ts')
-    for (let close = 1; close < maximum; close += 1) {
-      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-    }
-    const settledAtBound = settledSteers()
-    expect(settledAtBound).toBeGreaterThan(0)
-    expect(settledSteers()).toBe(maximum)
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-    // The settled-verdict refusal obeys the per-turn review delivery bound: the
-    // remaining attempts submit nothing for the verdict, while the verification
-    // obligation still applies its own rule after the bound.
-    expect(settledSteers()).toBe(settledAtBound)
-    expect(pendingDeliveries()).toBeGreaterThanOrEqual(0)
     expect(steered(host)).toContain('Run the configured verification command')
     // The next close starts no round: the record and the step stay unchanged.
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
-    expect(settledSteers()).toBe(settledAtBound + 1)
+    expect(steered(host)).not.toContain('settled on FINDINGS')
     const unchanged = JSON.parse(await readFile(join(workspace, recordPath), 'utf8')) as {
       verdict: string
     }
@@ -6720,7 +7233,8 @@ describe('turn-close lane dispatch', () => {
       'utf8',
     )
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-    expect(steered(host)).toContain('settled on FINDINGS')
+    // Current FINDINGS is a repair handoff: the close is allowed silently.
+    expect(steered(host)).toBe('')
     // The trigger is suppressed instead of starting a reviewer-less run.
     const journalFile = join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl')
     const rows = (await readFile(journalFile, 'utf8').catch(() => ''))
@@ -6740,7 +7254,7 @@ describe('turn-close lane dispatch', () => {
         (row) =>
           row.reason === 'run-suppressed' &&
           String(row.detail).includes('settled on FINDINGS') &&
-          String(row.detail).includes('start a fresh round'),
+          String(row.detail).includes('re-review after the reviewed inputs change'),
       ),
     ).toBe(true)
     const runs = await import('../src/host/runs.ts')
@@ -6897,14 +7411,8 @@ describe('turn-close lane dispatch', () => {
       auth,
     )
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-    expect(steered(host)).toContain('due review unit(s)')
-    expect(steered(host)).toContain('settled on FINDINGS')
-    expect(steered(host)).toContain('start a fresh round')
-    expect(steered(host)).toContain('concentrated classes: path-boundary (2)')
-    expect(steered(host)).toContain('design change')
-    expect(steered(host)).toContain('owner decision')
-    expect(steered(host)).toContain('filed issue')
-    expect(steered(host)).not.toContain('missing-test (1)')
+    expect(steered(host)).not.toContain('due review unit(s)')
+    expect(steered(host)).not.toContain('start a fresh round')
     expect(await taskRuns(workspace)).toHaveLength(1)
     // An unrelated later write does not reopen the lane verdict.
     await writeFile(join(workspace, 'README.md'), 'an unrelated write\n', 'utf8')
@@ -7037,7 +7545,9 @@ describe('turn-close lane dispatch', () => {
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
     const text = steered(host)
     expect(text).toContain('settled on ERROR (invalid-output)')
-    expect(text).toContain('start a fresh round')
+    expect(text).toContain(
+      'an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception',
+    )
     expect(await taskRuns(workspace)).toHaveLength(0)
   })
 
@@ -7080,7 +7590,7 @@ describe('turn-close lane dispatch', () => {
     expect(steered(host)).toContain('"other"')
   })
 
-  it('names a settled task FINDINGS with its concentrated class and both next actions', async () => {
+  it('accepts a settled task FINDINGS as repair handoff without starting a reviewer', async () => {
     const workspace = await gitGateWorkspace(`# Tasks
 
 - [x] 0.1 Lane findings task
@@ -7133,12 +7643,7 @@ describe('turn-close lane dispatch', () => {
       'utf8',
     )
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-    const text = steered(host)
-    expect(text).toContain(`task (${taskId}) is settled on FINDINGS`)
-    expect(text).toContain('concentrated classes: state-persistence (2)')
-    expect(text).toContain('design change')
-    expect(text).toContain('owner decision')
-    expect(text).toContain('filed issue')
+    expect(steered(host)).toBe('')
     expect(await taskRuns(workspace)).toHaveLength(0)
   })
 
@@ -8678,6 +9183,47 @@ describe('dedupe after reload', () => {
 })
 
 describe('intent production path', () => {
+  const installIntentWatch = async (workspace: string): Promise<void> => {
+    const { installDefinition } = await import('../src/host/approval-store.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const definition = {
+      v: 1,
+      id: 'intent-watch',
+      name: 'Intent watch',
+      version: 1,
+      trigger: {
+        kind: 'intent',
+        match: { intent: 'new-change', classifier: 'heuristic-v1' },
+        mode: 'active',
+        dedupe: 'turn',
+      },
+      settings: {
+        allowModelStart: false,
+        risk: 'low',
+        gateOwnership: 'own',
+        maxBlocks: 3,
+        allowIntent: true,
+      },
+      steps: [
+        {
+          id: 'observe',
+          title: 'Observe',
+          executor: 'main',
+          prompt: 'Observe.',
+          evidence: { kind: 'file', path: 'out.md' },
+          next: 'end',
+        },
+      ],
+    }
+    await writeFile(
+      join(workspace, 'intent.json'),
+      `${JSON.stringify(definition, null, 2)}\n`,
+      'utf8',
+    )
+    await installDefinition(workspace, join(workspace, 'intent.json'), auth)
+  }
+
   it('classifies a user message and starts a confirmed active intent run', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await tempWorkspace()
@@ -8857,6 +9403,112 @@ describe('intent production path', () => {
     await pending
     const stored = await runsModule.listAuthenticatedRuns(workspace, auth)
     expect(stored.map((entry) => entry.id)).toEqual([rivalId])
+  })
+
+  it('does not start an intent run when only the recorded turn stop is set', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    await installIntentWatch(workspace)
+    const host = fakeHost(workspace)
+    apply(host.ctx as never, { allowIntent: true })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const preStep = host.emit(
+      'agent/pre-step',
+      {
+        agent: host.agent,
+        turn: 6,
+        step: 1,
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: 'Please start a new change for auth' }] },
+        ],
+        signal: new AbortController().signal,
+        modelSelection: { provider: 'p', model: 'm' },
+      },
+      async () => ({ kind: 'continue' }),
+    )
+    const stopping = host.emit('agent/turn-stopping', {
+      agent: host.agent,
+      turn: 6,
+      signal: AbortSignal.abort(),
+    })
+    await Promise.all([preStep, stopping])
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const runsModule = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    expect(await runsModule.listAuthenticatedRuns(workspace, auth)).toHaveLength(0)
+  })
+
+  it('exits intent preparation promptly when the turn stops during the snapshot read', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    await installIntentWatch(workspace)
+    const runsModule = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    await runsModule.writeRun(
+      workspace,
+      runsModule.createRun({
+        definition: 'seed',
+        trigger: 'turn.stopping',
+        session: 'session-2',
+        workspace,
+        context: {},
+        steps: ['one'],
+        id: 'run-intent-seed',
+        now: 1_000,
+      }),
+      auth,
+    )
+    const verified = await runsModule.listAuthenticatedRunsReporting(workspace, auth)
+    expect(verified.complete).toBe(true)
+    const host = fakeHost(workspace)
+    apply(host.ctx as never, { allowIntent: true })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    let releaseRead: () => void = () => undefined
+    const readGate = new Promise<void>((resolve) => {
+      releaseRead = resolve
+    })
+    let paused = (): void => undefined
+    const pausedGate = new Promise<void>((resolve) => {
+      paused = resolve
+    })
+    runStoreFaults.pauseNextRead = readGate
+    runStoreFaults.onReadPaused = () => paused()
+    runStoreFaults.pauseReadFor = (path) => path.endsWith('/.dsh/workflows/runs.verified.json')
+    try {
+      const controller = new AbortController()
+      const preStep = host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 7,
+          step: 1,
+          messages: [
+            {
+              role: 'user',
+              content: [{ type: 'text', text: 'Please start a new change for auth' }],
+            },
+          ],
+          signal: controller.signal,
+          modelSelection: { provider: 'p', model: 'm' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      await pausedGate
+      controller.abort()
+      const outcome = await Promise.race([
+        Promise.resolve(preStep).then(() => 'done'),
+        new Promise<string>((resolve) => setTimeout(() => resolve('timeout'), 5_000)),
+      ])
+      expect(outcome).toBe('done')
+      expect(await runsModule.listAuthenticatedRuns(workspace, auth)).toHaveLength(1)
+    } finally {
+      releaseRead()
+      runStoreFaults.pauseNextRead = undefined
+      runStoreFaults.pauseReadFor = undefined
+      runStoreFaults.onReadPaused = undefined
+    }
   })
 })
 
@@ -14737,7 +15389,7 @@ describe('workflows start action selectors', () => {
     if (tool === undefined) throw new Error('the workflows tool is missing')
     const runs = await import('../src/host/runs.ts')
     const { HostAuth } = await import('../src/host/host-auth.ts')
-    const { taskIdOf } = await import('../src/host/tasks.ts')
+    const { sectionRecordId, taskIdOf } = await import('../src/host/tasks.ts')
     const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
     const start = (args: Record<string, unknown>) => tool.execute(args, { agent: host.agent })
     const started = await start({
@@ -14757,7 +15409,9 @@ describe('workflows start action selectors', () => {
     let stored = await runs.listAuthenticatedRuns(workspace, auth)
     expect(stored.find((run) => run.definition.id === 'task-review')?.context).toMatchObject({
       name: 'auth',
-      taskId: taskIdOf('First task'),
+      taskId: sectionRecordId('1'),
+      section: '1',
+      taskIds: [taskIdOf('First task')],
     })
     // Review activation runs in the background now; give the first activation
     // enough time to register before starting the section-scoped review.
@@ -16000,6 +16654,56 @@ function gateShellResult(workspace: string): Record<string, unknown> {
 }
 
 /** One tagged worker start through the real pre-execute guard and lifecycle. */
+async function approvedGateWorkspace(): Promise<string> {
+  const workspace = await gitGateWorkspace(`# Tasks
+
+## 1. Engine (lane 1, owns \`src/engine/**\`)
+
+- [x] 1.1 Engine task
+`)
+  const git = (...args: string[]): void => {
+    execFileSync('git', args, { cwd: workspace, stdio: 'ignore' })
+  }
+  const taskId = taskIdOf('Engine task')
+  const reviews = join(workspace, 'openspec', 'changes', 'auth', 'reviews')
+  await mkdir(reviews, { recursive: true })
+  await writeFile(
+    join(reviews, `${taskId}.json`),
+    `${JSON.stringify({
+      rule: 'task-review',
+      change: 'auth',
+      scope: 'task',
+      taskId,
+      digest: 'a'.repeat(64),
+      verdict: 'PASS',
+      findings: [],
+      target: { provider: 'spawn' },
+      time: '2026-01-01T00:00:00.000Z',
+    })}\n`,
+    'utf8',
+  )
+  git('add', '-A')
+  git('commit', '-m', 'task approval')
+  return workspace
+}
+
+async function hostIntegrationReadiness(
+  host: ReturnType<typeof fakeHost>,
+): Promise<{ readonly ready?: boolean; readonly detail?: string }> {
+  const service = (host.ctx.get as (name: string) => unknown)('workflowsReviewStatus') as
+    | {
+        integrationStatus: (
+          workspace: string,
+          change: string,
+        ) => Promise<{
+          readonly readiness?: { readonly ready?: boolean; readonly detail?: string }
+        }>
+      }
+    | undefined
+  if (service === undefined) throw new Error('the review status service was not provided')
+  return (await service.integrationStatus(host.workspace, 'auth')).readiness ?? {}
+}
+
 async function gateWorkerStart(
   host: ReturnType<typeof fakeHost>,
   args: Record<string, unknown>,
@@ -17760,13 +18464,1496 @@ describe('lane root guard and liveness', { timeout: 120_000 }, () => {
       local: true,
       stopReason: 'completed',
     })
-    await new Promise((resolve) => setTimeout(resolve, 250))
+    await waitFor(
+      async () =>
+        (await laneRootReservations(workspace)).every(
+          (entry) => entry.change !== 'auth' && entry.lane !== 'auth#1',
+        ),
+      10_000,
+    )
     const afterExit = await gatePreExecute(
       host,
       { description: 'lane-tag: auth#1. Take lane one.', cwd: '../wt-retry' },
       'call-after-exit',
     )
     expect(afterExit).toMatchObject({ kind: 'continue' })
+  })
+
+  it('rolls back a provisional lane dispatch on failed launches and after restart', async () => {
+    const workspace = await gitGateWorkspace()
+    const options = { taskProgress: false, laneFanout: false }
+    const config = { checkpointApplicability: { minToolCalls: 1000 } }
+    const host = await engineGateHost(workspace, options, config)
+    try {
+      execFileSync('git', ['worktree', 'add', '../wt-provisional', '-b', 'wt-provisional'], {
+        cwd: workspace,
+        stdio: 'ignore',
+      })
+    } catch {
+      // An existing sibling worktree is reused.
+    }
+    const args = { description: 'lane-tag: auth#1. Take lane one.', cwd: '../wt-provisional' }
+    const failedResult = {
+      isError: true,
+      content: [{ type: 'text', text: 'the child could not start' }],
+    }
+    const first = await gatePreExecute(host, args, 'call-provisional-initial')
+    expect(first).toMatchObject({ kind: 'continue' })
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return (
+        read.ok && read.deliveries.some((entry) => entry.assignment === 'call-provisional-initial')
+      )
+    })
+    await host.emit(
+      'tools/result',
+      { agent: host.agent, callId: 'call-provisional-initial', name: 'subagent', arguments: args },
+      failedResult,
+    )
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return read.ok && read.deliveries.length === 0
+    })
+
+    const previousHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: workspace,
+      encoding: 'utf8',
+    }).trim()
+    expect(await recordLaneDispatch(workspace, 'auth', 'auth#1', 'worker-old')).toEqual({
+      ok: true,
+    })
+    expect(
+      await recordLaneDelivery(workspace, 'auth', 'auth#1', previousHead, 'worker-old'),
+    ).toEqual({ ok: true })
+    let repeat: unknown
+    await waitFor(async () => {
+      repeat = await gatePreExecute(host, args, 'call-provisional-repeat')
+      return (repeat as { readonly kind?: string } | undefined)?.kind === 'continue'
+    })
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return (
+        read.ok && read.deliveries.some((entry) => entry.assignment === 'call-provisional-repeat')
+      )
+    })
+    await host.emit(
+      'tools/result',
+      { agent: host.agent, callId: 'call-provisional-repeat', name: 'subagent', arguments: args },
+      failedResult,
+    )
+    const restored = {
+      ok: true,
+      deliveries: [{ lane: 'auth#1', head: previousHead, assignment: 'worker-old' }],
+    }
+    await waitFor(
+      async () =>
+        (await readLaneHandoff(workspace, 'auth')).ok &&
+        JSON.stringify(await readLaneHandoff(workspace, 'auth')) === JSON.stringify(restored),
+    )
+
+    // A restarted host sees the restored entry; a stale result from the older
+    // launch cannot remove a newer provisional assignment.
+    const restarted = await engineGateHost(workspace, options, config)
+    expect(await readLaneHandoff(workspace, 'auth')).toEqual(restored)
+    let next: unknown
+    await waitFor(async () => {
+      next = await gatePreExecute(restarted, args, 'call-provisional-restart')
+      return (next as { readonly kind?: string } | undefined)?.kind === 'continue'
+    })
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return (
+        read.ok && read.deliveries.some((entry) => entry.assignment === 'call-provisional-restart')
+      )
+    })
+    await restarted.emit(
+      'tools/result',
+      {
+        agent: restarted.agent,
+        callId: 'call-provisional-repeat',
+        name: 'subagent',
+        arguments: args,
+      },
+      failedResult,
+    )
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(await readLaneHandoff(workspace, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', assignment: 'call-provisional-restart' }],
+    })
+    await restarted.emit(
+      'tools/result',
+      {
+        agent: restarted.agent,
+        callId: 'call-provisional-restart',
+        name: 'subagent',
+        arguments: args,
+      },
+      failedResult,
+    )
+    await waitFor(
+      async () =>
+        JSON.stringify(await readLaneHandoff(workspace, 'auth')) === JSON.stringify(restored),
+    )
+  })
+
+  it('keeps the reservation and provisional assignment when an initial rollback rename fails', async () => {
+    const workspace = await gitGateWorkspace()
+    const host = await engineGateHost(
+      workspace,
+      { taskProgress: false, laneFanout: false },
+      { checkpointApplicability: { minToolCalls: 1000 } },
+    )
+    try {
+      try {
+        execFileSync(
+          'git',
+          ['worktree', 'add', '../wt-rollback-initial', '-b', 'wt-rollback-initial'],
+          { cwd: workspace, stdio: 'ignore' },
+        )
+      } catch {
+        // An existing sibling worktree is reused.
+      }
+      const args = {
+        description: 'lane-tag: auth#1. Take lane one.',
+        cwd: '../wt-rollback-initial',
+      }
+      const callId = 'call-rollback-initial'
+      expect(await gatePreExecute(host, args, callId)).toMatchObject({ kind: 'continue' })
+      await waitFor(async () => {
+        const read = await readLaneHandoff(workspace, 'auth')
+        return read.ok && read.deliveries.some((entry) => entry.assignment === callId)
+      })
+      runStoreFaults.handoffRename = 'EIO'
+      await host.emit(
+        'tools/result',
+        { agent: host.agent, callId, name: 'subagent', arguments: args },
+        { isError: true, content: [{ type: 'text', text: 'the child could not start' }] },
+      )
+      const statusService = (host.ctx.get as (name: string) => unknown)('workflowsReviewStatus') as
+        | {
+            integrationStatus: (
+              workspace: string,
+              change: string,
+            ) => Promise<{ readonly readiness?: { readonly detail?: string } }>
+          }
+        | undefined
+      await waitFor(async () => {
+        const status = await statusService?.integrationStatus(workspace, 'auth')
+        return String(status?.readiness?.detail ?? '').includes(
+          'lane dispatch assignment could not be persisted',
+        )
+      })
+      expect(await readLaneHandoff(workspace, 'auth')).toEqual({
+        ok: true,
+        deliveries: [{ lane: 'auth#1', assignment: callId }],
+      })
+      const reservations = await laneRootReservations(workspace)
+      expect(
+        reservations.some(
+          (entry) => entry.callId === callId && entry.change === 'auth' && entry.lane === 'auth#1',
+        ),
+      ).toBe(true)
+      runStoreFaults.handoffRename = undefined
+      const retry = await gatePreExecute(host, args, 'call-rollback-initial-retry')
+      expect(retry).toMatchObject({ kind: 'deny' })
+      expect((retry as { reason?: string }).reason).toContain('already reserved')
+    } finally {
+      runStoreFaults.handoffRename = undefined
+    }
+  })
+
+  it('keeps the reservation and provisional assignment when a resume rollback rename fails', async () => {
+    const workspace = await gitGateWorkspace()
+    const host = await engineGateHost(
+      workspace,
+      {
+        taskProgress: false,
+        laneFanout: false,
+        subagents: {
+          resolveName: async (_agent: unknown, name: string) =>
+            name === 'worker-resume' ? 'child-resume' : Promise.reject(new Error('unknown')),
+        },
+      },
+      { checkpointApplicability: { minToolCalls: 1000 } },
+    )
+    try {
+      try {
+        execFileSync(
+          'git',
+          ['worktree', 'add', '../wt-resume-rollback', '-b', 'wt-resume-rollback'],
+          { cwd: workspace, stdio: 'ignore' },
+        )
+      } catch {
+        // An existing sibling worktree is reused.
+      }
+      const root = await realpath(join(workspace, '..', 'wt-resume-rollback'))
+      const session = String((host.agent.session as { readonly id?: unknown }).id)
+      await rememberRetiredRoot(await laneRootStoreRoot(workspace), 'child-resume', root, session, {
+        change: 'auth',
+        lane: 'auth#1',
+      })
+      const callId = 'call-resume-rollback'
+      const args = { agent: 'worker-resume', message: 'continue lane' }
+      const next = async (): Promise<{ readonly kind: 'continue' }> => ({ kind: 'continue' })
+      await waitFor(async () => {
+        const decision = await host.emit(
+          'tools/pre-execute',
+          { agent: host.agent, callId, name: 'send_message', arguments: args },
+          next,
+        )
+        return (decision as { readonly kind?: string } | undefined)?.kind === 'continue'
+      })
+      await waitFor(async () => {
+        const read = await readLaneHandoff(workspace, 'auth')
+        return read.ok && read.deliveries.some((entry) => entry.assignment === callId)
+      })
+      runStoreFaults.handoffRename = 'EIO'
+      await host.emit(
+        'tools/result',
+        { agent: host.agent, callId, name: 'send_message', arguments: args },
+        { isError: true, content: [{ type: 'text', text: 'the message failed' }] },
+      )
+      const statusService = (host.ctx.get as (name: string) => unknown)('workflowsReviewStatus') as
+        | {
+            integrationStatus: (
+              workspace: string,
+              change: string,
+            ) => Promise<{ readonly readiness?: { readonly detail?: string } }>
+          }
+        | undefined
+      await waitFor(async () => {
+        const status = await statusService?.integrationStatus(workspace, 'auth')
+        return String(status?.readiness?.detail ?? '').includes(
+          'lane dispatch assignment could not be persisted',
+        )
+      })
+      expect(await readLaneHandoff(workspace, 'auth')).toEqual({
+        ok: true,
+        deliveries: [{ lane: 'auth#1', assignment: callId }],
+      })
+      const reservations = await laneRootReservations(workspace)
+      expect(
+        reservations.some(
+          (entry) => entry.callId === callId && entry.change === 'auth' && entry.lane === 'auth#1',
+        ),
+      ).toBe(true)
+      runStoreFaults.handoffRename = undefined
+      await waitFor(async () => {
+        const decision = await host.emit(
+          'tools/pre-execute',
+          {
+            agent: host.agent,
+            callId: 'call-resume-rollback-retry',
+            name: 'send_message',
+            arguments: args,
+          },
+          next,
+        )
+        const refused = decision as { readonly kind?: string; readonly reason?: string } | undefined
+        return refused?.kind === 'deny' && String(refused.reason).includes('already reserved')
+      })
+    } finally {
+      runStoreFaults.handoffRename = undefined
+    }
+  })
+
+  it('keeps the reservation when both installed guards see a failed rollback write', async () => {
+    const workspace = await gitGateWorkspace('# Tasks\n\n## auth#1\n\n- [ ] 1.1 Engine task\n')
+    const host = await engineGateHost(
+      workspace,
+      { taskProgress: false, laneFanout: false },
+      { checkpointApplicability: { minToolCalls: 1000 } },
+    )
+    applyGoalContinuity(
+      host.ctx as never,
+      {
+        supervise: false,
+        checkpoint: { enabled: true, automation: false, periodic: false },
+      } as never,
+    )
+    try {
+      try {
+        execFileSync('git', ['worktree', 'add', '../wt-both-rollback', '-b', 'wt-both-rollback'], {
+          cwd: workspace,
+          stdio: 'ignore',
+        })
+      } catch {
+        // An existing sibling worktree is reused.
+      }
+      const args = {
+        description: 'lane-tag: auth#1. Take lane one.',
+        cwd: '../wt-both-rollback',
+      }
+      const callId = 'call-both-rollback'
+      expect(await gatePreExecute(host, args, callId)).toMatchObject({ kind: 'continue' })
+      await waitFor(async () => {
+        const read = await readLaneHandoff(workspace, 'auth')
+        const reservations = await laneRootReservations(workspace)
+        return (
+          read.ok &&
+          read.deliveries.some((entry) => entry.assignment === callId) &&
+          reservations.some((entry) => entry.callId === callId && entry.change === 'auth')
+        )
+      })
+      runStoreFaults.handoffRename = 'EIO'
+      await host.emit(
+        'tools/result',
+        { agent: host.agent, callId, name: 'subagent', arguments: args },
+        { isError: true, content: [{ type: 'text', text: 'the child could not start' }] },
+      )
+      await waitFor(async () =>
+        String((await hostIntegrationReadiness(host)).detail ?? '').includes(
+          'lane dispatch assignment could not be persisted',
+        ),
+      )
+      expect(await readLaneHandoff(workspace, 'auth')).toEqual({
+        ok: true,
+        deliveries: [{ lane: 'auth#1', assignment: callId }],
+      })
+      expect(
+        (await laneRootReservations(workspace)).some(
+          (entry) => entry.callId === callId && entry.change === 'auth' && entry.lane === 'auth#1',
+        ),
+      ).toBe(true)
+      runStoreFaults.handoffRename = undefined
+      const retry = await gatePreExecute(host, args, 'call-both-rollback-retry')
+      expect(retry).toMatchObject({ kind: 'deny' })
+      expect((retry as { reason?: string }).reason).toContain('already reserved')
+    } finally {
+      runStoreFaults.handoffRename = undefined
+    }
+  })
+
+  it('keeps the reservation when both installed guards cannot read it during a failed rollback', async () => {
+    const workspace = await gitGateWorkspace('# Tasks\n\n## auth#1\n\n- [ ] 1.1 Engine task\n')
+    const host = await engineGateHost(
+      workspace,
+      { taskProgress: false, laneFanout: false },
+      { checkpointApplicability: { minToolCalls: 1000 } },
+    )
+    applyGoalContinuity(
+      host.ctx as never,
+      {
+        supervise: false,
+        checkpoint: { enabled: true, automation: false, periodic: false },
+      } as never,
+    )
+    try {
+      try {
+        execFileSync('git', ['worktree', 'add', '../wt-both-readfail', '-b', 'wt-both-readfail'], {
+          cwd: workspace,
+          stdio: 'ignore',
+        })
+      } catch {
+        // An existing sibling worktree is reused.
+      }
+      const args = {
+        description: 'lane-tag: auth#1. Take lane one.',
+        cwd: '../wt-both-readfail',
+      }
+      const callId = 'call-both-readfail'
+      expect(await gatePreExecute(host, args, callId)).toMatchObject({ kind: 'continue' })
+      await waitFor(async () => {
+        const read = await readLaneHandoff(workspace, 'auth')
+        const reservations = await laneRootReservations(workspace)
+        return (
+          read.ok &&
+          read.deliveries.some((entry) => entry.assignment === callId) &&
+          reservations.some((entry) => entry.callId === callId && entry.change === 'auth')
+        )
+      })
+      let readFailed = false
+      runStoreFaults.handoffRename = 'EIO'
+      runStoreFaults.readFile = 'EIO'
+      runStoreFaults.readFileFor = (path) => {
+        if (readFailed || !path.replaceAll('\\', '/').includes('/.dsh/lane-roots.json')) {
+          return false
+        }
+        readFailed = true
+        return true
+      }
+      await host.emit(
+        'tools/result',
+        { agent: host.agent, callId, name: 'subagent', arguments: args },
+        { isError: true, content: [{ type: 'text', text: 'the child could not start' }] },
+      )
+      // The failure is one-shot: reading recovers immediately, and the old
+      // handler's catch-then-release would now delete the reservation.
+      await waitFor(() => readFailed)
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(await readLaneHandoff(workspace, 'auth')).toEqual({
+        ok: true,
+        deliveries: [{ lane: 'auth#1', assignment: callId }],
+      })
+      expect(
+        (await laneRootReservations(workspace)).some(
+          (entry) => entry.callId === callId && entry.change === 'auth' && entry.lane === 'auth#1',
+        ),
+      ).toBe(true)
+      await waitFor(async () =>
+        String((await hostIntegrationReadiness(host)).detail ?? '').includes(
+          'lane dispatch assignment could not be persisted',
+        ),
+      )
+      runStoreFaults.handoffRename = undefined
+      const retry = await gatePreExecute(host, args, 'call-both-readfail-retry')
+      expect(retry).toMatchObject({ kind: 'deny' })
+      expect((retry as { reason?: string }).reason).toContain('already reserved')
+    } finally {
+      runStoreFaults.handoffRename = undefined
+      runStoreFaults.readFile = undefined
+      runStoreFaults.readFileFor = undefined
+    }
+  })
+
+  it('refuses a retried launch when the lane-root binding cannot be saved, then rolls it back after restart', async () => {
+    const workspace = await gitGateWorkspace()
+    const options = { taskProgress: false, laneFanout: false, loopPrepared: false }
+    const config = { checkpointApplicability: { minToolCalls: 1000 } }
+    const host = await engineGateHost(workspace, options, config)
+    try {
+      execFileSync('git', ['worktree', 'add', '../wt-bind-eio', '-b', 'wt-bind-eio'], {
+        cwd: workspace,
+        stdio: 'ignore',
+      })
+    } catch {
+      // An existing worktree is reused.
+    }
+    const args = { description: 'lane-tag: auth#1. Take lane one.', cwd: '../wt-bind-eio' }
+    const original = 'call-bind-original'
+    const retry = 'call-bind-retry'
+    const next = async (): Promise<{ readonly kind: 'continue' }> => ({ kind: 'continue' })
+    try {
+      const first = await host.emit(
+        'tools/pre-execute',
+        { agent: host.agent, callId: original, name: 'subagent', arguments: args },
+        next,
+      )
+      expect(first).toMatchObject({ kind: 'deny' })
+      await waitFor(async () => {
+        const reservations = await laneRootReservations(workspace)
+        const handoff = await readLaneHandoff(workspace, 'auth')
+        return (
+          reservations.some((entry) => entry.callId === original) &&
+          handoff.ok &&
+          handoff.deliveries.some((entry) => entry.assignment === original)
+        )
+      })
+      runStoreFaults.laneRootsRename = 'EIO'
+      let refused: unknown
+      await waitFor(async () => {
+        refused = await host.emit(
+          'tools/pre-execute',
+          { agent: host.agent, callId: retry, name: 'subagent', arguments: args },
+          next,
+        )
+        const decision = refused as { readonly kind?: string; readonly reason?: string }
+        return (
+          decision.kind === 'deny' &&
+          String(decision.reason).includes('could not be verified or committed')
+        )
+      })
+      expect(refused).toMatchObject({ kind: 'deny' })
+      runStoreFaults.laneRootsRename = undefined
+      expect(await gatePreExecute(host, args, retry)).toMatchObject({ kind: 'continue' })
+      expect(await laneRootReservations(workspace)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            callId: original,
+            launchCallId: retry,
+            change: 'auth',
+            lane: 'auth#1',
+          }),
+        ]),
+      )
+      const restarted = await engineGateHost(workspace, options, config)
+      await restarted.emit(
+        'tools/result',
+        { agent: restarted.agent, callId: retry, name: 'subagent', arguments: args },
+        { isError: true, content: [{ type: 'text', text: 'the child could not start' }] },
+      )
+      await waitFor(async () =>
+        (await laneRootReservations(workspace)).every((entry) => entry.callId !== original),
+      )
+      expect(await readLaneHandoff(workspace, 'auth')).toEqual({ ok: true, deliveries: [] })
+    } finally {
+      runStoreFaults.laneRootsRename = undefined
+    }
+  })
+
+  it('refuses a retried send_message when its launch binding cannot be saved, then rolls it back after restart', async () => {
+    const workspace = await gitGateWorkspace()
+    const options = {
+      taskProgress: false,
+      laneFanout: false,
+      loopPrepared: false,
+      subagents: {
+        resolveName: async (_agent: unknown, name: string) =>
+          name === 'worker-resume' ? 'child-resume' : Promise.reject(new Error('unknown')),
+      },
+    }
+    const host = await engineGateHost(workspace, options, {
+      checkpointApplicability: { minToolCalls: 1000 },
+    })
+    try {
+      execFileSync('git', ['worktree', 'add', '../wt-msg-bind', '-b', 'wt-msg-bind'], {
+        cwd: workspace,
+        stdio: 'ignore',
+      })
+    } catch {
+      // An existing worktree is reused.
+    }
+    try {
+      const root = await realpath(join(workspace, '..', 'wt-msg-bind'))
+      const session = String((host.agent.session as { readonly id?: unknown }).id)
+      await rememberRetiredRoot(await laneRootStoreRoot(workspace), 'child-resume', root, session, {
+        change: 'auth',
+        lane: 'auth#1',
+      })
+      const args = { agent: 'worker-resume', message: 'continue lane' }
+      const original = 'call-msg-original'
+      const retry = 'call-msg-retry'
+      const next = async (): Promise<{ readonly kind: 'continue' }> => ({ kind: 'continue' })
+      const first = await host.emit(
+        'tools/pre-execute',
+        { agent: host.agent, callId: original, name: 'send_message', arguments: args },
+        next,
+      )
+      expect(first).toMatchObject({ kind: 'deny' })
+      await waitFor(async () => {
+        const reservations = await laneRootReservations(workspace)
+        const handoff = await readLaneHandoff(workspace, 'auth')
+        return (
+          reservations.some((entry) => entry.callId === original) &&
+          handoff.ok &&
+          handoff.deliveries.some((entry) => entry.assignment === original)
+        )
+      })
+      runStoreFaults.laneRootsRename = 'EIO'
+      let refused: unknown
+      await waitFor(async () => {
+        refused = await host.emit(
+          'tools/pre-execute',
+          { agent: host.agent, callId: retry, name: 'send_message', arguments: args },
+          next,
+        )
+        const decision = refused as { readonly kind?: string; readonly reason?: string }
+        return (
+          decision.kind === 'deny' &&
+          String(decision.reason).includes('could not be verified or committed')
+        )
+      })
+      expect(refused).toMatchObject({ kind: 'deny' })
+      runStoreFaults.laneRootsRename = undefined
+      let allowed = false
+      await waitFor(async () => {
+        const decision = await host.emit(
+          'tools/pre-execute',
+          { agent: host.agent, callId: retry, name: 'send_message', arguments: args },
+          next,
+        )
+        allowed = (decision as { readonly kind?: string } | undefined)?.kind === 'continue'
+        return allowed
+      })
+      expect(allowed).toBe(true)
+      expect(await laneRootReservations(workspace)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ callId: original, launchCallId: retry, change: 'auth' }),
+        ]),
+      )
+      const restarted = await engineGateHost(workspace, options, {
+        checkpointApplicability: { minToolCalls: 1000 },
+      })
+      await restarted.emit(
+        'tools/result',
+        { agent: restarted.agent, callId: retry, name: 'send_message', arguments: args },
+        { isError: true, content: [{ type: 'text', text: 'the message failed' }] },
+      )
+      await waitFor(async () =>
+        (await laneRootReservations(workspace)).every((entry) => entry.callId !== original),
+      )
+      expect(await readLaneHandoff(workspace, 'auth')).toEqual({ ok: true, deliveries: [] })
+    } finally {
+      runStoreFaults.laneRootsRename = undefined
+    }
+  })
+
+  it('admits one fresh-callId send_message retry after unfinished PENDING bindings', async () => {
+    const workspace = await gitGateWorkspace()
+    const options = {
+      taskProgress: false,
+      laneFanout: false,
+      loopPrepared: false,
+      subagents: {
+        resolveName: async (_agent: unknown, name: string) =>
+          name === 'worker-resume' ? 'child-resume' : Promise.reject(new Error('unknown')),
+      },
+    }
+    const host = await engineGateHost(workspace, options, {
+      checkpointApplicability: { minToolCalls: 1000 },
+    })
+    try {
+      execFileSync('git', ['worktree', 'add', '../wt-msg-fresh', '-b', 'wt-msg-fresh'], {
+        cwd: workspace,
+        stdio: 'ignore',
+      })
+    } catch {
+      // An existing worktree is reused.
+    }
+    const root = await realpath(join(workspace, '..', 'wt-msg-fresh'))
+    const session = String((host.agent.session as { readonly id?: unknown }).id)
+    await rememberRetiredRoot(await laneRootStoreRoot(workspace), 'child-resume', root, session, {
+      change: 'auth',
+      lane: 'auth#1',
+    })
+    const args = { agent: 'worker-resume', message: 'continue lane' }
+    let nextCalls = 0
+    const next = async (): Promise<{ readonly kind: 'continue' }> => {
+      nextCalls += 1
+      return { kind: 'continue' }
+    }
+    const original = 'call-msg-fresh-original'
+    const first = await host.emit(
+      'tools/pre-execute',
+      { agent: host.agent, callId: original, name: 'send_message', arguments: args },
+      next,
+    )
+    expect(first).toMatchObject({ kind: 'deny' })
+    await waitFor(async () =>
+      (await laneRootReservations(workspace)).some((entry) => entry.callId === original),
+    )
+    let allowedCallId = ''
+    const deadline = Date.now() + 10_000
+    for (
+      let attempt = 0;
+      attempt < 120 && Date.now() < deadline && allowedCallId === '';
+      attempt += 1
+    ) {
+      const callId = `call-msg-fresh-retry-${String(attempt)}`
+      const decision = await host.emit(
+        'tools/pre-execute',
+        { agent: host.agent, callId, name: 'send_message', arguments: args },
+        next,
+      )
+      const result = decision as { readonly kind?: string; readonly reason?: string } | undefined
+      if (result?.kind === 'continue') {
+        allowedCallId = callId
+        break
+      }
+      expect(result?.kind, JSON.stringify(result)).toBe('deny')
+      expect(result?.reason ?? '', JSON.stringify(result)).toContain(
+        'workflows state is being prepared',
+      )
+      expect(result?.reason ?? '', JSON.stringify(result)).not.toContain('already bound')
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    expect(allowedCallId).not.toBe('')
+    expect(nextCalls).toBe(1)
+    expect(await laneRootReservations(workspace)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          callId: original,
+          launchCallId: allowedCallId,
+          change: 'auth',
+        }),
+      ]),
+    )
+    const afterAdmission = await host.emit(
+      'tools/pre-execute',
+      {
+        agent: host.agent,
+        callId: 'call-msg-fresh-after-admission',
+        name: 'send_message',
+        arguments: args,
+      },
+      next,
+    )
+    expect(afterAdmission).toMatchObject({ kind: 'deny' })
+    expect(nextCalls).toBe(1)
+  })
+
+  it('admits a new-callId retry when both installed guards are active', async () => {
+    const workspace = await gitGateWorkspace()
+    const host = await engineGateHost(
+      workspace,
+      { taskProgress: false, laneFanout: false, loopPrepared: false },
+      { checkpointApplicability: { minToolCalls: 1000 } },
+    )
+    applyGoalContinuity(
+      host.ctx as never,
+      {
+        supervise: false,
+        checkpoint: { enabled: true, automation: false, periodic: false },
+      } as never,
+    )
+    try {
+      execFileSync('git', ['worktree', 'add', '../wt-both-retry', '-b', 'wt-both-retry'], {
+        cwd: workspace,
+        stdio: 'ignore',
+      })
+    } catch {
+      // An existing worktree is reused.
+    }
+    const args = { description: 'lane-tag: auth#1. Take lane one.', cwd: '../wt-both-retry' }
+    const original = 'call-both-original'
+    const retry = 'call-both-retry'
+    const next = async (): Promise<{ readonly kind: 'continue' }> => ({ kind: 'continue' })
+    const first = await host.emit(
+      'tools/pre-execute',
+      { agent: host.agent, callId: original, name: 'subagent', arguments: args },
+      next,
+    )
+    expect(first).toMatchObject({ kind: 'deny' })
+    await waitFor(async () =>
+      (await laneRootReservations(workspace)).some((entry) => entry.callId === original),
+    )
+    expect(await gatePreExecute(host, args, retry)).toMatchObject({ kind: 'continue' })
+    expect(await laneRootReservations(workspace)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          callId: original,
+          launchCallId: retry,
+          laneKey: 'auth#1',
+          change: 'auth',
+          lane: 'auth#1',
+        }),
+      ]),
+    )
+  })
+
+  it('keeps readiness false when a late superseded worker confirms after the handoff file is lost', async () => {
+    const workspace = await approvedGateWorkspace()
+    const options = { taskProgress: false, laneFanout: false }
+    const config = { checkpointApplicability: { minToolCalls: 1000 } }
+    const host = await engineGateHost(workspace, options, config)
+    expect(await hostIntegrationReadiness(host)).toMatchObject({ ready: true })
+    for (const name of ['wt-late-owner-a', 'wt-late-owner-b']) {
+      try {
+        execFileSync('git', ['worktree', 'add', `../${name}`, '-b', name], {
+          cwd: workspace,
+          stdio: 'ignore',
+        })
+      } catch {
+        // An existing worktree is reused.
+      }
+    }
+    const rootB = join(workspace, '..', 'wt-late-owner-b')
+    await mkdir(join(rootB, 'src'), { recursive: true })
+    await writeFile(join(rootB, 'src', 'late-owner-b.ts'), 'export const b = 1\n', 'utf8')
+    execFileSync('git', ['add', 'src/late-owner-b.ts'], { cwd: rootB, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'late owner b commit'], { cwd: rootB, stdio: 'ignore' })
+    const headB = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: rootB,
+      encoding: 'utf8',
+    }).trim()
+    const argsA = {
+      description: 'lane-tag: auth#1. Take lane one.',
+      cwd: '../wt-late-owner-a',
+    }
+    const argsB = {
+      description: 'lane-tag: auth#1. Take lane one.',
+      cwd: '../wt-late-owner-b',
+    }
+    const sessionId = String((host.agent.session as { readonly id?: unknown }).id)
+    expect(await gatePreExecute(host, argsA, 'call-late-owner-a')).toMatchObject({
+      kind: 'continue',
+    })
+    expect(
+      (
+        await gateWorkerStart(host, argsB, {
+          callId: 'call-late-owner-b',
+          child: 'child-late-owner-b',
+        })
+      ).held,
+    ).toMatchObject({ kind: 'continue' })
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      const reservations = await laneRootReservations(workspace)
+      return (
+        read.ok &&
+        read.deliveries.some((entry) => entry.assignment === 'child-late-owner-b') &&
+        reservations.some(
+          (entry) => entry.callId === 'call-late-owner-a' && entry.superseded === true,
+        ) &&
+        reservations.some(
+          (entry) => entry.callId === 'call-late-owner-b' && entry.superseded !== true,
+        )
+      )
+    })
+    await rm(join(workspace, '.dsh', 'workflows', 'lane-handoff', 'auth.json'), { force: true })
+    // Unconfirmed A ends and its late success response tries to settle it.
+    host.emitAgent('subagent/start', {
+      runId: 'run-late-owner-a',
+      provider: 'spawn',
+      id: 'child-late-owner-a',
+      parentSessionId: sessionId,
+      local: true,
+    })
+    host.emitAgent('subagent/end', {
+      id: 'child-late-owner-a',
+      runId: 'run-late-owner-a',
+      stopReason: 'completed',
+    })
+    await host.emit(
+      'tools/result',
+      {
+        agent: host.agent,
+        callId: 'call-late-owner-a',
+        name: 'subagent',
+        arguments: argsA,
+      },
+      { isError: false, content: [{ type: 'text', text: 'started child-late-owner-a' }] },
+    )
+    await waitFor(async () =>
+      (await laneRootReservations(workspace)).every(
+        (entry) => entry.callId !== 'call-late-owner-a',
+      ),
+    )
+    expect(
+      (await laneRootReservations(workspace)).some(
+        (entry) => entry.callId === 'call-late-owner-b' && entry.superseded !== true,
+      ),
+    ).toBe(true)
+    expect(await readLaneHandoff(workspace, 'auth')).toEqual({ ok: true, deliveries: [] })
+    expect((await hostIntegrationReadiness(host)).ready).toBe(false)
+    host.emitAgent('subagent/end', {
+      runId: 'run-call-late-owner-b',
+      provider: 'spawn',
+      id: 'child-late-owner-b',
+      local: true,
+      stopReason: 'completed',
+    })
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return (
+        read.ok &&
+        read.deliveries.some(
+          (entry) =>
+            entry.lane === 'auth#1' &&
+            entry.head === headB &&
+            entry.assignment === 'child-late-owner-b',
+        )
+      )
+    })
+    const pending = await hostIntegrationReadiness(host)
+    expect(pending.ready).toBe(false)
+    expect(pending.detail).toContain('not included in branch')
+    execFileSync('git', ['merge', '--ff-only', headB], { cwd: workspace, stdio: 'ignore' })
+    expect(await hostIntegrationReadiness(host)).toMatchObject({ ready: true })
+  })
+
+  it('retains a superseded exit decision across one read failure after the handoff file is lost', async () => {
+    const workspace = await approvedGateWorkspace()
+    const options = { taskProgress: false, laneFanout: false }
+    const config = { checkpointApplicability: { minToolCalls: 1000 } }
+    const host = await engineGateHost(workspace, options, config)
+    for (const name of ['wt-eio-owner-a', 'wt-eio-owner-b']) {
+      try {
+        execFileSync('git', ['worktree', 'add', `../${name}`, '-b', name], {
+          cwd: workspace,
+          stdio: 'ignore',
+        })
+      } catch {
+        // An existing worktree is reused.
+      }
+    }
+    const rootB = join(workspace, '..', 'wt-eio-owner-b')
+    await mkdir(join(rootB, 'src'), { recursive: true })
+    await writeFile(join(rootB, 'src', 'eio-owner-b.ts'), 'export const b = 2\n', 'utf8')
+    execFileSync('git', ['add', 'src/eio-owner-b.ts'], { cwd: rootB, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'eio owner b commit'], { cwd: rootB, stdio: 'ignore' })
+    const headB = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: rootB,
+      encoding: 'utf8',
+    }).trim()
+    const argsA = {
+      description: 'lane-tag: auth#1. Take lane one.',
+      cwd: '../wt-eio-owner-a',
+    }
+    const argsB = {
+      description: 'lane-tag: auth#1. Take lane one.',
+      cwd: '../wt-eio-owner-b',
+    }
+    const sessionId = String((host.agent.session as { readonly id?: unknown }).id)
+    expect(await gatePreExecute(host, argsA, 'call-eio-owner-a')).toMatchObject({
+      kind: 'continue',
+    })
+    expect(
+      (
+        await gateWorkerStart(host, argsB, {
+          callId: 'call-eio-owner-b',
+          child: 'child-eio-owner-b',
+        })
+      ).held,
+    ).toMatchObject({ kind: 'continue' })
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      const reservations = await laneRootReservations(workspace)
+      return (
+        read.ok &&
+        read.deliveries.some((entry) => entry.assignment === 'child-eio-owner-b') &&
+        reservations.some(
+          (entry) => entry.callId === 'call-eio-owner-a' && entry.superseded === true,
+        ) &&
+        reservations.some(
+          (entry) => entry.callId === 'call-eio-owner-b' && entry.superseded !== true,
+        )
+      )
+    })
+    await rm(join(workspace, '.dsh', 'workflows', 'lane-handoff', 'auth.json'), { force: true })
+    // A starts under its own call id, becoming live while still superseded.
+    host.emitAgent('subagent/start', {
+      runId: 'run-call-eio-owner-a',
+      provider: 'spawn',
+      id: 'child-eio-owner-a',
+      parentSessionId: sessionId,
+      local: true,
+    })
+    await waitFor(async () =>
+      (await laneRootReservations(workspace)).some(
+        (entry) => entry.callId === 'call-eio-owner-a' && entry.status === 'live',
+      ),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    let reads = 0
+    let armed = true
+    runStoreFaults.readFile = 'EIO'
+    runStoreFaults.readFileFor = (path) => {
+      if (!armed || !path.replaceAll('\\', '/').includes('/.dsh/lane-roots.json')) return false
+      reads += 1
+      if (reads === 2) {
+        armed = false
+        return true
+      }
+      return false
+    }
+    try {
+      host.emitAgent('subagent/end', {
+        runId: 'run-call-eio-owner-a',
+        provider: 'spawn',
+        id: 'child-eio-owner-a',
+        local: true,
+        stopReason: 'completed',
+      })
+      await waitFor(async () =>
+        (await laneRootReservations(workspace)).every(
+          (entry) => entry.callId !== 'call-eio-owner-a',
+        ),
+      )
+      expect(reads).toBeGreaterThanOrEqual(2)
+      expect(await readLaneHandoff(workspace, 'auth')).toEqual({ ok: true, deliveries: [] })
+      expect(
+        (await laneRootReservations(workspace)).some(
+          (entry) => entry.callId === 'call-eio-owner-b' && entry.superseded !== true,
+        ),
+      ).toBe(true)
+      expect((await hostIntegrationReadiness(host)).ready).toBe(false)
+    } finally {
+      runStoreFaults.readFile = undefined
+      runStoreFaults.readFileFor = undefined
+    }
+    host.emitAgent('subagent/end', {
+      runId: 'run-call-eio-owner-b',
+      provider: 'spawn',
+      id: 'child-eio-owner-b',
+      local: true,
+      stopReason: 'completed',
+    })
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return (
+        read.ok &&
+        read.deliveries.some(
+          (entry) =>
+            entry.lane === 'auth#1' &&
+            entry.head === headB &&
+            entry.assignment === 'child-eio-owner-b',
+        )
+      )
+    })
+    const pending = await hostIntegrationReadiness(host)
+    expect(pending.ready).toBe(false)
+    expect(pending.detail).toContain('not included in branch')
+    execFileSync('git', ['merge', '--ff-only', headB], { cwd: workspace, stdio: 'ignore' })
+    expect(await hostIntegrationReadiness(host)).toMatchObject({ ready: true })
+  })
+
+  it('rolls back a pending launch reservation when its failed result arrives after restart', async () => {
+    const workspace = await gitGateWorkspace()
+    const options = { taskProgress: false, laneFanout: false }
+    const config = { checkpointApplicability: { minToolCalls: 1000 } }
+    const host = await engineGateHost(workspace, options, config)
+    try {
+      execFileSync('git', ['worktree', 'add', '../wt-cold-error', '-b', 'wt-cold-error'], {
+        cwd: workspace,
+        stdio: 'ignore',
+      })
+    } catch {
+      // An existing sibling worktree is reused.
+    }
+    const args = { description: 'lane-tag: auth#1. Take lane one.', cwd: '../wt-cold-error' }
+    const callId = 'call-cold-error'
+    expect(await gatePreExecute(host, args, callId)).toMatchObject({ kind: 'continue' })
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      const reservations = await laneRootReservations(workspace)
+      return (
+        read.ok &&
+        read.deliveries.some((entry) => entry.assignment === callId) &&
+        reservations.some((entry) => entry.callId === callId)
+      )
+    })
+    const restarted = await engineGateHost(workspace, options, config)
+    await restarted.emit(
+      'tools/result',
+      { agent: restarted.agent, callId, name: 'subagent', arguments: args },
+      { isError: true, content: [{ type: 'text', text: 'the child could not start' }] },
+    )
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return (
+        read.ok &&
+        read.deliveries.length === 0 &&
+        (await laneRootReservations(workspace)).every((entry) => entry.callId !== callId)
+      )
+    })
+    const retry = await gatePreExecute(restarted, args, 'call-cold-error-retry')
+    expect(retry).toMatchObject({ kind: 'continue' })
+  })
+
+  it('keeps readiness false for a retained reservation when the handoff file is missing', async () => {
+    const workspace = await approvedGateWorkspace()
+    const options = { taskProgress: false, laneFanout: false }
+    const config = { checkpointApplicability: { minToolCalls: 1000 } }
+    const host = await engineGateHost(workspace, options, config)
+    expect(await hostIntegrationReadiness(host)).toMatchObject({ ready: true })
+    try {
+      execFileSync(
+        'git',
+        ['worktree', 'add', '../wt-missing-handoff', '-b', 'wt-missing-handoff'],
+        { cwd: workspace, stdio: 'ignore' },
+      )
+    } catch {
+      // An existing sibling worktree is reused.
+    }
+    const args = {
+      description: 'lane-tag: auth#1. Take lane one.',
+      cwd: '../wt-missing-handoff',
+    }
+    const callId = 'call-missing-handoff'
+    expect(await gatePreExecute(host, args, callId)).toMatchObject({ kind: 'continue' })
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return read.ok && read.deliveries.some((entry) => entry.assignment === callId)
+    })
+    await rm(join(workspace, '.dsh', 'workflows', 'lane-handoff', 'auth.json'), { force: true })
+    const missing = await hostIntegrationReadiness(host)
+    expect(missing.ready).toBe(false)
+    expect(missing.detail).toContain('delivered no head')
+    const restarted = await engineGateHost(workspace, options, config)
+    const afterRestart = await hostIntegrationReadiness(restarted)
+    expect(afterRestart.ready).toBe(false)
+    expect(afterRestart.detail).toContain('delivered no head')
+  })
+
+  it('refuses integration until a completed worker commit is merged, also after restart', async () => {
+    const workspace = await approvedGateWorkspace()
+    const options = { taskProgress: false, laneFanout: false }
+    const config = { checkpointApplicability: { minToolCalls: 1000 } }
+    const host = await engineGateHost(workspace, options, config)
+    expect(await hostIntegrationReadiness(host)).toMatchObject({ ready: true })
+    const root = join(workspace, '..', 'wt-e2e-ready')
+    try {
+      execFileSync('git', ['worktree', 'add', '../wt-e2e-ready', '-b', 'wt-e2e-ready'], {
+        cwd: workspace,
+        stdio: 'ignore',
+      })
+    } catch {
+      // An existing sibling worktree is reused.
+    }
+    const args = { description: 'lane-tag: auth#1. Take lane one.', cwd: '../wt-e2e-ready' }
+    const started = await gateWorkerStart(host, args, {
+      callId: 'call-e2e',
+      child: 'child-e2e',
+    })
+    expect((started.held as { kind?: string }).kind).toBe('continue')
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return read.ok && read.deliveries.some((entry) => entry.assignment === 'child-e2e')
+    })
+    expect((await hostIntegrationReadiness(host)).ready).toBe(false)
+    await mkdir(join(root, 'src'), { recursive: true })
+    await writeFile(join(root, 'src', 'lane-e2e.ts'), 'export const lane = 1\n', 'utf8')
+    execFileSync('git', ['add', 'src/lane-e2e.ts'], { cwd: root, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'lane commit'], { cwd: root, stdio: 'ignore' })
+    const laneHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: root,
+      encoding: 'utf8',
+    }).trim()
+    host.emitAgent('subagent/end', {
+      runId: 'run-call-e2e',
+      provider: 'spawn',
+      id: 'child-e2e',
+      local: true,
+      stopReason: 'completed',
+    })
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return (
+        read.ok &&
+        read.deliveries.some((entry) => entry.head === laneHead && entry.assignment === 'child-e2e')
+      )
+    })
+    const finished = await hostIntegrationReadiness(host)
+    expect(finished.ready).toBe(false)
+    expect(finished.detail).toContain('not included in branch')
+    const restarted = await engineGateHost(workspace, options, config)
+    const afterRestart = await hostIntegrationReadiness(restarted)
+    expect(afterRestart.ready).toBe(false)
+    expect(afterRestart.detail).toContain('not included in branch')
+    // Wait for the settled worker's reservation release, then lose the handoff
+    // before the lane commit is merged: the durable retired assignment still
+    // blocks readiness after a host restart.
+    await waitFor(async () => (await laneRootReservations(workspace)).length === 0)
+    const handoffPath = join(workspace, '.dsh', 'workflows', 'lane-handoff', 'auth.json')
+    const handoffText = await readFile(handoffPath, 'utf8')
+    await rm(handoffPath, { force: true })
+    const afterLoss = await engineGateHost(workspace, options, config)
+    const lost = await hostIntegrationReadiness(afterLoss)
+    expect(lost.ready).toBe(false)
+    expect(lost.detail).toContain('delivered no head')
+    await writeFile(handoffPath, handoffText, 'utf8')
+    execFileSync('git', ['merge', '--ff-only', laneHead], { cwd: workspace, stdio: 'ignore' })
+    const mergedRestart = await engineGateHost(workspace, options, config)
+    expect(await hostIntegrationReadiness(mergedRestart)).toMatchObject({ ready: true })
+  })
+
+  it('keeps readiness blocked for a late commit and its resumed follow-up until both merge', async () => {
+    const workspace = await approvedGateWorkspace()
+    const options = {
+      taskProgress: false,
+      laneFanout: false,
+      subagents: {
+        resolveName: async (_agent: unknown, name: string) =>
+          name === 'worker-late' ? 'child-late-ready' : Promise.reject(new Error('unknown')),
+      },
+    }
+    const config = { checkpointApplicability: { minToolCalls: 1000 } }
+    const host = await engineGateHost(workspace, options, config)
+    expect(await hostIntegrationReadiness(host)).toMatchObject({ ready: true })
+    const root = join(workspace, '..', 'wt-late-ready')
+    try {
+      execFileSync('git', ['worktree', 'add', '../wt-late-ready', '-b', 'wt-late-ready'], {
+        cwd: workspace,
+        stdio: 'ignore',
+      })
+    } catch {
+      // An existing worktree is reused.
+    }
+    await mkdir(join(root, 'src'), { recursive: true })
+    await writeFile(join(root, 'src', 'late-ready.ts'), 'export const late = 1\n', 'utf8')
+    execFileSync('git', ['add', 'src/late-ready.ts'], { cwd: root, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'late worker commit'], { cwd: root, stdio: 'ignore' })
+    const laneHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: root,
+      encoding: 'utf8',
+    }).trim()
+    const args = { description: 'lane-tag: auth#1. Take lane one.', cwd: '../wt-late-ready' }
+    expect(await gatePreExecute(host, args, 'call-late-ready')).toMatchObject({ kind: 'continue' })
+    const sessionId = String((host.agent.session as { readonly id?: unknown }).id)
+    host.addChild('child-late-ready', root)
+    host.emitAgent('subagent/start', {
+      runId: 'run-late-ready',
+      provider: 'spawn',
+      id: 'child-late-ready',
+      parentSessionId: sessionId,
+      local: true,
+    })
+    host.emitAgent('subagent/end', {
+      id: 'child-late-ready',
+      runId: 'run-late-ready',
+      stopReason: 'completed',
+    })
+    await host.emit(
+      'tools/result',
+      { agent: host.agent, callId: 'call-late-ready', name: 'subagent', arguments: args },
+      { isError: false, content: [{ type: 'text', text: 'started child-late-ready' }] },
+    )
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return (
+        read.ok &&
+        read.deliveries.some(
+          (entry) =>
+            entry.lane === 'auth#1' &&
+            entry.head === laneHead &&
+            entry.assignment === 'child-late-ready',
+        )
+      )
+    })
+    const pending = await hostIntegrationReadiness(host)
+    expect(pending.ready).toBe(false)
+    expect(pending.detail).toContain('not included in branch')
+    const restarted = await engineGateHost(workspace, options, config)
+    const afterRestart = await hostIntegrationReadiness(restarted)
+    expect(afterRestart.ready).toBe(false)
+    expect(afterRestart.detail).toContain('not included in branch')
+    execFileSync('git', ['merge', '--ff-only', laneHead], { cwd: workspace, stdio: 'ignore' })
+    expect(await hostIntegrationReadiness(restarted)).toMatchObject({ ready: true })
+
+    // Resume the settled worker by name; the retired record keeps its change
+    // and lane so its next delivery stays visible to readiness.
+    const resumeCallId = 'call-resume-late'
+    let decision: unknown
+    await waitFor(async () => {
+      decision = await host.emit(
+        'tools/pre-execute',
+        {
+          agent: host.agent,
+          callId: resumeCallId,
+          name: 'send_message',
+          arguments: { agent: 'worker-late', message: 'continue lane' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      return (decision as { readonly kind?: string } | undefined)?.kind === 'continue'
+    })
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return read.ok && read.deliveries.some((entry) => entry.assignment === resumeCallId)
+    })
+    const duringResume = await hostIntegrationReadiness(restarted)
+    expect(duringResume.ready).toBe(false)
+    expect(duringResume.detail).toContain('delivered no head')
+    host.emitAgent('subagent/start', {
+      runId: 'run-resumed-late',
+      provider: 'spawn',
+      id: 'child-late-ready',
+      parentSessionId: sessionId,
+      local: true,
+    })
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return (
+        read.ok &&
+        read.deliveries.some(
+          (entry) =>
+            entry.lane === 'auth#1' &&
+            entry.assignment === 'child-late-ready' &&
+            entry.head === undefined,
+        )
+      )
+    })
+    await writeFile(join(root, 'src', 'resumed.ts'), 'export const resumed = 1\n', 'utf8')
+    execFileSync('git', ['add', 'src/resumed.ts'], { cwd: root, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'resumed worker commit'], { cwd: root, stdio: 'ignore' })
+    const resumedHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: root,
+      encoding: 'utf8',
+    }).trim()
+    host.emitAgent('subagent/end', {
+      id: 'child-late-ready',
+      runId: 'run-resumed-late',
+      stopReason: 'completed',
+    })
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return (
+        read.ok &&
+        read.deliveries.some(
+          (entry) =>
+            entry.lane === 'auth#1' &&
+            entry.head === resumedHead &&
+            entry.assignment === 'child-late-ready',
+        )
+      )
+    })
+    const secondPending = await hostIntegrationReadiness(restarted)
+    expect(secondPending.ready).toBe(false)
+    expect(secondPending.detail).toContain('not included in branch')
+    execFileSync('git', ['merge', '--ff-only', resumedHead], { cwd: workspace, stdio: 'ignore' })
+    expect(await hostIntegrationReadiness(restarted)).toMatchObject({ ready: true })
+  })
+
+  it('keeps readiness blocked when the handoff file is lost between competing workers', async () => {
+    const workspace = await approvedGateWorkspace()
+    const options = { taskProgress: false, laneFanout: false }
+    const config = { checkpointApplicability: { minToolCalls: 1000 } }
+    const host = await engineGateHost(workspace, options, config)
+    expect(await hostIntegrationReadiness(host)).toMatchObject({ ready: true })
+    for (const name of ['wt-compete-a', 'wt-compete-b']) {
+      try {
+        execFileSync('git', ['worktree', 'add', `../${name}`, '-b', name], {
+          cwd: workspace,
+          stdio: 'ignore',
+        })
+      } catch {
+        // An existing worktree is reused.
+      }
+    }
+    const rootB = join(workspace, '..', 'wt-compete-b')
+    await mkdir(join(rootB, 'src'), { recursive: true })
+    await writeFile(join(rootB, 'src', 'compete-b.ts'), 'export const b = 1\n', 'utf8')
+    execFileSync('git', ['add', 'src/compete-b.ts'], { cwd: rootB, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'worker b commit'], { cwd: rootB, stdio: 'ignore' })
+    const headB = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: rootB,
+      encoding: 'utf8',
+    }).trim()
+    expect(
+      (
+        await gateWorkerStart(
+          host,
+          { description: 'lane-tag: auth#1. Take lane one.', cwd: '../wt-compete-a' },
+          { callId: 'call-compete-a', child: 'child-a' },
+        )
+      ).held,
+    ).toMatchObject({ kind: 'continue' })
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return read.ok && read.deliveries.some((entry) => entry.assignment === 'child-a')
+    })
+    expect(
+      (
+        await gateWorkerStart(
+          host,
+          { description: 'lane-tag: auth#1. Take lane one.', cwd: '../wt-compete-b' },
+          { callId: 'call-compete-b', child: 'child-b' },
+        )
+      ).held,
+    ).toMatchObject({ kind: 'continue' })
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      const reservations = await laneRootReservations(workspace)
+      return (
+        read.ok &&
+        read.deliveries.some((entry) => entry.assignment === 'child-b') &&
+        reservations.some(
+          (entry) => entry.callId === 'call-compete-a' && entry.superseded === true,
+        ) &&
+        reservations.some((entry) => entry.callId === 'call-compete-b' && entry.superseded !== true)
+      )
+    })
+    await rm(join(workspace, '.dsh', 'workflows', 'lane-handoff', 'auth.json'), { force: true })
+    const restarted = await engineGateHost(workspace, options, config)
+    expect((await hostIntegrationReadiness(restarted)).ready).toBe(false)
+    restarted.emitAgent('subagent/end', {
+      runId: 'run-call-compete-a',
+      provider: 'spawn',
+      id: 'child-a',
+      local: true,
+      stopReason: 'completed',
+    })
+    await waitFor(async () =>
+      (await laneRootReservations(workspace)).every((entry) => entry.callId !== 'call-compete-a'),
+    )
+    expect(await readLaneHandoff(workspace, 'auth')).toEqual({ ok: true, deliveries: [] })
+    expect((await hostIntegrationReadiness(restarted)).ready).toBe(false)
+    restarted.emitAgent('subagent/end', {
+      runId: 'run-call-compete-b',
+      provider: 'spawn',
+      id: 'child-b',
+      local: true,
+      stopReason: 'completed',
+    })
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return (
+        read.ok &&
+        read.deliveries.some(
+          (entry) =>
+            entry.lane === 'auth#1' && entry.head === headB && entry.assignment === 'child-b',
+        )
+      )
+    })
+    const finishedB = await hostIntegrationReadiness(restarted)
+    expect(finishedB.ready).toBe(false)
+    expect(finishedB.detail).toContain('not included in branch')
+    execFileSync('git', ['merge', '--ff-only', headB], { cwd: workspace, stdio: 'ignore' })
+    expect(await hostIntegrationReadiness(restarted)).toMatchObject({ ready: true })
+  })
+
+  it('admits an ordinary plan lane and named resume with both installed guards', async () => {
+    const workspace = await gitGateWorkspace()
+    const host = await engineGateHost(
+      workspace,
+      {
+        taskProgress: false,
+        laneFanout: false,
+        subagents: {
+          resolveName: async (_agent: unknown, name: string) =>
+            name === 'worker-resume' ? 'child-resume' : Promise.reject(new Error('unknown')),
+        },
+      },
+      { checkpointApplicability: { minToolCalls: 1000 } },
+    )
+    applyGoalContinuity(
+      host.ctx as never,
+      {
+        supervise: false,
+        checkpoint: { enabled: true, automation: false, periodic: false },
+      } as never,
+    )
+    try {
+      execFileSync('git', ['worktree', 'add', '../wt-both-plan', '-b', 'wt-both-plan'], {
+        cwd: workspace,
+        stdio: 'ignore',
+      })
+    } catch {
+      // An existing sibling worktree is reused.
+    }
+    const args = { description: 'lane-tag: auth#1. Take lane one.', cwd: '../wt-both-plan' }
+    const callId = 'call-both-plan'
+    expect(await gatePreExecute(host, args, callId)).toMatchObject({ kind: 'continue' })
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      const reservations = await laneRootReservations(workspace)
+      return (
+        read.ok &&
+        read.deliveries.some((entry) => entry.assignment === callId) &&
+        reservations.some(
+          (entry) =>
+            entry.callId === callId &&
+            entry.laneKey === 'auth#1' &&
+            entry.change === 'auth' &&
+            entry.lane === 'auth#1',
+        )
+      )
+    })
+
+    const root = await realpath(join(workspace, '..', 'wt-both-plan'))
+    const session = String((host.agent.session as { readonly id?: unknown }).id)
+    await rememberRetiredRoot(await laneRootStoreRoot(workspace), 'child-resume', root, session, {
+      change: 'auth',
+      lane: 'auth#1',
+    })
+    const resumeCallId = 'call-both-resume'
+    const resumeArgs = { agent: 'worker-resume', message: 'continue lane' }
+    const next = async (): Promise<{ readonly kind: 'continue' }> => ({ kind: 'continue' })
+    await waitFor(async () => {
+      const decision = await host.emit(
+        'tools/pre-execute',
+        { agent: host.agent, callId: resumeCallId, name: 'send_message', arguments: resumeArgs },
+        next,
+      )
+      const refused = decision as { readonly kind?: string; readonly reason?: string } | undefined
+      if (refused?.kind === 'deny') {
+        expect(refused.reason).toContain('workflows state is being prepared')
+        return false
+      }
+      return refused?.kind === 'continue'
+    })
+    await waitFor(async () => {
+      const reservations = await laneRootReservations(workspace)
+      return reservations.some(
+        (entry) =>
+          entry.callId === resumeCallId &&
+          entry.laneKey === 'worker-resume' &&
+          entry.change === 'auth' &&
+          entry.lane === 'auth#1',
+      )
+    })
   })
 })
 
@@ -18059,7 +20246,7 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
             output: [
               {
                 type: 'text',
-                text: `\`\`\`json\n${JSON.stringify({ digest, verdict: 'PASS', findings: [] })}\n\`\`\``,
+                text: `\`\`\`json\n${JSON.stringify({ digest, verdict: 'PASS', findings: [], conformance: [] })}\n\`\`\``,
               },
             ],
             stopReason: 'completed',
@@ -18088,6 +20275,106 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
       throw new Error(receipt.reason ?? `the workflow start ${receipt.status} before acceptance`)
     }
     return JSON.stringify(receipt)
+  }
+
+  async function exceptionalReviewFixture(
+    options: {
+      readonly ask?: NonNullable<Parameters<typeof fakeHost>[1]>['userQuestionsAsk']
+      readonly noQuestionService?: boolean
+      readonly reviewer?: (activation: number, digest: string) => string
+    } = {},
+  ) {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { dir, taskId } = await reviewWorkspace()
+    const recordPath = join(
+      dir,
+      '.dsh',
+      'workflows',
+      'records',
+      'task-review',
+      'auth',
+      'tasks',
+      `${taskId}.json`,
+    )
+    const approvalPath = join(dir, 'openspec', 'changes', 'auth', 'reviews', `${taskId}.json`)
+    const canonicalHook = await readFile(
+      join(import.meta.dirname, '..', '..', '..', '.githooks', 'pre-commit'),
+      'utf8',
+    )
+    await mkdir(join(dir, '.githooks'), { recursive: true })
+    await writeFile(join(dir, '.githooks', 'pre-commit'), canonicalHook, 'utf8')
+    execFileSync('git', ['config', 'core.hooksPath', '.githooks'], { cwd: dir, stdio: 'ignore' })
+    const activations: string[] = []
+    const runtime = {
+      getProvider: (provider: string) => (provider === 'codex-subagent' ? {} : undefined),
+      startActivation: async (spec: { prompt: Array<{ text: string }> }) => {
+        const instruction = spec.prompt.map((block) => block.text).join('\n')
+        activations.push(instruction)
+        const digest = /- Digest: ([a-f0-9]{64})/u.exec(instruction)?.[1] ?? ''
+        const text =
+          options.reviewer !== undefined
+            ? options.reviewer(activations.length, digest)
+            : (() => {
+                const findings =
+                  activations.length === 1
+                    ? [
+                        {
+                          severity: 'P0',
+                          class: 'state-persistence',
+                          title: 'Needs repair',
+                          evidence: 'a probe fails',
+                          fix: 'repair it',
+                        },
+                      ]
+                    : []
+                return `\`\`\`json\n${JSON.stringify({
+                  digest,
+                  verdict: findings.length === 0 ? 'PASS' : 'FINDINGS',
+                  findings,
+                })}\n\`\`\``
+              })()
+        return {
+          childId: `child-${String(activations.length)}`,
+          result: Promise.resolve({
+            output: [{ type: 'text', text }],
+            stopReason: 'completed',
+          }),
+          dispose: async () => {},
+        }
+      },
+    }
+    const host = fakeHost(dir, {
+      subagents: runtime,
+      ...(options.noQuestionService === true ? {} : { userQuestions: true }),
+      ...(options.ask === undefined ? {} : { userQuestionsAsk: options.ask }),
+    })
+    apply(host.ctx as never, {
+      reviewers: { codex: { provider: 'codex-subagent' } },
+      reviewAutostart: false,
+    })
+    const ordinary = { action: 'start', definitionId: 'task-review', change: 'auth', task: TASK }
+    const override = { ...ordinary, requestOwnerOverride: true }
+    const startFindings = async (): Promise<string> => {
+      await runStart(host, ordinary)
+      await waitFor(async () => {
+        const record = JSON.parse(await readFile(recordPath, 'utf8').catch(() => '{}')) as {
+          verdict?: string
+        }
+        return record.verdict === 'FINDINGS'
+      }, 30_000)
+      return await readFile(recordPath, 'utf8')
+    }
+    return {
+      dir,
+      taskId,
+      recordPath,
+      approvalPath,
+      host,
+      activations,
+      ordinary,
+      override,
+      startFindings,
+    }
   }
 
   async function start(
@@ -19948,7 +22235,7 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
             output: [
               {
                 type: 'text',
-                text: `\`\`\`json\n${JSON.stringify({ digest, verdict: 'PASS', findings: [] })}\n\`\`\``,
+                text: `\`\`\`json\n${JSON.stringify({ digest, verdict: 'PASS', findings: [], conformance: [] })}\n\`\`\``,
               },
             ],
             stopReason: 'completed',
@@ -20543,7 +22830,7 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
             output: [
               {
                 type: 'text',
-                text: `\`\`\`json\n${JSON.stringify({ digest, verdict: 'PASS', findings: [] })}\n\`\`\``,
+                text: `\`\`\`json\n${JSON.stringify({ digest, verdict: 'PASS', findings: [], conformance: [] })}\n\`\`\``,
               },
             ],
             stopReason: 'completed',
@@ -20582,6 +22869,294 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     )?.parameters
     expect(schema?.properties?.all).toMatchObject({ type: 'boolean' })
     expect(schema?.required ?? []).not.toContain('all')
+    delete process.env.DSH_WORKFLOWS_HOST_KEY
+  }, 120_000)
+
+  it('starts only the section whose owned source changed after FINDINGS', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { dir } = await reviewWorkspace()
+    const { sectionRecordId } = await import('../src/host/tasks.ts')
+    await writeFile(
+      join(dir, 'openspec', 'changes', 'auth', 'tasks.md'),
+      [
+        '# Tasks',
+        '',
+        '## 1. Engine (owns `src/**`)',
+        '',
+        '- [x] 1.1 Engine task',
+        '- [x] 1.2 Second engine task',
+        '- [ ] 1.3 Later engine task',
+        '',
+        '## 2. Docs (owns `docs/**`)',
+        '',
+        '- [x] 2.1 Docs task',
+        '- [ ] 2.2 Later docs task',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    await mkdir(join(dir, 'src'), { recursive: true })
+    await mkdir(join(dir, 'docs'), { recursive: true })
+    await writeFile(join(dir, 'src', 'engine.ts'), 'export const engine = 1\n', 'utf8')
+    await writeFile(join(dir, 'docs', 'guide.md'), '# Guide\n', 'utf8')
+    await mkdir(join(dir, '.dsh', 'workflows', 'involvement'), { recursive: true })
+    await writeFile(
+      join(dir, '.dsh', 'workflows', 'involvement', 'session-1.json'),
+      `${JSON.stringify({ changes: ['auth'], at: 1 })}\n`,
+      'utf8',
+    )
+    const activations: string[] = []
+    const counts = new Map<string, number>()
+    const runtime = {
+      getProvider: (provider: string) => (provider === 'codex-subagent' ? {} : undefined),
+      startActivation: async (spec: { prompt: Array<{ text: string }> }) => {
+        const instruction = spec.prompt.map((block) => block.text).join('\n')
+        activations.push(instruction)
+        const key =
+          /- Review key: (\S+)/u.exec(instruction)?.[1] ?? `unknown-${String(activations.length)}`
+        const digest = /- Digest: ([a-f0-9]{64})/u.exec(instruction)?.[1] ?? ''
+        const count = (counts.get(key) ?? 0) + 1
+        counts.set(key, count)
+        const sectionReview = key === 'review:auth:section:1' || key === 'review:auth:section:2'
+        const verdict = sectionReview && count === 1 ? 'FINDINGS' : 'PASS'
+        const findings =
+          verdict === 'FINDINGS'
+            ? [
+                {
+                  severity: 'P0',
+                  class: 'state-persistence',
+                  title: 'Needs repair',
+                  evidence: 'a probe fails',
+                  fix: 'repair it',
+                },
+              ]
+            : []
+        return {
+          childId: `child-${String(activations.length)}`,
+          result: Promise.resolve({
+            output: [
+              {
+                type: 'text',
+                text: `\`\`\`json\n${JSON.stringify({ digest, verdict, findings })}\n\`\`\``,
+              },
+            ],
+            stopReason: 'completed',
+          }),
+          dispose: async () => {},
+        }
+      },
+    }
+    const host = fakeHost(dir, { subagents: runtime })
+    apply(host.ctx as never, {
+      reviewers: { codex: { provider: 'codex-subagent' } },
+      reviewAutostart: false,
+    })
+    const first = await runStart(host, { action: 'start', all: true })
+    expect(first).toContain('auth task-review 1. Engine (owns `src/**`): started')
+    expect(first).toContain('auth task-review 2. Docs (owns `docs/**`): started')
+    const recordOf = (key: string): string =>
+      join(
+        dir,
+        '.dsh',
+        'workflows',
+        'records',
+        'task-review',
+        'auth',
+        'tasks',
+        `${sectionRecordId(key)}.json`,
+      )
+    await waitFor(async () => {
+      const one = JSON.parse(await readFile(recordOf('1'), 'utf8').catch(() => '{}')) as {
+        verdict?: string
+      }
+      const two = JSON.parse(await readFile(recordOf('2'), 'utf8').catch(() => '{}')) as {
+        verdict?: string
+      }
+      return one.verdict === 'FINDINGS' && two.verdict === 'FINDINGS'
+    }, 30_000)
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const { listAuthenticatedRuns } = await import('../src/host/runs.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    await waitFor(async () => {
+      const settledRuns = (await listAuthenticatedRuns(dir, auth)).filter(
+        (run) => run.definition.id === 'task-review',
+      )
+      return (
+        settledRuns.length >= 2 &&
+        settledRuns.every((run) => {
+          const step = run.steps.find((entry) => entry.id === 'review')
+          return step !== undefined && step.state !== 'open'
+        })
+      )
+    }, 30_000)
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    // A source edit inside section 1's owned scope makes only that section due.
+    await writeFile(join(dir, 'src', 'engine.ts'), 'export const engine = 2\n', 'utf8')
+    const before = activations.length
+    // The queue may briefly still report the settled FINDINGS runs as live
+    // under load; poll until the batch reports the suppressed unit.
+    let second = ''
+    await waitFor(async () => {
+      second = await runStart(host, { action: 'start', all: true })
+      return second.includes('suppressed (needs_repair:')
+    }, 30_000)
+    expect(second).toContain('auth task-review 2. Docs (owns `docs/**`): suppressed (needs_repair:')
+    expect(second).toContain('auth task-review 1. Engine (owns `src/**`): started')
+    await waitFor(() => activations.length > before, 30_000)
+    const added = activations.slice(before)
+    expect(added.every((instruction) => instruction.includes('review:auth:section:1'))).toBe(true)
+    expect(added.some((instruction) => instruction.includes('review:auth:section:2'))).toBe(false)
+    delete process.env.DSH_WORKFLOWS_HOST_KEY
+  }, 120_000)
+
+  it('refuses an exceptional round until the canonical commit guard is selected', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { dir, taskId } = await reviewWorkspace()
+    const changeDir = join(dir, 'openspec', 'changes', 'auth')
+    const recordPath = join(
+      dir,
+      '.dsh',
+      'workflows',
+      'records',
+      'task-review',
+      'auth',
+      'tasks',
+      `${taskId}.json`,
+    )
+    const approvalPath = join(changeDir, 'reviews', `${taskId}.json`)
+    const canonicalHook = await readFile(
+      join(import.meta.dirname, '..', '..', '..', '.githooks', 'pre-commit'),
+      'utf8',
+    )
+    const git = (...args: string[]): void => {
+      execFileSync('git', args, { cwd: dir, stdio: 'ignore' })
+    }
+    const activations: string[] = []
+    const runtime = {
+      getProvider: (provider: string) => (provider === 'codex-subagent' ? {} : undefined),
+      startActivation: async (spec: { prompt: Array<{ text: string }> }) => {
+        const instruction = spec.prompt.map((block) => block.text).join('\n')
+        activations.push(instruction)
+        const digest = /- Digest: ([a-f0-9]{64})/u.exec(instruction)?.[1] ?? ''
+        const findings =
+          activations.length === 1
+            ? [
+                {
+                  severity: 'P0',
+                  class: 'state-persistence',
+                  title: 'Needs repair',
+                  evidence: 'a probe fails',
+                  fix: 'repair it',
+                },
+              ]
+            : []
+        return {
+          childId: `child-${String(activations.length)}`,
+          result: Promise.resolve({
+            output: [
+              {
+                type: 'text',
+                text: `\`\`\`json\n${JSON.stringify({
+                  digest,
+                  verdict: findings.length === 0 ? 'PASS' : 'FINDINGS',
+                  findings,
+                })}\n\`\`\``,
+              },
+            ],
+            stopReason: 'completed',
+          }),
+          dispose: async () => {},
+        }
+      },
+    }
+    const host = fakeHost(dir, { subagents: runtime, userQuestions: true })
+    apply(host.ctx as never, {
+      reviewers: { codex: { provider: 'codex-subagent' } },
+      reviewAutostart: false,
+    })
+    const started = await runStart(host, {
+      action: 'start',
+      definitionId: 'task-review',
+      change: 'auth',
+      task: 'Task',
+    })
+    expect(JSON.parse(started)).toMatchObject({ ok: true, status: 'accepted', operation: 'start' })
+    await waitFor(async () => {
+      const record = JSON.parse(await readFile(recordPath, 'utf8').catch(() => '{}')) as {
+        verdict?: string
+      }
+      return record.verdict === 'FINDINGS'
+    }, 30_000)
+    const blockedBytes = await readFile(recordPath, 'utf8')
+    const override = {
+      action: 'start',
+      definitionId: 'task-review',
+      change: 'auth',
+      task: 'Task',
+      requestOwnerOverride: true,
+    }
+    await expect(runStart(host, override)).rejects.toThrow(
+      /pre-commit staged-approval guard is not selected and verifiable/u,
+    )
+    expect(activations).toHaveLength(1)
+    expect(await readFile(recordPath, 'utf8')).toBe(blockedBytes)
+    expect(await readFile(approvalPath, 'utf8').catch(() => undefined)).toBeUndefined()
+    // A comment-only hook is not an executable guard either.
+    await mkdir(join(dir, '.githooks'), { recursive: true })
+    await writeFile(
+      join(dir, '.githooks', 'pre-commit'),
+      '#!/bin/sh\n# exec pnpm reviews:check --staged\n',
+      'utf8',
+    )
+    git('config', 'core.hooksPath', '.githooks')
+    await expect(runStart(host, override)).rejects.toThrow(
+      /pre-commit staged-approval guard is not selected and verifiable/u,
+    )
+    expect(activations).toHaveLength(1)
+    expect(await readFile(recordPath, 'utf8')).toBe(blockedBytes)
+    expect(await readFile(approvalPath, 'utf8').catch(() => undefined)).toBeUndefined()
+    // The canonical tracked guard is selected and verifiable: one exceptional
+    // owner-authorized round now starts.
+    await writeFile(join(dir, '.githooks', 'pre-commit'), canonicalHook, 'utf8')
+    const authorized = await runStart(host, override)
+    expect(JSON.parse(authorized)).toMatchObject({
+      ok: true,
+      status: 'accepted',
+      operation: 'start',
+    })
+    await waitFor(() => activations.length >= 2, 30_000)
+    expect(activations).toHaveLength(2)
+    delete process.env.DSH_WORKFLOWS_HOST_KEY
+  }, 120_000)
+
+  it('honours owner denial, timeout, and an unavailable question service', async () => {
+    let asks = 0
+    const fixture = await exceptionalReviewFixture({
+      ask: async (request) => {
+        asks += 1
+        const id = request.questions[0]?.id ?? 'workflows-1'
+        if (asks === 1) return { answers: [{ id, selected: ['no'] }] }
+        throw Object.assign(new Error('question timed out'), { code: 'ASK_TIMED_OUT' })
+      },
+    })
+    const blocked = await fixture.startFindings()
+    expect(fixture.activations).toHaveLength(1)
+    await expect(runStart(fixture.host, fixture.override)).rejects.toThrow(/did not authorize/u)
+    expect(asks).toBe(1)
+    expect(fixture.activations).toHaveLength(1)
+    expect(await readFile(fixture.recordPath, 'utf8')).toBe(blocked)
+    await expect(runStart(fixture.host, fixture.override)).rejects.toThrow(/did not authorize/u)
+    expect(asks).toBe(2)
+    expect(fixture.activations).toHaveLength(1)
+    expect(await readFile(fixture.recordPath, 'utf8')).toBe(blocked)
+
+    const unavailable = await exceptionalReviewFixture({ noQuestionService: true })
+    const blockedUnavailable = await unavailable.startFindings()
+    await expect(runStart(unavailable.host, unavailable.override)).rejects.toThrow(
+      /question service is unavailable/u,
+    )
+    expect(unavailable.activations).toHaveLength(1)
+    expect(await readFile(unavailable.recordPath, 'utf8')).toBe(blockedUnavailable)
     delete process.env.DSH_WORKFLOWS_HOST_KEY
   }, 120_000)
 
@@ -21124,7 +23699,7 @@ describe('agent archive integration review requirement', () => {
     expect(currentFindings?.reason).not.toContain('concentrated classes')
     await writeFile(
       integrationPath,
-      `${JSON.stringify({ rule: 'integration-review', change: 'auth', phase: 'integration', scope: 'whole', verdict: 'PASS', digest: integrationDigest, findings: [], time: '2026-11-08T00:00:00.000Z', target: { provider: 'codex-subagent' } })}\n`,
+      `${JSON.stringify({ rule: 'integration-review', change: 'auth', phase: 'integration', scope: 'whole', workspace, verdict: 'PASS', digest: integrationDigest, findings: [], conformance: [], time: '2026-11-08T00:00:00.000Z', target: { provider: 'codex-subagent' } })}\n`,
       'utf8',
     )
     const allowed = await archive('archive-current-integration')
@@ -21177,7 +23752,7 @@ describe('review status service integration unit', () => {
     await mkdir(record, { recursive: true })
     await writeFile(
       join(record, 'integration.json'),
-      `${JSON.stringify({ rule: 'integration-review', change: 'auth', phase: 'integration', scope: 'whole', verdict: 'PASS', digest, findings: [], reviewer: 'codex', target: { provider: 'codex-subagent', model: 'gpt-5.1-codex' }, time: '2026-11-08T00:00:00.000Z' })}\n`,
+      `${JSON.stringify({ rule: 'integration-review', change: 'auth', phase: 'integration', scope: 'whole', workspace, verdict: 'PASS', digest, findings: [], conformance: [], reviewer: 'codex', target: { provider: 'codex-subagent', model: 'gpt-5.1-codex' }, time: '2026-11-08T00:00:00.000Z' })}\n`,
       'utf8',
     )
     const host = fakeHost(workspace)
@@ -21469,7 +24044,7 @@ describe('review-round tag-to-worker replay', () => {
 })
 
 describe('review-round exit ordering', () => {
-  it('leaves a lane unassigned when a result arrives after its child exits', {
+  it("publishes a completed worker's commit without restoring an active assignment", {
     timeout: 120_000,
   }, async () => {
     const workspace = await gitGateWorkspace()
@@ -21492,6 +24067,14 @@ describe('review-round exit ordering', () => {
     } catch {
       // An existing sibling is reused.
     }
+    const lateRoot = join(workspace, '..', 'wt-late-result')
+    await writeFile(join(lateRoot, 'late.txt'), 'late\n', 'utf8')
+    execFileSync('git', ['add', 'late.txt'], { cwd: lateRoot, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'late commit'], { cwd: lateRoot, stdio: 'ignore' })
+    const lateHead = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: lateRoot,
+      encoding: 'utf8',
+    }).trim()
     const started = await gatePreExecute(
       host,
       { description: 'lane-tag: auth#1. Take one.', cwd: '../wt-late-result' },
@@ -21521,6 +24104,22 @@ describe('review-round exit ordering', () => {
       },
       { isError: false, content: [{ type: 'text', text: 'started child-late-result' }] },
     )
+    await waitFor(async () => {
+      const read = await readLaneHandoff(workspace, 'auth')
+      return (
+        read.ok &&
+        read.deliveries.some(
+          (entry) =>
+            entry.lane === 'auth#1' &&
+            entry.head === lateHead &&
+            entry.assignment === 'child-late-result',
+        )
+      )
+    })
+    expect(await readLaneHandoff(workspace, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', head: lateHead, assignment: 'child-late-result' }],
+    })
     await gateWrite(host, 'openspec/changes/auth/proposal.md')
     await gateWrite(host, 'src/engine.ts')
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })

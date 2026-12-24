@@ -1,13 +1,21 @@
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { samePath } from './checkout.js'
-import { type CommandRunner, defaultCommandRunner } from './command.js'
-import { type BacklogConfig, readBacklogConfig } from './config.js'
+import { type CommandRunner, releaseCommandRunner } from './command.js'
+import { type BacklogConfig, type JobConfig, readBacklogConfig } from './config.js'
 import { appTokenEnv } from './github.js'
 import { planReleaseWindow } from './release.js'
 import { prepareRelease, type ReleaseReviewService, releaseJobEnabled } from './release-gate.js'
 import { publishPreparedRelease } from './release-publish.js'
+import {
+  initialReleaseState,
+  occurrenceOf,
+  redactReleaseSecrets,
+  releaseRunIdProblem,
+  updateReleaseState,
+} from './release-state.js'
 import { statusRelease } from './release-status.js'
-import { readTaskBinding } from './state.js'
+import { type BacklogTaskMarker, parseBacklogTaskMarker, registryIdOf } from './schedule.js'
+import { readTaskBinding, type TaskBinding } from './state.js'
 
 /**
  * The release Host tool: read-only planning available before activation, and
@@ -30,7 +38,7 @@ export interface ReleaseToolDeps {
 const OUTPUT = {
   schema: { type: 'object', additionalProperties: true },
   render: (_args: unknown, value: unknown) => [
-    { type: 'text' as const, text: JSON.stringify(value, null, 2) },
+    { type: 'text' as const, text: JSON.stringify(redactDiagnostics(value), null, 2) },
   ],
 } satisfies ToolDefinition['output']
 
@@ -38,18 +46,125 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+const SECRET_KEY = /token|authorization|private.?key|secret|password|credential/iu
+
+function redactDiagnostics(value: unknown): unknown {
+  if (typeof value === 'string') return redactReleaseSecrets(value)
+  if (Array.isArray(value)) return value.map(redactDiagnostics)
+  if (!isRecord(value)) return value
+  return Object.fromEntries(
+    Object.entries(value).map(([key, entry]) => [
+      key,
+      SECRET_KEY.test(key) ? '[REDACTED]' : redactDiagnostics(entry),
+    ]),
+  )
+}
+
 function fail(message: string): never {
   throw new Error(`backlog release: ${message}`)
 }
 
+interface ScheduledCaller {
+  readonly scheduled: boolean
+  readonly marker?: BacklogTaskMarker
+}
+
+function scheduledCallerOf(exec: ToolRunContext): ScheduledCaller {
+  const agent = exec.agent as unknown as
+    | { session?: { snapshotEvents?: () => readonly unknown[] } }
+    | undefined
+  try {
+    const events = agent?.session?.snapshotEvents?.() ?? []
+    for (const event of events) {
+      if (!isRecord(event) || event.type !== 'user/message') continue
+      const data = event.data
+      if (!isRecord(data) || !Array.isArray(data.content)) continue
+      const source = isRecord(data.source) ? data.source : undefined
+      if (
+        source !== undefined &&
+        (source.kind === 'runtime-context' ||
+          source.kind === 'notification' ||
+          source.kind === 'subagent-settlement')
+      ) {
+        continue
+      }
+      const text = data.content
+        .flatMap((part) => (isRecord(part) && typeof part.text === 'string' ? [part.text] : []))
+        .join('\n')
+      const scheduled = source !== undefined && source.kind === 'schedule'
+      const marker = parseBacklogTaskMarker(text)
+      return { scheduled, ...(marker === undefined ? {} : { marker }) }
+    }
+  } catch {
+    return { scheduled: false }
+  }
+  return { scheduled: false }
+}
+
 /** Mutating actions run only in the automation checkout bootstrap recorded. */
-async function requireTaskBinding(root: string): Promise<void> {
+async function requireTaskBinding(root: string): Promise<TaskBinding> {
   const binding = await readTaskBinding(root)
   if (binding === undefined || !samePath(binding.checkout, root)) {
     fail(
       'run the release job in the automation checkout recorded by "backlog_admin" with action "bootstrap"; this working root is not that checkout',
     )
   }
+  return binding
+}
+
+/** The original registry root saved with the task binding. */
+function savedMainRoot(binding: TaskBinding, root: string): string {
+  const mainRoot = binding.mainRoot?.trim()
+  return mainRoot === undefined || mainRoot === '' ? root : mainRoot
+}
+
+/**
+ * The authoritative registry saved at binding.mainRoot, not the stale copy in
+ * the current checkout. When the binding belongs to the main checkout itself,
+ * both registries are the same document already read by the caller.
+ */
+function authoritativeConfigOf(
+  binding: TaskBinding,
+  root: string,
+  localConfig: BacklogConfig,
+  readConfig: (root: string) => BacklogConfig,
+): BacklogConfig {
+  const mainRoot = savedMainRoot(binding, root)
+  return samePath(mainRoot, root) ? localConfig : readConfig(mainRoot)
+}
+
+function enabledReleaseJobIn(config: BacklogConfig, jobId: string): JobConfig | undefined {
+  const job = config.jobs.find((entry) => entry.id === jobId)
+  return job?.kind === 'release' && job.enabled ? job : undefined
+}
+
+function enabledReleaseJob(
+  config: BacklogConfig,
+  savedConfig: BacklogConfig,
+  binding: TaskBinding,
+  exec: ToolRunContext,
+  root: string,
+): JobConfig | undefined {
+  const authorized = (jobId: string): JobConfig | undefined => {
+    if (binding.jobs[jobId] === undefined) return undefined
+    const local = enabledReleaseJobIn(config, jobId)
+    return local !== undefined && enabledReleaseJobIn(savedConfig, jobId) !== undefined
+      ? local
+      : undefined
+  }
+  const caller = scheduledCallerOf(exec)
+  if (caller.scheduled) {
+    const marker = caller.marker
+    if (marker === undefined || !samePath(marker.checkout, root)) return undefined
+    if (marker.registry !== registryIdOf(savedMainRoot(binding, root))) return undefined
+    return authorized(marker.job)
+  }
+  for (const entry of config.jobs) {
+    if (entry.kind !== 'release' || !entry.enabled) continue
+    const job = authorized(entry.id)
+    if (job !== undefined) return job
+  }
+  return undefined
 }
 
 async function resolveRepository(input: {
@@ -79,7 +194,7 @@ async function resolveRepository(input: {
 
 export function buildReleaseTool(deps: ReleaseToolDeps): ToolDefinition {
   const readConfig = deps.readConfig ?? readBacklogConfig
-  const runner = deps.runner ?? defaultCommandRunner
+  const runner = deps.runner ?? releaseCommandRunner
   const now = deps.now ?? Date.now
   return {
     name: 'backlog_release',
@@ -94,17 +209,18 @@ export function buildReleaseTool(deps: ReleaseToolDeps): ToolDefinition {
       },
       runId: {
         type: 'string',
-        description: 'The run that holds the checkout lock (prepare, publish, status).',
+        description:
+          'The run that holds the checkout lock (prepare, publish, status); at most 128 characters.',
       },
       summary: {
         type: 'string',
         description:
-          'The release skill draft of the human-readable English summary (prepare); the Host renders and validates the tracked notes.',
+          'The release skill draft of the plain-text human-readable English summary (prepare); the Host renders and validates the tracked notes.',
       },
       notes: {
         type: 'string',
         description:
-          'A complete proposed release notes file (prepare); the Host rejects it when it drifts from the planned evidence.',
+          'A complete proposed release notes file (prepare); the Host accepts it only when the entire document matches the canonical rendering for the planned evidence, with only the generated issue and comparison links.',
       },
     },
     output: OUTPUT,
@@ -117,7 +233,16 @@ export function buildReleaseTool(deps: ReleaseToolDeps): ToolDefinition {
       const root = deps.resolveRoot(exec)
       const config = readConfig(root)
       const signal = exec.signal
-      const enabled = releaseJobEnabled(config)
+      const bindingAtRoot = await readTaskBinding(root).catch(() => undefined)
+      const validBinding =
+        bindingAtRoot !== undefined && samePath(bindingAtRoot.checkout, root)
+          ? bindingAtRoot
+          : undefined
+      const savedConfig =
+        validBinding === undefined
+          ? config
+          : authoritativeConfigOf(validBinding, root, config, readConfig)
+      const enabled = releaseJobEnabled(config) && releaseJobEnabled(savedConfig)
       if (action === 'plan') {
         const token = await deps.token(root, signal)
         const plan = await planReleaseWindow({
@@ -128,11 +253,95 @@ export function buildReleaseTool(deps: ReleaseToolDeps): ToolDefinition {
           runner,
           ...(signal === undefined ? {} : { signal }),
         })
+        const caller = scheduledCallerOf(exec)
+        if (plan.decision === 'blocked' && caller.scheduled) {
+          const binding = await readTaskBinding(root).catch(() => undefined)
+          if (
+            binding !== undefined &&
+            samePath(binding.checkout, root) &&
+            enabledReleaseJob(
+              config,
+              authoritativeConfigOf(binding, root, config, readConfig),
+              binding,
+              exec,
+              root,
+            ) !== undefined
+          ) {
+            const nowMs = now()
+            const repository = await resolveRepository({
+              root,
+              gh: deps.gh,
+              config,
+              token,
+              ...(signal === undefined ? {} : { signal }),
+            })
+            const blocked = initialReleaseState({
+              repository: repository ?? config.repository ?? '',
+              occurrence: occurrenceOf(nowMs),
+              runId: `plan-${occurrenceOf(nowMs)}`,
+              ...(plan.baseline === undefined ? {} : { baseline: plan.baseline }),
+              head: plan.head,
+              version: plan.version ?? '',
+              expectedIssues: [...plan.issues, ...plan.excludedIssues],
+              phase: 'blocked',
+              now: nowMs,
+              lastErrorStage: 'plan',
+              lastError: plan.reason,
+            })
+            // Reconcile remote evidence before persisting a plan block so an
+            // accepted release is recovered instead of hidden by the block.
+            await statusRelease({
+              root,
+              git: deps.git,
+              gh: deps.gh,
+              token,
+              ...(repository === undefined ? {} : { repository }),
+              now: nowMs,
+              ...(signal === undefined ? {} : { signal }),
+            })
+            const persisted = await updateReleaseState(root, (current) => {
+              if (
+                current !== undefined &&
+                [
+                  'planned',
+                  'prepared',
+                  'push_pending',
+                  'ci_pending',
+                  'published',
+                  'closing_issues',
+                  'failed',
+                  'blocked',
+                ].includes(current.phase)
+              ) {
+                return current
+              }
+              return blocked
+            })
+            if (
+              persisted !== undefined &&
+              persisted.phase === 'blocked' &&
+              persisted.lastErrorStage === 'plan' &&
+              persisted.runId === blocked.runId
+            ) {
+              await statusRelease({
+                root,
+                git: deps.git,
+                gh: deps.gh,
+                token,
+                ...(repository === undefined ? {} : { repository }),
+                now: nowMs,
+                ...(signal === undefined ? {} : { signal }),
+              })
+            }
+            return { plan, enabled, ...(persisted === undefined ? {} : { state: persisted }) }
+          }
+        }
         return { plan, enabled }
       }
       if (action === 'prepare') {
-        await requireTaskBinding(root)
-        if (!enabled) {
+        const binding = await requireTaskBinding(root)
+        const saved = authoritativeConfigOf(binding, root, config, readConfig)
+        if (enabledReleaseJob(config, saved, binding, exec, root) === undefined) {
           return {
             ok: false,
             reason:
@@ -141,11 +350,13 @@ export function buildReleaseTool(deps: ReleaseToolDeps): ToolDefinition {
         }
         const runId = typeof args.runId === 'string' ? args.runId.trim() : ''
         if (runId === '') fail('prepare needs the runId that holds the checkout lock')
+        const runIdProblem = releaseRunIdProblem(runId, 'prepare')
+        if (runIdProblem !== undefined) fail(runIdProblem)
         const token = await deps.token(root, signal)
         const repository = await resolveRepository({
           root,
           gh: deps.gh,
-          config,
+          config: saved,
           token,
           ...(signal === undefined ? {} : { signal }),
         })
@@ -155,7 +366,7 @@ export function buildReleaseTool(deps: ReleaseToolDeps): ToolDefinition {
           gh: deps.gh,
           runner,
           token,
-          config,
+          config: saved,
           reviews: deps.reviews?.(),
           runId,
           ...(typeof args.notes === 'string' ? { notes: args.notes } : {}),
@@ -166,8 +377,10 @@ export function buildReleaseTool(deps: ReleaseToolDeps): ToolDefinition {
         })
       }
       if (action === 'publish') {
-        await requireTaskBinding(root)
-        if (!enabled) {
+        const binding = await requireTaskBinding(root)
+        const saved = authoritativeConfigOf(binding, root, config, readConfig)
+        const authorized = enabledReleaseJob(config, saved, binding, exec, root)
+        if (authorized === undefined) {
           return {
             ok: false,
             reason:
@@ -176,20 +389,27 @@ export function buildReleaseTool(deps: ReleaseToolDeps): ToolDefinition {
         }
         const runId = typeof args.runId === 'string' ? args.runId.trim() : ''
         if (runId === '') fail('publish needs the runId that holds the checkout lock')
+        const runIdProblem = releaseRunIdProblem(runId, 'publish')
+        if (runIdProblem !== undefined) fail(runIdProblem)
         const token = await deps.token(root, signal)
         return publishPreparedRelease({
           root,
           git: deps.git,
           gh: deps.gh,
           token,
-          config,
+          config: saved,
           readConfig,
+          jobId: authorized.id,
           runId,
           now: now(),
           ...(signal === undefined ? {} : { signal }),
         })
       }
       const runId = typeof args.runId === 'string' ? args.runId.trim() : ''
+      if (runId !== '') {
+        const runIdProblem = releaseRunIdProblem(runId, 'status')
+        if (runIdProblem !== undefined) fail(runIdProblem)
+      }
       const token = await deps.token(root, signal)
       const repository = await resolveRepository({
         root,

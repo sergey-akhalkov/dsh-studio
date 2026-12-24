@@ -18,9 +18,17 @@ import {
   unmergedPaths,
 } from './git.js'
 import { readMergeState } from './merge-authorization.js'
-import { bindingAcceptsProvider, reviewerBinding, strictPortableApprovalError } from './parity.js'
+import {
+  bindingAcceptsProvider,
+  parseReviewerBinding,
+  type ReviewApprovalBinding,
+  strictPortableApprovalError,
+} from './parity.js'
 import { localRecordError } from './projection.js'
+import { pendingRollbackBlocks } from './publication-journal.js'
+import { isTerminalReviewError } from './review.js'
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
+import { isCyberPolicyRecord } from './review-policy.js'
 import type { ReviewLiveEntry, ReviewSettledEntry } from './review-status.js'
 import { numberedTasks } from './tasks.js'
 
@@ -133,7 +141,7 @@ function committedApprovalMismatch(
   change: string,
   taskId: string,
   rule: string,
-  binding: ReturnType<typeof reviewerBinding>,
+  binding: ReviewApprovalBinding | undefined,
 ): string | undefined {
   const invalid = strictPortableApprovalError(record)
   if (invalid !== undefined) return invalid
@@ -165,6 +173,7 @@ async function committedApprovalsAt(
   change: string,
   branch: string,
   runGit: GitRunner,
+  taskIds: ReadonlySet<string>,
   signal?: AbortSignal,
 ): Promise<CommittedApprovalRead> {
   const prefix = `openspec/changes/${change}/reviews/`
@@ -186,6 +195,9 @@ async function committedApprovalsAt(
     if (!entry.path.startsWith(prefix) || !entry.path.endsWith('.json')) continue
     const name = entry.path.slice(prefix.length, -'.json'.length)
     if (name.includes('/')) continue
+    // Only an approval for a checked task of the current plan is evidence;
+    // stale or removed-task records are never parsed.
+    if (!taskIds.has(name)) continue
     const raw = await readBlob(workspace, entry.blob, runGit, signal)
     if (raw === undefined) {
       return { approvals, error: `the committed approval "${entry.path}" cannot be read` }
@@ -204,11 +216,37 @@ async function committedApprovalsAt(
   return { approvals }
 }
 
+/** The reviewer binding committed at the same branch revision as the approvals. */
+async function committedReviewerBinding(
+  workspace: string,
+  branch: string,
+  runGit: GitRunner,
+  signal?: AbortSignal,
+): Promise<{ readonly binding?: ReviewApprovalBinding; readonly error?: string }> {
+  const markerPath = 'openspec/review-approval.json'
+  const blobs = await treeBlobs(workspace, branch, [markerPath], runGit, signal)
+  if (blobs === undefined) {
+    return { error: `the committed reviewer marker on branch "${branch}" cannot be read` }
+  }
+  const marker = blobs.find((entry) => entry.path === markerPath)
+  if (marker === undefined) return {}
+  const raw = await readBlob(workspace, marker.blob, runGit, signal)
+  if (raw === undefined)
+    return { error: `the committed reviewer marker "${markerPath}" cannot be read` }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw.toString('utf8'))
+  } catch {
+    return { binding: { invalid: 'openspec/review-approval.json is unreadable or not valid JSON' } }
+  }
+  return { binding: parseReviewerBinding(parsed) }
+}
+
 /** The whole-spec PASS record's digest, when a valid PASS exists. */
 async function specPassDigest(
   workspace: string,
   change: string,
-): Promise<{ readonly digest?: string; readonly invalid?: string }> {
+): Promise<{ readonly digest?: string; readonly invalid?: string; readonly policyRefusal?: true }> {
   const read = await readWorkspaceFile(
     workspace,
     `.dsh/workflows/records/${SPEC_RECORD}/${change}/spec.json`,
@@ -232,8 +270,16 @@ async function specPassDigest(
   ) {
     return { invalid: 'the whole-spec record belongs to another rule, change, or scope' }
   }
-  if (parsed.verdict !== 'PASS')
+  if (parsed.verdict !== 'PASS') {
+    if (isCyberPolicyRecord(parsed as never)) {
+      return {
+        invalid:
+          'the whole-spec review was refused under CYBER_POLICY; repeating the unchanged request is suspended',
+        policyRefusal: true,
+      }
+    }
     return { invalid: `the whole-spec verdict is ${String(parsed.verdict)}` }
+  }
   return typeof parsed.digest === 'string' ? { digest: parsed.digest } : {}
 }
 
@@ -282,7 +328,11 @@ async function committedApprovalsReadiness(
   signal?: AbortSignal,
 ): Promise<IntegrationReadiness | undefined> {
   const tasks = numberedTasks(markdown)
-  const reviewer = reviewerBinding(workspace)
+  const marker = await committedReviewerBinding(workspace, branch, runGit, signal)
+  if (marker.error !== undefined) {
+    return unverifiable(marker.error, 'repair the Git repository and retry')
+  }
+  const reviewer = marker.binding
   if (reviewer?.invalid !== undefined) {
     return incomplete(
       bounded(reviewer.invalid),
@@ -290,7 +340,14 @@ async function committedApprovalsReadiness(
     )
   }
   const rule = reviewer?.taskRule ?? TASK_RULE
-  const committed = await committedApprovalsAt(workspace, change, branch, runGit, signal)
+  const committed = await committedApprovalsAt(
+    workspace,
+    change,
+    branch,
+    runGit,
+    new Set(tasks.map((task) => task.id)),
+    signal,
+  )
   if (committed.error !== undefined) {
     return unverifiable(committed.error, 'commit the task approvals on the change branch and retry')
   }
@@ -328,6 +385,13 @@ export async function archivedChangeReadiness(input: {
   const { workspace, change } = input
   if (!CHANGE_NAME.test(change)) {
     return unverifiable(`"${bounded(change)}" is not a valid change name`, 'name the change')
+  }
+  const pending = pendingRollbackBlocks(workspace, change)
+  if (!pending.ok) {
+    return incomplete(
+      pending.reason,
+      'complete pending exceptional-publication rollback recovery before integration readiness',
+    )
   }
   const planPath = `openspec/changes/${change}/tasks.md`
   const blobs = await treeBlobs(
@@ -421,9 +485,9 @@ export async function conflictResolution(
   if (conflict === undefined) return 'unverifiable'
   const head = await resolveCommit(input.workspace, input.branchHead, runGit, signal)
   if (head === undefined) return 'unverifiable'
-  const attempted = await isAncestor(input.workspace, input.state.branchHead, head, runGit, signal)
+  if (head === conflict.branchHead) return 'unresolved'
+  const attempted = await isAncestor(input.workspace, conflict.branchHead, head, runGit, signal)
   if (attempted === undefined) return 'unverifiable'
-  if (head === input.state.branchHead) return 'unresolved'
   const base = await isAncestor(input.workspace, conflict.baseHead, head, runGit, signal)
   if (base === undefined) return 'unverifiable'
   return attempted && base ? 'resolved' : 'unresolved'
@@ -441,6 +505,13 @@ export async function evaluateIntegrationReadiness(
     return unverifiable(
       `"${bounded(change)}" is not a valid change name`,
       'name the change directory under openspec/changes',
+    )
+  }
+  const pending = pendingRollbackBlocks(workspace, change)
+  if (!pending.ok) {
+    return incomplete(
+      pending.reason,
+      'complete pending exceptional-publication rollback recovery before integration readiness',
     )
   }
   const runGit = input.runGit ?? defaultGit
@@ -514,11 +585,19 @@ export async function evaluateIntegrationReadiness(
     .sort((left, right) => Date.parse(right.settledAt) - Date.parse(left.settledAt))
   const firstSettled = settled[0]
   if (firstSettled !== undefined) {
+    if (firstSettled.policyRefusal === true) {
+      return incomplete(
+        `the current task review was refused under CYBER_POLICY for change "${change}" (failure class ${firstSettled.failureClass ?? 'permission'})`,
+        'no approval was produced and repeating the unchanged request is suspended; inspect the requested scope and evidence, then use a revised eligible review or deliberate operator-confirmed recovery (/workflows retry-policy <runId>) before integration review',
+      )
+    }
     return incomplete(
-      `the current task review settled ${firstSettled.verdict} for change "${change}"${firstSettled.failureClass === undefined ? '' : ` (${firstSettled.failureClass})`}`,
+      `the current task review settled ${firstSettled.verdict} for change "${change}" (run "${bounded(firstSettled.runId)}"${firstSettled.unitKey === undefined ? '' : `, unit "${bounded(firstSettled.unitKey)}"`})${firstSettled.failureClass === undefined ? '' : ` (${firstSettled.failureClass})`}`,
       firstSettled.verdict === 'FINDINGS'
-        ? `${FINDINGS_REPAIR_GUIDANCE}, then run the task review again before integration review`
-        : `retry the task review after resolving the failure before integration review`,
+        ? `${FINDINGS_REPAIR_GUIDANCE}; re-review the task unit after the reviewed inputs change, then recheck integration readiness`
+        : isTerminalReviewError(firstSettled.failureClass)
+          ? `an unchanged ordinary task review round is suppressed for terminal ${String(firstSettled.failureClass)}; change the reviewed inputs or obtain a direct owner-authorized exception, then recheck integration readiness`
+          : `fix the task review failure and retry the task review under the existing bounded retry policy, then recheck integration readiness`,
     )
   }
   const spec = await specPassDigest(workspace, change)
@@ -527,7 +606,9 @@ export async function evaluateIntegrationReadiness(
       spec.invalid === undefined
         ? `change "${change}" has no whole-spec PASS`
         : bounded(spec.invalid),
-      reviewStart(SPEC_RECORD, change),
+      spec.policyRefusal === true
+        ? 'a revised eligible review or deliberate operator-confirmed recovery (/workflows retry-policy <runId>) can start a new round before integration review'
+        : reviewStart(SPEC_RECORD, change),
     )
   }
   const currentDigest = await currentSpecDigest(workspace, change)

@@ -247,7 +247,8 @@ export function parsePerformanceRrule(
   return { first, intervalMs: 24 * 60 * 60 * 1000 * interval }
 }
 
-const RRULE_START = /^DTSTART(?:;TZID=[A-Za-z0-9_+/-]+)?:\d{8}T\d{6}Z?$/u
+const RRULE_START =
+  /^DTSTART(?:;TZID=[A-Za-z0-9_+/-]+)?:(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z?$/u
 const RRULE_RULE =
   /^RRULE:FREQ=(?:MINUTELY|HOURLY|DAILY|WEEKLY|MONTHLY|YEARLY)(?:;[A-Z][A-Z0-9_]*=[^;\s]+)*$/u
 const SECRET_KEY = /^[^/\s]+\/[^/\s]+$/u
@@ -321,8 +322,44 @@ function validateRrule(value: unknown, key: string): string {
   if (lines.length !== 2 || lines[0] === undefined || lines[1] === undefined) {
     fail(`"${key}" must contain one DTSTART line and one RRULE line`)
   }
-  if (!RRULE_START.test(lines[0])) fail(`"${key}" has an invalid DTSTART line`)
+  const start = RRULE_START.exec(lines[0])
+  if (start === null) fail(`"${key}" has an invalid DTSTART line`)
   if (!RRULE_RULE.test(lines[1])) fail(`"${key}" has an invalid RRULE line`)
+  const parts = start.slice(1, 7).map(Number)
+  const [year, month, day, hour, minute, second] = parts
+  if (
+    year === undefined ||
+    month === undefined ||
+    day === undefined ||
+    hour === undefined ||
+    minute === undefined ||
+    second === undefined
+  ) {
+    fail(`"${key}" has an invalid DTSTART line`)
+  }
+  const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second))
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day ||
+    date.getUTCHours() !== hour ||
+    date.getUTCMinutes() !== minute ||
+    date.getUTCSeconds() !== second
+  ) {
+    fail(`"${key}" has an invalid DTSTART date or time`)
+  }
+  for (const parameter of lines[1].slice('RRULE:'.length).split(';')) {
+    const separator = parameter.indexOf('=')
+    if (separator === -1) continue
+    const name = parameter.slice(0, separator)
+    const parameterValue = parameter.slice(separator + 1)
+    if (
+      (name === 'INTERVAL' || name === 'COUNT') &&
+      (!/^[1-9]\d*$/u.test(parameterValue) || !Number.isSafeInteger(Number(parameterValue)))
+    ) {
+      fail(`"${key}" has an invalid ${name} value`)
+    }
+  }
   return value
 }
 
@@ -458,24 +495,43 @@ export function parseBacklogConfig(text: string | undefined, root: string): Back
   }
 
   const jobs: JobConfig[] = []
+  const newJob = (id: string, override: Record<string, unknown>): JobConfig => {
+    if (override.kind === undefined) fail(`"jobs.${id}.kind" is required for a new job`)
+    return validateJob({
+      id,
+      kind: override.kind as JobKind,
+      skill: '',
+      enabled: override.kind !== 'release',
+      rrule: '',
+      cap: 1,
+      ...override,
+    })
+  }
   for (const base of DEFAULT_JOBS) {
     const override = overrides.get(base.id)
     overrides.delete(base.id)
-    jobs.push(validateJob({ ...base, ...override }))
+    if (base.id === 'release' && override?.kind !== undefined && override.kind !== base.kind) {
+      // Before the release kind existed, a custom job named "release" was a
+      // new job; keep its new-job defaults (enabled=true) when its kind differs.
+      jobs.push(newJob(base.id, override))
+    } else {
+      // Standard ids keep field-merge behavior, except a kind change to release
+      // needs explicit enabled: true instead of inheriting the old enabled flag.
+      jobs.push(
+        validateJob({
+          ...base,
+          ...(base.kind !== 'release' &&
+          override?.kind === 'release' &&
+          override.enabled === undefined
+            ? { enabled: false }
+            : {}),
+          ...override,
+        }),
+      )
+    }
   }
   for (const [id, override] of overrides) {
-    if (override.kind === undefined) fail(`"jobs.${id}.kind" is required for a new job`)
-    jobs.push(
-      validateJob({
-        id,
-        kind: override.kind,
-        skill: '',
-        enabled: true,
-        rrule: '',
-        cap: 1,
-        ...override,
-      }),
-    )
+    jobs.push(newJob(id, override))
   }
 
   if (jobs.filter((job) => job.kind === 'monitor').length !== 1) {

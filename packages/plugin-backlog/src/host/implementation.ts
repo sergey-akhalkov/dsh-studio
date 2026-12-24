@@ -1,19 +1,51 @@
+import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { access, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { basename, dirname, join } from 'node:path'
+import {
+  access,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { samePath } from './checkout.js'
 import { DEFAULT_CLAIM_TTL_MS, renewClaim } from './claim.js'
-import { type CommandRunner, commandInvocation } from './command.js'
+import {
+  type CommandRunner,
+  commandInvocation,
+  RELEASE_TIMEOUT_MS,
+  withTimeout,
+} from './command.js'
 import { type BacklogConfig, readBacklogConfig } from './config.js'
 import { appTokenEnv, type GithubAccount, isAppAccount, isAppLogin } from './github.js'
+import {
+  deliverPublishedChange,
+  ISSUE_SESSION_SERVICE_UNAVAILABLE,
+  type IssueSessionApi,
+} from './issue-delivery.js'
 import {
   CLOSING_KEYWORD,
   githubHttpsUrl,
   type IssueDiscussionComment,
   readIssueDiscussion,
 } from './proposal.js'
-import { attributedIssues, planReleaseWindow, type ReleaseBump } from './release.js'
+import {
+  attributedIssues,
+  planReleaseWindow,
+  type ReleaseBaseline,
+  type ReleaseBump,
+  type ReleaseClassification,
+} from './release.js'
+import { markdownProseLines } from './release-markdown.js'
+import type { ScheduleApi } from './schedule.js'
 import {
   type ArchiveRecord,
   appendJournalEntry,
@@ -220,6 +252,100 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+function valueKind(value: unknown): string {
+  if (value === null) return 'null'
+  if (Array.isArray(value)) return 'array'
+  return typeof value
+}
+
+/** The incompatible integrationPass response, or undefined when it is a boolean. */
+export function integrationPassContractError(value: unknown): string | undefined {
+  return typeof value === 'boolean'
+    ? undefined
+    : `expected a boolean readiness acknowledgement, got ${valueKind(value)}`
+}
+
+/** The incompatible integrationStatus response shape, or undefined when it is coherent. */
+export function integrationStatusContractError(value: unknown): string | undefined {
+  if (!isRecord(value)) return `expected an object, got ${valueKind(value)}`
+  const readiness = value['readiness']
+  if (!isRecord(readiness)) return 'readiness must be an object'
+  if (typeof readiness['ready'] !== 'boolean') return 'readiness.ready must be a boolean'
+  const readinessState = readiness['state']
+  if (
+    readinessState !== 'ready' &&
+    readinessState !== 'incomplete' &&
+    readinessState !== 'unverifiable'
+  ) {
+    return 'readiness.state must be "ready", "incomplete", or "unverifiable"'
+  }
+  if (typeof readiness['detail'] !== 'string') return 'readiness.detail must be a string'
+  if (typeof readiness['remedy'] !== 'string') return 'readiness.remedy must be a string'
+  if (readiness['ready'] === true && readinessState !== 'ready') {
+    return 'readiness.ready is true only when readiness.state is "ready"'
+  }
+  if (value['state'] !== 'ready' && value['state'] !== 'review-required') {
+    return 'state must be "ready" or "review-required"'
+  }
+  const conflict = value['conflictAt']
+  if (conflict !== undefined) {
+    if (
+      !isRecord(conflict) ||
+      typeof conflict['baseHead'] !== 'string' ||
+      typeof conflict['branchHead'] !== 'string' ||
+      !COMMIT.test(conflict['baseHead']) ||
+      !COMMIT.test(conflict['branchHead'])
+    ) {
+      return 'conflictAt must name two 40-hex commit ids'
+    }
+  }
+  return undefined
+}
+
+/** The incompatible merge-authorization response shape, or undefined when coherent. */
+export function mergeAuthorizationContractError(value: unknown): string | undefined {
+  if (!isRecord(value)) return `expected an object, got ${valueKind(value)}`
+  if (value['ok'] === true) return undefined
+  if (value['ok'] === false) {
+    return typeof value['reason'] === 'string' && value['reason'].trim() !== ''
+      ? undefined
+      : 'denial reason must be a non-empty string'
+  }
+  return 'ok must be a boolean'
+}
+
+/** The incompatible merge-gate base-update response shape, or undefined when coherent. */
+export function mergeBaseUpdateContractError(value: unknown): string | undefined {
+  if (!isRecord(value)) return `expected an object, got ${valueKind(value)}`
+  if (value['ok'] === true) {
+    if (typeof value['head'] !== 'string' || !COMMIT.test(value['head'])) {
+      return 'head must be a 40-hex commit id'
+    }
+    if (value['transition'] !== 'no-op' && value['transition'] !== 'updated') {
+      return 'transition must be "no-op" or "updated"'
+    }
+    return undefined
+  }
+  if (value['ok'] === false) {
+    if (typeof value['reason'] !== 'string' || value['reason'].trim() === '') {
+      return 'denial reason must be a non-empty string'
+    }
+    const conflict = value['conflict']
+    if (conflict === undefined) return undefined
+    if (
+      !isRecord(conflict) ||
+      typeof conflict['baseHead'] !== 'string' ||
+      typeof conflict['branchHead'] !== 'string' ||
+      !COMMIT.test(conflict['baseHead']) ||
+      !COMMIT.test(conflict['branchHead'])
+    ) {
+      return 'conflict must name baseHead and branchHead as 40-hex commit ids'
+    }
+    return undefined
+  }
+  return 'ok must be a boolean'
+}
+
 function parseJson(text: string, what: string): unknown {
   try {
     return JSON.parse(text)
@@ -247,6 +373,8 @@ async function readStateJson<T>(file: string): Promise<T | undefined> {
 /** One pull-request review as GitHub reports it: the CLI may report a string id. */
 export interface OwnerReview {
   readonly id: number | string
+  /** The GraphQL review node id when GitHub reports the REST numeric id as `id`. */
+  readonly nodeId?: string
   readonly login: string
   readonly state: string
   readonly commitId: string
@@ -1257,7 +1385,7 @@ export function laneGroups(lanes: readonly string[], cap: number = LANE_CAP): st
 /** The issue numbers named by standalone `Fixes #<n>` lines of a plan. */
 function issuesOf(proposal: string): number[] {
   const issues: number[] = []
-  for (const line of proposal.split(/\r?\n/u)) {
+  for (const line of markdownProseLines(proposal)) {
     const match = /^Fixes #(\d+)$/u.exec(line.trim())
     if (match?.[1] !== undefined) issues.push(Number(match[1]))
   }
@@ -1281,6 +1409,123 @@ export function implementationBranch(change: string): string {
 /** The workflows lane-handoff record stored in a change worktree. */
 export function laneHandoffFile(workspace: string, change: string): string {
   return join(workspace, '.dsh', 'workflows', 'lane-handoff', `${change}.json`)
+}
+
+const MAX_SPEC_RECORD_BYTES = 4 * 1024 * 1024
+
+function insideRealPath(root: string, target: string): boolean {
+  const rel = relative(root, target)
+  return (
+    rel === '' ||
+    (!isAbsolute(rel) &&
+      rel !== '..' &&
+      !rel.startsWith(`..${sep}`) &&
+      !rel.startsWith('../') &&
+      !rel.startsWith('..\\'))
+  )
+}
+
+/**
+ * Carry the automation checkout's current whole-spec PASS into a dedicated
+ * change worktree, rebound to its canonical path. Integration records and merge
+ * state are never carried; a worktree-local record is never overwritten.
+ */
+export async function seedChangeSpecPass(input: {
+  readonly root: string
+  readonly workspace: string
+  readonly change: string
+  readonly commit: string
+  readonly receipts: AutomationReceiptApi
+  readonly signal?: AbortSignal
+}): Promise<boolean> {
+  if (!CHANGE_NAME.test(input.change) || samePath(input.root, input.workspace)) return false
+  const rootReal = await realpath(input.root).catch(() => undefined)
+  const workspaceReal = await realpath(input.workspace).catch(() => undefined)
+  if (rootReal === undefined || workspaceReal === undefined) return false
+  const recordPath = ['.dsh', 'workflows', 'records', 'spec-review', input.change, 'spec.json']
+  const source = join(rootReal, ...recordPath)
+  const target = join(workspaceReal, ...recordPath)
+  const sourceReal = await realpath(source).catch(() => undefined)
+  if (sourceReal === undefined || !insideRealPath(rootReal, sourceReal)) return false
+  const sourceInfo = await stat(sourceReal).catch(() => undefined)
+  if (sourceInfo?.isFile() !== true || sourceInfo.size > MAX_SPEC_RECORD_BYTES) return false
+  // A worktree-local record, whatever its verdict, is authoritative.
+  if ((await lstat(target).catch(() => undefined)) !== undefined) return false
+  // Refuse a linked or escaping ancestor before creating anything beneath it.
+  let ancestor = workspaceReal
+  for (const segment of recordPath.slice(0, -1)) {
+    ancestor = join(ancestor, segment)
+    const info = await lstat(ancestor).catch(() => undefined)
+    if (info === undefined) break
+    if (info.isSymbolicLink()) return false
+    const real = await realpath(ancestor).catch(() => undefined)
+    if (real === undefined || !insideRealPath(workspaceReal, real)) return false
+    if ((await stat(real).catch(() => undefined))?.isDirectory() !== true) return false
+  }
+  let record: unknown
+  try {
+    record = JSON.parse(await readFile(sourceReal, 'utf8'))
+  } catch {
+    return false
+  }
+  const digest = isRecord(record) ? record['digest'] : undefined
+  const targetBinding = isRecord(record) ? record['target'] : undefined
+  if (
+    !isRecord(record) ||
+    record['rule'] !== 'spec-review' ||
+    record['change'] !== input.change ||
+    record['phase'] !== 'spec' ||
+    record['scope'] !== 'whole' ||
+    record['verdict'] !== 'PASS' ||
+    typeof digest !== 'string' ||
+    !/^[a-f0-9]{64}$/u.test(digest) ||
+    typeof record['time'] !== 'string' ||
+    !Array.isArray(record['findings']) ||
+    !isRecord(targetBinding) ||
+    typeof targetBinding['provider'] !== 'string' ||
+    targetBinding['provider'] === ''
+  ) {
+    return false
+  }
+  const planDigest = await input.receipts
+    .planDigest({
+      workspace: rootReal,
+      change: input.change,
+      commit: input.commit,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    .catch(() => undefined)
+  if (planDigest !== digest) return false
+  const rebound = {
+    ...record,
+    workspace: workspaceReal,
+    reviewedWorktree: workspaceReal,
+    reviewedRevision: digest,
+  }
+  const directory = dirname(target)
+  try {
+    await mkdir(directory, { recursive: true })
+    const directoryReal = await realpath(directory).catch(() => undefined)
+    if (directoryReal === undefined || !insideRealPath(workspaceReal, directoryReal)) return false
+    const temporary = `${target}.${String(process.pid)}.${randomUUID()}.tmp`
+    await writeFile(temporary, `${JSON.stringify(rebound, null, 2)}\n`, {
+      encoding: 'utf8',
+      flag: 'wx',
+    })
+    try {
+      if ((await lstat(target).catch(() => undefined)) !== undefined) {
+        await rm(temporary, { force: true })
+        return false
+      }
+      await rename(temporary, target)
+    } catch (error) {
+      await rm(temporary, { force: true }).catch(() => undefined)
+      throw error
+    }
+  } catch {
+    return false
+  }
+  return true
 }
 
 /**
@@ -1754,12 +1999,16 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
     )
   }
   let preparedRevision = input.sha
-  // The lock is this run's authority over the checkout's refs: verify it again
-  // immediately before each ref write, at the exact revision the selection
-  // verified, never at a freshly read HEAD.
+  let guardCheckout: string | undefined
+  // The lock stays in the shared root; once the dedicated worktree exists, its
+  // branch and prepared revision are checked at that worktree, never at the
+  // shared checkout's unrelated HEAD.
   const guardRefs = async (action: string): Promise<void> => {
     const refused = await checkoutRefusal({
       root: input.root,
+      ...(guardCheckout === undefined
+        ? {}
+        : { checkout: guardCheckout, expectedBranch: implementationBranch(input.change) }),
       runId: input.runId,
       git: input.git,
       job: PUBLICATION_JOB,
@@ -1806,8 +2055,17 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
     guard: guardRefs,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
-  if (isDirect) preparedRevision = baseRevision
+  await seedChangeSpecPass({
+    root: input.root,
+    workspace,
+    change: input.change,
+    commit: baseRevision,
+    receipts: input.receipts,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
   if (isDirect) {
+    guardCheckout = workspace
+    preparedRevision = baseRevision
     const workspaceOptions = {
       cwd: workspace,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
@@ -3134,7 +3392,7 @@ async function reconcileExpiredPublications(
 
 function fixesOf(text: string): number[] {
   const issues: number[] = []
-  for (const line of text.split(/\r?\n/u)) {
+  for (const line of markdownProseLines(text)) {
     const match = /^Fixes #(\d+)$/u.exec(line)
     if (match?.[1] !== undefined) issues.push(Number(match[1]))
   }
@@ -4126,38 +4384,11 @@ function specSynchronizationMatches(
 }
 
 /** The added and removed lines of one spec diff, without hunk positions or context. */
-async function specDiffLines(input: {
-  readonly git: CommandRunner
-  readonly workspace: string
-  readonly from: string
-  readonly to: string
-  readonly path: string
-  readonly cached?: boolean
-  readonly signal?: AbortSignal
-}): Promise<string | undefined> {
-  const args =
-    input.cached === true
-      ? ['diff', '--cached', '--no-color', '--unified=0', '--', input.path]
-      : ['diff', input.from, input.to, '--no-color', '--unified=0', '--', input.path]
-  const result = await input.git.run('git', args, {
-    cwd: input.workspace,
-    ...(input.signal === undefined ? {} : { signal: input.signal }),
-  })
-  if (result.exitCode !== 0) return undefined
-  return result.stdout
-    .split(/\r?\n/u)
-    .filter(
-      (line) =>
-        (line.startsWith('+') && !line.startsWith('+++')) ||
-        (line.startsWith('-') && !line.startsWith('---')),
-    )
-    .join('\n')
-}
-
 /**
- * Whether the parent-to-restored spec diff is exactly the reverse of the
- * archive's H1 -> H2 transition. Independent edits inside the same requirement
- * stay outside both diffs and are preserved.
+ * Whether the restored spec is exactly the result of reverse-applying the
+ * H1 -> H2 archive transition onto the parent state. A three-way merge keeps
+ * the independent context of neighboring scenarios instead of matching only
+ * added and removed lines.
  */
 async function reverseSpecTransitionMatches(input: {
   readonly git: CommandRunner
@@ -4166,39 +4397,54 @@ async function reverseSpecTransitionMatches(input: {
   readonly h2: string
   readonly path: string
   readonly parent: string
-  readonly restored: string
-  readonly cached?: boolean
+  readonly actual: string
   readonly signal?: AbortSignal
 }): Promise<boolean> {
-  const expected = await specDiffLines({
+  const signal = input.signal === undefined ? {} : { signal: input.signal }
+  const original = await gitFileAt({
     git: input.git,
     workspace: input.workspace,
-    from: input.h2,
-    to: input.h1,
+    revision: input.h1,
     path: input.path,
-    ...(input.signal === undefined ? {} : { signal: input.signal }),
+    ...signal,
   })
-  if (expected === undefined) return false
-  const actual =
-    input.cached === true
-      ? await specDiffLines({
-          git: input.git,
-          workspace: input.workspace,
-          from: input.parent,
-          to: input.restored,
-          path: input.path,
-          cached: true,
-          ...(input.signal === undefined ? {} : { signal: input.signal }),
-        })
-      : await specDiffLines({
-          git: input.git,
-          workspace: input.workspace,
-          from: input.parent,
-          to: input.restored,
-          path: input.path,
-          ...(input.signal === undefined ? {} : { signal: input.signal }),
-        })
-  return actual !== undefined && actual === expected
+  const archived = await gitFileAt({
+    git: input.git,
+    workspace: input.workspace,
+    revision: input.h2,
+    path: input.path,
+    ...signal,
+  })
+  const before = await gitFileAt({
+    git: input.git,
+    workspace: input.workspace,
+    revision: input.parent,
+    path: input.path,
+    ...signal,
+  })
+  if (original === undefined || archived === undefined || before === undefined) return false
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-unarchive-spec-'))
+  try {
+    const ours = join(directory, 'parent')
+    const base = join(directory, 'archived')
+    const theirs = join(directory, 'original')
+    await writeFile(ours, before, 'utf8')
+    await writeFile(base, archived, 'utf8')
+    await writeFile(theirs, original, 'utf8')
+    try {
+      const merged = execFileSync('git', ['merge-file', '-p', ours, base, theirs], {
+        cwd: input.workspace,
+        encoding: 'utf8',
+        windowsHide: true,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      return merged === input.actual
+    } catch {
+      return false
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true }).catch(() => undefined)
+  }
 }
 
 interface ArchiveDelta {
@@ -4722,17 +4968,20 @@ async function verifyRestorationCommit(input: {
       }
       continue
     }
-    const reversed = await reverseSpecTransitionMatches({
-      git: input.git,
-      workspace: input.workspace,
-      h1: input.h1,
-      h2: input.h2,
-      path: specPath,
-      parent: `${input.head}^`,
-      restored: input.head,
-      ...signal,
-    })
-    if (current === undefined || !reversed) {
+    const reversed =
+      current === undefined
+        ? false
+        : await reverseSpecTransitionMatches({
+            git: input.git,
+            workspace: input.workspace,
+            h1: input.h1,
+            h2: input.h2,
+            path: specPath,
+            parent: `${input.head}^`,
+            actual: current,
+            ...signal,
+          })
+    if (!reversed) {
       return {
         ok: false,
         reason: `the restored main spec ${specPath} at ${input.head} does not reverse only the verified archive synchronization; the archive record is preserved`,
@@ -4869,7 +5118,23 @@ async function requireIntegrationPass(
     git: input.git,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
-  if (!(await reviews.integrationPass(workspace, input.change))) {
+  let pass: unknown
+  try {
+    pass = await reviews.integrationPass(workspace, input.change)
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `the integration review of "${input.change}" could not be verified: ${error instanceof Error ? error.message : String(error)}`,
+    }
+  }
+  const contractError = integrationPassContractError(pass)
+  if (contractError !== undefined) {
+    return {
+      ok: false,
+      reason: `the workflows integrationPass response is incompatible (${contractError}); no archive may proceed`,
+    }
+  }
+  if (pass !== true) {
     return {
       ok: false,
       reason: `the integration review of "${input.change}" has no current PASS; start it and wait for the PASS before archiving`,
@@ -5087,8 +5352,14 @@ async function confirmArchiveHead(
       if (!isRecord(entry)) continue
       const author = isRecord(entry.author) ? entry.author.login : undefined
       const commit = isRecord(entry.commit) ? entry.commit.oid : undefined
+      const rawId =
+        typeof entry.id === 'number' || typeof entry.id === 'string'
+          ? entry.id
+          : typeof entry.node_id === 'string'
+            ? entry.node_id
+            : undefined
       if (
-        (typeof entry.id !== 'number' && typeof entry.id !== 'string') ||
+        rawId === undefined ||
         typeof author !== 'string' ||
         typeof entry.state !== 'string' ||
         typeof commit !== 'string' ||
@@ -5096,8 +5367,15 @@ async function confirmArchiveHead(
       ) {
         continue
       }
+      const nodeId =
+        typeof entry.node_id === 'string'
+          ? entry.node_id
+          : typeof entry.id === 'string' && !/^\d+$/u.test(entry.id)
+            ? entry.id
+            : undefined
       reviews.push({
-        id: entry.id,
+        id: rawId,
+        ...(nodeId === undefined ? {} : { nodeId }),
         login: author,
         state: entry.state,
         commitId: commit,
@@ -5108,9 +5386,14 @@ async function confirmArchiveHead(
   }
   // The saved approval is a specific review identity: a dismissed review is
   // never replaced by an older APPROVED review still present in the history.
+  const savedIds = new Set([
+    String(approval.reviewId),
+    ...(approval.nodeId === undefined ? [] : [String(approval.nodeId)]),
+  ])
   const saved = reviews.find(
     (review) =>
-      String(review.id) === String(approval.reviewId) &&
+      (savedIds.has(String(review.id)) ||
+        (review.nodeId !== undefined && savedIds.has(String(review.nodeId)))) &&
       review.login === identity.ownerLogin &&
       !isAppLogin(review.login, identity.appLogin) &&
       review.state === 'APPROVED' &&
@@ -5155,8 +5438,18 @@ async function confirmArchiveHead(
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
   if (!remarks.ok) return remarks
+  // The H1 adoption receipt and whole-spec PASS live in the dedicated change
+  // worktree, never in the automation root that holds the monitor records.
+  const receiptWorkspace =
+    checkout ??
+    (await resolveChangeWorkspace({
+      root: input.root,
+      change: input.change,
+      git: input.git,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    }))
   const receipt = await input.receipts.verify({
-    workspace: input.root,
+    workspace: receiptWorkspace,
     change: input.change,
     commit: input.h1,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
@@ -5166,7 +5459,7 @@ async function confirmArchiveHead(
     // adoption receipt at H1 through the workflows Host; only the live owner
     // review on the presented H1 and its checks are supplied, never a digest.
     const issued = await input.receipts.issue({
-      workspace: input.root,
+      workspace: receiptWorkspace,
       change: input.change,
       presentation: {
         headSha: input.h1,
@@ -5563,7 +5856,9 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
       workspace,
     )
     if (beforeCommit !== undefined) return { ok: false, reason: beforeCommit }
-    const staged = await input.git.run('git', ['add', '-A', '--', ...allowed], {
+    // The standard archive removes the active directory; staging all verified
+    // paths avoids a git add pathspec that no longer exists.
+    const staged = await input.git.run('git', ['add', '-A', '--', '.'], {
       cwd: workspace,
     })
     if (staged.exitCode !== 0) return { ok: false, reason: firstLine(staged.stderr) }
@@ -5892,7 +6187,7 @@ export async function unarchiveChange(input: ArchiveIo): Promise<{
   const archivedDirectory = archived[0]
   const diff = await input.git.run(
     'git',
-    ['diff', archive.h1, archive.h2, '--', 'openspec/specs'],
+    ['diff', archive.h1, archive.h2, '--full-index', '--', 'openspec/specs'],
     { cwd: workspace, ...signal },
   )
   if (diff.exitCode !== 0) {
@@ -5929,11 +6224,26 @@ export async function unarchiveChange(input: ArchiveIo): Promise<{
     )
     if (beforeApply !== undefined) return { ok: false, reason: beforeApply }
     await writeFile(patch, diff.stdout, 'utf8')
-    const applied = await input.git.run('git', ['apply', '--reverse', '--index', patch], {
+    // A three-way reverse apply keeps independent edits beside the archived
+    // hunk (for example a renamed sibling scenario) and still reverses only
+    // the H1 -> H2 spec synchronization; the verification below rechecks it.
+    const applied = await input.git.run('git', ['apply', '--reverse', '--3way', '--index', patch], {
       cwd: workspace,
     })
     await rm(patch, { force: true })
     if (applied.exitCode !== 0) {
+      if (deltas.length > 0) {
+        await input.git.run(
+          'git',
+          [
+            'checkout',
+            'HEAD',
+            '--',
+            ...deltas.map((entry) => `openspec/specs/${entry.capability}/spec.md`),
+          ],
+          { cwd: workspace },
+        )
+      }
       await input.git.run(
         'git',
         ['mv', repositoryPath(input.change), repositoryPath(`archive/${archivedDirectory}`)],
@@ -5966,18 +6276,20 @@ export async function unarchiveChange(input: ArchiveIo): Promise<{
       }
       continue
     }
-    const reversed = await reverseSpecTransitionMatches({
-      git: input.git,
-      workspace,
-      h1: archive.h1,
-      h2: archive.h2,
-      path: specPath,
-      parent: baseHead,
-      restored: 'index',
-      cached: true,
-      ...signal,
-    })
-    if (currentSpec === undefined || !reversed) {
+    const reversed =
+      currentSpec === undefined
+        ? false
+        : await reverseSpecTransitionMatches({
+            git: input.git,
+            workspace,
+            h1: archive.h1,
+            h2: archive.h2,
+            path: specPath,
+            parent: baseHead,
+            actual: currentSpec,
+            ...signal,
+          })
+    if (!reversed) {
       return {
         ok: false,
         reason: `the restored main spec ${specPath} does not reverse only the verified archive synchronization; the archive record is preserved`,
@@ -6050,6 +6362,10 @@ export interface ReleasePlan {
   readonly reason: string
   readonly merged: readonly number[]
   readonly head?: string
+  readonly baseline?: ReleaseBaseline
+  readonly classification?: ReleaseClassification
+  readonly issues?: readonly number[]
+  readonly excludedIssues?: readonly number[]
   readonly bump?: ReleaseBump
   readonly version?: string
   readonly major?: string
@@ -6088,8 +6404,14 @@ export async function planRelease(input: ReleaseInput): Promise<ReleasePlan> {
   const merged = window.pullRequests
     .filter((pullRequest) => pullRequest.automation)
     .map((pullRequest) => pullRequest.number)
+  const shared = {
+    ...(window.baseline === undefined ? {} : { baseline: window.baseline }),
+    classification: window.classification,
+    issues: window.issues,
+    excludedIssues: window.excludedIssues,
+  }
   if (window.decision === 'no_changes') {
-    return { action: 'none', reason: window.reason, merged: [], head: window.head }
+    return { action: 'none', reason: window.reason, merged: [], head: window.head, ...shared }
   }
   if (window.decision === 'blocked') {
     return {
@@ -6097,9 +6419,21 @@ export async function planRelease(input: ReleaseInput): Promise<ReleasePlan> {
       reason: window.reason,
       merged,
       head: window.head,
+      ...shared,
       ...(window.classification === 'breaking' && window.blockers.length > 0
         ? { major: window.blockers.join('; ') }
         : {}),
+    }
+  }
+  if (window.dependencyOnly === true) {
+    return {
+      action: 'none',
+      reason: window.reason,
+      merged,
+      head: window.head,
+      ...shared,
+      ...(window.bump === undefined ? {} : { bump: window.bump }),
+      ...(window.version === undefined ? {} : { version: window.version }),
     }
   }
   return {
@@ -6107,6 +6441,7 @@ export async function planRelease(input: ReleaseInput): Promise<ReleasePlan> {
     reason: window.reason,
     merged,
     head: window.head,
+    ...shared,
     ...(window.bump === undefined ? {} : { bump: window.bump }),
     ...(window.version === undefined ? {} : { version: window.version }),
     ...(window.deferred ? { deferred: true } : {}),
@@ -6330,12 +6665,6 @@ export async function openReleasePullRequest(
     action === 'update' && existing !== undefined
       ? (existing.headRefName as string)
       : `${RELEASE_PREFIX}${input.version}`
-  if (action === 'update' && branch !== `${RELEASE_PREFIX}${input.version}`) {
-    return {
-      ok: false,
-      reason: `release pull request #${String(existing?.number)} is on ${branch}, not ${RELEASE_PREFIX}${input.version}`,
-    }
-  }
   const currentBranch = await input.git.run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
     cwd: input.root,
     ...signal,
@@ -6439,9 +6768,15 @@ export async function openReleasePullRequest(
   if (beforePrepare !== undefined) return { ok: false, reason: beforePrepare }
   // Recompute and write the shared version through the repository's own
   // release preparation, then commit only its prepared files on this branch.
-  const prepared = await input.git.run(
+  const releaseRunner = withTimeout(input.git, RELEASE_TIMEOUT_MS)
+  const prepared = await releaseRunner.run(
     process.execPath,
-    [join(input.root, 'scripts', 'release-prepare.ts'), '--version', input.version],
+    [
+      join(input.root, 'scripts', 'release-prepare.ts'),
+      '--version',
+      input.version,
+      ...(plan.baseline === undefined ? [] : ['--from', plan.baseline.tag]),
+    ],
     { cwd: input.root, ...signal },
   )
   if (prepared.exitCode !== 0) {
@@ -6477,10 +6812,14 @@ export async function openReleasePullRequest(
     }
   }
   const validationInvocation = commandInvocation('pnpm', ['validate'])
-  const validated = await input.git.run(validationInvocation.command, validationInvocation.args, {
-    cwd: input.root,
-    ...signal,
-  })
+  const validated = await releaseRunner.run(
+    validationInvocation.command,
+    validationInvocation.args,
+    {
+      cwd: input.root,
+      ...signal,
+    },
+  )
   if (validated.exitCode !== 0) {
     return {
       ok: false,
@@ -6855,6 +7194,12 @@ export interface ImplementationToolDeps {
   readonly reviews: () => ReviewStatusApi | undefined
   readonly mergeGate?: () => MergeGateApi | undefined
   readonly receipts: () => AutomationReceiptApi | undefined
+  /** Delivers the published result to bound persistent issue sessions. */
+  readonly sessions?: () => IssueSessionApi | undefined
+  /** Establishes missing persistent issue tasks for the published issues. */
+  readonly schedule?: () => ScheduleApi | undefined
+  /** The calling Host session, so its own issue is not prompted twice. */
+  readonly callerSessionId?: (exec: ToolRunContext) => string | undefined
   readonly readConfig?: (root: string) => BacklogConfig
   readonly now?: () => number
 }
@@ -7122,10 +7467,11 @@ export function buildImplementationTool(deps: ImplementationToolDeps): ToolDefin
           ...(deps.now === undefined ? {} : { clock: deps.now }),
           ...(signal === undefined ? {} : { signal }),
         })
-        return openImplementationPullRequest({
+        const change = typeof args.change === 'string' ? args.change : ''
+        const opened = await openImplementationPullRequest({
           root,
           config,
-          change: typeof args.change === 'string' ? args.change : '',
+          change,
           git: deps.git,
           gh: deps.gh,
           token: await token(),
@@ -7137,6 +7483,60 @@ export function buildImplementationTool(deps: ImplementationToolDeps): ToolDefin
           ...(typeof args.body === 'string' ? { body: args.body } : {}),
           ...(signal === undefined ? {} : { signal }),
         })
+        const session = deps.sessions?.()
+        if (session === undefined) {
+          return { ...opened, deliveryError: ISSUE_SESSION_SERVICE_UNAVAILABLE }
+        }
+        let repository: string
+        try {
+          repository = await expectedRepository({
+            config,
+            root,
+            git: deps.git,
+            ...(signal === undefined ? {} : { signal }),
+          })
+        } catch (error) {
+          return {
+            ...opened,
+            deliveryError: error instanceof Error ? error.message : String(error),
+          }
+        }
+        try {
+          const caller = deps.callerSessionId?.(exec)
+          const schedule = deps.schedule?.()
+          const delivered = await deliverPublishedChange({
+            root,
+            repository,
+            change,
+            issues: opened.issues,
+            ...(schedule === undefined ? {} : { schedule }),
+            stage: 'implementation-result',
+            participation: 'nightly',
+            event: `implementation-pull-request:${String(opened.number)}@${opened.head}`,
+            session,
+            promptForIssue: (binding) =>
+              `Implementation pull request #${String(opened.number)} (${opened.url}) was published for change "${change}", which covers issue #${String(binding.issue)}. The owner reviews the implementation on the pull request; wait for further requests.`,
+            ...(caller === undefined ? {} : { excludeSessionId: caller }),
+            ...(deps.now === undefined ? {} : { now: deps.now }),
+            ...(signal === undefined ? {} : { signal }),
+          })
+          return delivered.deliveries.length === 0 && delivered.errors.length === 0
+            ? opened
+            : {
+                ...opened,
+                deliveries: delivered.deliveries.map((entry) => ({
+                  issue: entry.issue,
+                  status: entry.result.status,
+                  repeated: entry.result.repeated,
+                })),
+                ...(delivered.errors.length === 0 ? {} : { bindingErrors: delivered.errors }),
+              }
+        } catch (error) {
+          return {
+            ...opened,
+            deliveryError: error instanceof Error ? error.message : String(error),
+          }
+        }
       }
       if (action === 'release') {
         return planRelease({

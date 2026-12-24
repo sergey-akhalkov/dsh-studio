@@ -143,8 +143,10 @@ function wireRows(inventory: Inventory, outcome: CheckOutcome | undefined): Wire
     const result = results.get(row.id) ?? fallbackRow(row)
     const latest = safeLatest(result.latest, row.shape)
     const target = safeTarget(result.target, row.shape)
+    const wire = { ...result }
+    delete wire.candidate
     return {
-      ...result,
+      ...wire,
       target,
       latest,
       latestPrerelease: latest !== null && result.latestPrerelease,

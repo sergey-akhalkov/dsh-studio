@@ -2806,12 +2806,12 @@ export function recoverChangeLead(input: ChangeLeadRecoveryInput): ChangeLeadRec
     head = worktreeEntry.head
   }
 
-  const observations = input.runtime.filter(
-    (entry) =>
-      entry.assignmentId === assignment.assignmentId ||
-      (assignment.leadSessionId !== undefined && entry.childId === assignment.leadSessionId),
+  const observations = input.runtime.filter((entry) =>
+    assignment.leadSessionId !== undefined
+      ? entry.childId === assignment.leadSessionId
+      : entry.assignmentId === assignment.assignmentId && entry.childId === undefined,
   )
-  const live = observations.find((entry) => entry.status === 'running')
+  const live = observations.find((entry) => entry.status === 'running' || entry.resident === true)
   const uncertain = observations.find((entry) => entry.status === 'unknown')
   const ended = observations.find((entry) => entry.status === 'exited' || entry.status === 'failed')
 
@@ -2826,6 +2826,7 @@ export function recoverChangeLead(input: ChangeLeadRecoveryInput): ChangeLeadRec
       recognizedReviews.push(review.unitId)
       completed.add(`review:${review.unitId}`)
     } else {
+      completed.delete(`review:${review.unitId}`)
       outstandingReviews.push({
         unitId: review.unitId,
         status:
@@ -2896,21 +2897,28 @@ export function recoverChangeLead(input: ChangeLeadRecoveryInput): ChangeLeadRec
         authorization.authorizationId.trim() !== '' &&
         authorization.rootSessionId === assignment.rootSessionId
       ) {
-        const executionId = executionIdFor({ authorizationId: authorization.authorizationId })
-        next = {
-          ...next,
-          state: 'active',
-          rootExecutionId: executionId,
-          updatedAt: input.now,
+        if (status === 'blocked') {
+          actions.push({
+            kind: 'none',
+            reason: 'uncertain operation outcome requires reconciliation before resuming',
+          })
+        } else {
+          const executionId = executionIdFor({ authorizationId: authorization.authorizationId })
+          next = {
+            ...next,
+            state: 'active',
+            rootExecutionId: executionId,
+            updatedAt: input.now,
+          }
+          changed = true
+          status = 'resumable'
+          actions.push({
+            kind: 'authorize_resume',
+            change: assignment.change,
+            authorizationId: authorization.authorizationId,
+            executionId,
+          })
         }
-        changed = true
-        status = 'resumable'
-        actions.push({
-          kind: 'authorize_resume',
-          change: assignment.change,
-          authorizationId: authorization.authorizationId,
-          executionId,
-        })
       } else {
         status = 'blocked'
         blockers.push({

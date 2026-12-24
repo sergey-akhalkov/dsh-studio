@@ -7,10 +7,12 @@ import {
   type AuthorizationSourceKind,
   type AuthorizedOutcome,
   type BottleneckRecord,
+  type ChangeDependency,
   type ChangeLeadRuntimeCapability,
   type CompletionBoundary,
   type ContinuousExecutionConfig,
   type ContinuousExecutionConfigIssue,
+  type ContinuousExecutionQualification,
   EMPTY_EXECUTION_REGISTRY,
   type ExecutableUnit,
   type ExecutionError,
@@ -21,6 +23,7 @@ import {
   type ExecutionState,
   type ExecutionSummary,
   executionIdFor,
+  HOST_EXECUTION_QUALIFICATION,
   resolveContinuousExecutionConfig,
   type ScopeInput,
 } from './contracts.js'
@@ -83,6 +86,7 @@ export type ScopeAuthorizationRecord = AuthorizationRecord & {
  */
 export function resolveContinuousExecutionSettings(
   value: unknown,
+  qualification: ContinuousExecutionQualification = HOST_EXECUTION_QUALIFICATION,
 ):
   | { readonly ok: true; readonly config: ContinuousExecutionConfig }
   | { readonly ok: false; readonly issue: ContinuousExecutionConfigIssue } {
@@ -99,12 +103,15 @@ export function resolveContinuousExecutionSettings(
       }
     }
   }
-  return resolveContinuousExecutionConfig(value)
+  return resolveContinuousExecutionConfig(value, qualification)
 }
 
 export interface ChangePlanFact {
   readonly tasks: readonly { readonly id: string; readonly text: string }[]
   readonly paths: readonly string[]
+  readonly dependencies?: readonly ChangeDependency[]
+  /** Set when the declared prerequisite file exists but cannot be trusted. */
+  readonly dependenciesBlocked?: string
 }
 
 /** Host-owned read of accepted plan facts; tests pass an in-memory copy. */
@@ -261,6 +268,7 @@ export interface ExecutionStopResult {
   readonly admissionEnabled: false
   readonly cancellationRequested: boolean
   readonly preservedWorktrees: readonly string[]
+  readonly releasedLeadSessionIds?: readonly string[]
 }
 
 /** Persistence and manager seams for the execution facade. */
@@ -413,6 +421,7 @@ interface ResolvedInventory {
   readonly outcomes: readonly AuthorizedOutcome[]
   readonly units: readonly ExecutableUnit[]
   readonly allowedPaths: Readonly<Record<string, readonly string[]>>
+  readonly dependencies: readonly ChangeDependency[]
   readonly planDigest: string
 }
 
@@ -422,6 +431,7 @@ function resolveChangesFacts(
   const outcomes: AuthorizedOutcome[] = []
   const units: ExecutableUnit[] = []
   const allowedPaths: Record<string, readonly string[]> = {}
+  const dependencies: ChangeDependency[] = []
   const digestChanges: Array<Record<string, unknown>> = []
   for (const { change, fact } of [...facts].sort((left, right) =>
     left.change.localeCompare(right.change),
@@ -437,6 +447,49 @@ function resolveChangesFacts(
       if (!paths.includes(path)) paths.push(path)
     }
     paths.sort()
+    const changeDependencies: ChangeDependency[] = []
+    for (const dependency of fact.dependencies ?? []) {
+      if (
+        (dependency.change !== undefined && dependency.change !== change) ||
+        typeof dependency.predecessor !== 'string' ||
+        !CHANGE_NAME.test(dependency.predecessor) ||
+        (dependency.kind !== 'contract' &&
+          dependency.kind !== 'implementation' &&
+          dependency.kind !== 'completion')
+      ) {
+        continue
+      }
+      const id =
+        typeof dependency.id === 'string' && dependency.id.trim() !== ''
+          ? dependency.id.trim()
+          : `${change}->${dependency.predecessor}:${dependency.kind}`
+      const prerequisite =
+        typeof dependency.prerequisite === 'string' && dependency.prerequisite.trim() !== ''
+          ? dependency.prerequisite.trim()
+          : `${dependency.kind} input`
+      changeDependencies.push({
+        id,
+        change,
+        predecessor: dependency.predecessor,
+        kind: dependency.kind,
+        prerequisite,
+        ...(typeof dependency.requiredRevision === 'string'
+          ? { requiredRevision: dependency.requiredRevision }
+          : {}),
+      })
+    }
+    if (fact.dependenciesBlocked !== undefined) {
+      changeDependencies.length = 0
+      changeDependencies.push({
+        id: `${change}:unreadable-dependencies`,
+        change,
+        predecessor: 'unreadable-dependencies',
+        kind: 'contract',
+        prerequisite: fact.dependenciesBlocked,
+      })
+    }
+    changeDependencies.sort((left, right) => left.id.localeCompare(right.id))
+    dependencies.push(...changeDependencies)
     outcomes.push({ id: change, description: `Implement change ${change}` })
     units.push({
       id: change,
@@ -445,13 +498,19 @@ function resolveChangesFacts(
       paths,
     })
     allowedPaths[change] = paths
-    digestChanges.push({ change, tasks, paths })
+    digestChanges.push({
+      change,
+      tasks,
+      paths,
+      ...(changeDependencies.length === 0 ? {} : { dependencies: changeDependencies }),
+    })
   }
   return {
     scopeKind: 'changes',
     outcomes,
     units,
     allowedPaths,
+    dependencies,
     planDigest: hashOf({ changes: digestChanges }),
   }
 }
@@ -480,6 +539,7 @@ async function resolveScopeInput(
         outcomes,
         units,
         allowedPaths,
+        dependencies: [],
         planDigest: hashOf({ task: { description: scope.description, paths: scope.paths } }),
       },
     }
@@ -722,6 +782,7 @@ function buildExecutionSummary(
     bottleneckIds: previous?.bottleneckIds ?? [],
     generation: authorization.generation,
     cancellationGeneration: previous?.cancellationGeneration ?? 0,
+    ...(previous?.changeLeadMode === undefined ? {} : { changeLeadMode: previous.changeLeadMode }),
   }
 }
 
@@ -1087,6 +1148,7 @@ export class InMemoryExecutionService implements ExecutionService {
         ],
         units: [...previousUnits, ...inventory.units.filter((unit) => !previousIds.has(unit.id))],
         allowedPaths: { ...previous.allowedPaths, ...inventory.allowedPaths },
+        dependencies: inventory.dependencies,
         planDigest:
           scopeInput.kind === 'task'
             ? (previous.planDigest ?? inventory.planDigest)
@@ -1157,6 +1219,80 @@ export class InMemoryExecutionService implements ExecutionService {
     for (const lane of summary.lanes) {
       laneEntries[`${executionId}\u0000${lane.id}`] = lane
     }
+    const registeredDependencies: Record<string, ChangeDependency> = {
+      ...(this.registry.changeDependencies ?? {}),
+    }
+    const scopeChanges = new Set(
+      inventory.units
+        .map((unit) => unit.change)
+        .filter((change): change is string => change !== undefined),
+    )
+    // A consumer that is no longer declared no longer holds its old
+    // prerequisites; unchanged declared inputs keep their confirmed applied state.
+    for (const [key, existing] of Object.entries(registeredDependencies)) {
+      if (!scopeChanges.has(existing.change)) continue
+      const stillDeclared = inventory.dependencies.some(
+        (dependency) =>
+          dependency.change === existing.change &&
+          dependency.predecessor === existing.predecessor &&
+          dependency.kind === existing.kind,
+      )
+      if (!stillDeclared) delete registeredDependencies[key]
+    }
+    for (const dependency of inventory.dependencies) {
+      const priorEntry = Object.entries(registeredDependencies).find(
+        ([, existing]) =>
+          existing.change === dependency.change &&
+          existing.predecessor === dependency.predecessor &&
+          existing.kind === dependency.kind,
+      )
+      const prior = priorEntry?.[1]
+      const priorDeclared = prior?.declaredRevision ?? prior?.requiredRevision
+      const declarationChanged =
+        prior !== undefined && dependency.requiredRevision !== priorDeclared
+      let merged: ChangeDependency
+      if (prior === undefined) {
+        merged = {
+          ...dependency,
+          ...(dependency.requiredRevision === undefined
+            ? {}
+            : { declaredRevision: dependency.requiredRevision }),
+        }
+      } else if (declarationChanged) {
+        merged = {
+          ...dependency,
+          ...(dependency.requiredRevision === undefined
+            ? {}
+            : { declaredRevision: dependency.requiredRevision }),
+          ...(prior.appliedRevision === undefined
+            ? {}
+            : { appliedRevision: prior.appliedRevision }),
+        }
+      } else {
+        merged = {
+          ...dependency,
+          ...(prior.requiredRevision === undefined
+            ? {}
+            : { requiredRevision: prior.requiredRevision }),
+          ...(prior.appliedRevision === undefined
+            ? {}
+            : { appliedRevision: prior.appliedRevision }),
+          ...(priorDeclared === undefined ? {} : { declaredRevision: priorDeclared }),
+        }
+      }
+      if (priorEntry !== undefined) {
+        const [priorKey, priorDependency] = priorEntry
+        if (priorKey !== merged.id && priorDependency.id !== dependency.id) {
+          delete registeredDependencies[priorKey]
+        }
+      }
+      let key = merged.id
+      const colliding = registeredDependencies[key]
+      if (colliding !== undefined && colliding.change !== merged.change) {
+        key = `${merged.change}:${merged.id}`
+      }
+      registeredDependencies[key] = merged
+    }
     const nextRegistry: ScopeRegistryState = {
       ...this.registry,
       generation: this.registry.generation + 1,
@@ -1168,6 +1304,9 @@ export class InMemoryExecutionService implements ExecutionService {
       },
       lanes: { ...this.registry.lanes, ...laneEntries },
       triggers: { ...this.registry.triggers, [executionId]: triggers },
+      ...(Object.keys(registeredDependencies).length === 0
+        ? {}
+        : { changeDependencies: registeredDependencies }),
       processedOwnerEvents: {
         ...processedEvents,
         [eventKey]: {
@@ -1775,6 +1914,7 @@ export class InMemoryExecutionService implements ExecutionService {
       admissionEnabled: false,
       cancellationRequested: true,
       preservedWorktrees: transition.preservedWorktrees,
+      releasedLeadSessionIds: transition.releasedLeadSessionIds,
     }
     if (!transition.repeated) {
       await this.commit(transition.state)

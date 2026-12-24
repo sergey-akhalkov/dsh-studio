@@ -2,12 +2,19 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { parse as parseYaml } from 'yaml'
-import { resolveContinuousExecutionConfig } from '../../src/host/execution/contracts.ts'
+import {
+  resolveContinuousExecutionConfig,
+  resolveSessionReviewConfig,
+  SESSION_REVIEW_INTERVAL_LIMITS,
+} from '../../src/host/execution/contracts.ts'
 import { DEFAULT_RUNTIME_CHILD_LIMIT } from '../../src/host/execution/scheduler.ts'
+import { resolveContinuousExecutionSettings } from '../../src/host/execution/scope.ts'
+import { collectHostRuntimeEvidence } from './fixtures.ts'
 
 interface DefaultsRow {
   id?: string
   config?: Record<string, unknown>
+  disabled?: boolean
 }
 
 const repo = join(import.meta.dirname, '..', '..', '..', '..')
@@ -54,11 +61,14 @@ const EXPECTED_WORKFLOWS_CONFIG = {
   reviewAutostart: false,
   reviewQueue: { enabled: true, maxAttempts: 3, baseDelayMs: 5000, maxDelayMs: 60000 },
   timeouts: { review: 1800000 },
-  continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
+  continuousExecution: { enabled: false, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
+  sessionReview: { enabled: true, activeIntervalMinutes: 30 },
 }
 
 const EXPECTED_GOAL_CONTINUITY_CONFIG = {
   enabled: true,
+  // The previous verified stack remains active while the controller row is disabled.
+  supervise: true,
   resumeAfterRestart: 'unattended',
   resumeAfterUserStop: 'never',
   autoGoal: 'substantial',
@@ -102,10 +112,32 @@ const EXPECTED_GOAL_CONTINUITY_CONFIG = {
 }
 
 describe('continuous execution setup defaults', () => {
-  it('enables the verified ceiling and interval in the shipped setup', () => {
+  it('keeps continuous execution disabled until isolated Host qualification passes', async () => {
+    const evidence = await collectHostRuntimeEvidence()
+    expect(evidence.qualification.unattendedExecution).toBe(false)
     const workflows = row('dsh-studio-workflows')
     const resolved = resolveContinuousExecutionConfig(workflows.continuousExecution)
     expect(resolved).toEqual({
+      ok: true,
+      config: { enabled: false, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
+    })
+    expect(resolveContinuousExecutionSettings(workflows.continuousExecution)).toEqual(resolved)
+    expect(resolveContinuousExecutionSettings({ enabled: true })).toMatchObject({
+      ok: false,
+      issue: { field: 'continuousExecution.enabled' },
+    })
+    expect(
+      resolveContinuousExecutionSettings({ enabled: true }, evidence.qualification),
+    ).toMatchObject({
+      ok: false,
+      issue: { field: 'continuousExecution.enabled' },
+    })
+    expect(
+      resolveContinuousExecutionSettings(
+        { enabled: true },
+        { unattendedExecution: true, reasons: ['positive isolated Host proof'] },
+      ),
+    ).toEqual({
       ok: true,
       config: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
     })
@@ -114,6 +146,8 @@ describe('continuous execution setup defaults', () => {
   it('preserves every unrelated Workflows, reviewer, checkpoint and continuity setting', () => {
     expect(row('dsh-studio-workflows')).toEqual(EXPECTED_WORKFLOWS_CONFIG)
     expect(row('dsh-studio-goal-continuity')).toEqual(EXPECTED_GOAL_CONTINUITY_CONFIG)
+    expect(defaults.find((entry) => entry.id === 'dsh-studio-goal-controller')?.disabled).toBe(true)
+    expect(defaults.find((entry) => entry.id === 'goal-round-driver')).toBeUndefined()
     // The setup adds no shared child-pool override; the existing runtime and Team policy stay as shipped.
     expect(row('agent-team')).toEqual({ defaultEnabled: true, maxTasks: 256 })
   })
@@ -135,19 +169,39 @@ describe('continuous execution setup defaults', () => {
   })
 
   it('defaults only an omitted interval to 900 and accepts shorter configured intervals', () => {
-    expect(resolveContinuousExecutionConfig({ enabled: true, maxWriteLanes: 2 })).toEqual({
+    const qualified = { unattendedExecution: true, reasons: ['controlled test qualification'] }
+    expect(
+      resolveContinuousExecutionConfig({ enabled: true, maxWriteLanes: 2 }, qualified),
+    ).toEqual({
       ok: true,
       config: { enabled: true, maxWriteLanes: 2, assessmentIntervalSeconds: 900 },
     })
     expect(
-      resolveContinuousExecutionConfig({
-        enabled: true,
-        maxWriteLanes: 8,
-        assessmentIntervalSeconds: 600,
-      }),
+      resolveContinuousExecutionConfig(
+        {
+          enabled: true,
+          maxWriteLanes: 8,
+          assessmentIntervalSeconds: 600,
+        },
+        qualified,
+      ),
     ).toEqual({
       ok: true,
       config: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 600 },
     })
+  })
+
+  it('ships Session Execution Review enabled at the bounded 30-minute default', () => {
+    const workflows = row('dsh-studio-workflows')
+    expect(workflows.sessionReview).toEqual({ enabled: true, activeIntervalMinutes: 30 })
+    expect(resolveSessionReviewConfig(workflows.sessionReview)).toEqual({
+      ok: true,
+      config: { enabled: true, activeIntervalMinutes: 30 },
+    })
+    expect(resolveSessionReviewConfig(undefined)).toEqual({
+      ok: true,
+      config: { enabled: true, activeIntervalMinutes: 30 },
+    })
+    expect(SESSION_REVIEW_INTERVAL_LIMITS).toEqual({ min: 1, max: 1440 })
   })
 })

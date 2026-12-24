@@ -26,6 +26,7 @@ interface FakePrompt {
 function fakeContext(
   defaultOnPending: boolean,
   assumptionPolicy?: 'operational' | 'reversible',
+  controller = false,
 ): { ctx: Context; prompt: FakePrompt } {
   const prompt: FakePrompt = { sections: [], variables: new Map() }
   const ctx = {
@@ -41,13 +42,15 @@ function fakeContext(
       },
     },
     get: (name: string) =>
-      name === 'goalContinuityStatus'
-        ? {
-            automation: true,
-            defaultOnPending,
-            ...(assumptionPolicy === undefined ? {} : { assumptionPolicy }),
-          }
-        : undefined,
+      name === 'goalController' && controller
+        ? {}
+        : name === 'goalContinuityStatus'
+          ? {
+              automation: true,
+              defaultOnPending,
+              ...(assumptionPolicy === undefined ? {} : { assumptionPolicy }),
+            }
+          : undefined,
   } as unknown as Context
   return { ctx, prompt }
 }
@@ -56,8 +59,9 @@ function fakeContext(
 function registeredSection(
   defaultOnPending: boolean,
   assumptionPolicy?: 'operational' | 'reversible',
+  controller = false,
 ): string {
-  const { ctx, prompt } = fakeContext(defaultOnPending, assumptionPolicy)
+  const { ctx, prompt } = fakeContext(defaultOnPending, assumptionPolicy, controller)
   apply(ctx)
   const section = prompt.sections[0] as PromptSection
   const provider = prompt.variables.get(DEFAULT_ON_PENDING_VARIABLE)
@@ -79,12 +83,17 @@ const POLICY_CONFIGS = [
   { name: 'operational', defaultOnPending: true, assumptionPolicy: 'operational' as const },
   { name: 'reversible', defaultOnPending: true, assumptionPolicy: 'reversible' as const },
   { name: 'disabled', defaultOnPending: false, assumptionPolicy: undefined },
+  { name: 'controller', defaultOnPending: false, assumptionPolicy: undefined, controller: true },
 ] as const
 const registered = POLICY_CONFIGS.map((config) => ({
   ...config,
   // The registered section text already includes the always-on footer.
   bytes: Buffer.byteLength(
-    registeredSection(config.defaultOnPending, config.assumptionPolicy),
+    registeredSection(
+      config.defaultOnPending,
+      config.assumptionPolicy,
+      'controller' in config && config.controller,
+    ),
     'utf8',
   ),
 }))
@@ -140,11 +149,13 @@ describe('always-on contract budget', () => {
       contract.split('## Delegate only to parallelize')[1]?.split('## ')[0] ?? ''
     ).replace(/\s+/g, ' ')
     expect(delegation).toContain(
-      'Laser focus: pick what capacity allows, finish same set, release if authorized',
+      'Laser focus: pick the minimal set using available capacity, finish same set, release if authorized',
     )
     expect(delegation).toContain(
-      'use all spare capacity on other ready authorized work until set needs it',
+      'use all spare capacity on other ready authorized work; return it at the first safe handoff, not while it is busy with an active review',
     )
+    expect(delegation).not.toContain('pick what capacity allows')
+    expect(delegation).not.toContain('until set needs it')
     expect(delegation).toContain('One agent default.')
   })
 
@@ -152,42 +163,38 @@ describe('always-on contract budget', () => {
     expect(contract).not.toMatch(/`\/[a-z-]+/)
   })
 
-  it('states the goal-round continuation policy in the existing section', () => {
+  it('states the goal-controller execution policy in the existing section', () => {
     const section = contract.split('## Recover instead of repeating')[1] ?? ''
     expect(section).toContain('`job_output(wait: true)`')
-    expect(section).toContain('three consecutive rounds')
+    expect(section).toContain('one checkable user-only obstacle')
     expect(section).toContain('user-only')
     expect(section).toContain('not menu')
     expect(section).toContain('Runtime permission never blocks')
     expect(section).toContain('evidence for every requirement')
     expect(section).toContain('max_goal_rounds')
-    expect(section).toContain('independently reviewed')
-    expect(section).toContain('denial: execute')
-    expect(section).toContain('grants.json')
+    expect(section).toContain('Goal Controller sets `waiting-user`')
+    expect(section).toContain('why owner-only')
+    expect(section).toContain('goal_controller_propose_completion')
+    expect(section).toContain('legacy `.dsh/goal-continuity`')
   })
 
-  it('states the pending-question policy and forbids a continue question', () => {
+  it('states goal question continuation and forbids a continue question', () => {
     const section = (contract.split('## Recover instead of repeating')[1] ?? '').replace(
       /\s+/gu,
       ' ',
     )
-    expect(section).toContain('`pending`')
     expect(section).toContain('Reversible defaults: `(Recommended)`')
-    expect(section).toContain('restore grants after use')
-    expect(section).toContain('host confirmation')
-    expect(section).toContain('late answer supersedes')
-    expect(section).toContain('multi-question ask: no confirmation')
-    expect(section).toContain('independent work continues, dependent waits')
+    expect(section).toContain('silence is not consent')
+    expect(section).toContain('payment/top-up, login/MFA, physical access')
+    expect(section).toContain('owner-held data, or authority beyond a grant')
+    expect(section).toContain('are not blockers')
+    expect(section).toContain('Propose action, why owner-only, alternatives checked')
+    expect(section).toContain('resolution re-evaluates without resume')
     expect(section).toContain('`workspace` under either policy')
     expect(section).toContain('`granted` fixture only under `reversible`')
-    expect(section).toContain(
-      'scope/product/publication/credential/destructive/physical choices never default: `timeout: -1`',
-    )
-    expect(section).toContain(
-      'Effective `defaultOnPending`/`assumptionPolicy`: {{goal_default_on_pending}}',
-    )
-    expect(section).toContain('Never ask whether to continue')
-    expect(section).toContain('decisions never end a turn while independent work continues')
+    expect(section).toContain('scope/product/publication/credential/destructive/physical choices')
+    expect(section).toContain('`timeout: -1`, block')
+    expect(section).toContain('Decisions never end a turn while independent work continues')
   })
 
   it('states the configuration-over-constants rule', () => {
@@ -208,15 +215,13 @@ describe('always-on contract budget', () => {
     expect(scope).toContain('Scope decisions')
     expect(scope).toContain('lifecycle/acceptance scenario')
     expect(scope).toContain('Pick tests for agreed result')
-    expect(contract).toContain('Named scoped grant: no new approval')
-    expect(contract).toContain('pending question cannot authorize publication')
-    expect(contract).toContain("execute reviewer's next action")
+    expect(contract).toContain('legacy `.dsh/goal-continuity`')
+    expect(contract).toContain('Completion and blockers are proposals')
     expect(contract).toContain('Verify tools, commands, inputs first')
     expect(contract).toContain('tracked files/output')
     expect(contract).toContain('with authorized route')
     expect(contract).toContain('escalate with cause and remedy')
-    expect(contract).toContain('not permission request')
-    expect(contract).toContain('foreign/stale grants fail')
+    expect(contract).toContain('goal_controller_propose_completion')
   })
 
   it('makes a multi-step task a goal and exempts single-turn requests', () => {
@@ -261,7 +266,7 @@ describe('always-on contract budget', () => {
     expect(section).toContain(
       'lanes, `verified`, `bottleneck` (owner, blocking lanes), remedy, `next`',
     )
-    expect(section).toContain('execute remedy before close (workflow checks)')
+    expect(section).toContain('execute remedy before close')
     expect(section).toContain(
       'Every independent runnable non-lead lane starts its tagged worker before close',
     )
@@ -322,9 +327,9 @@ describe('always-on contract budget', () => {
       contract.split('## Delegate only to parallelize')[1]?.split('## ')[0] ?? ''
     ).replace(/\s+/g, ' ')
     expect(delegation).toContain(
-      'Managed: Host auto-intake, whole-scope reassessment (milestones, quiet deadline)',
+      'Managed: Host auto-intake, whole-scope reassessment (milestones, Session Execution Review per 30 active minutes)',
     )
-    expect(delegation).toContain('early/late standalone lanes, worker reuse, review requests')
+    expect(delegation).toContain('early/late lanes, worker reuse, review requests')
     expect(delegation).toContain('Host-confirmed assignments/verified waits')
     expect(delegation).toContain(
       'check coverage, split independent work, resolve gaps, decide semantics',
@@ -337,6 +342,7 @@ describe('always-on contract budget', () => {
     expect(delegation).toContain(
       'Disabled/unsupported: note, keep tagged delegation, explicit review',
     )
+    expect(delegation).not.toContain('quiet deadline')
     expect(contract).not.toContain('## Managed execution')
     expect(contract).not.toContain('## Review dispatch')
   })

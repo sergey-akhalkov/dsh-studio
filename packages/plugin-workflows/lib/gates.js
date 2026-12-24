@@ -147,7 +147,8 @@ function reviewRefusal(input, stepId, text) {
  * waiting close while every due unit has one. Only a current PASS ends the
  * obligation; a failed dispatch, a FINDINGS, and an ERROR all leave the unit due.
  */
-function evaluateReviewClose(input, review, ownedText) {
+function evaluateReviewClose(input, review, ownedText, completionOnly) {
+    const needsRepair = review.needsRepair ?? [];
     if (review.uncovered.length > 0) {
         const failure = review.failure === undefined ? '' : ` ${review.failure}`;
         const owned = ownedText === undefined ? '' : ` ${ownedText}`;
@@ -158,7 +159,20 @@ function evaluateReviewClose(input, review, ownedText) {
         const text = `the close is refused: ${String(review.uncovered.length)} due review unit(s) have no live review and the review gate has no refusal budget; only a current PASS ends the review.${failure}${owned} ${shown}${more}`;
         return reviewRefusal(input, 'review', text);
     }
+    if (review.live.length === 0 && review.failure !== undefined) {
+        const owned = ownedText === undefined ? '' : ` ${ownedText}`;
+        return reviewRefusal(input, 'review', `the close is refused: a review start failed and the unit stays due.${owned} ${review.failure}`);
+    }
     if (review.live.length === 0) {
+        if (needsRepair.length > 0 && (ownedText === undefined || completionOnly)) {
+            // Repair handoff: the blocking findings stay visible and unapproved, but
+            // they release the turn instead of steering a fresh review.
+            return {
+                kind: 'allow',
+                run: input.run,
+                reason: 'repair handoff: current FINDINGS await repair; no approval is granted and no reviewer starts until reviewed inputs change or the owner authorizes an exception',
+            };
+        }
         if (ownedText !== undefined) {
             // A host-owned completion gap with no due unit to point at is still
             // refused, never released by a budget.
@@ -199,7 +213,7 @@ export function evaluateTurnClose(input) {
         // current PASS on every due unit ends the obligation (design D3/D9).
         const ownedReview = hasOwnedReviewStep(input.definition, input.installedLegacy, input.enabledLegacy);
         if (ownedReview && input.review !== undefined) {
-            return evaluateReviewClose(input, input.review, ownedText);
+            return evaluateReviewClose(input, input.review, ownedText, input.checkpointIssue === undefined && input.completion?.ok === false);
         }
         // Once the run reached its review obligation the refusal budget no longer
         // exists; a pipeline's earlier main steps keep it until then.

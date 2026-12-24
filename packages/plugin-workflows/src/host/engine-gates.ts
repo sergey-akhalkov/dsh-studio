@@ -530,11 +530,12 @@ export function reviewUnitText(
   const names = pending.map((run) => `"${run.id}"`).join(', ')
   const action = (selector: string): string => {
     if (settled !== undefined) {
-      const remedy =
-        settled.verdict === 'FINDINGS'
-          ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit`
-          : 'fix the findings so the reviewed digest moves'
-      return `; ${remedy}, or start a fresh round with workflows(action: "start", definitionId: "${rule}", change: "${change}", ${selector})`
+      if (settled.policyRefusal === true) {
+        return `; the provider refused this review under its cybersecurity policy (${settled.failureClass ?? 'permission'}); no approval was produced and repeating the unchanged request is suspended; a revised eligible review or deliberate operator-confirmed recovery (/workflows retry-policy <runId>) can start a new round`
+      }
+      return settled.verdict === 'FINDINGS'
+        ? `; ${FINDINGS_REPAIR_GUIDANCE}`
+        : '; an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception'
     }
     return pending.length === 0
       ? `; start it with workflows(action: "start", definitionId: "${rule}", change: "${change}", ${selector})`
@@ -544,7 +545,11 @@ export function reviewUnitText(
   const settledNote =
     settled === undefined
       ? undefined
-      : `is settled on ${settled.verdict}${settled.failureClass === undefined ? '' : ` (${settled.failureClass})`} at digest ${settled.digest.slice(0, 12)}… (record ${settled.recordPath})`
+      : `is settled on ${
+          settled.verdict === 'FINDINGS'
+            ? `FINDINGS${settled.findings === undefined ? '' : ` (${String(settled.findings)} P0/P1)`}`
+            : `${settled.verdict}${settled.failureClass === undefined ? '' : ` (${settled.failureClass})`}`
+        } at digest ${settled.digest.slice(0, 12)}… (record ${settled.recordPath})`
   const classLine =
     settled?.classes === undefined ? undefined : concentratedClassText(settled.classes)
   const classSuffix = classLine === undefined ? '' : `; ${classLine}`
@@ -596,11 +601,17 @@ export function reviewUnitSummary(
   const settledNote =
     settled === undefined
       ? undefined
-      : `settled on ${settled.verdict} at digest ${settled.digest.slice(0, 12)}… (record ${settled.recordPath}); ${
-          settled.verdict === 'FINDINGS'
-            ? `${FINDINGS_REPAIR_GUIDANCE}, then start a fresh round explicitly`
-            : 'start a fresh round explicitly only after fixing it'
-        }`
+      : settled.policyRefusal === true
+        ? `settled on ERROR (${settled.failureClass ?? 'permission'}) under CYBER_POLICY at digest ${settled.digest.slice(0, 12)}… (record ${settled.recordPath}); no approval was produced and repeating the unchanged request is suspended; a revised eligible review or deliberate operator-confirmed recovery (/workflows retry-policy <runId>) can start a new round`
+        : `settled on ${
+            settled.verdict === 'FINDINGS'
+              ? `FINDINGS${settled.findings === undefined ? '' : ` (${String(settled.findings)} P0/P1)`}`
+              : `${settled.verdict}${settled.failureClass === undefined ? '' : ` (${settled.failureClass})`}`
+          } at digest ${settled.digest.slice(0, 12)}… (record ${settled.recordPath}); ${
+            settled.verdict === 'FINDINGS'
+              ? FINDINGS_REPAIR_GUIDANCE
+              : 'an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception'
+          }`
   if (section === undefined) {
     const task = unit.missing[0]
     if (task === undefined) return `change "${change}" has no outstanding review unit`

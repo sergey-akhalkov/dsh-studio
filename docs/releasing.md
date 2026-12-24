@@ -54,43 +54,92 @@ issue set, and no competing release pull request or unfinished release.
   ordinary merged pull requests, automation implementations, archived proposals, changed files,
   documentation, and internal tests — while local unpublished commits and unmerged pull requests
   stay out. Patch covers compatible fixes, maintenance, documentation, and internal tests; minor
-  covers a substantive new capability; removed capabilities or requirements, explicit breaking
+  covers a substantive new capability/ADDED requirement or an explicit compatible
+  `feat:`/`feature:` declaration; removed capabilities or requirements, explicit breaking
   declarations, unresolved compatibility concerns, or missing canonical attribution block and ask
   the owner to review a major version. While the daily job is enabled, `backlog_implementation
   open-release` is rejected without creating a branch, commit, lock, or pull request; an existing
-  competing release pull request defers daily preparation. Only with daily releases disabled does
-  the owner-controlled release pull request path remain available.
+  competing release pull request defers daily preparation and is reported even on an empty window,
+  where the decision remains `no_changes`. Only with daily releases disabled does the
+  owner-controlled release pull request path remain available.
 - **Notes and prepared tree.** Automated releases carry `docs/release-notes/v<V>.md`: the version
-  heading, the English summary drafted by the skill from Host-supplied evidence, generated links to
-  the canonical completed issues, the change and pull-request inventory, direct commits, and the
-  `v<previous>...<H>` comparison link. The Host validates the proposed notes against
-  `releaseEvidence(plan, repository)` before commit; repository and GitHub text is untrusted input
-  and cannot change the version, authority, links, or allowed files. Preparation runs only in the
+  heading, the plain-text English summary drafted by the skill from Host-supplied evidence, generated
+  links to the canonical completed issues, the change and pull-request inventory, direct commits,
+  and the `v<previous>...<H>` comparison link. The canonical completed-issue set comes only from
+  standalone `Fixes #N` lines in archived proposals; `Refs #N`, incidental mentions, and issues
+  labelled `wontfix` or `invalid` are excluded. The summary must be substantive visible English
+  prose with at least two common English words; entity-only content including unresolved named
+  entities, invisible text, non-English text whose Latin words are only product or technical
+  tokens, and a single common English word beside product names do not qualify. The skill supplies
+  only plain-text summary text; the Host is the sole generator of the notes structure and every
+  link, strips summary headings including setext underlines, thematic breaks, lists, quotes, code,
+  HTML, and Markdown, automatic, URL, or email links from drafts, and rejects proposed notes
+  carrying them. The Host validates the entire proposed document against the Host-canonical
+  rendering for `releaseEvidence(plan, repository)` before commit: a ready `notes` input is accepted
+  only when it matches exactly, while raw HTML, content before the version heading, duplicate or
+  unexpected sections, Markdown structure or links in the summary, and foreign, absent, or
+  misplaced issue links are rejected. Inventory titles and subjects are reduced to one safe
+  plain-text line; a pull-request title or commit subject that sanitizes to nothing renders as its
+  bare inventory entry (`- #<number>` or the commit SHA line) without a trailing placeholder, and
+  the Host and CI validators accept that canonical form. Preparation pins `wontfix`/`invalid`
+  exclusions in the `Release-Excluded-Issues` release commit trailer, and CI derives the raw
+  completed set from archived proposals added in `Release-Base..Release-Head` through the shared
+  range builder, subtracts those pinned exclusions, and enforces the same canonical structure,
+  plain-text summary rules, and English-prose requirement, requiring the completed-issue links to
+  match that exact set before normal publication and recovery; missing, duplicate, substituted
+  same-repository, or foreign links are refused. Repository and GitHub text is untrusted input and
+  cannot change the version, authority, links, or allowed files. Preparation runs only in the
   bootstrap-recorded automation checkout under the existing checkout lock and clean-tree preflight,
   defers on a busy lock or a live review, detaches at `H`, runs
   `pnpm release:prepare --version X.Y.Z`, accepts only the approved release outputs (root/package/
   setup manifests, the lockfile, generated plugin and setup outputs, and the intended notes file),
   rejects unexpected, missing, or deleted outputs, and cleans only its own failed preparation.
-- **Gate and guarded commit.** The Host then runs in order `pnpm build`, `pnpm verify:changed`,
-  `pnpm reviews:check --all`, `pnpm validate:composition`, `pnpm validate:installer`,
-  `pnpm dogfood`, `pnpm gen:check`, and the dry-run `pnpm issues:close` against the planned baseline
-  tag, whose issue set must match the plan. A failed stage creates no commit. The Host stages only
+  Ownership is proven from the planned head and selected version: manifests and the lockfile must
+  match their exact version transforms, notes must match Host-written text, and modified generated
+  patches or build outputs without an independent expectation from the head are refused and
+  preserved for reconciliation rather than restored or deleted. Notes are created exclusively: an
+  existing or altered notes file is refused and preserved, and the tree forms only after canonical
+  notes bytes are confirmed. Vendored runtime dependency outputs are approved only when they come
+  from the installed dependency packages with matching content, so a foreign path such as a
+  `debug.js` under a vendored dependency is rejected and preserved rather than claimed or deleted
+  as own.
+- **Gate and guarded commit.** Preparation and every gate command use the 30-minute release
+  command timeout bound (`RELEASE_TIMEOUT_MS`) instead of the two-minute default, covering a full
+  `pnpm validate` pass at the configured pool (measured test phase 794 s, whole pass 1026.5 s)
+  while preserving caller cancellation and the checkout lock heartbeat. The Host then runs in order
+  `pnpm build`, `pnpm validate`, `pnpm reviews:check --all`, `pnpm validate:composition`,
+  `pnpm validate:installer`, `pnpm dogfood`, `pnpm gen:check`, and the dry-run `pnpm issues:close`
+  against the planned baseline tag, whose issue set must match the plan. A failed or timed-out stage
+  creates no commit. The Host stages only
   the approved outputs by explicit path, inspects the staged diff, verifies `git diff --exit-code`
-  and `git diff --cached --check`, and creates one commit `release: X.Y.Z` with sole parent `H` and
-  the exact trailers `Backlog-Release: X.Y.Z`, `Release-Base: v<previous>`, and `Release-Head: <H>`.
-  The validated commit and tree are bound in durable state.
+  and `git diff --cached --check`, and creates one commit `release: X.Y.Z` with sole parent `H`,
+  the required trailers `Backlog-Release: X.Y.Z`, `Release-Base: v<previous>`, and
+  `Release-Head: <H>`, `Backlog-Occurrence: YYYY-MM-DD` for the scheduled daily occurrence used
+  by recovery, and `Release-Excluded-Issues: <sorted excluded issue numbers>` when preparation
+  excluded `wontfix`/`invalid` issues. The confirmed GitHub App identity authors and commits the
+  release, and the validated commit and tree are bound in durable state.
 - **Publication and CI ownership.** `publish` reads the enabled flag on entry and again immediately
-  before push, checks the prepared commit, sole parent, tree, remote `main` equal to `H`, and the
-  absent target tag, records `push_pending` before the external action, and pushes only
+  before push, checks the prepared commit, sole parent, tree, remote `main` equal to `H`, the
+  matching push destination repository, and the absent target tag and confirmed-absent target
+  GitHub Release from the complete paginated Releases list for the confirmed repository, including
+  drafts (a failed, timed-out, incomplete, or malformed list response, ambiguous CLI
+  `release not found` output, or an existing published Release or draft refuses publication without
+  pushing or changing the recorded phase), records
+  `push_pending` before the external action, and pushes only
   `C:refs/heads/main` over the GitHub App HTTPS URL with the installation token in the environment
   and `push.followTags=false`, with `--force-with-lease=refs/heads/main:<H>` so a different remote
   old object ID is rejected during negotiation; the refspec is not forced, no tags are pushed, and
   no owner credentials are used. A changed remote head invalidates the plan and requires new
   preparation; concurrent pushes cannot publish a stale commit. GitHub Actions owns publication: CI
   classifies the pushed commit, validates automated trailers, version transition, sole parent `H`,
-  baseline tag, and tracked notes, and fails on a malformed automated commit or a tag pointing at
-  another SHA. Automated releases publish with
-  `gh release create ... --notes-file docs/release-notes/v<V>.md --target "$GITHUB_SHA"`; manual
+  baseline tag, and tracked notes against the canonical structure and exact issue link set derived
+  from archived proposals in `Release-Base..Release-Head` minus the pinned exclusions, and fails on
+  a malformed automated commit, missing/substituted/foreign issue links, or a tag pointing at
+  another SHA. The same validation applies to verified recovery dispatches. Automated releases
+  publish with
+  `gh release create ... --notes-file docs/release-notes/v<V>.md --target "$RELEASE_SHA"`, where
+  `RELEASE_SHA` is the validated commit produced by the gate (the checked-out event SHA is not
+  trusted when recovery runs); manual
   releases keep the existing `--generate-notes` path and the special `v2.0.0` tracked migration
   note. A subsequent ordinary push carrying the same version, whether already released or still
   pending, never publishes it on a different commit, and a malformed or missing notes file refuses
@@ -107,16 +156,39 @@ issue set, and no competing release pull request or unfinished release.
   `.dsh/backlog/release/reports/`, updated atomically under a state lock and free of authentication
   material; a corrupt state fails closed. `status` reconciles remote `main`, release commit
   trailers, tags, GitHub Releases, workflow runs, and issue states; missing local state is rebuilt
-  from a verified release commit on `origin/main` including its canonical completed issues. A lost
+  from a verified release commit on `origin/main` including its canonical completed issues from
+  `Release-Base..Release-Head` minus the pinned `Release-Excluded-Issues`. A
+  recovered accepted release anchors the two-hour publication wait at first confirmed observation,
+  and a scheduled plan reconciles remote evidence before persisting a new block. A completed release
+  stays completed if a released issue is reopened later; when local state is missing, completion is
+  confirmed from a successful release workflow or a confirmed recovery dispatch for the original
+  release SHA, while an unconfirmed or failed closeout still records `closing_issues` and resumes
+  only closeout. A lost
   push response leaves `push_pending` until remote history proves acceptance, then records
-  `ci_pending` without a second push. If the
+  `ci_pending` without a second push. If remote `main` still equals `H` and the commit was not
+  accepted, status keeps `push_pending`: recheck `H` and the destination, then an explicit retry of
+  `publish` is allowed through the same guards; if remote `main` moved to another commit, stop and
+  require a new plan. A failed publication before the target tag or GitHub Release exists records
+  `failed` at the `ci` stage with `recoveryStage: publish`; do not amend the release commit or bump
+  the version again. Dispatch the `release` workflow manually on `main` with the original release
+  commit as `resume_sha` and `resume_stage=publish`: the recovery script re-verifies that SHA is on
+  `origin/main`, carries a valid release commit and tracked notes for its version transition, and
+  that the expected tag is absent or already points at it with no published Release, then reruns
+  the publication, tag/Release creation, and closeout stages for that same SHA. A draft Release is
+  not replaced automatically. If the
   expected tag already points at the verified release SHA but the GitHub Release is missing, run
   the workflow manually with the original `resume_sha` and `resume_stage=release`; the recovery
   script validates the commit, version transition, tag target, Release state, and (for
   `close-issues`) issue states and never moves a tag. A tag on another SHA blocks and escalates. If
   the Release exists and closeout is incomplete, status records `closing_issues` and only the
   idempotent closeout stage resumes — no new bump, release, or duplicate comment. If closeout was
-  interrupted after its marked comment, the rerun closes the issue without posting again.
+  interrupted after its marked comment, the rerun closes the issue without posting again. Status
+  separates the original push run from recovery runs by event, SHA, run title/stage, and order: only
+  a later successful `workflow_dispatch` recovery whose run name confirms the original release SHA
+  and verified stage (`release recovery <sha> <stage>`) supersedes the original failed push run. An
+  ordinary validation-only `workflow_dispatch` without `resume_sha`, an earlier recovery run, or
+  any unconfirmed failure does not clear the failure and still escalates immediately; a later failed
+  original push run never rolls back an already completed release.
 - **Monitoring, escalation, and rollback.** The monitor observes releases read-only and calls
   `backlog_release status` for unfinished ones; it never builds, pushes, merges, or initiates a
   release. Explicit failures, compatibility blocks, inconsistent remote state, or a publication

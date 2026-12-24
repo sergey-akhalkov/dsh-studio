@@ -1,4 +1,4 @@
-import type { AssessmentTrigger, AssignmentAttempt, CapacityWait, ChangeLeadAssignment, CoverageReference, DeliveryMilestone, ExecutionLane, ExecutionRegistryState, ExecutionState, ExecutionSummary, LaneMode, LaneState } from './contracts.js';
+import type { AssessmentTrigger, AssignmentAttempt, CapacityWait, ChangeLeadAssignment, CoverageReference, DeliveryMilestone, ExecutionLane, ExecutionRegistryState, ExecutionState, ExecutionSummary, LaneMode, LaneState, SessionReviewAction, SessionReviewActionKind, SessionReviewDelegationPolicy, SessionReviewDelegationSource, SessionReviewDelivery, SessionReviewObservedSession, SessionReviewOutcomeState, SessionReviewRedFlagKind, SessionReviewRegistryState, SessionReviewRole, SessionReviewSessionStatus, SessionReviewSeverity, SessionReviewStatus, SessionReviewTriggerCause } from './contracts.js';
 /**
  * Read-only projection of the continuous execution registry. The projection
  * is a pure function: it never writes registry state, starts a worker, or
@@ -20,6 +20,11 @@ export declare const EXECUTION_PROJECTION_LIMITS: {
     readonly decisions: 50;
     readonly reviews: 100;
     readonly integration: 50;
+    readonly sessionReviews: 50;
+    readonly sessionRedFlags: 100;
+    readonly sessionFindings: 100;
+    readonly sessionActions: 100;
+    readonly sessionRemedyOutcomes: 100;
     readonly stringList: 100;
     readonly text: 240;
     readonly identity: 120;
@@ -299,6 +304,159 @@ export interface IntegrationActivityView {
     readonly completedAt?: number;
     readonly reason?: string;
 }
+export interface SessionReviewObligationView {
+    readonly id: string;
+    readonly sessionId?: string;
+    readonly description: string;
+    readonly status: 'open' | 'completed';
+    readonly source: 'owner_request' | 'plan' | 'review' | 'observed';
+    readonly observedAt: number;
+    readonly updatedAt: number;
+    readonly completedAt?: number;
+    readonly owner?: string;
+    readonly nextAction?: string;
+    readonly requiresOwnerDecision?: boolean;
+    readonly evidence: readonly string[];
+}
+export interface SessionReviewRedFlagView {
+    readonly id: string;
+    readonly kind: SessionReviewRedFlagKind | 'unknown';
+    readonly severity: SessionReviewSeverity;
+    readonly subject: string;
+    readonly summary: string;
+    readonly evidence: readonly string[];
+    readonly firstSeenAt: number;
+    readonly lastSeenAt: number;
+    readonly suggestedOwner?: string;
+    readonly suggestedAction?: string;
+    readonly fingerprint?: string;
+    readonly active: boolean;
+}
+export interface SessionReviewFindingView {
+    readonly id: string;
+    readonly severity: SessionReviewSeverity;
+    readonly title: string;
+    readonly description: string;
+    readonly evidence: readonly string[];
+    readonly obligationId?: string;
+    readonly bottleneckId?: string;
+    readonly owner?: string;
+    readonly suggestedAction?: string;
+}
+export interface SessionReviewActionView {
+    readonly id: string;
+    readonly kind: SessionReviewActionKind | 'unknown';
+    readonly delivery: SessionReviewDelivery | 'unknown';
+    readonly description: string;
+    readonly reason?: string;
+    readonly owner: string;
+    readonly status: SessionReviewAction['status'];
+    readonly obligationId?: string;
+    readonly bottleneckId?: string;
+    readonly laneId?: string;
+    readonly expectedEffect?: string;
+    readonly verificationCriterion?: string;
+    readonly blockedReason?: string;
+    readonly createdAt: number;
+    readonly executedAt?: number;
+}
+export interface SessionReviewRemedyOutcomeView {
+    readonly bottleneckId: string;
+    readonly actionId?: string;
+    readonly outcome: SessionReviewOutcomeState | 'unknown';
+    readonly observedAt: number;
+    readonly evidence: string;
+}
+export interface SessionReviewUsageView {
+    readonly timer: UsageCauseView;
+    readonly events: UsageCauseView;
+    readonly retries: number | null;
+    readonly unknownUsage: boolean;
+}
+export interface SessionReviewView {
+    readonly reviewId: string;
+    readonly rootSessionId: string;
+    readonly cause: SessionReviewTriggerCause;
+    readonly status: SessionReviewStatus;
+    readonly capturedAt: number;
+    readonly validatedAt?: number;
+    readonly nextReviewAt: number | null;
+    readonly overdueSince?: number;
+    readonly overdueCause?: string;
+    readonly routeKind?: 'flash_subagent' | 'lead_read_only';
+    readonly provider?: string;
+    readonly model?: string;
+    readonly attempts: number;
+    readonly retries: number;
+    readonly coveredSessionIds: readonly string[];
+    readonly coveredObligations: readonly string[];
+    readonly uncoveredObligations: readonly string[];
+    readonly coveredObligationCount: number;
+    readonly uncoveredObligationCount: number;
+    readonly missingObligations: ProjectedList<SessionReviewObligationView>;
+    readonly redFlags: ProjectedList<SessionReviewRedFlagView>;
+    readonly findings: ProjectedList<SessionReviewFindingView>;
+    readonly actions: ProjectedList<SessionReviewActionView>;
+    readonly remedyOutcomes: ProjectedList<SessionReviewRemedyOutcomeView>;
+    readonly usage: SessionReviewUsageView;
+    readonly summary?: string;
+    readonly error?: string;
+    readonly capabilityGap?: string;
+}
+export interface SessionReviewSessionView {
+    readonly sessionId: string;
+    readonly rootSessionId: string;
+    readonly parentSessionId?: string;
+    readonly role: SessionReviewRole;
+    readonly status: SessionReviewSessionStatus;
+    readonly reviewState: SessionReviewStatus;
+    readonly activeMs: number;
+    readonly nextDueActiveMs: number;
+    readonly remainingActiveMs: number;
+    readonly nextDueAt: number | null;
+    readonly nextReviewAt: number | null;
+    readonly lastAccountedAt: number;
+    readonly due: boolean;
+    readonly dueSince?: number;
+    readonly pauseReason?: SessionReviewObservedSession['pauseReason'];
+    readonly childDelegation: SessionReviewDelegationPolicy;
+    readonly delegationSource: SessionReviewDelegationSource;
+    readonly firstSeenAt: number;
+    readonly updatedAt: number;
+    readonly stoppedAt?: number;
+    readonly completedAt?: number;
+    readonly lastProgressAt?: number;
+    readonly lastMilestoneAt?: number;
+    readonly lastReviewAt?: number;
+    readonly lastActivityKind?: string;
+    readonly obligations: ProjectedList<SessionReviewObligationView>;
+    readonly coveredObligations: readonly string[];
+    readonly uncoveredObligations: readonly string[];
+    readonly redFlags: ProjectedList<SessionReviewRedFlagView>;
+    readonly findings: ProjectedList<SessionReviewFindingView>;
+    readonly actions: ProjectedList<SessionReviewActionView>;
+    readonly remedyOutcomes: ProjectedList<SessionReviewRemedyOutcomeView>;
+    readonly usage: SessionReviewUsageView;
+    readonly latestReview?: SessionReviewView;
+}
+export interface SessionReviewsTotals {
+    readonly sessions: number;
+    readonly reviews: number;
+    readonly obligations: number;
+    readonly coveredObligations: number;
+    readonly uncoveredObligations: number;
+    readonly redFlags: number;
+    readonly activeRedFlags: number;
+    readonly findings: number;
+    readonly actions: number;
+    readonly remedyOutcomes: number;
+}
+export interface SessionReviewsView {
+    readonly generatedAt: number;
+    readonly sessions: ProjectedList<SessionReviewSessionView>;
+    readonly reviews: ProjectedList<SessionReviewView>;
+    readonly totals: SessionReviewsTotals;
+}
 export interface ExecutionView {
     readonly executionId: string;
     readonly rootSessionId: string;
@@ -367,6 +525,7 @@ export interface ExecutionProjection {
     readonly capacity: ExecutionCapacityView;
     readonly foreignPressure: ForeignPressureView;
     readonly changePortfolio?: ChangePortfolioView;
+    readonly sessionReviews?: SessionReviewsView;
 }
 export interface ChangePortfolioEntryView {
     readonly change: string;
@@ -527,7 +686,17 @@ export interface ExecutionProjectionSource {
 export interface ExecutionProjectionScope {
     readonly workspaceId: string;
     readonly now: number;
+    /** Optional session scope for Session Execution Review visibility. */
+    readonly sessionId?: string;
 }
+export declare function emptySessionReviewsView(generatedAt?: number): SessionReviewsView;
+/** Read-only Session Execution Review projection, isolated by workspace and session. */
+export declare function projectSessionReviews(state: SessionReviewRegistryState | undefined, workspaceId: string, now: number, sessionId?: string): SessionReviewsView;
+/**
+ * Defensive session scope for a projection returned by an older provider.
+ * Returns a new projection; the provider's value is never mutated.
+ */
+export declare function scopeExecutionProjectionToSession(projection: ExecutionProjection, sessionId: string): ExecutionProjection;
 export declare function unavailableExecutionProjection(generatedAt?: number, reason?: string): ExecutionProjection;
 /**
  * Project one workspace's execution state. Own executions include every

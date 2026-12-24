@@ -761,6 +761,62 @@ describe('scheduler retry and per-attempt delivery', () => {
     scheduler.dispose()
   })
 
+  it('settles a native CYBER_POLICY refusal once without retry or fallback notice', async () => {
+    const { root, digest, definition, reviewer } = await schedulerWorkspace()
+    const { agent, forwarded } = fakeAgent()
+    let activations = 0
+    const runtime = {
+      getProvider: () => ({ name: 'external', capabilities: {}, inheritsParentContext: false }),
+      startActivation: async () => {
+        activations += 1
+        return {
+          childId: 'child-policy',
+          result: Promise.resolve({
+            output: [],
+            stopReason: 'error',
+            diagnostic: 'Subagent failure (code: CYBER_POLICY)',
+          }),
+          dispose: async () => undefined,
+        }
+      },
+    } as unknown as SubagentRuntime
+    const { run, request } = schedulerRequest({
+      root,
+      digest,
+      definition,
+      reviewer,
+      runner: hostSubagentRunner(runtime, agent),
+      delivery: 'caller',
+    })
+    const scheduler = schedulerFor(3)
+    try {
+      const admission = await scheduler.enqueue({
+        workspace: root,
+        run,
+        request,
+        rule: 'spec-review',
+        change: 'auth',
+        digest,
+      })
+      expect(admission.kind).toBe('accepted')
+      await waitFor(() => scheduler.summary().active === 0)
+      const record = JSON.parse(
+        await readFile(join(root, '.dsh/workflows/records/spec-review/auth/spec.json'), 'utf8'),
+      ) as ReviewRecord
+      expect(record.verdict).toBe('ERROR')
+      expect(record.failureClass).toBe('permission')
+      expect(record.error).toMatch(/^CYBER_POLICY: /u)
+      expect(activations).toBe(1)
+      expect(forwarded).toHaveLength(1)
+      expect(noticeText(forwarded[0])).toContain('CYBER_POLICY')
+      await new Promise((resolve) => setTimeout(resolve, 80))
+      expect(activations).toBe(1)
+      expect(forwarded).toHaveLength(1)
+    } finally {
+      scheduler.dispose()
+    }
+  })
+
   it('publishes one verdict record when an unprintable delivery failure is thrown', async () => {
     const runOnce = async (
       throwing: boolean,

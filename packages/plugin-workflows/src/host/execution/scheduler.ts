@@ -180,6 +180,8 @@ export interface SchedulerEnvironment {
   readonly observations?: readonly RuntimeAssignmentObservation[]
   readonly leadRoots?: Readonly<Record<string, string>>
   readonly dependencyWorld?: DependencyWorld
+  /** Host-observed checkouts are authoritative; persisted lane bases are not observations. */
+  readonly dependencyCheckoutsAuthoritative?: boolean
 }
 
 export interface RepositoryCapacity {
@@ -527,7 +529,9 @@ function changeDependencyBlocker(
       const observed =
         specific ??
         generic ??
-        (lane.baseRevision !== undefined && lane.baseRevision !== ''
+        (environment.dependencyCheckoutsAuthoritative !== true &&
+        lane.baseRevision !== undefined &&
+        lane.baseRevision !== ''
           ? lane.baseRevision
           : undefined)
       const checkouts = { ...(baseWorld.checkouts ?? {}) }
@@ -735,7 +739,7 @@ export function computeSchedulingCapacity(
       }
     }
     for (const assignment of Object.values(state.changeLeads ?? {})) {
-      if (assignment.state !== 'active') continue
+      if (assignment.state !== 'active' || assignment.leadSessionId === undefined) continue
       const owner = state.executions[assignment.rootExecutionId]
       const owningTree = owner?.rootSessionId ?? assignment.rootSessionId
       if (owningTree !== treeId) continue
@@ -743,7 +747,7 @@ export function computeSchedulingCapacity(
         (occupant) =>
           occupant.occupantId === `change-lead:${assignment.assignmentId}` ||
           occupant.assignmentId === assignment.assignmentId ||
-          (assignment.leadSessionId !== undefined && occupant.childId === assignment.leadSessionId),
+          occupant.childId === assignment.leadSessionId,
       )
       if (matched) continue
       const occupantId = `change-lead:${assignment.assignmentId}`
@@ -754,7 +758,7 @@ export function computeSchedulingCapacity(
         kind: 'local',
         phase: 'resident',
         assignmentId: assignment.assignmentId,
-        ...(assignment.leadSessionId === undefined ? {} : { childId: assignment.leadSessionId }),
+        childId: assignment.leadSessionId,
         parentSessionId: assignment.rootSessionId,
         cwd: assignment.canonicalWorkspace,
       })
@@ -1035,6 +1039,97 @@ function blockerResource(blocker: AdmissionBlocker): CapacityWait['requiredResou
   if (blocker.reason === 'runtime_child') return 'runtime_child'
   if (blocker.reason === 'resource') return 'resource'
   return undefined
+}
+
+export interface ReviewLaneActionEligibility {
+  readonly eligible: boolean
+  readonly disposition?: 'launch' | 'queue'
+  readonly reason?: string
+}
+
+/**
+ * Whether the scheduler could admit or queue a specific lane for a review
+ * corrective action under the current authorization and dependencies.
+ */
+export function evaluateReviewLaneAction(
+  state: ExecutionRegistryState,
+  executionId: string,
+  laneId: string,
+  environment: SchedulerEnvironment,
+  options: CapacitySnapshotOptions = {},
+): ReviewLaneActionEligibility {
+  const execution = state.executions[executionId]
+  if (execution === undefined) return { eligible: false, reason: 'execution does not exist' }
+  if (state.stopped[executionId] !== undefined) {
+    return { eligible: false, reason: 'execution is stopped' }
+  }
+  if (
+    execution.state === 'stopping' ||
+    execution.state === 'stopped' ||
+    execution.state === 'completed' ||
+    execution.state === 'failed'
+  ) {
+    return { eligible: false, reason: 'execution is terminal' }
+  }
+  const authorization = state.authorizations[execution.authorizationId]
+  if (
+    authorization === undefined ||
+    authorization.scopeRevision !== execution.scopeRevision ||
+    authorization.rootSessionId !== execution.rootSessionId ||
+    authorization.generation !== execution.generation
+  ) {
+    return { eligible: false, reason: 'no valid execution authorization exists' }
+  }
+  const lane = execution.lanes.find((entry) => entry.id === laneId)
+  if (lane === undefined) return { eligible: false, reason: `lane "${laneId}" does not exist` }
+  if (lane.kind === 'lead') return { eligible: false, reason: 'lead lanes are not dispatched' }
+  if (lane.state !== 'planned' && lane.state !== 'ready' && lane.state !== 'capacity_wait') {
+    return { eligible: false, reason: `lane "${laneId}" is not ready or waiting` }
+  }
+  if (activeAttemptForLane(state, executionId, laneId) !== undefined) {
+    return { eligible: false, reason: `lane "${laneId}" already has an active assignment` }
+  }
+  if ((authorization as { childDelegation?: string }).childDelegation === 'forbidden') {
+    return { eligible: false, reason: 'the owner forbids child delegation' }
+  }
+  if ((authorization.parallel ?? execution.parallel) === false && lane.mode === 'write') {
+    return { eligible: false, reason: 'the owner forbids parallel implementation delegation' }
+  }
+  if (!dependenciesSatisfied(lane, execution)) {
+    return { eligible: false, reason: `lane "${laneId}" has an unsatisfied dependency` }
+  }
+  const changeBlocker = changeDependencyBlocker(lane, execution, state, environment)
+  if (changeBlocker !== undefined) {
+    return {
+      eligible: false,
+      reason: `lane "${laneId}" dependency is unsatisfied: ${changeBlocker}`,
+    }
+  }
+  const capacity = computeSchedulingCapacity(state, environment, options)
+  const decision = evaluateCandidate(lane, execution, state, environment, capacity)
+  if (decision.admissible) return { eligible: true, disposition: 'launch' }
+  const blocker = decision.blocker
+  if (blocker.reason === 'root_unprepared') {
+    // Worktree preparation runs before scheduler admission in the Host pass.
+    return { eligible: true, disposition: 'launch', reason: 'worktree preparation is pending' }
+  }
+  const resource = blockerResource(blocker)
+  if (resource !== undefined) {
+    return {
+      eligible: true,
+      disposition: 'queue',
+      ...(blocker.reason === 'writing' ||
+      blocker.reason === 'runtime_child' ||
+      blocker.reason === 'resource'
+        ? { reason: blocker.releaseCondition }
+        : {}),
+    }
+  }
+  const detail = 'detail' in blocker && blocker.detail !== undefined ? `: ${blocker.detail}` : ''
+  return {
+    eligible: false,
+    reason: `scheduler admission rejected lane "${laneId}" (${blocker.reason}${detail})`,
+  }
 }
 
 function blockerMatchesWait(wait: CapacityWait, blocker: AdmissionBlocker): boolean {
@@ -2418,6 +2513,7 @@ export function replaceChangeLeadOwner(input: {
   const copy: Record<string, unknown> = { ...updated }
   delete copy.sessionReleasedAt
   delete copy.writingCallId
+  delete copy.releasedLeadSessionId
   const nextAssignment = copy as unknown as ChangeLeadAssignment
   const nextState: ExecutionRegistryState = {
     ...input.state,
@@ -2428,22 +2524,31 @@ export function replaceChangeLeadOwner(input: {
   const owner = nextState.executions[nextAssignment.rootExecutionId]
   const treeId = owner?.rootSessionId ?? nextAssignment.rootSessionId
   const tree = capacity.trees[treeId]
-  if (
-    input.requireRuntimeObservation === true &&
-    (input.environment?.runtime === undefined ||
-      !input.environment.runtime.some((snapshot) => snapshot.treeId === treeId))
-  ) {
+  if (input.requireRuntimeObservation === true) {
+    const snapshot = input.environment?.runtime?.find((entry) => entry.treeId === treeId)
+    if (
+      snapshot === undefined ||
+      typeof snapshot.limit !== 'number' ||
+      !Number.isFinite(snapshot.limit) ||
+      snapshot.limit < 0
+    ) {
+      return {
+        ok: false,
+        code: 'CAPACITY_WAIT',
+        reason: `managed resumption for change "${input.change}" requires an observable runtime capacity snapshot; no slot was consumed`,
+        existingAssignment: assignment,
+      }
+    }
+  }
+  if (tree === undefined) {
     return {
       ok: false,
       code: 'CAPACITY_WAIT',
-      reason: `managed resumption for change "${input.change}" requires an observable runtime capacity snapshot; no slot was consumed`,
+      reason: `managed resumption for change "${input.change}" has no observable runtime capacity tree; no slot was consumed`,
       existingAssignment: assignment,
     }
   }
-  if (
-    tree !== undefined &&
-    tree.occupied + tree.assessmentReserved + tree.reviewReserved > tree.limit
-  ) {
+  if (tree.occupied + tree.assessmentReserved + tree.reviewReserved > tree.limit) {
     return {
       ok: false,
       code: 'CAPACITY_WAIT',
@@ -2453,7 +2558,15 @@ export function replaceChangeLeadOwner(input: {
   }
   if (writing) {
     const repository = capacity.repositories[nextAssignment.repositoryId]
-    if (repository !== undefined && repository.occupied > repository.limit) {
+    if (repository === undefined) {
+      return {
+        ok: false,
+        code: 'CAPACITY_WAIT',
+        reason: `managed resumption for change "${input.change}" has no observable repository capacity; no writing permit was granted`,
+        existingAssignment: assignment,
+      }
+    }
+    if (repository.occupied > repository.limit) {
       return {
         ok: false,
         code: 'CAPACITY_WAIT',

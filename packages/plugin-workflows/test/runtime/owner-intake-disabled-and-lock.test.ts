@@ -264,7 +264,19 @@ function createHost(workspace: string): TestHost {
 
 function apply(host: TestHost, config: Record<string, unknown> = {}): void {
   process.env.DSH_WORKFLOWS_HOST_KEY = KEY
-  applyHost(host.ctx as never, config, withCloseTracker({}, host.closeTracker))
+  applyHost(
+    host.ctx as never,
+    config,
+    withCloseTracker(
+      {
+        executionQualification: {
+          unattendedExecution: true,
+          reasons: ['controlled owner-intake Host fixture'],
+        },
+      },
+      host.closeTracker,
+    ),
+  )
 }
 
 function denialReason(result: unknown): string {

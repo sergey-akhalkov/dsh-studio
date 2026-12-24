@@ -149,18 +149,23 @@ interface GoalContinuityStatus {
   readonly assumptionPolicy?: 'operational' | 'reversible'
 }
 
-/** Read the effective policy; absent goal-continuity means an unauthenticated default. */
+/**
+ * Read the effective policy: the controller owns question continuation when mounted;
+ * otherwise the standalone legacy goal-continuity status supplies the policy.
+ */
 function effectiveDefaultOnPending(ctx: Context): string {
   try {
-    const status = (ctx as unknown as { get(name: string): unknown }).get('goalContinuityStatus') as
-      | GoalContinuityStatus
-      | undefined
-    if (status?.defaultOnPending !== true) return 'disabled'
-    return status.assumptionPolicy === 'reversible'
-      ? 'enabled (reversible)'
-      : 'enabled (operational)'
+    const get = (ctx as unknown as { get(name: string): unknown }).get.bind(ctx)
+    if (get('goalController') !== undefined) {
+      return 'controller: authorized reversible defaults proceed; no timeout or assumed answer'
+    }
+    const status = get('goalContinuityStatus') as GoalContinuityStatus | undefined
+    if (status?.defaultOnPending !== true) {
+      return 'disabled: timeout: -1; withhold dependent work'
+    }
+    return status.assumptionPolicy === 'reversible' ? 'enabled/reversible' : 'enabled/operational'
   } catch {
-    return 'disabled'
+    return 'disabled: timeout: -1; withhold dependent work'
   }
 }
 

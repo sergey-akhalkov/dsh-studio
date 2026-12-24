@@ -458,6 +458,7 @@ function reportFor(input: {
         passed: true,
         result: 'ok',
         revision: input.implHead,
+        observedByHost: true,
       },
     ],
     relinquished: true,
@@ -1072,6 +1073,21 @@ describe('Change Lead handoff ownership and portable approval regressions', () =
     await write(
       wtAlpha,
       `openspec/changes/auth/reviews/${alphaOne}.json`,
+      JSON.stringify({
+        rule: 'task-review',
+        change: 'auth',
+        scope: 'task',
+        taskId: alphaOne,
+        digest: 'a'.repeat(64),
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'spawn' },
+        time: '2026-01-01T00:00:00.000Z',
+      }),
+    )
+    await write(
+      root,
+      `.dsh/workflows/records/task-review/auth/tasks/${alphaOne}.json`,
       JSON.stringify({
         rule: 'task-review',
         change: 'auth',
@@ -3351,6 +3367,31 @@ describe('Change Lead delivery, review handoffs and archive readiness', () => {
       changeLead: binding,
     })
     expect(ready, JSON.stringify(ready)).toEqual({ ok: true, head: git(root, 'rev-parse', 'HEAD') })
+    await write(root, 'src/unverified.ts', 'export const unverified = 1\n')
+    await commit(root, 'unverified head movement')
+    expect(
+      await verifyChangeLeadExitReadiness({
+        workspace: root,
+        change: 'auth',
+        changeLead: binding,
+      }),
+    ).toMatchObject({ ok: false, code: 'REVISION_CHANGED' })
+    git(root, 'reset', '--hard', reviewedHead)
+    expect(
+      await releaseSiblingHandoff({
+        workspace: root,
+        handoffId: accepted.handoff.handoffId,
+        leadSessionId: 'lead-1',
+        changeLead: binding,
+      }),
+    ).toMatchObject({ ok: true })
+    expect(
+      await verifyChangeLeadExitReadiness({
+        workspace: root,
+        change: 'auth',
+        changeLead: binding,
+      }),
+    ).toMatchObject({ ok: false, code: 'RELEASED_HANDOFF' })
 
     const integrationRecordPath = '.dsh/workflows/records/integration-review/auth/integration.json'
     const integrationSpecDigest = await committedChangeSpecDigest(
@@ -3384,6 +3425,7 @@ describe('Change Lead delivery, review handoffs and archive readiness', () => {
         change: 'auth',
         phase: 'integration',
         scope: 'whole',
+        workspace: root,
         digest: 'stale-integration-digest',
         verdict: 'PASS',
         findings: [],
@@ -3400,11 +3442,13 @@ describe('Change Lead delivery, review handoffs and archive readiness', () => {
         change: 'auth',
         phase: 'integration',
         scope: 'whole',
+        workspace: root,
         digest: integrationDigest,
         scopeDigest: integrationDigest,
         reviewedHead,
         verdict: 'PASS',
         findings: [],
+        conformance: [],
         target: { provider: 'spawn' },
         time: '2026-01-01T00:00:00.000Z',
       }),
@@ -3426,6 +3470,32 @@ describe('Change Lead delivery, review handoffs and archive readiness', () => {
       archivedPath: 'openspec/changes/archive/2026-12-17-auth',
       readyForMergeReport: true,
     })
+    const foreignWorktree = join(container, 'foreign-archive-workspace')
+    git(root, 'worktree', 'add', '--detach', foreignWorktree, archivedHead)
+    const validRecord = JSON.parse(
+      await readFile(join(root, ...integrationRecordPath.split('/')), 'utf8'),
+    ) as Record<string, unknown>
+    for (const workspace of [
+      foreignWorktree,
+      '',
+      'relative-workspace',
+      join(container, 'missing-workspace'),
+    ]) {
+      await write(root, integrationRecordPath, JSON.stringify({ ...validRecord, workspace }))
+      expect(
+        await verifyArchivedChangeLeadCandidate({
+          workspace: root,
+          change: 'auth',
+          changeLead: binding,
+          reviewedHead,
+          archivedHead,
+        }),
+      ).toMatchObject({
+        ok: false,
+        code: 'MISSING_INTEGRATION_PASS',
+        reason: expect.stringContaining('workspace'),
+      })
+    }
     // A record naming another reviewed revision is rejected as stale.
     await write(
       root,
@@ -3435,6 +3505,7 @@ describe('Change Lead delivery, review handoffs and archive readiness', () => {
         change: 'auth',
         phase: 'integration',
         scope: 'whole',
+        workspace: root,
         digest: integrationDigest,
         scopeDigest: integrationDigest,
         reviewedHead: 'f'.repeat(40),
@@ -3478,5 +3549,256 @@ describe('Change Lead delivery, review handoffs and archive readiness', () => {
         archivedHead,
       }),
     ).toMatchObject({ ok: false, code: 'MISSING_INTEGRATION_PASS' })
+  })
+
+  it('routes only reproduced P0 whole-spec findings to the accountable lead and keeps P1 observations non-blocking', async () => {
+    const { root } = await repository()
+    await write(root, 'openspec/changes/auth/tasks.md', '# Tasks\n\n## 1. Work\n\n- [x] 1.1 Done\n')
+    const digest = await currentSpecDigest(root, 'auth')
+    expect(digest).toBeDefined()
+    const definition = taskReviewDefinition({ id: 'spec-review', scope: 'whole', phase: 'spec' })
+    const assignment = changeLeadAssignmentFixture({
+      change: 'auth',
+      canonicalWorkspace: await realpath(root),
+      leadSessionId: 'lead-1',
+      generation: 2,
+    })
+    const binding = { assignment, generation: 2 }
+    const record = (overrides: Partial<ReviewRecord>): ReviewRecord => ({
+      definition: 'spec-review',
+      rule: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest: digest as string,
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P0',
+          class: 'other',
+          title: 'Blocking specification defect',
+          evidence: 'spec line 1',
+          fix: 'repair the specification',
+        },
+      ],
+      target: { provider: 'spawn' },
+      reviewer: 'codex',
+      runId: 'spec-p0-run',
+      time: '2026-01-01T00:00:00.000Z',
+      ...overrides,
+    })
+    const routed = await routeManagedFindings({
+      workspace: root,
+      change: 'auth',
+      definition,
+      record: record({}),
+      accountableOwner: 'lead-1',
+      changeLead: binding,
+    })
+    expect(routed).toMatchObject({
+      ok: true,
+      route: { unitKey: 'spec:whole', accountableOwner: 'lead-1', status: 'correction_assigned' },
+    })
+    expect(
+      await routeManagedFindings({
+        workspace: root,
+        change: 'auth',
+        definition,
+        record: record({
+          runId: 'spec-p1-run',
+          findings: [
+            {
+              severity: 'P1',
+              class: 'other',
+              title: 'Non-blocking observation',
+              evidence: 'spec line 2',
+              fix: 'consider the improvement',
+            },
+          ],
+        }),
+        accountableOwner: 'lead-1',
+        changeLead: binding,
+      }),
+    ).toMatchObject({ ok: false })
+    expect(
+      await routeManagedFindings({
+        workspace: root,
+        change: 'auth',
+        definition,
+        record: record({
+          runId: 'spec-pass-run',
+          verdict: 'PASS',
+          findings: [
+            {
+              severity: 'P1',
+              class: 'other',
+              title: 'Non-blocking observation',
+              evidence: 'spec line 2',
+              fix: 'consider the improvement',
+            },
+          ],
+        }),
+        accountableOwner: 'lead-1',
+        changeLead: binding,
+      }),
+    ).toMatchObject({ ok: false })
+    expect(
+      await routeManagedFindings({
+        workspace: root,
+        change: 'auth',
+        definition,
+        record: record({ digest: 'stale-digest', runId: 'spec-stale-run' }),
+        accountableOwner: 'lead-1',
+        changeLead: binding,
+      }),
+    ).toMatchObject({ ok: false })
+    expect(
+      await routeManagedFindings({
+        workspace: root,
+        change: 'auth',
+        definition,
+        record: record({ rule: 'task-review', runId: 'spec-rule-run' }),
+        accountableOwner: 'lead-1',
+        changeLead: binding,
+      }),
+    ).toMatchObject({ ok: false })
+    expect(
+      await routeManagedFindings({
+        workspace: root,
+        change: 'auth',
+        definition,
+        record: record({ runId: 'spec-owner-run' }),
+        accountableOwner: 'worker-1',
+        changeLead: binding,
+      }),
+    ).toMatchObject({ ok: false })
+    expect(
+      await routeManagedFindings({
+        workspace: root,
+        change: 'auth',
+        definition,
+        record: record({ runId: 'spec-generation-run' }),
+        accountableOwner: 'lead-1',
+        changeLead: { assignment, generation: 1 },
+      }),
+    ).toMatchObject({ ok: false })
+  })
+
+  it('admits task-review only in a verified handoff worktree and binds a replacement generation to accepted handoff ownership', async () => {
+    const { root, container } = await alphaRepo()
+    const baseHead = git(root, 'rev-parse', 'HEAD')
+    const alphaOne = taskIdOf('Alpha one')
+    const worktree = await addWorktree(root, container, 'wt-replacement', 'lane/replacement')
+    await write(worktree, 'src/alpha/a.ts', 'export const alpha = 1\n')
+    const implementationRevision = await commit(worktree, 'alpha implementation')
+    const assignment = changeLeadAssignmentFixture({
+      change: 'auth',
+      canonicalWorkspace: await realpath(root),
+      leadSessionId: 'lead-1',
+      generation: 1,
+    })
+    const originalBinding = { assignment, generation: 1 }
+    const accepted = await acceptChangeLeadHandoff({
+      workspace: root,
+      report: reportFor({
+        root,
+        planKey: 'auth#1',
+        laneId: 'auth#1',
+        owner: 'worker-alpha',
+        baseHead,
+        implHead: implementationRevision,
+        completedTaskIds: [alphaOne],
+        changedPaths: ['src/alpha/a.ts'],
+        branch: 'lane/replacement',
+        worktree,
+      }),
+      changeLead: originalBinding,
+    })
+    expect(accepted.ok).toBe(true)
+    if (!accepted.ok) return
+    expect(
+      await applyChangeLeadTick({
+        workspace: root,
+        handoffId: accepted.handoff.handoffId,
+        changeLead: originalBinding,
+      }),
+    ).toMatchObject({ ok: true })
+
+    const replacement = { ...assignment, generation: 2, leadSessionId: 'lead-2' }
+    const replacementBinding = { assignment: replacement, generation: 2 }
+    expect(
+      await applyChangeLeadTick({
+        workspace: root,
+        handoffId: accepted.handoff.handoffId,
+        changeLead: replacementBinding,
+      }),
+    ).toMatchObject({ ok: true })
+    expect(
+      await applyChangeLeadTick({
+        workspace: root,
+        handoffId: accepted.handoff.handoffId,
+        changeLead: originalBinding,
+      }),
+    ).toMatchObject({ ok: false, code: 'not_lead' })
+
+    const taskReview = taskReviewDefinition()
+    const reviewCalls: ManagedReviewStartRequest[] = []
+    const admitted = await submitManagedReviewStarts({
+      workspace: root,
+      changeLead: replacementBinding,
+      targets: [
+        {
+          definition: taskReview,
+          change: 'auth',
+          section: '1',
+          handoffIds: [accepted.handoff.handoffId],
+          reviewWorkspace: worktree,
+        },
+      ],
+      live: [],
+      settled: [],
+      start: async (request) => {
+        reviewCalls.push(request)
+        return { kind: 'started', runId: 'run-handoff-review' }
+      },
+    })
+    expect(admitted[0]).toMatchObject({ status: 'started' })
+    expect(reviewCalls).toHaveLength(1)
+    expect(reviewCalls[0]?.reviewWorkspace).toBe(await realpath(worktree))
+
+    for (const definition of [
+      taskReviewDefinition({ id: 'spec-review', scope: 'whole', phase: 'spec' }),
+      taskReviewDefinition({ id: 'integration-review', scope: 'whole', phase: 'integration' }),
+    ]) {
+      const refused = await submitManagedReviewStarts({
+        workspace: root,
+        changeLead: replacementBinding,
+        targets: [{ definition, change: 'auth', reviewWorkspace: worktree }],
+        live: [],
+        settled: [],
+        start: async (request) => {
+          reviewCalls.push(request)
+          return { kind: 'started' }
+        },
+      })
+      expect(refused[0]).toMatchObject({ status: 'refused' })
+    }
+    expect(reviewCalls).toHaveLength(1)
+    expect(
+      await releaseSiblingHandoff({
+        workspace: root,
+        handoffId: accepted.handoff.handoffId,
+        leadSessionId: 'lead-2',
+        changeLead: replacementBinding,
+      }),
+    ).toMatchObject({ ok: true })
+    expect(
+      await releaseSiblingHandoff({
+        workspace: root,
+        handoffId: accepted.handoff.handoffId,
+        leadSessionId: 'lead-1',
+        changeLead: originalBinding,
+      }),
+    ).toMatchObject({ ok: false, code: 'not_lead' })
   })
 })

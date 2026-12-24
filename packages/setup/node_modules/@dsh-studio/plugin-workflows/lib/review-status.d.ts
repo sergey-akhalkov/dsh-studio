@@ -112,6 +112,8 @@ export interface ReviewFindingClassCount {
 /** One settled review the header panel keeps until the owner clears it. */
 export interface ReviewSettledEntry extends Omit<ReviewLiveEntry, 'state' | 'prompt'> {
     readonly state: 'settled';
+    /** A validated canonical CYBER_POLICY refusal record (never arbitrary text). */
+    readonly policyRefusal?: true;
     /** The installed definition's display name; the definition id when unknown. */
     readonly title: string;
     /** The record store the settlement was published to; a gated producer writes it. */
@@ -444,4 +446,17 @@ export declare function createSettledReviewCache(options: SettledReviewCacheOpti
  * skipped, and a disk-derived identity that looks like a path is never returned.
  */
 export declare function settledFromRecords(workspace: string, definitions: readonly Definition[], authenticatedRun?: AuthenticatedRunReader): Promise<ReviewSettledEntry[]>;
+export type ChangeSettledReviews = {
+    readonly ok: true;
+    readonly entries: readonly ReviewSettledEntry[];
+} | {
+    readonly ok: false;
+    readonly reason: string;
+};
+/**
+ * The current task and section settlements of one change, read from its own
+ * record directories without the panel's history limit. An existing unreadable
+ * or malformed record is a read failure, never a missing settlement.
+ */
+export declare function settledReviewsForChange(workspace: string, change: string, definitions: readonly Definition[], authenticatedRun?: AuthenticatedRunReader): Promise<ChangeSettledReviews>;
 export {};

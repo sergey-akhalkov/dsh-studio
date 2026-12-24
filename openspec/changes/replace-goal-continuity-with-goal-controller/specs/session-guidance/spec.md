@@ -50,6 +50,98 @@ The always-on working contract SHALL direct the agent to omit `max_goal_rounds` 
 - **WHEN** the owner explicitly requests a round limit
 - **THEN** the contract directs the agent to pass and respect that limit, continue any work still authorized and seek additional authority only through the validated owner-only dependency policy
 
+### Requirement: Block review guidance
+
+In the setup controller mode, the Goal Controller SHALL be the sole validator of model-proposed goal blocks; the always-on working contract MUST NOT require an independent block review and MUST NOT present such a review as a reason to ask the user for permission. The standalone legacy `goal-continuity` package, when installed without the Goal Controller, SHALL retain its independently reviewed block gate: a denied block directs the agent to continue with the review's next action and keep the goal active, and an allowed block names exactly one user-only action.
+
+#### Scenario: Setup controller mode
+
+- **WHEN** the setup runs the Goal Controller and the agent proposes a goal block
+- **THEN** the contract directs the agent to Goal Controller validation and requires no independent block review
+
+#### Scenario: Denied block
+
+- **WHEN** the standalone legacy `goal-continuity` package is installed without the Goal Controller and its review rejects a proposed block
+- **THEN** the package directs the agent to continue with the review's next action and keep the goal active
+
+#### Scenario: Verified block
+
+- **WHEN** the standalone legacy `goal-continuity` package is installed without the Goal Controller and its review confirms a blocker
+- **THEN** the closing message names the exact user-only action and what it unblocks
+
+#### Scenario: No permission request
+
+- **WHEN** the legacy block review is available in standalone legacy mode
+- **THEN** its guidance does not turn the review into a request for the user's approval
+
+### Requirement: Goal as the work unit
+
+The always-on working contract SHALL state that a multi-step task runs under an active goal: the agent creates a goal before the first step and treats each pause as a goal round. In the setup controller mode, the Goal Controller MUST NOT adopt a goal from a substantial turn or checkpoint; the agent remains responsible for creating the goal. The standalone legacy `goal-continuity` package, when installed without the Goal Controller, SHALL retain substantial-turn adoption only when the turn was not aborted, not a done or one-line fix, and no withholding is current: a substantial turn qualifies through a `continue` checkpoint at the configured work threshold with writes under two groups plus a `continue` checkpoint or an open todo, and a worker start alone MUST NOT qualify. A single-turn, one-line, or purely informational request MUST NOT create a goal. The clause MUST stay in the existing section and within the 1500 estimated-token budget.
+
+#### Scenario: Multi-step task
+
+- **WHEN** the setup runs the Goal Controller and a request needs more than one working turn
+- **THEN** the contract directs the agent to create a goal before the first step, and an omitted goal is not adopted automatically
+
+#### Scenario: Adoption covers an omitted goal
+
+- **WHEN** the standalone legacy `goal-continuity` package is installed without the Goal Controller, an eligible substantial turn records a continue checkpoint, and the agent created no goal
+- **THEN** the legacy supervisor adopts the goal and the contract does not require a restart of the work
+
+#### Scenario: Stopped or finished work is not adopted
+
+- **WHEN** the standalone legacy `goal-continuity` package is installed without the Goal Controller and the user aborts the turn or the turn records a done checkpoint or completes a one-line fix
+- **THEN** no goal is adopted and the contract does not reopen the work
+
+#### Scenario: Single-turn request
+
+- **WHEN** the request is a one-line fix or an informational answer
+- **THEN** the contract does not require a goal
+
+#### Scenario: Pause is a goal round
+
+- **WHEN** a goal round ends
+- **THEN** the contract treats the pause as a goal round rather than a silent stop
+
+#### Scenario: Budget preserved
+
+- **WHEN** repository validation measures the working contract
+- **THEN** the measured size stays within the documented 1500 estimated-token budget
+
+### Requirement: Effective default policy in the prompt
+
+The setup SHALL render the effective question-default policy into the always-on working contract through the prompt registration, including when goal-continuity is absent, and the rendered section MUST stay within the documented 1500 estimated-token budget. In setup controller mode, the contract SHALL name the controller policy, allow authorized reversible in-scope defaults to continue automatically without a timeout or recorded assumption, keep protected choices unauthorized, and preserve that silence grants no owner consent or assumed answer. In standalone legacy mode without the Goal Controller, the contract SHALL name the effective `defaultOnPending` value and its assumption policy; when the policy is disabled or its prerequisites are unavailable, it SHALL direct the agent to use `timeout: -1` and withhold dependent work.
+
+#### Scenario: Controller mode is rendered
+
+- **WHEN** the Goal Controller is mounted and the standalone legacy `defaultOnPending` status is disabled
+- **THEN** the assembled contract names the controller policy, allows authorized reversible in-scope defaults without timeout or recorded assumption, and does not present the legacy disabled policy as controlling the goal
+
+#### Scenario: Policy enabled is rendered
+
+- **WHEN** the standalone legacy package runs without the Goal Controller and enables `defaultOnPending` with its question review and checkpoint prerequisites
+- **THEN** the assembled contract names the enabled legacy policy before the agent asks
+
+#### Scenario: Prerequisites disabled render false
+
+- **WHEN** standalone legacy `defaultOnPending` is configured true but the question review or checkpoint tool is disabled or absent
+- **THEN** the assembled contract names the effective disabled policy and the `timeout: -1` route
+
+#### Scenario: Policy disabled is rendered
+
+- **WHEN** the standalone legacy profile disables `defaultOnPending`
+- **THEN** the assembled contract names the disabled policy, directs `timeout: -1`, and withholds dependent work
+
+#### Scenario: Goal continuity is absent
+
+- **WHEN** neither the Goal Controller nor goal-continuity is installed
+- **THEN** the working-principles section still renders the disabled policy without the plugin
+
+#### Scenario: Budget preserved
+
+- **WHEN** the controller and legacy renderings of the section are measured
+- **THEN** each stays within the documented 1500 estimated-token budget
+
 ## REMOVED Requirements
 
 ### Requirement: Pending question policy
@@ -62,7 +154,7 @@ The always-on working contract SHALL direct the agent to omit `max_goal_rounds` 
 
 ### Requirement: Goal question continuation
 
-The always-on working contract SHALL direct the agent to continue independent work while a question is pending and use a reversible in-scope technical default when authorized. Silence MUST NOT count as an answer or expand authority. Only the Goal Controller MAY place the goal in `waiting-user` after validating an owner-only dependency. Resolving it SHALL trigger re-evaluation without a separate resume command.
+In setup controller mode, the always-on working contract SHALL direct the agent to continue independent work while a question is pending and use a reversible in-scope technical default when authorized. Silence MUST NOT count as an answer, an assumed owner answer or expanded authority. Only the Goal Controller MAY place the goal in `waiting-user` after validating an owner-only dependency. Resolving it SHALL trigger re-evaluation without a separate resume command.
 
 #### Scenario: Reversible technical question
 

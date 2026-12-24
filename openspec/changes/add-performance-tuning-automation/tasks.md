@@ -181,7 +181,7 @@ committed contracts. The serial integration tail owns shared Host registration a
 - [x] 5.3 Connect the performance window decision to the shared `backlog_publish` path without changing
       the common fingerprint, label map, new-issue cap semantics, monitor, or unrelated jobs. Verify an
       unsolicited second finding cannot bypass the window decision through the registered Host tool.
-- [ ] 5.4 Run an isolated end-to-end acceptance in a throwaway `DSH_HOME` with a fake project, independent
+- [x] 5.4 Run an isolated end-to-end acceptance in a throwaway `DSH_HOME` with a fake project, independent
       automation checkout, synthetic session and workflow history, and stubbed schedule and GitHub
       services. Verify all selection modes, both issue types from raw production observations through the
       registered evidence tool, quiet completion, recurrence (including DAILY INTERVAL and a changed
@@ -190,7 +190,7 @@ committed contracts. The serial integration tail owns shared Host registration a
       across all sources with descendants, exact/owner-label collision refusal before tokens, private
       state placement, and unchanged working trees
       and indexes. Confirm that no production service or owner profile is modified.
-- [ ] 5.5 Calibrate the initial thresholds and investigation budget against representative independent
+- [x] 5.5 Calibrate the initial thresholds and investigation budget against representative independent
       workload samples. Record sample availability, uncertainty, coverage, unsupported source areas,
       and the cost of the investigation. Retain the documented initial values where evidence does not
       justify a change.
@@ -201,7 +201,7 @@ committed contracts. The serial integration tail owns shared Host registration a
       running. Commit the generated plugin and setup artifacts with their sources. Run `pnpm gen:check`,
       `pnpm validate:repo`, `pnpm validate:composition`, `pnpm validate:installer`, and
       `pnpm workflows:parity --check`. Verify the rebuilt committed output has no drift.
-- [ ] 5.8 Run the full `pnpm check` once for the pinned integration batch with the configured worker pool.
+- [x] 5.8 Run the full `pnpm check` once for the pinned integration batch with the configured worker pool.
       Verify the affected suites and full gate pass, the parent backlog behavior remains intact, and no
       new install-time script or release request is introduced.
 - [ ] 5.9 Confirm that `add-backlog-automation` has supplied the main `backlog-automation` capability

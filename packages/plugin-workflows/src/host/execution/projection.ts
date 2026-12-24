@@ -1,4 +1,4 @@
-import { redactPayload, redactText } from '../redact.js'
+import { redactPayload, redactPrivatePaths, redactText } from '../redact.js'
 import type {
   AssessmentResult,
   AssessmentTrigger,
@@ -14,6 +14,27 @@ import type {
   ExecutionSummary,
   LaneMode,
   LaneState,
+  SessionReviewAction,
+  SessionReviewActionKind,
+  SessionReviewDelegationPolicy,
+  SessionReviewDelegationSource,
+  SessionReviewDelivery,
+  SessionReviewFinding,
+  SessionReviewObligation,
+  SessionReviewObservedSession,
+  SessionReviewOutcomeState,
+  SessionReviewRecord,
+  SessionReviewRedFlag,
+  SessionReviewRedFlagKind,
+  SessionReviewRegistryState,
+  SessionReviewRemedyOutcome,
+  SessionReviewRole,
+  SessionReviewSessionStatus,
+  SessionReviewSeverity,
+  SessionReviewStatus,
+  SessionReviewTriggerCause,
+  SessionReviewUsage,
+  SessionReviewUsageBucket,
 } from './contracts.js'
 import { changeDependencyBlockers } from './dependencies.js'
 import { computeSchedulingCapacity, type SchedulerEnvironment } from './scheduler.js'
@@ -40,6 +61,11 @@ export const EXECUTION_PROJECTION_LIMITS = {
   decisions: 50,
   reviews: 100,
   integration: 50,
+  sessionReviews: 50,
+  sessionRedFlags: 100,
+  sessionFindings: 100,
+  sessionActions: 100,
+  sessionRemedyOutcomes: 100,
   stringList: 100,
   text: 240,
   identity: 120,
@@ -362,6 +388,169 @@ export interface IntegrationActivityView {
   readonly reason?: string
 }
 
+export interface SessionReviewObligationView {
+  readonly id: string
+  readonly sessionId?: string
+  readonly description: string
+  readonly status: 'open' | 'completed'
+  readonly source: 'owner_request' | 'plan' | 'review' | 'observed'
+  readonly observedAt: number
+  readonly updatedAt: number
+  readonly completedAt?: number
+  readonly owner?: string
+  readonly nextAction?: string
+  readonly requiresOwnerDecision?: boolean
+  readonly evidence: readonly string[]
+}
+
+export interface SessionReviewRedFlagView {
+  readonly id: string
+  readonly kind: SessionReviewRedFlagKind | 'unknown'
+  readonly severity: SessionReviewSeverity
+  readonly subject: string
+  readonly summary: string
+  readonly evidence: readonly string[]
+  readonly firstSeenAt: number
+  readonly lastSeenAt: number
+  readonly suggestedOwner?: string
+  readonly suggestedAction?: string
+  readonly fingerprint?: string
+  readonly active: boolean
+}
+
+export interface SessionReviewFindingView {
+  readonly id: string
+  readonly severity: SessionReviewSeverity
+  readonly title: string
+  readonly description: string
+  readonly evidence: readonly string[]
+  readonly obligationId?: string
+  readonly bottleneckId?: string
+  readonly owner?: string
+  readonly suggestedAction?: string
+}
+
+export interface SessionReviewActionView {
+  readonly id: string
+  readonly kind: SessionReviewActionKind | 'unknown'
+  readonly delivery: SessionReviewDelivery | 'unknown'
+  readonly description: string
+  readonly reason?: string
+  readonly owner: string
+  readonly status: SessionReviewAction['status']
+  readonly obligationId?: string
+  readonly bottleneckId?: string
+  readonly laneId?: string
+  readonly expectedEffect?: string
+  readonly verificationCriterion?: string
+  readonly blockedReason?: string
+  readonly createdAt: number
+  readonly executedAt?: number
+}
+
+export interface SessionReviewRemedyOutcomeView {
+  readonly bottleneckId: string
+  readonly actionId?: string
+  readonly outcome: SessionReviewOutcomeState | 'unknown'
+  readonly observedAt: number
+  readonly evidence: string
+}
+
+export interface SessionReviewUsageView {
+  readonly timer: UsageCauseView
+  readonly events: UsageCauseView
+  readonly retries: number | null
+  readonly unknownUsage: boolean
+}
+
+export interface SessionReviewView {
+  readonly reviewId: string
+  readonly rootSessionId: string
+  readonly cause: SessionReviewTriggerCause
+  readonly status: SessionReviewStatus
+  readonly capturedAt: number
+  readonly validatedAt?: number
+  readonly nextReviewAt: number | null
+  readonly overdueSince?: number
+  readonly overdueCause?: string
+  readonly routeKind?: 'flash_subagent' | 'lead_read_only'
+  readonly provider?: string
+  readonly model?: string
+  readonly attempts: number
+  readonly retries: number
+  readonly coveredSessionIds: readonly string[]
+  readonly coveredObligations: readonly string[]
+  readonly uncoveredObligations: readonly string[]
+  readonly coveredObligationCount: number
+  readonly uncoveredObligationCount: number
+  readonly missingObligations: ProjectedList<SessionReviewObligationView>
+  readonly redFlags: ProjectedList<SessionReviewRedFlagView>
+  readonly findings: ProjectedList<SessionReviewFindingView>
+  readonly actions: ProjectedList<SessionReviewActionView>
+  readonly remedyOutcomes: ProjectedList<SessionReviewRemedyOutcomeView>
+  readonly usage: SessionReviewUsageView
+  readonly summary?: string
+  readonly error?: string
+  readonly capabilityGap?: string
+}
+
+export interface SessionReviewSessionView {
+  readonly sessionId: string
+  readonly rootSessionId: string
+  readonly parentSessionId?: string
+  readonly role: SessionReviewRole
+  readonly status: SessionReviewSessionStatus
+  readonly reviewState: SessionReviewStatus
+  readonly activeMs: number
+  readonly nextDueActiveMs: number
+  readonly remainingActiveMs: number
+  readonly nextDueAt: number | null
+  readonly nextReviewAt: number | null
+  readonly lastAccountedAt: number
+  readonly due: boolean
+  readonly dueSince?: number
+  readonly pauseReason?: SessionReviewObservedSession['pauseReason']
+  readonly childDelegation: SessionReviewDelegationPolicy
+  readonly delegationSource: SessionReviewDelegationSource
+  readonly firstSeenAt: number
+  readonly updatedAt: number
+  readonly stoppedAt?: number
+  readonly completedAt?: number
+  readonly lastProgressAt?: number
+  readonly lastMilestoneAt?: number
+  readonly lastReviewAt?: number
+  readonly lastActivityKind?: string
+  readonly obligations: ProjectedList<SessionReviewObligationView>
+  readonly coveredObligations: readonly string[]
+  readonly uncoveredObligations: readonly string[]
+  readonly redFlags: ProjectedList<SessionReviewRedFlagView>
+  readonly findings: ProjectedList<SessionReviewFindingView>
+  readonly actions: ProjectedList<SessionReviewActionView>
+  readonly remedyOutcomes: ProjectedList<SessionReviewRemedyOutcomeView>
+  readonly usage: SessionReviewUsageView
+  readonly latestReview?: SessionReviewView
+}
+
+export interface SessionReviewsTotals {
+  readonly sessions: number
+  readonly reviews: number
+  readonly obligations: number
+  readonly coveredObligations: number
+  readonly uncoveredObligations: number
+  readonly redFlags: number
+  readonly activeRedFlags: number
+  readonly findings: number
+  readonly actions: number
+  readonly remedyOutcomes: number
+}
+
+export interface SessionReviewsView {
+  readonly generatedAt: number
+  readonly sessions: ProjectedList<SessionReviewSessionView>
+  readonly reviews: ProjectedList<SessionReviewView>
+  readonly totals: SessionReviewsTotals
+}
+
 export interface ExecutionView {
   readonly executionId: string
   readonly rootSessionId: string
@@ -435,6 +624,7 @@ export interface ExecutionProjection {
   readonly capacity: ExecutionCapacityView
   readonly foreignPressure: ForeignPressureView
   readonly changePortfolio?: ChangePortfolioView
+  readonly sessionReviews?: SessionReviewsView
 }
 
 export interface ChangePortfolioEntryView {
@@ -488,6 +678,49 @@ export interface ChangePortfolioOptions {
   readonly dependencyBlockers?: Readonly<Record<string, string>>
 }
 
+function portfolioBoundaryOf(
+  state: ExecutionRegistryState,
+  assignment: ChangeLeadAssignment,
+): 'implement' | 'archive' | 'integrate' {
+  const summary = state.executions[assignment.rootExecutionId]
+  const authorization =
+    summary === undefined ? undefined : state.authorizations[summary.authorizationId]
+  return authorization?.completion ?? summary?.completion ?? 'integrate'
+}
+
+function portfolioBoundarySatisfied(
+  assignment: ChangeLeadAssignment,
+  boundary: 'implement' | 'archive' | 'integrate',
+): boolean {
+  const delivery = assignment.delivery
+  if (assignment.obligations.length > 0 || delivery.outstanding.length > 0) return false
+  if (boundary === 'integrate') {
+    return (
+      assignment.state === 'delivered' &&
+      delivery.milestone === 'merged' &&
+      delivery.mergedRevision !== undefined
+    )
+  }
+  if (boundary === 'archive') {
+    return (
+      assignment.state !== 'stopped' &&
+      assignment.state !== 'suspended' &&
+      assignment.state !== 'replaced' &&
+      delivery.archivedRevision !== undefined &&
+      (delivery.milestone === 'ready_for_merge' ||
+        delivery.milestone === 'merged' ||
+        assignment.state === 'delivered')
+    )
+  }
+  return (
+    assignment.state !== 'stopped' &&
+    assignment.state !== 'suspended' &&
+    assignment.state !== 'replaced' &&
+    delivery.implementationRevision !== undefined &&
+    (delivery.verificationRevision !== undefined || delivery.verificationInputDigest !== undefined)
+  )
+}
+
 const CHANGE_PORTFOLIO_DEFAULT_LIMIT = 10
 const CHANGE_PORTFOLIO_MAX_LIMIT = 50
 
@@ -496,15 +729,21 @@ export function projectChangePortfolio(
   state: ExecutionRegistryState,
   options: ChangePortfolioOptions,
 ): ChangePortfolioView {
+  const workspaceExecutionIds =
+    options.workspaceId === undefined
+      ? undefined
+      : new Set(
+          Object.values(state.executions)
+            .filter((execution) => execution.workspaceId === options.workspaceId)
+            .map((execution) => execution.executionId),
+        )
   const allAssignments = Object.values(state.changeLeads ?? {}).filter((assignment) => {
     if (options.authorizedExecutionIds !== undefined) {
       return options.authorizedExecutionIds.has(assignment.rootExecutionId)
     }
-    return (
-      options.workspaceId === undefined ||
-      assignment.rootSessionId === options.workspaceId ||
-      assignment.repositoryId === options.workspaceId
-    )
+    if (workspaceExecutionIds === undefined) return true
+    if (workspaceExecutionIds.size > 0) return workspaceExecutionIds.has(assignment.rootExecutionId)
+    return assignment.rootSessionId === options.workspaceId
   })
   const authorizedChanges = [...new Set(options.authorizedChanges ?? [])].sort(compareText)
   const assignedChanges = new Set(allAssignments.map((assignment) => assignment.change))
@@ -561,8 +800,10 @@ export function projectChangePortfolio(
       ...new Set([...assignment.obligations, ...assignment.delivery.outstanding]),
     ].sort(compareText)
     const dependency = dependencyBlockers[assignment.change]
+    const boundary = portfolioBoundaryOf(state, assignment)
+    const boundaryDone = portfolioBoundarySatisfied(assignment, boundary)
     const derivedState: ChangePortfolioEntryView['state'] =
-      assignment.state === 'delivered' || assignment.delivery.milestone === 'merged'
+      boundaryDone || assignment.state === 'delivered' || assignment.delivery.milestone === 'merged'
         ? 'delivered'
         : assignment.state === 'parked'
           ? 'waiting'
@@ -626,8 +867,8 @@ export function projectChangePortfolio(
   })
   const nextOffset = offset + entries.length < rows.length ? offset + entries.length : undefined
   const totalChanges = allAssignments.length + missingChanges.length
-  const delivered = allAssignments.filter(
-    (assignment) => assignment.state === 'delivered' && assignment.delivery.milestone === 'merged',
+  const delivered = allAssignments.filter((assignment) =>
+    portfolioBoundarySatisfied(assignment, portfolioBoundaryOf(state, assignment)),
   ).length
   return {
     generatedAt: options.now,
@@ -661,12 +902,8 @@ export function projectChangePortfolio(
     complete:
       totalChanges > 0 &&
       missingChanges.length === 0 &&
-      allAssignments.every(
-        (assignment) =>
-          assignment.state === 'delivered' &&
-          assignment.delivery.milestone === 'merged' &&
-          assignment.obligations.length === 0 &&
-          assignment.delivery.outstanding.length === 0,
+      allAssignments.every((assignment) =>
+        portfolioBoundarySatisfied(assignment, portfolioBoundaryOf(state, assignment)),
       ),
     changes: {
       items: entries,
@@ -799,6 +1036,8 @@ export interface ExecutionProjectionSource {
 export interface ExecutionProjectionScope {
   readonly workspaceId: string
   readonly now: number
+  /** Optional session scope for Session Execution Review visibility. */
+  readonly sessionId?: string
 }
 
 function compareText(left: string, right: string): number {
@@ -1297,6 +1536,764 @@ function projectIntegration(
       (left.receivedAt ?? left.startedAt ?? 0) - (right.receivedAt ?? right.startedAt ?? 0) ||
       compareText(left.id, right.id),
   )
+}
+
+const SESSION_REVIEW_STATUSES: readonly SessionReviewStatus[] = [
+  'pending',
+  'validated',
+  'invalid',
+  'overdue',
+  'stopped',
+]
+const SESSION_REVIEW_SEVERITIES: readonly SessionReviewSeverity[] = [
+  'low',
+  'medium',
+  'high',
+  'critical',
+]
+const SESSION_REVIEW_SESSION_STATUSES: readonly SessionReviewSessionStatus[] = [
+  'active',
+  'paused',
+  'stopped',
+  'completed',
+]
+const SESSION_REVIEW_ROLES: readonly SessionReviewRole[] = [
+  'root',
+  'subagent',
+  'worker',
+  'assessor',
+  'reviewer',
+]
+const SESSION_REVIEW_RED_FLAG_KINDS: readonly SessionReviewRedFlagKind[] = [
+  'repeated_review_without_fix',
+  'repeated_round_without_change',
+  'identical_failed_command',
+  'stalled_agent',
+  'idle_agent',
+  'unused_capacity',
+  'long_wait',
+  'blocked_gate_without_action',
+  'cyclic_workflow',
+  'recurrence_after_fix',
+  'effort_without_progress',
+  'stale_obligation',
+  'unresolved_owner_decision',
+]
+const SESSION_REVIEW_ACTION_KINDS: readonly SessionReviewActionKind[] = [
+  'dispatch_lane',
+  'unblock_dependency',
+  'queue_worker',
+  'agent_steer',
+  'owner_clarification',
+  'flag_process_failure',
+  'no_action',
+]
+const SESSION_REVIEW_DELIVERIES: readonly SessionReviewDelivery[] = [
+  'direct_mechanical',
+  'agent_steer',
+  'owner_clarification',
+  'no_action',
+]
+const SESSION_REVIEW_OUTCOMES: readonly SessionReviewOutcomeState[] = [
+  'released',
+  'persisted',
+  'changed',
+]
+const SESSION_REVIEW_OBLIGATION_SOURCES = new Set(['owner_request', 'plan', 'review', 'observed'])
+const SESSION_REVIEW_ACTION_STATUSES = new Set([
+  'pending',
+  'executed',
+  'refused',
+  'blocked',
+  'no_action',
+])
+function reviewText(
+  value: unknown,
+  max: number = EXECUTION_PROJECTION_LIMITS.text,
+): string | undefined {
+  if (typeof value !== 'string' || value === '') return undefined
+  return safeText(redactPrivatePaths(value, 'basename'), max)
+}
+
+function reviewIdentity(value: unknown): string | undefined {
+  return reviewText(value, EXECUTION_PROJECTION_LIMITS.identity)
+}
+
+function reviewList(
+  values: readonly unknown[] | undefined,
+  max: number = EXECUTION_PROJECTION_LIMITS.stringList,
+  maxText: number = EXECUTION_PROJECTION_LIMITS.text,
+): string[] {
+  if (!Array.isArray(values)) return []
+  const result: string[] = []
+  for (const value of values) {
+    if (typeof value !== 'string') continue
+    const clean = reviewText(value, maxText)
+    if (clean === undefined) continue
+    result.push(clean)
+    if (result.length >= max) break
+  }
+  return result
+}
+
+function emptyProjected<T>(): ProjectedList<T> {
+  return { items: [], total: 0, truncated: false }
+}
+
+function sessionReviewSeverity(value: unknown): SessionReviewSeverity {
+  return SESSION_REVIEW_SEVERITIES.includes(value as SessionReviewSeverity)
+    ? (value as SessionReviewSeverity)
+    : 'medium'
+}
+
+function sessionReviewStatus(value: unknown): SessionReviewStatus {
+  return SESSION_REVIEW_STATUSES.includes(value as SessionReviewStatus)
+    ? (value as SessionReviewStatus)
+    : 'invalid'
+}
+
+function severityRank(value: SessionReviewSeverity): number {
+  return value === 'critical' ? 4 : value === 'high' ? 3 : value === 'medium' ? 2 : 1
+}
+
+function projectSessionReviewObligation(
+  obligation: SessionReviewObligation,
+): SessionReviewObligationView {
+  const observedAt = finiteNumber(obligation.observedAt) ?? 0
+  const updatedAt = finiteNumber(obligation.updatedAt) ?? observedAt
+  const source = SESSION_REVIEW_OBLIGATION_SOURCES.has(obligation.source)
+    ? obligation.source
+    : 'observed'
+  const owner = reviewText(obligation.owner)
+  const nextAction = reviewText(obligation.nextAction)
+  const completedAt = finiteNumber(obligation.completedAt)
+  return {
+    id: reviewIdentity(obligation.id) ?? 'unknown',
+    ...(obligation.sessionId === undefined
+      ? {}
+      : { sessionId: reviewIdentity(obligation.sessionId) ?? 'unknown' }),
+    description: reviewText(obligation.description) ?? 'unknown',
+    status: obligation.status === 'completed' ? 'completed' : 'open',
+    source,
+    observedAt,
+    updatedAt,
+    ...(completedAt === undefined ? {} : { completedAt }),
+    ...(owner === undefined ? {} : { owner }),
+    ...(nextAction === undefined ? {} : { nextAction }),
+    ...(obligation.requiresOwnerDecision === undefined
+      ? {}
+      : { requiresOwnerDecision: obligation.requiresOwnerDecision }),
+    evidence: reviewList(obligation.evidence),
+  }
+}
+
+function sortSessionReviewRedFlags(
+  flags: readonly SessionReviewRedFlagView[],
+): SessionReviewRedFlagView[] {
+  return [...flags].sort(
+    (left, right) =>
+      Number(right.active) - Number(left.active) ||
+      severityRank(right.severity) - severityRank(left.severity) ||
+      right.lastSeenAt - left.lastSeenAt ||
+      compareText(left.id, right.id),
+  )
+}
+
+function projectSessionReviewRedFlag(flag: SessionReviewRedFlag): SessionReviewRedFlagView {
+  const firstSeenAt = finiteNumber(flag.firstSeenAt) ?? 0
+  const lastSeenAt = finiteNumber(flag.lastSeenAt) ?? firstSeenAt
+  const suggestedOwner = reviewText(flag.suggestedOwner)
+  const suggestedAction = reviewText(flag.suggestedAction)
+  const fingerprint = reviewIdentity(flag.fingerprint)
+  return {
+    id: reviewIdentity(flag.id) ?? 'unknown',
+    kind: SESSION_REVIEW_RED_FLAG_KINDS.includes(flag.kind) ? flag.kind : 'unknown',
+    severity: sessionReviewSeverity(flag.severity),
+    subject: reviewText(flag.subject) ?? 'unknown',
+    summary: reviewText(flag.summary) ?? 'unknown',
+    evidence: reviewList(flag.evidence),
+    firstSeenAt,
+    lastSeenAt,
+    ...(suggestedOwner === undefined ? {} : { suggestedOwner }),
+    ...(suggestedAction === undefined ? {} : { suggestedAction }),
+    ...(fingerprint === undefined ? {} : { fingerprint }),
+    active: flag.active === true,
+  }
+}
+
+function projectSessionReviewFinding(finding: SessionReviewFinding): SessionReviewFindingView {
+  const obligationId = reviewIdentity(finding.obligationId)
+  const bottleneckId = reviewIdentity(finding.bottleneckId)
+  const owner = reviewText(finding.owner)
+  const suggestedAction = reviewText(finding.suggestedAction)
+  return {
+    id: reviewIdentity(finding.id) ?? 'unknown',
+    severity: sessionReviewSeverity(finding.severity),
+    title: reviewText(finding.title) ?? 'unknown',
+    description: reviewText(finding.description) ?? 'unknown',
+    evidence: reviewList(finding.evidence),
+    ...(obligationId === undefined ? {} : { obligationId }),
+    ...(bottleneckId === undefined ? {} : { bottleneckId }),
+    ...(owner === undefined ? {} : { owner }),
+    ...(suggestedAction === undefined ? {} : { suggestedAction }),
+  }
+}
+
+function projectSessionReviewAction(action: SessionReviewAction): SessionReviewActionView {
+  const reason = reviewText(action.reason)
+  const obligationId = reviewIdentity(action.obligationId)
+  const bottleneckId = reviewIdentity(action.bottleneckId)
+  const laneId = reviewIdentity(action.laneId)
+  const expectedEffect = reviewText(action.expectedEffect)
+  const verificationCriterion = reviewText(action.verificationCriterion)
+  const blockedReason = reviewText(action.blockedReason)
+  const executedAt = finiteNumber(action.executedAt)
+  return {
+    id: reviewIdentity(action.id) ?? 'unknown',
+    kind: SESSION_REVIEW_ACTION_KINDS.includes(action.kind) ? action.kind : 'unknown',
+    delivery: SESSION_REVIEW_DELIVERIES.includes(action.delivery) ? action.delivery : 'unknown',
+    description: reviewText(action.description) ?? 'unknown',
+    ...(reason === undefined ? {} : { reason }),
+    owner: reviewText(action.owner) ?? 'unknown',
+    status: SESSION_REVIEW_ACTION_STATUSES.has(action.status) ? action.status : 'pending',
+    ...(obligationId === undefined ? {} : { obligationId }),
+    ...(bottleneckId === undefined ? {} : { bottleneckId }),
+    ...(laneId === undefined ? {} : { laneId }),
+    ...(expectedEffect === undefined ? {} : { expectedEffect }),
+    ...(verificationCriterion === undefined ? {} : { verificationCriterion }),
+    ...(blockedReason === undefined ? {} : { blockedReason }),
+    createdAt: finiteNumber(action.createdAt) ?? 0,
+    ...(executedAt === undefined ? {} : { executedAt }),
+  }
+}
+
+function projectSessionReviewRemedyOutcome(
+  outcome: SessionReviewRemedyOutcome,
+): SessionReviewRemedyOutcomeView {
+  const actionId = reviewIdentity(outcome.actionId)
+  return {
+    bottleneckId: reviewIdentity(outcome.bottleneckId) ?? 'unknown',
+    ...(actionId === undefined ? {} : { actionId }),
+    outcome: SESSION_REVIEW_OUTCOMES.includes(outcome.outcome) ? outcome.outcome : 'unknown',
+    observedAt: finiteNumber(outcome.observedAt) ?? 0,
+    evidence: reviewText(outcome.evidence) ?? 'unknown',
+  }
+}
+
+function projectSessionReviewUsageBucket(
+  bucket: SessionReviewUsageBucket | undefined,
+): UsageCauseView {
+  const runs = nonNegativeCount(bucket?.runs)
+  const inputTokens =
+    bucket?.inputTokens === null || bucket?.inputTokens === undefined
+      ? null
+      : nonNegativeCount(bucket.inputTokens)
+  const outputTokens =
+    bucket?.outputTokens === null || bucket?.outputTokens === undefined
+      ? null
+      : nonNegativeCount(bucket.outputTokens)
+  return {
+    runs,
+    inputTokens,
+    outputTokens,
+    unknownUsage:
+      bucket?.unknown === true || runs === null || inputTokens === null || outputTokens === null,
+  }
+}
+
+function projectSessionReviewUsage(usage: SessionReviewUsage | undefined): SessionReviewUsageView {
+  const timer = projectSessionReviewUsageBucket(usage?.timer)
+  const events = projectSessionReviewUsageBucket(usage?.events)
+  const retries = nonNegativeCount(usage?.retries)
+  return {
+    timer,
+    events,
+    retries,
+    unknownUsage: timer.unknownUsage || events.unknownUsage || retries === null,
+  }
+}
+
+function resolveSessionReviewRedFlags(
+  ids: readonly string[] | undefined,
+  state: SessionReviewRegistryState,
+): SessionReviewRedFlagView[] {
+  if (!Array.isArray(ids)) return []
+  const seen = new Set<string>()
+  const flags: SessionReviewRedFlagView[] = []
+  for (const id of ids) {
+    if (seen.has(id)) continue
+    seen.add(id)
+    const raw = state.redFlags?.[id]
+    if (raw === undefined) continue
+    flags.push(projectSessionReviewRedFlag(raw))
+  }
+  return sortSessionReviewRedFlags(flags)
+}
+
+function resolveSessionReviewFindings(
+  ids: readonly string[] | undefined,
+  state: SessionReviewRegistryState,
+): SessionReviewFindingView[] {
+  if (!Array.isArray(ids)) return []
+  const seen = new Set<string>()
+  const findings: SessionReviewFindingView[] = []
+  for (const id of ids) {
+    if (seen.has(id)) continue
+    seen.add(id)
+    const raw = state.findings?.[id]
+    if (raw === undefined) continue
+    findings.push(projectSessionReviewFinding(raw))
+  }
+  return findings.sort(
+    (left, right) =>
+      severityRank(right.severity) - severityRank(left.severity) || compareText(left.id, right.id),
+  )
+}
+
+function resolveSessionReviewActions(
+  ids: readonly string[] | undefined,
+  state: SessionReviewRegistryState,
+): SessionReviewActionView[] {
+  if (!Array.isArray(ids)) return []
+  const seen = new Set<string>()
+  const actions: SessionReviewActionView[] = []
+  for (const id of ids) {
+    if (seen.has(id)) continue
+    seen.add(id)
+    const raw = state.actions?.[id]
+    if (raw === undefined) continue
+    actions.push(projectSessionReviewAction(raw))
+  }
+  return actions.sort(
+    (left, right) => left.createdAt - right.createdAt || compareText(left.id, right.id),
+  )
+}
+
+function projectSessionReviewRecord(
+  record: SessionReviewRecord,
+  state: SessionReviewRegistryState,
+): SessionReviewView {
+  const coveredObligations = Array.isArray(record.coveredObligations)
+    ? record.coveredObligations
+    : []
+  const uncoveredObligations = Array.isArray(record.uncoveredObligations)
+    ? record.uncoveredObligations
+    : []
+  const missingObligations = Array.isArray(record.missingObligations)
+    ? record.missingObligations.map(projectSessionReviewObligation)
+    : []
+  const remedyOutcomes = Array.isArray(record.remedyOutcomes)
+    ? record.remedyOutcomes.map(projectSessionReviewRemedyOutcome)
+    : []
+  const validatedAt = finiteNumber(record.validatedAt)
+  const overdueSince = finiteNumber(record.overdueSince)
+  const overdueCause = reviewText(record.overdueCause)
+  const provider = reviewText(record.provider)
+  const model = reviewText(record.model)
+  const summary = reviewText(record.summary)
+  const error = reviewText(record.error)
+  const capabilityGap = reviewText(record.capabilityGap)
+  return {
+    reviewId: reviewIdentity(record.reviewId) ?? 'unknown',
+    rootSessionId: reviewIdentity(record.rootSessionId) ?? 'unknown',
+    cause:
+      record.cause === 'timer' || record.cause === 'event' || record.cause === 'coalesced'
+        ? record.cause
+        : 'event',
+    status: sessionReviewStatus(record.status),
+    capturedAt: finiteNumber(record.capturedAt) ?? 0,
+    ...(validatedAt === undefined ? {} : { validatedAt }),
+    nextReviewAt: finiteNumber(record.nextReviewAt) ?? null,
+    ...(overdueSince === undefined ? {} : { overdueSince }),
+    ...(overdueCause === undefined ? {} : { overdueCause }),
+    ...(record.routeKind === 'flash_subagent' || record.routeKind === 'lead_read_only'
+      ? { routeKind: record.routeKind }
+      : {}),
+    ...(provider === undefined ? {} : { provider }),
+    ...(model === undefined ? {} : { model }),
+    attempts: nonNegativeCount(record.attempts) ?? 0,
+    retries: nonNegativeCount(record.retries) ?? 0,
+    coveredSessionIds: reviewList(
+      record.coveredSessionIds,
+      100,
+      EXECUTION_PROJECTION_LIMITS.identity,
+    ),
+    coveredObligations: reviewList(coveredObligations),
+    uncoveredObligations: reviewList(uncoveredObligations),
+    coveredObligationCount: coveredObligations.length,
+    uncoveredObligationCount: uncoveredObligations.length,
+    missingObligations: projectedList(missingObligations, EXECUTION_PROJECTION_LIMITS.obligations),
+    redFlags: projectedList(
+      resolveSessionReviewRedFlags(record.redFlagIds, state),
+      EXECUTION_PROJECTION_LIMITS.sessionRedFlags,
+    ),
+    findings: projectedList(
+      resolveSessionReviewFindings(record.findingIds, state),
+      EXECUTION_PROJECTION_LIMITS.sessionFindings,
+    ),
+    actions: projectedList(
+      resolveSessionReviewActions(record.actionIds, state),
+      EXECUTION_PROJECTION_LIMITS.sessionActions,
+    ),
+    remedyOutcomes: projectedList(
+      remedyOutcomes,
+      EXECUTION_PROJECTION_LIMITS.sessionRemedyOutcomes,
+    ),
+    usage: projectSessionReviewUsage(record.usage),
+    ...(summary === undefined ? {} : { summary }),
+    ...(error === undefined ? {} : { error }),
+    ...(capabilityGap === undefined ? {} : { capabilityGap }),
+  }
+}
+
+function sessionReviewMatchesScope(
+  session: SessionReviewObservedSession,
+  sessionId: string | undefined,
+): boolean {
+  if (sessionId === undefined) return true
+  return session.sessionId === sessionId || session.rootSessionId === sessionId
+}
+
+function reviewRecordMatchesScope(
+  review: SessionReviewRecord,
+  sessionId: string | undefined,
+): boolean {
+  if (sessionId === undefined) return true
+  return (
+    review.rootSessionId === sessionId ||
+    (Array.isArray(review.treeSessionIds) && review.treeSessionIds.includes(sessionId)) ||
+    (Array.isArray(review.triggerSessionIds) && review.triggerSessionIds.includes(sessionId)) ||
+    (Array.isArray(review.coveredSessionIds) && review.coveredSessionIds.includes(sessionId))
+  )
+}
+
+function projectSessionReviewSession(
+  session: SessionReviewObservedSession,
+  state: SessionReviewRegistryState,
+  rootReviews: readonly SessionReviewRecord[],
+  rootReviewViews: ReadonlyMap<string, SessionReviewView>,
+  now: number,
+): SessionReviewSessionView {
+  const sortedReviews = [...rootReviews].sort(
+    (left, right) =>
+      (finiteNumber(left.capturedAt) ?? 0) - (finiteNumber(right.capturedAt) ?? 0) ||
+      compareText(left.reviewId, right.reviewId),
+  )
+  const latestRaw = sortedReviews.at(-1)
+  const latestReview = latestRaw === undefined ? undefined : rootReviewViews.get(latestRaw.reviewId)
+  const activeValue = finiteNumber(session.activeMs)
+  const activeMs = activeValue !== undefined && activeValue >= 0 ? activeValue : 0
+  const nextDueActiveValue = finiteNumber(session.nextDueActiveMs)
+  const nextDueActiveMs =
+    nextDueActiveValue !== undefined && nextDueActiveValue >= 0 ? nextDueActiveValue : 0
+  const remainingActiveMs = Math.max(0, nextDueActiveMs - activeMs)
+  const status = SESSION_REVIEW_SESSION_STATUSES.includes(session.status)
+    ? session.status
+    : 'paused'
+  const due = session.due === true
+  const recordedNextReviewAt = finiteNumber(session.nextReviewAt)
+  const explicitNextReviewAt = Object.hasOwn(session, 'nextReviewAt')
+    ? session.nextReviewAt
+    : undefined
+  const terminal = status === 'stopped' || status === 'completed'
+  const explicitNull = explicitNextReviewAt === null
+  const nextReviewAt =
+    terminal || explicitNull
+      ? null
+      : status === 'active' && !due
+        ? now + remainingActiveMs
+        : (recordedNextReviewAt ?? latestReview?.nextReviewAt ?? null)
+  const dueSince = finiteNumber(session.dueSince)
+  const nextDueAt =
+    terminal || explicitNull
+      ? null
+      : due
+        ? (dueSince ?? recordedNextReviewAt ?? latestReview?.nextReviewAt ?? now)
+        : (nextReviewAt ?? (status === 'active' ? now + remainingActiveMs : null))
+  const obligations = Array.isArray(session.obligations)
+    ? session.obligations
+        .map(projectSessionReviewObligation)
+        .sort(
+          (left, right) =>
+            Number(left.status === 'completed') - Number(right.status === 'completed') ||
+            compareText(left.id, right.id),
+        )
+    : []
+  const flagIds = [
+    ...(Array.isArray(session.redFlagIds) ? session.redFlagIds : []),
+    ...(session.sessionId === session.rootSessionId && Array.isArray(latestRaw?.redFlagIds)
+      ? (latestRaw?.redFlagIds ?? [])
+      : []),
+  ]
+  const redFlags = sortSessionReviewRedFlags(resolveSessionReviewRedFlags(flagIds, state))
+  const firstSeenAt = finiteNumber(session.firstSeenAt) ?? 0
+  const updatedAt = finiteNumber(session.updatedAt) ?? firstSeenAt
+  const lastAccountedAt = finiteNumber(session.lastAccountedAt) ?? 0
+  const parentSessionId = reviewIdentity(session.parentSessionId)
+  const pauseReason =
+    session.pauseReason === 'owner_decision' ||
+    session.pauseReason === 'external_wait' ||
+    session.pauseReason === 'completion' ||
+    session.pauseReason === 'stop' ||
+    session.pauseReason === 'disabled'
+      ? session.pauseReason
+      : undefined
+  const stoppedAt = finiteNumber(session.stoppedAt)
+  const completedAt = finiteNumber(session.completedAt)
+  const lastProgressAt = finiteNumber(session.lastProgressAt)
+  const lastMilestoneAt = finiteNumber(session.lastMilestoneAt)
+  const lastReviewAt = finiteNumber(session.lastReviewAt)
+  const lastActivityKind = reviewText(session.lastActivityKind)
+  const role = SESSION_REVIEW_ROLES.includes(session.role) ? session.role : 'root'
+  const reviewState: SessionReviewStatus =
+    latestReview?.status ?? (status === 'stopped' ? 'stopped' : due ? 'overdue' : 'pending')
+  const findings = latestReview?.findings ?? emptyProjected<SessionReviewFindingView>()
+  const actions = latestReview?.actions ?? emptyProjected<SessionReviewActionView>()
+  const remedyOutcomes =
+    latestReview?.remedyOutcomes ?? emptyProjected<SessionReviewRemedyOutcomeView>()
+  const usage = latestReview?.usage ?? projectSessionReviewUsage(undefined)
+  return {
+    sessionId: reviewIdentity(session.sessionId) ?? 'unknown',
+    rootSessionId: reviewIdentity(session.rootSessionId) ?? 'unknown',
+    ...(parentSessionId === undefined ? {} : { parentSessionId }),
+    role,
+    status,
+    reviewState,
+    activeMs,
+    nextDueActiveMs,
+    remainingActiveMs,
+    nextDueAt,
+    nextReviewAt,
+    lastAccountedAt,
+    due,
+    ...(dueSince === undefined ? {} : { dueSince }),
+    ...(pauseReason === undefined ? {} : { pauseReason }),
+    childDelegation: session.childDelegation === 'allowed' ? 'allowed' : 'forbidden',
+    delegationSource:
+      session.delegationSource === 'direct_owner_event' ||
+      session.delegationSource === 'structured_owner_action' ||
+      session.delegationSource === 'authenticated_clarification' ||
+      session.delegationSource === 'session_policy' ||
+      session.delegationSource === 'inherited'
+        ? session.delegationSource
+        : 'inherited',
+    firstSeenAt,
+    updatedAt,
+    ...(stoppedAt === undefined ? {} : { stoppedAt }),
+    ...(completedAt === undefined ? {} : { completedAt }),
+    ...(lastProgressAt === undefined ? {} : { lastProgressAt }),
+    ...(lastMilestoneAt === undefined ? {} : { lastMilestoneAt }),
+    ...(lastReviewAt === undefined ? {} : { lastReviewAt }),
+    ...(lastActivityKind === undefined ? {} : { lastActivityKind }),
+    obligations: projectedList(obligations, EXECUTION_PROJECTION_LIMITS.obligations),
+    coveredObligations: latestReview?.coveredObligations ?? [],
+    uncoveredObligations: latestReview?.uncoveredObligations ?? [],
+    redFlags: projectedList(redFlags, EXECUTION_PROJECTION_LIMITS.sessionRedFlags),
+    findings,
+    actions,
+    remedyOutcomes,
+    usage,
+    ...(latestReview === undefined ? {} : { latestReview }),
+  }
+}
+
+export function emptySessionReviewsView(generatedAt = 0): SessionReviewsView {
+  return {
+    generatedAt,
+    sessions: emptyProjected(),
+    reviews: emptyProjected(),
+    totals: {
+      sessions: 0,
+      reviews: 0,
+      obligations: 0,
+      coveredObligations: 0,
+      uncoveredObligations: 0,
+      redFlags: 0,
+      activeRedFlags: 0,
+      findings: 0,
+      actions: 0,
+      remedyOutcomes: 0,
+    },
+  }
+}
+
+/** Read-only Session Execution Review projection, isolated by workspace and session. */
+export function projectSessionReviews(
+  state: SessionReviewRegistryState | undefined,
+  workspaceId: string,
+  now: number,
+  sessionId?: string,
+): SessionReviewsView {
+  if (state === undefined || state === null) return emptySessionReviewsView(now)
+  const rawSessions = Object.values(state.sessions ?? {}).filter(
+    (session): session is SessionReviewObservedSession =>
+      session !== null &&
+      typeof session === 'object' &&
+      session.workspaceId === workspaceId &&
+      sessionReviewMatchesScope(session, sessionId),
+  )
+  const rawReviews = Object.values(state.reviews ?? {}).filter(
+    (review): review is SessionReviewRecord =>
+      review !== null &&
+      typeof review === 'object' &&
+      review.workspaceId === workspaceId &&
+      reviewRecordMatchesScope(review, sessionId),
+  )
+  const reviewViews = new Map<string, SessionReviewView>()
+  for (const review of rawReviews) {
+    reviewViews.set(review.reviewId, projectSessionReviewRecord(review, state))
+  }
+  const reviewsByRoot = new Map<string, SessionReviewRecord[]>()
+  for (const review of rawReviews) {
+    const list = reviewsByRoot.get(review.rootSessionId) ?? []
+    list.push(review)
+    reviewsByRoot.set(review.rootSessionId, list)
+  }
+  const sessionViews = [...rawSessions]
+    .sort((left, right) => compareText(left.sessionId, right.sessionId))
+    .map((session) =>
+      projectSessionReviewSession(
+        session,
+        state,
+        reviewsByRoot.get(session.rootSessionId) ?? [],
+        reviewViews,
+        now,
+      ),
+    )
+  const reviewItems = [...reviewViews.values()].sort(
+    (left, right) =>
+      left.capturedAt - right.capturedAt || compareText(left.reviewId, right.reviewId),
+  )
+  const flagIds = new Set<string>()
+  const activeFlagIds = new Set<string>()
+  const noteFlag = (id: string): void => {
+    const flag = state.redFlags?.[id]
+    if (flag === undefined) return
+    flagIds.add(id)
+    if (flag.active === true) activeFlagIds.add(id)
+  }
+  for (const session of rawSessions) {
+    for (const id of Array.isArray(session.redFlagIds) ? session.redFlagIds : []) noteFlag(id)
+  }
+  for (const review of rawReviews) {
+    for (const id of Array.isArray(review.redFlagIds) ? review.redFlagIds : []) noteFlag(id)
+  }
+  const findingIds = new Set<string>()
+  const actionIds = new Set<string>()
+  let remedyOutcomeCount = 0
+  for (const review of rawReviews) {
+    for (const id of Array.isArray(review.findingIds) ? review.findingIds : []) {
+      if (state.findings?.[id] !== undefined) findingIds.add(id)
+    }
+    for (const id of Array.isArray(review.actionIds) ? review.actionIds : []) {
+      if (state.actions?.[id] !== undefined) actionIds.add(id)
+    }
+    if (Array.isArray(review.remedyOutcomes)) remedyOutcomeCount += review.remedyOutcomes.length
+  }
+  return {
+    generatedAt: now,
+    sessions: projectedList(sessionViews, EXECUTION_PROJECTION_LIMITS.sessionReviews),
+    reviews: projectedList(reviewItems, EXECUTION_PROJECTION_LIMITS.reviews),
+    totals: {
+      sessions: rawSessions.length,
+      reviews: rawReviews.length,
+      obligations: rawSessions.reduce(
+        (sum, session) =>
+          sum + (Array.isArray(session.obligations) ? session.obligations.length : 0),
+        0,
+      ),
+      coveredObligations: rawReviews.reduce(
+        (sum, review) =>
+          sum + (Array.isArray(review.coveredObligations) ? review.coveredObligations.length : 0),
+        0,
+      ),
+      uncoveredObligations: rawReviews.reduce(
+        (sum, review) =>
+          sum +
+          (Array.isArray(review.uncoveredObligations) ? review.uncoveredObligations.length : 0),
+        0,
+      ),
+      redFlags: flagIds.size,
+      activeRedFlags: activeFlagIds.size,
+      findings: findingIds.size,
+      actions: actionIds.size,
+      remedyOutcomes: remedyOutcomeCount,
+    },
+  }
+}
+
+/**
+ * Defensive session scope for a projection returned by an older provider.
+ * Returns a new projection; the provider's value is never mutated.
+ */
+export function scopeExecutionProjectionToSession(
+  projection: ExecutionProjection,
+  sessionId: string,
+): ExecutionProjection {
+  const reviews = projection.sessionReviews
+  if (reviews === undefined) return projection
+  const sessions = reviews.sessions.items.filter(
+    (session) => session.sessionId === sessionId || session.rootSessionId === sessionId,
+  )
+  const roots = new Set<string>([sessionId, ...sessions.map((session) => session.rootSessionId)])
+  const reviewItems = reviews.reviews.items.filter((review) => roots.has(review.rootSessionId))
+  const sessionsChanged = sessions.length !== reviews.sessions.items.length
+  const reviewsChanged = reviewItems.length !== reviews.reviews.items.length
+  if (!sessionsChanged && !reviewsChanged) return projection
+  const flagIds = new Set<string>()
+  const activeFlagIds = new Set<string>()
+  for (const session of sessions) {
+    for (const flag of session.redFlags.items) {
+      flagIds.add(flag.id)
+      if (flag.active) activeFlagIds.add(flag.id)
+    }
+  }
+  const findingIds = new Set<string>()
+  const actionIds = new Set<string>()
+  let remedyOutcomes = 0
+  for (const review of reviewItems) {
+    for (const id of review.redFlags.items.map((flag) => flag.id)) flagIds.add(id)
+    for (const id of review.findings.items.map((finding) => finding.id)) findingIds.add(id)
+    for (const id of review.actions.items.map((action) => action.id)) actionIds.add(id)
+    remedyOutcomes += review.remedyOutcomes.total
+  }
+  for (const review of reviewItems) {
+    for (const flag of review.redFlags.items) if (flag.active) activeFlagIds.add(flag.id)
+  }
+  return {
+    ...projection,
+    sessionReviews: {
+      ...reviews,
+      sessions: {
+        items: sessions,
+        total: sessionsChanged ? sessions.length : reviews.sessions.total,
+        truncated: sessionsChanged ? false : reviews.sessions.truncated,
+      },
+      reviews: {
+        items: reviewItems,
+        total: reviewsChanged ? reviewItems.length : reviews.reviews.total,
+        truncated: reviewsChanged ? false : reviews.reviews.truncated,
+      },
+      totals: {
+        sessions: sessions.length,
+        reviews: reviewItems.length,
+        obligations: sessions.reduce((sum, session) => sum + session.obligations.total, 0),
+        coveredObligations: reviewItems.reduce(
+          (sum, review) => sum + review.coveredObligationCount,
+          0,
+        ),
+        uncoveredObligations: reviewItems.reduce(
+          (sum, review) => sum + review.uncoveredObligationCount,
+          0,
+        ),
+        redFlags: flagIds.size,
+        activeRedFlags: activeFlagIds.size,
+        findings: findingIds.size,
+        actions: actionIds.size,
+        remedyOutcomes,
+      },
+    },
+  }
 }
 
 interface WorkspaceLaneIndex {
@@ -1816,10 +2813,11 @@ export function unavailableExecutionProjection(
   generatedAt = Date.now(),
   reason = 'execution observations are unavailable',
 ): ExecutionProjection {
+  const at = finiteNumber(generatedAt) ?? 0
   return {
     availability: 'unavailable',
     reason: safeText(reason) ?? 'execution observations are unavailable',
-    generatedAt: finiteNumber(generatedAt) ?? 0,
+    generatedAt: at,
     executions: { items: [], total: 0, truncated: false },
     workspace: emptyWorkspaceObservations(),
     capacity: {
@@ -1846,6 +2844,7 @@ export function unavailableExecutionProjection(
       },
     },
     foreignPressure: emptyForeignPressure(),
+    sessionReviews: emptySessionReviewsView(at),
   }
 }
 
@@ -2027,6 +3026,12 @@ export function projectExecutionStatus(
     generatedAt: now,
     executions: projectedList(executionViews, EXECUTION_PROJECTION_LIMITS.executions),
     workspace,
+    sessionReviews: projectSessionReviews(
+      registry.sessionReviews,
+      workspaceId,
+      now,
+      scope.sessionId,
+    ),
     capacity: {
       repository: {
         limit: repositoryLimit,
@@ -2058,7 +3063,8 @@ export function projectExecutionStatus(
       queued: foreignQueued,
       blocked: foreignBlocked,
     },
-    ...(registry.changeLeads === undefined
+    ...(registry.changeLeads === undefined &&
+    !ownSummaries.some((summary) => summary.units.some((unit) => unit.change !== undefined))
       ? {}
       : {
           changePortfolio: projectChangePortfolio(registry, {

@@ -1,6 +1,10 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it } from 'vitest'
+import type { Definition } from '../../plugin-workflows/src/host/definitions.ts'
+import { requestMainStep } from '../../plugin-workflows/src/host/executors.ts'
 import { DefinitionsRegistry } from '../../plugin-workflows/src/host/registry.ts'
+import { createRun } from '../../plugin-workflows/src/host/runs.ts'
+import { renderMainSteer } from '../../plugin-workflows/src/host/steer.ts'
 import {
   readWorkflowContribution,
   registerWorkflowsContribution,
@@ -134,6 +138,15 @@ describe('OpenSpec workflow contribution', () => {
     // the recorded-mockup conditional paragraph instead of failing before the
     // copy/checklist step has run.
     const prompt = specStep?.prompt ?? ''
+    const normalizedPrompt = prompt.replace(/\s+/gu, ' ')
+    expect(normalizedPrompt).toContain('final serial implementation-conformance task')
+    expect(normalizedPrompt).toContain(
+      'proposal goals, design decisions, and every delta-spec requirement and scenario',
+    )
+    expect(normalizedPrompt).toContain('concrete code and test/check evidence')
+    expect(normalizedPrompt).toContain('fix every discrepancy before closing')
+    expect(normalizedPrompt).toContain('also when skip_specs: true')
+    expect(normalizedPrompt).toContain('needs no project-local OpenSpec config rule')
     const conditionalAt = prompt.indexOf('When the interface draft records')
     const commandAt = prompt.indexOf('pnpm design:mockups:check {name}')
     expect(conditionalAt).toBeGreaterThan(-1)
@@ -241,5 +254,55 @@ describe('OpenSpec workflow contribution', () => {
       refused.register({ source: '@acme/plugin', definitions: [malformed], triggers: [] }),
     ).toThrow(/not a known field/u)
     expect(refused.installed('bad-def')).toBeUndefined()
+  })
+
+  it('delivers the final conformance rule in the actually requested spec steer', () => {
+    const definition = readWorkflowContribution().definitions[0] as Definition
+    const step = definition.steps.find((entry) => entry.id === 'spec')
+    if (step === undefined) throw new Error('the spec step is missing')
+    const created = createRun({
+      definition: definition.id,
+      trigger: 'tool.pre-execute',
+      session: 'session-1',
+      workspace: '/workspace',
+      steps: [step.id],
+    })
+    const run = { ...created, id: 'run-m1234567-12345678' }
+    for (const skipSpecs of [false, true]) {
+      const evidenceContext = {
+        workspace: '/workspace',
+        values: { name: 'add-foo', skipSpecs },
+      }
+      const text = renderMainSteer({ run, definition, step, evidenceContext })
+      expect(text.length).toBeLessThanOrEqual(2000)
+      expect(text).toContain('Evidence required:')
+      expect(text).toContain('final serial implementation-conformance task')
+      expect(text).toContain('also when skip_specs: true')
+      expect(text).toContain(
+        'proposal goals, design decisions, and every delta-spec requirement and scenario',
+      )
+      expect(text).toContain('concrete code and test/check evidence')
+      expect(text).toContain('fix every discrepancy before closing')
+      expect(text).toContain('needs no project-local OpenSpec config rule')
+      expect(text).toContain('pnpm design:mockups:check add-foo')
+      expect(text).toContain('openspec validate add-foo --strict')
+      expect(text).not.toContain('{name}')
+    }
+    const steered: string[] = []
+    const requested = requestMainStep({
+      run,
+      definition,
+      step,
+      agent: { steer: (message) => steered.push(message) },
+      evidenceContext: { workspace: '/workspace', values: { name: 'add-foo' } },
+      turn: 1,
+    })
+    expect(requested.steered).toBe(true)
+    if (requested.steered) {
+      expect(steered[0]).toBe(requested.text)
+      expect(requested.text).toContain('final serial implementation-conformance task')
+      expect(requested.text).toContain('also when skip_specs: true')
+      expect(requested.text).toContain('needs no project-local OpenSpec config rule')
+    }
   })
 })

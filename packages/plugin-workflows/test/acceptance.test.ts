@@ -1,13 +1,24 @@
 import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { auditActive } from '../../../scripts/reviews-check.ts'
-import { currentSpecDigest } from '../src/host/evidence.ts'
+import {
+  currentSpecDigest,
+  reviewDigest,
+  scopedCurrentWorktreeDigest,
+} from '../src/host/evidence.ts'
+import { defaultGit } from '../src/host/git.ts'
 import { HostAuth } from '../src/host/host-auth.ts'
 import { apply as applyHost, type WorkflowsObservers } from '../src/host/index.ts'
+import {
+  authorizeMerge,
+  readMergeState,
+  runManagedBaseUpdate,
+} from '../src/host/merge-authorization.ts'
 import { issueAdoptionReceipt } from '../src/host/receipts.ts'
+import { reviewInputTree } from '../src/host/review-snapshot.ts'
 import { listAuthenticatedRuns, readAuthenticatedRun } from '../src/host/runs.ts'
 import { sectionRecordId, taskIdOf } from '../src/host/tasks.ts'
 import {
@@ -154,6 +165,7 @@ function scriptedReviewer(): ScriptedReviewer {
                   digest,
                   verdict,
                   findings,
+                  ...(key.endsWith(':whole:integration') ? { conformance: [] } : {}),
                   ...(focused
                     ? { previous: priorIds.map((id) => ({ id, status: 'closed' })) }
                     : {}),
@@ -200,12 +212,6 @@ interface MutationReceipt {
   readonly runId?: string
   readonly stepId?: string
   readonly reason?: string
-}
-
-interface AcceptedMutationReceipt extends MutationReceipt {
-  readonly status: 'accepted'
-  readonly durable: true
-  readonly runId: string
 }
 
 interface MutationReceiptsService {
@@ -493,38 +499,6 @@ function fakeHost(workspace: string, reviewer: ScriptedReviewer, withReviewer = 
   }
 }
 
-async function acceptMutation(
-  host: FakeHost,
-  call: Promise<{ readonly text?: string }>,
-): Promise<AcceptedMutationReceipt> {
-  const result = await call
-  const submitted = JSON.parse(result?.text ?? '') as MutationReceipt
-  expect(submitted).toMatchObject({
-    ok: true,
-    status: 'submitted',
-    durable: false,
-    phase: 'queued',
-  })
-  const deadline = Date.now() + 30_000
-  let receipt: MutationReceipt | undefined
-  while (Date.now() < deadline) {
-    receipt = host.mutationReceipt(submitted.requestId)
-    if (receipt !== undefined && receipt.status !== 'submitted') break
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-  if (receipt === undefined || receipt.status === 'submitted') {
-    throw new Error(
-      `the ${submitted.operation} request ${submitted.requestId} did not settle: ${JSON.stringify(receipt)}`,
-    )
-  }
-  if (receipt.status !== 'accepted' || receipt.runId === undefined) {
-    throw new Error(
-      `the ${receipt.operation} request ${receipt.requestId} was not admitted: ${JSON.stringify(receipt)}`,
-    )
-  }
-  return receipt as AcceptedMutationReceipt
-}
-
 async function acceptanceWorkspace(): Promise<string> {
   const workspace = await mkdtemp(join(tmpdir(), 'workflows-acceptance-ws-'))
   TEMP_DIRECTORIES.push(workspace)
@@ -650,44 +624,18 @@ describe('local acceptance: the lane review loop', () => {
     // starts and no record exists yet.
     expect(await readFile(integrationRecord, 'utf8').catch(() => '')).toBe('')
 
-    // Close 2: the lane FINDINGS is historical — a code fix does not restart it;
-    // the close refuses with the verdict and the documented explicit remedy. The
-    // integration unit is still not ready: its retried lane has no approval yet.
+    // Close 2: the owned source change reopens the lane that settled FINDINGS
+    // exactly once under reviewAutostart; the unchanged PASSed lane and the
+    // whole-spec PASS start nothing, and integration is still not ready.
     const laneOneKey = firstRound.find((entry) => entry.key.endsWith(':section:1'))?.key
     await writeFile(join(workspace, 'src', 'lane.txt'), 'lane one fixed\n', 'utf8')
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
-    expect(reviewer.activations).toHaveLength(firstRound.length)
-    // The close never releases the settled lane unit: the refusal names the
-    // verdict and its explicit fresh round.
-    const steerText = host.steers
-      .map((message) => (message.content ?? []).map((block) => block.text ?? '').join(''))
-      .join('\n')
-    expect(steerText).toContain('due review unit(s) have no live review')
-    expect(steerText).toContain('only a current PASS ends the review')
-    // The documented remedy starts exactly one fresh lane round on its unit key.
-    const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
-      | {
-          execute: (
-            args: Record<string, unknown>,
-            context: { agent: unknown },
-          ) => Promise<{ text?: string }>
-        }
-      | undefined
-    if (tool === undefined) throw new Error('the workflows tool was not registered')
-    const started = await acceptMutation(
-      host,
-      tool.execute(
-        { action: 'start', definitionId: 'task-review', change: CHANGE, section: '1' },
-        { agent: host.agent },
-      ),
-    )
-    expect(started.runId).not.toBe('')
-    await waitFor(() => reviewer.activations.length >= 4, 60_000)
-    const laneOneAgain = reviewer.activations.find(
-      (entry) => entry.key === laneOneKey && entry.round === 2,
-    )
-    expect(laneOneAgain).toBeDefined()
+    await waitFor(() => reviewer.activations.length >= firstRound.length + 1, 60_000)
+    const retried = reviewer.activations.slice(firstRound.length)
+    expect(retried.map((entry) => entry.key)).toEqual([laneOneKey])
+    const laneOneAgain = retried[0]
     expect(laneOneAgain?.key).toBe(laneOneKey)
+    expect(laneOneAgain?.round).toBe(2)
     laneOneAgain?.release()
     await waitFor(
       async () => (await readFile(approvalPath(taskIdOf(LANE_ONE)), 'utf8').catch(() => '')) !== '',
@@ -700,24 +648,26 @@ describe('local acceptance: the lane review loop', () => {
     // integration round from this close's trigger evaluation.
     const beforeIntegration = reviewer.activations.length
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 3 })
-    expect(reviewer.activations).toHaveLength(beforeIntegration)
     await waitFor(async () => {
       const all = await listAuthenticatedRuns(workspace, auth)
       return (
         all.length > 0 &&
         all.every(
           (run) =>
+            run.definition.id === 'integration-review' ||
             !run.steps.some(
               (step) => step.id === 'review' && step.state !== 'done' && step.state !== 'cancelled',
             ),
         )
       )
     }, 60_000)
-    // Close 4: every checked task now has committed approval, no lane review is
-    // live and the whole-spec PASS is current, so exactly one integration round
-    // starts.
-    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 4 })
-    await waitFor(() => reviewer.activations.length > beforeIntegration, 60_000)
+    // Every checked task now has committed approval and no lane review is live.
+    // Depending on whether the retried lane settled before close 3's trigger
+    // evaluation, integration starts on close 3 or on the next close.
+    if (reviewer.activations.length === beforeIntegration) {
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 4 })
+      await waitFor(() => reviewer.activations.length > beforeIntegration, 60_000)
+    }
     const integrationRound = reviewer.activations.slice(beforeIntegration)
     expect(integrationRound.map((entry) => entry.key)).toEqual([
       `review:${CHANGE}:whole:integration`,
@@ -877,4 +827,240 @@ describe('local acceptance: the lane review loop', () => {
       injected: host.injected.length,
     })
   }, 600_000)
+})
+
+describe('local acceptance: restart conflict re-review', () => {
+  it('keeps the obligation across a fresh host with both plugins and clears it only on a fresh covering PASS', async () => {
+    const parent = await mkdtemp(join(tmpdir(), 'workflows-conflict-restart-'))
+    TEMP_DIRECTORIES.push(parent)
+    const workspace = join(parent, 'repo')
+    const baseTree = join(parent, 'base')
+    const write = async (root: string, path: string, text: string): Promise<void> => {
+      const file = join(root, ...path.split('/'))
+      await mkdir(dirname(file), { recursive: true })
+      await writeFile(file, text, 'utf8')
+    }
+    const gitIn = (cwd: string, ...args: string[]): string =>
+      execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+    await write(workspace, '.gitignore', '.dsh/\n')
+    await write(workspace, 'conflict.txt', 'base\n')
+    await write(workspace, 'src/engine.ts', 'export const engine = 1\n')
+    await write(workspace, 'openspec/changes/auth/proposal.md', '# Proposal\n')
+    await write(workspace, 'openspec/changes/auth/design.md', '# Design\n')
+    await write(
+      workspace,
+      'openspec/changes/auth/tasks.md',
+      '# Tasks\n\n## 1. Engine (lane 1, owns `src/**`)\n\n- [x] 1.1 Task\n',
+    )
+    await write(workspace, 'openspec/changes/auth/specs/auth/spec.md', '# Spec\n')
+    const taskId = taskIdOf('Task')
+    await write(
+      workspace,
+      `openspec/changes/auth/reviews/${taskId}.json`,
+      JSON.stringify({
+        rule: 'task-review',
+        change: 'auth',
+        scope: 'task',
+        taskId,
+        digest: 'a'.repeat(64),
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'codex-subagent' },
+        time: '2026-01-01T00:00:00.000Z',
+      }),
+    )
+    gitIn(workspace, 'init', '-b', 'main')
+    gitIn(workspace, 'config', 'user.name', 'acceptance')
+    gitIn(workspace, 'config', 'user.email', 'acceptance@example.test')
+    gitIn(workspace, 'add', '-A')
+    gitIn(workspace, 'commit', '-m', 'base')
+    gitIn(workspace, 'checkout', '-b', 'work')
+    await write(workspace, 'conflict.txt', 'branch\n')
+    gitIn(workspace, 'add', 'conflict.txt')
+    gitIn(workspace, 'commit', '-m', 'branch implementation')
+    const reviewedHead = gitIn(workspace, 'rev-parse', 'HEAD')
+    const specDigest = await currentSpecDigest(workspace, 'auth')
+    if (specDigest === undefined) throw new Error('missing spec digest')
+    await write(
+      workspace,
+      '.dsh/workflows/records/spec-review/auth/spec.json',
+      JSON.stringify({
+        rule: 'spec-review',
+        change: 'auth',
+        phase: 'spec',
+        scope: 'whole',
+        digest: specDigest,
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'codex-subagent' },
+        time: '2026-01-01T00:00:00.000Z',
+      }),
+    )
+    const scopeDigest = await scopedCurrentWorktreeDigest(workspace, 'auth', specDigest, defaultGit)
+    if (scopeDigest === undefined) throw new Error('missing scope digest')
+    const tree = await reviewInputTree(
+      workspace,
+      { dir: join(workspace, 'openspec', 'changes', 'auth') },
+      defaultGit,
+      AbortSignal.timeout(10_000),
+    )
+    const fullDigest = reviewDigest({ scope: 'whole', specDigest, tree })
+    const recordPath = join(
+      workspace,
+      '.dsh',
+      'workflows',
+      'records',
+      'integration-review',
+      'auth',
+      'integration.json',
+    )
+    await write(
+      workspace,
+      '.dsh/workflows/records/integration-review/auth/integration.json',
+      JSON.stringify({
+        rule: 'integration-review',
+        change: 'auth',
+        phase: 'integration',
+        scope: 'whole',
+        workspace,
+        digest: fullDigest,
+        scopeDigest,
+        reviewedHead,
+        verdict: 'PASS',
+        findings: [],
+        conformance: [],
+        target: { provider: 'codex-subagent' },
+        time: '2026-01-01T00:00:00.000Z',
+      }),
+    )
+    // The base advances into a real conflict; resolving it to the branch side
+    // reproduces the reviewed tree and its identical digest.
+    gitIn(workspace, 'worktree', 'add', baseTree, 'main')
+    await write(baseTree, 'conflict.txt', 'main A\n')
+    gitIn(baseTree, 'add', 'conflict.txt')
+    gitIn(baseTree, 'commit', '-m', 'base conflict')
+    const baseHead = gitIn(baseTree, 'rev-parse', 'HEAD')
+    expect(
+      await runManagedBaseUpdate({
+        workspace,
+        change: 'auth',
+        branch: 'work',
+        base: 'main',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false, conflict: { baseHead, branchHead: reviewedHead } })
+    let conflicted = false
+    try {
+      gitIn(workspace, 'merge', '--no-ff', '--no-edit', 'main')
+    } catch {
+      conflicted = true
+    }
+    expect(conflicted).toBe(true)
+    await write(workspace, 'conflict.txt', 'branch\n')
+    gitIn(workspace, 'add', 'conflict.txt')
+    gitIn(workspace, 'commit', '-m', 'resolve conflict')
+    const resolvedHead = gitIn(workspace, 'rev-parse', 'HEAD')
+    expect(gitIn(workspace, 'rev-parse', `${resolvedHead}^{tree}`)).toBe(
+      gitIn(workspace, 'rev-parse', `${reviewedHead}^{tree}`),
+    )
+    // A fresh host life with both plugins in the throwaway DSH_HOME.
+    await write(
+      workspace,
+      '.dsh/workflows/involvement/session-1.json',
+      JSON.stringify({ changes: ['auth'], at: Date.now() }),
+    )
+    const reviewer = scriptedReviewer()
+    const host = fakeHost(workspace, reviewer)
+    apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+    const { apply: applyBacklog } = await import('../../plugin-backlog/src/host/index.ts')
+    Object.assign(host.ctx, {
+      credentials: { readRecord: () => Promise.resolve(undefined) },
+      skills: { registerProvider: () => {}, list: async () => [] },
+      tools: {
+        get: () => undefined,
+        register: (definition: unknown) => {
+          host.toolDefinitions.push(definition as Record<string, unknown>)
+          return () => {}
+        },
+      },
+    })
+    applyBacklog(host.ctx as never)
+    expect(host.toolDefinitions.some((tool) => tool.name === 'backlog_implementation')).toBe(true)
+    // Restart preserves review-required, and the old PASS cannot authorize merge.
+    expect(await readMergeState(workspace, 'auth')).toMatchObject({
+      ok: true,
+      state: { state: 'review-required', conflictAt: { baseHead, branchHead: reviewedHead } },
+    })
+    expect(
+      await authorizeMerge({
+        workspace,
+        change: 'auth',
+        branch: 'work',
+        base: 'main',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false })
+    const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
+      | {
+          execute: (
+            args: Record<string, unknown>,
+            context: { agent: unknown; signal: AbortSignal },
+          ) => Promise<unknown>
+        }
+      | undefined
+    if (tool === undefined) throw new Error('the workflows tool was not registered')
+    await tool.execute(
+      { action: 'start', definitionId: 'integration-review', change: 'auth' },
+      { agent: host.agent, signal: new AbortController().signal },
+    )
+    await waitFor(() => reviewer.activations.length >= 1, 60_000)
+    // Until the fresh verdict is published the obligation still refuses merge.
+    expect(
+      await authorizeMerge({
+        workspace,
+        change: 'auth',
+        branch: 'work',
+        base: 'main',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false })
+    reviewer.activations[0]?.release()
+    await waitFor(async () => {
+      const text = await readFile(recordPath, 'utf8').catch(() => '')
+      if (text === '') return false
+      const record = JSON.parse(text) as {
+        verdict?: string
+        resolutionRevision?: { head?: string; conflictAt?: { baseHead?: string } }
+      }
+      return (
+        record.verdict === 'PASS' &&
+        record.resolutionRevision?.head === resolvedHead &&
+        record.resolutionRevision.conflictAt?.baseHead === baseHead
+      )
+    }, 60_000)
+    const fresh = JSON.parse(await readFile(recordPath, 'utf8')) as Record<string, unknown>
+    expect(fresh).toMatchObject({
+      verdict: 'PASS',
+      reviewedHead: resolvedHead,
+      digest: fullDigest,
+      scopeDigest,
+      resolutionRevision: {
+        head: resolvedHead,
+        conflictAt: { baseHead, branchHead: reviewedHead },
+      },
+    })
+    expect(
+      await authorizeMerge({
+        workspace,
+        change: 'auth',
+        branch: 'work',
+        base: 'main',
+        runGit: defaultGit,
+      }),
+    ).toEqual({ ok: true })
+    expect(await readMergeState(workspace, 'auth')).toMatchObject({
+      ok: true,
+      state: { state: 'ready' },
+    })
+  }, 120_000)
 })

@@ -19,9 +19,10 @@ import { listEditorDefinitions, readEditorDefinitionDocument, registerEditorRout
 import { activeChangeNames, activeChangeNamesResult, archivedChangeNames, codeChangedThisTurn, evaluateOwnedLaneGate, evaluateOwnedProgressGate, goalCompletionRefusal, laneFingerprint, PLAN_LANE_ID, pruneLaneDecisions, reviewRunSteer, reviewUnitSummary, reviewUnits, reviewUnitText, sectionCommandFits, sectionUnitIdentity, startTagsOf, taskTicksOf, } from './engine-gates.js';
 import { evaluateEvent } from './evaluate.js';
 import { commandMatches, ignoredWrite, lastCodeWriteAt, readWorkspaceFile, sameCheckDirectory, verifyEvidence, workspaceFilePresence, } from './evidence.js';
-import { ASSESSMENT_INTERVAL_LIMITS, CONTINUOUS_EXECUTION_DEFAULTS, } from './execution/contracts.js';
+import { ASSESSMENT_INTERVAL_LIMITS, CONTINUOUS_EXECUTION_DEFAULTS, HOST_EXECUTION_QUALIFICATION, resolveSessionReviewConfig, SESSION_REVIEW_DEFAULTS, SESSION_REVIEW_INTERVAL_LIMITS, } from './execution/contracts.js';
 import { checkpointIdFor } from './execution/dispatch.js';
 import { createContinuousExecutionManager } from './execution/manager.js';
+import { routeManagedFindings, submitManagedReviewStarts, verifyChangeLeadExitReadiness, } from './execution/reviews.js';
 import { ExecutionMetrics } from './execution/metrics.js';
 import { resolveContinuousExecutionSettings } from './execution/scope.js';
 import { adaptUserQuestions, OwnedCalls, requestMainStep, } from './executors.js';
@@ -36,29 +37,34 @@ import { evidenceContextPayload } from './handlers/worker-payload.js';
 import { WorkflowHealth } from './health.js';
 import { HostAuth } from './host-auth.js';
 import { advanceIntake } from './intake.js';
+import { integrationConformanceStatus, integrationFreshReviewRemedy, } from './integration-conformance.js';
+import { integrationConformanceRecordError } from './spec-conformance.js';
 import { evaluateIntegrationReadiness, integrationLiveFallbackRefusal, settledTaskUnitKey, } from './integration-readiness.js';
 import { involvementSnapshot, mergeInvolvement, readInvolvement, readInvolvementResult, } from './involvement.js';
 import { Journal, MAX_RECORD_BYTES, workflowsDirectory, } from './journal.js';
-import { readLaneHandoff, recordLaneDelivery, recordLaneDispatch } from './lane-handoff.js';
-import { LaneRootStoreError, laneRootOfChild, laneRootReservationOfChild, laneRootStoreRoot, linkedWorktreeRoot, markLaneRootLive, releaseLaneRoot, releaseLaneRootByChild, reserveLaneRoot, reserveLaneRootWhenFree, } from './lane-roots.js';
-import { authorizeMerge, commitConflictObligation, conflictObligationStatus, mergeStatePath, mergeStateStatusOf, prepareConflictObligation, readMergeState, runManagedBaseUpdate, verifyCleanIntegrationCoverage, verifyIntegrationCoverage, } from './merge-authorization.js';
+import { readLaneHandoffWithReservations, recordLaneDelivery, recordLaneDispatch, recordProvisionalLaneDispatch, rollbackProvisionalLaneDispatch, } from './lane-handoff.js';
+import { bindLaneRootLaunchCall, LaneRootStoreError, laneRootOfChild, laneRootReservationOfChild, laneRootReservations, laneRootStoreRoot, linkedWorktreeRoot, markLaneRootLive, releaseLaneRoot, releaseLaneRootByChild, reserveLaneRoot, reserveLaneRootWhenFree, } from './lane-roots.js';
+import { authorizeMerge, commitConflictObligation, conflictObligationStatus, mergeStatePath, mergeStateStatusOf, prepareConflictObligation, reconcileConflictObligation, readMergeState, runManagedBaseUpdate, verifyCleanIntegrationCoverage, verifyIntegrationCoverage, verifyScopedIntegrationCurrent, writeMergeState, } from './merge-authorization.js';
 import { WorkflowMutationQueue, } from './mutation-receipts.js';
 import { writeProgressNote } from './notes.js';
 import { bindingAcceptsProvider, checkpointGateIssue, checkpointRecordDigest, parityLoadIssues, portableTaskReview, readCheckpointRecord, readParityReport, readPortableApproval, resolveVerifySettings, retiredGateIssue, reviewerBinding, shippedFallbackForRefusedOverrides, shippedParityReportPath, taskReviewCompletion, withVerifySettings, } from './parity.js';
 import { listenerAfterPhase, listenerBeforePhase, PhaseTrace } from './phases.js';
+import { readLocalReviewRecords } from './projection.js';
 import { registerActiveRunsContext, renderActiveRunsContext } from './prompt.js';
+import { readPendingPublications } from './publication-journal.js';
 import { issueCompletionReceipt, listReceipts } from './receipts.js';
 import { definitionsRegistry } from './registry.js';
 import { cancelRun, INTERRUPTED_REASON, pendingStep, recoverRuns, resumableStep, resumeRun, } from './resume.js';
 import { forgetRetiredRoot, rememberRetiredRoot, retiredRootOf, retiredRootOfChild, } from './retired-roots.js';
 import { HostReviewPreparation, invalidateHostReviewPreparation, registerHostPreparationInvalidator, } from './review/host-preparation.js';
-import { concentratedClassSuffix, concentratedClassText, concentratedFindingClasses, consumeReviewRequest, currentReviewUnitDigests, DEFAULT_REVIEW_QUEUE, DEFAULT_REVIEW_TIMEOUT_MS, InputMutationError, isTerminalReviewError, localReviewRecordPath, ProviderStartError, passContractOf, preparedReviewDigest, provisionalReviewSteps, REVIEW_QUEUE_LIMITS, REVIEW_TIMEOUT_LIMITS, readSettledReviewRound, recordReviewFailure, resolveReviewer, resolveReviewers, resolveReviewQueue, resolveReviewTimeoutSource, reviewDigest, reviewFreshRoundCommand, reviewPhase, reviewUnitDigests, reviewUnitKey, sectionReviewDigest, settleDuplicateReviewAttempt, settleStoredReviewRound, TASK_ID_PATTERN, } from './review.js';
+import { concentratedClassSuffix, concentratedClassText, concentratedFindingClasses, consumeReviewRequest, currentReviewUnitDigests, DEFAULT_REVIEW_QUEUE, DEFAULT_REVIEW_TIMEOUT_MS, InputMutationError, isTerminalReviewRecord, localReviewRecordPath, ProviderStartError, passContractOf, policyRefusalFor, policyRefusalGuidance, preparedReviewDigest, provisionalReviewSteps, REVIEW_QUEUE_LIMITS, REVIEW_TIMEOUT_LIMITS, readSettledReviewRound, recordReviewFailure, resolveReviewer, resolveReviewers, resolveReviewQueue, resolveReviewTimeoutSource, reviewDigest, reviewDisposition, reviewPhase, reviewUnitDigests, reviewUnitKey, sectionReviewDigest, settleDuplicateReviewAttempt, settleStoredReviewRound, TASK_ID_PATTERN, } from './review.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
 import { resolveReviewDisplay, startReviewDisplay } from './review-notice.js';
+import { createPolicyRecoveryStore, isCyberPolicyRecord, policyRecordFingerprint, policyRecoveryBindingKey, policyReviewerFingerprint, } from './review-policy.js';
 import { publishedReviewRunId, publishedReviewState, readUnitReviewRecord, recordedReviewIdentity, resumeCandidateFor, resumeCandidateMatches, reviewKeyOfContext, supersedeInterruptedReviews, } from './review-restart.js';
 import { ReviewScheduler, } from './review-scheduler.js';
 import { changedInputPaths, createReviewSnapshot, discardReviewSnapshot, invalidatePreparedReviewInputs, mergeReviewThread, readReviewThreadSequenceStrict, reviewInputTree, SNAPSHOT_DIR, scopedReviewTree, signatureHash, } from './review-snapshot.js';
-import { createSettledReviewCache, discardSettledReview, enrichLiveReviewDiagnostics, enrichSettledReviewDiagnostics, integrationReviewEvidence, MAX_RETAINED_REVIEWS, mergeSettledReviews, reconcileDueReviews, retainDueReview, retainSettledReview, reviewStartCommand, assignmentReviewStatus as reviewStatusAssignmentStatus, live as reviewStatusLive, sectionVerdicts as reviewStatusSectionVerdicts, settled as reviewStatusSettled, summaries as reviewStatusSummaries, settledFromRecords, settledReviewCovers, uncoveredDueReviews, } from './review-status.js';
+import { createSettledReviewCache, discardSettledReview, enrichLiveReviewDiagnostics, enrichSettledReviewDiagnostics, integrationReviewEvidence, MAX_RETAINED_REVIEWS, mergeSettledReviews, reconcileDueReviews, retainDueReview, retainSettledReview, reviewStartCommand, assignmentReviewStatus as reviewStatusAssignmentStatus, live as reviewStatusLive, sectionVerdicts as reviewStatusSectionVerdicts, settled as reviewStatusSettled, summaries as reviewStatusSummaries, settledFromRecords, settledReviewsForChange, settledReviewCovers, uncoveredDueReviews, } from './review-status.js';
 import { addViolation, clearReviewOutcomePhases, completeNotApplicable, createRun, DEFAULT_MAX_RUNS, incrementTurnBlocks, interruptEndedRun, isOpenRun, listAuthenticatedRuns, listAuthenticatedRunsReporting, liveSlotCount, MAX_CONTEXT_BYTES, mergeReviewPhases, pruneRuns, readAuthenticatedRun, readRunStoreProof, resetReviewActivation, resetReviewAttemptPhases, reviewContextWithinBound, runFailure, runStoreRevision, runsDirectoryProbe, sameWorkspace, setRunStatus, settleStep, stampReviewPhase, storedRuns, workspaceStoreKey, writeRun, writeRunSync, } from './runs.js';
 import { ObservedOwnerIntakeRetry, OwnershipTrackingOwnerIntakeFileStorage, ownerIntakeReadOnlyDecision, readOwnerIntakeStateReadOnly, readOwnerIntakeStateReadOnlySync, } from './runtime/integration-owner-intake.js';
 import { ProtectedActionCoordinator, } from './runtime/integration-protected.js';
@@ -70,7 +76,7 @@ import { ProjectionStore } from './runtime/projections.js';
 import { HandlerLatencyRecorder, measuredCallback } from './runtime/spans.js';
 import { RuntimeWorkerError } from './runtime/worker-runtime.js';
 import { hostSubagentRunner as buildSubagentRunner, capturedAssignmentIdForChild, isContinuableProvider, } from './subagent-adapter.js';
-import { checkedTaskIds, findTaskOf, isTaskChecked, numberedTasks, resolveTaskSection, reviewedUnitCurrent, reviewOwnedPaths, sectionCoverage, sectionRecordId, sectionSelector, taskLanes, taskOf, taskSections, } from './tasks.js';
+import { checkedTaskIds, findTaskOf, isTaskChecked, numberedTasks, resolveTaskSection, reviewedUnitCurrent, reviewOwnedPaths, sectionCoverage, sectionRecordId, sectionSelectable, sectionSelector, taskLanes, taskOf, taskSections, } from './tasks.js';
 import { executeWorkflowsTool, } from './tools.js';
 import { askResultOutcome, checkpointRequired, classifyIntent, evaluateDefinitions, evaluateDefinitionTrigger, evaluateIntentDefinition, forgetSettledTriggerKey, intentDedupeKey, obligationDedupeKey, triggerCapture, triggerEventMatches, } from './triggers.js';
 import { attributedChangeNames, shellWritePaths } from './write-attribution.js';
@@ -408,6 +414,13 @@ function describe(value) {
     }
 }
 const WORKER_TOOL_NAMES = new Set(['subagent', 'subagent_fork', 'spawn_teammate', 'workflow']);
+const MANAGED_OPAQUE_WRITE_CHANNELS = new Set([
+    'shell',
+    'pwsh',
+    'bash',
+    'terminal_send',
+    'run_code',
+]);
 /** Characters a tool name may keep in a journal summary. */
 const SAFE_NAME = /[^A-Za-z0-9._-]+/gu;
 /** Collapse `.` and `segment/../` runs so a dot path cannot hide the archive token. */
@@ -923,31 +936,39 @@ export function startingReviewUnitIdOf(entries, workspace, definition, step, cha
     }
     return undefined;
 }
-/** The refusal of a whole-scope unit settled on a non-PASS verdict: verdict, digest, record, remedies. */
+/** The diagnostic of a whole-scope unit settled on a non-PASS verdict: verdict, digest, record, next action. */
 function settledWholeScopeText(definition, change, settled) {
-    const freshRound = `start a fresh round with workflows(action: "start", definitionId: "${definition.id}", change: "${change}")`;
-    const remedy = settled.verdict === 'FINDINGS'
-        ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or ${freshRound}`
-        : `fix the findings so the reviewed digest moves, or ${freshRound}`;
+    void change;
+    const policy = isCyberPolicyRecord(settled.record);
+    const remedy = `the provider refused this review under its cybersecurity policy; repeating the unchanged request is suspended; a revised eligible review or deliberate operator-confirmed recovery (run /workflows retry-policy <runId> for the refused run ${settled.record.runId ?? '<runId>'}) after the external issue is resolved can start a new round`;
     if (settled.verdict === 'FINDINGS') {
-        return `the ${definition.id} review is settled on FINDINGS (${String(settled.record.findings.length)} P0/P1) at digest ${settled.digest} (record ${settled.recordPath})${concentratedClassSuffix(settled.record.findings)}; ${remedy}`;
+        return `the ${definition.id} review is settled on FINDINGS (${String(settled.record.findings.length)} P0/P1) at digest ${settled.digest} (record ${settled.recordPath})${concentratedClassSuffix(settled.record.findings)}; ${FINDINGS_REPAIR_GUIDANCE}`;
     }
     if (settled.verdict === 'ERROR') {
         const failureClass = settled.record.failureClass;
+        if (policy) {
+            return `the ${definition.id} review is settled on ERROR${failureClass === undefined ? '' : ` (${failureClass})`} under CYBER_POLICY at digest ${settled.digest} (record ${settled.recordPath}); ${policyRefusalGuidance(settled.record, settled.recordPath)}; ${remedy}`;
+        }
         const detail = settled.record.error === undefined ? '' : `: ${settled.record.error.slice(0, 160)}`;
-        return `the ${definition.id} review is settled on ERROR${failureClass === undefined ? '' : ` (${failureClass})`} at digest ${settled.digest} (record ${settled.recordPath})${detail}${concentratedClassSuffix(settled.record.findings)}; ${remedy}`;
+        return `the ${definition.id} review is settled on ERROR${failureClass === undefined ? '' : ` (${failureClass})`} at digest ${settled.digest} (record ${settled.recordPath})${detail}${concentratedClassSuffix(settled.record.findings)}; an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception`;
     }
     return `the ${definition.id} review is settled on PASS at digest ${settled.digest} (record ${settled.recordPath})`;
 }
 /** The `run-suppressed` detail of a settled whole-scope review trigger. */
 function settledWholeScopeSuppression(definition, change, settled) {
+    void change;
     // `digest: <hash>` keeps the journal's credential-shape scanner from reading
     // the verdict line as an HTTP Digest credential and redacting the whole row;
     // "digest <word>" would match it, so the remedy does not repeat that shape.
-    const remedy = settled.verdict === 'FINDINGS'
-        ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit`
-        : 'fix the findings and re-review';
-    return `the ${definition.id} review is settled on ${settled.verdict} (digest: ${settled.digest}, record: ${settled.recordPath}); ${remedy}, or start a fresh round with workflows(action: "start", definitionId: "${definition.id}", change: "${change}")`;
+    const remedy = isCyberPolicyRecord(settled.record)
+        ? 'the provider refused this review under its cybersecurity policy; repeating the unchanged request is suspended; a revised eligible review or deliberate operator-confirmed recovery (/workflows retry-policy <runId>) can start a new round'
+        : settled.verdict === 'FINDINGS'
+            ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit`
+            : 'an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception';
+    if (isCyberPolicyRecord(settled.record)) {
+        return `the ${definition.id} review is settled on ${settled.verdict} (digest: ${settled.digest}, record: ${settled.recordPath}); ${policyRefusalGuidance(settled.record, settled.recordPath)}; ${remedy}`;
+    }
+    return `the ${definition.id} review is settled on ${settled.verdict} (digest: ${settled.digest}, record: ${settled.recordPath}); ${remedy}`;
 }
 /**
  * The stored verdict of one whole-scope unit at its live prepared digest:
@@ -1306,7 +1327,7 @@ function taskUnitSettlementOf(workspace, definition, step, signal) {
         const coveredKey = unit.covered.map((task) => task.id).join('\u0000');
         return await cachedReviewFact(workspace, `task-unit-settled:${workspace}:${definition.id}:${step.id}:${change}:${recordId}:${coveredKey}`, async () => {
             throwIfAbortedSignal(signal);
-            const settled = await readSettledReviewRound({
+            let settled = await readSettledReviewRound({
                 workspace,
                 definition,
                 step,
@@ -1315,8 +1336,47 @@ function taskUnitSettlementOf(workspace, definition, step, signal) {
                 ...(unit.section === undefined ? {} : { covered: unit.covered.map((task) => task.id) }),
             });
             throwIfAbortedSignal(signal);
+            // A single-task section upgraded from a task-scoped record keeps that
+            // record authoritative at its original binding until a section verdict
+            // replaces it, so the close still sees a current FINDINGS or terminal ERROR.
+            let legacyTaskId;
+            if (settled === undefined && unit.section !== undefined && unit.covered.length === 1) {
+                const only = unit.covered[0];
+                if (only !== undefined) {
+                    const candidate = await readSettledReviewRound({
+                        workspace,
+                        definition,
+                        step,
+                        change,
+                        recordId: only.id,
+                    }).catch(() => undefined);
+                    if (candidate !== undefined && candidate.verdict !== 'PASS') {
+                        settled = candidate;
+                        legacyTaskId = only.id;
+                    }
+                }
+            }
             if (settled === undefined || settled.verdict === 'PASS')
                 return undefined;
+            if (isCyberPolicyRecord(settled.record)) {
+                const refusal = await policyRefusalFor({
+                    workspace,
+                    definition,
+                    step,
+                    change,
+                    recordId,
+                    ...(unit.section === undefined ? {} : { covered: unit.covered.map((task) => task.id) }),
+                }).catch(() => undefined);
+                if (refusal?.comparison === 'changed')
+                    return undefined;
+                return {
+                    verdict: 'ERROR',
+                    digest: settled.digest,
+                    recordPath: settled.recordPath,
+                    failureClass: 'permission',
+                    policyRefusal: true,
+                };
+            }
             const inputs = await currentInputsOf(change);
             throwIfAbortedSignal(signal);
             if (inputs === undefined)
@@ -1325,7 +1385,7 @@ function taskUnitSettlementOf(workspace, definition, step, signal) {
             try {
                 const sectionKey = unit.section?.key;
                 section =
-                    sectionKey === undefined
+                    sectionKey === undefined || legacyTaskId !== undefined
                         ? undefined
                         : resolveSectionReview(inputs.plan, {
                             key: sectionKey,
@@ -1338,9 +1398,11 @@ function taskUnitSettlementOf(workspace, definition, step, signal) {
             }
             const recordScope = typeof settled.record.scopeDigest === 'string' ? settled.record.scopeDigest : undefined;
             if (recordScope !== undefined) {
-                const owned = reviewOwnedPaths(inputs.plan, unit.section === undefined
-                    ? { taskId: unit.missing[0]?.id }
-                    : { sectionKey: unit.section.key });
+                const owned = reviewOwnedPaths(inputs.plan, legacyTaskId !== undefined
+                    ? { taskId: legacyTaskId }
+                    : unit.section === undefined
+                        ? { taskId: unit.missing[0]?.id }
+                        : { sectionKey: unit.section.key });
                 const scopeTree = await cachedScopedTree(change, owned);
                 throwIfAbortedSignal(signal);
                 const scopeDigest = scopeTree === undefined
@@ -1374,6 +1436,7 @@ function taskUnitSettlementOf(workspace, definition, step, signal) {
                 verdict: settled.verdict,
                 digest: settled.digest,
                 recordPath: settled.recordPath,
+                findings: settled.record.findings.length,
                 ...(settled.record.failureClass === undefined
                     ? {}
                     : { failureClass: settled.record.failureClass }),
@@ -1430,13 +1493,21 @@ async function reviewCloseStatus(workspace, change, definition, step, run, openR
             if (verdict !== undefined && verdict !== 'PASS') {
                 if (siblingLiveRunId !== undefined)
                     return successorLive();
-                // A settled round surfaces with its verdict, digest, record, and the two
-                // remedies instead of promising a restart the settlement will not start.
+                // A settled round surfaces with its verdict, digest, record, and the next
+                // action instead of promising an ordinary restart the settlement will not start.
                 // A current PASS at the unit's path settles it even when this run's
                 // recorded evidence named another record.
                 const settled = await settledWholeScopeOf(workspace, definition, step, change, timeoutMs, signal);
                 if (settled?.verdict === 'PASS')
                     return undefined;
+                if (settled !== undefined && reviewDisposition({ settled }) === 'needs_repair') {
+                    return {
+                        uncovered: [],
+                        live: [],
+                        needsRepair: [settledWholeScopeText(definition, change, settled)],
+                        ...(dispatchFailure === undefined ? {} : { failure: dispatchFailure }),
+                    };
+                }
                 return {
                     uncovered: [
                         settled === undefined
@@ -1455,6 +1526,14 @@ async function reviewCloseStatus(workspace, change, definition, step, run, openR
             if (settled !== undefined && settled.verdict !== 'PASS') {
                 if (siblingLiveRunId !== undefined)
                     return successorLive();
+                if (settled.verdict === 'FINDINGS') {
+                    return {
+                        uncovered: [],
+                        live: [],
+                        needsRepair: [settledWholeScopeText(definition, change, settled)],
+                        ...(dispatchFailure === undefined ? {} : { failure: dispatchFailure }),
+                    };
+                }
                 return {
                     uncovered: [settledWholeScopeText(definition, change, settled)],
                     live: [],
@@ -1467,6 +1546,14 @@ async function reviewCloseStatus(workspace, change, definition, step, run, openR
                 return successorLive();
             const settled = await settledWholeScopeOf(workspace, definition, step, change, timeoutMs, signal);
             if (settled !== undefined && settled.verdict !== 'PASS') {
+                if (settled.verdict === 'FINDINGS') {
+                    return {
+                        uncovered: [],
+                        live: [],
+                        needsRepair: [settledWholeScopeText(definition, change, settled)],
+                        ...(dispatchFailure === undefined ? {} : { failure: dispatchFailure }),
+                    };
+                }
                 return {
                     uncovered: [settledWholeScopeText(definition, change, settled)],
                     live: [],
@@ -1530,6 +1617,7 @@ async function reviewCloseStatus(workspace, change, definition, step, run, openR
     const rule = reviewerBinding(workspace)?.taskRule;
     const live = [];
     const uncovered = [];
+    const needsRepair = [];
     for (const unit of units) {
         // A section whose advertised command would exceed the explicit-start bound
         // expands into per-task units, each carrying its own settlement, so the
@@ -1550,7 +1638,26 @@ async function reviewCloseStatus(workspace, change, definition, step, run, openR
                         live.push(entry.id);
                 continue;
             }
-            uncovered.push(reviewUnitText(change, entryUnit, { ...(rule === undefined ? {} : { rule }), openRuns }));
+            const text = reviewUnitText(change, entryUnit, {
+                ...(rule === undefined ? {} : { rule }),
+                openRuns,
+            });
+            const disposition = entryUnit.settled === undefined
+                ? 'due'
+                : reviewDisposition({
+                    settled: {
+                        verdict: entryUnit.settled.verdict,
+                        record: {
+                            ...(entryUnit.settled.failureClass === undefined
+                                ? {}
+                                : { failureClass: entryUnit.settled.failureClass }),
+                        },
+                    },
+                });
+            if (disposition === 'needs_repair')
+                needsRepair.push(text);
+            else
+                uncovered.push(text);
         }
     }
     // A failed attempt leaves the unit due; its class and attempt count stay
@@ -1560,8 +1667,18 @@ async function reviewCloseStatus(workspace, change, definition, step, run, openR
     const failure = failed?.state === 'failed' && failed.reason !== undefined
         ? `The last review attempt on run "${run.id}" failed: ${failed.reason.slice(0, 300)}`
         : undefined;
-    const causes = [failure, dispatchFailure].filter((text) => text !== undefined);
-    return { uncovered, live, ...(causes.length === 0 ? {} : { failure: causes.join(' ') }) };
+    // A repair handoff stays allowed after a failed exceptional attempt: its
+    // retained diagnostic is informational and never recreates a due obligation.
+    const handoff = needsRepair.length > 0 && uncovered.length === 0 && live.length === 0;
+    const diagnostic = handoff ? failure : undefined;
+    const causes = [handoff ? undefined : failure, dispatchFailure].filter((text) => text !== undefined);
+    return {
+        uncovered,
+        live,
+        ...(needsRepair.length === 0 ? {} : { needsRepair }),
+        ...(diagnostic === undefined ? {} : { diagnostic }),
+        ...(causes.length === 0 ? {} : { failure: causes.join(' ') }),
+    };
 }
 /** Whether a definition is a review gate; those starts are exempt from `maxRuns`. */
 function isReviewDefinition(definition) {
@@ -1662,6 +1779,13 @@ function continuousExecutionIssue(raw) {
     const resolved = resolveContinuousExecutionSettings(raw.continuousExecution);
     return resolved.ok ? undefined : { message: resolved.issue.message, field: resolved.issue.field };
 }
+/** Reject an invalid sessionReview block with its full field name. */
+function sessionReviewIssue(raw) {
+    if (!isRecord(raw) || !Object.hasOwn(raw, 'sessionReview'))
+        return undefined;
+    const resolved = resolveSessionReviewConfig(raw.sessionReview);
+    return resolved.ok ? undefined : { message: resolved.issue.message, field: resolved.issue.field };
+}
 /** A schema integer bounded by the range the consumer enforces. */
 function boundedInteger(bounds) {
     return z.number().min(bounds[0]).max(bounds[1]).step(1);
@@ -1713,6 +1837,13 @@ const configSchema = z.object({
             ASSESSMENT_INTERVAL_LIMITS.max,
         ]).default(CONTINUOUS_EXECUTION_DEFAULTS.assessmentIntervalSeconds),
     }),
+    sessionReview: z.object({
+        enabled: z.boolean().default(SESSION_REVIEW_DEFAULTS.enabled),
+        activeIntervalMinutes: boundedInteger([
+            SESSION_REVIEW_INTERVAL_LIMITS.min,
+            SESSION_REVIEW_INTERVAL_LIMITS.max,
+        ]).default(SESSION_REVIEW_DEFAULTS.activeIntervalMinutes),
+    }),
 });
 /**
  * Cordis's schema hook. The review budget and timeout are volatile, so an
@@ -1731,6 +1862,9 @@ export const Config = new Proxy(configSchema, {
         const continuous = continuousExecutionIssue(args[0]);
         if (continuous !== undefined)
             throw new Error(continuous.message);
+        const sessionReview = sessionReviewIssue(args[0]);
+        if (sessionReview !== undefined)
+            throw new Error(sessionReview.message);
         return Reflect.apply(target, thisArg, args);
     },
     get(target, key, receiver) {
@@ -1746,6 +1880,12 @@ export const Config = new Proxy(configSchema, {
                     if (continuous !== undefined) {
                         return {
                             issues: [{ message: continuous.message, path: continuous.field.split('.') }],
+                        };
+                    }
+                    const sessionReview = sessionReviewIssue(value);
+                    if (sessionReview !== undefined) {
+                        return {
+                            issues: [{ message: sessionReview.message, path: sessionReview.field.split('.') }],
                         };
                     }
                     return configSchema['~standard'].validate(value);
@@ -1780,10 +1920,14 @@ export function apply(ctx, config = {}, observers) {
         typeof config.zeroLatencyPreparedHandlers !== 'boolean') {
         throw new Error('workflows zeroLatencyPreparedHandlers must be a boolean');
     }
-    const resolvedContinuousExecution = resolveContinuousExecutionSettings(config.continuousExecution);
+    const resolvedContinuousExecution = resolveContinuousExecutionSettings(config.continuousExecution, observers?.executionQualification ?? HOST_EXECUTION_QUALIFICATION);
     if (!resolvedContinuousExecution.ok)
         throw new Error(resolvedContinuousExecution.issue.message);
     const continuousExecutionConfig = resolvedContinuousExecution.config;
+    const resolvedSessionReview = resolveSessionReviewConfig(config.sessionReview);
+    if (!resolvedSessionReview.ok)
+        throw new Error(resolvedSessionReview.issue.message);
+    const sessionReviewConfig = resolvedSessionReview.config;
     const engineAllowIntent = config.allowIntent === true;
     const maxRuns = config.maxRuns ?? DEFAULT_MAX_RUNS;
     const checkpointApplicability = resolveCheckpointApplicability(config.checkpointApplicability);
@@ -2072,9 +2216,62 @@ export function apply(ctx, config = {}, observers) {
                 const markdown = await readFile(join(workspace, 'openspec', 'changes', change, 'tasks.md'), 'utf8');
                 const tasks = numberedTasks(markdown).map((task) => ({ id: task.id, text: task.text }));
                 const owned = reviewOwnedPaths(markdown);
+                let dependencies;
+                let dependenciesBlocked;
+                try {
+                    const text = await readFile(join(workspace, 'openspec', 'changes', change, 'dependencies.json'), 'utf8');
+                    const raw = JSON.parse(text);
+                    if (Array.isArray(raw)) {
+                        dependencies = [];
+                        for (const entry of raw) {
+                            if (typeof entry !== 'object' || entry === null) {
+                                dependenciesBlocked = `dependencies.json for "${change}" contains an invalid declaration`;
+                                dependencies = undefined;
+                                break;
+                            }
+                            const record = entry;
+                            const predecessor = typeof record.predecessor === 'string' ? record.predecessor : '';
+                            const kind = record.kind;
+                            if (predecessor === '' ||
+                                (kind !== 'contract' && kind !== 'implementation' && kind !== 'completion')) {
+                                dependenciesBlocked = `dependencies.json for "${change}" contains an invalid declaration`;
+                                dependencies = undefined;
+                                break;
+                            }
+                            const id = typeof record.id === 'string' && record.id.trim() !== ''
+                                ? record.id.trim()
+                                : `${change}->${predecessor}:${kind}`;
+                            const prerequisite = typeof record.prerequisite === 'string' && record.prerequisite.trim() !== ''
+                                ? record.prerequisite.trim()
+                                : `${kind} input`;
+                            dependencies.push({
+                                id,
+                                change,
+                                predecessor,
+                                kind,
+                                prerequisite,
+                                ...(typeof record.requiredRevision === 'string'
+                                    ? { requiredRevision: record.requiredRevision }
+                                    : {}),
+                            });
+                        }
+                    }
+                    else {
+                        dependenciesBlocked = `dependencies.json for "${change}" is not an array`;
+                        dependencies = undefined;
+                    }
+                }
+                catch (error) {
+                    dependencies = undefined;
+                    if (error.code !== 'ENOENT') {
+                        dependenciesBlocked = `dependencies.json for "${change}" is unreadable or invalid and its prerequisites cannot be verified`;
+                    }
+                }
                 return {
                     tasks,
                     paths: owned.length > 0 ? [...owned] : [`openspec/changes/${change}/`],
+                    ...(dependencies === undefined ? {} : { dependencies }),
+                    ...(dependenciesBlocked === undefined ? {} : { dependenciesBlocked }),
                 };
             }
             catch {
@@ -2097,10 +2294,32 @@ export function apply(ctx, config = {}, observers) {
     const executionRuntimeAdapter = {
         runtime: () => optionalService('subagents'),
         agent: (sessionId) => ctx.get('agents')?.get(sessionId),
+        deliverSessionReview: (input) => {
+            const agent = ctx.get('agents')?.get(input.sessionId);
+            if (agent === undefined) {
+                return { delivered: false, reason: 'the owning session is not active' };
+            }
+            if (agent.status !== 'running') {
+                return {
+                    delivered: false,
+                    reason: 'the owning session is not running; no steer was queued to wake it',
+                };
+            }
+            const message = {
+                id: randomUUID(),
+                role: 'user',
+                content: [{ type: 'text', text: input.text }],
+                source: { kind: 'workflows-session-review', reviewId: input.reviewId },
+            };
+            agent.steer(message);
+            return { delivered: true, messageId: message.id };
+        },
     };
     let leadContinuationAllowed;
     const executionService = createContinuousExecutionManager({
         config: continuousExecutionConfig,
+        sessionReview: sessionReviewConfig,
+        reviewers,
         resolver: executionScopeResolver,
         auth: () => HostAuth.load().catch(() => undefined),
         runtime: executionRuntimeAdapter,
@@ -2109,7 +2328,48 @@ export function apply(ctx, config = {}, observers) {
         continuationAllowed: (workspace, rootSessionId) => leadContinuationAllowed === undefined
             ? true
             : leadContinuationAllowed(workspace, rootSessionId),
+        goalController: (sessionId) => {
+            try {
+                const controller = optionalService('goalController');
+                const status = controller?.status?.(sessionId);
+                if (status?.state === undefined || status.state === 'absent') {
+                    return undefined;
+                }
+                if (status.state === 'COMPLETED' || status.state === 'PAUSED')
+                    return { suppress: true };
+                return controller?.notify === undefined
+                    ? undefined
+                    : { notify: controller.notify.bind(controller) };
+            }
+            catch {
+                return undefined;
+            }
+        },
     });
+    const activeChangeLeadAssignmentFor = async (workspace, change) => {
+        const state = await executionService.snapshotState(workspace).catch(() => undefined);
+        if (state === undefined)
+            return undefined;
+        const assignment = Object.values(state.changeLeads ?? {}).find((entry) => entry.change === change);
+        return assignment !== undefined && assignment.state === 'active' ? assignment : undefined;
+    };
+    const managedExitReadinessRefusal = async (workspace, change) => {
+        const assignment = await activeChangeLeadAssignmentFor(workspace, change);
+        if (assignment === undefined)
+            return undefined;
+        const readiness = await verifyChangeLeadExitReadiness({
+            workspace: assignment.canonicalWorkspace,
+            change,
+            changeLead: { assignment, generation: assignment.generation, authoritative: true },
+        }).catch((error) => ({
+            ok: false,
+            code: 'UNVERIFIABLE',
+            reason: error instanceof Error ? error.message : String(error),
+        }));
+        if (readiness.ok)
+            return undefined;
+        return `Change Lead exit readiness refused integration review for "${change}": ${readiness.code}: ${readiness.reason}${'remedy' in readiness && readiness.remedy !== undefined ? `; ${readiness.remedy}` : ''}`;
+    };
     try {
         ctx.provide('workflowsExecution', executionService);
     }
@@ -2119,6 +2379,41 @@ export function apply(ctx, config = {}, observers) {
     ctx.effect(() => () => {
         void executionService.dispose();
     });
+    const executionWriteRefusal = async (exec, workspace, sessionId) => {
+        if (!executionService.enabled)
+            return undefined;
+        const intent = recognizeFileWrite({ name: exec.name, arguments: exec.arguments });
+        if (intent !== undefined) {
+            if (intent.conflict) {
+                return 'workflows: the write call names conflicting path targets; nothing was written';
+            }
+            const paths = [];
+            for (const raw of intent.paths) {
+                const relativePath = workspaceRelativePath(workspace, raw);
+                if (relativePath === undefined || relativePath === '') {
+                    return `workflows: the write target "${raw}" escapes its canonical workspace; nothing was written`;
+                }
+                paths.push(relativePath);
+            }
+            const authorized = await executionService.authorizeSessionWrite(workspace, {
+                sessionId,
+                paths,
+            });
+            return authorized.ok ? undefined : `workflows: ${authorized.reason}; nothing was written`;
+        }
+        const shell = shellWritePaths(workspace, { name: exec.name, arguments: exec.arguments });
+        if (shell.escaped) {
+            return 'workflows: the shell write target escapes its canonical workspace; nothing was written';
+        }
+        if (!MANAGED_OPAQUE_WRITE_CHANNELS.has(exec.name))
+            return undefined;
+        const authorized = await executionService.authorizeSessionWrite(workspace, {
+            sessionId,
+            paths: [],
+            opaqueChannel: exec.name,
+        });
+        return authorized.ok ? undefined : `workflows: ${authorized.reason}; nothing was written`;
+    };
     // Feature plugins contribute their read-only definitions through this host
     // service; no package scan and no profile path list is consulted.
     try {
@@ -2140,6 +2435,13 @@ export function apply(ctx, config = {}, observers) {
                 const workerRefusal = protectedWorkerRefusal('archive');
                 if (workerRefusal !== undefined) {
                     return { ok: false, reason: workerRefusal };
+                }
+                const dependencyRefusal = await executionService.changeCompletionRefusal(workspace, change);
+                if (dependencyRefusal !== undefined) {
+                    return {
+                        ok: false,
+                        reason: `the archive of "${change}" is refused: ${dependencyRefusal}`,
+                    };
                 }
                 const outcome = await protectedActions.runProtected({
                     workspace,
@@ -2181,6 +2483,10 @@ export function apply(ctx, config = {}, observers) {
             integrationPass: async (workspace, change) => (await integrationArchiveRefusal(workspace, change, await definitionsFor(workspace))) ===
                 undefined,
             integrationStatus: async (workspace, change) => {
+                // An uncleared review-required marker is reconciled against the
+                // published integration PASS on every read, so a crash or failed
+                // settlement write recovers without another reviewer round.
+                await reconcileConflictObligation({ workspace, change, runGit: defaultGit });
                 const readiness = await integrationReadinessOf(workspace, change);
                 const merge = await readMergeState(workspace, change).catch(() => undefined);
                 const conversion = mergeStateStatusOf(merge);
@@ -2228,16 +2534,32 @@ export function apply(ctx, config = {}, observers) {
                 const workerRefusal = protectedWorkerRefusal('merge');
                 if (workerRefusal !== undefined)
                     return { ok: false, reason: workerRefusal };
+                const dispatchFailure = laneDispatchFailures.get(laneDispatchKey(input.workspace, input.change));
+                if (dispatchFailure !== undefined) {
+                    return {
+                        ok: false,
+                        reason: `the managed merge is refused: the lane dispatch assignment could not be persisted: ${dispatchFailure.slice(0, 300)}`,
+                    };
+                }
                 const { live, settled } = await reviewFeedFacts(input.workspace);
+                const current = await settledReviewsForChange(input.workspace, input.change, definitionsByWorkspace.get(input.workspace) ?? [], authenticatedRunLookup);
+                if (!current.ok) {
+                    return {
+                        ok: false,
+                        reason: `the managed merge is refused: ${current.reason}`,
+                    };
+                }
                 const newest = new Map();
-                for (const entry of settled) {
+                for (const entry of [...current.entries, ...settled]) {
+                    if (entry.change !== input.change || entry.unit !== 'tasks')
+                        continue;
                     const key = `${entry.change}\u0000${entry.unit}\u0000${settledTaskUnitKey(entry)}`;
                     const prior = newest.get(key);
                     if (prior === undefined || Date.parse(entry.settledAt) > Date.parse(prior.settledAt)) {
                         newest.set(key, entry);
                     }
                 }
-                const handoff = await readLaneHandoff(input.workspace, input.change);
+                const handoff = await readLaneHandoffWithReservations(input.workspace, input.change);
                 if (!handoff.ok) {
                     return {
                         ok: false,
@@ -2259,11 +2581,69 @@ export function apply(ctx, config = {}, observers) {
                 return await runManagedBaseUpdate({ ...input, runGit: input.runGit ?? defaultGit });
             },
         };
-        workflowsMergeGateService = mergeGateService;
         ctx.provide('workflowsMergeGate', mergeGateService);
+        workflowsMergeGateService = mergeGateService;
     }
     catch (error) {
         console.error(`workflows: the merge gate service could not be provided (${error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)})`);
+    }
+    try {
+        const goalGuardService = {
+            check: async (input) => {
+                const workspace = workspaceFor(services, input.agent.session);
+                if (workspace === undefined) {
+                    return 'goal completion refused: the session workspace is unavailable; the goal stays active.';
+                }
+                const sessionId = String(input.agent.session.id);
+                if (typeof awaitObservations === 'function') {
+                    await awaitObservations(workspace, sessionId);
+                }
+                const definitions = await definitionsFor(workspace);
+                const turn = turns.get(sessionId) ?? recoveredTurns.get(sessionId) ?? 0;
+                let goalEpoch;
+                try {
+                    const continuity = optionalService('goalContinuityStatus');
+                    const rawEpoch = continuity?.epochFor?.(input.agent);
+                    if (isRecord(rawEpoch) &&
+                        typeof rawEpoch.goalId === 'string' &&
+                        typeof rawEpoch.objectiveDigest === 'string' &&
+                        typeof rawEpoch.materialCounter === 'number') {
+                        goalEpoch = `${rawEpoch.goalId}:${String(rawEpoch.materialCounter)}:${rawEpoch.objectiveDigest}`;
+                    }
+                }
+                catch {
+                    // Absence of a goal epoch leaves the session-linked execution guard active.
+                }
+                return goalCompletionRefusal({
+                    workspace,
+                    definitions,
+                    involved: async () => {
+                        const snapshot = await involvedChangesOf(workspace, sessionId, turns.get(sessionId));
+                        return snapshot.complete ? snapshot.changes : undefined;
+                    },
+                    managedCompletion: async () => executionService.completionRefusal({
+                        workspace,
+                        sessionId,
+                        turn,
+                        checkpointId: checkpointIdFor(sessionId, turn),
+                        callId: '',
+                        outcome: 'done',
+                        arguments: {},
+                        legacyAutomation: config.checkpoint
+                            ?.automation === true,
+                        ...(goalEpoch === undefined ? {} : { goalEpoch }),
+                    }),
+                    exec: {
+                        name: 'update_goal',
+                        arguments: { action: 'complete' },
+                    },
+                });
+            },
+        };
+        ctx.provide('workflowsGoalGuard', goalGuardService);
+    }
+    catch (error) {
+        console.error(`workflows: the goal completion guard service could not be provided (${error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)})`);
     }
     // The backlog monitor signs the standard adoption receipt for the owner's
     // GitHub review; the implementation job verifies the same receipt without
@@ -2289,6 +2669,32 @@ export function apply(ctx, config = {}, observers) {
         const workerRefusal = protectedWorkerRefusal('archive');
         if (workerRefusal !== undefined)
             return { ok: false, reason: workerRefusal };
+        // A manual archive settles pending exceptional-publication rollback for the
+        // change before moving its directory; an unreadable or unfinished rollback
+        // keeps the click refused instead of archiving unfinished evidence.
+        const rollbackSettled = await reviewScheduler
+            .settlePendingRollbacks(workspace, change)
+            .catch(() => false);
+        if (!rollbackSettled) {
+            return {
+                ok: false,
+                reason: `the archive of "${change}" is refused: a pending exceptional-publication rollback could not be completed; retry after recovery`,
+            };
+        }
+        const pendingPublications = readPendingPublications(workspace);
+        if (pendingPublications.kind === 'malformed') {
+            return {
+                ok: false,
+                reason: `the archive of "${change}" is refused: ${pendingPublications.error}`,
+            };
+        }
+        if (pendingPublications.kind === 'ok' &&
+            pendingPublications.publications.some((publication) => publication.change === change)) {
+            return {
+                ok: false,
+                reason: `the archive of "${change}" is refused: an unfinished exceptional publication is pending rollback for this change; complete recovery before archiving`,
+            };
+        }
         const auth = storedAuth ?? (await ensureAuth());
         if (auth === undefined) {
             return {
@@ -3676,7 +4082,7 @@ export function apply(ctx, config = {}, observers) {
             const result = await heavyTasks.run('verified-history/load', { workspace, hmacKeyHex: auth.runtimeJournalKey().toString('hex') }, { workspace });
             return { runs: result.runs, complete: true };
         }
-        catch (error) {
+        catch {
             const listing = await listAuthenticatedRunsReporting(workspace, auth, {
                 ...(stopped === undefined ? {} : { stopped }),
             });
@@ -4104,7 +4510,8 @@ export function apply(ctx, config = {}, observers) {
                     const namesRun = record.runId === run.id;
                     if (definition.settings.gate !== 'review' && !namesRun)
                         return undefined;
-                    if (verdict === 'ERROR' && !isTerminalReviewError(record.failureClass)) {
+                    if (verdict === 'ERROR' &&
+                        !isTerminalReviewRecord(record)) {
                         // A start, transport, or discarded-input ERROR proves no attempt
                         // outcome: it keeps the retry eligibility instead of reusing a stored
                         // blocked settlement (a stale blocked step must not mask a retry).
@@ -4141,18 +4548,11 @@ export function apply(ctx, config = {}, observers) {
                         const reason = verdict === 'PASS'
                             ? stored.reason
                             : (() => {
-                                const freshRound = reviewFreshRoundCommand({
-                                    definition,
-                                    run,
-                                    change,
-                                    ...(typeof run.context.section === 'string' && run.context.section !== ''
-                                        ? { section: run.context.section }
-                                        : {}),
-                                    ...(recordId === undefined ? {} : { taskId: recordId }),
-                                });
-                                const remedy = verdict === 'FINDINGS'
-                                    ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or ${freshRound}`
-                                    : `fix the findings so the reviewed digest moves, or ${freshRound}`;
+                                const remedy = isCyberPolicyRecord(record)
+                                    ? `the provider refused this review under its cybersecurity policy; repeating the unchanged request is suspended; a revised eligible review or deliberate operator-confirmed recovery (run /workflows retry-policy <runId> for the refused run ${typeof record.runId === 'string' ? record.runId : '<runId>'}) after the external issue is resolved can start a new round`
+                                    : verdict === 'FINDINGS'
+                                        ? `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit`
+                                        : 'an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception';
                                 const classSummary = concentratedClassSuffix(recordFindings);
                                 const detail = verdict === 'ERROR' && typeof record.error === 'string'
                                     ? `: ${record.error.slice(0, 160)}`
@@ -4161,6 +4561,9 @@ export function apply(ctx, config = {}, observers) {
                                     ? ` (${record.failureClass})`
                                     : '';
                                 const digestText = digest ?? '';
+                                if (verdict === 'ERROR' && isCyberPolicyRecord(record)) {
+                                    return `the review settled on ERROR (permission) under CYBER_POLICY at digest ${digestText} (record ${recordPath}); ${policyRefusalGuidance(record, recordPath)}; ${remedy}`;
+                                }
                                 return verdict === 'FINDINGS'
                                     ? `the review settled on FINDINGS (${String(recordFindings.length)} P0/P1) at digest ${digestText} (record ${recordPath})${classSummary}; ${remedy}`
                                     : `the review settled on ERROR${failureClass} at digest ${digestText} (record ${recordPath})${detail}${classSummary}; ${remedy}`;
@@ -4177,18 +4580,6 @@ export function apply(ctx, config = {}, observers) {
                         return setRunStatus(settled, 'blocked', journal.time(), reason);
                     }
                     const evidence = { kind: 'record', path: recordPath, digest: digest ?? '' };
-                    // The fresh-round remedy names the recovered unit, so following it
-                    // retries this section or task instead of the first unapproved unit. A
-                    // gated flow's shared whole-spec review retries through the built-in
-                    // model-startable definition, never the flow that refuses a model start.
-                    const retryDefinition = retryReviewDefinitionId(definition);
-                    const selector = definition.settings.gate !== 'review'
-                        ? ''
-                        : typeof run.context.section === 'string' && run.context.section !== ''
-                            ? `, section: ${JSON.stringify(sectionSelector(run.context.section))}`
-                            : recordId === undefined
-                                ? ''
-                                : `, task: ${JSON.stringify(recordId)}`;
                     if (verdict === 'PASS' && digest !== undefined) {
                         const declared = reviewStep.evidence ?? { kind: 'declaration' };
                         const check = await workerVerifyEvidence(declared, {
@@ -4218,6 +4609,18 @@ export function apply(ctx, config = {}, observers) {
                                 return undefined;
                             accepted = clean.ok;
                             cleanDetail = clean.detail;
+                            if (!accepted) {
+                                const currentScoped = await verifyScopedIntegrationCurrent({
+                                    workspace,
+                                    change,
+                                    record,
+                                    runGit: defaultGit,
+                                }).catch(() => ({ ok: false, detail: undefined }));
+                                if (currentScoped.ok)
+                                    accepted = true;
+                                else
+                                    cleanDetail = currentScoped.detail ?? clean.detail ?? cleanDetail;
+                            }
                         }
                         if (accepted) {
                             const reviewedRun = setRunStatus(settleStep(run, reviewStep.id, 'done', {
@@ -4268,7 +4671,7 @@ export function apply(ctx, config = {}, observers) {
                             ? record.findings
                             : [];
                         const findings = recordFindings.length;
-                        const reason = `the review settled on FINDINGS (${String(findings)} P0/P1) at digest ${digest ?? ''} (record ${recordPath})${concentratedClassSuffix(recordFindings)}; ${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or start a fresh round with workflows(action: "start", definitionId: "${retryDefinition}", change: "${change}"${selector})`;
+                        const reason = `the review settled on FINDINGS (${String(findings)} P0/P1) at digest ${digest ?? ''} (record ${recordPath})${concentratedClassSuffix(recordFindings)}; ${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit`;
                         return setRunStatus(settleStep(run, reviewStep.id, 'blocked', {
                             at: journal.time(),
                             reason,
@@ -4282,17 +4685,24 @@ export function apply(ctx, config = {}, observers) {
                             },
                         }), 'blocked', journal.time(), reason);
                     }
-                    if (verdict === 'ERROR' && isTerminalReviewError(record.failureClass)) {
+                    if (verdict === 'ERROR' && isTerminalReviewRecord(record)) {
                         const recordFindings = Array.isArray(record.findings)
                             ? record.findings
                             : [];
-                        const detail = typeof record.error === 'string' ? `: ${record.error.slice(0, 160)}` : '';
-                        const reason = `the review settled on ERROR (invalid-output) at digest ${digest ?? ''} (record ${recordPath})${detail}${concentratedClassSuffix(recordFindings)}; fix the findings so the reviewed digest moves, or start a fresh round with workflows(action: "start", definitionId: "${retryDefinition}", change: "${change}"${selector})`;
+                        const policy = isCyberPolicyRecord(record);
+                        const detail = policy
+                            ? `; ${policyRefusalGuidance(record, recordPath)}`
+                            : typeof record.error === 'string'
+                                ? `: ${record.error.slice(0, 160)}`
+                                : '';
+                        const reason = policy
+                            ? `the review settled on ERROR (permission) under CYBER_POLICY at digest ${digest ?? ''} (record ${recordPath})${detail}; repeating the unchanged request is suspended; a revised eligible review or deliberate operator-confirmed recovery (/workflows retry-policy <runId>) can start a new round`
+                            : `the review settled on ERROR (invalid-output) at digest ${digest ?? ''} (record ${recordPath})${detail}${concentratedClassSuffix(recordFindings)}; an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception`;
                         return setRunStatus(settleStep(run, reviewStep.id, 'blocked', {
                             at: journal.time(),
                             reason,
                             evidence,
-                            failureClass: 'invalid-output',
+                            failureClass: policy ? 'permission' : 'invalid-output',
                             settlement: {
                                 verdict: 'ERROR',
                                 findings: recordFindings.length,
@@ -4846,8 +5256,11 @@ export function apply(ctx, config = {}, observers) {
         const promise = (async () => {
             try {
                 if ((await storedRuns(workspace)).length === 0 || pluginDisposed) {
-                    if (!pluginDisposed)
+                    if (!pluginDisposed) {
                         recoveriesSettled.add(workspace);
+                        const observer = observers?.recoverySettled;
+                        notifyObserver(observer === undefined ? undefined : () => observer(workspace));
+                    }
                     return;
                 }
                 const auth = await ensureAuth();
@@ -5030,6 +5443,40 @@ export function apply(ctx, config = {}, observers) {
                         const definition = definitions.find((entry) => entry.id === run.definition.id);
                         if (definition === undefined)
                             continue;
+                        if (run.context.explicitReview === true &&
+                            run.context.explicitReviewConsumed !== true) {
+                            const reviewStep = definition.steps.find((entry) => entry.executor === 'review');
+                            if (reviewStep?.review !== undefined &&
+                                resumableStep(run) === reviewStep.id &&
+                                CHANGE_NAME.test(change)) {
+                                const recordId = typeof run.context.taskId === 'string' ? run.context.taskId : undefined;
+                                const covered = Array.isArray(run.context.taskIds)
+                                    ? run.context.taskIds.filter((id) => typeof id === 'string')
+                                    : recordId === undefined
+                                        ? undefined
+                                        : reviewStep.review.scope === 'task' && run.context.section === undefined
+                                            ? [recordId]
+                                            : undefined;
+                                const conflictAt = reviewStep.review.phase === 'integration'
+                                    ? await currentConflictAt(workspace, change).catch(() => undefined)
+                                    : undefined;
+                                const refusal = await policyRefusalFor({
+                                    workspace,
+                                    definition,
+                                    step: reviewStep,
+                                    change,
+                                    ...(recordId === undefined ? {} : { recordId }),
+                                    ...(reviewStep.review.scope === 'task' && covered !== undefined
+                                        ? { covered }
+                                        : {}),
+                                    ...(conflictAt === undefined ? {} : { conflictAt }),
+                                    readRuns: async () => loaded,
+                                }).catch(() => undefined);
+                                if (refusal?.blocked === true) {
+                                    await retirePolicyPending(workspace, run.id, auth);
+                                }
+                            }
+                        }
                         const coverageStep = coverageStepOf(definition);
                         const reviewStep = definition.steps.find((entry) => entry.executor === 'review');
                         if (coverageStep === undefined || reviewStep === undefined)
@@ -5053,8 +5500,11 @@ export function apply(ctx, config = {}, observers) {
                     // Retention runs at boot, before the next session adds history.
                     await pruneRuns(workspace, { auth });
                     await refreshPromptRuns(workspace);
-                    if (!failedRecoveries.has(workspace))
+                    if (!failedRecoveries.has(workspace)) {
                         recoveriesSettled.add(workspace);
+                        const observer = observers?.recoverySettled;
+                        notifyObserver(observer === undefined ? undefined : () => observer(workspace));
+                    }
                 }
             }
             catch (error) {
@@ -5158,6 +5608,86 @@ export function apply(ctx, config = {}, observers) {
         return next;
     };
     const sessionShellResults = new Map();
+    const refreshSessionReviewRedFlags = (workspace, sessionId) => {
+        if (!executionService.sessionReviewEnabled)
+            return;
+        void (async () => {
+            try {
+                const read = await readLocalReviewRecords(workspace);
+                const reviewRounds = [];
+                for (const { file, record } of read.records) {
+                    const at = typeof record.time === 'string' ? Date.parse(record.time) : Number.NaN;
+                    const digest = typeof record.digest === 'string'
+                        ? record.digest
+                        : typeof record.worktreeDigest === 'string'
+                            ? record.worktreeDigest
+                            : '';
+                    if (!Number.isFinite(at) || digest === '')
+                        continue;
+                    const verdict = record.verdict === 'PASS' || record.verdict === 'FINDINGS' || record.verdict === 'ERROR'
+                        ? record.verdict
+                        : 'PENDING';
+                    const unitId = typeof record.taskId === 'string'
+                        ? record.taskId
+                        : typeof record.change === 'string'
+                            ? record.change
+                            : typeof record.definition === 'string'
+                                ? record.definition
+                                : file;
+                    reviewRounds.push({
+                        id: `review:${unitId}:${String(at)}:${file}`,
+                        unitId,
+                        verdict,
+                        digest,
+                        at,
+                        ...(typeof record.worktreeDigest === 'string'
+                            ? { worktreeDigest: record.worktreeDigest }
+                            : {}),
+                        findings: Array.isArray(record.findings) ? record.findings.length : 0,
+                    });
+                }
+                const commandAttempts = (sessionShellResults.get(sessionId) ?? []).map((result) => {
+                    const command = result.command.trim();
+                    const kind = /\b(?:build|tsc)\b/iu.test(command)
+                        ? 'build'
+                        : /\b(?:vitest|jest|test|pytest)\b/iu.test(command)
+                            ? 'test'
+                            : 'command';
+                    const failed = result.exitCode !== 0 ||
+                        result.timedOut === true ||
+                        result.sandboxDenied === true ||
+                        result.aborted === true;
+                    const failureSignature = failed
+                        ? [
+                            'exit:' + String(result.exitCode),
+                            result.timedOut === true ? 'timeout' : '',
+                            result.sandboxDenied === true ? 'sandbox' : '',
+                            result.aborted === true ? 'aborted' : '',
+                            result.signal === undefined ? '' : 'signal:' + result.signal,
+                        ]
+                            .filter((part) => part !== '')
+                            .join('|')
+                        : undefined;
+                    return {
+                        callId: result.callId,
+                        sessionId,
+                        command,
+                        at: result.at,
+                        exitCode: result.exitCode,
+                        kind,
+                        ...(failureSignature === undefined ? {} : { failureSignature }),
+                    };
+                });
+                await executionService.recordSessionReviewSignals(workspace, sessionId, {
+                    reviewRounds,
+                    commandAttempts,
+                });
+            }
+            catch {
+                // Deterministic red-flag collection is contained and never breaks a turn.
+            }
+        })();
+    };
     /** The turn-start implementation fingerprint, so a shell-only code edit still counts. */
     const implementationBaseline = new Map();
     /** Read a turn-start Git fingerprint without ever waiting for Git. */
@@ -5188,6 +5718,15 @@ export function apply(ctx, config = {}, observers) {
         return lanes;
     };
     const pendingLaneStarts = new Map();
+    /** Durable lane assignment write failures that block readiness until repaired. */
+    const laneDispatchFailures = new Map();
+    const laneDispatchKey = (workspace, change) => `${workspace}\u0000${change}`;
+    const rememberLaneDispatchFailure = (workspace, change, reason) => {
+        laneDispatchFailures.set(laneDispatchKey(workspace, change), reason);
+    };
+    const clearLaneDispatchFailure = (workspace, change) => {
+        laneDispatchFailures.delete(laneDispatchKey(workspace, change));
+    };
     /** Failed calls whose in-flight root preparation must not publish a reservation. */
     const cancelledLaneStarts = new Set();
     /** Started children whose tagged call has not been joined to them yet. */
@@ -5213,47 +5752,8 @@ export function apply(ctx, config = {}, observers) {
     const laneChildKey = (session, handle) => `${session}\u0000${handle}`;
     /** Roots a permitted cold resume reacquired, consumed by its scoped start. */
     const pendingLaneResumes = new Map();
-    const rebindPendingLaneStart = (session, fromCallId, toCallId) => {
-        const queue = pendingLaneStarts.get(session) ?? [];
-        const previous = queue.find((entry) => entry.callId === fromCallId);
-        if (previous === undefined)
-            return undefined;
-        if (fromCallId === toCallId)
-            return previous;
-        const rebound = {
-            ...previous,
-            callId: toCallId,
-            reservationCallId: previous.reservationCallId ?? fromCallId,
-        };
-        pendingLaneStarts.set(session, [
-            ...queue.filter((entry) => entry.callId !== fromCallId && entry.callId !== toCallId),
-            rebound,
-        ]);
-        for (const map of [laneStartResults, laneStartReceipts]) {
-            const fromKey = `${session}\u0000${fromCallId}`;
-            const toKey = `${session}\u0000${toCallId}`;
-            const value = map.get(fromKey);
-            if (value === undefined)
-                continue;
-            map.delete(fromKey);
-            if (!map.has(toKey))
-                map.set(toKey, value);
-        }
-        return rebound;
-    };
-    /** Find the pending start for this operation identity, rebinding a retried callId safely. */
-    const pendingLaneStartFor = (session, callId, operationKey) => {
-        const queue = pendingLaneStarts.get(session) ?? [];
-        const direct = queue.find((entry) => entry.callId === callId);
-        if (direct !== undefined)
-            return direct;
-        if (operationKey === undefined)
-            return undefined;
-        const previous = queue.find((entry) => entry.operationKey === operationKey);
-        return previous === undefined
-            ? undefined
-            : rebindPendingLaneStart(session, previous.callId, callId);
-    };
+    /** Find the pending start for this operation without mutating its call identity. */
+    const pendingLaneStartByOperation = (session, operationKey) => (pendingLaneStarts.get(session) ?? []).find((entry) => entry.operationKey === operationKey);
     /** Bind one tagged call to its returned child handle and publish the assignment. */
     const completeLaneStart = (session, pending, handle, workspace) => {
         cancelledLaneStarts.delete(`${session}\u0000${pending.callId}`);
@@ -5291,8 +5791,65 @@ export function apply(ctx, config = {}, observers) {
         if (pending.mode === 'write') {
             void markLaneRootLive(workspace, pending.reservationCallId ?? pending.callId, handle, session, pending.store).catch(() => undefined);
             if (pending.change !== '') {
-                void recordLaneDispatch(workspace, pending.change, pending.planTag ?? pending.laneKey, handle).catch(() => undefined);
+                const change = pending.change;
+                void recordLaneDispatch(workspace, change, pending.planTag ?? pending.laneKey, handle, pending.reservationCallId ?? pending.callId).then((written) => {
+                    if (written.ok)
+                        clearLaneDispatchFailure(workspace, change);
+                    else
+                        rememberLaneDispatchFailure(workspace, change, written.reason);
+                }, (error) => {
+                    rememberLaneDispatchFailure(workspace, change, `the lane handoff could not be written: ${error instanceof Error ? error.message : String(error)}`);
+                });
             }
+        }
+    };
+    const deliverLaneCommit = async (workspace, change, lane, root, assignment, reservation) => {
+        if (root === undefined)
+            return;
+        try {
+            const head = (await defaultGit(['rev-parse', 'HEAD'], root)).toString('utf8').trim();
+            if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(head)) {
+                const written = await recordLaneDelivery(workspace, change, lane, head, assignment, reservation);
+                if (written.ok)
+                    clearLaneDispatchFailure(workspace, change);
+                else
+                    rememberLaneDispatchFailure(workspace, change, written.reason);
+            }
+        }
+        catch (error) {
+            rememberLaneDispatchFailure(workspace, change, `the lane delivery could not be recorded: ${error instanceof Error ? error.message : String(error)}`);
+            // A lane whose head cannot be read stays unresolved in the handoff.
+        }
+    };
+    /**
+     * Finish a launch whose worker exited before its start response arrived:
+     * confirm the handoff and deliver its commit without restoring a live writer.
+     */
+    const settleCompletedLaneStart = async (workspace, session, pending, handle, root) => {
+        const reservation = pending.reservationCallId ?? pending.callId;
+        const change = pending.mode === 'write' && pending.change !== '' ? pending.change : undefined;
+        const lane = change === undefined ? undefined : (pending.planTag ?? pending.laneKey);
+        if (change !== undefined && lane !== undefined) {
+            try {
+                const written = await recordLaneDispatch(workspace, change, lane, handle, reservation);
+                if (written.ok)
+                    clearLaneDispatchFailure(workspace, change);
+                else
+                    rememberLaneDispatchFailure(workspace, change, written.reason);
+            }
+            catch (error) {
+                rememberLaneDispatchFailure(workspace, change, `the lane handoff could not be written: ${error instanceof Error ? error.message : String(error)}`);
+            }
+            await deliverLaneCommit(workspace, change, lane, root ?? pending.root, handle, reservation);
+        }
+        if (pending.root === undefined)
+            return;
+        const saved = await rememberRetiredRoot(await laneRootStoreRoot(workspace), handle, pending.root, session, {
+            ...(change === undefined ? {} : { change }),
+            ...(lane === undefined ? {} : { lane }),
+        });
+        if (saved) {
+            await releaseLaneRoot(workspace, reservation, session, pending.store).catch(() => undefined);
         }
     };
     /** Join a stored result text and a start event for one call. */
@@ -5576,7 +6133,8 @@ export function apply(ctx, config = {}, observers) {
      * resume/disposal lands during the asynchronous read so a snapshot read
      * before the bump cannot be paired with the post-bump generation.
      */
-    const stableRuns = async (workspace, auth, stopped) => {
+    const stableRuns = async (workspace, auth, stopped, signal) => {
+        const aborted = () => stopped?.() === true || signal?.aborted === true;
         const snapshot = (runs, stable, revision) => {
             for (const run of runs)
                 knownRunsById.set(run.id, run.session);
@@ -5592,20 +6150,21 @@ export function apply(ctx, config = {}, observers) {
         // file must never pass as stable.
         let last;
         for (let attempt = 0; attempt < 4; attempt += 1) {
-            if (stopped?.() === true)
+            if (aborted())
                 break;
             const epoch = runStoreRevision(workspace);
             let listing;
             try {
                 listing = await listAuthenticatedRunsReporting(workspace, auth, {
-                    ...(stopped === undefined ? {} : { stopped }),
+                    stopped: aborted,
+                    ...(signal === undefined ? {} : { signal }),
                 });
             }
             catch {
                 // A failed listing or stat is an incomplete read, not an empty store.
                 continue;
             }
-            if (stopped?.() === true)
+            if (aborted())
                 break;
             last = listing;
             if (listing.complete && runStoreRevision(workspace) === epoch) {
@@ -5624,28 +6183,31 @@ export function apply(ctx, config = {}, observers) {
      * no directory observer can see still invalidates the warm value.
      */
     const stableSnapshots = new Map();
-    const stableRunsCached = async (workspace, auth, stopped) => {
-        if (stopped?.() === true)
+    const stableRunsCached = async (workspace, auth, stopped, signal) => {
+        const aborted = () => stopped?.() === true || signal?.aborted === true;
+        if (aborted())
             return { runs: [], generations: new Map(), stable: false };
         const key = workspaceStoreKey(workspace);
         const cached = stableSnapshots.get(key);
         if (cached !== undefined) {
-            const proof = await readRunStoreProof(workspace, stopped).catch(() => undefined);
-            if (stopped?.() === true)
-                return { runs: [], generations: new Map(), stable: false };
-            if (proof?.complete === true && proof.revision === cached.revision)
-                return cached.value;
+            if (cached.authority === auth.authority()) {
+                const proof = await readRunStoreProof(workspace, aborted).catch(() => undefined);
+                if (aborted())
+                    return { runs: [], generations: new Map(), stable: false };
+                if (proof?.complete === true && proof.revision === cached.revision)
+                    return cached.value;
+            }
             stableSnapshots.delete(key);
         }
         for (let attempt = 0; attempt < 4; attempt += 1) {
-            if (stopped?.() === true)
+            if (aborted())
                 return { runs: [], generations: new Map(), stable: false };
             const revision = runStoreRevision(workspace);
             const probe = await runsDirectoryProbe(workspace);
-            if (stopped?.() === true)
+            if (aborted())
                 return { runs: [], generations: new Map(), stable: false };
-            const value = await stableRuns(workspace, auth, stopped);
-            if (stopped?.() === true)
+            const value = await stableRuns(workspace, auth, aborted, signal);
+            if (aborted())
                 return { runs: [], generations: new Map(), stable: false };
             // A write by another process moves the directory probe. A read that
             // straddles such a change may mix two store states, so it is neither
@@ -5654,14 +6216,18 @@ export function apply(ctx, config = {}, observers) {
                 continue;
             if (value.stable && runStoreRevision(workspace) === revision) {
                 if (value.revision !== undefined) {
-                    stableSnapshots.set(key, { revision: value.revision, value });
+                    stableSnapshots.set(key, {
+                        authority: auth.authority(),
+                        revision: value.revision,
+                        value,
+                    });
                 }
             }
             return value;
         }
         // The store kept moving across every attempt: report the read as unstable
         // so no caller gates on evidence a concurrent change may have superseded.
-        return { ...(await stableRuns(workspace, auth, stopped)), stable: false };
+        return { ...(await stableRuns(workspace, auth, aborted, signal)), stable: false };
     };
     /**
      * Conservative predictive preparation after a checked task is observed: only
@@ -7072,7 +7638,7 @@ export function apply(ctx, config = {}, observers) {
     /** A direct user stop also stops every managed execution owned by the session. */
     const stopManagedExecution = (workspace, sessionId) => {
         revokePreparedProtected({ workspace, session: sessionId }, 'the managed execution was stopped');
-        if (!executionService.enabled)
+        if (!executionService.enabled && !executionService.sessionReviewEnabled)
             return;
         void executionService.stopSession(workspace, sessionId, 'owner_stop').catch(() => undefined);
     };
@@ -7635,7 +8201,7 @@ export function apply(ctx, config = {}, observers) {
                 beforeOperation = undefined;
             }
             const result = await next();
-            const afterOperation = trace?.begin(listenerAfterPhase('agent/pre-step'));
+            const afterOperation = trace?.begin(listenerAfterPhase('agent/pre-step', 'workflows'));
             try {
                 return result;
             }
@@ -7673,7 +8239,7 @@ export function apply(ctx, config = {}, observers) {
                 // Close the previous step's pairs before this one starts measuring.
                 flushStepPhases(activeWorkspace, sessionId);
                 trace = beginStepPhases(sessionId, payload.turn, payload.step);
-                beforeOperation = trace.begin(listenerBeforePhase('agent/pre-step'));
+                beforeOperation = trace.begin(listenerBeforePhase('agent/pre-step', 'workflows'));
                 const previousTurn = turns.get(sessionId);
                 if (previousTurn !== undefined && previousTurn !== payload.turn) {
                     finalizeTimeoutObligations(activeWorkspace, sessionId, previousTurn);
@@ -7719,6 +8285,94 @@ export function apply(ctx, config = {}, observers) {
                     prepareHostState(activeWorkspace, sessionId);
                 }
                 const origin = session.header.origin === 'subagent' ? 'subagent' : 'root';
+                if (executionService.sessionReviewEnabled &&
+                    !executionService.isReviewProcessSession(sessionId)) {
+                    executionService.registerWorkspace(activeWorkspace);
+                    backgroundTask(activeWorkspace, 'session-review-observation', async () => {
+                        try {
+                            if (origin === 'subagent') {
+                                const parentSession = session.header.parentSession === undefined
+                                    ? undefined
+                                    : String(session.header.parentSession);
+                                await executionService.observeSessionPrompt({
+                                    workspaceId: activeWorkspace,
+                                    repositoryId: activeWorkspace,
+                                    sessionId,
+                                    ...(parentSession === undefined ? {} : { parentSessionId: parentSession }),
+                                    role: 'subagent',
+                                    requestEventId: `subagent-step:${sessionId}`,
+                                    observedAt: journal.time(),
+                                });
+                            }
+                            else {
+                                const events = session.snapshotEvents();
+                                if (Array.isArray(events)) {
+                                    let eventTurn = 0;
+                                    for (const [index, event] of events.entries()) {
+                                        if (!isRecord(event))
+                                            continue;
+                                        const data = isRecord(event.data) ? event.data : undefined;
+                                        if (event.type === 'turn/start') {
+                                            if (typeof data?.turn === 'number')
+                                                eventTurn = data.turn;
+                                            continue;
+                                        }
+                                        if (event.type !== 'user/message' || data === undefined)
+                                            continue;
+                                        const source = isRecord(data.source) ? data.source : undefined;
+                                        const direct = source?.kind === 'user';
+                                        const clarification = source?.kind === 'user-question-reply';
+                                        if (!direct && !clarification)
+                                            continue;
+                                        const turn = typeof data.turn === 'number' ? data.turn : eventTurn;
+                                        if (turn !== payload.turn)
+                                            continue;
+                                        const text = typeof data.text === 'string' ? data.text : contentText(data.content);
+                                        if (text === undefined)
+                                            continue;
+                                        let childDelegation;
+                                        for (const holder of [
+                                            payload.agent.options,
+                                            session.header,
+                                            session,
+                                        ]) {
+                                            if (isRecord(holder) &&
+                                                (holder.childDelegation === 'allowed' ||
+                                                    holder.childDelegation === 'forbidden')) {
+                                                childDelegation = holder.childDelegation;
+                                                break;
+                                            }
+                                        }
+                                        const sequence = typeof event.seq === 'number' ? String(event.seq) : String(index);
+                                        await executionService.observeSessionPrompt({
+                                            workspaceId: activeWorkspace,
+                                            repositoryId: activeWorkspace,
+                                            sessionId,
+                                            rootSessionId: sessionId,
+                                            role: 'root',
+                                            ownerRequest: text,
+                                            requestEventId: `${direct ? 'user' : 'clarification'}:${sequence}`,
+                                            ...(childDelegation === undefined
+                                                ? {}
+                                                : { childDelegation, delegationSource: 'session_policy' }),
+                                            observedAt: journal.time(),
+                                        });
+                                    }
+                                }
+                            }
+                            await executionService.recordSessionActivity({
+                                workspaceId: activeWorkspace,
+                                sessionId,
+                                kind: 'pre_step',
+                                observedAt: journal.time(),
+                                progress: false,
+                            });
+                        }
+                        catch {
+                            // Universal observation is contained and never breaks the turn.
+                        }
+                    });
+                }
                 if (origin === 'root' && executionService.enabled) {
                     try {
                         executionService.registerWorkspace(activeWorkspace);
@@ -7808,7 +8462,8 @@ export function apply(ctx, config = {}, observers) {
                 if (previousTurn !== payload.turn ||
                     implementationBaseline.get(sessionId)?.turn !== payload.turn) {
                     if (origin === 'root') {
-                        const pending = runInBackground(activeWorkspace, 'implementation-baseline', () => implementationFingerprint(activeWorkspace, defaultGit, payload.signal));
+                        const baselineStartedAt = Date.now();
+                        const pending = runInBackground(activeWorkspace, 'implementation-baseline', () => implementationFingerprint(activeWorkspace, defaultGit, payload.signal, baselineStartedAt));
                         implementationBaseline.set(sessionId, {
                             turn: payload.turn,
                             pending,
@@ -7830,7 +8485,7 @@ export function apply(ctx, config = {}, observers) {
                                 implementationBaseline.set(sessionId, { turn: payload.turn, tainted: true });
                             }
                             if (payload.signal?.aborted === true) {
-                                if (executionService.enabled) {
+                                if (executionService.enabled || executionService.sessionReviewEnabled) {
                                     void executionService
                                         .stopSession(activeWorkspace, sessionId, 'owner_stop')
                                         .catch(() => undefined);
@@ -7859,7 +8514,7 @@ export function apply(ctx, config = {}, observers) {
                 }, { kind: 'agent.turn-start', subject: origin }, () => payload.signal?.aborted === true, false, false, eventRequestedAt));
                 void recorder.catch((error) => publishListenerError(activeWorkspace, error));
                 if (payload.signal?.aborted === true) {
-                    if (executionService.enabled) {
+                    if (executionService.enabled || executionService.sessionReviewEnabled) {
                         void executionService
                             .stopSession(activeWorkspace, sessionId, 'owner_stop')
                             .catch(() => undefined);
@@ -7872,7 +8527,8 @@ export function apply(ctx, config = {}, observers) {
                     const intentTurn = payload.turn;
                     const intentSignal = payload.signal;
                     const intentGeneration = sessionGeneration(sessionId);
-                    backgroundTask(activeWorkspace, 'intent', async () => {
+                    const intentTrace = trace;
+                    const intentWork = async () => {
                         const intentAborted = () => pluginDisposed ||
                             intentGeneration !== sessionGeneration(sessionId) ||
                             intentSignal?.aborted === true ||
@@ -7910,15 +8566,27 @@ export function apply(ctx, config = {}, observers) {
                         const prepareIntentHistory = async () => {
                             if (intentAuth === undefined)
                                 return { runs: [], complete: true };
-                            const snapshot = await stableRunsCached(activeWorkspace, intentAuth, intentAborted);
+                            const snapshot = await stableRunsCached(activeWorkspace, intentAuth, intentAborted, intentSignal);
                             return {
                                 runs: [...snapshot.runs],
                                 complete: snapshot.stable && snapshot.revision !== undefined,
                                 ...(snapshot.revision === undefined ? {} : { revision: snapshot.revision }),
                             };
                         };
-                        let intentHistory = await prepareIntentHistory();
-                        if (intentAborted())
+                        const awaitIntentHistory = async () => {
+                            const stop = parkStop(sessionId, intentTurn, intentSignal);
+                            try {
+                                return await Promise.race([
+                                    prepareIntentHistory(),
+                                    stop.woken.then(() => undefined),
+                                ]);
+                            }
+                            finally {
+                                stop.done();
+                            }
+                        };
+                        let intentHistory = await awaitIntentHistory();
+                        if (intentHistory === undefined || intentAborted())
                             return;
                         let releaseIntentAdmission = await acquireAdmission(activeWorkspace, {
                             session: sessionId,
@@ -7932,8 +8600,8 @@ export function apply(ctx, config = {}, observers) {
                         const intentRevisionIsCurrent = async () => {
                             if (intentAuth === undefined)
                                 return true;
-                            const expected = intentHistory.revision;
-                            if (intentHistory.complete !== true || expected === undefined)
+                            const expected = intentHistory?.revision;
+                            if (intentHistory?.complete !== true || expected === undefined)
                                 return false;
                             try {
                                 const proof = await readRunStoreProof(activeWorkspace, intentAborted);
@@ -7952,7 +8620,10 @@ export function apply(ctx, config = {}, observers) {
                                 if (intentAborted())
                                     return;
                                 const revisionBefore = runStoreRevision(activeWorkspace);
-                                intentHistory = await prepareIntentHistory();
+                                const refreshed = await awaitIntentHistory();
+                                if (refreshed === undefined || intentAborted())
+                                    return;
+                                intentHistory = refreshed;
                                 const revisionAfter = runStoreRevision(activeWorkspace);
                                 intentComplete = intentHistory.complete && revisionBefore === revisionAfter;
                                 if (intentAborted())
@@ -8140,6 +8811,16 @@ export function apply(ctx, config = {}, observers) {
                         finally {
                             await releaseIntentAdmission();
                         }
+                    };
+                    backgroundTask(activeWorkspace, 'intent', async () => {
+                        const operation = intentTrace?.begin('intent');
+                        try {
+                            await intentWork();
+                        }
+                        finally {
+                            if (operation !== undefined)
+                                intentTrace?.end(operation);
+                        }
                     });
                 }
                 const seededFork = session.header.isSeeded === true;
@@ -8160,7 +8841,6 @@ export function apply(ctx, config = {}, observers) {
                             const generation = sessionGeneration(sessionId);
                             const tickedSnapshot = new Map([...metrics.ticked].map(([change, ids]) => [change, new Set(ids)]));
                             const calls = [...(sessionToolCalls.get(sessionId) ?? [])];
-                            const baseline = baselineFingerprintOf(sessionId, turn);
                             const lastWriteAt = metrics.lastWriteAt;
                             backgroundTask(activeWorkspace, 'lane-early', async () => {
                                 try {
@@ -8170,6 +8850,13 @@ export function apply(ctx, config = {}, observers) {
                                         turnCancelled(sessionId, turn);
                                     if (stopped())
                                         return;
+                                    const pendingBaseline = implementationBaseline.get(sessionId);
+                                    if (pendingBaseline?.turn === turn && pendingBaseline.pending !== undefined) {
+                                        await pendingBaseline.pending.catch(() => undefined);
+                                    }
+                                    if (stopped())
+                                        return;
+                                    const baseline = baselineFingerprintOf(sessionId, turn);
                                     const active = await activeChangeNames(activeWorkspace).catch(() => undefined);
                                     if (active === undefined || stopped())
                                         return;
@@ -8178,21 +8865,21 @@ export function apply(ctx, config = {}, observers) {
                                         return;
                                     laneEarlyTurns.set(sessionId, turn);
                                     let currentFingerprint;
-                                    try {
-                                        currentFingerprint =
-                                            baseline.uncertain || baseline.fingerprint === undefined
-                                                ? undefined
-                                                : await implementationFingerprint(activeWorkspace, defaultGit, signal);
-                                    }
-                                    catch (error) {
-                                        if (stopped())
-                                            return;
-                                        throw error;
+                                    if (baseline.uncertain || baseline.fingerprint !== undefined) {
+                                        try {
+                                            currentFingerprint = await implementationFingerprint(activeWorkspace, defaultGit, signal);
+                                        }
+                                        catch (error) {
+                                            if (stopped())
+                                                return;
+                                            throw error;
+                                        }
                                     }
                                     if (stopped())
                                         return;
                                     const implementationChanged = baseline.uncertain ||
-                                        (currentFingerprint !== undefined &&
+                                        (baseline.fingerprint !== undefined &&
+                                            currentFingerprint !== undefined &&
                                             currentFingerprint !== baseline.fingerprint);
                                     const codeChanged = implementationChanged ||
                                         codeChangedThisTurn(calls, activeWorkspace, turn) ||
@@ -8252,7 +8939,7 @@ export function apply(ctx, config = {}, observers) {
         catch (error) {
             // A phase cut off by a throw is measured work, not an unfinished step:
             // close the pairs the failure left open before the flush reads them.
-            for (const phase of ['intent', 'shared-wait', 'shared-hold'])
+            for (const phase of ['shared-wait', 'shared-hold'])
                 trace?.end(phase);
             // An observer never fails a step, but its failure stays visible.
             publishListenerError(workspace, error);
@@ -8285,7 +8972,7 @@ export function apply(ctx, config = {}, observers) {
                 payload.signal.addEventListener('abort', () => stopManagedExecution(stopWorkspace, stopSessionId), { once: true });
             }
             if (payload.signal?.aborted === true) {
-                if (executionService.enabled) {
+                if (executionService.enabled || executionService.sessionReviewEnabled) {
                     void executionService
                         .stopSession(stopWorkspace, stopSessionId, 'owner_stop')
                         .catch(() => undefined);
@@ -8313,6 +9000,17 @@ export function apply(ctx, config = {}, observers) {
                 stopObservationControllers.delete(baseKey);
                 stopObservationControllers.set(baseKey, controller);
                 attemptSignal = controller.signal;
+            }
+            if (!executionService.isReviewProcessSession(String(session.id))) {
+                void executionService
+                    .recordSessionActivity({
+                    workspaceId: workspace,
+                    sessionId: String(session.id),
+                    kind: 'turn_close',
+                    observedAt: journal.time(),
+                })
+                    .catch(() => undefined);
+                refreshSessionReviewRedFlags(workspace, String(session.id));
             }
             void record(workspace, {
                 at: journal.time(),
@@ -8410,8 +9108,17 @@ export function apply(ctx, config = {}, observers) {
                 bumpExternalActivity(workspace, String(session.id));
             }
             const resultBaseline = implementationBaseline.get(String(session.id));
-            if (resultBaseline?.pending !== undefined)
-                resultBaseline.tainted = true;
+            if (resultBaseline?.pending !== undefined) {
+                // A successful write to a documentation/planning path cannot change
+                // the implementation identity the baseline computes.
+                const args = isRecord(exec.arguments) ? exec.arguments : undefined;
+                const docPath = (exec.name === 'write' || exec.name === 'edit') && typeof args?.file_path === 'string'
+                    ? args.file_path
+                    : undefined;
+                if (docPath === undefined || !ignoredWrite(resolve(activeWorkspace, docPath))) {
+                    resultBaseline.tainted = true;
+                }
+            }
             const statusRead = isWorkflowsStatusCall(exec.name, exec.arguments);
             // A failed tagged start assigns nothing and releases the pending or
             // already-bound reservation; a successful one is bound on its scoped
@@ -8428,6 +9135,7 @@ export function apply(ctx, config = {}, observers) {
                 const queue = pendingLaneStarts.get(sessionId) ?? [];
                 const failedPending = queue.find((entry) => entry.callId === callId);
                 let affected = failedPending !== undefined;
+                let handledFailure = failedPending !== undefined;
                 if (affected) {
                     const left = queue.filter((entry) => entry.callId !== callId);
                     if (left.length === 0)
@@ -8441,6 +9149,7 @@ export function apply(ctx, config = {}, observers) {
                             continue;
                         lanes.delete(key);
                         affected = true;
+                        handledFailure = true;
                     }
                     if (lanes.size === 0)
                         laneAssignments.get(sessionId)?.delete(change);
@@ -8462,7 +9171,22 @@ export function apply(ctx, config = {}, observers) {
                         continue;
                     }
                     pendingLaneResumes.delete(key);
-                    void releaseLaneRoot(workspace, callId, resumed.session, resumed.store).catch(() => undefined);
+                    handledFailure = true;
+                    void (async () => {
+                        let rolledBack = true;
+                        if (resumed.change !== undefined && resumed.lane !== undefined) {
+                            const written = await rollbackProvisionalLaneDispatch(workspace, resumed.change, resumed.lane, resumed.callId);
+                            rolledBack = written.ok;
+                            if (!written.ok) {
+                                rememberLaneDispatchFailure(workspace, resumed.change, written.reason);
+                            }
+                        }
+                        // The reservation stays held until the provisional rollback is
+                        // durably persisted; otherwise a restart would admit a new writer.
+                        if (rolledBack) {
+                            await releaseLaneRoot(workspace, resumed.callId, resumed.session, resumed.store);
+                        }
+                    })().catch(() => undefined);
                 }
                 // A child that already started keeps its root until its scoped exit;
                 // only a launch that never bound a child releases here.
@@ -8470,7 +9194,54 @@ export function apply(ctx, config = {}, observers) {
                 // Only a call the lane module knows can hold a reservation; an
                 // unrelated failed tool call must not touch the lane store.
                 if (affected && !started) {
-                    void releaseLaneRoot(workspace, failedPending?.reservationCallId ?? callId, sessionId, failedPending?.store).catch(() => undefined);
+                    void (async () => {
+                        let rolledBack = true;
+                        if (failedPending !== undefined && failedPending.change !== '') {
+                            const change = failedPending.change;
+                            const written = await rollbackProvisionalLaneDispatch(workspace, change, failedPending.planTag ?? failedPending.laneKey, failedPending.reservationCallId ?? failedPending.callId);
+                            rolledBack = written.ok;
+                            if (!written.ok) {
+                                rememberLaneDispatchFailure(workspace, change, written.reason);
+                            }
+                        }
+                        // Keep the rooted reservation linked until rollback persistence.
+                        if (rolledBack) {
+                            await releaseLaneRoot(workspace, failedPending?.reservationCallId ?? callId, sessionId, failedPending?.store);
+                        }
+                    })().catch(() => undefined);
+                }
+                // A cold handler has no in-memory launch entry: recover the pending
+                // reservation by session and its admitted call id, roll back the
+                // provisional handoff by the original reservation id, and release
+                // the root only after the rollback persisted.
+                if (!started && !handledFailure) {
+                    void (async () => {
+                        let residues;
+                        try {
+                            residues = await laneRootReservations(workspace);
+                        }
+                        catch {
+                            return;
+                        }
+                        for (const reservation of residues) {
+                            if (reservation.session !== sessionId ||
+                                (reservation.callId !== callId && reservation.launchCallId !== callId) ||
+                                reservation.status !== 'pending') {
+                                continue;
+                            }
+                            let rolledBack = true;
+                            if (reservation.change !== undefined) {
+                                const written = await rollbackProvisionalLaneDispatch(workspace, reservation.change, reservation.lane ?? reservation.laneKey, reservation.callId);
+                                rolledBack = written.ok;
+                                if (!written.ok) {
+                                    rememberLaneDispatchFailure(workspace, reservation.change, written.reason);
+                                }
+                            }
+                            if (rolledBack) {
+                                await releaseLaneRoot(workspace, reservation.callId, sessionId).catch(() => undefined);
+                            }
+                        }
+                    })().catch(() => undefined);
                 }
             }
             // A successful worker receipt names an activation, not the child
@@ -8497,21 +9268,15 @@ export function apply(ctx, config = {}, observers) {
                         laneStartResults.delete(key);
                         laneStartReceipts.delete(key);
                         if (pending.root !== undefined) {
-                            // The child ended before this response: keep its settled root before
-                            // the reservation goes away, or a resume would look rootless.
-                            const pendingRoot = pending.root;
-                            void (async () => {
-                                const retiredHandle = [...retiredHere].find((handle) => tokens.has(handle)) ??
-                                    [...tokens]
-                                        .map((token) => retiredLaneRunHandles.get(`${sessionId}\u0000${token}`))
-                                        .find((handle) => handle !== undefined);
-                                const saved = retiredHandle === undefined
-                                    ? false
-                                    : await rememberRetiredRoot(await laneRootStoreRoot(workspace), retiredHandle, pendingRoot, sessionId);
-                                if (saved) {
-                                    await releaseLaneRoot(workspace, pending.reservationCallId ?? callId, sessionId, pending.store).catch(() => undefined);
-                                }
-                            })().catch(() => undefined);
+                            // The child ended before this response: confirm and publish its
+                            // delivery and keep its settled root before releasing the reservation.
+                            const retiredHandle = [...retiredHere].find((handle) => tokens.has(handle)) ??
+                                [...tokens]
+                                    .map((token) => retiredLaneRunHandles.get(`${sessionId}\u0000${token}`))
+                                    .find((handle) => handle !== undefined);
+                            if (retiredHandle !== undefined) {
+                                void settleCompletedLaneStart(workspace, sessionId, pending, retiredHandle, pending.root).catch(() => undefined);
+                            }
                         }
                         return;
                     }
@@ -8558,20 +9323,9 @@ export function apply(ctx, config = {}, observers) {
                             laneStartResults.delete(key);
                             laneStartReceipts.delete(key);
                             if (current.root !== undefined) {
-                                // The child ended before this response: keep its settled root before
-                                // the reservation goes away, or a resume would look rootless.
-                                const retiredHandle = resolved ??
-                                    [...retiredHere].find((handle) => tokens.has(handle)) ??
-                                    [...tokens]
-                                        .map((token) => retiredLaneRunHandles.get(`${sessionId}\u0000${token}`))
-                                        .find((handle) => handle !== undefined);
-                                const storeRoot = await laneRootStoreRoot(workspace);
-                                const saved = retiredHandle === undefined
-                                    ? false
-                                    : await rememberRetiredRoot(storeRoot, retiredHandle, current.root, sessionId);
-                                if (saved) {
-                                    await releaseLaneRoot(workspace, current.reservationCallId ?? callId, sessionId, current.store).catch(() => undefined);
-                                }
+                                // The child ended before this response: confirm and publish its
+                                // delivery and keep its settled root before releasing the reservation.
+                                await settleCompletedLaneStart(workspace, sessionId, current, resolved, current.root);
                             }
                             return;
                         }
@@ -8585,13 +9339,9 @@ export function apply(ctx, config = {}, observers) {
                             else if (observed !== undefined &&
                                 retiredLaneChild(sessionId, observed.handle) &&
                                 current.root !== undefined) {
-                                // The child ended before this response: keep its settled root before
-                                // the reservation goes away, or a resume would look rootless.
-                                const storeRoot = await laneRootStoreRoot(workspace);
-                                const saved = await rememberRetiredRoot(storeRoot, observed.handle, current.root, sessionId);
-                                if (saved) {
-                                    await releaseLaneRoot(workspace, current.reservationCallId ?? callId, sessionId, current.store).catch(() => undefined);
-                                }
+                                // The child ended before this response: confirm and publish its
+                                // delivery and keep its settled root before releasing the reservation.
+                                await settleCompletedLaneStart(workspace, sessionId, current, observed.handle, current.root);
                             }
                             else {
                                 laneStartReceipts.set(key, resolved);
@@ -8711,6 +9461,16 @@ export function apply(ctx, config = {}, observers) {
                     arguments: args,
                 });
             }
+            if (exec.name === 'work_checkpoint' && observation.ok) {
+                void executionService
+                    .recordSessionActivity({
+                    workspaceId: workspace,
+                    sessionId,
+                    kind: 'checkpoint',
+                    observedAt: journal.time(),
+                })
+                    .catch(() => undefined);
+            }
             const command = isShellTool ? shellCommandOf(exec) : undefined;
             if (command !== undefined &&
                 shellOutcome.ok &&
@@ -8739,6 +9499,7 @@ export function apply(ctx, config = {}, observers) {
                 if (results.length > 50)
                     results.shift();
                 sessionShellResults.set(sessionId, results);
+                refreshSessionReviewRedFlags(workspace, sessionId);
             }
             const resultSession = String(session.id);
             const resultTurn = turns.get(resultSession);
@@ -8893,6 +9654,25 @@ export function apply(ctx, config = {}, observers) {
                         const assignmentId = subagentRuntime === undefined
                             ? undefined
                             : capturedAssignmentIdForChild(subagentRuntime, String(info.id));
+                        if (executionService.sessionReviewEnabled &&
+                            !executionService.isReviewProcessSession(String(info.id))) {
+                            void executionService
+                                .observeSessionPrompt({
+                                workspaceId: workspace,
+                                repositoryId: workspace,
+                                sessionId: String(info.id),
+                                parentSessionId: parent,
+                                role: 'subagent',
+                                requestEventId: `subagent:${String(info.runId)}`,
+                            })
+                                .then(() => executionService.recordSessionActivity({
+                                workspaceId: workspace,
+                                sessionId: String(info.id),
+                                kind: 'subagent_start',
+                                observedAt: journal.time(),
+                            }))
+                                .catch(() => undefined);
+                        }
                         void executionService
                             .observeRuntime(workspace, {
                             ...(assignmentId === undefined ? {} : { assignmentId }),
@@ -8922,7 +9702,7 @@ export function apply(ctx, config = {}, observers) {
                         const resumedWorkspace = workspaceFor(services, agent.session);
                         if (resumedWorkspace !== undefined) {
                             if (resumed.change !== undefined && resumed.lane !== undefined) {
-                                void recordLaneDispatch(resumedWorkspace, resumed.change, resumed.lane, handle).catch(() => undefined);
+                                void recordLaneDispatch(resumedWorkspace, resumed.change, resumed.lane, handle, resumed.callId).catch(() => undefined);
                             }
                             void (async () => {
                                 await forgetRetiredRoot(await laneRootStoreRoot(resumedWorkspace), handle, String(agent.session.id));
@@ -8987,6 +9767,23 @@ export function apply(ctx, config = {}, observers) {
                                 stopReason: describe(info.stopReason),
                             })
                                 .then(async () => {
+                                const reviewChild = executionService.isReviewProcessSession(String(info.id));
+                                if (executionService.sessionReviewEnabled && !reviewChild) {
+                                    await executionService
+                                        .pauseExitedSubagentSession(endWorkspace, String(info.id))
+                                        .catch(() => undefined);
+                                    await executionService
+                                        .recordSessionActivity({
+                                        workspaceId: endWorkspace,
+                                        sessionId: endParent,
+                                        kind: 'worker_end',
+                                        observedAt: journal.time(),
+                                    })
+                                        .catch(() => undefined);
+                                    refreshSessionReviewRedFlags(endWorkspace, endParent);
+                                }
+                                if (reviewChild)
+                                    return;
                                 await executionService.recordSessionMilestone(endWorkspace, endParent, 'worker_end', undefined, `worker:${String(info.runId ?? info.id)}:end`);
                                 await executionService.recordSessionMilestone(endWorkspace, endParent, 'resource_release', undefined, `worker:${String(info.runId ?? info.id)}:release`);
                                 await executionService.deliverLeadReturns(endWorkspace);
@@ -9013,6 +9810,7 @@ export function apply(ctx, config = {}, observers) {
                                 lane: assignment.planTag ?? assignment.laneKey,
                                 ...(assignment.root === undefined ? {} : { root: assignment.root }),
                                 assignment: assignment.handle,
+                                reservation: reserved?.reservationCallId ?? reserved?.callId ?? assignment.callId,
                             });
                         }
                     }
@@ -9022,29 +9820,26 @@ export function apply(ctx, config = {}, observers) {
                         void (async () => {
                             const ownerSession = String(agent.session.id);
                             const durable = await laneRootReservationOfChild(workspace, handle, ownerSession).catch(() => undefined);
-                            const deliver = async (change, lane, root, assignment) => {
-                                if (root === undefined)
-                                    return;
-                                try {
-                                    const head = (await defaultGit(['rev-parse', 'HEAD'], root))
-                                        .toString('utf8')
-                                        .trim();
-                                    if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(head)) {
-                                        await recordLaneDelivery(workspace, change, lane, head, assignment);
-                                    }
-                                }
-                                catch {
-                                    // A lane whose head cannot be read stays unresolved in the handoff.
-                                }
-                            };
-                            if (exitingLanes.length > 0) {
-                                await Promise.all(exitingLanes.map((entry) => deliver(entry.change, entry.lane, entry.root ?? reserved?.root ?? durable?.root, entry.assignment)));
+                            const allReservations = await laneRootReservations(workspace).catch(() => undefined);
+                            const own = allReservations?.find((entry) => entry.session === ownerSession &&
+                                ((reserved !== undefined &&
+                                    entry.callId === (reserved.reservationCallId ?? reserved.callId)) ||
+                                    entry.callId === durable?.callId ||
+                                    entry.child === handle));
+                            const owner = own ?? durable;
+                            // A superseded launch cannot claim the lane or overwrite the
+                            // current owner's delivered head. If neither read can confirm an
+                            // owner, keep the delivery blocked rather than guessing.
+                            const superseded = owner?.superseded === true || (owner === undefined && allReservations === undefined);
+                            if (!superseded && exitingLanes.length > 0) {
+                                await Promise.all(exitingLanes.map((entry) => deliverLaneCommit(workspace, entry.change, entry.lane, entry.root ?? reserved?.root ?? durable?.root, entry.assignment, entry.reservation ?? durable?.callId)));
                             }
-                            else {
+                            else if (!superseded) {
                                 const fallbackChange = reserved?.change ?? durable?.change;
                                 const fallbackLane = reserved?.lane ?? durable?.lane;
+                                const fallbackReservation = reserved?.reservationCallId ?? reserved?.callId ?? durable?.callId;
                                 if (fallbackChange !== undefined && fallbackLane !== undefined) {
-                                    await deliver(fallbackChange, fallbackLane, reserved?.root ?? durable?.root, handle);
+                                    await deliverLaneCommit(workspace, fallbackChange, fallbackLane, reserved?.root ?? durable?.root, handle, fallbackReservation);
                                 }
                             }
                             const durableRoot = reserved?.root ??
@@ -9206,10 +10001,13 @@ export function apply(ctx, config = {}, observers) {
                 cancelPendingTimeoutObligations(disposedWorkspace, String(agent.session.id), disposedTurn);
                 finalizeTimeoutObligations(disposedWorkspace, String(agent.session.id), disposedTurn);
             }
-        }
-        if (disposedWorkspace !== undefined) {
-            cancelReviewFactWork(disposedWorkspace);
             heavyTasks.fence(disposedWorkspace);
+            if (executionService.sessionReviewEnabled) {
+                void executionService
+                    .closeSessionReview(disposedWorkspace, String(agent.session.id), 'completed', 'completion')
+                    .catch(() => undefined);
+            }
+            cancelReviewFactWork(disposedWorkspace);
         }
         const expectedGenerations = new Map(runGenerations);
         // Runs created after this event belong to the replacement agent.
@@ -10109,6 +10907,9 @@ export function apply(ctx, config = {}, observers) {
             const published = await writeCommit(workspace, merged, auth, cancelled);
             if (!published)
                 return current;
+            // Refresh after this write: an earlier refresh that overlapped it may have
+            // dropped an incomplete listing and left the active-run prompt stale.
+            void refreshPromptRuns(workspace);
         }
         // A disposal can fence the session during the write; the lock serializes
         // the writers, but the fence and the session generation are set
@@ -10117,8 +10918,10 @@ export function apply(ctx, config = {}, observers) {
             const replacement = interruptedFrom();
             // The compensating interrupted state must land after a disposal raced the
             // successful rename, even though the cancelled predicate is now true.
-            if (replacement !== merged)
+            if (replacement !== merged) {
                 await writeCommit(workspace, replacement, auth);
+                void refreshPromptRuns(workspace);
+            }
             return replacement;
         }
         return merged;
@@ -10273,6 +11076,28 @@ export function apply(ctx, config = {}, observers) {
         bumpRunGeneration(runId);
         return resumed;
     };
+    /**
+     * Retire an interrupted, unauthorized explicit review request under the
+     * current policy refusal: the run keeps its history but loses pending
+     * dispatch eligibility through the existing explicit-request consumption.
+     */
+    const retirePolicyPending = async (workspace, runId, auth) => {
+        await withRunLock(workspace, runId, () => retirePolicyPendingLocked(workspace, runId, auth)).catch(() => undefined);
+    };
+    /** The locked form for callers already holding the per-run lifecycle lock. */
+    const retirePolicyPendingLocked = async (workspace, runId, auth) => {
+        const current = await readAuthenticatedRun(workspace, runId, auth).catch(() => undefined);
+        if (current === undefined || current.status !== 'interrupted')
+            return;
+        if (current.context.explicitReview !== true ||
+            current.context.explicitReviewConsumed === true) {
+            return;
+        }
+        const retired = consumeReviewRequest(current);
+        if (retired === current)
+            return;
+        await writeCommit(workspace, retired, auth).catch(() => undefined);
+    };
     const settledReviewsByWorkspace = new WorkspaceKeyedMap();
     /**
      * The durable record scan is cached briefly; a 4s poll must not re-read the
@@ -10303,7 +11128,11 @@ export function apply(ctx, config = {}, observers) {
         // The verdict ends exactly the unit obligations it actually covers: a grown
         // or shrunk section or a moved digest keeps its own due row.
         const retained = dueReviewsByWorkspace.get(workspace) ?? [];
-        const next = retained.filter((row) => !settledReviewCovers(entry, row));
+        // Keep a blocking settlement's row so a batch start can report its stored
+        // disposition; a PASS still ends the obligation. Due feeds filter settled
+        // rows through uncoveredDueReviews, so this retention never presents the
+        // unit as newly due.
+        const next = retained.filter((row) => !settledReviewCovers(entry, row) || entry.verdict !== 'PASS');
         if (next.length !== retained.length) {
             dueReviewsByWorkspace.set(workspace, next);
             persistDueReviews(workspace);
@@ -10380,8 +11209,64 @@ export function apply(ctx, config = {}, observers) {
                 : Date.now(),
         });
     };
+    const policyRecovery = createPolicyRecoveryStore();
+    const pendingPolicyConfirmations = new Map();
     /** Advance one run through its verified evidence; a deferred step never steers. */
     const reviewScheduler = new ReviewScheduler(reviewQueue, {
+        policyRecovery,
+        listRuns: async (targetWorkspace) => {
+            const auth = storedAuth ?? (await ensureAuth());
+            return auth === undefined ? [] : await listAuthenticatedRuns(targetWorkspace, auth);
+        },
+        legacyTaskScopeDigest: async (request, taskId) => {
+            const ws = request.context.workspace;
+            if (typeof ws !== 'string' || ws === '')
+                return undefined;
+            const plan = await readTasksPlan(ws, request.change).catch(() => undefined);
+            if (plan === undefined)
+                return undefined;
+            const owned = reviewOwnedPaths(plan, { taskId });
+            if (owned.length === 0)
+                return undefined;
+            const scopeTree = await scopedReviewTree(ws, join(ws, 'openspec', 'changes', request.change), owned, defaultGit, AbortSignal.timeout(reviewTimeoutMs())).catch(() => undefined);
+            if (scopeTree === undefined)
+                return undefined;
+            return preparedReviewDigest({
+                specDigest: request.prepared.specDigest,
+                tree: scopeTree,
+                artifactDigest: request.prepared.artifactDigest ?? request.prepared.specDigest,
+            }, request.step);
+        },
+        releaseOwnerOverride: (runId) => {
+            ownerOverrideRuns.delete(runId);
+        },
+        ownerOverrideApplies: (runId, request, settled) => {
+            const grant = ownerOverrideRuns.get(runId);
+            if (grant === undefined)
+                return false;
+            const covered = settled.covered;
+            const recordScope = typeof settled.record.scopeDigest === 'string' ? settled.record.scopeDigest : undefined;
+            const currentDigest = preparedReviewDigest(request.prepared, request.step);
+            const bound = recordScope !== undefined
+                ? request.prepared.scopeDigest === recordScope
+                : settled.digest === currentDigest;
+            return (bound &&
+                sameWorkspace(grant.workspace, request.context.workspace) &&
+                grant.session === request.session &&
+                grant.definitionId === request.definition.id &&
+                grant.rule === reviewIdentityOf(request.definition, request.step) &&
+                grant.phase ===
+                    reviewPhase(request.step.review?.scope ?? 'whole', request.step.review?.phase) &&
+                grant.change === request.change &&
+                grant.recordPath === settled.recordPath &&
+                grant.digest === settled.digest &&
+                grant.verdict === settled.verdict &&
+                grant.fingerprint === JSON.stringify(settled.record) &&
+                grant.taskIds.length === covered.length &&
+                grant.taskIds.every((id) => covered.includes(id)) &&
+                (grant.taskId === undefined ||
+                    grant.taskId === (request.prepared.section?.recordId ?? request.task?.id)));
+        },
         // The live reference object, not a snapshot: its getters must survive so a
         // settings edit changes the next retry decision.
         readTimeoutMs: reviewTimeoutMs,
@@ -10407,7 +11292,48 @@ export function apply(ctx, config = {}, observers) {
             notifyObserver(observer === undefined ? undefined : () => observer(structuredClone(status)));
         },
         onRecordedReview: (targetWorkspace, result, stepId) => {
+            const recorded = result.record;
+            if (recorded !== undefined &&
+                (recorded.verdict === 'PASS' ||
+                    recorded.verdict === 'FINDINGS' ||
+                    (recorded.verdict === 'ERROR' && isTerminalReviewRecord(recorded)))) {
+                ownerOverrideRuns.delete(result.run.id);
+            }
             retainTerminalReview(targetWorkspace, result, stepId);
+            if (executionService.enabled &&
+                result.record?.verdict === 'FINDINGS' &&
+                typeof result.run.context.name === 'string' &&
+                CHANGE_NAME.test(result.run.context.name) &&
+                result.run.definition.id !== 'integration-review') {
+                const changeName = result.run.context.name;
+                void (async () => {
+                    const assignment = await activeChangeLeadAssignmentFor(targetWorkspace, changeName);
+                    if (assignment?.leadSessionId === undefined)
+                        return;
+                    await loadDefinitions(targetWorkspace).catch(() => undefined);
+                    const definition = (definitionsByWorkspace.get(targetWorkspace) ?? []).find((entry) => entry.id === result.run.definition.id);
+                    if (definition === undefined)
+                        return;
+                    const routed = await routeManagedFindings({
+                        workspace: assignment.canonicalWorkspace,
+                        change: changeName,
+                        definition,
+                        record: result.record,
+                        accountableOwner: assignment.leadSessionId,
+                        changeLead: { assignment, generation: assignment.generation, authoritative: true },
+                    }).catch(() => undefined);
+                    if (routed === undefined || !routed.ok)
+                        return;
+                    await executionService
+                        .updateChangeLeadDelivery(assignment.canonicalWorkspace, {
+                        change: changeName,
+                        generation: assignment.generation,
+                        leadSessionId: assignment.leadSessionId,
+                        obligations: [`findings:${routed.route.routeKey}`],
+                    })
+                        .catch(() => undefined);
+                })();
+            }
             if (executionService.enabled &&
                 (result.record?.verdict === 'PASS' ||
                     result.record?.verdict === 'FINDINGS' ||
@@ -10431,22 +11357,24 @@ export function apply(ctx, config = {}, observers) {
             const auth = storedAuth;
             if (auth === undefined)
                 return settledRun;
-            // The settlement guard compares against the durable pre-settlement
-            // revision, not the new timestamp the settlement itself carries.
-            const stored = await readAuthenticatedRun(targetWorkspace, settledRun.id, auth).catch(() => undefined);
-            // A reviewer settlement must not erase the current once-only refusal
-            // budget or its recorded violations.
-            const merged = stored === undefined
-                ? settledRun
-                : {
-                    ...settledRun,
-                    ...(stored.turnBlocks === undefined ? {} : { turnBlocks: stored.turnBlocks }),
-                    ...(stored.turnBlocksTurn === undefined
-                        ? {}
-                        : { turnBlocksTurn: stored.turnBlocksTurn }),
-                    violations: stored.violations,
-                };
-            const persisted = await persistRun(targetWorkspace, merged, auth, runGeneration(settledRun.id), undefined, stored?.updatedAt);
+            const persisted = await withRunLock(targetWorkspace, settledRun.id, async () => {
+                // The settlement guard compares against the durable pre-settlement
+                // revision, not the new timestamp the settlement itself carries.
+                const stored = await readAuthenticatedRun(targetWorkspace, settledRun.id, auth).catch(() => undefined);
+                // A reviewer settlement must not erase the current once-only refusal
+                // budget or its recorded violations.
+                const merged = stored === undefined
+                    ? settledRun
+                    : {
+                        ...settledRun,
+                        ...(stored.turnBlocks === undefined ? {} : { turnBlocks: stored.turnBlocks }),
+                        ...(stored.turnBlocksTurn === undefined
+                            ? {}
+                            : { turnBlocksTurn: stored.turnBlocksTurn }),
+                        violations: stored.violations,
+                    };
+                return await persistRunLocked(targetWorkspace, merged, auth, runGeneration(settledRun.id), undefined, stored?.updatedAt);
+            });
             // A cancelled or failed attempt must not hold the definition's turn key.
             forgetSettledTriggerKey(seen, settledRun);
             return persisted;
@@ -10511,6 +11439,9 @@ export function apply(ctx, config = {}, observers) {
      * A per-process hint; after a restart the run is interrupted and matched again.
      */
     const resumedReviewUnits = new Map();
+    const ownerOverrideGrants = new Map();
+    /** Authorizations consumed at admission, revalidated before activation. */
+    const ownerOverrideRuns = new Map();
     /** Runs this host resumed; a resumed run performs no fresh-round restart cleanup. */
     const resumedRunIds = new Set();
     /** Owner sessions whose one load-time adoption pass already ran. */
@@ -11022,7 +11953,16 @@ export function apply(ctx, config = {}, observers) {
     /** The one shared integration-readiness decision for the current live facts. */
     const integrationReadinessOf = (workspace, change, branch, signal) => cachedReviewFact(workspace, `integration-readiness:${workspace}:${change}:${branch ?? ''}`, () => integrationReadinessOfUncached(workspace, change, branch, signal));
     const integrationReadinessOfUncached = async (workspace, change, branch, signal) => {
-        const handoff = await readLaneHandoff(workspace, change);
+        const dispatchFailure = laneDispatchFailures.get(laneDispatchKey(workspace, change));
+        if (dispatchFailure !== undefined) {
+            return {
+                ready: false,
+                state: 'unverifiable',
+                detail: `the lane dispatch assignment could not be persisted: ${dispatchFailure.slice(0, 300)}`,
+                remedy: 'repair the persisted lane handoff and retry',
+            };
+        }
+        const handoff = await readLaneHandoffWithReservations(workspace, change);
         if (!handoff.ok) {
             return {
                 ready: false,
@@ -11032,10 +11972,22 @@ export function apply(ctx, config = {}, observers) {
             };
         }
         const { live, settled } = await reviewFeedFacts(workspace);
+        const definitions = definitionsByWorkspace.get(workspace) ?? [];
+        const current = await settledReviewsForChange(workspace, change, definitions, authenticatedRunLookup);
+        if (!current.ok) {
+            return {
+                ready: false,
+                state: 'unverifiable',
+                detail: current.reason,
+                remedy: 'repair the local review record and retry',
+            };
+        }
         // Only the newest settlement of one unit decides its current outcome: an
         // earlier FINDINGS is history once a later PASS covers the same unit.
         const newest = new Map();
-        for (const entry of settled) {
+        for (const entry of [...current.entries, ...settled]) {
+            if (entry.change !== change || entry.unit !== 'tasks')
+                continue;
             const key = `${entry.change}\u0000${entry.unit}\u0000${settledTaskUnitKey(entry)}`;
             const prior = newest.get(key);
             if (prior === undefined || Date.parse(entry.settledAt) > Date.parse(prior.settledAt)) {
@@ -11188,6 +12140,21 @@ export function apply(ctx, config = {}, observers) {
             if (writeAt === undefined) {
                 return await persistRun(workspace, completeNotApplicable(run, journal.time()), auth, generation, sessionGenerationAtStart, run.updatedAt, aborted);
             }
+        }
+        // A published covering PASS reconciles a leftover conflict marker before
+        // any stored-PASS settlement, including the intake fast path.
+        const integrationReviewStep = definition.steps.find((entry) => entry.executor === 'review' &&
+            entry.review?.phase === 'integration' &&
+            entry.review.scope !== 'task');
+        const integrationChange = run.context.name;
+        if (integrationReviewStep !== undefined &&
+            typeof integrationChange === 'string' &&
+            CHANGE_NAME.test(integrationChange)) {
+            await reconcileConflictObligation({
+                workspace,
+                change: integrationChange,
+                runGit: defaultGit,
+            });
         }
         const pending = run.steps.find((step) => step.state === 'open' || step.state === 'blocked');
         const sessionId = String(agent.session.id);
@@ -11378,17 +12345,130 @@ export function apply(ctx, config = {}, observers) {
                         ? {}
                         : { covered: sectionValue.covered.map((entry) => entry.id) }),
                 });
+                // A direct owner confirmation authorizes exactly one exceptional round
+                // for one explicit unit and the exact blocking settlement it was asked
+                // about. Consume it here only after revalidating that full binding.
+                const storedRoundIsCurrent = async (settled) => {
+                    if (settled.verdict === 'PASS' || spec.scope !== 'task')
+                        return true;
+                    const soleCovered = sectionValue !== undefined && sectionValue.covered.length === 1
+                        ? sectionValue.covered[0]
+                        : undefined;
+                    const legacyTaskId = soleCovered !== undefined && soleCovered.id === settled.record.taskId
+                        ? soleCovered.id
+                        : undefined;
+                    const effectiveSection = legacyTaskId === undefined ? sectionValue : undefined;
+                    const recordScope = typeof settled.record.scopeDigest === 'string' ? settled.record.scopeDigest : undefined;
+                    if (recordScope !== undefined) {
+                        const plan = await readTasksPlan(workspace, change);
+                        const owned = reviewOwnedPaths(plan, legacyTaskId !== undefined
+                            ? { taskId: legacyTaskId }
+                            : sectionValue !== undefined
+                                ? { sectionKey: sectionValue.key }
+                                : task !== undefined
+                                    ? { taskId: task.id }
+                                    : {});
+                        const scopeTree = await scopedReviewTree(workspace, changeDir, owned, defaultGit, AbortSignal.timeout(30_000)).catch(() => undefined);
+                        if (scopeTree === undefined)
+                            return false;
+                        const digest = preparedReviewDigest({
+                            specDigest,
+                            tree: scopeTree,
+                            artifactDigest: specDigest,
+                            ...(effectiveSection === undefined ? {} : { section: effectiveSection }),
+                        }, step);
+                        return digest === recordScope;
+                    }
+                    const tree = await reviewInputTree(workspace, { dir: changeDir }, defaultGit, AbortSignal.timeout(30_000)).catch(() => undefined);
+                    const live = await worktreeDigest(workspace, defaultGit, AbortSignal.timeout(30_000)).catch(() => undefined);
+                    const digests = reviewUnitDigests({
+                        step,
+                        ...(effectiveSection === undefined ? {} : { section: effectiveSection }),
+                        specDigest,
+                        ...(tree === undefined ? {} : { tree }),
+                        ...(live === undefined ? {} : { live }),
+                    });
+                    return digests.includes(settled.digest);
+                };
+                let ownerOverrideConsumed = false;
+                let overrideSettlement = storedRound;
+                if (overrideSettlement === undefined &&
+                    sectionValue !== undefined &&
+                    sectionValue.covered.length === 1 &&
+                    sectionValue.covered[0] !== undefined) {
+                    const legacy = await readSettledReviewRound({
+                        workspace,
+                        definition: reviewDefinition,
+                        step,
+                        change,
+                        recordId: sectionValue.covered[0].id,
+                    }).catch(() => undefined);
+                    if (legacy !== undefined && legacy.verdict !== 'PASS')
+                        overrideSettlement = legacy;
+                }
+                if (overrideSettlement !== undefined && overrideSettlement.verdict !== 'PASS') {
+                    const grantId = typeof reviewRun.context.ownerOverrideGrant === 'string'
+                        ? reviewRun.context.ownerOverrideGrant
+                        : undefined;
+                    const grant = grantId === undefined ? undefined : ownerOverrideGrants.get(grantId);
+                    if (grantId !== undefined && grant !== undefined) {
+                        const covered = overrideSettlement.covered;
+                        const matches = sameWorkspace(grant.workspace, workspace) &&
+                            grant.session === reviewRun.session &&
+                            grant.definitionId === reviewDefinition.id &&
+                            grant.rule === reviewIdentityOf(reviewDefinition, step) &&
+                            grant.phase === reviewPhase(spec.scope, spec.phase) &&
+                            grant.change === change &&
+                            grant.recordPath === overrideSettlement.recordPath &&
+                            grant.digest === overrideSettlement.digest &&
+                            grant.verdict === overrideSettlement.verdict &&
+                            grant.fingerprint === JSON.stringify(overrideSettlement.record) &&
+                            grant.taskIds.length === covered.length &&
+                            grant.taskIds.every((id) => covered.includes(id)) &&
+                            (grant.taskId === undefined || grant.taskId === recordId);
+                        if (matches) {
+                            ownerOverrideGrants.delete(grantId);
+                            ownerOverrideRuns.set(reviewRun.id, grant);
+                            ownerOverrideConsumed = true;
+                        }
+                    }
+                }
                 if (storedRound !== undefined) {
-                    // An explicit start bypasses the settlement only until its own round
-                    // publishes a verdict; once its step carries a record at the unit
-                    // path, the normal settlement applies to every later advance — even
-                    // when another round later replaced the shared record. The consumed
-                    // marker leaves the covered-approval validation active.
-                    const stored = reviewRun.steps.find((entry) => entry.id === step.id);
-                    const published = stored?.evidence?.kind === 'record' && stored.evidence.path === storedRound.recordPath;
-                    const explicitPending = reviewRun.context.explicitReview === true &&
-                        reviewRun.context.explicitReviewConsumed !== true;
-                    if (!explicitPending || published) {
+                    // An explicit start is selection intent, not authorization: a matching
+                    // blocking settlement suppresses it until inputs or coverage move.
+                    // A task or section verdict's freshness is decided by the scheduler
+                    // against its prepared digest/scopeDigest, so non-PASS task verdicts
+                    // are handed there; PASS reuse and whole-scope verdicts settle here.
+                    const taskScope = spec.scope === 'task';
+                    const current = taskScope && storedRound.verdict !== 'PASS'
+                        ? await storedRoundIsCurrent(storedRound)
+                        : true;
+                    let policyRecoveryRun = isCyberPolicyRecord(storedRound.record) && policyRecovery.boundTo(reviewRun.id);
+                    if (!policyRecoveryRun && policyRecovery.boundTo(reviewRun.id)) {
+                        const refusal = await policyRefusalFor({
+                            workspace,
+                            definition: reviewDefinition,
+                            step,
+                            change,
+                            ...(recordId === undefined ? {} : { recordId }),
+                            ...(sectionValue === undefined
+                                ? {}
+                                : { covered: sectionValue.covered.map((entry) => entry.id) }),
+                            ...(spec.phase === 'integration'
+                                ? await currentConflictAt(workspace, change).then((conflictAt) => conflictAt === undefined ? {} : { conflictAt })
+                                : {}),
+                            readRuns: async () => listAuthenticatedRuns(workspace, auth),
+                        }).catch(() => undefined);
+                        policyRecoveryRun =
+                            refusal?.basis === 'run-diagnostic' &&
+                                refusal.blocked === true &&
+                                refusal.recordPath === storedRound.recordPath &&
+                                refusal.record.digest === storedRound.digest &&
+                                refusal.recordFingerprint === policyRecordFingerprint(storedRound.record);
+                    }
+                    if ((!taskScope || storedRound.verdict === 'PASS' || current) &&
+                        !ownerOverrideConsumed &&
+                        !policyRecoveryRun) {
                         const settledRun = await settleStoredReviewRound({
                             run: reviewRun,
                             definition: reviewDefinition,
@@ -11397,8 +12477,19 @@ export function apply(ctx, config = {}, observers) {
                             settled: storedRound,
                             now: journal.time(),
                         });
-                        forgetResumedUnit();
-                        return consumeReviewRequest(settledRun);
+                        // A local PASS whose portable approval is missing or nonmatching is
+                        // not a settlement: leave the unit eligible for an ordinary round.
+                        const refusedPass = storedRound.verdict === 'PASS' &&
+                            settledRun.steps.find((entry) => entry.id === step.id)?.state !== 'done';
+                        if (!refusedPass) {
+                            if (storedRound.verdict === 'PASS' &&
+                                spec.phase === 'integration' &&
+                                spec.scope !== 'task') {
+                                await reconcileConflictObligation({ workspace, change, runGit: defaultGit });
+                            }
+                            forgetResumedUnit();
+                            return consumeReviewRequest(settledRun);
+                        }
                     }
                 }
                 else if (sectionValue !== undefined) {
@@ -11430,6 +12521,20 @@ export function apply(ctx, config = {}, observers) {
                         return setRunStatus(settleStep(reviewRun, step.id, 'cancelled', { at: journal.time(), reason }), 'cancelled', journal.time(), reason);
                     }
                 }
+                // An exceptional owner-authorized round that fails without a new
+                // verdict preserves the prior blocking record: the diagnostic stays on
+                // the run and no replacement ERROR record is published.
+                const preserveExceptionalFailure = (error, failureClass) => {
+                    if (typeof reviewRun.context.ownerOverrideGrant !== 'string')
+                        return undefined;
+                    const at = journal.time();
+                    const reason = `the owner-authorized exceptional review attempt failed without a new verdict (${failureClass}): ${error}; the prior blocking verdict is preserved and the failure diagnostic stays on the run`;
+                    ownerOverrideRuns.delete(reviewRun.id);
+                    return {
+                        run: setRunStatus(settleStep(reviewRun, step.id, 'failed', { at, reason, failureClass }), 'failed', at, reason),
+                        error,
+                    };
+                };
                 const failurePrepared = async () => {
                     const liveTree = spec.scope === 'task' || bindsWorktree
                         ? await workerWorktreeDigest(workspace).catch(() => undefined)
@@ -11480,21 +12585,23 @@ export function apply(ctx, config = {}, observers) {
                     const prepared = await failurePrepared();
                     if (aborted())
                         return undefined;
-                    const failure = await recordReviewFailure({
-                        run: reviewRun,
-                        definition: reviewDefinition,
-                        step,
-                        reviewer: { id: spec.target, provider: 'unconfigured' },
-                        context,
-                        change,
-                        ...(task === undefined ? {} : { task }),
-                        prepared,
-                        session: sessionId,
-                        error: resolved.error,
-                        failureClass: 'config',
-                        now: journal.time(),
-                        cancelled: aborted,
-                    });
+                    const exceptionalFailure = preserveExceptionalFailure(resolved.error, 'config');
+                    const failure = exceptionalFailure ??
+                        (await recordReviewFailure({
+                            run: reviewRun,
+                            definition: reviewDefinition,
+                            step,
+                            reviewer: { id: spec.target, provider: 'unconfigured' },
+                            context,
+                            change,
+                            ...(task === undefined ? {} : { task }),
+                            prepared,
+                            session: sessionId,
+                            error: resolved.error,
+                            failureClass: 'config',
+                            now: journal.time(),
+                            cancelled: aborted,
+                        }));
                     retainTerminalReview(workspace, failure, step.id);
                     // The stop can land during the record write: abandon the advance and
                     // leave the run open; the record stays as evidence.
@@ -11511,21 +12618,24 @@ export function apply(ctx, config = {}, observers) {
                     const prepared = await failurePrepared();
                     if (aborted())
                         return undefined;
-                    const failure = await recordReviewFailure({
-                        run: reviewRun,
-                        definition: reviewDefinition,
-                        step,
-                        reviewer: resolved.reviewer,
-                        context,
-                        change,
-                        ...(task === undefined ? {} : { task }),
-                        prepared,
-                        session: sessionId,
-                        error: `review target "${resolved.reviewer.id}" (provider "${resolved.reviewer.provider}") cannot start: the host subagent service is unavailable; register a subagent provider or restart the host with the subagent service, then re-run the review`,
-                        failureClass: 'provider-not-started',
-                        now: journal.time(),
-                        cancelled: aborted,
-                    });
+                    const unavailable = `review target "${resolved.reviewer.id}" (provider "${resolved.reviewer.provider}") cannot start: the host subagent service is unavailable; register a subagent provider or restart the host with the subagent service, then re-run the review`;
+                    const exceptionalFailure = preserveExceptionalFailure(unavailable, 'provider-not-started');
+                    const failure = exceptionalFailure ??
+                        (await recordReviewFailure({
+                            run: reviewRun,
+                            definition: reviewDefinition,
+                            step,
+                            reviewer: resolved.reviewer,
+                            context,
+                            change,
+                            ...(task === undefined ? {} : { task }),
+                            prepared,
+                            session: sessionId,
+                            error: unavailable,
+                            failureClass: 'provider-not-started',
+                            now: journal.time(),
+                            cancelled: aborted,
+                        }));
                     retainTerminalReview(workspace, failure, step.id);
                     // The stop can land during the record write: abandon the advance and
                     // leave the run open; the record stays as evidence.
@@ -11917,6 +13027,11 @@ export function apply(ctx, config = {}, observers) {
                                         threadSequence: snapshot.threadSequence,
                                         section: frozen,
                                         ...(scopeDigest === undefined ? {} : { scopeDigest }),
+                                        ...(scopeDigest === undefined
+                                            ? {
+                                                refusalInputDigest: sectionReviewDigest(frozen, snapshot.specDigest, snapshot.tree),
+                                            }
+                                            : {}),
                                     },
                                     digest: sectionReviewDigest(frozen, snapshot.specDigest, snapshot.tree),
                                     liveDigest: liveTree === undefined
@@ -11948,6 +13063,13 @@ export function apply(ctx, config = {}, observers) {
                                     frozenChangeDir: snapshot.changeDir,
                                     unit: { taskId: task.id },
                                 });
+                            const refusalInputDigest = scopeDigest === undefined
+                                ? preparedReviewDigest({
+                                    specDigest: snapshot.specDigest,
+                                    tree: snapshot.tree,
+                                    artifactDigest: snapshot.specDigest,
+                                }, step)
+                                : undefined;
                             return {
                                 prepared: {
                                     specDigest: snapshot.specDigest,
@@ -11956,6 +13078,7 @@ export function apply(ctx, config = {}, observers) {
                                     reviewCwd: snapshot.worktree,
                                     threadSequence: snapshot.threadSequence,
                                     ...(scopeDigest === undefined ? {} : { scopeDigest }),
+                                    ...(refusalInputDigest === undefined ? {} : { refusalInputDigest }),
                                 },
                                 digest: reviewDigest({
                                     scope: 'task',
@@ -11976,6 +13099,9 @@ export function apply(ctx, config = {}, observers) {
                                 section: liveSection,
                                 unit: { sectionKey: section.key },
                             });
+                            const contentTree = scopeDigest === undefined
+                                ? await reviewInputTree(workspace, { dir: changeDir }, defaultGit, AbortSignal.timeout(reviewTimeoutMs())).catch(() => undefined)
+                                : undefined;
                             return {
                                 prepared: {
                                     specDigest,
@@ -11986,6 +13112,11 @@ export function apply(ctx, config = {}, observers) {
                                     ...(await reviewThreadBaselineOption()),
                                     section: liveSection,
                                     ...(scopeDigest === undefined ? {} : { scopeDigest }),
+                                    ...(contentTree === undefined
+                                        ? {}
+                                        : {
+                                            refusalInputDigest: sectionReviewDigest(liveSection, specDigest, contentTree),
+                                        }),
                                 },
                                 digest: sectionReviewDigest(liveSection, specDigest, liveTree),
                                 liveDigest: liveTree === undefined
@@ -12004,6 +13135,16 @@ export function apply(ctx, config = {}, observers) {
                                 frozenChangeDir: changeDir,
                                 unit: { taskId: task.id },
                             });
+                        const contentTree = scopeDigest === undefined
+                            ? await reviewInputTree(workspace, { dir: changeDir }, defaultGit, AbortSignal.timeout(reviewTimeoutMs())).catch(() => undefined)
+                            : undefined;
+                        const refusalInputDigest = contentTree === undefined
+                            ? undefined
+                            : preparedReviewDigest({
+                                specDigest,
+                                tree: contentTree,
+                                artifactDigest: specDigest,
+                            }, step);
                         return {
                             prepared: {
                                 specDigest,
@@ -12013,6 +13154,7 @@ export function apply(ctx, config = {}, observers) {
                                 liveCwd: liveAttemptCwd,
                                 ...(await reviewThreadBaselineOption()),
                                 ...(scopeDigest === undefined ? {} : { scopeDigest }),
+                                ...(refusalInputDigest === undefined ? {} : { refusalInputDigest }),
                             },
                             digest: reviewDigest({
                                 scope: 'task',
@@ -12260,12 +13402,14 @@ export function apply(ctx, config = {}, observers) {
                         // disabled queue fails loud instead of starting an unmanaged child.
                         if (aborted())
                             return undefined;
-                        const failure = await recordReviewFailure({
-                            ...request,
-                            error: 'the native review queue is disabled; Release A runs reviews only through reviewQueue — enable it in the workflows row config and re-run',
-                            failureClass: 'config',
-                            cancelled: aborted,
-                        }).catch(() => undefined);
+                        const queueDisabled = 'the native review queue is disabled; Release A runs reviews only through reviewQueue — enable it in the workflows row config and re-run';
+                        const failure = preserveExceptionalFailure(queueDisabled, 'config') ??
+                            (await recordReviewFailure({
+                                ...request,
+                                error: queueDisabled,
+                                failureClass: 'config',
+                                cancelled: aborted,
+                            }).catch(() => undefined));
                         if (failure !== undefined)
                             retainTerminalReview(workspace, failure, step.id);
                         if (current.prepared.reviewCwd !== undefined) {
@@ -12918,6 +14062,12 @@ export function apply(ctx, config = {}, observers) {
         let preparedWholeFacts;
         if (integrationReview || conflictReview) {
             const targetChange = earlyChange;
+            if (integrationReview) {
+                const managedRefusal = await prepareOutside(() => managedExitReadinessRefusal(input.workspace, targetChange));
+                if (managedRefusal !== undefined) {
+                    return { kind: 'refused', reason: managedRefusal };
+                }
+            }
             const integrationPlanPath = join(input.workspace, 'openspec', 'changes', targetChange, 'tasks.md');
             const prepared = await prepareOutside(async () => {
                 for (let attempt = 0; attempt < 4; attempt += 1) {
@@ -12956,6 +14106,116 @@ export function apply(ctx, config = {}, observers) {
                     kind: 'refused',
                     reason: `integration review for "${targetChange}" is not ready: ${prepared.readiness.detail}; ${prepared.readiness.remedy}`,
                 };
+            }
+        }
+        {
+            const policyStep = input.step?.executor === 'review'
+                ? input.step
+                : input.activationStep?.executor === 'review'
+                    ? input.activationStep
+                    : undefined;
+            const policyChange = input.context.name;
+            if (policyStep?.review !== undefined &&
+                typeof policyChange === 'string' &&
+                CHANGE_NAME.test(policyChange)) {
+                const policyRecordId = typeof input.context.taskId === 'string'
+                    ? input.context.taskId
+                    : policyStep.review.scope === 'task' &&
+                        typeof input.context.section === 'string' &&
+                        input.context.section !== ''
+                        ? sectionRecordId(input.context.section)
+                        : undefined;
+                let covered = Array.isArray(input.context.taskIds)
+                    ? input.context.taskIds.filter((id) => typeof id === 'string')
+                    : undefined;
+                if (covered === undefined && policyStep.review.scope === 'task') {
+                    if (typeof input.context.section === 'string' && input.context.section !== '') {
+                        try {
+                            const plan = await readTasksPlan(input.workspace, policyChange);
+                            covered = resolveTaskSection(plan, input.context.section, policyChange).covered.map((task) => task.id);
+                        }
+                        catch {
+                            covered = undefined;
+                        }
+                    }
+                    else if (typeof input.context.taskId === 'string') {
+                        covered = [input.context.taskId];
+                    }
+                }
+                const conflictAt = policyStep.review.phase === 'integration'
+                    ? await currentConflictAt(input.workspace, policyChange).catch(() => undefined)
+                    : undefined;
+                const refusal = await policyRefusalFor({
+                    workspace: input.workspace,
+                    definition: input.definition,
+                    step: policyStep,
+                    change: policyChange,
+                    ...(policyRecordId === undefined ? {} : { recordId: policyRecordId }),
+                    ...(policyStep.review.scope === 'task' && covered !== undefined ? { covered } : {}),
+                    ...(conflictAt === undefined ? {} : { conflictAt }),
+                    readRuns: async () => input.runs,
+                }).catch(() => undefined);
+                if (refusal?.blocked === true) {
+                    const record = refusal.record;
+                    const resolvedReviewer = resolveReviewer(reviewers, policyStep.review.target);
+                    const binding = {
+                        workspace: input.workspace,
+                        change: policyChange,
+                        rule: reviewIdentityOf(input.definition, policyStep),
+                        recordPath: refusal.recordPath,
+                        recordDigest: record.digest,
+                        recordError: record.error ?? '',
+                        inputDigest: record.refusalInputDigest ?? record.scopeDigest ?? record.digest,
+                        reviewerFingerprint: policyReviewerFingerprint(resolvedReviewer.ok
+                            ? resolvedReviewer.reviewer
+                            : { id: policyStep.review.target, provider: 'unconfigured' }),
+                    };
+                    if (policyRecovery.match(binding)) {
+                        // The operator confirmed one new activation; the scheduler consumes
+                        // the single-use authorization at its dispatch boundary.
+                    }
+                    else {
+                        // No valid host-confirmed authorization: retire every pending
+                        // explicit request for this unit so recovery, coverage rebinding,
+                        // and later closes cannot preserve it as dispatchable work.
+                        const retireIds = new Set();
+                        if (input.targetId !== undefined)
+                            retireIds.add(input.targetId);
+                        const wantedKey = policyStep.review?.scope === 'task'
+                            ? reviewKeyOfContext(policyStep, { ...input.context, name: policyChange })
+                            : undefined;
+                        for (const run of input.runs) {
+                            if (run.status !== 'interrupted' ||
+                                run.session !== input.sessionId ||
+                                run.definition.id !== input.definition.id ||
+                                run.context.name !== policyChange) {
+                                continue;
+                            }
+                            if (run.context.explicitReview !== true ||
+                                run.context.explicitReviewConsumed === true) {
+                                continue;
+                            }
+                            if (wantedKey !== undefined) {
+                                const runKey = run.reviewKey ?? reviewKeyOfContext(policyStep, run.context);
+                                if (runKey !== undefined && runKey !== wantedKey)
+                                    continue;
+                            }
+                            retireIds.add(run.id);
+                        }
+                        for (const runId of retireIds) {
+                            await retirePolicyPending(input.workspace, runId, input.auth);
+                        }
+                        if (input.explicit) {
+                            return {
+                                kind: 'refused',
+                                reason: policyRefusalGuidance(record, refusal.recordPath),
+                            };
+                        }
+                        else {
+                            return { kind: 'skipped' };
+                        }
+                    }
+                }
             }
         }
         // The review step whose cycle this start reserves: the step being activated
@@ -13039,9 +14299,25 @@ export function apply(ctx, config = {}, observers) {
                 const verdict = record.verdict;
                 const settled = verdict === 'PASS' ||
                     verdict === 'FINDINGS' ||
-                    (verdict === 'ERROR' && record.failureClass === 'invalid-output');
+                    (verdict === 'ERROR' && isTerminalReviewRecord(record));
                 if (!settled)
                     return false;
+                if (isCyberPolicyRecord(record)) {
+                    const refusal = await policyRefusalFor({
+                        workspace: input.workspace,
+                        definition: input.definition,
+                        step: reviewStep,
+                        change: name,
+                        ...(recordId === undefined ? {} : { recordId }),
+                        ...(Array.isArray(record.taskIds)
+                            ? { covered: record.taskIds.filter((id) => typeof id === 'string') }
+                            : {}),
+                        ...(reviewStep.review?.phase === 'integration'
+                            ? await currentConflictAt(input.workspace, name).then((conflictAt) => conflictAt === undefined ? {} : { conflictAt })
+                            : {}),
+                    }).catch(() => undefined);
+                    return refusal?.comparison !== 'changed';
+                }
                 if (reviewStep.review?.phase === 'integration') {
                     const merge = await readMergeState(input.workspace, name).catch(() => undefined);
                     if (merge === undefined || !merge.ok)
@@ -13073,9 +14349,29 @@ export function apply(ctx, config = {}, observers) {
                                 branchHead: head,
                                 runGit: defaultGit,
                                 ...(input.signal === undefined ? {} : { signal: input.signal }),
-                            }).catch(() => ({ ok: false }));
-                            return clean.ok;
+                            }).catch(() => ({ ok: false, detail: undefined }));
+                            if (!clean.ok) {
+                                const currentScoped = await verifyScopedIntegrationCurrent({
+                                    workspace: input.workspace,
+                                    change: name,
+                                    record,
+                                    branchHead: head,
+                                    runGit: defaultGit,
+                                    ...(input.signal === undefined ? {} : { signal: input.signal }),
+                                }).catch(() => ({ ok: false, detail: undefined }));
+                                if (!currentScoped.ok)
+                                    return false;
+                            }
                         }
+                    }
+                    if (verdict === 'PASS') {
+                        const ledgerError = await integrationConformanceRecordError({
+                            workspace: input.workspace,
+                            change: name,
+                            record: record,
+                        }).catch(() => 'the integration conformance ledger could not be verified');
+                        if (ledgerError !== undefined)
+                            return false;
                     }
                 }
                 // The record must cover exactly this unit: stale section coverage is a
@@ -14130,7 +15426,7 @@ export function apply(ctx, config = {}, observers) {
             : { kind: 'skipped' };
     };
     /** The shared readiness and conflict coverage a direct resume of an integration review must pass. */
-    const integrationResumeRefusal = async (workspace, prior) => {
+    const integrationResumeRefusal = async (workspace, prior, auth) => {
         await loadDefinitions(workspace);
         const definitions = definitionsByWorkspace.get(workspace) ?? [];
         const definition = definitions.find((entry) => entry.id === prior.definition.id);
@@ -14138,12 +15434,40 @@ export function apply(ctx, config = {}, observers) {
         if (definition === undefined || stepId === undefined)
             return undefined;
         const step = definition.steps.find((entry) => entry.id === stepId);
+        const change = prior.context.name;
+        if (step?.executor === 'review' &&
+            step.review !== undefined &&
+            typeof change === 'string' &&
+            CHANGE_NAME.test(change)) {
+            const recordId = typeof prior.context.taskId === 'string' ? prior.context.taskId : undefined;
+            const covered = Array.isArray(prior.context.taskIds)
+                ? prior.context.taskIds.filter((id) => typeof id === 'string')
+                : recordId === undefined
+                    ? undefined
+                    : [recordId];
+            const conflictAt = step.review.phase === 'integration'
+                ? await currentConflictAt(workspace, change).catch(() => undefined)
+                : undefined;
+            const refusal = await policyRefusalFor({
+                workspace,
+                definition,
+                step,
+                change,
+                ...(recordId === undefined ? {} : { recordId }),
+                ...(step.review.scope === 'task' && covered !== undefined ? { covered } : {}),
+                ...(conflictAt === undefined ? {} : { conflictAt }),
+                readRuns: async () => listAuthenticatedRuns(workspace, auth),
+            }).catch(() => undefined);
+            if (refusal?.blocked === true) {
+                await retirePolicyPendingLocked(workspace, prior.id, auth);
+                return policyRefusalGuidance(refusal.record, refusal.recordPath);
+            }
+        }
         if (definition.id !== 'integration-review' ||
             step?.executor !== 'review' ||
             step.review?.phase !== 'integration') {
             return undefined;
         }
-        const change = prior.context.name;
         if (typeof change !== 'string' || !CHANGE_NAME.test(change)) {
             return 'the integration review run names no valid change';
         }
@@ -14255,6 +15579,16 @@ export function apply(ctx, config = {}, observers) {
         if (!coverageOk) {
             const state = coverageFailureReason === 'missing-file' ? 'missing' : 'stale or invalid';
             return `the archive of "${change}" is refused: the task list is complete and the current integration-review PASS is ${state} (${(coverageDetail ?? 'the evidence is not current').slice(0, 200)}); run workflows(action: "start", definitionId: "integration-review", change: "${change}") and wait for its PASS, or use the archive button as the explicit override`;
+        }
+        if (rest.rule === 'integration-review') {
+            const conformance = await integrationConformanceStatus({
+                workspace,
+                change,
+                runGit: defaultGit,
+            });
+            if (!conformance.ok) {
+                return `the archive of "${change}" is refused: the task list is complete and the current integration-review PASS is not accepted (${conformance.detail.slice(0, 300)}); ${integrationFreshReviewRemedy(change)}, or use the archive button as the explicit override`;
+            }
         }
         const merge = await readMergeState(workspace, change);
         if (!merge.ok) {
@@ -14759,7 +16093,7 @@ export function apply(ctx, config = {}, observers) {
                                                 try {
                                                     const prior = await readAuthenticatedRun(workspace, runId, activeAuth);
                                                     if (prior !== undefined) {
-                                                        const denied = await integrationResumeRefusal(workspace, prior);
+                                                        const denied = await integrationResumeRefusal(workspace, prior, activeAuth);
                                                         if (denied !== undefined) {
                                                             refusal = denied;
                                                             return undefined;
@@ -15049,6 +16383,13 @@ export function apply(ctx, config = {}, observers) {
                     try {
                         if (cancelled()) {
                             return { kind: 'deny', reason: STOPPED_ADMISSION_REASON };
+                        }
+                        const archiveDependencyRefusal = await executionService.changeCompletionRefusal(workspace, archive.change);
+                        if (archiveDependencyRefusal !== undefined) {
+                            return {
+                                kind: 'deny',
+                                reason: `the archive of "${archive.change}" is refused: ${archiveDependencyRefusal}`,
+                            };
                         }
                         const decision = await decideArchiveAuthorization(workspace, archive.change, {
                             ...(archiveAuth === undefined ? {} : { auth: archiveAuth }),
@@ -15681,6 +17022,19 @@ export function apply(ctx, config = {}, observers) {
                 applyPreExecuteSideEffects(exec, workspace, sessionId, entryTurn);
                 return await next();
             }
+            if (protectedOperation === undefined) {
+                try {
+                    const refusal = await executionWriteRefusal(exec, workspace, sessionId);
+                    if (refusal !== undefined)
+                        return { kind: 'deny', reason: refusal };
+                }
+                catch (error) {
+                    return {
+                        kind: 'deny',
+                        reason: `workflows: the execution write guard failed internally (${boundedError(error)}); nothing was written`,
+                    };
+                }
+            }
             const definitions = definitionsReady(workspace);
             if (definitions === undefined) {
                 backgroundTask(workspace, 'definitions', async () => {
@@ -16174,10 +17528,42 @@ export function apply(ctx, config = {}, observers) {
                     }
                     if (mergeError !== undefined) {
                         const pendingOnError = await readPendingMergeHead();
+                        const conflictAt = {
+                            baseHead: pinnedBase,
+                            branchHead: pinnedBranch,
+                        };
+                        const recordObligation = async () => {
+                            const recorded = await writeMergeState(managed.changeWorkspace, managed.change, {
+                                version: 1,
+                                baseRef: managed.base,
+                                baseHead: pinnedBase,
+                                branchHead: pinnedBranch,
+                                state: 'review-required',
+                                conflictAt,
+                            });
+                            if (!recorded.ok) {
+                                throw new Error(`RESULT_UNVERIFIED: the merge conflict could not be recorded (${recorded.reason}); the merge state was left untouched`);
+                            }
+                        };
                         // Never abort a foreign or unreadable merge state; only the merge
                         // this operation started (MERGE_HEAD === pinnedBranch) is ours.
+                        // The confirmed or uncertain recovery obligation is persisted first.
                         if (!pendingOnError.readable) {
+                            const recorded = await writeMergeState(managed.changeWorkspace, managed.change, {
+                                version: 1,
+                                baseRef: managed.base,
+                                baseHead: pinnedBase,
+                                branchHead: pinnedBranch,
+                                state: 'review-required',
+                                conflictAt,
+                            }).catch(() => ({ ok: false, reason: 'the merge state write failed' }));
+                            if (!recorded.ok) {
+                                throw new Error(`RESULT_UNVERIFIED: the target worktree merge state is unreadable and the recovery obligation could not be recorded (${recorded.reason}); no merge state was aborted`);
+                            }
                             throw new Error('RESULT_UNVERIFIED: the target worktree merge state could not be read after a failed merge; no merge state was aborted');
+                        }
+                        if (pendingOnError.head !== undefined) {
+                            await recordObligation();
                         }
                         if (pendingOnError.head !== undefined && pendingOnError.head !== pinnedBranch) {
                             throw new Error('RESULT_UNVERIFIED: the target worktree has a foreign unfinished merge; it was left untouched');
@@ -16371,6 +17757,14 @@ export function apply(ctx, config = {}, observers) {
                                             status: 'DENY',
                                         };
                                     }
+                                    const archiveDependencyRefusal = await executionService.changeCompletionRefusal(workspace, archive.change);
+                                    if (archiveDependencyRefusal !== undefined) {
+                                        return {
+                                            allow: false,
+                                            reason: `the archive of "${archive.change}" is refused: ${archiveDependencyRefusal}`,
+                                            status: 'DENY',
+                                        };
+                                    }
                                     const auth = storedAuth ?? (await ensureAuth());
                                     const decision = await decideArchiveAuthorization(workspace, archive.change, {
                                         ...(auth === undefined ? {} : { auth }),
@@ -16556,12 +17950,19 @@ export function apply(ctx, config = {}, observers) {
                     if (stopped()) {
                         return managedMergeFailure('workflows: the call was stopped before the Change Lead write; nothing was written');
                     }
-                    const assignment = Object.values(state.changeLeads ?? {}).find((entry) => entry.state === 'active' && entry.leadSessionId === sessionId);
-                    if (assignment === undefined)
-                        return await next();
                     if (shell.escaped) {
                         return managedMergeFailure('workflows: the Change Lead shell write target escapes its canonical workspace; nothing was written');
                     }
+                    const authorized = await executionService.authorizeSessionWrite(workspace, {
+                        sessionId,
+                        paths,
+                    });
+                    if (!authorized.ok) {
+                        return managedMergeFailure(`workflows: ${authorized.reason}; nothing was written`);
+                    }
+                    const assignment = Object.values(state.changeLeads ?? {}).find((entry) => entry.state === 'active' && entry.leadSessionId === sessionId);
+                    if (assignment === undefined)
+                        return await next();
                     const fold = (value) => {
                         const normalized = normalize(resolve(value))
                             .replaceAll('\\', '/')
@@ -16701,7 +18102,9 @@ export function apply(ctx, config = {}, observers) {
             const reserved = await reserveLaneRootWhenFree(guardWorkspace, {
                 root,
                 callId,
-                laneKey: resumedLane ?? name,
+                // Both installed guards key a resume by the worker name they were asked
+                // to resolve; the section identity is kept separately in change/lane.
+                laneKey: typeof name === 'string' && name !== '' ? name : (resumedLane ?? ''),
                 session: sessionId,
                 ...(resumedChange === undefined ? {} : { change: resumedChange }),
                 ...(resumedLane === undefined ? {} : { lane: resumedLane }),
@@ -16720,7 +18123,14 @@ export function apply(ctx, config = {}, observers) {
                 ...(resumedLane === undefined ? {} : { lane: resumedLane }),
             });
             if (resumedChange !== undefined && resumedLane !== undefined) {
-                await recordLaneDispatch(guardWorkspace, resumedChange, resumedLane, callId).catch(() => undefined);
+                const written = await recordProvisionalLaneDispatch(guardWorkspace, resumedChange, resumedLane, callId);
+                if (!written.ok) {
+                    pendingLaneResumes.delete(resumeKey);
+                    rememberLaneDispatchFailure(guardWorkspace, resumedChange, written.reason);
+                    await releaseLaneRoot(guardWorkspace, callId, sessionId, reserved.store).catch(() => undefined);
+                    return deny(`lane root guard: the lane dispatch assignment could not be persisted (${written.reason}); nothing was sent.`);
+                }
+                clearLaneDispatchFailure(guardWorkspace, resumedChange);
             }
             return allow(resumeKey);
         }
@@ -16728,36 +18138,7 @@ export function apply(ctx, config = {}, observers) {
             return deny('lane root guard: the resumed writer needs its worktree root reserved, but the reservation could not be committed; nothing was sent.');
         }
     };
-    const LANE_GUARD_PREPARATION_WAIT_MS = 1_000;
     const laneGuardWaiters = new Map();
-    const waitForLaneGuard = (key, signal, deadline) => new Promise((resolve) => {
-        let settled = false;
-        let timer;
-        const wake = () => {
-            if (settled)
-                return;
-            settled = true;
-            if (timer !== undefined)
-                clearTimeout(timer);
-            signal?.removeEventListener('abort', wake);
-            const waiters = laneGuardWaiters.get(key);
-            waiters?.delete(wake);
-            if (waiters !== undefined && waiters.size === 0)
-                laneGuardWaiters.delete(key);
-            resolve();
-        };
-        const remaining = deadline - Date.now();
-        if (remaining <= 0 || pluginDisposed || signal?.aborted === true) {
-            resolve();
-            return;
-        }
-        timer = setTimeout(wake, remaining);
-        timer.unref?.();
-        signal?.addEventListener('abort', wake, { once: true });
-        const waiters = laneGuardWaiters.get(key) ?? new Set();
-        waiters.add(wake);
-        laneGuardWaiters.set(key, waiters);
-    });
     const wakeLaneGuardWaiters = (key) => {
         const waiters = laneGuardWaiters.get(key);
         if (waiters === undefined)
@@ -16797,6 +18178,45 @@ export function apply(ctx, config = {}, observers) {
             finally {
                 sendMessageLaneGuardPreparing.delete(key);
                 wakeLaneGuardWaiters(key);
+            }
+        });
+    };
+    /** Persist the actual resumed call id against its earlier reservation in the background. */
+    const prepareSendMessageLaunchBinding = (workspace, sessionId, generation, key, resumeKey, resume, launchCallId) => {
+        backgroundTask(workspace, 'send-message-lane-bind', async () => {
+            try {
+                await bindLaneRootLaunchCall(workspace, resume.callId, resume.session, launchCallId, resume.store);
+                if (pluginDisposed || sessionGeneration(sessionId) !== generation)
+                    return;
+                const current = sendMessageLaneGuards.get(key);
+                if (current === undefined || current.bindingCallId !== launchCallId)
+                    return;
+                sendMessageLaneGuards.set(key, {
+                    kind: current.kind,
+                    ...(current.reason === undefined ? {} : { reason: current.reason }),
+                    ...(current.resumeKey === undefined ? {} : { resumeKey: current.resumeKey }),
+                    boundCallId: launchCallId,
+                });
+                const pending = pendingLaneResumes.get(resumeKey);
+                if (pending !== undefined) {
+                    pendingLaneResumes.set(resumeKey, { ...pending, requestedCallId: launchCallId });
+                }
+            }
+            catch (error) {
+                if (pluginDisposed || sessionGeneration(sessionId) !== generation)
+                    return;
+                const current = sendMessageLaneGuards.get(key);
+                if (current === undefined || current.bindingCallId !== launchCallId)
+                    return;
+                sendMessageLaneGuards.set(key, {
+                    kind: current.kind,
+                    ...(current.reason === undefined ? {} : { reason: current.reason }),
+                    ...(current.resumeKey === undefined ? {} : { resumeKey: current.resumeKey }),
+                    bindFailure: {
+                        callId: launchCallId,
+                        reason: error instanceof Error ? error.message : String(error),
+                    },
+                });
             }
         });
     };
@@ -16952,7 +18372,7 @@ export function apply(ctx, config = {}, observers) {
                                     const reserved = await reserveLaneRoot(workspace, {
                                         root: checked.root,
                                         callId,
-                                        laneKey: target.laneKey,
+                                        laneKey: target.planTag ?? target.laneKey,
                                         session,
                                         ...(target.change === '' ? {} : { change: target.change }),
                                         lane: target.planTag ?? target.laneKey,
@@ -16980,13 +18400,36 @@ export function apply(ctx, config = {}, observers) {
                                     }
                                     else {
                                         rememberPendingLaneStart(session, callId, target, checked.root, reserved.store, key);
-                                        outcome = {
-                                            identityKey,
-                                            kind: 'continue',
-                                            effectiveCwdReal,
-                                            verifiedRoot: checked.root,
-                                            verifiedStore: reserved.store,
-                                        };
+                                        let dispatchFailure;
+                                        if (target.change !== '') {
+                                            const written = await recordProvisionalLaneDispatch(workspace, target.change, target.planTag ?? target.laneKey, callId);
+                                            if (written.ok) {
+                                                clearLaneDispatchFailure(workspace, target.change);
+                                            }
+                                            else {
+                                                dispatchFailure = written.reason;
+                                                rememberLaneDispatchFailure(workspace, target.change, written.reason);
+                                            }
+                                        }
+                                        if (dispatchFailure !== undefined) {
+                                            forgetPendingLaneStart(session, callId);
+                                            await releaseLaneRoot(workspace, callId, session, reserved.store).catch(() => undefined);
+                                            outcome = {
+                                                identityKey,
+                                                kind: 'deny',
+                                                verifiedRoot: checked.root,
+                                                reason: `lane root guard: the lane dispatch assignment could not be persisted (${dispatchFailure}); the write start was not launched.`,
+                                            };
+                                        }
+                                        else {
+                                            outcome = {
+                                                identityKey,
+                                                kind: 'continue',
+                                                effectiveCwdReal,
+                                                verifiedRoot: checked.root,
+                                                verifiedStore: reserved.store,
+                                            };
+                                        }
                                     }
                                 }
                             }
@@ -17019,7 +18462,7 @@ export function apply(ctx, config = {}, observers) {
                 }
                 if (pluginDisposed || sessionGeneration(session) !== requestedGeneration)
                     return;
-                storeWorkerLaneGuard(key, outcome);
+                storeWorkerLaneGuard(key, { ...outcome, callId });
             }
             finally {
                 workerLaneGuardPreparing.delete(key);
@@ -17048,6 +18491,7 @@ export function apply(ctx, config = {}, observers) {
                     retryTargetReal !== undefined &&
                     retryTargetReal === prepared.verifiedRoot) {
                     if (pending !== undefined &&
+                        pending.admitted !== true &&
                         pending.root === prepared.verifiedRoot &&
                         pending.store === prepared.verifiedStore &&
                         pending.laneKey === target.laneKey &&
@@ -17056,13 +18500,43 @@ export function apply(ctx, config = {}, observers) {
                         pending.change === target.change &&
                         pending.planTag === target.planTag &&
                         pending.cwd === target.cwd) {
-                        storeWorkerLaneGuard(key, { ...prepared, revalidated: true });
+                        const reservationId = pending.reservationCallId ?? pending.callId;
+                        try {
+                            await bindLaneRootLaunchCall(workspace, reservationId, session, callId, pending.store);
+                        }
+                        catch (error) {
+                            if (pluginDisposed || sessionGeneration(session) !== requestedGeneration)
+                                return;
+                            storeWorkerLaneGuard(key, {
+                                ...prepared,
+                                revalidated: true,
+                                bindFailure: {
+                                    callId,
+                                    reason: error instanceof Error ? error.message : String(error),
+                                },
+                            });
+                            return;
+                        }
+                        if (pluginDisposed || sessionGeneration(session) !== requestedGeneration)
+                            return;
+                        const queue = pendingLaneStarts.get(session) ?? [];
+                        pendingLaneStarts.set(session, queue.map((entry) => entry.operationKey === key
+                            ? {
+                                ...entry,
+                                callId,
+                                ...(reservationId === callId
+                                    ? {}
+                                    : { reservationCallId: entry.reservationCallId ?? reservationId }),
+                            }
+                            : entry));
+                        storeWorkerLaneGuard(key, { ...prepared, revalidated: true, launchCallId: callId });
                         return;
                     }
                 }
                 workerLaneGuards.delete(key);
-                const reservationCallId = pending?.callId ?? callId;
-                forgetPendingLaneStart(session, reservationCallId);
+                const pendingCallId = pending?.callId ?? callId;
+                const reservationCallId = pending?.reservationCallId ?? pendingCallId;
+                forgetPendingLaneStart(session, pendingCallId);
                 prepareWorkerLaneRoot(workspace, session, requestedGeneration, key, target, reservationCallId, effectiveCwd, cwd, identityKey);
             }
             finally {
@@ -17090,39 +18564,148 @@ export function apply(ctx, config = {}, observers) {
                 const sessionId = String(agent.session.id);
                 const generation = sessionGeneration(sessionId);
                 const key = sendMessageLaneGuardKey(activeWorkspace, sessionId, generation, exec);
-                const deadline = Date.now() + LANE_GUARD_PREPARATION_WAIT_MS;
-                const stopped = () => pluginDisposed ||
-                    exec.signal?.aborted === true ||
-                    sessionGeneration(sessionId) !== generation;
-                if (stopped())
-                    return { kind: 'deny', reason: STOPPED_ADMISSION_REASON };
-                let prepared = sendMessageLaneGuards.get(key);
-                while (prepared === undefined && !stopped() && Date.now() < deadline) {
-                    prepareSendMessageLaneGuard(exec, agent, activeWorkspace, sessionId, generation, key);
-                    await handlerLatency.excludeWait(() => waitForLaneGuard(key, exec.signal, deadline));
-                    prepared = sendMessageLaneGuards.get(key);
-                }
-                if (stopped())
-                    return { kind: 'deny', reason: STOPPED_ADMISSION_REASON };
+                const prepared = sendMessageLaneGuards.get(key);
                 if (prepared !== undefined) {
-                    sendMessageLaneGuards.delete(key);
-                    if (prepared.resumeKey !== undefined) {
-                        const resumed = pendingLaneResumes.get(prepared.resumeKey);
-                        if (resumed !== undefined) {
-                            pendingLaneResumes.set(prepared.resumeKey, {
-                                ...resumed,
-                                requestedCallId: String(exec.callId),
-                            });
-                        }
-                    }
                     if (prepared.kind === 'deny') {
+                        sendMessageLaneGuards.delete(key);
                         return {
                             kind: 'deny',
                             reason: prepared.reason ?? 'lane root guard refused the call; nothing was sent.',
                         };
                     }
-                    return await next();
+                    if (prepared.resumeKey === undefined) {
+                        sendMessageLaneGuards.delete(key);
+                        return await next();
+                    }
+                    const resumed = pendingLaneResumes.get(prepared.resumeKey);
+                    if (resumed === undefined) {
+                        sendMessageLaneGuards.delete(key);
+                        return {
+                            kind: 'deny',
+                            reason: 'lane root guard: the pending resume reservation is missing; nothing was sent.',
+                        };
+                    }
+                    const actualCallId = String(exec.callId);
+                    if (prepared.bindFailure !== undefined &&
+                        prepared.bindFailure.callId === actualCallId) {
+                        const reason = prepared.bindFailure.reason;
+                        sendMessageLaneGuards.set(key, {
+                            kind: prepared.kind,
+                            ...(prepared.reason === undefined ? {} : { reason: prepared.reason }),
+                            resumeKey: prepared.resumeKey,
+                        });
+                        return {
+                            kind: 'deny',
+                            reason: `lane root guard: the root reservation could not be verified or committed (${reason}); nothing was sent.`,
+                        };
+                    }
+                    if (prepared.bindFailure !== undefined) {
+                        // The failed binding belongs to an earlier refused retry. A new
+                        // call may start its own background binding attempt.
+                        const fresh = {
+                            kind: prepared.kind,
+                            ...(prepared.reason === undefined ? {} : { reason: prepared.reason }),
+                            resumeKey: prepared.resumeKey,
+                            bindingCallId: actualCallId,
+                        };
+                        sendMessageLaneGuards.set(key, fresh);
+                        prepareSendMessageLaunchBinding(activeWorkspace, sessionId, generation, key, prepared.resumeKey, resumed, actualCallId);
+                        rememberOwnPendingRefusal(sessionId, exec.callId, 'workflows state is being prepared; retry the call');
+                        return {
+                            kind: 'deny',
+                            reason: 'workflows state is being prepared; retry the call',
+                        };
+                    }
+                    if (prepared.boundCallId === actualCallId) {
+                        sendMessageLaneGuards.delete(key);
+                        pendingLaneResumes.set(prepared.resumeKey, {
+                            ...resumed,
+                            requestedCallId: actualCallId,
+                        });
+                        return await next();
+                    }
+                    if (prepared.boundCallId !== undefined) {
+                        // The saved reservation binding belongs to a call that never
+                        // received next(): the new retry atomically takes it over.
+                        if (prepared.claimingCallId !== undefined) {
+                            rememberOwnPendingRefusal(sessionId, exec.callId, 'workflows state is being prepared; retry the call');
+                            return {
+                                kind: 'deny',
+                                reason: 'workflows state is being prepared; retry the call',
+                            };
+                        }
+                        sendMessageLaneGuards.set(key, {
+                            ...prepared,
+                            claimingCallId: actualCallId,
+                        });
+                        try {
+                            await bindLaneRootLaunchCall(activeWorkspace, resumed.callId, resumed.session, actualCallId, resumed.store, {
+                                allowTakeover: true,
+                                expectedLaunchCallId: prepared.boundCallId,
+                                lockAttempts: 1,
+                            });
+                        }
+                        catch (error) {
+                            if (pluginDisposed || sessionGeneration(sessionId) !== generation) {
+                                return { kind: 'deny', reason: 'workflows state is being prepared; retry the call' };
+                            }
+                            const current = sendMessageLaneGuards.get(key);
+                            if (current?.claimingCallId === actualCallId) {
+                                const restored = {
+                                    kind: current.kind,
+                                    ...(current.reason === undefined ? {} : { reason: current.reason }),
+                                    ...(current.resumeKey === undefined ? {} : { resumeKey: current.resumeKey }),
+                                    ...(current.boundCallId === undefined ? {} : { boundCallId: current.boundCallId }),
+                                    ...(current.bindingCallId === undefined ? {} : { bindingCallId: current.bindingCallId }),
+                                    ...(current.bindFailure === undefined ? {} : { bindFailure: current.bindFailure }),
+                                };
+                                sendMessageLaneGuards.set(key, restored);
+                            }
+                            const reason = error instanceof Error ? error.message : String(error);
+                            if (error instanceof LaneRootStoreError &&
+                                reason.includes('the lane root lock is held')) {
+                                rememberOwnPendingRefusal(sessionId, exec.callId, 'workflows state is being prepared; retry the call');
+                                return {
+                                    kind: 'deny',
+                                    reason: 'workflows state is being prepared; retry the call',
+                                };
+                            }
+                            return {
+                                kind: 'deny',
+                                reason: `lane root guard: the root reservation could not be verified or committed (${reason}); nothing was sent.`,
+                            };
+                        }
+                        if (pluginDisposed || sessionGeneration(sessionId) !== generation) {
+                            return { kind: 'deny', reason: 'workflows state is being prepared; retry the call' };
+                        }
+                        if (sendMessageLaneGuards.get(key)?.claimingCallId !== actualCallId) {
+                            rememberOwnPendingRefusal(sessionId, exec.callId, 'workflows state is being prepared; retry the call');
+                            return {
+                                kind: 'deny',
+                                reason: 'workflows state is being prepared; retry the call',
+                            };
+                        }
+                        sendMessageLaneGuards.delete(key);
+                        pendingLaneResumes.set(prepared.resumeKey, {
+                            ...resumed,
+                            requestedCallId: actualCallId,
+                        });
+                        return await next();
+                    }
+                    if (prepared.bindingCallId === undefined) {
+                        sendMessageLaneGuards.set(key, {
+                            ...prepared,
+                            bindingCallId: actualCallId,
+                        });
+                        prepareSendMessageLaunchBinding(activeWorkspace, sessionId, generation, key, prepared.resumeKey, resumed, actualCallId);
+                    }
+                    rememberOwnPendingRefusal(sessionId, exec.callId, 'workflows state is being prepared; retry the call');
+                    return {
+                        kind: 'deny',
+                        reason: 'workflows state is being prepared; retry the call',
+                    };
                 }
+                prepareSendMessageLaneGuard(exec, agent, activeWorkspace, sessionId, generation, key);
                 rememberOwnPendingRefusal(sessionId, exec.callId, 'workflows state is being prepared; retry the call');
                 return {
                     kind: 'deny',
@@ -17154,108 +18737,230 @@ export function apply(ctx, config = {}, observers) {
             const generation = sessionGeneration(session);
             const identity = laneArgsIdentity(exec, sessionTurn, checkpointRoot);
             const key = `${workspaceStoreKey(workspace)}\u0000${session}\u0000${String(generation)}\u0000${exec.name}\u0000${identity}`;
-            const deadline = Date.now() + LANE_GUARD_PREPARATION_WAIT_MS;
-            const stopped = () => pluginDisposed ||
-                exec.signal?.aborted === true ||
-                sessionGeneration(session) !== generation;
-            const pendingRefusal = () => {
+            const earlierPending = pendingLaneStartByOperation(session, key);
+            if (earlierPending?.admitted === true) {
+                return {
+                    kind: 'deny',
+                    reason: `lane root guard: the lane launch was already admitted for call "${earlierPending.callId}"; nothing was started.`,
+                };
+            }
+            const preparedTarget = workerLaneStartTargets.get(key);
+            if (preparedTarget === undefined || preparedTarget.identity !== identity) {
+                if (preparedTarget !== undefined)
+                    workerLaneStartTargets.delete(key);
+                prepareWorkerLaneTarget(workspace, session, sessionTurn, exec.arguments, checkpointRoot, generation, key, identity, callId, effectiveCwd);
                 rememberOwnPendingRefusal(session, exec.callId, 'workflows state is being prepared; retry the call');
                 return {
                     kind: 'deny',
                     reason: 'workflows state is being prepared; retry the call',
                 };
-            };
-            for (;;) {
-                if (stopped())
-                    return { kind: 'deny', reason: STOPPED_ADMISSION_REASON };
-                const preparedTarget = workerLaneStartTargets.get(key);
-                if (preparedTarget === undefined || preparedTarget.identity !== identity) {
-                    if (preparedTarget !== undefined)
-                        workerLaneStartTargets.delete(key);
-                    if (Date.now() >= deadline)
-                        return pendingRefusal();
-                    prepareWorkerLaneTarget(workspace, session, sessionTurn, exec.arguments, checkpointRoot, generation, key, identity, callId, effectiveCwd);
-                    await handlerLatency.excludeWait(() => waitForLaneGuard(key, exec.signal, deadline));
-                    continue;
-                }
-                if (preparedTarget.denyReason !== undefined) {
+            }
+            if (preparedTarget.denyReason !== undefined) {
+                workerLaneStartTargets.delete(key);
+                return { kind: 'deny', reason: preparedTarget.denyReason };
+            }
+            const target = preparedTarget.target;
+            if (target === undefined) {
+                workerLaneStartTargets.delete(key);
+                return await next();
+            }
+            if (target.mode !== 'write') {
+                workerLaneStartTargets.delete(key);
+                rememberPendingLaneStart(session, callId, target, undefined, undefined, key);
+                return await next();
+            }
+            if (target.cwd === undefined) {
+                workerLaneStartTargets.delete(key);
+                return {
+                    kind: 'deny',
+                    reason: `lane root guard: lane "${target.laneKey}" runs in write mode and needs a cwd that resolves to its own sibling checkout; the lead root stays reserved for read lanes. Nothing was started.`,
+                };
+            }
+            const identityKey = workerLaneGuardIdentityKey(effectiveCwd, target.cwd, target);
+            const pendingForCall = pendingLaneStartByOperation(session, key);
+            const prepared = workerLaneGuards.get(key);
+            if (prepared !== undefined && prepared.identityKey === identityKey) {
+                if (prepared.kind === 'deny') {
                     workerLaneStartTargets.delete(key);
-                    return { kind: 'deny', reason: preparedTarget.denyReason };
-                }
-                const target = preparedTarget.target;
-                if (target === undefined) {
-                    workerLaneStartTargets.delete(key);
-                    return await next();
-                }
-                if (target.mode !== 'write') {
-                    workerLaneStartTargets.delete(key);
-                    rememberPendingLaneStart(session, callId, target, undefined, undefined, key);
-                    return await next();
-                }
-                if (target.cwd === undefined) {
-                    workerLaneStartTargets.delete(key);
-                    return {
-                        kind: 'deny',
-                        reason: `lane root guard: lane "${target.laneKey}" runs in write mode and needs a cwd that resolves to its own sibling checkout; the lead root stays reserved for read lanes. Nothing was started.`,
-                    };
-                }
-                const identityKey = workerLaneGuardIdentityKey(effectiveCwd, target.cwd, target);
-                const pendingForCall = pendingLaneStartFor(session, callId, key);
-                const prepared = workerLaneGuards.get(key);
-                if (prepared !== undefined && prepared.identityKey === identityKey) {
-                    if (prepared.kind === 'deny') {
-                        workerLaneStartTargets.delete(key);
-                        workerLaneGuards.delete(key);
+                    workerLaneGuards.delete(key);
+                    if (prepared.callId !== undefined && prepared.callId !== callId) {
+                        // A new call re-evaluates a previously refused preparation; the
+                        // old denial may have been caused by a root that is now free.
+                        const reservationCallId = pendingForCall?.reservationCallId ?? pendingForCall?.callId ?? callId;
+                        prepareWorkerLaneRoot(workspace, session, generation, key, target, reservationCallId, effectiveCwd, target.cwd, identityKey);
+                        rememberOwnPendingRefusal(session, exec.callId, 'workflows state is being prepared; retry the call');
                         return {
                             kind: 'deny',
-                            reason: prepared.reason ?? 'lane root guard refused the call; nothing was sent.',
+                            reason: 'workflows state is being prepared; retry the call',
                         };
                     }
-                    if (prepared.revalidated === true) {
-                        const pending = pendingForCall ?? pendingLaneStartFor(session, callId, key);
-                        if (pending !== undefined &&
-                            pending.root === prepared.verifiedRoot &&
-                            pending.store === prepared.verifiedStore &&
-                            pending.laneKey === target.laneKey &&
-                            pending.fingerprint === target.fingerprint &&
-                            pending.mode === target.mode &&
-                            pending.change === target.change &&
-                            pending.planTag === target.planTag &&
-                            pending.cwd === target.cwd) {
+                    return {
+                        kind: 'deny',
+                        reason: prepared.reason ?? 'lane root guard refused the call; nothing was sent.',
+                    };
+                }
+                if (prepared.revalidated === true) {
+                    const pending = pendingForCall;
+                    if (pending !== undefined &&
+                        pending.root === prepared.verifiedRoot &&
+                        pending.store === prepared.verifiedStore &&
+                        pending.laneKey === target.laneKey &&
+                        pending.fingerprint === target.fingerprint &&
+                        pending.mode === target.mode &&
+                        pending.change === target.change &&
+                        pending.planTag === target.planTag &&
+                        pending.cwd === target.cwd) {
+                        if (prepared.bindFailure !== undefined && prepared.bindFailure.callId === callId) {
+                            const reason = prepared.bindFailure.reason;
+                            storeWorkerLaneGuard(key, {
+                                identityKey: prepared.identityKey,
+                                kind: prepared.kind,
+                                ...(prepared.reason === undefined ? {} : { reason: prepared.reason }),
+                                ...(prepared.effectiveCwdReal === undefined
+                                    ? {}
+                                    : { effectiveCwdReal: prepared.effectiveCwdReal }),
+                                ...(prepared.verifiedRoot === undefined
+                                    ? {}
+                                    : { verifiedRoot: prepared.verifiedRoot }),
+                                ...(prepared.verifiedStore === undefined
+                                    ? {}
+                                    : { verifiedStore: prepared.verifiedStore }),
+                                revalidated: true,
+                                ...(prepared.launchCallId === undefined
+                                    ? {}
+                                    : { launchCallId: prepared.launchCallId }),
+                            });
+                            return {
+                                kind: 'deny',
+                                reason: `lane root guard: the root reservation could not be verified or committed (${reason}); the write start was not launched.`,
+                            };
+                        }
+                        if (prepared.launchCallId === callId) {
+                            // Consume the single prepared allow synchronously before next():
+                            // a concurrent retry can never reuse the same reservation.
                             workerLaneStartTargets.delete(key);
                             workerLaneGuards.delete(key);
+                            const queue = pendingLaneStarts.get(session) ?? [];
+                            const reservationId = pending.reservationCallId ?? pending.callId;
+                            pendingLaneStarts.set(session, queue.map((entry) => entry.operationKey === key
+                                ? {
+                                    ...entry,
+                                    callId,
+                                    ...(reservationId === callId
+                                        ? {}
+                                        : { reservationCallId: reservationId }),
+                                    admitted: true,
+                                }
+                                : entry));
                             return await next();
                         }
-                    }
-                    else if (prepared.verifiedRoot !== undefined &&
-                        prepared.effectiveCwdReal !== undefined) {
-                        if (Date.now() >= deadline)
-                            return pendingRefusal();
-                        // Re-resolve the canonical paths in the background at retry: a
-                        // junction/symlink retarget leaves the argument string unchanged
-                        // while the actual checkout moves, so only the canonical root
-                        // may authorize launch. Keep the prepared guard while the recheck
-                        // runs so another retry never re-reserves the occupied root.
+                        if (prepared.launchCallId !== undefined) {
+                            // The saved binding belongs to a retry that never reached
+                            // next(): this new call atomically takes over the unfinished
+                            // reservation binding before it may be admitted.
+                            if (prepared.claimingCallId !== undefined) {
+                                rememberOwnPendingRefusal(session, exec.callId, 'workflows state is being prepared; retry the call');
+                                return {
+                                    kind: 'deny',
+                                    reason: 'workflows state is being prepared; retry the call',
+                                };
+                            }
+                            storeWorkerLaneGuard(key, { ...prepared, claimingCallId: callId });
+                            const reservationId = pending.reservationCallId ?? pending.callId;
+                            try {
+                                await bindLaneRootLaunchCall(workspace, reservationId, session, callId, pending.store, {
+                                    allowTakeover: true,
+                                    expectedLaunchCallId: prepared.launchCallId,
+                                    lockAttempts: 1,
+                                });
+                            }
+                            catch (error) {
+                                if (pluginDisposed || sessionGeneration(session) !== generation) {
+                                    return { kind: 'deny', reason: 'workflows state is being prepared; retry the call' };
+                                }
+                                const current = workerLaneGuards.get(key);
+                                if (current?.claimingCallId === callId) {
+                                    const { claimingCallId: _claimed, ...restored } = current;
+                                    storeWorkerLaneGuard(key, restored);
+                                }
+                                const reason = error instanceof Error ? error.message : String(error);
+                                if (error instanceof LaneRootStoreError &&
+                                    reason.includes('the lane root lock is held')) {
+                                    rememberOwnPendingRefusal(session, exec.callId, 'workflows state is being prepared; retry the call');
+                                    return {
+                                        kind: 'deny',
+                                        reason: 'workflows state is being prepared; retry the call',
+                                    };
+                                }
+                                return {
+                                    kind: 'deny',
+                                    reason: `lane root guard: the root reservation could not be verified or committed (${reason}); the write start was not launched.`,
+                                };
+                            }
+                            if (pluginDisposed || sessionGeneration(session) !== generation) {
+                                return { kind: 'deny', reason: 'workflows state is being prepared; retry the call' };
+                            }
+                            if (workerLaneGuards.get(key)?.claimingCallId !== callId) {
+                                rememberOwnPendingRefusal(session, exec.callId, 'workflows state is being prepared; retry the call');
+                                return {
+                                    kind: 'deny',
+                                    reason: 'workflows state is being prepared; retry the call',
+                                };
+                            }
+                            workerLaneStartTargets.delete(key);
+                            workerLaneGuards.delete(key);
+                            const queue = pendingLaneStarts.get(session) ?? [];
+                            pendingLaneStarts.set(session, queue.map((entry) => entry.operationKey === key
+                                ? {
+                                    ...entry,
+                                    callId,
+                                    ...(reservationId === callId
+                                        ? {}
+                                        : { reservationCallId: reservationId }),
+                                    admitted: true,
+                                }
+                                : entry));
+                            return await next();
+                        }
+                        // The binding is confirmed only in the background; the handler
+                        // returns PENDING immediately and never waits on a file lock.
                         revalidateWorkerLaneGuard(workspace, session, generation, key, target, callId, effectiveCwd, target.cwd, identityKey, prepared);
-                        await handlerLatency.excludeWait(() => waitForLaneGuard(key, exec.signal, deadline));
-                        continue;
+                        rememberOwnPendingRefusal(session, exec.callId, 'workflows state is being prepared; retry the call');
+                        return {
+                            kind: 'deny',
+                            reason: 'workflows state is being prepared; retry the call',
+                        };
                     }
                 }
-                if (prepared !== undefined) {
-                    // The prepared allow is bound to a verified root and exact destination:
-                    // a replay with another cwd/lane identity or a retargeted canonical root
-                    // is discarded, never allowed; a missing verified root fails closed too.
-                    workerLaneGuards.delete(key);
-                    forgetPendingLaneStart(session, pendingForCall?.reservationCallId ?? callId);
+                else if (prepared.verifiedRoot !== undefined &&
+                    prepared.effectiveCwdReal !== undefined) {
+                    // Re-resolve the canonical paths in the background at retry: a
+                    // junction/symlink retarget leaves the argument string unchanged
+                    // while the actual checkout moves, so only the canonical root
+                    // may authorize launch. Keep the prepared guard while the recheck
+                    // runs so another retry never re-reserves the occupied root.
+                    revalidateWorkerLaneGuard(workspace, session, generation, key, target, callId, effectiveCwd, target.cwd, identityKey, prepared);
+                    rememberOwnPendingRefusal(session, exec.callId, 'workflows state is being prepared; retry the call');
+                    return {
+                        kind: 'deny',
+                        reason: 'workflows state is being prepared; retry the call',
+                    };
                 }
-                if (Date.now() >= deadline)
-                    return pendingRefusal();
-                const reservationCallId = pendingForCall?.reservationCallId ?? pendingForCall?.callId ?? callId;
-                prepareWorkerLaneRoot(workspace, session, generation, key, target, reservationCallId, effectiveCwd, target.cwd, identityKey);
-                await handlerLatency.excludeWait(() => waitForLaneGuard(key, exec.signal, deadline));
-                if (Date.now() >= deadline)
-                    return pendingRefusal();
             }
+            if (prepared !== undefined) {
+                // The prepared allow is bound to a verified root and exact destination:
+                // a replay with another cwd/lane identity or a retargeted canonical root
+                // is discarded, never allowed; a missing verified root fails closed too.
+                workerLaneGuards.delete(key);
+                forgetPendingLaneStart(session, pendingForCall?.reservationCallId ?? callId);
+            }
+            const reservationCallId = pendingForCall?.reservationCallId ?? pendingForCall?.callId ?? callId;
+            prepareWorkerLaneRoot(workspace, session, generation, key, target, reservationCallId, effectiveCwd, target.cwd, identityKey);
+            rememberOwnPendingRefusal(session, exec.callId, 'workflows state is being prepared; retry the call');
+            return {
+                kind: 'deny',
+                reason: 'workflows state is being prepared; retry the call',
+            };
         }
         catch (error) {
             if (error instanceof LaneRootStoreError) {
@@ -18715,9 +20420,17 @@ export function apply(ctx, config = {}, observers) {
                                 if (stopped())
                                     return;
                                 // A unit its own stored verdict settles starts no reviewer; the
-                                // close surface names it instead.
-                                if (unit.settled !== undefined)
+                                // close surface names it instead. A blocking settlement keeps a
+                                // retained row so batch starts can report its stored disposition.
+                                if (unit.settled !== undefined) {
+                                    const blocking = unit.settled.verdict === 'FINDINGS' ||
+                                        (unit.settled.verdict === 'ERROR' &&
+                                            unit.settled.failureClass === 'invalid-output');
+                                    if (blocking) {
+                                        dueRows.push(...dueRowsOf(change, unit, sectionUnitIdentity(change, unit) !== undefined));
+                                    }
                                     continue;
+                                }
                                 if (unit.covered.some((task) => startedCovered.has(task.id)))
                                     continue;
                                 // A normal section identity dispatches one run over every checked
@@ -19347,6 +21060,8 @@ export function apply(ctx, config = {}, observers) {
                         }
                         if (settled.verdict === 'PASS')
                             continue;
+                        if (reviewDisposition({ settled }) === 'needs_repair')
+                            continue;
                         delivery.tighten(definition.settings.maxBlocks);
                         if (delivery.remaining() <= 0)
                             break;
@@ -19428,6 +21143,8 @@ export function apply(ctx, config = {}, observers) {
                                     // The expanded task carries its own settlement, so its
                                     // refusal names the verdict, digest, record, and retry.
                                     const settlement = await settledUnitOf(name, taskUnit);
+                                    if (settlement?.verdict === 'FINDINGS')
+                                        continue;
                                     dueUnit =
                                         settlement === undefined ? taskUnit : { ...taskUnit, settled: settlement };
                                     break;
@@ -19439,6 +21156,8 @@ export function apply(ctx, config = {}, observers) {
                             if (entry.settled === undefined && !skippedDueUnits.has(dueUnitKey(name, entry))) {
                                 continue;
                             }
+                            if (entry.settled?.verdict === 'FINDINGS')
+                                continue;
                             if (liveUnitRuns(name, entry, taskOpenRuns, identity !== undefined).length === 0) {
                                 dueUnit = entry;
                                 break;
@@ -20174,12 +21893,49 @@ export function apply(ctx, config = {}, observers) {
             throw new Error(`definition "${definition.id}" is not a review`);
         }
         const context = { name: change };
+        // Resolve an explicit task selector to its lane unit when the section has
+        // one checked task or already carries an authoritative section verdict;
+        // otherwise a multi-task section without a section verdict keeps the task
+        // as its own scoped unit.
+        const resolveTaskSelection = async (plan, task) => {
+            const section = taskSections(plan).find((entry) => entry.title !== '' &&
+                sectionSelectable(plan, entry.key) &&
+                entry.tasks.some((candidate) => candidate.id === task.id));
+            if (section !== undefined) {
+                const soleChecked = section.covered.length === 1 && section.covered[0]?.id === task.id;
+                let hasSectionRecord = false;
+                if (!soleChecked) {
+                    const settled = await readSettledReviewRound({
+                        workspace,
+                        definition,
+                        step,
+                        change,
+                        recordId: sectionRecordId(section.key),
+                        covered: section.covered.map((entry) => entry.id),
+                    }).catch(() => undefined);
+                    hasSectionRecord = settled !== undefined;
+                }
+                if (soleChecked || hasSectionRecord) {
+                    const identity = {
+                        name: change,
+                        taskId: sectionRecordId(section.key),
+                        section: section.key,
+                        sectionTitle: section.title,
+                        taskIds: section.covered.map((entry) => entry.id),
+                    };
+                    if (reviewContextWithinBound({ ...identity, explicitReview: true }))
+                        return identity;
+                }
+            }
+            return { name: change, taskId: task.id };
+        };
         if (selection.task === undefined && selection.section === undefined) {
             if (step.review?.scope !== 'task')
                 return context;
             // Preserve the legacy next-checked-task selection: the first checked task
             // that still lacks its portable PASS, in plan order.
-            const checked = numberedTasks(await readTasksPlan(workspace, change)).filter((task) => task.checked);
+            const plan = await readTasksPlan(workspace, change);
+            const checked = numberedTasks(plan).filter((task) => task.checked);
             if (checked.length === 0) {
                 throw new Error(`change "${change}" has no checked task; tick the completed task in tasks.md, then start its review`);
             }
@@ -20187,14 +21943,14 @@ export function apply(ctx, config = {}, observers) {
             if (next === undefined) {
                 throw new Error(`every checked task of change "${change}" already has a PASS; pass a task or section to re-review, or archive the change`);
             }
-            context.taskId = next.id;
-            return context;
+            return await resolveTaskSelection(plan, next);
         }
         if (step.review?.scope !== 'task') {
             throw new Error(`definition "${definition.id}" reviews the whole scope; omit task and section`);
         }
         if (selection.task !== undefined) {
-            const tasks = numberedTasks(await readTasksPlan(workspace, change));
+            const plan = await readTasksPlan(workspace, change);
+            const tasks = numberedTasks(plan);
             const checked = tasks.filter((task) => task.checked);
             if (checked.length === 0) {
                 throw new Error(`change "${change}" has no checked task; tick the completed task in tasks.md, then start its review`);
@@ -20209,8 +21965,7 @@ export function apply(ctx, config = {}, observers) {
             if (!task.checked) {
                 throw new Error(`task "${task.number} ${task.text}" is not checked in change "${change}"; only checked tasks can be reviewed`);
             }
-            context.taskId = task.id;
-            return context;
+            return await resolveTaskSelection(plan, task);
         }
         const section = resolveTaskSection(await readTasksPlan(workspace, change), selection.section ?? '', change);
         const identity = {
@@ -20224,6 +21979,45 @@ export function apply(ctx, config = {}, observers) {
             throw new Error(`section "${section.key}" of change "${change}" is over the ${String(MAX_CONTEXT_BYTES)}-byte context limit; split the section or review tasks individually`);
         }
         return identity;
+    };
+    /**
+     * The exceptional publication refuses before its first portable approval
+     * write unless the repository's pre-commit staged-approval guard is selected
+     * and verifiable; a fresh clone without the hook gets the install remedy.
+     */
+    const canonicalStagedApprovalHook = [
+        '#!/bin/sh',
+        '# Audit the archived changes this commit stages before the commit exists.',
+        '# The audit fails closed: an unreadable staged range or missing approval refuses',
+        '# the commit and points at `pnpm reviews:check --all`.',
+        'if ! command -v pnpm >/dev/null 2>&1; then',
+        '  echo "pre-commit: pnpm was not found; run \'pnpm reviews:check --all\' manually (fails closed)." >&2',
+        '  exit 1',
+        'fi',
+        'exec pnpm reviews:check --staged',
+        '',
+    ].join('\n');
+    const stagedApprovalGuardAvailable = async (workspace) => {
+        try {
+            const configured = (await defaultGit(['config', '--get', 'core.hooksPath'], workspace))
+                .toString()
+                .trim();
+            if (configured === '' || isAbsolute(configured))
+                return false;
+            const hooksDir = resolve(workspace, configured);
+            if (!isInside(resolve(workspace), hooksDir))
+                return false;
+            const expectedDir = resolve(workspace, '.githooks');
+            if (hooksDir !== expectedDir)
+                return false;
+            const hook = await readFile(join(hooksDir, 'pre-commit'), 'utf8');
+            // Compare full content with the independent trusted canonical hook: an
+            // early exit, unreachable audit line, or suppressed result is rejected.
+            return hook.replaceAll('\r\n', '\n') === canonicalStagedApprovalHook;
+        }
+        catch {
+            return false;
+        }
     };
     const toolHostFor = (agent, workspace, auth, definitions, sessionGenerationAtEntry, entryTurn, entrySignal) => {
         const questions = questionsFor(agent);
@@ -20258,20 +22052,22 @@ export function apply(ctx, config = {}, observers) {
                 }),
                 verifyIntegrationBatch: async (input) => {
                     const ownerSessionId = String(agent.session.id);
-                    const leads = await executionService.listChangeLeads(workspace);
-                    const workspaces = new Set([workspace]);
-                    for (const lead of leads) {
-                        if (lead.rootSessionId === ownerSessionId)
-                            workspaces.add(lead.canonicalWorkspace);
-                    }
                     const queue = await executionService.integrationQueueStatus(workspace, {
                         batchId: input.batchId,
                         ownerSessionId,
                     });
+                    const workspaces = new Set([workspace]);
                     if (queue.ok && queue.batch !== undefined) {
                         for (const candidate of queue.batch.candidates)
                             workspaces.add(candidate.workspace);
                     }
+                    // Every active or starting review this Host can interrupt participates,
+                    // including handed-off worker worktrees of other changes.
+                    for (const [reviewWorkspace] of promptRunsByWorkspace) {
+                        workspaces.add(reviewWorkspace);
+                    }
+                    for (const run of reviewStarting.values())
+                        workspaces.add(run.workspaceKey);
                     const liveEntries = new Map();
                     for (const ws of workspaces) {
                         const { live } = await reviewFeedFacts(ws);
@@ -20403,16 +22199,18 @@ export function apply(ctx, config = {}, observers) {
                 const feed = await liveReviewsIn(workspace, [sessionId]);
                 const rows = (dueReviewsByWorkspace.get(workspace) ?? []).filter((row) => (row.sessions ?? [row.session]).includes(sessionId));
                 const starts = [];
-                for (const row of rows) {
-                    // A settled unit is history; a live or waiting one is selected only to
-                    // be reported, never to start a second reviewer.
-                    if (uncoveredDueReviews([row], [], feed.settled).length === 0)
-                        continue;
-                    if (row.unit === 'integration') {
-                        const readiness = await integrationReadinessOf(workspace, row.change);
-                        if (!readiness.ready)
-                            continue;
+                const taskDefinition = definitions.find((entry) => entry.id === 'task-review');
+                const taskStep = taskDefinition?.steps.find((entry) => entry.executor === 'review');
+                const currentUnitsByChange = new Map();
+                const currentUnitsOf = async (change) => {
+                    if (!currentUnitsByChange.has(change)) {
+                        currentUnitsByChange.set(change, taskDefinition === undefined || taskStep === undefined
+                            ? undefined
+                            : await reviewUnits(workspace, change, taskUnitSettlementOf(workspace, taskDefinition, taskStep)).catch(() => undefined));
                     }
+                    return currentUnitsByChange.get(change);
+                };
+                for (const row of rows) {
                     let selector = {};
                     if (row.unit === 'tasks') {
                         const key = row.unitKey ?? '';
@@ -20424,12 +22222,71 @@ export function apply(ctx, config = {}, observers) {
                         if (selector === undefined)
                             continue;
                     }
+                    const label = row.unit === 'tasks' ? (row.label ?? row.unitKey ?? row.unit) : row.unit;
+                    const live = uncoveredDueReviews([row], feed.live, []).length === 0;
+                    let settledEntry = feed.settled.find((entry) => settledReviewCovers(entry, row));
+                    if (settledEntry !== undefined &&
+                        !live &&
+                        row.unit === 'tasks' &&
+                        (settledEntry.verdict === 'FINDINGS' || settledEntry.verdict === 'ERROR')) {
+                        // Task due rows carry coverage, not the current digest: verify the
+                        // blocking settlement against the live binding before suppressing.
+                        const taskId = row.unitKey?.startsWith('task:')
+                            ? row.unitKey.slice('task:'.length)
+                            : undefined;
+                        const sectionHash = row.unitKey?.startsWith('section:')
+                            ? row.unitKey.slice('section:'.length)
+                            : undefined;
+                        const units = await currentUnitsOf(row.change);
+                        const currentUnit = units?.find((entry) => {
+                            if (sectionHash !== undefined) {
+                                return (entry.section !== undefined && sectionRecordId(entry.section.key) === sectionHash);
+                            }
+                            if (taskId === undefined)
+                                return false;
+                            return entry.section === undefined
+                                ? entry.missing.some((task) => task.id === taskId)
+                                : entry.covered.length === 1 && entry.covered[0]?.id === taskId;
+                        });
+                        const currentSettled = currentUnit?.settled;
+                        const matchesCurrent = currentSettled !== undefined &&
+                            ((settledEntry.verdict === 'FINDINGS' && currentSettled.verdict === 'FINDINGS') ||
+                                (settledEntry.verdict === 'ERROR' &&
+                                    currentSettled.verdict === 'ERROR' &&
+                                    currentSettled.failureClass === settledEntry.failureClass));
+                        if (!matchesCurrent) {
+                            settledEntry = undefined;
+                        }
+                    }
+                    // A live review is reported as live. A current PASS is not due; a
+                    // current blocking verdict is reported with its stored disposition
+                    // instead of being silently skipped or started.
+                    if (settledEntry !== undefined && !live) {
+                        if (settledEntry.verdict === 'FINDINGS' || settledEntry.verdict === 'ERROR') {
+                            const digest = settledEntry.digest ?? settledEntry.scopeDigest ?? row.digest ?? '';
+                            const detail = `${settledEntry.verdict}${settledEntry.failureClass === undefined ? '' : ` (${settledEntry.failureClass})`} at digest ${digest.slice(0, 12)}…; findings ${String(settledEntry.findings)}`;
+                            starts.push({
+                                definition: row.definition,
+                                change: row.change,
+                                unit: label,
+                                selection: { change: row.change, ...selector },
+                                disposition: settledEntry.verdict === 'FINDINGS' ? 'needs_repair' : 'review_error',
+                                detail,
+                            });
+                        }
+                        continue;
+                    }
+                    if (row.unit === 'integration') {
+                        const readiness = await integrationReadinessOf(workspace, row.change);
+                        if (!readiness.ready)
+                            continue;
+                    }
                     starts.push({
                         definition: row.definition,
                         change: row.change,
-                        unit: row.unit === 'tasks' ? (row.label ?? row.unitKey ?? row.unit) : row.unit,
+                        unit: label,
                         selection: { change: row.change, ...selector },
-                        ...(uncoveredDueReviews([row], feed.live, []).length === 0 ? { live: true } : {}),
+                        ...(live ? { live: true } : {}),
                     });
                 }
                 const phaseOf = (definitionId) => {
@@ -20528,6 +22385,11 @@ export function apply(ctx, config = {}, observers) {
                     // it gates automatic admission.
                     if (definition.id === 'integration-review' &&
                         reviewStep.review?.phase === 'integration') {
+                        const managedRefusal = await managedExitReadinessRefusal(workspace, selection.change);
+                        if (cancelled())
+                            throw stoppedStartError();
+                        if (managedRefusal !== undefined)
+                            throw new Error(managedRefusal);
                         const readiness = await integrationReadinessOf(workspace, selection.change);
                         if (cancelled())
                             throw stoppedStartError();
@@ -20541,6 +22403,125 @@ export function apply(ctx, config = {}, observers) {
                     };
                     if (cancelled())
                         throw stoppedStartError();
+                    if (typeof context.name === 'string' &&
+                        CHANGE_NAME.test(context.name) &&
+                        (reviewStep.review?.scope !== 'task' ||
+                            selection.task !== undefined ||
+                            selection.section !== undefined)) {
+                        const assignment = await activeChangeLeadAssignmentFor(workspace, context.name);
+                        if (assignment !== undefined) {
+                            const target = {
+                                definition,
+                                change: context.name,
+                                ...(reviewStep.review?.scope === 'task' && selection.section !== undefined
+                                    ? { section: selection.section }
+                                    : {}),
+                                ...(reviewStep.review?.scope === 'task' && selection.task !== undefined
+                                    ? { taskId: selection.task }
+                                    : {}),
+                            };
+                            const [managedStart] = await submitManagedReviewStarts({
+                                workspace: assignment.canonicalWorkspace,
+                                targets: [target],
+                                changeLead: { assignment, generation: assignment.generation, authoritative: true },
+                                live: [],
+                                settled: [],
+                                start: async () => ({ kind: 'started' }),
+                            });
+                            if (managedStart !== undefined &&
+                                (managedStart.status === 'refused' || managedStart.status === 'blocked')) {
+                                throw new Error(`managed review start refused: ${managedStart.reason ?? managedStart.status}`);
+                            }
+                        }
+                    }
+                    if (admission?.requestOwnerOverride === true) {
+                        if (reviewStep.review?.scope === 'task') {
+                            if (selection.task === undefined && selection.section === undefined) {
+                                throw new Error('workflows: requestOwnerOverride needs one explicit task or section selector for a task-scoped review');
+                            }
+                        }
+                        else if (selection.task !== undefined || selection.section !== undefined) {
+                            throw new Error(`workflows: definition "${definition.id}" reviews the whole scope; omit task and section`);
+                        }
+                        const changeName = String(context.name);
+                        const taskIdValue = typeof context.taskId === 'string' ? context.taskId : undefined;
+                        const covered = Array.isArray(context.taskIds)
+                            ? context.taskIds.filter((entry) => typeof entry === 'string')
+                            : taskIdValue === undefined
+                                ? []
+                                : [taskIdValue];
+                        let blocking;
+                        try {
+                            if (reviewStep.review?.scope === 'task') {
+                                blocking = await readSettledReviewRound({
+                                    workspace,
+                                    definition,
+                                    step: reviewStep,
+                                    change: changeName,
+                                    ...(taskIdValue === undefined ? {} : { recordId: taskIdValue }),
+                                    ...(context.section === undefined ? {} : { covered }),
+                                });
+                                // An upgraded single-task section may still carry its legacy
+                                // task-scoped verdict as the authoritative settlement.
+                                if (blocking === undefined &&
+                                    context.section !== undefined &&
+                                    covered.length === 1 &&
+                                    covered[0] !== undefined) {
+                                    blocking = await readSettledReviewRound({
+                                        workspace,
+                                        definition,
+                                        step: reviewStep,
+                                        change: changeName,
+                                        recordId: covered[0],
+                                    });
+                                }
+                            }
+                            else {
+                                blocking = await settledWholeScopeOf(workspace, definition, reviewStep, changeName, reviewTimeoutMs());
+                            }
+                        }
+                        catch {
+                            blocking = undefined;
+                        }
+                        if (blocking !== undefined && blocking.verdict !== 'PASS') {
+                            if (!(await stagedApprovalGuardAvailable(workspace))) {
+                                throw new Error('workflows: the exceptional unchanged review round is refused before any portable approval write because the repository pre-commit staged-approval guard is not selected and verifiable; run `pnpm hooks:install` in the repository and retry');
+                            }
+                            if (questions === undefined) {
+                                throw new Error('workflows: the owner question service is unavailable, so no exceptional unchanged review round was authorized; nothing started');
+                            }
+                            const unit = typeof context.section === 'string'
+                                ? `section "${context.section}"`
+                                : taskIdValue === undefined
+                                    ? 'the whole reviewed scope'
+                                    : `task "${taskIdValue}"`;
+                            const asked = await questions.ask({
+                                question: `Start one exceptional unchanged review round for ${unit} of change "${changeName}"? It is settled on ${blocking.verdict} at digest ${blocking.digest} (record ${blocking.recordPath}). This starts one reviewer without approval, is valid for one attempt, and ordinary unchanged rounds remain suppressed.`,
+                                accepted: ['yes'],
+                                timeoutAction: 'block',
+                            });
+                            const authorized = asked.timedOut !== true && (asked.answer ?? '').trim().toLowerCase() === 'yes';
+                            if (!authorized || cancelled()) {
+                                throw new Error('workflows: the owner did not authorize the exceptional unchanged review round; nothing started');
+                            }
+                            const grantId = randomUUID();
+                            ownerOverrideGrants.set(grantId, {
+                                workspace,
+                                session: sessionId,
+                                definitionId: definition.id,
+                                rule: reviewIdentityOf(definition, reviewStep),
+                                phase: reviewPhase(reviewStep.review?.scope ?? 'whole', reviewStep.review?.phase),
+                                change: changeName,
+                                ...(taskIdValue === undefined ? {} : { taskId: taskIdValue }),
+                                taskIds: covered,
+                                recordPath: blocking.recordPath,
+                                digest: blocking.digest,
+                                verdict: blocking.verdict,
+                                fingerprint: JSON.stringify(blocking.record),
+                            });
+                            context = { ...context, ownerOverrideGrant: grantId };
+                        }
+                    }
                     // The selection helper bounds the request before the explicit flag:
                     // check the complete signed context that will be created, including
                     // the consumed flag a publication appends.
@@ -20838,7 +22819,7 @@ export function apply(ctx, config = {}, observers) {
                         if (stopped())
                             return undefined;
                         if (prior !== undefined) {
-                            const denied = await integrationResumeRefusal(workspace, prior);
+                            const denied = await integrationResumeRefusal(workspace, prior, auth);
                             if (stopped())
                                 return undefined;
                             if (denied !== undefined) {
@@ -20964,6 +22945,10 @@ export function apply(ctx, config = {}, observers) {
                     section: {
                         type: 'string',
                         description: 'A task-scoped review start only: the tasks.md level-2 heading number (1, 1.x) or its normalized title; mutually exclusive with task.',
+                    },
+                    requestOwnerOverride: {
+                        type: 'boolean',
+                        description: 'The start action only, for one explicit review unit: ask the owner directly for one exceptional unchanged round when a current FINDINGS or terminal ERROR settlement would suppress the start.',
                     },
                     status: {
                         type: 'string',
@@ -21214,11 +23199,11 @@ export function apply(ctx, config = {}, observers) {
         ctx.effect(() => commandsService.register({
             definitionId: '@dsh-studio/plugin-workflows/workflows',
             name: 'workflows',
-            description: 'Open the Workflows view, run/resume a workflow, install a definition after confirmation, adopt an existing change, inspect the integration queue, or print a bounded status.',
+            description: 'Open the Workflows view, run/resume a workflow, confirm one policy recovery, install a definition after confirmation, adopt an existing change, inspect the integration queue, or print a bounded status.',
             // A command without an input descriptor counts as complete in the
             // composer, so Tab/Enter would run it before the user types arguments.
             input: {
-                hint: 'run <definitionId> | resume <runId> | install <path> | adopt <name> | integration [status] | status',
+                hint: 'run <definitionId> | resume <runId> | retry-policy <runId> | install <path> | adopt <name> | integration [status] | status',
             },
             handler: async (invocation) => {
                 try {
@@ -21293,6 +23278,107 @@ export function apply(ctx, config = {}, observers) {
                         await persistRun(workspace, steered.run, auth, runGeneration(run.id), sessionGeneration(String(agent.session.id)), run.updatedAt);
                     };
                     const questions = questionsFor(invocation.agent);
+                    const policyRecoveryTarget = async (runId) => {
+                        if (!/^[A-Za-z0-9._-]+$/u.test(runId) || runId.includes('..')) {
+                            return { ok: false, reason: 'the run id is not valid' };
+                        }
+                        const run = await readAuthenticatedRun(workspace, runId, auth).catch(() => undefined);
+                        if (run === undefined) {
+                            return {
+                                ok: false,
+                                reason: 'the publishing run could not be authenticated in this workspace',
+                            };
+                        }
+                        const definition = definitions.find((entry) => entry.id === run.definition.id);
+                        const step = definition?.steps.find((entry) => entry.executor === 'review');
+                        const change = run.context.name;
+                        if (definition === undefined ||
+                            step?.review === undefined ||
+                            typeof change !== 'string' ||
+                            !CHANGE_NAME.test(change)) {
+                            return {
+                                ok: false,
+                                reason: 'the run does not identify a review definition and change',
+                            };
+                        }
+                        const recordId = typeof run.context.taskId === 'string' ? run.context.taskId : undefined;
+                        const covered = Array.isArray(run.context.taskIds)
+                            ? run.context.taskIds.filter((id) => typeof id === 'string')
+                            : recordId === undefined
+                                ? undefined
+                                : [recordId];
+                        const conflictAt = step.review.phase === 'integration'
+                            ? await currentConflictAt(workspace, change).catch(() => undefined)
+                            : undefined;
+                        const refusal = await policyRefusalFor({
+                            workspace,
+                            definition,
+                            step,
+                            change,
+                            ...(recordId === undefined ? {} : { recordId }),
+                            ...(step.review.scope === 'task' && covered !== undefined ? { covered } : {}),
+                            ...(conflictAt === undefined ? {} : { conflictAt }),
+                            readRuns: async () => listAuthenticatedRuns(workspace, auth),
+                        }).catch(() => undefined);
+                        if (refusal === undefined) {
+                            return {
+                                ok: false,
+                                reason: 'the authoritative record is not a current CYBER_POLICY refusal for this run',
+                            };
+                        }
+                        if (refusal.record.runId !== runId) {
+                            return {
+                                ok: false,
+                                reason: 'the run is not the publisher of the current refusal record',
+                            };
+                        }
+                        if (refusal.comparison === 'changed') {
+                            return {
+                                ok: false,
+                                reason: 'the reviewed inputs changed; start an ordinary fresh review instead',
+                            };
+                        }
+                        if (refusal.comparison === 'unavailable') {
+                            return {
+                                ok: false,
+                                reason: `the refused reviewed inputs cannot be compared safely (${refusal.detail ?? 'unavailable evidence'})`,
+                            };
+                        }
+                        const resolvedReviewer = resolveReviewer(reviewers, step.review.target);
+                        if (!resolvedReviewer.ok) {
+                            return { ok: false, reason: resolvedReviewer.error };
+                        }
+                        const reviewer = resolvedReviewer.reviewer;
+                        const unit = refusal.record.section !== undefined
+                            ? `section ${refusal.record.section}`
+                            : refusal.record.taskId !== undefined
+                                ? `task ${refusal.record.taskId}`
+                                : `phase ${refusal.record.phase}`;
+                        const binding = {
+                            workspace,
+                            change,
+                            rule: reviewIdentityOf(definition, step),
+                            recordPath: refusal.recordPath,
+                            recordDigest: refusal.record.digest,
+                            recordError: refusal.record.error ?? '',
+                            inputDigest: refusal.record.refusalInputDigest ??
+                                refusal.record.scopeDigest ??
+                                refusal.record.digest,
+                            reviewerFingerprint: policyReviewerFingerprint(reviewer),
+                        };
+                        return {
+                            ok: true,
+                            run,
+                            definition,
+                            step,
+                            change,
+                            unit,
+                            binding,
+                            digest: refusal.record.digest,
+                            reviewer: reviewer.id,
+                            question: `The provider refused review of ${change} ${unit} by reviewer "${reviewer.id}" for refused run ${runId} under its cybersecurity policy (CYBER_POLICY, failure class permission, digest ${refusal.record.digest}, record ${refusal.recordPath}). Has the underlying issue been addressed and do you authorize one new review of these unchanged inputs? Reply "yes" to authorize one reviewer activation attempt.`,
+                        };
+                    };
                     const host = {
                         workspace,
                         session: sessionId,
@@ -21315,7 +23401,7 @@ export function apply(ctx, config = {}, observers) {
                                 try {
                                     const prior = await readAuthenticatedRun(workspace, runId, auth);
                                     if (prior !== undefined) {
-                                        const denied = await integrationResumeRefusal(workspace, prior);
+                                        const denied = await integrationResumeRefusal(workspace, prior, auth);
                                         if (denied !== undefined) {
                                             refusal = denied;
                                             return undefined;
@@ -21352,6 +23438,130 @@ export function apply(ctx, config = {}, observers) {
                             });
                             return adopted.ok ? { ok: true } : { ok: false, reason: adopted.reason };
                         },
+                        retryPolicyQuestion: async (runId) => {
+                            const target = await policyRecoveryTarget(runId);
+                            if (!target.ok)
+                                return { error: target.reason };
+                            const token = randomUUID();
+                            if (pendingPolicyConfirmations.size >= 64) {
+                                const oldest = pendingPolicyConfirmations.keys().next().value;
+                                if (oldest !== undefined)
+                                    pendingPolicyConfirmations.delete(oldest);
+                            }
+                            pendingPolicyConfirmations.set(token, {
+                                runId,
+                                binding: target.binding,
+                                bindingKey: policyRecoveryBindingKey(target.binding),
+                            });
+                            return { question: target.question, token };
+                        },
+                        retryPolicy: async (runId, token) => {
+                            const pending = token === undefined ? undefined : pendingPolicyConfirmations.get(token);
+                            if (token !== undefined)
+                                pendingPolicyConfirmations.delete(token);
+                            if (pending === undefined || pending.runId !== runId) {
+                                return {
+                                    ok: false,
+                                    reason: 'the policy recovery confirmation is missing, stale, or already used',
+                                };
+                            }
+                            await recoverIfNeeded(workspace).catch(() => undefined);
+                            let authorized;
+                            let advance;
+                            let result = { ok: false, reason: 'the policy recovery round was not admitted' };
+                            const release = await acquireAdmission(workspace);
+                            try {
+                                const target = await withRunLock(workspace, runId, () => policyRecoveryTarget(runId));
+                                if (!target.ok)
+                                    return { ok: false, reason: target.reason };
+                                if (policyRecoveryBindingKey(target.binding) !== pending.bindingKey) {
+                                    return {
+                                        ok: false,
+                                        reason: 'the refusal, reviewed inputs, or reviewer configuration changed while the confirmation was pending; the refusal remains in effect',
+                                    };
+                                }
+                                const listing = await listAuthenticatedRunsReporting(workspace, auth).catch(() => undefined);
+                                if (listing === undefined || !listing.complete) {
+                                    return {
+                                        ok: false,
+                                        reason: 'the run history could not be read completely, so no policy recovery round was admitted',
+                                    };
+                                }
+                                policyRecovery.authorize(target.binding);
+                                authorized = target.binding;
+                                const context = { ...target.run.context, explicitReview: true };
+                                delete context.explicitReviewConsumed;
+                                delete context.ownerOverrideGrant;
+                                const started = await startOrResumeReview({
+                                    workspace,
+                                    sessionId,
+                                    auth,
+                                    definition: target.definition,
+                                    step: target.step,
+                                    context,
+                                    explicit: true,
+                                    requestedAt: journal.time(),
+                                    runs: [...listing.runs],
+                                    historyComplete: true,
+                                    create: (selection, cancelled) => startRunForUnlocked(workspace, sessionId, auth, target.definition, selection, undefined, cancelled),
+                                });
+                                if (started.kind === 'started') {
+                                    if (!policyRecovery.bind(target.binding, started.run.id)) {
+                                        policyRecovery.revoke(target.binding);
+                                        authorized = undefined;
+                                        return {
+                                            ok: false,
+                                            reason: 'the confirmed authorization could not be bound to the admitted review run',
+                                        };
+                                    }
+                                    authorized = undefined;
+                                    reviewStarting.set(started.run.id, started.run);
+                                    advance = { run: started.run, definition: target.definition };
+                                    void refreshPromptRuns(workspace);
+                                    result = {
+                                        ok: true,
+                                        text: `one-review policy recovery authorized for ${target.change} ${target.unit} (digest ${target.digest}); run ${started.run.id} started`,
+                                    };
+                                }
+                                else if (started.kind === 'live') {
+                                    policyRecovery.revoke(target.binding);
+                                    authorized = undefined;
+                                    void refreshPromptRuns(workspace);
+                                    result = {
+                                        ok: true,
+                                        text: `live run ${started.run.id} already covers ${target.change} ${target.unit}; no additional reviewer activation was authorized`,
+                                    };
+                                }
+                                else {
+                                    policyRecovery.revoke(target.binding);
+                                    authorized = undefined;
+                                    result = {
+                                        ok: false,
+                                        reason: started.kind === 'refused' || started.kind === 'failed'
+                                            ? started.reason
+                                            : 'the confirmed review round could not be admitted',
+                                    };
+                                }
+                            }
+                            catch (error) {
+                                result = { ok: false, reason: boundedError(error) };
+                            }
+                            finally {
+                                if (authorized !== undefined)
+                                    policyRecovery.revoke(authorized);
+                                await release();
+                            }
+                            if (advance !== undefined) {
+                                const legacy = legacySignalState();
+                                const run = advance.run;
+                                void advanceRun(workspace, run, advance.definition, invocation.agent, auth, legacy.installed, legacy.enabled, turns.get(sessionId) ?? 0)
+                                    .catch(() => undefined)
+                                    .finally(() => {
+                                    reviewStarting.delete(run.id);
+                                });
+                            }
+                            return result;
+                        },
                         status: async () => {
                             await recoverIfNeeded(workspace);
                             const runs = await listAuthenticatedRuns(workspace, auth);
@@ -21376,7 +23586,9 @@ export function apply(ctx, config = {}, observers) {
                             ].join('\n');
                         },
                         integrationQueueStatus: async () => {
-                            const status = await executionService.integrationQueueStatus(workspace);
+                            const status = await executionService.integrationQueueStatus(workspace, {
+                                ownerSessionId: String(invocation.agent.session.id),
+                            });
                             if (!status.ok)
                                 return `integration queue unavailable: ${status.reason}`;
                             if (status.batches.length === 0)
@@ -21421,6 +23633,18 @@ export function apply(ctx, config = {}, observers) {
         journal,
         healthFor,
         lastEventAtFor: (session) => sessionEventAt.get(session),
+        readDshSessionEvents: async (session) => {
+            const query = optionalService('sessionQuery');
+            if (query === undefined)
+                return [];
+            try {
+                const snapshot = await query.readSession(session);
+                return Array.isArray(snapshot.events) ? snapshot.events : [];
+            }
+            catch {
+                return [];
+            }
+        },
         triggers: [],
         triggersFor: () => definitionsRegistry.triggers(),
         installedDefinitionsFor: () => definitionsRegistry.definitions(),
@@ -21434,7 +23658,7 @@ export function apply(ctx, config = {}, observers) {
         mutationReceiptFor: (scope, requestId) => mutationQueue.receipt(scope, requestId),
         mutationReceiptsFor: (scope) => mutationQueue.list(scope),
         readAuthenticatedRun: authenticatedRunLookup,
-        executionStatusFor: (workspace) => executionService.projection(workspace),
+        executionStatusFor: (workspace, sessionId) => executionService.projection(workspace, undefined, sessionId),
         reviewFeedFor: (workspace, sessions, authenticatedRun) => liveReviewsIn(workspace, sessions, authenticatedRun ?? authenticatedRunLookup, {
             includeExpired: true,
         }),

@@ -370,6 +370,39 @@ describe('deterministic ranking inside comparable populations', () => {
     const material = rankCandidates([resource, { ...estimated, material: true }])
     expect(material.globalWinner).toBeUndefined()
     expect(material.withheldGlobalWinner).toBe(true)
+    const samePopulation = rankCandidates([
+      tokenomicsCandidate({
+        id: 'workload-a',
+        population: 'workload',
+        supportedRange: { lower: 500, upper: 600 },
+      }),
+      tokenomicsCandidate({
+        id: 'workload-b',
+        population: 'workload',
+        supportedRange: { lower: 900, upper: 1000 },
+      }),
+    ])
+    expect(samePopulation.order.map((entry) => [entry.id, entry.rank])).toEqual([
+      ['workload-b', 1],
+      ['workload-a', 2],
+    ])
+    expect(samePopulation.globalWinner?.id).toBe('workload-b')
+    expect(samePopulation.withheldGlobalWinner).toBe(false)
+    const differentPopulations = rankCandidates([
+      tokenomicsCandidate({
+        id: 'population-a',
+        population: 'workload',
+        supportedRange: { lower: 500, upper: 600 },
+      }),
+      tokenomicsCandidate({
+        id: 'population-b',
+        population: 'provider/model',
+        supportedRange: { lower: 900, upper: 1000 },
+      }),
+    ])
+    expect(differentPopulations.groups).toHaveLength(2)
+    expect(differentPopulations.withheldGlobalWinner).toBe(true)
+    expect(differentPopulations.globalWinner).toBeUndefined()
     const nonMaterial = rankCandidates([resource, { ...estimated, material: false }])
     expect(nonMaterial.globalWinner?.id).toBe('resource')
     // Covered candidates stay in the ranking with their actual rank.
@@ -699,6 +732,11 @@ describe('finding selection and actionable measurement gaps', () => {
       ['small', 2],
     ])
     expect(ranked.find((gap) => gap.id === 'other-unit')?.comparableUnit).toBe('quota-units')
+    const currentRanked = rankMeasurementGaps([
+      tokenomicsGap({ id: 'historical-exposure', observedExposure: 9000, currentExposure: 100 }),
+      tokenomicsGap({ id: 'current-exposure', observedExposure: 1000, currentExposure: 500 }),
+    ])
+    expect(currentRanked.map((gap) => gap.id)).toEqual(['current-exposure', 'historical-exposure'])
     const oneUnit = selectFinding({
       ranking: rankCandidates([]),
       gaps: [
@@ -717,6 +755,25 @@ describe('finding selection and actionable measurement gaps', () => {
     expect(mixedUnits.outcome).toBe('quiet')
     expect(mixedUnits.gapsByUnit?.tokens?.[0]?.id).toBe('tokens-gap')
     expect(mixedUnits.gapsByUnit?.['quota-units']?.[0]?.id).toBe('quota-gap')
+  })
+
+  it('applies reconciliation eligibility to measurement requests while preserving actual ranks', () => {
+    const first = tokenomicsGap({ id: 'request-first', observedExposure: 200 })
+    const second = tokenomicsGap({ id: 'request-second', observedExposure: 100 })
+    const ranking = rankCandidates([])
+    expect(selectFinding({ ranking, gaps: [first, second] })).toMatchObject({
+      outcome: 'measurement-gap',
+      gap: { id: 'request-first' },
+      rank: 1,
+    })
+    expect(
+      selectFinding({ ranking, gaps: [first, second], eligibleIds: ['request-second'] }),
+    ).toMatchObject({
+      outcome: 'measurement-gap',
+      gap: { id: 'request-second' },
+      rank: 2,
+    })
+    expect(selectFinding({ ranking, gaps: [first, second], eligibleIds: [] }).outcome).toBe('quiet')
   })
 
   it('handles the child-attribution investigation using synthetic counts without treating historical exposure as current or recoverable', () => {

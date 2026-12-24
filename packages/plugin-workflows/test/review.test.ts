@@ -24,7 +24,9 @@ import {
   concentratedFindingClasses,
   localReviewRecordPath,
   parseReviewVerdict,
+  policyRefusalFor,
   portableApprovalPath,
+  preparedReviewDigest,
   publishReviewOutcome,
   type ReviewAttemptOutcome,
   type ReviewFinding,
@@ -35,6 +37,7 @@ import {
   resolveReviewer,
   resolveReviewers,
   reviewDigest,
+  reviewDisposition,
   runReviewStep,
   type SectionReview,
   sectionReviewDigest,
@@ -44,12 +47,13 @@ import {
   writePortableApproval,
   writeReviewFileAtomic,
 } from '../src/host/review.ts'
+import { cyberPolicyError, policyRecordFingerprint } from '../src/host/review-policy.ts'
 import {
   createReviewSnapshot,
   discardReviewSnapshot,
   reviewInputTree,
 } from '../src/host/review-snapshot.ts'
-import { createRun } from '../src/host/runs.ts'
+import { createRun, setRunStatus, settleStep } from '../src/host/runs.ts'
 import { sectionRecordId, taskIdOf } from '../src/host/tasks.ts'
 
 const TASK_ID = '0123456789abcdef'
@@ -602,6 +606,52 @@ describe('runReviewStep', () => {
     expect(record.failureClass).toBe('config')
   })
 
+  it('settles an explicit native CYBER_POLICY refusal as permission without accepting partial output', async () => {
+    const root = await workspace()
+    roots.push(root)
+    const result = await invoke(
+      root,
+      runnerFor(async () => ({
+        childId: 'child-1',
+        completed: false,
+        text: fenced({ digest: TASK_DIGEST, verdict: 'PASS', findings: [] }),
+        error: 'Subagent failure (code: CYBER_POLICY; HTTP status: 403)',
+      })),
+    )
+    expect(result.record?.verdict).toBe('ERROR')
+    expect(result.record?.failureClass).toBe('permission')
+    expect(result.record?.findings).toEqual([])
+    expect(result.error).toContain('CYBER_POLICY')
+    expect(result.error).not.toContain('partial')
+    const record = JSON.parse(await readFile(join(root, taskRecordPath()), 'utf8')) as ReviewRecord
+    expect(record.verdict).toBe('ERROR')
+    expect(record.failureClass).toBe('permission')
+    expect(record.error).toMatch(/^CYBER_POLICY: /u)
+    expect(record.error).toContain('Subagent failure (code: CYBER_POLICY; HTTP status: 403)')
+    expect(result.run.steps[0]?.state).toBe('failed')
+    expect(result.run.steps[0]?.reason).toContain('/workflows retry-policy')
+    expect(result.run.steps[0]?.reason).not.toContain('fix the findings')
+    await expect(
+      readFile(join(root, portableApprovalPath('auth', TASK_ID)), 'utf8'),
+    ).rejects.toThrow()
+  })
+
+  it('keeps a diagnostic-free stop transient and untrusted policy prose as invalid output', async () => {
+    const root = await workspace()
+    roots.push(root)
+    const stopped = await invoke(
+      root,
+      runnerFor(async () => ({ childId: 'child-1', completed: false, text: '' })),
+    )
+    expect(stopped.record?.verdict).toBe('ERROR')
+    expect(stopped.record?.failureClass).toBe('provider-not-started')
+    const other = await workspace()
+    roots.push(other)
+    const prose = await invoke(other, runnerFor('CYBER_POLICY is mentioned in untrusted prose'))
+    expect(prose.record?.verdict).toBe('ERROR')
+    expect(prose.record?.failureClass).toBe('invalid-output')
+  })
+
   it('times out with an ERROR record', async () => {
     const root = await workspace()
     roots.push(root)
@@ -665,7 +715,7 @@ describe('runReviewStep', () => {
     ).rejects.toThrow()
   })
 
-  it('names the explicit fresh round instead of an automatic retry for invalid output', async () => {
+  it('suppresses an ordinary fresh round instead of retrying invalid output', async () => {
     const root = await workspace()
     roots.push(root)
     const result = await invoke(root, runnerFor('prose only, no fenced verdict'))
@@ -675,8 +725,10 @@ describe('runReviewStep', () => {
     expect(settled?.state).toBe('failed')
     expect(settled?.reason).toContain('(invalid-output)')
     expect(settled?.reason).toContain('no automatic retry starts at this digest')
-    expect(settled?.reason).toContain(`task: "${TASK_ID}"`)
-    expect(settled?.reason).toContain('workflows(action: "start"')
+    expect(settled?.reason).toContain(
+      'an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception',
+    )
+    expect(settled?.reason).not.toContain('workflows(action: "start"')
     expect(settled?.reason).not.toContain('retries the review')
   })
 
@@ -868,6 +920,50 @@ describe('focused re-review', () => {
     ) as Record<string, unknown>
     expect(Object.keys(approval)).not.toContain('previous')
     expect(Object.keys(approval)).not.toContain('reviewedTree')
+  })
+
+  it('redacts bearer credentials from a stored prior finding before replay', async () => {
+    const root = await workspace()
+    roots.push(root)
+    const credential = 'synthetic-review-credential'
+    await writePriorFindings(root, {
+      digest: reviewDigest({ scope: 'task', specDigest: DIGEST }),
+      findings: [
+        testFinding({
+          title: `Auth failure Bearer ${credential}`,
+          evidence: `src/auth.ts + auth.test.ts; Bearer ${credential}`,
+          fix: `rotate credentials; see Bearer ${credential}`,
+        }),
+      ],
+      reviewedTree: TREE_BEFORE,
+    })
+    const digest = focusedDigest(TREE_AFTER)
+    const text = fenced({
+      digest,
+      verdict: 'PASS',
+      previous: [{ id: 'f1', status: 'closed' }],
+      findings: [],
+    })
+    let prompt = ''
+    const result = await invoke(
+      root,
+      {
+        run: async (request) => {
+          prompt = request.prompt
+          return { childId: 'child-1', completed: true, text }
+        },
+      },
+      {
+        prepared: { specDigest: DIGEST, tree: TREE_AFTER, reviewCwd: '/snapshot/run-1' },
+        runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit,
+        renderPrompt: renderReviewPrompt,
+      },
+    )
+    expect(result.run.steps[0]?.state).toBe('done')
+    expect(prompt).toContain('## Previous findings')
+    expect(prompt).not.toContain(credential)
+    expect(prompt).toContain('src/auth.ts + auth.test.ts')
+    expect(prompt).toContain('Bearer [REDACTED]')
   })
 
   it('ignores prior findings from a record outside this unit identity', async () => {
@@ -2638,7 +2734,7 @@ describe('integration review worktree binding', () => {
       definition,
       step,
       reviewer: reviewer(),
-      runner: runnerFor(fenced({ digest, verdict: 'PASS', findings: [] })),
+      runner: runnerFor(fenced({ digest, verdict: 'PASS', findings: [], conformance: [] })),
       context: { workspace: root, values: { name: 'auth' }, runGit: defaultGit },
       change: 'auth',
       prepared: { specDigest, tree },
@@ -2678,7 +2774,7 @@ describe('integration review worktree binding', () => {
         root,
         { dir: join(root, 'openspec', 'changes', 'auth') },
         defaultGit,
-        AbortSignal.timeout(5_000),
+        AbortSignal.timeout(60_000),
       )
     const treeBefore = await treeOf()
     const first = await invokeIntegration(root, specDigest, treeBefore)
@@ -2732,7 +2828,9 @@ describe('integration review worktree binding', () => {
       digest: integrationDigestOf(plan, tree),
       verdict: prior.verdict ?? 'PASS',
       findings: prior.findings ?? [],
+      conformance: [],
       ...(prior.reviewedTree === null ? {} : { reviewedTree: prior.reviewedTree ?? tree }),
+      workspace: root,
       target: { provider: 'codex-subagent' },
       reviewer: 'codex',
       time: '2026-11-14T00:00:00.000Z',
@@ -2879,6 +2977,10 @@ describe('integration review worktree binding', () => {
     // Git output ends every line with a newline: 32,768 bytes is the exact bound.
     const exactBytes = `+${'x'.repeat(32 * 1024 - 2)}\n`
     const overflowBytes = `+${'x'.repeat(32 * 1024 - 1)}\n`
+    const exactPaths = Array.from(
+      { length: 200 },
+      (_unused, index) => `M\tsrc/file${String(index)}.ts`,
+    ).join('\n')
     const overflowPaths = Array.from(
       { length: 201 },
       (_unused, index) => `M\tsrc/file${String(index)}.ts`,
@@ -2894,6 +2996,12 @@ describe('integration review worktree binding', () => {
       {
         name: 'a FINDINGS baseline',
         prior: { verdict: 'FINDINGS', findings: [testFinding()] },
+        focused: true,
+      },
+      {
+        name: 'the exact 200-path bound',
+        prior: { verdict: 'FINDINGS', findings: [testFinding({ title: 'Boundary observation' })] },
+        git: { statuses: exactPaths, patch: '+small change\n' },
         focused: true,
       },
       {
@@ -2991,6 +3099,10 @@ describe('integration review worktree binding', () => {
         expect(prompt, testCase.name).not.toContain('## Previous findings')
         expect(prompt, testCase.name).not.toContain('also return `previous`')
       }
+      if (testCase.name === 'the exact 200-path bound') {
+        expect(prompt).toContain('Boundary observation')
+        expect(prompt).toContain('src/file199.ts')
+      }
     }
   })
 
@@ -3014,7 +3126,7 @@ describe('integration review worktree binding', () => {
     const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_AFTER)
     const runGit = fakeGit().runGit
     const missing = await integrationAttempt(root, focusedPrepared(), {
-      text: fenced({ digest, verdict: 'PASS', findings: [] }),
+      text: fenced({ digest, verdict: 'PASS', findings: [], conformance: [] }),
       runGit,
     })
     expect(missing.prompt).toContain('## Previous findings')
@@ -3025,7 +3137,7 @@ describe('integration review worktree binding', () => {
       failureClass: 'invalid-output',
     })
     const accepted = await integrationAttempt(root, focusedPrepared(), {
-      text: fenced({ digest, verdict: 'PASS', previous: [], findings: [] }),
+      text: fenced({ digest, verdict: 'PASS', previous: [], findings: [], conformance: [] }),
       runGit,
     })
     expect(accepted.outcome.result).toMatchObject({ kind: 'verdict', verdict: 'PASS' })
@@ -3049,6 +3161,7 @@ describe('integration review worktree binding', () => {
           { id: 'f2', status: 'closed' },
         ],
         findings: [],
+        conformance: [],
       }),
       runGit: fakeGit().runGit,
     })
@@ -3119,6 +3232,7 @@ describe('integration review worktree binding', () => {
           previousId: 'f1',
         },
       ],
+      conformance: [],
     })
     expect(parseReviewVerdict(openText, digest, ['f1']).ok).toBe(true)
     const open = await integrationAttempt(root, focusedPrepared(), {
@@ -3144,6 +3258,7 @@ describe('integration review worktree binding', () => {
           fix: 'record it in FINDINGS',
         },
       ],
+      conformance: [],
     })
     expect(parseReviewVerdict(newText, digest, []).ok).toBe(true)
     const fresh = await integrationAttempt(cleanRoot, focusedPrepared(), {
@@ -3174,6 +3289,7 @@ describe('integration review worktree binding', () => {
           fix: 'defer it in the local review record',
         },
       ],
+      conformance: [],
     })
     const combined = await integrationAttempt(root, focusedPrepared(), {
       text: combinedText,
@@ -3204,6 +3320,7 @@ describe('integration review worktree binding', () => {
             previousId: 'f1',
           },
         ],
+        conformance: [],
       }),
       runGit: fakeGit().runGit,
     })
@@ -3226,6 +3343,7 @@ describe('integration review worktree binding', () => {
         findings: [
           testFinding({ severity: 'P0', title: 'New blocker', class: 'state-persistence' }),
         ],
+        conformance: [],
       }),
       runGit: fakeGit().runGit,
     })
@@ -3256,6 +3374,7 @@ describe('integration review worktree binding', () => {
           },
           testFinding({ severity: 'P0', title: 'Another blocker', class: 'state-persistence' }),
         ],
+        conformance: [],
       }),
       runGit: fakeGit().runGit,
     })
@@ -3286,6 +3405,7 @@ describe('integration review worktree binding', () => {
             previousId: 'f1',
           },
         ],
+        conformance: [],
       }),
       runGit: fakeGit().runGit,
     })
@@ -3324,6 +3444,7 @@ describe('integration review worktree binding', () => {
             previousId: 'f2',
           },
         ],
+        conformance: [],
       }),
       runGit: fakeGit().runGit,
     })
@@ -3353,6 +3474,7 @@ describe('integration review worktree binding', () => {
             previousId: 'f1',
           },
         ],
+        conformance: [],
       }),
       runGit: fakeGit().runGit,
     })
@@ -3373,7 +3495,7 @@ describe('integration review worktree binding', () => {
         root,
         { dir: join(root, 'openspec', 'changes', 'auth') },
         defaultGit,
-        AbortSignal.timeout(5_000),
+        AbortSignal.timeout(60_000),
       )
     const runShipped = (
       prepared: Parameters<typeof runReviewStep>[0]['prepared'],
@@ -3408,7 +3530,7 @@ describe('integration review worktree binding', () => {
     const firstDigest = reviewDigest({ scope: 'whole', specDigest, tree: treeBefore })
     const first = await runShipped(
       { specDigest, tree: treeBefore },
-      runnerFor(fenced({ digest: firstDigest, verdict: 'PASS', findings: [] })),
+      runnerFor(fenced({ digest: firstDigest, verdict: 'PASS', findings: [], conformance: [] })),
     )
     expect(first.run.steps[0]?.state).toBe('done')
     expect(first.record?.reviewedTree).toBe(treeBefore)
@@ -3431,7 +3553,13 @@ describe('integration review worktree binding', () => {
           return {
             childId: 'child-1',
             completed: true,
-            text: fenced({ digest: focusedDigest, verdict: 'PASS', previous: [], findings: [] }),
+            text: fenced({
+              digest: focusedDigest,
+              verdict: 'PASS',
+              previous: [],
+              findings: [],
+              conformance: [],
+            }),
           }
         },
       },
@@ -3452,7 +3580,15 @@ describe('integration review worktree binding', () => {
     await writeFile(join(root, 'src', 'engine.ts'), 'export const engine = 3\n', 'utf8')
     const stale = await runShipped(
       focusedPreparedInput,
-      runnerFor(fenced({ digest: focusedDigest, verdict: 'PASS', previous: [], findings: [] })),
+      runnerFor(
+        fenced({
+          digest: focusedDigest,
+          verdict: 'PASS',
+          previous: [],
+          findings: [],
+          conformance: [],
+        }),
+      ),
     )
     expect(stale.run.steps[0]?.state).toBe('blocked')
     expect(stale.run.steps[0]?.reason).toContain('stale')
@@ -3478,7 +3614,7 @@ describe('integration review worktree binding', () => {
     }
     const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_BEFORE)
     const { prompt, outcome } = await integrationAttempt(root, prepared, {
-      text: fenced({ digest, verdict: 'PASS', previous: [], findings: [] }),
+      text: fenced({ digest, verdict: 'PASS', previous: [], findings: [], conformance: [] }),
       runGit: fakeGit({ statuses: '', patch: '' }).runGit,
     })
     expect(prompt).toContain('## Conflict resolution')
@@ -3505,6 +3641,676 @@ describe('integration review worktree binding', () => {
     })
     expect(prompt).not.toContain('## Changes since the last review')
     expect(prompt).not.toContain('## Conflict resolution')
+  })
+
+  describe('conformance ledger rounds', () => {
+    const CONFORMANCE_SPEC = [
+      '## ADDED Requirements',
+      '',
+      '### Requirement: Alpha',
+      'The system SHALL do alpha.',
+      '',
+      '#### Scenario: One',
+      'Text.',
+      '',
+    ].join('\n')
+    const ALPHA = 'workflows::alpha'
+    const ALPHA_SCENARIO = 'workflows::alpha::one'
+    const metRows = [
+      {
+        id: ALPHA,
+        status: 'met',
+        evidence: 'src/alpha.ts implements alpha; test/alpha.test.ts passes',
+      },
+      {
+        id: ALPHA_SCENARIO,
+        status: 'met',
+        evidence: 'src/alpha.ts covers the scenario; test/alpha.test.ts passes',
+      },
+    ]
+
+    async function snapshotDir(): Promise<string> {
+      const dir = await mkdtemp(join(tmpdir(), 'workflows-review-conformance-'))
+      roots.push(dir)
+      const spec = join(dir, 'openspec', 'changes', 'auth', 'specs', 'workflows', 'spec.md')
+      await mkdir(join(spec, '..'), { recursive: true })
+      await writeFile(spec, CONFORMANCE_SPEC, 'utf8')
+      return dir
+    }
+
+    it('selects a full round when the prior ledger is missing, invalid, or for another expected set', async () => {
+      for (const label of ['missing', 'malformed'] as const) {
+        const root = await workspace()
+        roots.push(root)
+        await writeIntegrationPrior(root, {
+          verdict: 'PASS',
+          overrides:
+            label === 'missing'
+              ? { conformance: undefined }
+              : { conformance: [{ id: ALPHA, status: 'met', evidence: '' }] },
+        })
+        const { prompt, started } = await integrationAttempt(root, focusedPrepared(), {
+          runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit,
+        })
+        expect(started, label).toBe(1)
+        expect(prompt, label).not.toContain('## Changes since the last review')
+        expect(prompt, label).not.toContain('## Prior conformance ledger')
+        expect(prompt, label).toContain('## Conformance ledger')
+      }
+      // A prior ledger that covers another expected-ID set cannot seed a focused round.
+      const root = await workspace()
+      roots.push(root)
+      const reviewCwd = await snapshotDir()
+      await writeIntegrationPrior(root, {
+        verdict: 'PASS',
+        overrides: {
+          conformance: [{ id: 'workflows::old', status: 'met', evidence: 'old evidence' }],
+        },
+      })
+      const staleSet = await integrationAttempt(
+        root,
+        { specDigest: INTEGRATION_PLAN, tree: TREE_AFTER, reviewCwd },
+        { runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit },
+      )
+      expect(staleSet.prompt).not.toContain('## Changes since the last review')
+      expect(staleSet.prompt).toContain(`- ${ALPHA}`)
+      expect(staleSet.prompt).toContain(`- ${ALPHA_SCENARIO}`)
+    })
+
+    it('renders the expected IDs and prior ledger, re-verifies a focused verdict, and sanitizes prior evidence', async () => {
+      const root = await workspace()
+      roots.push(root)
+      const reviewCwd = await snapshotDir()
+      await writeIntegrationPrior(root, {
+        verdict: 'PASS',
+        overrides: {
+          conformance: [
+            {
+              id: ALPHA,
+              status: 'met',
+              evidence: 'token=supersecret src/alpha.ts; test/alpha.test.ts passes',
+            },
+            { ...metRows[1] },
+          ],
+        },
+      })
+      const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_AFTER)
+      const { prompt, outcome } = await integrationAttempt(
+        root,
+        { specDigest: INTEGRATION_PLAN, tree: TREE_AFTER, reviewCwd },
+        {
+          text: fenced({
+            digest,
+            verdict: 'PASS',
+            previous: [],
+            findings: [],
+            conformance: metRows,
+          }),
+          runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit,
+        },
+      )
+      expect(prompt).toContain('## Changes since the last review')
+      expect(prompt).toContain('## Prior conformance ledger')
+      expect(prompt).toContain(`- ${ALPHA} [met]`)
+      expect(prompt).toContain('## Conformance ledger')
+      expect(prompt).toContain(`- ${ALPHA}`)
+      expect(prompt).toContain(`- ${ALPHA_SCENARIO}`)
+      expect(prompt).not.toContain('supersecret')
+      expect(prompt).toContain('[secret]')
+      expect(prompt).toContain('complete current conformance ledger')
+      expect(outcome.result).toMatchObject({
+        kind: 'verdict',
+        verdict: 'PASS',
+        conformance: metRows,
+      })
+    })
+
+    it('redacts a bearer credential from stored prior evidence and the returned verdict', async () => {
+      const root = await workspace()
+      roots.push(root)
+      const reviewCwd = await snapshotDir()
+      const credential = 'synthetic-review-credential'
+      const evidence = `src/auth.ts + auth.test.ts; Bearer ${credential}`
+      await writeIntegrationPrior(root, {
+        verdict: 'PASS',
+        overrides: {
+          conformance: [{ id: ALPHA, status: 'met', evidence }, { ...metRows[1] }],
+        },
+      })
+      const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_AFTER)
+      const { prompt, outcome } = await integrationAttempt(
+        root,
+        { specDigest: INTEGRATION_PLAN, tree: TREE_AFTER, reviewCwd },
+        {
+          text: fenced({
+            digest,
+            verdict: 'PASS',
+            previous: [],
+            findings: [],
+            conformance: [{ ...metRows[0], evidence }, { ...metRows[1] }],
+          }),
+          runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit,
+        },
+      )
+      expect(prompt).toContain('## Prior conformance ledger')
+      expect(prompt).not.toContain(credential)
+      expect(prompt).toContain('src/auth.ts + auth.test.ts')
+      expect(prompt).toContain('Bearer [REDACTED]')
+      expect(outcome.result).toMatchObject({ kind: 'verdict', verdict: 'PASS' })
+      if (outcome.result.kind === 'verdict') {
+        const returned = outcome.result.conformance?.[0]?.evidence ?? ''
+        expect(returned).not.toContain(credential)
+        expect(returned).toContain('src/auth.ts + auth.test.ts')
+        expect(returned).toContain('Bearer [REDACTED]')
+      }
+    })
+
+    it('blocks one P1 conformance gap while an ordinary P1 permits PASS on full and focused rounds', async () => {
+      const root = await workspace()
+      roots.push(root)
+      const reviewCwd = await snapshotDir()
+      const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_AFTER)
+      const ordinaryFinding = {
+        severity: 'P1',
+        class: 'missing-test',
+        title: 'Ordinary observation',
+        evidence: 'outside approved change commitments',
+        fix: 'defer in the local record',
+      }
+      const gapRow = {
+        id: ALPHA_SCENARIO,
+        status: 'gap',
+        evidence: 'src/alpha.ts skips the scenario; the probe reproduces the gap',
+      }
+      const gapFinding = {
+        severity: 'P1',
+        class: 'spec-conformance',
+        title: 'Scenario does not hold',
+        evidence: 'src/alpha.ts skips the scenario; the probe reproduces the gap',
+        fix: 'implement the scenario',
+        conformanceId: ALPHA_SCENARIO,
+      }
+      const fullPrepared: IntegrationPrepared = {
+        specDigest: INTEGRATION_PLAN,
+        tree: TREE_AFTER,
+        reviewCwd,
+      }
+      // Full round: an ordinary P1 accompanies PASS only with the all-met ledger.
+      const fullOrdinary = await integrationAttempt(root, fullPrepared, {
+        text: fenced({
+          digest,
+          verdict: 'PASS',
+          findings: [ordinaryFinding],
+          conformance: metRows,
+        }),
+      })
+      expect(fullOrdinary.outcome.result).toMatchObject({ kind: 'verdict', verdict: 'PASS' })
+      // Full round: one P1 conformance gap forces FINDINGS even though severity is P1.
+      const fullGap = await integrationAttempt(root, fullPrepared, {
+        text: fenced({
+          digest,
+          verdict: 'FINDINGS',
+          findings: [gapFinding],
+          conformance: [metRows[0], gapRow],
+        }),
+      })
+      expect(fullGap.outcome.result).toMatchObject({ kind: 'verdict', verdict: 'FINDINGS' })
+      // A claimed PASS with the same gap or a P1 spec-conformance finding is invalid output.
+      const claimedPassWithGap = await integrationAttempt(root, fullPrepared, {
+        text: fenced({
+          digest,
+          verdict: 'PASS',
+          findings: [gapFinding],
+          conformance: [metRows[0], gapRow],
+        }),
+      })
+      expect(claimedPassWithGap.outcome.result).toMatchObject({
+        kind: 'failure',
+        failureClass: 'invalid-output',
+      })
+      const claimedPassSpecConformance = await integrationAttempt(root, fullPrepared, {
+        text: fenced({
+          digest,
+          verdict: 'PASS',
+          findings: [{ ...gapFinding, conformanceId: undefined }],
+          conformance: metRows,
+        }),
+      })
+      expect(claimedPassSpecConformance.outcome.result).toMatchObject({
+        kind: 'failure',
+        failureClass: 'invalid-output',
+      })
+      const definition = integrationDefinition()
+      const integrationStep = definition.steps[0]
+      if (integrationStep === undefined) throw new Error('integration step missing')
+      const published = await runReviewStep({
+        run: integrationRun(root),
+        definition,
+        step: integrationStep,
+        reviewer: reviewer(),
+        runner: {
+          run: async () => ({
+            childId: 'child-1',
+            completed: true,
+            text: fenced({
+              digest,
+              verdict: 'PASS',
+              findings: [gapFinding],
+              conformance: [metRows[0], gapRow],
+            }),
+          }),
+        },
+        context: { workspace: root, values: { name: 'auth' } },
+        change: 'auth',
+        prepared: fullPrepared,
+        timeoutMs: 5_000,
+        session: 'session-1',
+        now: 3_000,
+      })
+      expect(published.record).toMatchObject({
+        verdict: 'ERROR',
+        failureClass: 'invalid-output',
+      })
+
+      // Focused round: prior all-met ledger, new tree.
+      await writeIntegrationPrior(root, {
+        verdict: 'PASS',
+        overrides: { conformance: metRows },
+      })
+      const focusedOrdinary = await integrationAttempt(root, fullPrepared, {
+        text: fenced({
+          digest,
+          verdict: 'PASS',
+          previous: [],
+          findings: [ordinaryFinding],
+          conformance: metRows,
+        }),
+        runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit,
+      })
+      expect(focusedOrdinary.prompt).toContain('## Changes since the last review')
+      expect(focusedOrdinary.outcome.result).toMatchObject({
+        kind: 'verdict',
+        verdict: 'PASS',
+      })
+      const focusedGap = await integrationAttempt(root, fullPrepared, {
+        text: fenced({
+          digest,
+          verdict: 'FINDINGS',
+          previous: [],
+          findings: [gapFinding],
+          conformance: [metRows[0], gapRow],
+        }),
+        runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit,
+      })
+      expect(focusedGap.outcome.result).toMatchObject({ kind: 'verdict', verdict: 'FINDINGS' })
+      const focusedDropped = await integrationAttempt(root, fullPrepared, {
+        text: fenced({
+          digest,
+          verdict: 'PASS',
+          previous: [],
+          findings: [],
+          conformance: [metRows[0]],
+        }),
+        runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit,
+      })
+      expect(focusedDropped.outcome.result).toMatchObject({
+        kind: 'failure',
+        failureClass: 'invalid-output',
+      })
+      // A claimed focused PASS with a P1 conformance gap is invalid output.
+      const focusedClaimedPass = await integrationAttempt(root, fullPrepared, {
+        text: fenced({
+          digest,
+          verdict: 'PASS',
+          previous: [],
+          findings: [gapFinding],
+          conformance: [metRows[0], gapRow],
+        }),
+        runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit,
+      })
+      expect(focusedClaimedPass.outcome.result).toMatchObject({
+        kind: 'failure',
+        failureClass: 'invalid-output',
+      })
+    })
+
+    it('refuses to reuse an integration PASS with a missing or incomplete ledger', async () => {
+      const root = await workspace()
+      roots.push(root)
+      const specPath = join(root, 'openspec', 'changes', 'auth', 'specs', 'workflows', 'spec.md')
+      await mkdir(join(specPath, '..'), { recursive: true })
+      await writeFile(specPath, CONFORMANCE_SPEC, 'utf8')
+      const definition = integrationDefinition()
+      const step = definition.steps[0]
+      if (step === undefined) throw new Error('integration step missing')
+      const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_BEFORE)
+      const input = {
+        workspace: root,
+        definition,
+        step,
+        change: 'auth',
+        digests: [digest],
+        scopeDigests: [],
+      }
+      await writeIntegrationPrior(root, {
+        verdict: 'PASS',
+        overrides: { conformance: undefined },
+      })
+      expect(await readSettledReviewRound(input)).toBeUndefined()
+      await writeIntegrationPrior(root, {
+        verdict: 'PASS',
+        overrides: { conformance: [metRows[0]] },
+      })
+      expect(await readSettledReviewRound(input)).toBeUndefined()
+      await writeIntegrationPrior(root, { verdict: 'PASS', overrides: { conformance: metRows } })
+      expect(await readSettledReviewRound(input)).toBeDefined()
+    })
+
+    it('does not settle an integration PASS bound to another workspace', async () => {
+      const root = await workspace()
+      roots.push(root)
+      const other = await mkdtemp(join(tmpdir(), 'workflows-review-other-'))
+      roots.push(other)
+      const definition = integrationDefinition()
+      const step = definition.steps[0]
+      if (step === undefined) throw new Error('integration step missing')
+      const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_BEFORE)
+      const input = {
+        workspace: root,
+        definition,
+        step,
+        change: 'auth',
+        digests: [digest],
+        scopeDigests: [],
+      }
+      for (const foreign of [other, '', 'relative-workspace', join(other, 'missing-workspace')]) {
+        await writeIntegrationPrior(root, { verdict: 'PASS', overrides: { workspace: foreign } })
+        expect(await readSettledReviewRound(input)).toBeUndefined()
+      }
+      await writeIntegrationPrior(root, { verdict: 'PASS' })
+      expect(await readSettledReviewRound(input)).toMatchObject({ verdict: 'PASS' })
+    })
+
+    it('rejects focused rounds that drop a prior gap link or blocking class', async () => {
+      const root = await workspace()
+      roots.push(root)
+      const reviewCwd = await snapshotDir()
+      const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_AFTER)
+      const runGit = fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit
+      const gapFinding = {
+        severity: 'P1' as const,
+        class: 'missing-test' as const,
+        title: 'Scenario gap',
+        evidence: 'src/alpha.ts skips the scenario; the probe reproduces it',
+        fix: 'implement the scenario',
+        conformanceId: ALPHA_SCENARIO,
+      }
+      const gapRow = {
+        id: ALPHA_SCENARIO,
+        status: 'gap' as const,
+        evidence: 'src/alpha.ts skips the scenario; the probe reproduces it',
+      }
+      await writeIntegrationPrior(root, {
+        verdict: 'FINDINGS',
+        findings: [gapFinding],
+        overrides: { conformance: [metRows[0], gapRow] },
+      })
+      const dropped = await integrationAttempt(
+        root,
+        { specDigest: INTEGRATION_PLAN, tree: TREE_AFTER, reviewCwd },
+        {
+          text: fenced({
+            digest,
+            verdict: 'PASS',
+            previous: [{ id: 'f1', status: 'open', severity: 'P1' }],
+            findings: [{ ...gapFinding, previousId: 'f1', conformanceId: undefined }],
+            conformance: metRows,
+          }),
+          runGit,
+        },
+      )
+      expect(dropped.outcome.result).toMatchObject({
+        kind: 'failure',
+        failureClass: 'invalid-output',
+      })
+      const kept = await integrationAttempt(
+        root,
+        { specDigest: INTEGRATION_PLAN, tree: TREE_AFTER, reviewCwd },
+        {
+          text: fenced({
+            digest,
+            verdict: 'PASS',
+            previous: [{ id: 'f1', status: 'open', severity: 'P1' }],
+            findings: [{ ...gapFinding, previousId: 'f1' }],
+            conformance: metRows,
+          }),
+          runGit,
+        },
+      )
+      expect(kept.outcome.result).toMatchObject({
+        kind: 'failure',
+        failureClass: 'invalid-output',
+      })
+      const classRoot = await workspace()
+      roots.push(classRoot)
+      await writeIntegrationPrior(classRoot, {
+        verdict: 'FINDINGS',
+        findings: [
+          {
+            severity: 'P1',
+            class: 'spec-conformance',
+            title: 'Proposal contradiction',
+            evidence: 'src/alpha.ts contradicts the proposal goal',
+            fix: 'repair the behavior',
+          },
+        ],
+        overrides: { conformance: metRows },
+      })
+      const downgraded = await integrationAttempt(
+        classRoot,
+        { specDigest: INTEGRATION_PLAN, tree: TREE_AFTER, reviewCwd },
+        {
+          text: fenced({
+            digest,
+            verdict: 'FINDINGS',
+            previous: [{ id: 'f1', status: 'open', severity: 'P1' }],
+            findings: [
+              {
+                severity: 'P1',
+                class: 'missing-test',
+                title: 'Downgraded finding',
+                evidence: 'src/alpha.ts contradicts the proposal goal',
+                fix: 'repair the behavior',
+                previousId: 'f1',
+              },
+            ],
+            conformance: metRows,
+          }),
+          runGit,
+        },
+      )
+      expect(downgraded.outcome.result).toMatchObject({
+        kind: 'failure',
+        failureClass: 'invalid-output',
+      })
+    })
+
+    it('accepts a focused re-review that normalizes an unknown or missing class for a linked gap', async () => {
+      const gapRow = {
+        id: ALPHA_SCENARIO,
+        status: 'gap' as const,
+        evidence: 'src/alpha.ts skips the scenario; the probe reproduces the gap',
+      }
+      for (const findingClass of ['unrecognized', undefined] as const) {
+        const root = await workspace()
+        roots.push(root)
+        const reviewCwd = await snapshotDir()
+        const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_AFTER)
+        await writeIntegrationPrior(root, {
+          verdict: 'FINDINGS',
+          findings: [
+            {
+              severity: 'P1',
+              class: 'spec-conformance',
+              title: 'Scenario gap',
+              evidence: 'src/alpha.ts skips the scenario; the probe reproduces the gap',
+              fix: 'implement the scenario',
+              conformanceId: ALPHA_SCENARIO,
+            },
+          ],
+          overrides: { conformance: [metRows[0], gapRow] },
+        })
+        const { outcome } = await integrationAttempt(
+          root,
+          { specDigest: INTEGRATION_PLAN, tree: TREE_AFTER, reviewCwd },
+          {
+            text: fenced({
+              digest,
+              verdict: 'FINDINGS',
+              previous: [{ id: 'f1', status: 'open', severity: 'P1' }],
+              findings: [
+                {
+                  severity: 'P1',
+                  ...(findingClass === undefined ? {} : { class: findingClass }),
+                  title: 'Scenario gap',
+                  evidence: 'src/alpha.ts skips the scenario; the probe reproduces the gap',
+                  fix: 'implement the scenario',
+                  previousId: 'f1',
+                  conformanceId: ALPHA_SCENARIO,
+                },
+              ],
+              conformance: [metRows[0], gapRow],
+            }),
+            runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit,
+          },
+        )
+        expect(outcome.result, String(findingClass)).toMatchObject({
+          kind: 'verdict',
+          verdict: 'FINDINGS',
+          findings: [
+            expect.objectContaining({
+              previousId: 'f1',
+              class: 'other',
+              conformanceId: ALPHA_SCENARIO,
+            }),
+          ],
+        })
+      }
+    })
+
+    it('excludes a stored overlong conformance record from focused context', async () => {
+      const root = await workspace()
+      roots.push(root)
+      const reviewCwd = await snapshotDir()
+      const overlong = 'x'.repeat(2001)
+      await writeIntegrationPrior(root, {
+        verdict: 'PASS',
+        overrides: {
+          conformance: [{ id: ALPHA, status: 'met', evidence: overlong }, metRows[1]],
+        },
+      })
+      const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_AFTER)
+      const { prompt, outcome } = await integrationAttempt(
+        root,
+        { specDigest: INTEGRATION_PLAN, tree: TREE_AFTER, reviewCwd },
+        {
+          text: fenced({
+            digest,
+            verdict: 'PASS',
+            findings: [],
+            conformance: metRows,
+          }),
+          runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit,
+        },
+      )
+      expect(prompt).not.toContain('## Changes since the last review')
+      expect(prompt).not.toContain('## Prior conformance ledger')
+      expect(prompt).not.toContain('x'.repeat(100))
+      expect(outcome.result).toMatchObject({ kind: 'verdict', verdict: 'PASS' })
+    })
+  })
+
+  it('keeps captured integration revision evidence immutable when HEAD moves during the review', async () => {
+    const root = await workspace()
+    roots.push(root)
+    const git = (...args: string[]): string =>
+      execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
+    git('init', '-b', 'main')
+    git('config', 'user.email', 'test@example.com')
+    git('config', 'user.name', 'Test')
+    await mkdir(join(root, 'src'), { recursive: true })
+    await writeFile(join(root, 'src', 'engine.ts'), 'export const engine = 1\n', 'utf8')
+    await writeFile(join(root, '.gitignore'), '.dsh/\n', 'utf8')
+    git('add', '-A')
+    git('commit', '-m', 'captured')
+    const capturedHead = git('rev-parse', 'HEAD')
+    const baseHead = 'b'.repeat(40)
+    const conflict = { baseHead, branchHead: 'c'.repeat(40) }
+    const prepared: IntegrationPrepared = {
+      specDigest: INTEGRATION_PLAN,
+      tree: TREE_AFTER,
+      reviewCwd: root,
+      reviewedHead: capturedHead,
+      baseRef: 'main',
+      baseHead,
+      resolutionRevision: { head: capturedHead, conflictAt: conflict },
+    }
+    const definition = integrationDefinition()
+    const step = definition.steps[0]
+    if (step === undefined) throw new Error('integration step missing')
+    const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_AFTER)
+    await runReviewStep({
+      run: integrationRun(root),
+      definition,
+      step,
+      reviewer: reviewer(),
+      runner: {
+        run: async () => {
+          await writeFile(join(root, 'src', 'engine.ts'), 'export const engine = 2\n', 'utf8')
+          git('add', '-A')
+          git('commit', '-m', 'moved during review')
+          return {
+            childId: 'child-1',
+            completed: true,
+            text: fenced({
+              digest,
+              verdict: 'PASS',
+              findings: [],
+              conformance: [],
+            }),
+          }
+        },
+      },
+      context: { workspace: root, values: { name: 'auth' } },
+      change: 'auth',
+      prepared: { ...prepared, liveGuard: async () => undefined },
+      runGit: defaultGit,
+      timeoutMs: 5_000,
+      session: 'session-1',
+      now: 3_000,
+    })
+    expect(git('rev-parse', 'HEAD')).not.toBe(capturedHead)
+    const stored = JSON.parse(
+      await readFile(
+        join(
+          root,
+          '.dsh',
+          'workflows',
+          'records',
+          'integration-review',
+          'auth',
+          'integration.json',
+        ),
+        'utf8',
+      ),
+    ) as Record<string, unknown>
+    expect(stored).toMatchObject({
+      verdict: 'PASS',
+      reviewedHead: capturedHead,
+      baseRef: 'main',
+      baseHead,
+      resolutionRevision: { head: capturedHead, conflictAt: conflict },
+    })
   })
 })
 
@@ -4385,9 +5191,9 @@ describe('stored verdict settlement', () => {
     const stored = blocked.steps.find((entry) => entry.id === 'review')
     expect(stored).toMatchObject({ state: 'blocked', evidence: { path: taskRecordPath() } })
     expect(stored?.reason).toContain('FINDINGS')
-    expect(stored?.reason).toContain('start a fresh round')
+    expect(stored?.reason).not.toContain('start a fresh round')
     expect(stored?.reason).toContain(
-      'fix reproduced P0 blockers and defer P1 observations in local review records',
+      'fix reproduced P0 blockers and blocking conformance gaps, defer only non-blocking P1 observations in local review records, and re-review after the reviewed inputs change',
     )
     expect(stored?.reason).toContain('then re-review the repaired unit')
     expect(stored?.reason).toContain('concentrated classes: path-boundary (2)')
@@ -4405,7 +5211,7 @@ describe('stored verdict settlement', () => {
     ).toBe(blocked)
   })
 
-  it('names the recovered run section when the record carries only the synthetic id', async () => {
+  it('keeps the recovered section settlement without an ordinary fresh round', async () => {
     const root = await workspace()
     roots.push(root)
     const definition = taskDefinition()
@@ -4444,8 +5250,10 @@ describe('stored verdict settlement', () => {
       now: 2_000,
     })
     const reason = blocked.steps.find((entry) => entry.id === 'review')?.reason ?? ''
-    expect(reason).toContain(`section: "id:${sectionRecordId('1')}"`)
-    expect(reason).not.toContain(`task: "${sectionId}"`)
+    expect(reason).toContain(
+      `(record .dsh/workflows/records/task-review/auth/tasks/${sectionId}.json)`,
+    )
+    expect(reason).not.toContain('workflows(action: "start"')
   })
 
   it('refreshes the class summary when the record changes at the same digest', async () => {
@@ -4526,8 +5334,9 @@ describe('stored verdict settlement', () => {
       now: 2_000,
     })
     const originalReason = blocked.steps.find((entry) => entry.id === step.id)?.reason ?? ''
-    // The remedy carries the settled task, not a bare change start.
-    expect(originalReason).toContain(`task: "${TASK_ID}"`)
+    // A settled FINDINGS carries no ordinary fresh-round alternative.
+    expect(originalReason).toContain('FINDINGS')
+    expect(originalReason).not.toContain('workflows(action: "start"')
     const suffixStart = originalReason.indexOf('; concentrated classes:')
     const classSuffix = suffixStart === -1 ? '' : originalReason.slice(suffixStart)
     const reformatted = {
@@ -5436,8 +6245,8 @@ describe('review prompt guidance', () => {
     for (const phrase of [
       'Only a reproduced blocking failure inside the supported envelope is P0; other demonstrated in-envelope defects are P1.',
       'Budget one initial review plus at most one repair and re-review per unit',
-      'repair only reproduced P0 blockers, defer P1 observations in local review records',
-      'if a reproduced in-envelope P0 remains or newly appears after the repair round send the work back to design or park the change',
+      'repair only reproduced P0 blockers and blocking conformance gaps, defer only non-blocking P1 observations in local review records',
+      'if a reproduced in-envelope P0 or blocking conformance gap remains or newly appears after the repair round send the work back to design or park the change',
       'The budget never grants approval and does not cap engine review eligibility: only a current PASS ends the obligation.',
       'Optional simplification advice belongs in prose outside the verdict and is non-blocking.',
       'remove the unnecessary path, eliminate the state that permits the failure, simplify or tighten the contract, reuse or consolidate an existing mechanism, repair the shared root cause, and add a local guard only when the earlier options cannot satisfy the approved contract',
@@ -5454,17 +6263,99 @@ describe('review prompt guidance', () => {
     for (const phrase of [
       'Preserve the recorded prior severity in the linked finding and in any explicit confirmation severity on both PASS and FINDINGS.',
       'On PASS, every prior P0 must be closed, every open confirmation must explicitly carry `"severity": "P1"`, and only P1 findings are allowed; open prior P1 observations and new P1 observations are permitted and recorded.',
-      'Any open prior P0 or new P0 requires FINDINGS.',
+      'Any open prior P0, new P0, or open blocking conformance gap requires FINDINGS.',
     ]) {
       expect(focused, phrase).toContain(phrase)
     }
     expect(focused).not.toContain('zero-finding')
     expect(focused).not.toContain('This focused integration round is stricter')
+
+    const withConformance = renderReviewPrompt({
+      ...common,
+      instruction: 'review-integration',
+      rule: 'integration-review',
+      phase: 'integration',
+      focused: { previous: [{ id: 'f1', finding: testFinding({ severity: 'P1' }) }] },
+      conformance: {
+        expected: ['workflows::alpha', 'workflows::alpha::one'],
+        prior: [
+          {
+            id: 'workflows::alpha',
+            status: 'met',
+            evidence: 'src/alpha.ts plus test/alpha.test.ts',
+          },
+        ],
+      },
+    })
+    for (const phrase of [
+      '## Conformance ledger',
+      '- workflows::alpha',
+      '- workflows::alpha::one',
+      '## Prior conformance ledger',
+      '- workflows::alpha [met] src/alpha.ts plus test/alpha.test.ts',
+      're-verify rows affected by the diff against the current tree and retain the prior evidence for unaffected rows',
+      'A focused integration verdict must also carry the complete current `conformance` ledger',
+      'a conformance ledger `gap` row or a P1 finding of class `spec-conformance`',
+    ]) {
+      expect(withConformance, phrase).toContain(phrase)
+    }
+    const withoutConformance = renderReviewPrompt({
+      ...common,
+      instruction: 'review-integration',
+      rule: 'integration-review',
+      phase: 'integration',
+    })
+    expect(withoutConformance).not.toContain('## Conformance ledger')
+    expect(withoutConformance).not.toContain('## Prior conformance ledger')
+  })
+
+  it('requires FINDINGS for a single P1 spec-conformance finding in every rendered instruction', () => {
+    const prompts = [
+      renderReviewPrompt({
+        instruction: 'review-spec',
+        rule: 'spec-review',
+        change: 'auth',
+        scope: 'whole',
+        phase: 'spec',
+        digest: TASK_DIGEST,
+        snapshot: false,
+      }),
+      renderReviewPrompt({
+        instruction: 'review-task',
+        rule: 'task-review',
+        change: 'auth',
+        scope: 'task',
+        digest: TASK_DIGEST,
+        snapshot: false,
+        task: { id: TASK_ID, number: '1.1', text: 'Do the thing' },
+      }),
+      renderReviewPrompt({
+        instruction: 'review-integration',
+        rule: 'integration-review',
+        change: 'auth',
+        scope: 'whole',
+        phase: 'integration',
+        digest: TASK_DIGEST,
+        snapshot: false,
+      }),
+    ]
+    for (const prompt of prompts) {
+      expect(prompt).toContain(
+        'a P1 finding of class `spec-conformance` (a demonstrated failure of an approved requirement, scenario, proposal goal, or design decision) forces FINDINGS even at severity P1 and is never deferred',
+      )
+      expect(prompt).toContain(
+        'FINDINGS is required for at least one reproduced P0 or blocking conformance gap',
+      )
+      expect(prompt).toContain(
+        'repair only reproduced P0 blockers and blocking conformance gaps, defer only non-blocking P1 observations in local review records',
+      )
+    }
   })
 })
 
 describe('mixed findings guidance', () => {
-  const guidance = 'fix reproduced P0 blockers and defer P1 observations in local review records'
+  const guidance =
+    'fix reproduced P0 blockers and blocking conformance gaps, defer only non-blocking P1 observations in local review records, and re-review after the reviewed inputs change'
 
   async function checkedTask(): Promise<{
     root: string
@@ -5588,7 +6479,7 @@ describe('mixed findings guidance', () => {
     expect(storedStep?.reason).toContain('state-persistence (2)')
     expect(storedStep?.reason).toContain(guidance)
     expect(storedStep?.reason).toContain('then re-review the repaired unit')
-    expect(storedStep?.reason).toContain(`task: "${taskId}"`)
+    expect(storedStep?.reason).not.toContain('start a fresh round')
     expect(storedStep?.reason).not.toContain('fix the findings')
     const repeated = await settleStoredReviewRound({
       run: stored,
@@ -5652,8 +6543,7 @@ describe('mixed findings guidance', () => {
     expect(storedStep?.state).toBe('blocked')
     expect(storedStep?.settlement).toMatchObject({ verdict: 'FINDINGS', findings: 1 })
     expect(storedStep?.reason).toContain(guidance)
-    expect(storedStep?.reason).toContain('start a fresh round')
-    expect(storedStep?.reason).toContain(`task: "${taskId}"`)
+    expect(storedStep?.reason).not.toContain('start a fresh round')
     expect(storedStep?.reason).not.toContain('fix the findings')
     await expect(
       readFile(join(root, portableApprovalPath('auth', taskId)), 'utf8'),
@@ -5663,5 +6553,390 @@ describe('mixed findings guidance', () => {
         unit.missing.some((task) => task.id === taskId),
       ),
     ).toBe(true)
+  })
+
+  it('directs repair of a blocking P1 conformance gap while an ordinary P1 PASS is retained', async () => {
+    const { root, taskId } = await checkedTask()
+    const conformanceFinding = testFinding({
+      severity: 'P1',
+      class: 'spec-conformance',
+      title: 'Approved requirement mismatch',
+      evidence: 'src/alpha.ts contradicts the approved requirement',
+      fix: 'repair the implementation',
+    })
+    const conformanceRun = await invoke(
+      root,
+      runnerFor(
+        fenced({
+          digest: TASK_DIGEST,
+          verdict: 'FINDINGS',
+          findings: [conformanceFinding],
+        }),
+      ),
+      {
+        run: taskRun(taskDefinition(), taskId),
+        context: { workspace: root, values: { name: 'auth', taskId } },
+        task: { id: taskId, number: '1.1', text: 'Do the thing' },
+      },
+    )
+    expect(conformanceRun.record?.verdict).toBe('FINDINGS')
+    const conformanceStep = conformanceRun.run.steps.find((entry) => entry.id === 'review')
+    expect(conformanceStep?.reason).toContain('blocking conformance gaps')
+    expect(conformanceStep?.reason).toContain('defer only non-blocking P1 observations')
+    await expect(
+      readFile(join(root, portableApprovalPath('auth', taskId)), 'utf8'),
+    ).rejects.toThrow()
+
+    const ordinaryRoot = await workspace()
+    roots.push(ordinaryRoot)
+    await writeFile(
+      join(ordinaryRoot, 'openspec', 'changes', 'auth', 'tasks.md'),
+      `# Tasks\n\n- [x] 1.1 ${'Do the thing'}\n`,
+      'utf8',
+    )
+    const ordinaryRun = await invoke(
+      ordinaryRoot,
+      runnerFor(
+        fenced({
+          digest: TASK_DIGEST,
+          verdict: 'PASS',
+          findings: [
+            testFinding({
+              severity: 'P1',
+              class: 'docs-drift',
+              title: 'Ordinary observation',
+              evidence: 'outside approved change commitments',
+              fix: 'defer in the local record',
+            }),
+          ],
+        }),
+      ),
+      {
+        run: taskRun(taskDefinition(), taskId),
+        context: { workspace: ordinaryRoot, values: { name: 'auth', taskId } },
+        task: { id: taskId, number: '1.1', text: 'Do the thing' },
+      },
+    )
+    expect(ordinaryRun.record?.verdict).toBe('PASS')
+    expect(ordinaryRun.record?.findings).toHaveLength(1)
+    expect(ordinaryRun.run.steps.find((entry) => entry.id === 'review')?.state).toBe('done')
+    const approval = JSON.parse(
+      await readFile(join(ordinaryRoot, portableApprovalPath('auth', taskId)), 'utf8'),
+    ) as { verdict: string; findings: unknown[] }
+    expect(approval).toMatchObject({ verdict: 'PASS', findings: [] })
+  })
+})
+
+describe('policy refusal admission comparison', () => {
+  it('binds a whole-spec refusal to current artifacts and blocks when inputs are unreadable', async () => {
+    const root = await workspace()
+    roots.push(root)
+    const changeDir = join(root, 'openspec', 'changes', 'auth')
+    await writeFile(join(changeDir, 'proposal.md'), '# Proposal\n', 'utf8')
+    const digest = await currentSpecDigest(root, 'auth')
+    if (digest === undefined) throw new Error('the spec digest is unavailable')
+    const definition = wholeDefinition()
+    const step = definition.steps[0]
+    if (step === undefined) throw new Error('the review step is missing')
+    const written = await writeLocalReviewRecord(root, {
+      definition: definition.id,
+      rule: reviewIdentityOf(definition, step),
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest,
+      verdict: 'ERROR',
+      failureClass: 'permission',
+      error: cyberPolicyError('Subagent failure (code: CYBER_POLICY)'),
+      findings: [],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      runId: 'run-policy-unit',
+      time: new Date().toISOString(),
+    })
+    expect(written.ok).toBe(true)
+    const unchanged = await policyRefusalFor({
+      workspace: root,
+      definition,
+      step,
+      change: 'auth',
+    })
+    expect(unchanged).toMatchObject({ blocked: true, comparison: 'unchanged' })
+    await writeFile(join(changeDir, 'proposal.md'), '# Proposal changed\n', 'utf8')
+    const changed = await policyRefusalFor({
+      workspace: root,
+      definition,
+      step,
+      change: 'auth',
+    })
+    expect(changed).toMatchObject({ blocked: false, comparison: 'changed' })
+    await rm(changeDir, { recursive: true, force: true })
+    const unavailable = await policyRefusalFor({
+      workspace: root,
+      definition,
+      step,
+      change: 'auth',
+    })
+    expect(unavailable).toMatchObject({ blocked: true, comparison: 'unavailable' })
+  })
+
+  it('keeps one task content identity across snapshot and live fallback and admits a material change', async () => {
+    const root = await workspace()
+    roots.push(root)
+    const changeDir = join(root, 'openspec', 'changes', 'auth')
+    await mkdir(join(root, 'src'), { recursive: true })
+    await writeFile(join(root, '.gitignore'), '.dsh/\n', 'utf8')
+    await writeFile(join(root, 'src', 'app.ts'), 'export const value = 1\n', 'utf8')
+    await writeFile(join(changeDir, 'tasks.md'), '# Tasks\n\n- [x] 1.1 Task\n', 'utf8')
+    const git = (...args: string[]): void => {
+      execFileSync('git', args, { cwd: root, stdio: 'ignore' })
+    }
+    git('init')
+    git('config', 'user.name', 'test')
+    git('config', 'user.email', 'test@example.test')
+    git('add', '-A')
+    git('commit', '-m', 'init')
+    const definition = taskDefinition()
+    const step = definition.steps[0]
+    if (step === undefined) throw new Error('the review step is missing')
+    const specDigest = await currentSpecDigest(root, 'auth')
+    if (specDigest === undefined) throw new Error('the spec digest is unavailable')
+    const tree = await reviewInputTree(
+      root,
+      { dir: changeDir },
+      defaultGit,
+      AbortSignal.timeout(10_000),
+    )
+    const snapshot = await createReviewSnapshot(
+      root,
+      { dir: changeDir },
+      'policy-task',
+      defaultGit,
+      AbortSignal.timeout(10_000),
+    )
+    expect(snapshot?.tree).toBe(tree)
+    if (snapshot !== undefined) {
+      await discardReviewSnapshot(root, 'policy-task', defaultGit)
+    }
+    const identity = preparedReviewDigest({ specDigest, tree, artifactDigest: specDigest }, step)
+    const taskId = taskIdOf('Task')
+    const written = await writeLocalReviewRecord(root, {
+      definition: definition.id,
+      rule: reviewIdentityOf(definition, step),
+      change: 'auth',
+      phase: 'task',
+      scope: 'task',
+      taskId,
+      digest: identity,
+      refusalInputDigest: identity,
+      verdict: 'ERROR',
+      failureClass: 'permission',
+      error: cyberPolicyError('Subagent failure (code: CYBER_POLICY)'),
+      findings: [],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      runId: 'run-policy-task',
+      time: new Date().toISOString(),
+    })
+    expect(written.ok).toBe(true)
+    const unchanged = await policyRefusalFor({
+      workspace: root,
+      definition,
+      step,
+      change: 'auth',
+      recordId: taskId,
+      covered: [taskId],
+    })
+    expect(unchanged).toMatchObject({ blocked: true, comparison: 'unchanged' })
+    await writeFile(join(root, 'src', 'app.ts'), 'export const value = 2\n', 'utf8')
+    git('add', 'src/app.ts')
+    git('commit', '-m', 'update implementation')
+    const changed = await policyRefusalFor({
+      workspace: root,
+      definition,
+      step,
+      change: 'auth',
+      recordId: taskId,
+      covered: [taskId],
+    })
+    expect(changed).toMatchObject({ blocked: false, comparison: 'changed' })
+    await rm(join(root, '.git'), { recursive: true, force: true })
+    const unavailable = await policyRefusalFor({
+      workspace: root,
+      definition,
+      step,
+      change: 'auth',
+      recordId: taskId,
+      covered: [taskId],
+    })
+    expect(unavailable).toMatchObject({ blocked: true, comparison: 'unavailable' })
+  })
+
+  it('binds a preserved-verdict refusal to the authenticated failed run evidence', async () => {
+    const root = await workspace()
+    roots.push(root)
+    const changeDir = join(root, 'openspec', 'changes', 'auth')
+    await mkdir(changeDir, { recursive: true })
+    await writeFile(join(changeDir, 'proposal.md'), '# Proposal\n', 'utf8')
+    const digest = await currentSpecDigest(root, 'auth')
+    if (digest === undefined) throw new Error('the spec digest is unavailable')
+    const definition = wholeDefinition()
+    const step = definition.steps[0]
+    if (step === undefined) throw new Error('the review step is missing')
+    const written = await writeLocalReviewRecord(root, {
+      definition: definition.id,
+      rule: reviewIdentityOf(definition, step),
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest,
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P0',
+          class: 'state-persistence',
+          title: 'Lost state',
+          evidence: 'the state is lost',
+          fix: 'repair the state',
+        },
+      ],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      time: new Date().toISOString(),
+    })
+    expect(written.ok).toBe(true)
+    const recordPath = localReviewRecordPath({
+      definition: definition.id,
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+    })
+    const prior = JSON.parse(await readFile(join(root, recordPath), 'utf8')) as ReviewRecord
+    const error = cyberPolicyError('Subagent failure (code: CYBER_POLICY)')
+    const failed = setRunStatus(
+      settleStep(
+        createRun({
+          definition: definition.id,
+          trigger: 'turn.stopping',
+          session: 'session-1',
+          workspace: root,
+          context: { name: 'auth', ownerOverrideGrant: 'grant-1' },
+          steps: ['review'],
+          now: 1_000,
+          id: 'run-refused-preserved',
+        }),
+        'review',
+        'failed',
+        {
+          at: 2_000,
+          failureClass: 'permission',
+          attempts: 1,
+          reason: error,
+          policyRefusal: {
+            code: 'CYBER_POLICY',
+            error,
+            reviewer: 'codex',
+            attempts: 1,
+            digest,
+            recordPath,
+            recordDigest: prior.digest,
+            recordFingerprint: policyRecordFingerprint(prior),
+            covered: [],
+          },
+        },
+      ),
+      'failed',
+      2_000,
+      error,
+    )
+    const refusal = await policyRefusalFor({
+      workspace: root,
+      definition,
+      step,
+      change: 'auth',
+      readRuns: async () => [failed],
+    })
+    expect(refusal).toMatchObject({
+      basis: 'run-diagnostic',
+      blocked: true,
+      comparison: 'unchanged',
+      recordPath,
+    })
+    expect(refusal?.record).toMatchObject({
+      verdict: 'ERROR',
+      failureClass: 'permission',
+      error,
+      reviewer: 'codex',
+      attempts: 1,
+      runId: failed.id,
+    })
+    const forged = {
+      ...failed,
+      steps: failed.steps.map((entry) =>
+        entry.id === 'review' && entry.policyRefusal !== undefined
+          ? {
+              ...entry,
+              policyRefusal: {
+                ...entry.policyRefusal,
+                recordFingerprint: 'f'.repeat(64),
+              },
+            }
+          : entry,
+      ),
+    }
+    expect(
+      await policyRefusalFor({
+        workspace: root,
+        definition,
+        step,
+        change: 'auth',
+        readRuns: async () => [forged],
+      }),
+    ).toBeUndefined()
+    await writeFile(join(changeDir, 'proposal.md'), '# Proposal changed\n', 'utf8')
+    expect(
+      await policyRefusalFor({
+        workspace: root,
+        definition,
+        step,
+        change: 'auth',
+        readRuns: async () => [failed],
+      }),
+    ).toMatchObject({ basis: 'run-diagnostic', blocked: false, comparison: 'changed' })
+  })
+})
+
+describe('shared review disposition', () => {
+  const settled = (verdict: 'PASS' | 'FINDINGS' | 'ERROR', failureClass?: string) => ({
+    verdict,
+    record: { failureClass } as ReviewRecord,
+  })
+
+  it('maps authoritative records and live coverage to one disposition', () => {
+    expect(reviewDisposition({ settled: settled('PASS') })).toBe('approved')
+    expect(reviewDisposition({ settled: settled('PASS'), approved: false })).toBe('due')
+    expect(reviewDisposition({ settled: settled('PASS'), live: true })).toBe('live')
+    expect(reviewDisposition({ settled: settled('FINDINGS') })).toBe('needs_repair')
+    expect(reviewDisposition({ settled: settled('ERROR', 'invalid-output') })).toBe('review_error')
+    expect(reviewDisposition({ settled: settled('ERROR', 'timeout') })).toBe('due')
+    const policyRefusal = {
+      verdict: 'ERROR' as const,
+      record: {
+        verdict: 'ERROR',
+        failureClass: 'permission',
+        error: cyberPolicyError('Subagent failure (code: CYBER_POLICY; HTTP status: 403)'),
+      } as ReviewRecord,
+    }
+    expect(reviewDisposition({ settled: policyRefusal })).toBe('review_error')
+    expect(reviewDisposition({ settled: policyRefusal, live: true })).toBe('live')
+    expect(
+      reviewDisposition({
+        settled: {
+          verdict: 'ERROR',
+          record: { verdict: 'ERROR', failureClass: 'permission', error: 'ordinary denial' },
+        },
+      }),
+    ).toBe('due')
+    expect(reviewDisposition({})).toBe('due')
   })
 })

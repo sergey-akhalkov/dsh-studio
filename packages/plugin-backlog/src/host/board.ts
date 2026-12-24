@@ -232,12 +232,17 @@ export function buildDependencyBoard(
     if (approvedAt(records, pullRequest)) {
       state = 'approved; merge pending'
       nextAction = `Wait for the monitor to merge dependency pull request #${String(pullRequest.number)}`
-    } else if ((monitor?.failures ?? 0) >= 2 || monitor?.escalatedAt !== undefined) {
+    } else if (
+      (monitor?.failures ?? 0) >= 2 ||
+      monitor?.escalatedAt !== undefined ||
+      monitor?.checkNotificationAt !== undefined
+    ) {
+      const notified =
+        monitor?.escalatedAt !== undefined || monitor?.checkNotificationAt !== undefined
       state = 'checks failed; monitor waiting'
-      nextAction =
-        monitor?.escalatedAt === undefined
-          ? `Wait for the monitor to escalate or retry the failed checks on dependency pull request #${String(pullRequest.number)}`
-          : `Review the failed checks and escalation on dependency pull request #${String(pullRequest.number)}`
+      nextAction = notified
+        ? `Review the failed checks and escalation on dependency pull request #${String(pullRequest.number)}`
+        : `Wait for the monitor to escalate or retry the failed checks on dependency pull request #${String(pullRequest.number)}`
     }
     rows.push({
       number: pullRequest.number,

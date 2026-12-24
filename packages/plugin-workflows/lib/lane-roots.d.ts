@@ -19,6 +19,10 @@ export interface LaneRootReservation {
     /** The change and delivery lane this write reservation belongs to. */
     readonly change?: string;
     readonly lane?: string;
+    /** The actual call id admitted on a retry that reused an earlier reservation. */
+    readonly launchCallId?: string;
+    /** A newer confirmed launch owns the lane; this superseded worker cannot deliver it. */
+    readonly superseded?: boolean;
     readonly status: 'pending' | 'live';
     readonly child?: string;
     readonly at: number;
@@ -76,6 +80,18 @@ export declare function laneRootStoreRoot(workspace: string): Promise<string>;
 /** The verified linked-worktree root a live child holds, if any. */ export declare function laneRootOfChild(workspace: string, child: string, session?: string): Promise<string | undefined>;
 /** The durable reservation a live child holds, including its lane link. */
 export declare function laneRootReservationOfChild(workspace: string, child: string, session?: string): Promise<LaneRootReservation | undefined>;
+/**
+ * Bind the actual call id admitted for an earlier reservation. The original
+ * reservation must exist, and a launch already bound to another call cannot be
+ * rebound.
+ */
+export declare function bindLaneRootLaunchCall(workspace: string, callId: string, session: string, launchCallId: string, store?: string, options?: {
+    readonly allowTakeover?: boolean;
+    readonly expectedLaunchCallId?: string;
+    readonly lockAttempts?: number;
+}): Promise<void>;
+/** Mark one confirmed reservation as the current owner of its change lane. */
+export declare function markLaneRootHandoffOwner(workspace: string, change: string, lane: string, reservation: string): Promise<void>;
 /** All durable root reservations in this repository's shared store. */
 export declare function laneRootReservations(workspace: string): Promise<readonly LaneRootReservation[]>;
 export type WorktreeCheck = {

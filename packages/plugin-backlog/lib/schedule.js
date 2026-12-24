@@ -24,8 +24,9 @@ export function registryIdOf(root) {
 export function backlogTaskMarker(jobId, checkoutPath, registry) {
     return `[dsh-studio:backlog-task registry=${registry} job=${jobId} checkout=${encodeURIComponent(checkoutPath)}]`;
 }
-function markerOf(task) {
-    const match = typeof task.prompt === 'string' ? TASK_MARKER.exec(task.prompt) : null;
+/** Parse the private backlog task marker from prompt or message text. */
+export function parseBacklogTaskMarker(text) {
+    const match = TASK_MARKER.exec(text);
     if (match === null ||
         match[1] === undefined ||
         match[2] === undefined ||
@@ -39,6 +40,9 @@ function markerOf(task) {
         return undefined;
     }
 }
+function markerOf(task) {
+    return typeof task.prompt === 'string' ? parseBacklogTaskMarker(task.prompt) : undefined;
+}
 /**
  * The job prompt: the skill, its registry entry, its owner marker, and the shared
  * boundaries. The retro job also names the owner main checkout, because its
@@ -50,12 +54,18 @@ export function jobPrompt(job, checkoutPath, registry, options = {}) {
         ? 'Process every open automation pull request through the monitor protocol.'
         : job.kind === 'release'
             ? 'Run its scheduled release protocol through backlog_release only: plan, then prepare, publish, and status under the Host guards; stop without initiating a release when the registry disables the release job at task entry.'
-            : `Run its discovery or implementation protocol for kind "${job.kind}" and stop at the owner gate.`;
+            : job.kind === 'dependency-update'
+                ? 'Run its scheduled dependency update protocol through backlog_dependency only: let backlog_dependency acquire and release the checkout lock for check, prepare, and open, record the upstream assessments for every selected row, and stop at the owner review gate.'
+                : `Run its discovery or implementation protocol for kind "${job.kind}" and stop at the owner gate.`;
     const lines = [
         `Run the "${job.skill}" skill in this checkout for the backlog job "${job.id}".`,
         kindNote,
         `Task marker: ${backlogTaskMarker(job.id, checkoutPath, registry)}.`,
-        'Read the registry from .dsh/backlog.json, mint the app token for each write, acquire the checkout lock through backlog_lock before any HEAD or index work, and never write to another checkout.',
+        job.kind === 'release'
+            ? 'Read the registry from .dsh/backlog.json, mint the app token for each write, let backlog_release acquire and release the checkout lock for prepare, publish, and status, and never write to another checkout.'
+            : job.kind === 'dependency-update'
+                ? 'Read the registry from .dsh/backlog.json, mint the app token for each write, let backlog_dependency acquire and release the checkout lock for check, prepare, and open, and never write to another checkout.'
+                : 'Read the registry from .dsh/backlog.json, mint the app token for each write, acquire the checkout lock through backlog_lock before any HEAD or index work, and never write to another checkout.',
     ];
     if (job.id === 'retro' && options.mainRoot !== undefined) {
         lines.push(`Evidence root and publisher progress: ${options.mainRoot}. Read the owner's sessions there and pass that path as "root" to session_retro_evidence and session_retro_publish.`);

@@ -1,10 +1,16 @@
-import { mkdir, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { CHANGE_NAME } from './command-parse.js'
 import {
+  cleanTransitionWorktreeCurrent,
+  currentSpecDigest,
+  integrationWorkspaceError,
   MAX_REVIEW_RECORD_BYTES,
   readWorkspaceFile,
   reviewedDigestError,
+  reviewedRevisionError,
+  scopedCurrentWorktreeDigest,
   verifyEvidence,
   workspaceFilePresence,
 } from './evidence.js'
@@ -30,7 +36,19 @@ import {
 } from './integration-readiness.js'
 import { bindingAcceptsProvider, reviewerBinding } from './parity.js'
 import { localRecordError } from './projection.js'
+import { pendingRollbackBlocks } from './publication-journal.js'
+import { concentratedClassSuffix, isTerminalReviewRecord } from './review.js'
+import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
 import type { ReviewLiveEntry, ReviewSettledEntry } from './review-status.js'
+import {
+  declaresSkipSpecsText,
+  deriveExpectedConformance,
+  integrationConformanceLedgerDetail,
+  integrationConformanceRecordError,
+  normalizeBlock,
+  parseDelta,
+  parseSpec,
+} from './spec-conformance.js'
 
 /**
  * The durable merge state and the managed change-merge decision. The state is a
@@ -97,10 +115,15 @@ function conflictIdentityOf(value: unknown): MergeConflictIdentity | undefined {
   for (const key of Object.keys(value)) {
     if (!CONFLICT_KEYS.has(key)) return undefined
   }
-  if (!STATE_ID.test(String(value.baseHead)) || !STATE_ID.test(String(value.branchHead))) {
+  if (
+    typeof value.baseHead !== 'string' ||
+    typeof value.branchHead !== 'string' ||
+    !STATE_ID.test(value.baseHead) ||
+    !STATE_ID.test(value.branchHead)
+  ) {
     return undefined
   }
-  return { baseHead: String(value.baseHead), branchHead: String(value.branchHead) }
+  return { baseHead: value.baseHead, branchHead: value.branchHead }
 }
 
 /** The version-one record's bounded shape; a malformed or foreign record fails. */
@@ -139,6 +162,11 @@ export function mergeStatePath(change: string): string {
   return `.dsh/workflows/records/integration-review/${change}/merge.json`
 }
 
+/** The durable witness that a merge attempt was established for this change. */
+export function mergeAttemptPath(change: string): string {
+  return `.dsh/workflows/records/integration-review/${change}/merge-attempt.json`
+}
+
 /** Read the merge state; a missing record is the valid initial condition. */
 export async function readMergeState(workspace: string, change: string): Promise<MergeStateRead> {
   if (!CHANGE_NAME.test(change)) {
@@ -146,7 +174,15 @@ export async function readMergeState(workspace: string, change: string): Promise
   }
   const path = mergeStatePath(change)
   const presence = await workspaceFilePresence(workspace, path)
-  if (presence === 'absent') return { ok: true }
+  if (presence === 'absent') {
+    const attempt = await workspaceFilePresence(workspace, mergeAttemptPath(change))
+    return attempt === 'absent'
+      ? { ok: true }
+      : {
+          ok: false,
+          reason: `the merge state "${path}" is missing for an established integration attempt`,
+        }
+  }
   const read =
     presence === 'present'
       ? await readWorkspaceFile(workspace, path, MAX_REVIEW_RECORD_BYTES)
@@ -179,14 +215,30 @@ export async function writeMergeState(
   const invalid = mergeStateError(state)
   if (invalid !== undefined) return { ok: false, reason: invalid }
   const file = join(workspace, ...mergeStatePath(change).split('/'))
-  const temporary = `${file}.${String(process.pid)}-${String(Date.now())}.tmp`
+  const witness = join(workspace, ...mergeAttemptPath(change).split('/'))
+  const stamp = `${String(process.pid)}-${String(Date.now())}`
+  const temporary = `${file}.${stamp}.tmp`
+  const temporaryWitness = `${witness}.${stamp}.tmp`
   try {
     await mkdir(dirname(file), { recursive: true })
+    await writeFile(
+      temporaryWitness,
+      `${JSON.stringify({
+        version: 1,
+        change,
+        baseRef: state.baseRef,
+        baseHead: state.baseHead,
+        branchHead: state.branchHead,
+      })}\n`,
+      'utf8',
+    )
     await writeFile(temporary, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+    await rename(temporaryWitness, witness)
     await rename(temporary, file)
     return { ok: true }
   } catch (error) {
     await unlink(temporary).catch(() => undefined)
+    await unlink(temporaryWitness).catch(() => undefined)
     return {
       ok: false,
       reason: `the merge state could not be written: ${
@@ -462,9 +514,8 @@ export async function resolveChangeDirectory(
   } catch {
     return {}
   }
-  const matches = names.filter(
-    (name) => name.endsWith(`-${change}`) && /^\d{4}-\d{2}-\d{2}-/u.test(name),
-  )
+  const archivedName = new RegExp(`^\\d{4}-\\d{2}-\\d{2}-${change}$`, 'u')
+  const matches = names.filter((name) => archivedName.test(name))
   if (matches.length === 1) return { archived: `openspec/changes/archive/${matches[0] ?? ''}` }
   return matches.length === 0
     ? {}
@@ -481,54 +532,31 @@ function under(prefix: string, path: string): boolean {
   return path === prefix || path.startsWith(`${prefix}/`)
 }
 
-/** One requirement block: its name and its normalized complete text. */
-interface SpecBlock {
-  readonly name: string
-  readonly text: string
-}
-
-interface ParsedSpec {
-  readonly preamble: string
-  readonly blocks: readonly SpecBlock[]
-}
-
-function normalizeBlock(text: string): string {
-  return text
-    .split('\n')
-    .map((line) => line.trimEnd())
-    .join('\n')
-    .replace(/\n{3,}/gu, '\n\n')
-    .trim()
-}
-
-/** Split one spec file at its `### Requirement:` headings. */
-function parseSpec(markdown: string): ParsedSpec {
-  const matches = [...markdown.matchAll(/^### Requirement:[ \t]*(.+?)[ \t]*$/gmu)]
-  if (matches.length === 0) return { preamble: normalizeBlock(markdown), blocks: [] }
-  const preamble = normalizeBlock(markdown.slice(0, matches[0]?.index ?? 0))
-  const blocks: SpecBlock[] = []
-  for (const [index, match] of matches.entries()) {
-    const start = match.index ?? 0
-    const end = matches[index + 1]?.index ?? markdown.length
-    blocks.push({ name: (match[1] ?? '').trim(), text: normalizeBlock(markdown.slice(start, end)) })
+/** Changed change-artifact paths between two commits, excluding portable approvals. */
+async function changedChangeArtifacts(
+  workspace: string,
+  change: string,
+  from: string,
+  to: string,
+  runGit: GitRunner,
+  signal?: AbortSignal,
+): Promise<string[] | undefined> {
+  try {
+    const raw = (
+      await runGit(
+        ['diff', '--name-only', from, to, '--', `openspec/changes/${change}`],
+        workspace,
+        signal,
+      )
+    ).toString('utf8')
+    return raw
+      .split(/\r?\n/u)
+      .map((line) => line.trim())
+      .filter((line) => line !== '')
+      .filter((line) => !line.startsWith(`openspec/changes/${change}/reviews/`))
+  } catch {
+    return undefined
   }
-  return { preamble, blocks }
-}
-
-type DeltaKind = 'ADDED' | 'MODIFIED' | 'REMOVED'
-
-function parseDelta(markdown: string): Map<DeltaKind, SpecBlock[]> | undefined {
-  const sections = [...markdown.matchAll(/^## (ADDED|MODIFIED|REMOVED) Requirements[ \t]*$/gmu)]
-  const result = new Map<DeltaKind, SpecBlock[]>()
-  for (const [index, section] of sections.entries()) {
-    const kind = section[1] as DeltaKind
-    const start = (section.index ?? 0) + section[0].length
-    const end = sections[index + 1]?.index ?? markdown.length
-    const parsed = parseSpec(markdown.slice(start, end))
-    if (parsed.preamble !== '') return undefined
-    result.set(kind, [...(result.get(kind) ?? []), ...parsed.blocks])
-  }
-  return sections.length === 0 ? undefined : result
 }
 
 /**
@@ -537,7 +565,7 @@ function parseDelta(markdown: string): Map<DeltaKind, SpecBlock[]> | undefined {
  * ADDED appends it, and the rest of the file is untouched. Undefined when the
  * main spec did not exist before the archive (a new capability).
  */
-function syncedSpec(main: string | undefined, delta: string): string | undefined {
+export function syncedSpec(main: string | undefined, delta: string): string | undefined {
   const requirements = parseDelta(delta)
   if (requirements === undefined) return undefined
   if (main === undefined) return undefined
@@ -563,7 +591,7 @@ function syncedSpec(main: string | undefined, delta: string): string | undefined
 }
 
 /** Compare a delta's requirements against a main spec created by the archive. */
-function newCapabilityMatches(delta: string, main: string): boolean {
+export function newCapabilityMatches(delta: string, main: string): boolean {
   const requirements = parseDelta(delta)
   if (requirements === undefined) return false
   const parsed = parseSpec(main)
@@ -821,12 +849,12 @@ export async function mergeResolutionError(
   const conflict = input.state.conflictAt
   if (conflict === undefined)
     return 'the merge state is review-required without a conflict identity'
-  if (input.head === input.state.branchHead) {
+  if (input.head === conflict.branchHead) {
     return 'the branch is still at the attempted head; resolve the recorded conflict before a managed update'
   }
   const containsAttempt = await isAncestor(
     input.workspace,
-    input.state.branchHead,
+    conflict.branchHead,
     input.head,
     runGit,
     signal,
@@ -991,6 +1019,45 @@ export async function runManagedBaseUpdate(input: {
       // A no-op keeps the existing evidence and any outstanding conflict state.
       return { ok: true, head: branchHead, transition: 'no-op' }
     }
+    // Diagnose the pinned pair before touching the branch: a known conflict is
+    // recorded without starting a merge in the worktree.
+    const automatic = await automaticMergeOutcome(
+      workspace,
+      branchHead,
+      baseHead,
+      runGit,
+      input.signal,
+    )
+    const conflict: MergeConflictIdentity = { baseHead, branchHead }
+    if (automatic.kind === 'conflict') {
+      const recorded = await writeMergeState(workspace, change, {
+        version: 1,
+        baseRef: input.base,
+        baseHead,
+        branchHead,
+        state: 'review-required',
+        conflictAt: conflict,
+      })
+      if (!recorded.ok) {
+        return {
+          ok: false,
+          reason: `the conflict could not be recorded (${recorded.reason}); the branch is unchanged`,
+        }
+      }
+      return {
+        ok: false,
+        reason:
+          'the automatic merge conflicts with the base; the conflict is recorded and the branch is unchanged',
+        conflict,
+      }
+    }
+    if (automatic.kind === 'unavailable') {
+      return {
+        ok: false,
+        reason:
+          'the automatic merge result of the pinned pair cannot be computed; the branch is unchanged',
+      }
+    }
     // Persist the attempted pair before any mutation.
     const attempted: MergeState = {
       version: 1,
@@ -1008,57 +1075,78 @@ export async function runManagedBaseUpdate(input: {
     } catch {
       failed = true
     }
+    // Diagnostics, obligation persistence, and recovery after the modifying
+    // merge must survive a cancelled caller signal.
+    const cleanupSignal = new AbortController().signal
     if (failed) {
-      const unmergedAfter = await unmergedPaths(workspace, runGit, input.signal)
-      const conflict: MergeConflictIdentity = { baseHead, branchHead }
-      if (unmergedAfter !== undefined && unmergedAfter.length > 0) {
-        const pendingAfter = await mergeHeadState(workspace, runGit, input.signal)
-        if (!pendingAfter.readable || pendingAfter.head !== baseHead) {
-          return {
-            ok: false,
-            reason:
-              'the failed merge could not be confirmed as this managed attempt; recover the worktree before another attempt',
-          }
-        }
-        // The obligation is durable before the attempt is aborted.
+      const unmergedAfter = await unmergedPaths(workspace, runGit, cleanupSignal)
+      const pendingAfter = await mergeHeadState(workspace, runGit, cleanupSignal)
+      // Only the attempt that just started from a verified clean state owns its
+      // MERGE_HEAD. A foreign or unreadable MERGE_HEAD is never aborted.
+      const ownAttempt =
+        pendingAfter.readable && pendingAfter.head !== undefined && pendingAfter.head === baseHead
+      const confirmedConflict =
+        ownAttempt && (unmergedAfter === undefined || unmergedAfter.length > 0)
+      const cleanFailure =
+        unmergedAfter !== undefined &&
+        unmergedAfter.length === 0 &&
+        pendingAfter.readable &&
+        pendingAfter.head === undefined
+      if (!cleanFailure) {
+        // A confirmed new conflict replaces the established identity; a failed
+        // attempt without one retains the prior identity, or records the
+        // blocking recovery obligation when no prior conflict exists.
+        const obligation = confirmedConflict ? conflict : (attempted.conflictAt ?? conflict)
         const recorded = await writeMergeState(workspace, change, {
           ...attempted,
           state: 'review-required',
-          conflictAt: conflict,
+          conflictAt: obligation,
         })
         if (!recorded.ok) {
           return {
             ok: false,
-            reason: `the conflict could not be recorded (${recorded.reason}); the worktree needs manual recovery`,
+            reason: `the failed merge could not be recorded (${recorded.reason}); recover the worktree before another attempt`,
+            conflict: obligation,
+          }
+        }
+        if (!ownAttempt) {
+          return {
+            ok: false,
+            reason:
+              pendingAfter.readable && pendingAfter.head !== undefined
+                ? 'the failed merge belongs to a foreign in-progress merge; the worktree was left untouched and the recovery obligation is recorded'
+                : 'the failed merge state could not be confirmed as this managed attempt; the worktree was left untouched and the recovery obligation is recorded',
+            conflict: obligation,
           }
         }
         try {
-          await runGit(['merge', '--abort'], workspace, input.signal)
+          await runGit(['merge', '--abort'], workspace, cleanupSignal)
         } catch {
           return {
             ok: false,
             reason:
-              'the conflicting merge could not be aborted; recover the worktree before another attempt',
-            conflict,
+              'the failed merge could not be aborted; the conflict obligation is recorded and the worktree needs recovery',
+            conflict: obligation,
           }
         }
-        const restored = await resolveCommit(workspace, 'HEAD', runGit, input.signal)
+        const restored = await resolveCommit(workspace, 'HEAD', runGit, cleanupSignal)
         if (restored !== branchHead) {
           return {
             ok: false,
             reason:
-              'the aborted merge did not restore the original branch head; recover the branch before another attempt',
-            conflict,
+              'the aborted merge did not restore the original branch head; the conflict obligation is recorded and the branch needs recovery',
+            conflict: obligation,
           }
         }
         return {
           ok: false,
-          reason:
-            'the automatic merge conflicts with the base; the conflict is recorded and the branch is unchanged',
-          conflict,
+          reason: confirmedConflict
+            ? 'the automatic merge conflicts with the base; the conflict is recorded and the branch is unchanged'
+            : 'the automatic merge failed without a confirmed conflict; the failed attempt was aborted and the prior obligation, if any, is retained',
+          conflict: obligation,
         }
       }
-      const restored = await resolveCommit(workspace, 'HEAD', runGit, input.signal)
+      const restored = await resolveCommit(workspace, 'HEAD', runGit, cleanupSignal)
       return {
         ok: false,
         reason:
@@ -1067,14 +1155,14 @@ export async function runManagedBaseUpdate(input: {
             : 'the failed merge left the branch at an unexpected head; recover it before another attempt',
       }
     }
-    const updated = await resolveCommit(workspace, 'HEAD', runGit, input.signal)
+    const updated = await resolveCommit(workspace, 'HEAD', runGit, cleanupSignal)
     if (updated === undefined || updated === branchHead) {
       return { ok: false, reason: 'the merge did not create a readable merge commit' }
     }
     const invalid = await verifyMergeCommit(
       { workspace, previousHead: branchHead, baseHead, commit: updated },
       runGit,
-      input.signal,
+      cleanupSignal,
     )
     if (invalid !== undefined) {
       const recorded = await writeMergeState(workspace, change, {
@@ -1183,6 +1271,146 @@ export function mergeStateStatusOf(merge: MergeStateRead | undefined): {
  * its plan stay the evidence; a clean base update may legitimately change owned
  * paths, while any self implementation edit or plan edit refuses coverage.
  */
+interface CleanTransitionSequence {
+  readonly ok: boolean
+  readonly detail?: string
+  readonly archived?: {
+    readonly h1: string
+    readonly h2: string
+    readonly archivedPath: string
+  }
+}
+
+/**
+ * Verify one ordered sequence of clean transitions from the reviewed head:
+ * exact automatic base merges, standard archive commits, and context-preserving
+ * unarchive commits. Any other commit or changed plan artifact refuses.
+ */
+async function verifyCleanTransitionSequence(input: {
+  readonly workspace: string
+  readonly change: string
+  readonly reviewedHead: string
+  readonly head: string
+  readonly baseHead: string
+  readonly runGit: GitRunner
+  readonly signal?: AbortSignal
+}): Promise<CleanTransitionSequence> {
+  const { workspace, change, reviewedHead, head, baseHead, runGit, signal } = input
+  const range = await firstParentCommits(workspace, reviewedHead, head, runGit, signal)
+  if (range === undefined || range.length === 0 || range.length > 20) {
+    return {
+      ok: false,
+      detail:
+        'the commits after the reviewed revision are not a verified clean transition; run a fresh integration review',
+    }
+  }
+  let previous = reviewedHead
+  let archived: { h1: string; h2: string; archivedPath: string } | undefined
+  for (const commit of range) {
+    const identity = await commitIdentity(workspace, commit, runGit, signal)
+    if (identity === undefined) {
+      return { ok: false, detail: 'a commit after the reviewed revision cannot be read' }
+    }
+    const [first, second] = identity.parents
+    if (identity.parents.length === 2) {
+      if (first !== previous || second === undefined) {
+        return {
+          ok: false,
+          detail: 'a commit after the reviewed revision is not a clean merge of the base',
+        }
+      }
+      const expected = await automaticMergeTree(workspace, first, second, runGit, signal)
+      if (expected === undefined || expected !== identity.tree) {
+        return {
+          ok: false,
+          detail:
+            'a commit after the reviewed revision introduced edits that are not the automatic base merge',
+        }
+      }
+      const fromBase = await isAncestor(workspace, second, baseHead, runGit, signal)
+      if (fromBase !== true) {
+        return {
+          ok: false,
+          detail:
+            'a commit after the reviewed revision merges a branch that is not contained in the target base',
+        }
+      }
+      previous = commit
+      continue
+    }
+    if (identity.parents.length !== 1 || first !== previous) {
+      return {
+        ok: false,
+        detail: 'the branch carries an unreviewed change after the integration PASS',
+      }
+    }
+    if (archived === undefined) {
+      const changedPlan = await changedChangeArtifacts(
+        workspace,
+        change,
+        reviewedHead,
+        previous,
+        runGit,
+        signal,
+      )
+      if (changedPlan === undefined) {
+        return {
+          ok: false,
+          detail: 'the reviewed change artifacts cannot be compared with the archive transition',
+        }
+      }
+      if (changedPlan.length > 0) {
+        return {
+          ok: false,
+          detail: `the change plan or artifacts changed after the reviewed revision: ${changedPlan.slice(0, 3).join(', ')}`,
+        }
+      }
+      const transition = await verifyArchiveTransition({
+        workspace,
+        change,
+        reviewedHead: previous,
+        archivedHead: commit,
+        runGit,
+        ...(signal === undefined ? {} : { signal }),
+      })
+      if (!transition.ok) {
+        return {
+          ok: false,
+          detail: `the branch carries an unreviewed change after the integration PASS: ${transition.reason}`,
+        }
+      }
+      archived = { h1: previous, h2: commit, archivedPath: transition.archivedPath }
+    } else {
+      const restored = await verifyUnarchiveCommit({
+        workspace,
+        change,
+        h1: archived.h1,
+        h2: archived.h2,
+        archivedPath: archived.archivedPath,
+        parent: previous,
+        head: commit,
+        runGit,
+        ...(signal === undefined ? {} : { signal }),
+      })
+      if (!restored.ok) {
+        return {
+          ok: false,
+          detail: restored.detail ?? 'the restoration commit is not a clean unarchive',
+        }
+      }
+      archived = undefined
+    }
+    previous = commit
+  }
+  if (previous !== head) {
+    return {
+      ok: false,
+      detail: 'the reviewed revision transition does not reach the proposed branch head',
+    }
+  }
+  return { ok: true, ...(archived === undefined ? {} : { archived }) }
+}
+
 export async function verifyCleanIntegrationCoverage(input: {
   readonly workspace: string
   readonly change: string
@@ -1200,6 +1428,10 @@ export async function verifyCleanIntegrationCoverage(input: {
   if (record.verdict !== 'PASS') {
     return { ok: false, detail: `the current integration verdict is ${String(record.verdict)}` }
   }
+  const ownership = await integrationWorkspaceError(record, workspace)
+  if (ownership !== undefined) return { ok: false, detail: ownership }
+  const conformance = await integrationConformanceRecordError({ workspace, change, record })
+  if (conformance !== undefined) return { ok: false, detail: conformance }
   const binding = integrationBindingError(record, workspace)
   if (binding !== undefined) return { ok: false, detail: binding }
   const reviewedHead =
@@ -1242,79 +1474,41 @@ export async function verifyCleanIntegrationCoverage(input: {
   if (baseHead === undefined) {
     return { ok: false, detail: 'the target base of the clean base update cannot be resolved' }
   }
-  const range = await firstParentCommits(workspace, reviewedHead, branchHead, runGit, input.signal)
-  if (range === undefined || range.length === 0 || range.length > 20) {
+  const sequence = await verifyCleanTransitionSequence({
+    workspace,
+    change,
+    reviewedHead,
+    head: branchHead,
+    baseHead,
+    runGit,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  if (!sequence.ok) {
     return {
       ok: false,
-      detail:
-        'the commits after the reviewed revision are not a verified clean base update; run a fresh integration review',
+      detail: `${sequence.detail ?? 'the clean transition cannot be verified'}; run a fresh integration review`,
     }
   }
-  let previous = reviewedHead
-  for (const commit of range) {
-    const identity = await commitIdentity(workspace, commit, runGit, input.signal)
-    const [first, second] = identity?.parents ?? []
-    if (
-      identity === undefined ||
-      identity.parents.length !== 2 ||
-      first !== previous ||
-      second === undefined
-    ) {
+  if (sequence.archived === undefined) {
+    const changedPlan = await changedChangeArtifacts(
+      workspace,
+      change,
+      reviewedHead,
+      branchHead,
+      runGit,
+      input.signal,
+    )
+    if (changedPlan === undefined) {
       return {
         ok: false,
-        detail:
-          'the branch carries an unreviewed change after the integration PASS; run a fresh integration review',
+        detail: 'the reviewed change artifacts cannot be compared with the branch head',
       }
     }
-    const expected = await automaticMergeTree(workspace, first, second, runGit, input.signal)
-    if (expected === undefined || expected !== identity.tree) {
+    if (changedPlan.length > 0) {
       return {
         ok: false,
-        detail:
-          'a commit after the integration PASS is not an exact automatic base merge; run a fresh integration review',
+        detail: `the change plan or artifacts changed after the reviewed revision: ${changedPlan.slice(0, 3).join(', ')}`,
       }
-    }
-    const fromBase = await isAncestor(workspace, second, baseHead, runGit, input.signal)
-    if (fromBase !== true) {
-      return {
-        ok: false,
-        detail:
-          'a commit after the integration PASS merges a branch that is not contained in the target base; run a fresh integration review',
-      }
-    }
-    previous = commit
-  }
-  if (previous !== branchHead) {
-    return {
-      ok: false,
-      detail:
-        'the reviewed revision transition does not reach the proposed branch head; run a fresh integration review',
-    }
-  }
-  let changedPlan: string[]
-  try {
-    const raw = (
-      await runGit(
-        ['diff', '--name-only', reviewedHead, branchHead, '--', `openspec/changes/${change}`],
-        workspace,
-        input.signal,
-      )
-    ).toString('utf8')
-    changedPlan = raw
-      .split(/\r?\n/u)
-      .map((line) => line.trim())
-      .filter((line) => line !== '')
-      .filter((line) => !line.startsWith(`openspec/changes/${change}/reviews/`))
-  } catch {
-    return {
-      ok: false,
-      detail: 'the reviewed change artifacts cannot be compared with the branch head',
-    }
-  }
-  if (changedPlan.length > 0) {
-    return {
-      ok: false,
-      detail: `the change plan or artifacts changed after the reviewed revision: ${changedPlan.slice(0, 3).join(', ')}`,
     }
   }
   const digestError = await reviewedDigestError({
@@ -1325,7 +1519,195 @@ export async function verifyCleanIntegrationCoverage(input: {
     runGit,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
-  return digestError === undefined ? { ok: true } : { ok: false, detail: digestError }
+  if (digestError !== undefined) return { ok: false, detail: digestError }
+  if (sequence.archived !== undefined) {
+    const conformance = await archivedConformanceError({
+      workspace,
+      change,
+      reviewedHead,
+      record,
+      runGit,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    if (conformance !== undefined) return { ok: false, detail: conformance }
+    return { ok: true }
+  }
+  const head = await resolveCommit(workspace, 'HEAD', runGit, input.signal)
+  if (head !== branchHead) {
+    return {
+      ok: false,
+      detail:
+        'the worktree is not checked out at the proposed branch head; the clean transition cannot be verified',
+    }
+  }
+  const currentDigest = await currentSpecDigest(workspace, change)
+  if (!(await cleanTransitionWorktreeCurrent(workspace, change, currentDigest, record, runGit))) {
+    return {
+      ok: false,
+      detail:
+        'the worktree no longer matches the verified clean base update; commit or discard local edits and run a fresh integration review',
+    }
+  }
+  return { ok: true }
+}
+
+async function gitTextAt(
+  workspace: string,
+  revision: string,
+  path: string,
+  runGit: GitRunner,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  try {
+    return (await runGit(['show', `${revision}:${path}`], workspace, signal)).toString('utf8')
+  } catch {
+    return undefined
+  }
+}
+
+/** Apply only the reverse of the H1 -> H2 archive sync onto the parent state. */
+async function inverseArchiveSpecResult(input: {
+  readonly workspace: string
+  readonly h1: string
+  readonly h2: string
+  readonly parent: string
+  readonly path: string
+  readonly runGit: GitRunner
+  readonly signal?: AbortSignal
+}): Promise<string | undefined> {
+  const original = await gitTextAt(
+    input.workspace,
+    input.h1,
+    input.path,
+    input.runGit,
+    input.signal,
+  )
+  const archived = await gitTextAt(
+    input.workspace,
+    input.h2,
+    input.path,
+    input.runGit,
+    input.signal,
+  )
+  const before = await gitTextAt(
+    input.workspace,
+    input.parent,
+    input.path,
+    input.runGit,
+    input.signal,
+  )
+  if (original === undefined || archived === undefined || before === undefined) return undefined
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-unarchive-spec-'))
+  try {
+    const ours = join(directory, 'parent')
+    const base = join(directory, 'archived')
+    const theirs = join(directory, 'original')
+    await writeFile(ours, before, 'utf8')
+    await writeFile(base, archived, 'utf8')
+    await writeFile(theirs, original, 'utf8')
+    try {
+      return (
+        await input.runGit(['merge-file', '-p', ours, base, theirs], input.workspace, input.signal)
+      ).toString('utf8')
+    } catch {
+      return undefined
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true }).catch(() => undefined)
+  }
+}
+
+/** Verify the clean unarchive commit restores exactly the archived change transform. */
+async function verifyUnarchiveCommit(input: {
+  readonly workspace: string
+  readonly change: string
+  readonly h1: string
+  readonly h2: string
+  readonly archivedPath: string
+  readonly parent: string
+  readonly head: string
+  readonly runGit: GitRunner
+  readonly signal?: AbortSignal
+}): Promise<{ readonly ok: boolean; readonly detail?: string }> {
+  const { workspace, change, h1, h2, archivedPath, parent, head, runGit, signal } = input
+  const identity = await commitIdentity(workspace, head, runGit, signal)
+  if (identity === undefined || identity.parents.length !== 1 || identity.parents[0] !== parent) {
+    return { ok: false, detail: 'the restoration is not a single-parent unarchive commit' }
+  }
+  const active = `openspec/changes/${change}`
+  const h1Tree = await treeBlobs(workspace, h1, [active], runGit, signal)
+  const headTree = await treeBlobs(workspace, head, [active], runGit, signal)
+  const restoredArchived = await treeBlobs(workspace, head, [archivedPath], runGit, signal)
+  if (h1Tree === undefined || headTree === undefined || restoredArchived === undefined) {
+    return { ok: false, detail: 'the unarchive trees cannot be read' }
+  }
+  if (restoredArchived.length > 0) {
+    return { ok: false, detail: 'the restored head still carries the archived change directory' }
+  }
+  const before = blobMapOf(h1Tree)
+  const after = blobMapOf(headTree)
+  if (before.size !== after.size || [...before].some(([path, blob]) => after.get(path) !== blob)) {
+    return { ok: false, detail: 'the restored active change differs from the archived source' }
+  }
+  const h1SpecsList = await treeBlobs(workspace, h1, ['openspec/specs'], runGit, signal)
+  const headSpecsList = await treeBlobs(workspace, head, ['openspec/specs'], runGit, signal)
+  const deltaList = await treeBlobs(workspace, h1, [`${active}/specs`], runGit, signal)
+  if (h1SpecsList === undefined || headSpecsList === undefined || deltaList === undefined) {
+    return { ok: false, detail: 'the restoration specs cannot be read' }
+  }
+  const h1Specs = blobMapOf(h1SpecsList)
+  const headSpecs = blobMapOf(headSpecsList)
+  const allowedSpecs = new Set<string>()
+  for (const entry of deltaList) {
+    const capability = /^openspec\/changes\/[^/]+\/specs\/([^/]+)\/spec\.md$/u.exec(entry.path)?.[1]
+    if (capability === undefined) continue
+    const specPath = `openspec/specs/${capability}/spec.md`
+    allowedSpecs.add(specPath)
+    const original = h1Specs.get(specPath)
+    if (original === undefined) {
+      if (headSpecs.has(specPath)) {
+        return {
+          ok: false,
+          detail: `the restored main spec ${specPath} should not exist before the archive created it`,
+        }
+      }
+      continue
+    }
+    if (!headSpecs.has(specPath)) {
+      return { ok: false, detail: `the restored main spec ${specPath} is missing` }
+    }
+    const expected = await inverseArchiveSpecResult({
+      workspace,
+      h1,
+      h2,
+      parent,
+      path: specPath,
+      runGit,
+      ...(signal === undefined ? {} : { signal }),
+    })
+    const actual = await gitTextAt(workspace, head, specPath, runGit, signal)
+    if (expected === undefined || actual === undefined || expected !== actual) {
+      return {
+        ok: false,
+        detail: `the restored main spec ${specPath} does not preserve the parent context while reversing the archive synchronization`,
+      }
+    }
+  }
+  const changes = await commitChanges(workspace, parent, head, runGit, signal)
+  if (changes === undefined) return { ok: false, detail: 'the restoration diff cannot be read' }
+  for (const entry of changes) {
+    if (
+      !under(active, entry.path) &&
+      !under(archivedPath, entry.path) &&
+      !allowedSpecs.has(entry.path)
+    ) {
+      return {
+        ok: false,
+        detail: `the restoration changes an unexpected path "${entry.path}"`,
+      }
+    }
+  }
+  return { ok: true }
 }
 
 /**
@@ -1340,6 +1722,8 @@ export async function verifyIntegrationCoverage(input: {
   readonly branchHead?: string
   readonly baseHead?: string
   readonly baseRef?: string
+  /** Allow a matching scoped PASS across commits outside the owned surface. */
+  readonly allowScopedHeadAdvance?: boolean
   readonly runGit?: GitRunner
   readonly signal?: AbortSignal
 }): Promise<IntegrationCoverageResult> {
@@ -1396,6 +1780,24 @@ export async function verifyIntegrationCoverage(input: {
       runGit,
       ...(input.signal === undefined ? {} : { signal: input.signal }),
     })
+    if (clean.ok) return { ok: true, cleanTransition: true, record }
+    if (input.allowScopedHeadAdvance === true) {
+      const scoped = await verifyScopedIntegrationCurrent({
+        workspace,
+        change,
+        record,
+        branchHead,
+        runGit,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+      if (scoped.ok) return { ok: true, cleanTransition: false, record }
+      return {
+        ok: false,
+        cleanTransition: false,
+        detail: scoped.detail ?? clean.detail,
+        record,
+      }
+    }
     return {
       ok: clean.ok,
       cleanTransition: clean.ok,
@@ -1430,6 +1832,79 @@ export async function verifyIntegrationCoverage(input: {
   return { ok: true, cleanTransition: false, record }
 }
 
+/**
+ * Whether a scoped integration PASS still covers the current reviewed inputs
+ * after HEAD moved only outside the change's owned surface. Status and start
+ * suppression use this narrower currency rule; final merge authorization keeps
+ * the strict clean-transition check.
+ */
+export async function verifyScopedIntegrationCurrent(input: {
+  readonly workspace: string
+  readonly change: string
+  readonly record: Readonly<Record<string, unknown>>
+  readonly branchHead?: string
+  readonly runGit?: GitRunner
+  readonly signal?: AbortSignal
+}): Promise<{ readonly ok: boolean; readonly detail?: string }> {
+  const runGit = input.runGit ?? defaultGit
+  const { workspace, change, record } = input
+  if (!CHANGE_NAME.test(change)) {
+    return { ok: false, detail: `"${bounded(change)}" is not a valid change name` }
+  }
+  if (record.verdict !== 'PASS') {
+    return { ok: false, detail: `the current integration verdict is ${String(record.verdict)}` }
+  }
+  const ownership = await integrationWorkspaceError(record, workspace)
+  if (ownership !== undefined) return { ok: false, detail: ownership }
+  if (typeof record.scopeDigest !== 'string' || !STATE_ID.test(record.scopeDigest)) {
+    return { ok: false, detail: 'the integration PASS carries no scoped worktree digest' }
+  }
+  const reviewedHead =
+    typeof record.reviewedHead === 'string' && STATE_ID.test(record.reviewedHead)
+      ? record.reviewedHead
+      : undefined
+  if (reviewedHead === undefined) {
+    return {
+      ok: false,
+      detail: 'the integration record does not name the reviewed branch revision',
+    }
+  }
+  const branchHead =
+    input.branchHead ?? (await resolveCommit(workspace, 'HEAD', runGit, input.signal))
+  if (branchHead === undefined) {
+    return { ok: false, detail: 'the current branch head cannot be resolved' }
+  }
+  const current = await currentSpecDigest(workspace, change)
+  const scoped = await scopedCurrentWorktreeDigest(workspace, change, current, runGit)
+  if (scoped === undefined || scoped !== record.scopeDigest) {
+    return {
+      ok: false,
+      detail: 'the whole-worktree record is stale for the change’s reviewed paths or artifacts',
+    }
+  }
+  const revision = await reviewedRevisionError({
+    workspace,
+    change,
+    reviewedHead,
+    record,
+    runGit,
+  })
+  if (revision !== undefined) return { ok: false, detail: revision }
+  const merge = await readMergeState(workspace, change)
+  if (!merge.ok) return { ok: false, detail: bounded(merge.reason) }
+  const resolution = resolutionError(record, merge.state)
+  if (resolution !== undefined) return { ok: false, detail: resolution }
+  if (merge.state?.state === 'review-required') {
+    const unresolved = await mergeResolutionError(
+      { workspace, state: merge.state, head: branchHead },
+      runGit,
+      input.signal,
+    )
+    if (unresolved !== undefined) return { ok: false, detail: unresolved }
+  }
+  return { ok: true }
+}
+
 function denial(reason: string): MergeAuthorization {
   return { ok: false, reason: `the managed merge is refused: ${reason}` }
 }
@@ -1459,14 +1934,20 @@ async function integrationRecord(
   const invalid = localRecordError(parsed)
   if (invalid !== undefined) return { error: `the integration record is invalid: ${invalid}` }
   if (parsed.rule !== INTEGRATION_RECORD) {
-    return { error: `the integration record belongs to rule "${String(parsed.rule)}"` }
+    return {
+      error: `the integration record belongs to rule "${bounded(String(parsed.rule))}"`,
+    }
   }
   if (parsed.change !== change) {
-    return { error: `the integration record belongs to change "${String(parsed.change)}"` }
+    return {
+      error: `the integration record belongs to change "${bounded(String(parsed.change))}"`,
+    }
   }
   if (parsed.phase !== 'integration' || parsed.scope !== 'whole') {
     return { error: 'the integration record is not a whole-scope integration verdict' }
   }
+  const ownership = await integrationWorkspaceError(parsed, workspace)
+  if (ownership !== undefined) return { error: ownership }
   return { record: parsed }
 }
 
@@ -1528,6 +2009,8 @@ export async function authorizeMerge(input: MergeAuthorizationInput): Promise<Me
   const runGit = input.runGit ?? defaultGit
   const { workspace, change } = input
   if (!CHANGE_NAME.test(change)) return denial(`"${bounded(change)}" is not a valid change name`)
+  const pending = pendingRollbackBlocks(workspace, change)
+  if (!pending.ok) return denial(pending.reason)
   if (input.branch.trim() === '' || input.base.trim() === '') {
     return denial('the source branch and target base must both be named')
   }
@@ -1556,8 +2039,30 @@ export async function authorizeMerge(input: MergeAuthorizationInput): Promise<Me
   }
   const record = recordRead.record
   if (record.verdict !== 'PASS') {
+    const recordPath = `.dsh/workflows/records/${INTEGRATION_RECORD}/${change}/integration.json`
+    const findings = Array.isArray(record.findings)
+      ? (record.findings as Array<{ readonly class?: unknown }>)
+      : []
+    const digest = typeof record.digest === 'string' ? record.digest : 'unknown'
+    if (record.verdict === 'FINDINGS') {
+      return denial(
+        `the current integration review is settled on FINDINGS (${String(findings.length)} P0/P1) at digest ${digest} (record ${recordPath})${concentratedClassSuffix(findings)}; ${FINDINGS_REPAIR_GUIDANCE}; re-review only after the reviewed inputs or conflict coverage change; an unchanged ordinary round is suppressed and the owner exception is a separate host-mediated action; run workflows(action: "start", definitionId: "integration-review", change: "${change}") and wait for its PASS`,
+      )
+    }
+    if (record.verdict === 'ERROR') {
+      const failureClass =
+        typeof record.failureClass === 'string' ? ` (${record.failureClass})` : ''
+      const detail = typeof record.error === 'string' ? `: ${record.error.slice(0, 160)}` : ''
+      return denial(
+        `the current integration review is settled on ERROR${failureClass} at digest ${digest} (record ${recordPath})${detail}${concentratedClassSuffix(findings)}; ${
+          isTerminalReviewRecord(record)
+            ? 'an unchanged ordinary round is suppressed until the reviewed inputs or conflict coverage change or the owner authorizes an exception'
+            : 'fix the start or transport failure and retry'
+        }; run workflows(action: "start", definitionId: "integration-review", change: "${change}") and wait for its PASS`,
+      )
+    }
     return denial(
-      `the current integration verdict is ${String(record.verdict)}; run workflows(action: "start", definitionId: "integration-review", change: "${change}")`,
+      `the current integration verdict is ${String(record.verdict)}; only a current PASS authorizes a managed merge; run workflows(action: "start", definitionId: "integration-review", change: "${change}") and wait for its PASS`,
     )
   }
   const binding = integrationBindingError(record, workspace)
@@ -1603,6 +2108,17 @@ export async function authorizeMerge(input: MergeAuthorizationInput): Promise<Me
       `the Git index has unresolved entries: ${unmerged.slice(0, 5).join(', ')}; complete or abort the merge`,
     )
   }
+  const pendingMerge = await mergeHeadState(workspace, runGit, input.signal)
+  if (!pendingMerge.readable) {
+    return denial(
+      'the worktree merge state cannot be read; repair the repository before another managed merge',
+    )
+  }
+  if (pendingMerge.head !== undefined) {
+    return denial(
+      'a merge is already in progress in the worktree; complete or abort it before a managed merge',
+    )
+  }
   if (directory.archived !== undefined) {
     const covered = await archivedCoverage(
       { workspace, change, reviewedHead, head: branchHead, baseHead },
@@ -1610,6 +2126,15 @@ export async function authorizeMerge(input: MergeAuthorizationInput): Promise<Me
       input.signal,
     )
     if (covered !== undefined) return denial(covered)
+    const conformance = await archivedConformanceError({
+      workspace,
+      change,
+      reviewedHead,
+      record,
+      runGit,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    if (conformance !== undefined) return denial(conformance)
     const resolution = resolutionError(record, state)
     if (resolution !== undefined) return denial(resolution)
     const digestError = await reviewedDigestError({
@@ -1726,66 +2251,76 @@ async function archivedCoverage(
   runGit: GitRunner,
   signal?: AbortSignal,
 ): Promise<string | undefined> {
-  const range = await firstParentCommits(
-    input.workspace,
-    input.reviewedHead,
-    input.head,
+  const sequence = await verifyCleanTransitionSequence({
+    workspace: input.workspace,
+    change: input.change,
+    reviewedHead: input.reviewedHead,
+    head: input.head,
+    baseHead: input.baseHead,
     runGit,
-    signal,
-  )
-  if (range === undefined) return 'the archived candidate history cannot be read'
-  if (range.length === 0 || range.length > 20) {
+    ...(signal === undefined ? {} : { signal }),
+  })
+  if (!sequence.ok) return sequence.detail
+  if (sequence.archived === undefined) {
     return 'the archived candidate is not a verified standard archive of the reviewed revision'
   }
-  let previous = input.reviewedHead
-  let archived = false
-  for (const commit of range) {
-    const identity = await commitIdentity(input.workspace, commit, runGit, signal)
-    if (identity === undefined) return 'the archived candidate history cannot be read'
-    const [first, second] = identity.parents
-    if (!archived) {
-      if (identity.parents.length === 1 && first === previous) {
-        const transition = await verifyArchiveTransition({
-          workspace: input.workspace,
-          change: input.change,
-          reviewedHead: previous,
-          archivedHead: commit,
-          runGit,
-          ...(signal === undefined ? {} : { signal }),
-        })
-        if (!transition.ok) return transition.reason
-        archived = true
-        previous = commit
-        continue
-      }
-      if (identity.parents.length !== 2 || first !== previous || second === undefined) {
-        return 'the archived candidate has an unreviewed commit before the archive'
-      }
-      const expected = await automaticMergeTree(input.workspace, first, second, runGit, signal)
-      if (expected === undefined || expected !== identity.tree) {
-        return 'a commit before the archive introduced edits that are not the automatic base merge'
-      }
-      const fromBase = await isAncestor(input.workspace, second, input.baseHead, runGit, signal)
-      if (fromBase !== true) {
-        return 'a commit before the archive merges a branch that is not contained in the target base'
-      }
-      previous = commit
-      continue
-    }
-    if (identity.parents.length !== 2 || first !== previous || second === undefined) {
-      return 'a commit after the archive is not a clean merge of the base'
-    }
-    const expected = await automaticMergeTree(input.workspace, first, second, runGit, signal)
-    if (expected === undefined || expected !== identity.tree) {
-      return 'a commit after the archive introduced edits that are not the automatic base merge'
-    }
-    const fromBase = await isAncestor(input.workspace, second, input.baseHead, runGit, signal)
-    if (fromBase !== true) {
-      return 'a commit after the archive merges a branch that is not contained in the target base'
-    }
-    previous = commit
+  return undefined
+}
+
+/**
+ * Verify an archived candidate's conformance ledger against the frozen delta
+ * specs of its reviewed revision; the verified archive transition copied those
+ * files unchanged into the archived directory.
+ */
+async function archivedConformanceError(input: {
+  readonly workspace: string
+  readonly change: string
+  readonly reviewedHead: string
+  readonly record: Readonly<Record<string, unknown>>
+  readonly runGit: GitRunner
+  readonly signal?: AbortSignal
+}): Promise<string | undefined> {
+  const active = `openspec/changes/${input.change}`
+  const blobs = await treeBlobs(
+    input.workspace,
+    input.reviewedHead,
+    [active],
+    input.runGit,
+    input.signal,
+  )
+  if (blobs === undefined) {
+    return 'the reviewed change artifacts cannot be read for the conformance ledger; run a fresh integration review'
   }
-  return archived
-    ? undefined
-    : 'the archived candidate is not a verified standard archive of the reviewed revision'
+  const byPath = new Map(blobs.map((entry) => [entry.path, entry.blob]))
+  const marker = byPath.get(`${active}/.openspec.yaml`)
+  let skipSpecs = false
+  if (marker !== undefined) {
+    const raw = await readBlob(input.workspace, marker, input.runGit, input.signal)
+    if (raw === undefined) {
+      return 'the reviewed change metadata cannot be read for the conformance ledger; run a fresh integration review'
+    }
+    skipSpecs = declaresSkipSpecsText(raw.toString('utf8'))
+  }
+  const specs: Array<{ readonly capability: string; readonly markdown: string }> = []
+  if (!skipSpecs) {
+    const prefix = `${active}/specs/`
+    for (const entry of blobs) {
+      if (!entry.path.startsWith(prefix) || !entry.path.endsWith('/spec.md')) continue
+      const relative = entry.path.slice(prefix.length)
+      const capability = relative.slice(0, -'/spec.md'.length)
+      if (capability === '') {
+        return `the delta spec "${relative}" has no capability path; fix the spec headings and run a fresh integration review`
+      }
+      const raw = await readBlob(input.workspace, entry.blob, input.runGit, input.signal)
+      if (raw === undefined) {
+        return `the reviewed delta "${entry.path}" cannot be read; run a fresh integration review`
+      }
+      specs.push({ capability, markdown: raw.toString('utf8') })
+    }
+  }
+  const derived = deriveExpectedConformance(specs)
+  if (!derived.ok) {
+    return `the delta specs' conformance IDs cannot be derived: ${derived.error}; fix the spec headings and run a fresh integration review`
+  }
+  return integrationConformanceLedgerDetail(input.record, derived.expected)
 }

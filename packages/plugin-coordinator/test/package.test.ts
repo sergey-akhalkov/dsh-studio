@@ -66,11 +66,20 @@ describe('coordinator package metadata', () => {
     expect(manifest.peerDependencies).toEqual({ '@deepseek-ai/cordis': '~4.1.0' })
     const devDependencies = manifest.devDependencies as Record<string, string>
     expect(devDependencies['@deepseek-ai/cordis']).toBe('4.1.0')
-    expect(devDependencies['@deepseek-ai/dsh-client-ui-primitives']).toBe('0.2.2-rc.2')
-    expect(devDependencies['@deepseek-ai/dsh-llm']).toBe('0.2.2-rc.2')
-    expect(manifest.dependencies).toMatchObject({
-      '@deepseek-ai/schemastery': '~3.18.5',
-    })
+    expect(devDependencies['@deepseek-ai/dsh-client-ui-primitives']).toBe(dsh.runtime)
+    expect(devDependencies['@deepseek-ai/dsh-llm']).toBe(dsh.runtime)
+    const inventory = readFileSync(
+      join(repositoryRoot, 'packages/plugin-dependencies/dependencies.yml'),
+      'utf8',
+    )
+    const start = inventory.indexOf('  - id: schemastery\n')
+    const end = inventory.indexOf('\n  - id: ', start + 1)
+    const block = inventory.slice(start, end === -1 ? undefined : end)
+    const range = /^ {4}range: "([^"]+)"$/mu.exec(block)?.[1]
+    expect(range).toBeDefined()
+    expect((manifest.dependencies as Record<string, string>)['@deepseek-ai/schemastery']).toBe(
+      range,
+    )
   })
 
   it('declares no install-time scripts', () => {

@@ -31,6 +31,16 @@ import {
   unavailableExecutionProjection,
 } from '../../src/host/execution/projection.ts'
 import { computeSchedulingCapacity } from '../../src/host/execution/scheduler.ts'
+import {
+  advanceSessionReviewClocks,
+  applyValidatedSessionReview,
+  captureSessionReview,
+  closeSessionReview,
+  emptySessionReviewState,
+  observeSessionReview,
+  recordSessionReviewActivity,
+  validateSessionReviewResult,
+} from '../../src/host/execution/session-review.ts'
 import { sessionRuns } from '../../src/host/projection.ts'
 import { call, elements, text as elementText, loadClientModules } from '../client-harness.ts'
 
@@ -1574,5 +1584,1239 @@ describe('execution client surface', () => {
     expect(content).toContain('lane-active (worker)')
     expect(content).toContain('wt-exec-own-lane-active')
     expect(content).toContain('running')
+  })
+})
+
+function reviewFixture(): ExecutionRegistryState {
+  const state: NonNullable<ExecutionRegistryState['sessionReviews']> = {
+    sessions: {
+      'session-a': {
+        sessionId: 'session-a',
+        rootSessionId: 'session-a',
+        workspaceId: OWN,
+        repositoryId: 'repo-1',
+        role: 'root',
+        status: 'active',
+        activeMs: 1_800_000,
+        nextDueActiveMs: 3_600_000,
+        lastAccountedAt: NOW - 1_000,
+        ownerRequest: 'owner request /private/owner/prompt-secret.ts',
+        childDelegation: 'allowed',
+        delegationSource: 'direct_owner_event',
+        obligations: [
+          {
+            id: 'ob-a-1',
+            description: 'Ship feature',
+            status: 'open',
+            source: 'owner_request',
+            observedAt: NOW - 100_000,
+            updatedAt: NOW - 1_000,
+            owner: 'lead-owner',
+            nextAction: 'write code',
+            evidence: ['packages/demo/a.ts'],
+          },
+          {
+            id: 'ob-a-2',
+            description: 'Run tests /private/owner/tests-secret',
+            status: 'completed',
+            source: 'plan',
+            observedAt: NOW - 90_000,
+            updatedAt: NOW - 80_000,
+            completedAt: NOW - 80_000,
+            evidence: [],
+          },
+        ],
+        redFlagIds: ['flag-a'],
+        bottleneckIds: ['bn-a'],
+        due: false,
+        firstSeenAt: NOW - 500_000,
+        updatedAt: NOW - 1_000,
+        lastReviewAt: NOW - 60_000,
+      },
+      'session-b': {
+        sessionId: 'session-b',
+        rootSessionId: 'session-b',
+        workspaceId: OWN,
+        repositoryId: 'repo-1',
+        role: 'root',
+        status: 'paused',
+        activeMs: 600_000,
+        nextDueActiveMs: 1_800_000,
+        lastAccountedAt: NOW - 2_000,
+        childDelegation: 'forbidden',
+        delegationSource: 'session_policy',
+        obligations: [
+          {
+            id: 'ob-b-1',
+            description: 'Neighbor obligation B',
+            status: 'open',
+            source: 'observed',
+            observedAt: NOW - 50_000,
+            updatedAt: NOW - 2_000,
+          },
+        ],
+        redFlagIds: ['flag-b'],
+        bottleneckIds: ['bn-b'],
+        due: true,
+        dueSince: NOW - 5_000,
+        pauseReason: 'owner_decision',
+        firstSeenAt: NOW - 400_000,
+        updatedAt: NOW - 2_000,
+      },
+      'session-foreign': {
+        sessionId: 'session-foreign',
+        rootSessionId: 'session-foreign',
+        workspaceId: FOREIGN,
+        repositoryId: 'repo-foreign',
+        role: 'root',
+        status: 'active',
+        activeMs: 42,
+        nextDueActiveMs: 1_800_000,
+        lastAccountedAt: NOW,
+        childDelegation: 'forbidden',
+        delegationSource: 'session_policy',
+        obligations: [],
+        redFlagIds: ['flag-foreign'],
+        bottleneckIds: [],
+        due: false,
+        firstSeenAt: NOW - 1_000,
+        updatedAt: NOW,
+      },
+    },
+    reviews: {
+      'rev-a': {
+        reviewId: 'rev-a',
+        rootSessionId: 'session-a',
+        workspaceId: OWN,
+        treeSessionIds: ['session-a'],
+        triggerSessionIds: ['session-a'],
+        cause: 'timer',
+        status: 'validated',
+        capturedAt: NOW - 60_000,
+        inputDigest: 'digest-a',
+        routeKind: 'flash_subagent',
+        provider: 'spawn',
+        model: 'deepseek-flash',
+        attempts: 2,
+        retries: 1,
+        validatedAt: NOW - 50_000,
+        nextReviewAt: NOW + 1_800_000,
+        coveredSessionIds: ['session-a'],
+        coveredObligations: ['outcome:ob-a-1', 'task:session-a:t1'],
+        uncoveredObligations: ['task:session-a:t2'],
+        missingObligations: [],
+        redFlagIds: ['flag-a'],
+        findingIds: ['finding-a'],
+        actionIds: ['action-a'],
+        remedyOutcomes: [
+          {
+            bottleneckId: 'bn-a',
+            actionId: 'action-a',
+            outcome: 'persisted',
+            observedAt: NOW - 40_000,
+            evidence: 'still blocked /private/owner/evidence-outcome.ts',
+          },
+        ],
+        usage: {
+          timer: { runs: 2, inputTokens: 1_000, outputTokens: 200, unknown: false },
+          events: { runs: 1, inputTokens: null, outputTokens: null, unknown: true },
+          retries: 1,
+        },
+        summary: 'Validated review summary /private/owner/review-secret.ts',
+        error: 'provider token=error-secret',
+        capabilityGap: 'gap',
+      },
+      'rev-b': {
+        reviewId: 'rev-b',
+        rootSessionId: 'session-b',
+        workspaceId: OWN,
+        treeSessionIds: ['session-b'],
+        triggerSessionIds: ['session-b'],
+        cause: 'event',
+        status: 'overdue',
+        capturedAt: NOW - 20_000,
+        inputDigest: 'digest-b',
+        attempts: 1,
+        retries: 0,
+        nextReviewAt: NOW + 900_000,
+        coveredSessionIds: ['session-b'],
+        coveredObligations: ['outcome:ob-b-1'],
+        uncoveredObligations: [],
+        missingObligations: [],
+        redFlagIds: ['flag-b'],
+        findingIds: ['finding-b'],
+        actionIds: ['action-b'],
+        remedyOutcomes: [],
+        usage: {
+          timer: { runs: 0, inputTokens: 0, outputTokens: 0, unknown: false },
+          events: { runs: 1, inputTokens: 50, outputTokens: 10, unknown: false },
+          retries: 0,
+        },
+        summary: 'Neighbor review B',
+      },
+      'rev-foreign': {
+        reviewId: 'rev-foreign',
+        rootSessionId: 'session-foreign',
+        workspaceId: FOREIGN,
+        treeSessionIds: ['session-foreign'],
+        triggerSessionIds: ['session-foreign'],
+        cause: 'timer',
+        status: 'validated',
+        capturedAt: NOW - 10_000,
+        inputDigest: 'digest-foreign',
+        attempts: 1,
+        retries: 0,
+        coveredSessionIds: ['session-foreign'],
+        coveredObligations: [],
+        uncoveredObligations: [],
+        missingObligations: [],
+        redFlagIds: ['flag-foreign'],
+        findingIds: [],
+        actionIds: [],
+        remedyOutcomes: [],
+        usage: {
+          timer: { runs: 0, inputTokens: 0, outputTokens: 0, unknown: false },
+          events: { runs: 0, inputTokens: 0, outputTokens: 0, unknown: false },
+          retries: 0,
+        },
+        summary: 'foreign-secret review',
+      },
+    },
+    history: {},
+    redFlags: {
+      'flag-a': {
+        id: 'flag-a',
+        kind: 'repeated_review_without_fix',
+        severity: 'high',
+        subject: '/private/owner/subject-secret',
+        summary: 'Review repeated without change Bearer summary-secret',
+        evidence: [
+          'packages/demo/a.ts',
+          '/private/owner/evidence-secret.ts',
+          String.fromCharCode(67) + ':\\Users\\alice\\private\\win-secret.ts',
+        ],
+        firstSeenAt: NOW - 120_000,
+        lastSeenAt: NOW - 1_000,
+        suggestedOwner: 'lead-owner',
+        suggestedAction: 'fix the repeated review',
+        fingerprint: 'fp-flag-a',
+        active: true,
+        rootSessionId: 'session-a',
+      },
+      'flag-b': {
+        id: 'flag-b',
+        kind: 'stalled_agent',
+        severity: 'critical',
+        subject: 'Neighbor flag B',
+        summary: 'Neighbor flag B summary',
+        evidence: [],
+        firstSeenAt: NOW - 30_000,
+        lastSeenAt: NOW - 2_000,
+        fingerprint: 'fp-flag-b',
+        active: true,
+        rootSessionId: 'session-b',
+      },
+      'flag-foreign': {
+        id: 'flag-foreign',
+        kind: 'long_wait',
+        severity: 'high',
+        subject: 'foreign-secret flag',
+        summary: 'foreign-secret summary',
+        evidence: [],
+        firstSeenAt: NOW - 30_000,
+        lastSeenAt: NOW - 2_000,
+        fingerprint: 'fp-flag-foreign',
+        active: true,
+        rootSessionId: 'session-foreign',
+      },
+    },
+    findings: {
+      'finding-a': {
+        id: 'finding-a',
+        severity: 'high',
+        title: 'Finding title',
+        description: 'Finding description',
+        evidence: ['/private/owner/finding-evidence.ts'],
+        obligationId: 'ob-a-1',
+        bottleneckId: 'bn-a',
+        owner: 'lead-owner',
+        suggestedAction: 'Steer the agent',
+      },
+      'finding-b': {
+        id: 'finding-b',
+        severity: 'medium',
+        title: 'Neighbor finding B',
+        description: 'Neighbor finding B description',
+        evidence: [],
+      },
+    },
+    actions: {
+      'action-a': {
+        id: 'action-a',
+        kind: 'agent_steer',
+        delivery: 'agent_steer',
+        description: 'Steer the active agent',
+        reason: 'review found an actionable issue',
+        owner: 'lead-owner',
+        status: 'executed',
+        obligationId: 'ob-a-1',
+        bottleneckId: 'bn-a',
+        laneId: 'lane-a',
+        expectedEffect: 'agent continues the task',
+        verificationCriterion: 'next review shows progress',
+        createdAt: NOW - 55_000,
+        executedAt: NOW - 54_000,
+      },
+      'action-b': {
+        id: 'action-b',
+        kind: 'no_action',
+        delivery: 'no_action',
+        description: 'Neighbor action B',
+        owner: 'lead-owner',
+        status: 'no_action',
+        createdAt: NOW - 10_000,
+      },
+    },
+    bottlenecks: {},
+    ownerDecisions: {},
+  }
+  return { ...EMPTY_EXECUTION_REGISTRY, sessionReviews: state }
+}
+
+describe('session execution review visibility', () => {
+  it('projects bounded review state with coverage, red flags, findings, actions, outcomes and usage', () => {
+    const registry = deepFreeze(reviewFixture())
+    const snapshot = JSON.stringify(registry)
+    const projection = projectExecutionStatus(registry, { workspaceId: OWN, now: NOW })
+    expect(JSON.stringify(registry)).toBe(snapshot)
+    expect(projection.availability).toBe('available')
+    const views = projection.sessionReviews
+    expect(views).toBeDefined()
+    if (views === undefined) throw new Error('session reviews must project')
+    expect(views.sessions.items.map((entry) => entry.sessionId)).toEqual(['session-a', 'session-b'])
+    expect(views.reviews.items.map((entry) => entry.reviewId)).toEqual(['rev-a', 'rev-b'])
+    const session = views.sessions.items[0]
+    expect(session).toMatchObject({
+      sessionId: 'session-a',
+      role: 'root',
+      status: 'active',
+      reviewState: 'validated',
+      activeMs: 1_800_000,
+      nextDueActiveMs: 3_600_000,
+      remainingActiveMs: 1_800_000,
+      nextDueAt: NOW + 1_800_000,
+      due: false,
+    })
+    expect(session?.obligations.items.map((entry) => entry.id)).toEqual(['ob-a-1', 'ob-a-2'])
+    expect(session?.coveredObligations).toEqual(['outcome:ob-a-1', 'task:session-a:t1'])
+    expect(session?.uncoveredObligations).toEqual(['task:session-a:t2'])
+    expect(session?.redFlags.items[0]).toMatchObject({
+      id: 'flag-a',
+      severity: 'high',
+      kind: 'repeated_review_without_fix',
+      subject: 'subject-secret',
+      active: true,
+    })
+    expect(session?.findings.items[0]).toMatchObject({
+      id: 'finding-a',
+      severity: 'high',
+      title: 'Finding title',
+    })
+    expect(session?.actions.items[0]).toMatchObject({
+      id: 'action-a',
+      kind: 'agent_steer',
+      delivery: 'agent_steer',
+      status: 'executed',
+      description: 'Steer the active agent',
+    })
+    expect(session?.remedyOutcomes.items[0]).toMatchObject({
+      bottleneckId: 'bn-a',
+      outcome: 'persisted',
+      evidence: 'still blocked evidence-outcome.ts',
+    })
+    expect(session?.usage).toEqual({
+      timer: { runs: 2, inputTokens: 1_000, outputTokens: 200, unknownUsage: false },
+      events: { runs: 1, inputTokens: null, outputTokens: null, unknownUsage: true },
+      retries: 1,
+      unknownUsage: true,
+    })
+    const review = views.reviews.items[0]
+    expect(review).toMatchObject({
+      reviewId: 'rev-a',
+      rootSessionId: 'session-a',
+      cause: 'timer',
+      status: 'validated',
+      capturedAt: NOW - 60_000,
+      validatedAt: NOW - 50_000,
+      nextReviewAt: NOW + 1_800_000,
+      provider: 'spawn',
+      model: 'deepseek-flash',
+      attempts: 2,
+      retries: 1,
+      coveredObligationCount: 2,
+      uncoveredObligationCount: 1,
+    })
+    expect(review?.usage.timer).toEqual({
+      runs: 2,
+      inputTokens: 1_000,
+      outputTokens: 200,
+      unknownUsage: false,
+    })
+    // Session B stays independent and reports its own due/paused state.
+    const neighbor = views.sessions.items[1]
+    expect(neighbor).toMatchObject({
+      sessionId: 'session-b',
+      status: 'paused',
+      reviewState: 'overdue',
+      activeMs: 600_000,
+      due: true,
+      dueSince: NOW - 5_000,
+      nextDueAt: NOW - 5_000,
+      pauseReason: 'owner_decision',
+    })
+    expect(neighbor?.redFlags.items[0]).toMatchObject({ id: 'flag-b', severity: 'critical' })
+    expect(views.totals).toMatchObject({
+      sessions: 2,
+      reviews: 2,
+      obligations: 3,
+      coveredObligations: 3,
+      uncoveredObligations: 1,
+      redFlags: 2,
+      activeRedFlags: 2,
+      findings: 2,
+      actions: 2,
+      remedyOutcomes: 1,
+    })
+    const serialized = JSON.stringify(projection)
+    for (const forbidden of [
+      'token=',
+      'Bearer',
+      'summary-secret',
+      'flag-token',
+      'error-secret',
+      '/private/',
+      'Users\\alice',
+      'owner/',
+      'foreign-secret',
+      'session-foreign',
+      'rev-foreign',
+    ]) {
+      expect(serialized, forbidden).not.toContain(forbidden)
+    }
+    expect(serialized).toContain('evidence-secret.ts')
+    expect(serialized).toContain('win-secret.ts')
+    expect(serialized).toContain('finding-evidence.ts')
+    expect(projection.executions.items).toEqual([])
+  })
+
+  it('bounds every review list and preserves complete totals', () => {
+    const flagIds = Array.from(
+      { length: EXECUTION_PROJECTION_LIMITS.sessionRedFlags + 20 },
+      (_, index) => `flag-${String(index).padStart(3, '0')}`,
+    )
+    const findingIds = Array.from(
+      { length: EXECUTION_PROJECTION_LIMITS.sessionFindings + 20 },
+      (_, index) => `finding-${String(index).padStart(3, '0')}`,
+    )
+    const actionIds = Array.from(
+      { length: EXECUTION_PROJECTION_LIMITS.sessionActions + 20 },
+      (_, index) => `action-${String(index).padStart(3, '0')}`,
+    )
+    const outcomeCount = EXECUTION_PROJECTION_LIMITS.sessionRemedyOutcomes + 20
+    const obligationCount = EXECUTION_PROJECTION_LIMITS.obligations + 20
+    const reviewCount = EXECUTION_PROJECTION_LIMITS.reviews + 20
+    const redFlags = Object.fromEntries(
+      flagIds.map((id, index) => [
+        id,
+        {
+          id,
+          kind: 'stalled_agent' as const,
+          severity: 'low' as const,
+          subject: `Flag ${id}`,
+          summary: 'bounded',
+          evidence: [],
+          firstSeenAt: NOW - 1_000,
+          lastSeenAt: NOW - 1_000,
+          fingerprint: `fp-${id}`,
+          active: index % 2 === 0,
+          rootSessionId: 'session-many',
+        },
+      ]),
+    )
+    const findings = Object.fromEntries(
+      findingIds.map((id) => [
+        id,
+        {
+          id,
+          severity: 'medium' as const,
+          title: `Finding ${id}`,
+          description: 'bounded',
+          evidence: [],
+        },
+      ]),
+    )
+    const actions = Object.fromEntries(
+      actionIds.map((id) => [
+        id,
+        {
+          id,
+          kind: 'no_action' as const,
+          delivery: 'no_action' as const,
+          description: `Action ${id}`,
+          owner: 'lead',
+          status: 'no_action' as const,
+          createdAt: NOW - 1_000,
+        },
+      ]),
+    )
+    const outcomes = Array.from({ length: outcomeCount }, (_, index) => ({
+      bottleneckId: `bn-${String(index)}`,
+      outcome: 'persisted' as const,
+      observedAt: NOW - index,
+      evidence: 'still open',
+    }))
+    const obligations = Array.from({ length: obligationCount }, (_, index) => ({
+      id: `ob-${String(index).padStart(3, '0')}`,
+      description: `Obligation ${String(index)}`,
+      status: 'open' as const,
+      source: 'observed' as const,
+      observedAt: NOW - 1_000,
+      updatedAt: NOW - 1_000,
+    }))
+    const reviews = Object.fromEntries(
+      Array.from({ length: reviewCount }, (_, index) => {
+        const id = `rev-${String(index).padStart(3, '0')}`
+        return [
+          id,
+          {
+            reviewId: id,
+            rootSessionId: 'session-many',
+            workspaceId: OWN,
+            treeSessionIds: ['session-many'],
+            triggerSessionIds: ['session-many'],
+            cause: 'timer' as const,
+            status: 'validated' as const,
+            capturedAt: NOW - reviewCount + index,
+            inputDigest: `digest-${String(index)}`,
+            attempts: 1,
+            retries: 0,
+            coveredSessionIds: ['session-many'],
+            coveredObligations: ['outcome:ob-1'],
+            uncoveredObligations: [],
+            missingObligations: [],
+            redFlagIds: flagIds,
+            findingIds,
+            actionIds,
+            remedyOutcomes: outcomes,
+            usage: {
+              timer: { runs: 1, inputTokens: 10, outputTokens: 5, unknown: false },
+              events: { runs: 0, inputTokens: 0, outputTokens: 0, unknown: false },
+              retries: 0,
+            },
+          },
+        ]
+      }),
+    )
+    const registry: ExecutionRegistryState = {
+      ...EMPTY_EXECUTION_REGISTRY,
+      sessionReviews: {
+        sessions: {
+          'session-many': {
+            sessionId: 'session-many',
+            rootSessionId: 'session-many',
+            workspaceId: OWN,
+            repositoryId: 'repo-1',
+            role: 'root',
+            status: 'active',
+            activeMs: 100,
+            nextDueActiveMs: 1_800_000,
+            lastAccountedAt: NOW - 1_000,
+            childDelegation: 'allowed',
+            delegationSource: 'direct_owner_event',
+            obligations,
+            redFlagIds: flagIds,
+            bottleneckIds: [],
+            due: false,
+            firstSeenAt: NOW - 5_000,
+            updatedAt: NOW - 1_000,
+          },
+        },
+        reviews,
+        history: {},
+        redFlags,
+        findings,
+        actions,
+        bottlenecks: {},
+        ownerDecisions: {},
+      },
+    }
+    const view = projectExecutionStatus(registry, { workspaceId: OWN, now: NOW }).sessionReviews
+    if (view === undefined) throw new Error('session reviews must project')
+    const session = view.sessions.items[0]
+    expect(session?.obligations).toMatchObject({
+      total: obligationCount,
+      truncated: true,
+    })
+    expect(session?.obligations.items).toHaveLength(EXECUTION_PROJECTION_LIMITS.obligations)
+    expect(session?.redFlags).toMatchObject({
+      total: flagIds.length,
+      truncated: true,
+    })
+    expect(session?.redFlags.items).toHaveLength(EXECUTION_PROJECTION_LIMITS.sessionRedFlags)
+    expect(session?.findings).toMatchObject({
+      total: findingIds.length,
+      truncated: true,
+    })
+    expect(session?.findings.items).toHaveLength(EXECUTION_PROJECTION_LIMITS.sessionFindings)
+    expect(session?.actions).toMatchObject({
+      total: actionIds.length,
+      truncated: true,
+    })
+    expect(session?.actions.items).toHaveLength(EXECUTION_PROJECTION_LIMITS.sessionActions)
+    expect(session?.remedyOutcomes).toMatchObject({
+      total: outcomeCount,
+      truncated: true,
+    })
+    expect(session?.remedyOutcomes.items).toHaveLength(
+      EXECUTION_PROJECTION_LIMITS.sessionRemedyOutcomes,
+    )
+    expect(view.reviews).toMatchObject({ total: reviewCount, truncated: true })
+    expect(view.reviews.items).toHaveLength(EXECUTION_PROJECTION_LIMITS.reviews)
+    const firstReview = view.reviews.items[0]
+    expect(firstReview?.redFlags).toMatchObject({ total: flagIds.length, truncated: true })
+    expect(firstReview?.findings).toMatchObject({ total: findingIds.length, truncated: true })
+    expect(firstReview?.actions).toMatchObject({ total: actionIds.length, truncated: true })
+    expect(firstReview?.remedyOutcomes).toMatchObject({ total: outcomeCount, truncated: true })
+    expect(view.totals).toMatchObject({
+      sessions: 1,
+      reviews: reviewCount,
+      obligations: obligationCount,
+      redFlags: flagIds.length,
+      activeRedFlags: flagIds.length / 2,
+      findings: findingIds.length,
+      actions: actionIds.length,
+      remedyOutcomes: outcomeCount * reviewCount,
+    })
+
+    const manySessions: ExecutionRegistryState = {
+      ...EMPTY_EXECUTION_REGISTRY,
+      sessionReviews: {
+        sessions: Object.fromEntries(
+          Array.from({ length: EXECUTION_PROJECTION_LIMITS.sessionReviews + 8 }, (_, index) => {
+            const id = `session-${String(index).padStart(3, '0')}`
+            return [
+              id,
+              {
+                sessionId: id,
+                rootSessionId: id,
+                workspaceId: OWN,
+                repositoryId: 'repo-1',
+                role: 'root' as const,
+                status: 'active' as const,
+                activeMs: 0,
+                nextDueActiveMs: 1_800_000,
+                lastAccountedAt: NOW,
+                childDelegation: 'allowed' as const,
+                delegationSource: 'direct_owner_event' as const,
+                obligations: [],
+                redFlagIds: [],
+                bottleneckIds: [],
+                due: false,
+                firstSeenAt: NOW,
+                updatedAt: NOW,
+              },
+            ]
+          }),
+        ),
+        reviews: {},
+        history: {},
+        redFlags: {},
+        findings: {},
+        actions: {},
+        bottlenecks: {},
+        ownerDecisions: {},
+      },
+    }
+    const manyView = projectExecutionStatus(manySessions, {
+      workspaceId: OWN,
+      now: NOW,
+    }).sessionReviews
+    expect(manyView?.sessions).toMatchObject({
+      total: EXECUTION_PROJECTION_LIMITS.sessionReviews + 8,
+      truncated: true,
+    })
+    expect(manyView?.sessions.items).toHaveLength(EXECUTION_PROJECTION_LIMITS.sessionReviews)
+  })
+
+  it('filters session reviews by session scope in the projection', () => {
+    const registry = deepFreeze(reviewFixture())
+    const projectFor = (sessionId: string) =>
+      projectExecutionStatus(registry, { workspaceId: OWN, now: NOW, sessionId }).sessionReviews
+    const alpha = projectFor('session-a')
+    const beta = projectFor('session-b')
+    expect(alpha?.sessions.items.map((entry) => entry.sessionId)).toEqual(['session-a'])
+    expect(alpha?.reviews.items.map((entry) => entry.reviewId)).toEqual(['rev-a'])
+    expect(alpha?.totals).toMatchObject({
+      sessions: 1,
+      reviews: 1,
+      redFlags: 1,
+      findings: 1,
+      actions: 1,
+    })
+    expect(beta?.sessions.items.map((entry) => entry.sessionId)).toEqual(['session-b'])
+    expect(beta?.reviews.items.map((entry) => entry.reviewId)).toEqual(['rev-b'])
+    expect(beta?.totals).toMatchObject({
+      sessions: 1,
+      reviews: 1,
+      redFlags: 1,
+      findings: 1,
+      actions: 1,
+    })
+    expect(JSON.stringify(beta)).not.toContain('session-a')
+    expect(JSON.stringify(alpha)).not.toContain('session-b')
+  })
+
+  it('adds ordinary-session review rows to sessionRuns isolated from neighbors without mutation', async () => {
+    const registry = deepFreeze(reviewFixture())
+    const snapshot = JSON.stringify(registry)
+    const projection = deepFreeze(projectExecutionStatus(registry, { workspaceId: OWN, now: NOW }))
+    const projectionSnapshot = JSON.stringify(projection)
+    const workspace = await mkdtemp(join(tmpdir(), 'workflows-review-runs-'))
+    TEMP_DIRECTORIES.push(workspace)
+    const alpha = await sessionRuns(workspace, 'session-a', undefined, projection)
+    const alphaRows = alpha.filter((entry) => entry.source === 'execution')
+    expect(alphaRows.map((entry) => entry.id)).toEqual(['execution:session-review:rev-a'])
+    const row = alphaRows[0]
+    expect(row).toMatchObject({
+      id: 'execution:session-review:rev-a',
+      source: 'execution',
+      session: 'session-a',
+      attribution: 'local',
+      title: 'Session execution review rev-a',
+      startedAt: NOW - 60_000,
+      status: 'done',
+      lifecycle: 'completed',
+      endedAt: NOW - 50_000,
+    })
+    const stepIds = row?.steps.map((step) => step.id) ?? []
+    expect(stepIds).toContain('session-review:state')
+    expect(stepIds).toContain('session-review:active')
+    expect(stepIds).toContain('session-review:coverage')
+    expect(stepIds).toContain('session-review:red-flag:flag-a')
+    expect(stepIds).toContain('session-review:finding:finding-a')
+    expect(stepIds).toContain('session-review:action:action-a')
+    expect(stepIds).toContain('session-review:usage')
+    const activeStep = row?.steps.find((step) => step.id === 'session-review:active')
+    expect(activeStep?.evidence).toContain('30m 0s active')
+    expect(activeStep?.evidence).toContain(new Date(NOW + 1_800_000).toISOString())
+    const serializedRow = JSON.stringify(row)
+    expect(serializedRow).not.toContain('/private/')
+    expect(serializedRow).not.toContain('summary-secret')
+    expect(serializedRow).not.toContain('Neighbor')
+    expect(serializedRow).toContain('Covered obligations')
+    expect(serializedRow).toContain('persisted')
+    expect(serializedRow).toContain('retries 1')
+    const beta = await sessionRuns(workspace, 'session-b', undefined, projection)
+    const betaRows = beta.filter((entry) => entry.source === 'execution')
+    expect(betaRows.map((entry) => entry.id)).toEqual(['execution:session-review:rev-b'])
+    expect(betaRows[0]?.status).toBe('running')
+    expect(betaRows[0]?.lifecycle).toBe('blocked')
+    expect(await sessionRuns(workspace, 'session-foreign', undefined, projection)).toEqual([])
+    expect(JSON.stringify(registry)).toBe(snapshot)
+    expect(JSON.stringify(projection)).toBe(projectionSnapshot)
+  })
+
+  it('scopes health and runs API responses to the requesting session in one workspace', async () => {
+    const registry = deepFreeze(reviewFixture())
+    const snapshot = JSON.stringify(registry)
+    const workspace = await mkdtemp(join(tmpdir(), 'workflows-review-api-'))
+    TEMP_DIRECTORIES.push(workspace)
+    const fullProjection = deepFreeze(
+      projectExecutionStatus(registry, { workspaceId: OWN, now: NOW }),
+    )
+    const calls: Array<{ readonly workspace: string; readonly sessionId: string | undefined }> = []
+    const services: WorkflowApiServices = {
+      agents: {
+        get: (id) => (id === 'session-a' || id === 'session-b' ? { session: { id } } : undefined),
+      },
+      workingDirectory: { get: () => workspace },
+      journal: {
+        read: async () => ({ records: [], next: undefined }),
+      } as never,
+      healthFor: () =>
+        ({
+          snapshot: () => ({ listenerCount: 1, journalWritable: true, triggerCount: 0 }),
+          stateFor: () => 'healthy',
+        }) as never,
+      triggers: [],
+      executionStatusFor: (requestedWorkspace, sessionId) => {
+        calls.push({ workspace: requestedWorkspace, sessionId })
+        return fullProjection
+      },
+    }
+    const routes = createWorkflowRoutes(services)
+    const healthRoute = routes.find((entry) => entry.path === HEALTH_ROUTE)
+    const runsRoute = routes.find((entry) => entry.path === RUNS_ROUTE)
+    const healthFor = async (session: string) => {
+      const response = await healthRoute?.fetch(
+        new Request(`http://localhost${HEALTH_ROUTE}?session=${session}`),
+      )
+      expect(response?.status).toBe(200)
+      return (await response?.json()) as { execution?: ExecutionProjection }
+    }
+    const projectionSnapshot = JSON.stringify(fullProjection)
+    const alphaBody = await healthFor('session-a')
+    const alphaReviews = alphaBody.execution?.sessionReviews
+    expect(alphaReviews?.sessions.items.map((entry) => entry.sessionId)).toEqual(['session-a'])
+    expect(alphaReviews?.reviews.items.map((entry) => entry.reviewId)).toEqual(['rev-a'])
+    const alphaJson = JSON.stringify(alphaBody)
+    expect(alphaJson).not.toContain('session-b')
+    expect(alphaJson).not.toContain('rev-b')
+    expect(alphaJson).not.toContain('Neighbor')
+    expect(alphaJson).not.toContain('/private/')
+    const betaBody = await healthFor('session-b')
+    const betaReviews = betaBody.execution?.sessionReviews
+    expect(betaReviews?.sessions.items.map((entry) => entry.sessionId)).toEqual(['session-b'])
+    expect(betaReviews?.reviews.items.map((entry) => entry.reviewId)).toEqual(['rev-b'])
+    const betaJson = JSON.stringify(betaBody)
+    expect(betaJson).not.toContain('session-a')
+    expect(betaJson).not.toContain('rev-a')
+    expect(calls.map((call) => call.sessionId)).toEqual(['session-a', 'session-b'])
+    expect(calls.every((call) => call.workspace === workspace)).toBe(true)
+    const runsFor = async (session: string) => {
+      const response = await runsRoute?.fetch(
+        new Request(`http://localhost${RUNS_ROUTE}?session=${session}`),
+      )
+      expect(response?.status).toBe(200)
+      return (await response?.json()) as {
+        runs?: Array<{ readonly id: string; readonly source: string }>
+      }
+    }
+    const alphaRuns = await runsFor('session-a')
+    expect(
+      alphaRuns.runs?.filter((entry) => entry.source === 'execution').map((entry) => entry.id),
+    ).toEqual(['execution:session-review:rev-a'])
+    const betaRuns = await runsFor('session-b')
+    expect(
+      betaRuns.runs?.filter((entry) => entry.source === 'execution').map((entry) => entry.id),
+    ).toEqual(['execution:session-review:rev-b'])
+    expect(JSON.stringify(registry)).toBe(snapshot)
+    expect(JSON.stringify(fullProjection)).toBe(projectionSnapshot)
+  })
+
+  it('renders review state, active time, next due time and red flags accessibly without actions', () => {
+    const locale = loadClientModules(['locale.ts']).EN as Record<string, string>
+    const ui = loadClientModules(['execution.tsx'])
+    const translate = (key: string): string => locale[key] ?? key
+    const projection = deepFreeze(
+      projectExecutionStatus(deepFreeze(reviewFixture()), {
+        workspaceId: OWN,
+        now: NOW,
+        sessionId: 'session-a',
+      }),
+    )
+    const before = JSON.stringify(projection)
+    const tree = call(ui, 'ExecutionPanel', {
+      execution: projection,
+      t: translate,
+      now: NOW,
+    })
+    expect(JSON.stringify(projection)).toBe(before)
+    const rendered = elements(tree)
+    const content = elementText(tree)
+    expect(content).toContain('Session execution reviews')
+    expect(content).toContain('session-a')
+    expect(content).toContain('validated')
+    expect(content).toContain('30m 0s')
+    expect(content).toContain(new Date(NOW + 1_800_000).toLocaleTimeString())
+    expect(content).toContain('Red flags')
+    expect(content).toContain('high')
+    expect(content).toContain('subject-secret')
+    expect(content).toContain('repeated_review_without_fix')
+    expect(content).toContain('outcome:ob-a-1')
+    expect(content).toContain('task:session-a:t2')
+    expect(content).toContain('Finding title')
+    expect(content).toContain('Steer the active agent')
+    expect(content).toContain('persisted')
+    expect(content).toContain('1000')
+    expect(content).toContain('unknown usage')
+    expect(content).not.toContain('summary-secret')
+    expect(content).not.toContain('error-secret')
+    expect(content).not.toContain('/private/')
+    expect(content).not.toContain('Neighbor flag B')
+    expect(content).not.toContain('Neighbor review B')
+    const reviewSection = rendered.find(
+      (element) =>
+        element.type === 'section' && element.props['data-section'] === 'session-reviews',
+    )
+    expect(reviewSection).toBeDefined()
+    const labelId = reviewSection?.props['aria-labelledby']
+    expect(typeof labelId).toBe('string')
+    const heading = rendered.find(
+      (element) => element.type === 'h4' && element.props.id === labelId,
+    )
+    expect(heading).toBeDefined()
+    const tables = rendered.filter((element) => element.type === 'table')
+    expect(tables.length).toBeGreaterThan(0)
+    for (const table of tables) {
+      expect(typeof table.props['aria-label']).toBe('string')
+      expect(String(table.props['aria-label']).length).toBeGreaterThan(0)
+    }
+    const headers = rendered.filter((element) => element.type === 'th')
+    expect(headers.length).toBeGreaterThan(0)
+    expect(headers.every((element) => element.props.scope === 'col')).toBe(true)
+    expect(rendered.filter((element) => element.type === 'button')).toHaveLength(0)
+  })
+
+  it('binds validated finding and action ids to each review so neighbors cannot leak through health and runs', async () => {
+    const interval = 1_800_000
+    const base = NOW - 3_600_000
+    let state = emptySessionReviewState()
+    for (const [sessionId, label] of [
+      ['session-a', 'A'],
+      ['session-b', 'B'],
+    ] as const) {
+      state = observeSessionReview(
+        state,
+        {
+          workspaceId: OWN,
+          sessionId,
+          ownerRequest: `Request ${label}`,
+          obligations: [{ id: `ob-${label}`, description: `Work ${label}` }],
+        },
+        base,
+        interval,
+      ).state
+    }
+    const at = base + interval
+    state = advanceSessionReviewClocks(state, at, interval)
+    const applyFor = (sessionId: 'session-a' | 'session-b', label: 'A' | 'B') => {
+      const captured = captureSessionReview(state, sessionId, at)
+      if (!captured.ok) throw new Error(captured.reason)
+      const validated = validateSessionReviewResult(
+        captured.capture,
+        {
+          reviewId: captured.capture.reviewId,
+          inputDigest: captured.capture.inputDigest,
+          summary: `Review ${label}`,
+          coveredSessionIds: captured.capture.treeSessionIds,
+          obligations: captured.capture.obligations.map((obligation) => ({
+            id: obligation.id,
+            status: 'covered',
+            evidence: ['verified evidence'],
+          })),
+          findings: [
+            {
+              id: 'f1',
+              severity: 'high',
+              title: `Finding ${label}`,
+              description: `Finding ${label} detail`,
+              evidence: [],
+            },
+          ],
+          actions: [
+            {
+              id: 'a1',
+              kind: 'agent_steer',
+              description: `Steer ${label}`,
+              owner: 'lead',
+            },
+          ],
+          bottlenecks: [],
+        },
+        at,
+      )
+      if (!validated.ok) throw new Error(validated.reason)
+      const record = {
+        reviewId: captured.capture.reviewId,
+        rootSessionId: sessionId,
+        workspaceId: OWN,
+        treeSessionIds: captured.capture.treeSessionIds,
+        triggerSessionIds: captured.capture.triggerSessionIds,
+        cause: 'timer' as const,
+        status: 'validated' as const,
+        capturedAt: captured.capture.capturedAt,
+        inputDigest: captured.capture.inputDigest,
+        attempts: 1,
+        retries: 0,
+        validatedAt: at,
+        nextReviewAt: at + interval,
+        coveredSessionIds: validated.value.result.coveredSessionIds,
+        coveredObligations: validated.value.coveredObligations,
+        uncoveredObligations: validated.value.uncoveredObligations,
+        missingObligations: validated.value.missingObligations,
+        redFlagIds: captured.capture.redFlags.map((flag) => flag.id),
+        findingIds: validated.value.findings.map((finding) => finding.id),
+        actionIds: validated.value.actions.map((action) => action.id),
+        remedyOutcomes: [],
+        usage: {
+          timer: { runs: 1, inputTokens: 10, outputTokens: 5, unknown: false },
+          events: { runs: 0, inputTokens: 0, outputTokens: 0, unknown: false },
+          retries: 0,
+        },
+        inputPreview: captured.capture.storedPreview,
+      }
+      state = applyValidatedSessionReview(state, captured.capture, validated.value, record, at)
+      return { record, validated }
+    }
+    const alpha = applyFor('session-a', 'A')
+    const beta = applyFor('session-b', 'B')
+    expect(alpha.validated.value.findings[0]?.id).not.toBe(beta.validated.value.findings[0]?.id)
+    expect(alpha.validated.value.actions[0]?.id).not.toBe(beta.validated.value.actions[0]?.id)
+    expect(Object.keys(state.findings)).toHaveLength(2)
+    expect(Object.keys(state.actions)).toHaveLength(2)
+    expect(alpha.record.findingIds).not.toEqual(beta.record.findingIds)
+    expect(alpha.record.actionIds).not.toEqual(beta.record.actionIds)
+    const registry: ExecutionRegistryState = { ...EMPTY_EXECUTION_REGISTRY, sessionReviews: state }
+    const projection = projectExecutionStatus(registry, { workspaceId: OWN, now: at })
+    const workspace = await mkdtemp(join(tmpdir(), 'workflows-review-isolation-'))
+    TEMP_DIRECTORIES.push(workspace)
+    const services: WorkflowApiServices = {
+      agents: {
+        get: (id) => (id === 'session-a' || id === 'session-b' ? { session: { id } } : undefined),
+      },
+      workingDirectory: { get: () => workspace },
+      journal: { read: async () => ({ records: [], next: undefined }) } as never,
+      healthFor: () =>
+        ({
+          snapshot: () => ({ listenerCount: 1, journalWritable: true, triggerCount: 0 }),
+          stateFor: () => 'healthy',
+        }) as never,
+      triggers: [],
+      executionStatusFor: () => projection,
+    }
+    const routes = createWorkflowRoutes(services)
+    const healthRoute = routes.find((entry) => entry.path === HEALTH_ROUTE)
+    const runsRoute = routes.find((entry) => entry.path === RUNS_ROUTE)
+    const healthFor = async (session: string) => {
+      const response = await healthRoute?.fetch(
+        new Request(`http://localhost${HEALTH_ROUTE}?session=${session}`),
+      )
+      expect(response?.status).toBe(200)
+      return JSON.stringify(await response?.json())
+    }
+    const runsFor = async (session: string) => {
+      const response = await runsRoute?.fetch(
+        new Request(`http://localhost${RUNS_ROUTE}?session=${session}`),
+      )
+      expect(response?.status).toBe(200)
+      return JSON.stringify(await response?.json())
+    }
+    for (const [session, own, neighbor] of [
+      ['session-a', 'A', 'B'],
+      ['session-b', 'B', 'A'],
+    ] as const) {
+      const health = await healthFor(session)
+      expect(health).toContain(`Finding ${own}`)
+      expect(health).toContain(`Steer ${own}`)
+      expect(health).not.toContain(`Finding ${neighbor}`)
+      expect(health).not.toContain(`Steer ${neighbor}`)
+      const runs = await runsFor(session)
+      expect(runs).toContain(`Finding ${own}`)
+      expect(runs).toContain(`Steer ${own}`)
+      expect(runs).not.toContain(`Finding ${neighbor}`)
+      expect(runs).not.toContain(`Steer ${neighbor}`)
+    }
+  })
+
+  it('redacts composite environment secrets and quoted Windows paths with spaces from observations and projections', async () => {
+    const interval = 1_800_000
+    const secretValue = 'FAKE_EXAMPLE_42'
+    const privatePath = `${String.fromCharCode(67)}:\\Users\\Alice Smith\\Private\\client-a\\notes.txt`
+    const state = observeSessionReview(
+      emptySessionReviewState(),
+      {
+        workspaceId: OWN,
+        sessionId: 'session-secret',
+        ownerRequest: `Use GITHUB_TOKEN=${secretValue} on "${privatePath}"`,
+        obligations: [
+          {
+            id: 'ob-secret',
+            description: `Run GITHUB_TOKEN=${secretValue} before syncing`,
+          },
+          {
+            id: 'ob-path',
+            description: `Open "${privatePath}"`,
+          },
+        ],
+      },
+      NOW,
+      interval,
+    ).state
+    const registry: ExecutionRegistryState = { ...EMPTY_EXECUTION_REGISTRY, sessionReviews: state }
+    const projection = projectExecutionStatus(registry, { workspaceId: OWN, now: NOW })
+    const workspace = await mkdtemp(join(tmpdir(), 'workflows-review-redact-'))
+    TEMP_DIRECTORIES.push(workspace)
+    const services: WorkflowApiServices = {
+      agents: { get: (id) => ({ session: { id } }) },
+      workingDirectory: { get: () => workspace },
+      journal: { read: async () => ({ records: [], next: undefined }) } as never,
+      healthFor: () =>
+        ({
+          snapshot: () => ({ listenerCount: 1, journalWritable: true, triggerCount: 0 }),
+          stateFor: () => 'healthy',
+        }) as never,
+      triggers: [],
+      executionStatusFor: () => projection,
+    }
+    const routes = createWorkflowRoutes(services)
+    const healthRoute = routes.find((entry) => entry.path === HEALTH_ROUTE)
+    const response = await healthRoute?.fetch(
+      new Request(`http://localhost${HEALTH_ROUTE}?session=session-secret`),
+    )
+    expect(response?.status).toBe(200)
+    const body = (await response?.json()) as { execution?: ExecutionProjection }
+    const obligations = body.execution?.sessionReviews?.sessions.items[0]?.obligations.items ?? []
+    const secretDescription =
+      obligations.find((obligation) => obligation.id === 'ob-secret')?.description ?? ''
+    const pathDescription =
+      obligations.find((obligation) => obligation.id === 'ob-path')?.description ?? ''
+    expect(secretDescription).not.toContain(secretValue)
+    expect(secretDescription).toMatch(/\[REDACTED/u)
+    expect(pathDescription).not.toContain('Alice Smith')
+    expect(pathDescription).not.toContain('Private\\client-a')
+    expect(pathDescription).toMatch(/\[private-path\]|notes\.txt/u)
+    const serialized = JSON.stringify(body)
+    expect(serialized).not.toContain(secretValue)
+    expect(serialized).not.toContain('Alice Smith')
+  })
+
+  it('recomputes next review after pause and resume and hides explicit null after stop and completion in projections and history', async () => {
+    const interval = 1_800_000
+    const start = 1_000_000
+    let state = observeSessionReview(
+      emptySessionReviewState(),
+      { workspaceId: OWN, sessionId: 'root-timer' },
+      start,
+      interval,
+    ).state
+    const dueAt = start + interval
+    state = advanceSessionReviewClocks(state, dueAt, interval)
+    const captured = captureSessionReview(state, 'root-timer', dueAt)
+    if (!captured.ok) throw new Error(captured.reason)
+    const validated = validateSessionReviewResult(
+      captured.capture,
+      {
+        reviewId: captured.capture.reviewId,
+        inputDigest: captured.capture.inputDigest,
+        summary: 'Reviewed timer',
+        coveredSessionIds: ['root-timer'],
+        obligations: [],
+        findings: [],
+        actions: [],
+        bottlenecks: [],
+      },
+      dueAt,
+    )
+    if (!validated.ok) throw new Error(validated.reason)
+    const record = {
+      reviewId: captured.capture.reviewId,
+      rootSessionId: 'root-timer',
+      workspaceId: OWN,
+      treeSessionIds: ['root-timer'],
+      triggerSessionIds: ['root-timer'],
+      cause: 'timer' as const,
+      status: 'validated' as const,
+      capturedAt: dueAt,
+      inputDigest: captured.capture.inputDigest,
+      attempts: 1,
+      retries: 0,
+      validatedAt: dueAt,
+      nextReviewAt: dueAt + interval,
+      coveredSessionIds: ['root-timer'],
+      coveredObligations: [],
+      uncoveredObligations: [],
+      missingObligations: [],
+      redFlagIds: [],
+      findingIds: [],
+      actionIds: [],
+      remedyOutcomes: [],
+      usage: {
+        timer: { runs: 1, inputTokens: 10, outputTokens: 5, unknown: false },
+        events: { runs: 0, inputTokens: 0, outputTokens: 0, unknown: false },
+        retries: 0,
+      },
+    }
+    state = applyValidatedSessionReview(state, captured.capture, validated.value, record, dueAt)
+    const paused = recordSessionReviewActivity(
+      state,
+      { workspaceId: OWN, sessionId: 'root-timer', waitingForOwner: true },
+      dueAt,
+      interval,
+    ).state
+    const resumeAt = dueAt + 3_600_000
+    const resumed = recordSessionReviewActivity(
+      paused,
+      { workspaceId: OWN, sessionId: 'root-timer', waitingForOwner: false },
+      resumeAt,
+      interval,
+    ).state
+    const projection = projectExecutionStatus(
+      { ...EMPTY_EXECUTION_REGISTRY, sessionReviews: resumed },
+      { workspaceId: OWN, now: resumeAt },
+    )
+    const view = projection.sessionReviews?.sessions.items.find(
+      (session) => session.sessionId === 'root-timer',
+    )
+    const expectedDue = resumeAt + interval
+    expect(view).toMatchObject({
+      status: 'active',
+      due: false,
+      activeMs: interval,
+      remainingActiveMs: interval,
+      nextReviewAt: expectedDue,
+      nextDueAt: expectedDue,
+    })
+    const workspace = await mkdtemp(join(tmpdir(), 'workflows-review-timer-'))
+    TEMP_DIRECTORIES.push(workspace)
+    const rows = await sessionRuns(workspace, 'root-timer', undefined, projection)
+    const activeStep = rows
+      .find((row) => row.source === 'execution')
+      ?.steps.find((step) => step.id === 'session-review:active')
+    expect(activeStep?.evidence).toContain(new Date(expectedDue).toISOString())
+    expect(activeStep?.evidence).not.toContain(new Date(dueAt + interval).toISOString())
+    for (const status of ['stopped', 'completed'] as const) {
+      const closed = closeSessionReview(resumed, 'root-timer', status, resumeAt + 1_000)
+      const closedProjection = projectExecutionStatus(
+        { ...EMPTY_EXECUTION_REGISTRY, sessionReviews: closed },
+        { workspaceId: OWN, now: resumeAt + 2_000 },
+      )
+      const closedView = closedProjection.sessionReviews?.sessions.items.find(
+        (session) => session.sessionId === 'root-timer',
+      )
+      expect(closedView).toMatchObject({ status, nextReviewAt: null, nextDueAt: null })
+      const closedRows = await sessionRuns(workspace, 'root-timer', undefined, closedProjection)
+      const closedStep = closedRows
+        .find((row) => row.source === 'execution')
+        ?.steps.find((step) => step.id === 'session-review:active')
+      expect(closedStep?.evidence).toContain('next due unknown')
+      expect(closedStep?.evidence).not.toContain(new Date(expectedDue).toISOString())
+    }
+
+    let dueState = observeSessionReview(
+      emptySessionReviewState(),
+      { workspaceId: OWN, sessionId: 'root-due' },
+      start,
+      interval,
+    ).state
+    dueState = advanceSessionReviewClocks(dueState, dueAt, interval)
+    const duePaused = recordSessionReviewActivity(
+      dueState,
+      { workspaceId: OWN, sessionId: 'root-due', waitingForOwner: true },
+      dueAt,
+      interval,
+    ).state
+    const dueResumed = recordSessionReviewActivity(
+      duePaused,
+      { workspaceId: OWN, sessionId: 'root-due', waitingForOwner: false },
+      resumeAt,
+      interval,
+    ).state
+    const dueView = projectExecutionStatus(
+      { ...EMPTY_EXECUTION_REGISTRY, sessionReviews: dueResumed },
+      { workspaceId: OWN, now: resumeAt },
+    ).sessionReviews?.sessions.items.find((session) => session.sessionId === 'root-due')
+    expect(dueView?.due).toBe(true)
+    expect(dueView?.nextDueAt).toBe(dueAt)
   })
 })

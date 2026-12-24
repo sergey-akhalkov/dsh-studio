@@ -198,9 +198,10 @@ bot, and the owner binds it with `/start`. The full security model, setup, limit
 [`packages/plugin-answer-page`](../packages/plugin-answer-page) ships two prompt contributions: one
 model-invoked skill from a pinned upstream release, with its vendored skill directory as the resource
 base so the skill's own `scripts/am.mjs` resolves, and one short always-on system-prompt section
-(`dsh-studio:answer-page`, order 140) that triggers a page for a diagram-shaped reply. The section is
-bounded by a 150 estimated-token budget; the registered text measures 592 bytes (148 estimated
-tokens), checked by the package budget test. `alwaysOn: false` keeps the skill and drops only the
+(`dsh-studio:answer-page`, order 140) that triggers a page for a diagram-shaped or explicitly requested
+reply, deferring automatic Explore exclusions to the Explore guidance. The section is bounded by a 150
+estimated-token budget; the registered text measures 599 bytes (149.75 estimated tokens), checked by
+the package budget test. `alwaysOn: false` keeps the skill and drops only the
 section. It ships no tool and no Client half. The upstream renderer, prompt, references, and licenses
 are vendored byte-identically under `assets/answer-me-with-html/` and pinned by
 `answer-page.lock.json`. Because the vendored prompt carries one upstream example Windows path,
@@ -312,8 +313,12 @@ before closing anything.
 
 **Quiet windows and the cap.** After four consecutive fully observed windows without recurrence the
 run closes the open `retro` issue with one `retro:one-off` comment. An interrupted run, a coverage
-gap, or an incomplete window does not count; an empty but complete window does. At most three new
-issues are created per window, including retries, and overflow or withheld candidates are reported
+gap, or an incomplete window does not count; an empty but complete window does. An open issue
+awaiting backlog release closeout does not count as quiet and is not closed: pending release is
+recognized from the configured completion label or a confirmed implementation merge recorded in
+backlog state, including an interrupted label update, and the exclusion ends once release closeout
+completes, so a released issue reopened by a recurrence closes after four new quiet windows. At most
+three new issues are created per window, including retries, and overflow or withheld candidates are reported
 only in the private run report; the configured `retro.cap` is frozen into the pending window at
 preflight and applies through its retries. The only public write scope is retro issues and their
 comments, labels, and open/closed state in the repository reported by
@@ -371,8 +376,10 @@ before activation plus guarded `prepare`, `publish`, and `status`; automated rel
 tracked `docs/release-notes/v<V>.md`, push only the validated release commit through the GitHub App
 after the complete local gate, and leave tags, Pages, GitHub Releases, and issue closeout to the
 existing CI workflow. Enabling it is an explicit owner act on one designated machine after #55 and
-the prerequisite backlog automation are verified; the plugin row stays disabled and installation
-creates no release task, and disabling the job is the kill switch for new initiation while
+the prerequisite backlog automation are verified; set `enabled: true` for the `release` entry in
+`.dsh/backlog.json` and run a `backlog_admin` bootstrap or sync to create or update its scheduled
+task. The plugin row stays disabled and installation creates no release task; disabling the job
+and running sync removes the owned task as the kill switch for new initiation while
 reconciliation of an already accepted release continues. Recovery, the two-hour escalation, and
 rollback are documented in [backlog-automation.md](backlog-automation.md) and
 [releasing.md](releasing.md).
@@ -478,14 +485,25 @@ attempts, retries, cancellations, rework, and attributed children count once; co
 ambiguous attempts, unlinked children, and work outside episodes remain explicit separate
 categories. Effectiveness uses `CostPerVerifiedResult` over comparable seven- to thirty-day
 cohorts with a completed episode and verified `done` checkpoint; zero verified results or
-incompatible bases stay unknown.
+incompatible bases stay unknown. Cohort efficiency and component coverage use the same start-time
+eligible episodes, so incomplete crossing work stays a separate window diagnostic. Confirmed charge
+populations and measured routes or attributed attempts must match in both directions before monetary
+effectiveness is complete; an extra unmatched charge leaves monetary effectiveness unknown beside
+native resource metrics. Overlapping general and route-detail charges that reference the same
+expenses count once; when references and totals cannot prove duplication or independence, monetary
+effectiveness stays unknown and no combined total is fabricated.
 
 Initial policy is one tested constant: 1 current observation, 3 independent direct observations
 within seven days, 10 per side for comparative claims, 20 per side for statistical claims, 80%
 coverage, at most 25% relative uncertainty, 7- to 30-day effectiveness horizons, a 30-minute
 investigation budget, one isolated experiment, up to three repetitions, and a five-minute
 combined experiment budget. Ranking uses current exposure and conservative daily saving within
-comparable populations, prefers controlled, comparable, historical, then demonstrably attainable
+comparable populations, counts actual current-window eligible firings (not matched sample size) for
+confirmed current exposure, and sums comparative per-episode cost differences over those current
+executions while keeping the median difference as the comparative metric. Comparability uses the
+actual measured population and basis rather than signal id, so different signals over one measured
+population and resource basis rank together while truly different populations remain incompatible. It prefers controlled,
+comparable, historical, then demonstrably attainable
 budget baselines, and requires preserved verified and overall completion, failures/cuts, active
 time p50/p90, verification, owner autonomy, and process effort. Scorecards establish association
 only; unavailable material guardrails block a verified optimization. Research sessions,
@@ -508,7 +526,11 @@ exact missing relationship or measurement, a specific blocked decision, checked 
 sources, bounded acceptance criteria, and explicitly unknown recoverable savings; missing
 tariffs or telemetry alone create no issue. Existing issues, pull requests, active changes,
 private records, and performance findings with a different fingerprint are reconciled before
-selection. The commercial disclosure check runs before the publisher sanitizer and rejects
+selection. Reconcile with the latest confirmed follow-up verdict for the identity before merged,
+archived, or implemented flags: improved suppresses action, pending keeps the existing issue
+unchanged, and missed-target or regressed findings stay eligible even after a merged implementing
+pull request. Measurement requests apply reconciliation eligibility after original ranking, preserve
+the next eligible request's actual rank, and return quiet when none is eligible. The commercial disclosure check runs before the publisher sanitizer and rejects
 private identifiers, machine paths, session material, secrets, hidden markers, tariffs, billing
 records, and reconstructible combinations; public bodies use disclosure-safe resource or relative
 values and never include a tariff table.
@@ -546,27 +568,32 @@ billing arrangements, or published findings. Privacy requires keeping the tariff
 commercial calculations out of prompts, tool responses, and public findings.
 ### Dependency updates
 
-The fifth job kind `dependency-update` ships **disabled** by default with skill
+The `dependency-update` job kind ships **disabled** by default with skill
 `backlog-dependency-update`, rrule `DTSTART:20260101T000000Z\nRRULE:FREQ=DAILY` (`00:00Z`, `03:00`
-Europe/Moscow), and cap `1`. Enabling it requires the `dependencies-updates` label
-(`labels.dependencies`), a readable inventory in the fetched target checkout, and the GitHub App
+Europe/Moscow), and cap `1`. Enabling it requires the `labels.dependencies` label (default
+`dependencies-updates`), a readable inventory in the fetched target checkout, and the GitHub App
 installation; a missing label stops before any write with the remedy
 `gh label create "dependencies-updates"`. The bootstrap creates one `Backlog: dependency-update`
-task and sync edits or removes only that task.
+task and sync edits or removes only that task. The periodic monitor also ticks at `00:00Z`; the
+existing checkout lock serializes a coincident run.
 
 Each run fetches `origin/main`, checks every row of `packages/plugin-dependencies/dependencies.yml`
 in the automation checkout through the shared read-only check, and selects only admissible
 updates: stable releases inside the declared range, commit rows whose release tag is a descendant
 of the pin, and fork rows whose upstream package is newer. Every inventory row has one Host-owned
 procedure: repository pin and owning-document edits (packages, `package.json`, `NOTICE`,
-`dsh.json`, `install.ps1`, `defaults.yml`, docs, and lockfiles), the asset update scripts
-`pnpm openspec:update` / `pnpm ponytail:update` / `pnpm answer-page:update`, the machine-effect
-commands (`openspec-cli` npm global install, `uv self update`, `nuphus-mcp` npm global install,
-Playwright pip and Chromium install), and the `huashu-design` and `codex-fork` repository
-procedures. The running DeepSeek Harness application, `hindsight-embed` installer, and
-documentation-only `rtk`, `python`, and `ffmpeg` rows are reported as owner actions and never
-guessed or run by the session. Every script or machine command runs as fixed argv, its result is
-recorded, and a failure stops the batch with the command and first error.
+`dsh.json`, `install.ps1`, `defaults.yml`, docs, and the lockfile only where that row manages it),
+the linked OpenSpec asset/CLI rows and `pnpm ponytail:update` / `pnpm answer-page:update` scripts,
+the machine-effect commands (`openspec-cli` npm global install and `pnpm` npm global install) only
+for a confirmed allowed target, and the `huashu-design` and `codex-fork` repository procedures. The
+OpenSpec updater stages and validates the complete generated asset set and lock before atomically
+replacing the live pair, preserves user and unrelated files, and keeps the previous set on any
+preparation failure. The running DeepSeek Harness application, the `hindsight-embed` installer, and
+documentation-only `uv`, `rtk`, `python`, `playwright`, and `ffmpeg` rows are reported as owner
+actions and never guessed or run by the session; `latest` never executes a command and a missing
+owner tool never blocks publication of independent routine rows. Every script or machine command
+runs as fixed argv, its result is recorded, and a failure stops the batch with the command and
+first error.
 
 Before any routine edit or machine command, the skill's research assessments bind the fetched SHA,
 row, current value, and target; each selected row records its source references and explicit
@@ -582,25 +609,36 @@ Publication runs the ordered gate in the automation checkout: `pnpm gen`, `pnpm 
 the edits uncommitted, records the failed command and first error, and opens nothing. After the
 gate passes the Host commits only dependency-owned paths, pushes the normal branch, and opens at
 most one app-authored pull request on `automation/dependencies/<YYYY-MM-DD>` (UTC report date) with
-the `automation` and `dependencies-updates` labels, base `main`, title
+the configured labels (defaults `automation` and `dependencies-updates`), base `main`, title
 `chore(deps): update plugin dependencies — <date>`, and body sections `## Updated`, `## Checks`,
 `## Machine actions`, `## Skipped`, and `## Risks`. The read-back verifies the app author, labels,
 branch, base, and body; a lost create response is reconciled through the publication journal
-without a duplicate. The shared setup version is never bumped and no release notes or
-`Fixes`/`Closes` lines are added.
+without a duplicate, and the verified commit is journaled before push so a failed push retries
+without a second commit. The shared setup version is never bumped and no release notes or
+issue-closing references such as `Fixes #N`/`Closes #N` are added; ordinary technical prose is
+allowed. A body carrying private local paths, credentials, or session data is refused before commit
+and publication, and public skipped reasons carry state only rather than local executable paths.
 
 The existing monitor recognizes `automation/dependencies/` as a third pull-request kind. It
 presents the head and merges only after the owner's `APPROVED` review on that presented head and
 green CI, using the app token; no receipt and no whole-spec `PASS` are required, a new head
-invalidates the approval, and app or foreign reviews are ignored. An owner remark updates the
-branch; a conflict is resolved by merging the base with a normal push and re-running checks, never
-with a force-push. A stall or two consecutive failed attempts escalates once. The owner board
+invalidates the approval, a refreshed head is rebound to intact saved evidence under the checkout
+lock before presentation or merge through a report write authorized by the monitor's live lease
+attempt and compare-and-set under that lease's state lock, recording its writer identity with
+post-write evidence proof, and app or foreign reviews are ignored. A remark requiring a change
+updates the branch while an answer-only question keeps the head, routed to the original issue
+session only when the pull request carries an issue binding and through the monitor's owner-reply
+confirmation for a standalone dependency pull request; a conflict is resolved by
+merging the base with a normal push and re-running checks, never with a force-push. A stall or two
+consecutive failed attempts escalates once. The owner board
 lists every open dependency pull request outside the change rows with its state and next owner
 action (`awaiting owner review`, `approved; merge pending`, or `checks failed; monitor waiting`).
-A merged dependency pull request is never a release candidate and never triggers a release pull
-request; the release planner keeps counting only `automation/impl/` merges. Run state, target SHA,
-selection, assessments, applied edits, gate results, machine and owner actions, and the pull-request
-number live in the automation checkout under `.dsh/backlog/dependency/`.
+A merged dependency pull request never by itself opens a managed release pull request; the shared
+release planner includes merged compatible dependency updates in the unreleased window as
+compatible maintenance classified as a patch together with implementation commits, and an enabled
+daily release job may prepare that patch from the shared plan. Run state, target SHA, selection,
+assessments, applied edits, gate results, machine and owner actions, and the pull-request number
+live in the automation checkout under `.dsh/backlog/dependency/`.
 
 Rollback is disabling `dependency-update` in `.dsh/backlog.json` and running `sync`; its owned task
 is removed while unrelated schedules and history remain, and an already open dependency pull
@@ -608,7 +646,32 @@ request stays open for the owner to close or merge. The shipped `dsh-studio-back
 `disabled`; enabling the job, creating the label, and installing a future release remain owner
 decisions.
 
-## Goal continuity
+## Goal Controller
+
+[`packages/plugin-goal-controller`](../packages/plugin-goal-controller) is the
+Host-only execution owner designed to replace the stock driver for accepted
+goals. Its setup row currently ships disabled, preserving the previous verified
+stack: stock `goal-round-driver` plus the legacy `goal-continuity` supervisor
+(`supervise: true`), with Workflows and its checkpoint gates mounted. The
+prepared target would run the legacy plugin in checkpoint-only mode
+(`supervise: false`), keeping `work_checkpoint` and its close gates for
+Workflows. Activation is forbidden until the feasibility prerequisites,
+including native `/goal` retry-time status and independent confirmation,
+resolution-observation, and assessment providers, have recorded evidence. See
+[docs/goal-controller.md](goal-controller.md) for the six states, ordered
+policy, structured blocker validation, verified completion, durable execution
+record, migration/rollback, and recorded feasibility limits.
+
+## Goal continuity (legacy standalone and rollback)
+
+The shipped setup keeps this package as the active goal supervisor and ships
+`@dsh-studio/plugin-goal-controller` disabled. When the Goal Controller is
+isolated in a probe or test composition, this package yields execution to it:
+continuation, Stop, assumption and block-review rules apply only to standalone
+legacy operation; under the controller, Stop persists until explicit owner
+resume, ordinary messages never resume it, and the Goal Controller validates
+model blocker and completion proposals without this supervisor. Production
+activation waits until the controller prerequisites pass.
 
 [`packages/plugin-goal-continuity`](../packages/plugin-goal-continuity) is the Host-only supervisor
 for a root-agent goal. It adopts a goal for an eligible substantial turn that has none, reconciles an
@@ -789,17 +852,32 @@ process: Desktop and a separately running web daemon each coordinate only the Se
 **Escalation.** A live root calls the `coordinator` tool with `action: "escalate"`, the question, and
 an optional disputed resource, then keeps working; the tool result names the coordinator Session and
 the topic and the outcome arrives later as a coordination notice. The plugin resolves the workspace
-from the caller's working directory and counts live parentless roots in that workspace and Host,
-excluding every manager Session. A lone root gets `no peers` and the plugin creates no manager and no
-topic. A subagent, or any caller whose root is not itself, is declined with a pointer to its root.
-Sessions in another workspace or another Host never count as peers, produce a notice, or share the
-lease table.
+from the caller's working directory and counts only other parentless root Sessions in that workspace
+and Host whose agent is `running` at selection time. The caller, current and retired coordinator
+managers, and subagents are excluded; pinning has no effect on eligibility. When no other root is
+running, escalation returns exactly `{"text":"no peers"}` before manager selection: it creates or
+resumes no coordinator, records no topic or claim, sends no notice, and wakes nobody. A subagent, or
+any caller whose root is not itself, is declined with a pointer to its root. Sessions in another
+workspace or another Host never count as peers, produce a notice, or share the lease table. The plugin
+records the asker and every selected peer exactly once as participants, and reports `escalated` and
+sends opening notices only after the coordinator accepts the question. Opening notices are transient:
+each is injected only into a selected peer still running in the workspace at dispatch; an idle peer
+or one that changed workspace is skipped without a pending notice or wake-up and remains a
+participant.
 
 **Lifecycle.** The first eligible escalation creates one ordinary, parentless root Session with
 `ctx.agents.create`, titled `Coordinator · <workspace> · #N`, pins it, and records it as the current
-manager. Later escalations reuse a live manager or resume it with `ctx.agents.resume`. A manager the
-user archived is excluded and a successor with the next number takes over. Manager selection is
-serialized per workspace, so two simultaneous first escalations settle on one coordinator.
+manager. Later escalations reuse a live manager or resume it with `ctx.agents.resume` only while its
+live agent remains in the topic's workspace and Host. A manager the user archived is excluded and a
+successor with the next number takes over. Manager selection is serialized per workspace, so two
+simultaneous first escalations settle on one coordinator. The plugin checks the coordinator's live
+workspace at reuse, at dispatch immediately before sending the question, and on recovery. If the
+manager has moved, it receives neither `inject` nor `followup` and no live board context: the plugin
+completes prior topics from their saved decisions first, closes overdue undecided prior topics as
+`timeout` and the rest as `unavailable`, retires the moved manager, and seeks an eligible successor in
+the original workspace. The new topic keeps its original ID, question, participants, and claim; an
+accepting successor receives that same open topic without a second question record, or the topic
+closes once as `unavailable` with no opening notices when no successor can be selected.
 
 A quiet point is zero open topics. When a manager reaches the quiet pressure, turn, or idle threshold,
 or when none of its coordinated roots is live (generation turnover), rotation waits for the board to
@@ -807,30 +885,46 @@ close its open topics; when the board already has none, it turns over immediatel
 threshold rotates immediately, including with topics open; the consecutive-failure threshold retires
 a manager whose failed turn has already settled its topics. The successor is a fresh pinned root with
 the next number that reads the durable board, including open topics, decisions, and lease holders;
-the predecessor's transcript is not copied. Retirement leaves
-the predecessor readable, does not archive it, and a retired manager can no longer publish an outcome.
+the predecessor's transcript is not copied. Retirement leaves the predecessor readable, does not
+archive it, and a retired manager can no longer publish an outcome. Every live board read by an agent
+or tool, including dynamic system context, handover, and `decide` results, requires the recipient to
+be the workspace's current manager with a live agent in that workspace on the same Host. A moved or
+retired manager loses live board data even if it returns to the workspace, while its earlier chat
+history stays intact and readable. An unauthorized `decide` call receives a generic refusal without
+topic or decision details and changes nothing; a decision already processed before a quiet rotation
+returns a neutral confirmation without board data.
 
 **Autonomous decisions.** The coordinator's scoped prompt carries the board on every model step and
 tells it to decide and publish without asking the user. Its scoped `tools.guard` denies
 `ask_user_question` for that agent only. The coordinator publishes with
 `action: "decide"`, the `topicId`, an optional `holder`, and a short `outcome`; the plugin records the
 decision, applies the lease outcome, closes the topic, and only then notifies the participating roots.
-A message the user types into the coordinator's own chat is an ordinary user message and an external
-constraint; the coordinator continues without requesting a reply. A late or repeated decision cannot
-replace a recorded outcome.
+Outcomes are injected into running participants; only an idle asker may be woken by `followup`. An
+outcome for any other idle participant stays durably pending without `deliveredAt` or a wake-up until
+that root is running again. The same role and activity rules apply to decisions, fallback outcomes,
+immediate delivery, periodic evaluation, agent adoption, Host recovery, and previously persisted
+topics. Notice IDs remain `coordinator-outcome:<topicId>:<sessionId>`; receipt checks search both the
+Session log and the accessible `inbox.nextStep` / `inbox.nextTurn` queues, so a notice already queued
+in an inbox has its missing delivery marker repaired without a second send. Rejected sends remain
+pending and retryable. A message the user types into the coordinator's own chat is an ordinary user
+message and an external constraint; the coordinator continues without requesting a reply. A late or
+repeated decision cannot replace a recorded outcome.
 
 **Authority.** Decisions are advisory except for the plugin's own lease table. A coordination decision
 never authorizes a destructive action: approval stays with the acting Session's ordinary approval
 path, and the outcome notice says so.
 
-**Fallback.** At 30 minutes unanswered, or as soon as the manager is unavailable (it cannot resume) or
-a coordinator turn fails, the plugin settles the topic itself without waiting for the user. A first
-escalation whose coordinator cannot be created still records the question and settles it unavailable,
-so the asker learns the outcome instead of losing it; a storage write error is not manager
-unavailability and fails the call instead. The
-current holder keeps the resource or the resource stays unassigned on a tie, write scope cannot
-expand, the reason is recorded once, and the affected roots receive the same notice the coordinator
-would have sent; a late answer is refused. An unanswered topic uses its original opening time, so a
+**Fallback.** At 30 minutes unanswered, or as soon as the manager is unavailable (it cannot resume or
+has left the workspace), a coordinator turn fails, or the coordinator rejects question delivery, the
+plugin settles the topic itself without waiting for the user. Rejection by either an idle
+coordinator's `followup` or a running coordinator's `inject` settles the recorded new topic once as
+`failure`, sends no opening notices, and returns unavailability with the topic ID and no coordinator
+ID. A first escalation whose coordinator cannot be created still records the question and settles it
+unavailable, so the asker learns the outcome instead of losing it; a storage write error is not
+manager unavailability and fails the call instead. The current holder keeps the resource or the
+resource stays unassigned on a tie, write scope cannot expand, the reason is recorded once, and the
+affected roots receive the same notice the coordinator would have sent subject to the role and
+activity rules above; a late answer is refused. An unanswered topic uses its original opening time, so a
 Host restart applies an already-due deadline. The board lives in a per-Host storage domain
 (`dsh_studio_coordinator_<profile>_<digest>`, a storage unit name stable across that Host's
 restarts) with manager, topic, message, decision, and claim records; a restart reconstructs it
@@ -1249,6 +1343,33 @@ both are evaluated by a pure function whose reasons are exactly `would-fire`, `e
 `disabled`, `not-ready` and `error`. `matched` means the trigger would have fired in shadow mode; it
 does not mean anything acted.
 
+The pre-step recorder also appends one bounded `agent/step-phases` record per measured step with
+paired timestamps on the journal clock. The Workflows overview renders the newest five measured
+steps as a read-only `Step preparation` section and `GET /api/workflows/phases?session=<id>` serves
+the same sanitized pairs without prompt text, merging compatible DSH session marks when the host
+supplies them: `step/phase` start/end marks are paired by `executionId` within one turn and step
+(already-paired `step/phases` records are accepted too), and only allow-listed timing fields are
+kept. Its plugin boundaries are: `queue-wait` waits
+behind earlier plugin-recorded events of the same session; `history-seeding` restores trigger
+identities; `history-verification` reads and authenticates run history; `shared-wait` and
+`shared-hold` span cross-process admission wait and hold; `intent` classifies or prepares an
+intent action in the background on its originating step without holding pre-step; `fingerprint`
+wraps root first-step implementation fingerprinting; the
+`listener:agent/pre-step:workflows:before` and `...:after` pairs cover Workflows' own listener
+work on each side of `next()` (legacy `listener:agent/pre-step:before|after` records stay
+readable); and `recorder` covers work inside the recorder from entry to return. DSH-owned phases
+accepted from a compatible host are `turn-start-to-first-step`, `tool-permission`, `tools-resolve`,
+`prompt-assembly`, `after-recorder`, and `request-to-first-chunk`; per-listener marks use
+`listener:<event>:<listenerId>:before|after`, with DSH event dispatch owning every other listener's
+chain. A missing or unpaired mark shows `Not measured`, while a measured zero stays a duration.
+Reading the surface writes nothing and starts no work. The isolated history bench
+`scripts/manual/bench-session-responsiveness.mjs` measures plugin-owned cold and warm verification
+and revision proofs at small and large fixtures. With a compatible DSH build, captured client/server
+samples are supplied per history size with `--dsh-measurements`; the bench checks per-size p95
+thresholds (100 ms per button, 1 s Open-to-ready, 5 s first step) so any exceeding group fails
+acceptance, keeps old or incompatible builds' DSH intervals explicitly unavailable, and reports
+request-to-first-chunk external model latency separately.
+
 The view projects existing records without copying them: checkpoints from
 `.dsh/work-checkpoints/<sha256(session) first 16 hex>/<turn>.json`, native review
 records from `.dsh/workflows/records/`, and portable `openspec/changes/*/reviews/<taskId>.json`
@@ -1265,7 +1386,7 @@ reason, and links only an evaluation that carries a run id.
 
 The read API is carrier-neutral and GET-only: `GET /api/workflows/events?session=<id>`,
 `GET /api/workflows/runs?session=<id>`, `GET /api/workflows/triggers?session=<id>`,
-`GET /api/workflows/health?session=<id>` and
+`GET /api/workflows/health?session=<id>`, `GET /api/workflows/phases?session=<id>` and
 `GET /api/workflows/evidence?session=<id>&path=<relative>` for redacted record links. Every trigger
 entry carries `counts: { matched, total }` for the requesting session (`0/0` when it never
 evaluated), and the `runs` route accepts `stats=1`, which skips paging and returns
@@ -1701,6 +1822,17 @@ package dependency on the workflows engine, and a profile without it registers n
 picker, panel and six skills keep working. The assets are read-only: editing the definition creates a
 workspace-local copy through the engine's editor and approval flow, the plugin asset stays unchanged,
 and the plugin never writes `.dsh/workflows/`.
+
+The packaged `openspec-propose`, `openspec-update-change`, and `openspec-apply-change` skills append
+the plugin-owned task-lane guidance from `assets/guidance/task-lanes.md`. Besides lane planning, the
+guidance requires every change plan to end with a final serial implementation-conformance task:
+compare the delivered tree with proposal goals, design decisions, and every delta-spec requirement
+and scenario; record concrete code and test/check evidence; and fix every discrepancy before closing.
+Spec-less changes (`skip_specs: true`) still need that final task. The rule lives outside
+`assets/openspec`, needs no project-local `openspec/config.yaml` entry, and remains in place across
+pinned OpenSpec asset refreshes. The contributed `change-intake` definition keeps its read-only
+seven steps, and its `spec` step prompt requires generated `tasks.md` to include the final serial
+conformance task, including for `skip_specs: true`.
 
 The bundle also registers the always-on `dsh-studio:change-delegation` section (order 130, bounded at
 400 estimated tokens) for OpenSpec change work only: research, proposals, designs, delta specs, and

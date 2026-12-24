@@ -136,8 +136,13 @@ A single `workflows start` for a definition with the review gate SHALL skip enum
 
 #### Scenario: Two concurrent starts select one unit
 
-- **WHEN** two permitted starts concurrently request the same review unit with the same current coverage
+- **WHEN** two permitted starts concurrently request the same review unit with the same current coverage and no current accepted PASS settles that unit, so a new round is required
 - **THEN** exactly one reviewer starts and both callers receive the winning run id, with the second call reporting the live covering run and starting no additional reviewer
+
+#### Scenario: Concurrent starts with a current accepted PASS
+
+- **WHEN** two permitted starts concurrently request a unit already settled on a current accepted PASS with current portable approvals
+- **THEN** both reuse that PASS, report the settled outcome with zero reviewer activations, and start no additional reviewer
 
 #### Scenario: Selection changes during preparation
 

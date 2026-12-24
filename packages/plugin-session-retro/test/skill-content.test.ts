@@ -199,6 +199,9 @@ describe('session-retro skill content', () => {
       'An empty successful window counts as quiet when the digest is complete.',
     )
     expect(prose).toContain('cannot close an issue and does not count as a quiet window')
+    expect(prose).toContain(
+      'awaiting backlog release closeout is not counted as quiet or closed automatically',
+    )
   })
 
   it('caps creates at the configured job limit and never above three', () => {

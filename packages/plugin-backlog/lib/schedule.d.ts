@@ -79,6 +79,13 @@ export declare function backlogTaskTitle(jobId: string): string;
 export declare function registryIdOf(root: string): string;
 /** The private prompt marker that binds a task to its registry, job, and checkout. */
 export declare function backlogTaskMarker(jobId: string, checkoutPath: string, registry: string): string;
+export interface BacklogTaskMarker {
+    readonly registry: string;
+    readonly job: string;
+    readonly checkout: string;
+}
+/** Parse the private backlog task marker from prompt or message text. */
+export declare function parseBacklogTaskMarker(text: string): BacklogTaskMarker | undefined;
 /**
  * The job prompt: the skill, its registry entry, its owner marker, and the shared
  * boundaries. The retro job also names the owner main checkout, because its

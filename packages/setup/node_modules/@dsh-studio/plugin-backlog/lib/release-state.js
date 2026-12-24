@@ -31,10 +31,381 @@ export const RELEASE_PHASES = [
     'failed',
 ];
 const SECRET_KEY = /token|authorization|private.?key|secret|password|credential/iu;
+const REDACTED = '[REDACTED]';
+const SENSITIVE_HEADER_SOURCE = '(?:(?:proxy[-_]?)?authorization|(?:[A-Za-z0-9]+[-_])*(?:token|secret|password|credential|api[-_]?key|private[-_]?key|cookie))';
+const SENSITIVE_HEADER_NAME = new RegExp(`^${SENSITIVE_HEADER_SOURCE}$`, 'iu');
 const MAX_STRING = 4000;
 const MAX_ARRAY = 100;
 const MAX_KEYS = 100;
+// A report name adds "-publish" or "-status" to the up-to-128-character run id.
+const REPORT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,135}$/u;
+/** The longest run id whose derived state, lock, and report names stay bounded. */
+export const RELEASE_RUN_ID_MAX_LENGTH = 128;
 const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+/**
+ * Validate a trimmed run id and the report name derived from it for one action.
+ * Returns the reason it is unusable, or undefined when both are valid.
+ */
+export function releaseRunIdProblem(runId, action) {
+    if (runId === '')
+        return 'the run id is empty';
+    if (runId.length > RELEASE_RUN_ID_MAX_LENGTH || !RUN_ID.test(runId)) {
+        return `the run id "${runId}" must be 1-${String(RELEASE_RUN_ID_MAX_LENGTH)} letters, digits, ".", "_", or "-" starting with a letter or digit`;
+    }
+    const suffix = action === 'prepare' ? '' : `-${action}`;
+    if (!REPORT_NAME.test(`${runId}${suffix}`)) {
+        return `the run id "${runId}" does not produce a usable ${action} report name`;
+    }
+    return undefined;
+}
+const JSON_ESCAPES = {
+    '"': '"',
+    '\\': '\\',
+    '/': '/',
+    b: '\b',
+    f: '\f',
+    n: '\n',
+    r: '\r',
+    t: '\t',
+};
+function decodeJsonEscapes(text) {
+    return text.replace(/\\(["\\/bfnrt])/gu, (_match, escaped) => JSON_ESCAPES[escaped] ?? escaped);
+}
+function addSecretCandidate(raw, add) {
+    const trimmed = raw.trim();
+    if (trimmed === '' || trimmed === REDACTED)
+        return;
+    add(trimmed);
+    const scheme = /^(?:bearer|basic|token)\s+(.+)$/isu.exec(trimmed);
+    if (scheme !== null) {
+        const credential = (scheme[1] ?? '').trim();
+        if (credential !== '' && credential !== REDACTED)
+            add(credential);
+    }
+}
+/** Read a quoted, bracketed, or bare header value and return the position after it. */
+function collectHeaderValue(text, start, add) {
+    let index = start;
+    while (index < text.length && /\s/u.test(text.charAt(index)))
+        index += 1;
+    const first = text.charAt(index);
+    if (first === '"' || first === "'") {
+        const quote = first;
+        let cursor = index + 1;
+        let value = '';
+        while (cursor < text.length) {
+            const char = text.charAt(cursor);
+            if (char === '\\' && cursor + 1 < text.length) {
+                value += text.charAt(cursor + 1);
+                cursor += 2;
+                continue;
+            }
+            if (char === quote) {
+                add(value);
+                return cursor + 1;
+            }
+            value += char;
+            cursor += 1;
+        }
+        return undefined;
+    }
+    if (first === '[') {
+        let depth = 0;
+        for (let cursor = index; cursor < text.length; cursor += 1) {
+            const char = text.charAt(cursor);
+            if (char === '[')
+                depth += 1;
+            else if (char === ']') {
+                depth -= 1;
+                if (depth === 0) {
+                    const inner = text.slice(index + 1, cursor);
+                    let matched = false;
+                    for (const match of inner.matchAll(/(["'])((?:\\.|(?!\1)[\s\S])*?)\1/gu)) {
+                        matched = true;
+                        add((match[2] ?? '').replace(/\\(.)/gu, '$1'));
+                    }
+                    if (!matched) {
+                        for (const part of inner.split(',')) {
+                            const item = part.trim();
+                            if (item !== '')
+                                add(item);
+                        }
+                    }
+                    return cursor + 1;
+                }
+            }
+        }
+        return undefined;
+    }
+    if (first === '{')
+        return undefined;
+    const match = /^(?:(?:bearer|basic|token)\s+)?[^\s,;'"`\\}[\]@]+/iu.exec(text.slice(index));
+    if (match === null)
+        return undefined;
+    add(match[0]);
+    return index + match[0].length;
+}
+function collectHeaderSecrets(text, add) {
+    const addValue = (raw) => {
+        addSecretCandidate(raw, add);
+    };
+    const keyValue = new RegExp(`(?<![A-Za-z0-9_-])["']?(${SENSITIVE_HEADER_SOURCE})["']?(?![A-Za-z0-9_-])\\s*[:=]\\s*`, 'giu');
+    for (const match of text.matchAll(keyValue)) {
+        collectHeaderValue(text, (match.index ?? 0) + match[0].length, addValue);
+    }
+    const pair = new RegExp(`(?<![A-Za-z0-9_-])["']?name["']?(?![A-Za-z0-9_-])\\s*[:=]\\s*["']?(${SENSITIVE_HEADER_SOURCE})(?![A-Za-z0-9_-])["']?\\s*[,;]\\s*["']?value["']?(?![A-Za-z0-9_-])\\s*[:=]\\s*`, 'giu');
+    for (const match of text.matchAll(pair)) {
+        collectHeaderValue(text, (match.index ?? 0) + match[0].length, addValue);
+    }
+    const valueKey = /(?<![A-Za-z0-9_-])["']?value["']?(?![A-Za-z0-9_-])\s*[:=]\s*/giu;
+    const nameAfterValue = new RegExp(`^\\s*[,;]?\\s*["']?name["']?(?![A-Za-z0-9_-])\\s*[:=]\\s*["']?${SENSITIVE_HEADER_SOURCE}(?![A-Za-z0-9_-])["']?`, 'iu');
+    for (const match of text.matchAll(valueKey)) {
+        const values = [];
+        const end = collectHeaderValue(text, (match.index ?? 0) + match[0].length, (raw) => {
+            values.push(raw);
+        });
+        if (end === undefined || values.length === 0)
+            continue;
+        if (!nameAfterValue.test(text.slice(end, end + 240)))
+            continue;
+        for (const value of values)
+            addValue(value);
+    }
+    const tuple = new RegExp(`["'](${SENSITIVE_HEADER_SOURCE})(?![A-Za-z0-9_-])["']\\s*,\\s*`, 'giu');
+    for (const match of text.matchAll(tuple)) {
+        const values = [];
+        const end = collectHeaderValue(text, (match.index ?? 0) + match[0].length, (raw) => {
+            values.push(raw);
+        });
+        if (end === undefined || values.length === 0)
+            continue;
+        // `"Authorization", "value": ...` is an object property pair, not a header tuple.
+        if (text.slice(end).trimStart().startsWith(':'))
+            continue;
+        for (const value of values)
+            addValue(value);
+    }
+}
+function balancedJsonSpans(text) {
+    const opens = [];
+    const spans = [];
+    let inString = false;
+    let escaped = false;
+    for (let index = 0; index < text.length; index += 1) {
+        const char = text.charAt(index);
+        if (inString) {
+            if (escaped)
+                escaped = false;
+            else if (char === '\\')
+                escaped = true;
+            else if (char === '"')
+                inString = false;
+            continue;
+        }
+        if (char === '"') {
+            inString = true;
+            continue;
+        }
+        if (char === '{' || char === '[') {
+            opens.push(index);
+            continue;
+        }
+        if (char !== '}' && char !== ']')
+            continue;
+        const open = opens.pop();
+        if (open === undefined)
+            continue;
+        const expected = text.charAt(open) === '{' ? '}' : ']';
+        if (char !== expected) {
+            opens.length = 0;
+            continue;
+        }
+        spans.push({ start: open, end: index + 1 });
+    }
+    return spans;
+}
+/** Serialized JSON diagnostics follow the same header rules as structured objects. */
+function collectSerializedSecrets(text, secrets) {
+    const collect = (candidate) => {
+        try {
+            collectStructuredSecrets(JSON.parse(candidate), secrets);
+            return true;
+        }
+        catch {
+            return false;
+        }
+    };
+    const trimmed = text.trim();
+    if (trimmed !== '' && collect(trimmed))
+        return;
+    const spans = balancedJsonSpans(text).sort((left, right) => right.end - right.start - (left.end - left.start));
+    const covered = [];
+    for (const span of spans) {
+        if (covered.some((range) => span.start >= range.start && span.end <= range.end))
+            continue;
+        if (collect(text.slice(span.start, span.end)))
+            covered.push(span);
+    }
+    // Quoted JSON strings can carry re-escaped objects inside diagnostic prose.
+    for (const match of text.matchAll(/"(?:\\.|[^"\\])*"/gu)) {
+        collect(match[0]);
+    }
+}
+function collectSecretsFromText(text, secrets) {
+    const add = (secret) => {
+        secrets.add(secret);
+    };
+    let variant = text;
+    for (let depth = 0; depth < 4; depth += 1) {
+        collectHeaderSecrets(variant, add);
+        collectSerializedSecrets(variant, secrets);
+        const decoded = decodeJsonEscapes(variant);
+        if (decoded === variant)
+            break;
+        variant = decoded;
+    }
+}
+function collectSensitiveEntrySecrets(entry, secrets) {
+    const add = (secret) => {
+        secrets.add(secret);
+    };
+    if (typeof entry === 'string') {
+        addSecretCandidate(entry, add);
+        collectSecretsFromText(entry, secrets);
+        return;
+    }
+    if (Array.isArray(entry)) {
+        for (const item of entry.slice(0, MAX_ARRAY)) {
+            if (typeof item === 'string')
+                addSecretCandidate(item, add);
+            else
+                collectStructuredSecrets(item, secrets, 1);
+        }
+        return;
+    }
+    collectStructuredSecrets(entry, secrets, 1);
+}
+/** Gather credentials from structured fields so echoes elsewhere in the record are scrubbed too. */
+function collectStructuredSecrets(value, secrets, depth = 0) {
+    if (typeof value === 'string') {
+        collectSecretsFromText(value, secrets);
+        return;
+    }
+    if (depth >= 4 || value === null || typeof value !== 'object')
+        return;
+    if (Array.isArray(value)) {
+        const items = value.slice(0, MAX_ARRAY);
+        if (items.length === 2 &&
+            typeof items[0] === 'string' &&
+            SENSITIVE_HEADER_NAME.test(items[0])) {
+            collectSensitiveEntrySecrets(items[1], secrets);
+            return;
+        }
+        for (const item of items)
+            collectStructuredSecrets(item, secrets, depth + 1);
+        return;
+    }
+    if (!isRecord(value))
+        return;
+    const headerPair = typeof value.name === 'string' && SENSITIVE_HEADER_NAME.test(value.name);
+    for (const [key, entry] of Object.entries(value).slice(0, MAX_KEYS)) {
+        if (headerPair && key === 'value') {
+            collectSensitiveEntrySecrets(entry, secrets);
+            continue;
+        }
+        if (SENSITIVE_HEADER_NAME.test(key) || SECRET_KEY.test(key)) {
+            collectSensitiveEntrySecrets(entry, secrets);
+            continue;
+        }
+        collectStructuredSecrets(entry, secrets, depth + 1);
+    }
+}
+function escapeRegExp(value) {
+    return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+}
+function applyReleaseRedaction(text, secrets) {
+    const replacements = new Set();
+    const addReplacement = (value) => {
+        if (value !== '' && value !== REDACTED)
+            replacements.add(value);
+    };
+    for (const secret of secrets) {
+        let encoded = secret;
+        for (let level = 0; level < 3; level += 1) {
+            addReplacement(encoded);
+            const next = JSON.stringify(encoded).slice(1, -1);
+            if (next === encoded)
+                break;
+            encoded = next;
+        }
+        if (secret.includes('/'))
+            addReplacement(secret.replace(/\//gu, '\\/'));
+    }
+    let result = text;
+    for (const replacement of [...replacements].sort((left, right) => right.length - left.length)) {
+        if (replacement.length < 4) {
+            const pattern = new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(replacement)}(?![A-Za-z0-9_])`, 'gu');
+            result = result.replace(pattern, REDACTED);
+        }
+        else {
+            result = result.split(replacement).join(REDACTED);
+        }
+    }
+    return result
+        .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/gu, '[REDACTED PRIVATE KEY]')
+        .replace(
+    // JSON header arrays (including escaped copies) carry the value after the
+    // opening bracket, so consume the whole array instead of stopping at `[`.
+    /\b(authorization|proxy-authorization)((?:\\*["']?\s*[:=]\s*\\*["']?)\s*)\\*\[[^[\]]*\\*\]/giu, '$1$2[REDACTED]')
+        .replace(/\b(authorization|proxy-authorization)(\\*["']?\s*[:=]\s*\\*["']?)\s*(?:(?:bearer|basic|token)\s+)?[^\s,;'"`\\}]+/giu, '$1$2[REDACTED]')
+        .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gu, 'Bearer [REDACTED]')
+        .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)/gu, '[REDACTED]')
+        .replace(/\b(access_token|installation_token|token|api[_-]?key|password|secret)(\\*["']?\s*[:=]\s*\\*["']?)[^\s,;'"`\\}]+/giu, '$1$2[REDACTED]')
+        .replace(/(https?:\/\/)[^/\s:@]+:[^@\s]+@/giu, '$1[REDACTED]@')
+        .replace(/\bx-access-token:[^@\s]+@/giu, 'x-access-token:[REDACTED]@');
+}
+function redactWithKnownSecrets(text, known) {
+    const secrets = new Set(known);
+    collectSecretsFromText(text, secrets);
+    return applyReleaseRedaction(text, secrets);
+}
+/** Remove authentication material from diagnostic strings before persisting them. */
+export function redactReleaseSecrets(text) {
+    return redactWithKnownSecrets(text, new Set());
+}
+function sanitizeState(state) {
+    const secrets = new Set();
+    collectStructuredSecrets(state, secrets);
+    const redact = (text) => redactWithKnownSecrets(text, secrets);
+    return {
+        ...state,
+        ...(state.lastErrorStage === undefined ? {} : { lastErrorStage: redact(state.lastErrorStage) }),
+        ...(state.lastError === undefined ? {} : { lastError: redact(state.lastError) }),
+        ...(state.workflowRun === undefined
+            ? {}
+            : {
+                workflowRun: {
+                    ...state.workflowRun,
+                    ...(state.workflowRun.url === undefined ? {} : { url: redact(state.workflowRun.url) }),
+                    ...(state.workflowRun.name === undefined
+                        ? {}
+                        : { name: redact(state.workflowRun.name) }),
+                },
+            }),
+        ...(state.escalation === undefined
+            ? {}
+            : {
+                escalation: {
+                    ...state.escalation,
+                    marker: redact(state.escalation.marker),
+                    ...(state.escalation.url === undefined ? {} : { url: redact(state.escalation.url) }),
+                    ...(state.escalation.lastSubstantive === undefined
+                        ? {}
+                        : { lastSubstantive: redact(state.escalation.lastSubstantive) }),
+                },
+            }),
+    };
+}
 function fail(message) {
     throw new Error(`backlog release state: ${message}`);
 }
@@ -51,7 +422,7 @@ export function releaseReportsDirectory(root) {
     return join(root, ...RELEASE_REPORTS_DIR.split('/'));
 }
 export function releaseReportFile(root, runId) {
-    if (!RUN_ID.test(runId))
+    if (!REPORT_NAME.test(runId))
         fail(`"${runId}" is not a usable report name`);
     return join(releaseReportsDirectory(root), `${runId}.json`);
 }
@@ -74,6 +445,8 @@ function validateState(raw, file) {
     const repository = typeof raw.repository === 'string' ? raw.repository : '';
     const occurrence = nonEmptyString(raw.occurrence, 'occurrence');
     const runId = nonEmptyString(raw.runId, 'runId');
+    if (!RUN_ID.test(runId))
+        fail(`the state "${file}" carries an unusable runId`);
     const head = typeof raw.head === 'string' && /^[0-9a-f]{40}$/u.test(raw.head) ? raw.head : '';
     if (head === '')
         fail(`the state "${file}" carries no valid head commit`);
@@ -137,6 +510,9 @@ function validateState(raw, file) {
                         raw.workflowRun.conclusion === null
                         ? { conclusion: raw.workflowRun.conclusion }
                         : {}),
+                    ...(typeof raw.workflowRun.createdAt === 'string'
+                        ? { createdAt: raw.workflowRun.createdAt }
+                        : {}),
                 },
             }
             : {}),
@@ -199,27 +575,39 @@ export async function updateReleaseState(root, mutator) {
         const next = await mutator(current);
         if (next === undefined)
             return current;
-        validateState(next, file);
-        await writeJsonFile(file, next);
-        return next;
+        const clean = sanitizeState(next);
+        validateState(clean, file);
+        await writeJsonFile(file, clean);
+        return clean;
     });
 }
-function bounded(value, depth = 0) {
+function bounded(value, secrets, depth = 0) {
     if (value === null || typeof value === 'boolean' || typeof value === 'number')
         return value;
     if (typeof value === 'string')
-        return value.slice(0, MAX_STRING);
+        return redactWithKnownSecrets(value, secrets).slice(0, MAX_STRING);
     if (depth >= 4)
         return undefined;
     if (Array.isArray(value)) {
-        return value.slice(0, MAX_ARRAY).map((entry) => bounded(entry, depth + 1));
+        const items = value.slice(0, MAX_ARRAY);
+        if (items.length === 2 &&
+            typeof items[0] === 'string' &&
+            SENSITIVE_HEADER_NAME.test(items[0])) {
+            return [redactWithKnownSecrets(items[0], secrets), REDACTED];
+        }
+        return items.map((entry) => bounded(entry, secrets, depth + 1));
     }
     if (isRecord(value)) {
+        const headerPair = typeof value.name === 'string' && SENSITIVE_HEADER_NAME.test(value.name);
         const result = {};
         for (const [key, entry] of Object.entries(value).slice(0, MAX_KEYS)) {
             if (SECRET_KEY.test(key))
                 continue;
-            const clean = bounded(entry, depth + 1);
+            if (headerPair && key === 'value') {
+                result[key] = REDACTED;
+                continue;
+            }
+            const clean = bounded(entry, secrets, depth + 1);
             if (clean !== undefined)
                 result[key] = clean;
         }
@@ -229,7 +617,9 @@ function bounded(value, depth = 0) {
 }
 /** Write one bounded, sanitized report atomically under the reports directory. */
 export async function writeReleaseReport(root, runId, report) {
-    const clean = bounded(report);
+    const secrets = new Set();
+    collectStructuredSecrets(report, secrets);
+    const clean = bounded(report, secrets);
     await writeJsonFile(releaseReportFile(root, runId), isRecord(clean) ? clean : {});
 }
 /** A fresh state for one planned release occurrence. */

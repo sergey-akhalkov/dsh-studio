@@ -173,6 +173,8 @@ export interface TokenomicsWindowRecord {
     readonly state: 'claimed' | 'pending' | 'published' | 'quiet' | 'withheld';
     readonly outcome?: 'published' | 'quiet' | 'withheld' | 'pending';
     readonly report?: string;
+    /** Private follow-up verdicts produced while investigating this occurrence. */
+    readonly followUps?: readonly TokenomicsFollowUpRecord[];
     readonly owner?: {
         readonly runId: string;
         readonly attempt: string;
@@ -254,4 +256,13 @@ export interface TokenomicsFollowUp {
     readonly stopRecurrence: boolean;
     readonly autoClose: false;
     readonly ownerApproval: false;
+}
+/** A private follow-up verdict associated with one canonical finding or issue. */
+export interface TokenomicsFollowUpRecord {
+    readonly candidateId?: string;
+    readonly type?: FindingType;
+    readonly component: string;
+    readonly mechanism: string;
+    readonly issue?: number;
+    readonly followUp: TokenomicsFollowUp;
 }

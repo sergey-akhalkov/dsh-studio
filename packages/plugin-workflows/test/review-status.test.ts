@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   type Definition,
   loadShippedDefinitions,
@@ -43,6 +43,7 @@ import {
   sectionVerdicts,
   settled,
   settledFromRecords,
+  settledReviewsForChange,
   summaries,
   uncoveredDueReviews,
 } from '../src/host/review-status.ts'
@@ -63,8 +64,33 @@ import { resolveTaskSection, reviewOwnedPaths, sectionRecordId } from '../src/ho
 
 const TEMP_DIRECTORIES: string[] = []
 const CHANGE = 'show-review-status'
+const fsFaults = vi.hoisted(() => ({
+  readdir: undefined as string | undefined,
+  readdirFor: undefined as ((path: string) => boolean) | undefined,
+}))
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  return {
+    ...actual,
+    readdir: (async (...args: Parameters<typeof actual.readdir>) => {
+      const target = String(args[0]).replaceAll('\\', '/')
+      if (
+        fsFaults.readdir !== undefined &&
+        (fsFaults.readdirFor === undefined || fsFaults.readdirFor(target))
+      ) {
+        throw Object.assign(new Error('simulated review record read failure'), {
+          code: fsFaults.readdir,
+        })
+      }
+      return actual.readdir(...args)
+    }) as typeof actual.readdir,
+  }
+})
 
 afterEach(async () => {
+  fsFaults.readdir = undefined
+  fsFaults.readdirFor = undefined
   await Promise.all(
     TEMP_DIRECTORIES.splice(0).map(async (directory) => {
       await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
@@ -525,6 +551,7 @@ describe('assignment-aware review status', () => {
         scope: 'whole',
         verdict: 'PASS',
         findings: [],
+        conformance: [],
         workspace,
         reviewedWorktree: workspace,
         reviewedRevision: integrationDigest,
@@ -994,6 +1021,49 @@ describe('review summaries', () => {
     expect(summary?.tasks).toMatchObject({ checked: 2, passed: 2, missing: [] })
   })
 
+  it('withholds a portable approval while rollback is pending or the journal is unreadable', async () => {
+    const workspace = await tempWorkspace()
+    await currentChange(workspace, '- [x] 1.1 Only task\n')
+    await writeApproval(workspace, 'Only task')
+    expect((await reviewSummary(workspace, CHANGE))?.tasks).toMatchObject({
+      checked: 1,
+      passed: 1,
+      missing: [],
+    })
+    const journal = join(workspace, '.dsh/workflows/pending-publications.json')
+    await mkdir(join(journal, '..'), { recursive: true })
+    await writeFile(
+      journal,
+      JSON.stringify({
+        v: 1,
+        publications: [
+          {
+            change: CHANGE,
+            runId: 'run-1',
+            paths: [{ path: `openspec/changes/${CHANGE}/reviews/${taskId('Only task')}.json` }],
+          },
+        ],
+      }),
+      'utf8',
+    )
+    expect((await reviewSummary(workspace, CHANGE))?.tasks).toMatchObject({
+      checked: 1,
+      passed: 0,
+      missing: ['1.1'],
+    })
+    await writeFile(journal, '{broken', 'utf8')
+    expect((await reviewSummary(workspace, CHANGE))?.tasks).toMatchObject({
+      checked: 1,
+      passed: 0,
+      missing: ['1.1'],
+    })
+    await rm(journal)
+    expect((await reviewSummary(workspace, CHANGE))?.tasks).toMatchObject({
+      checked: 1,
+      passed: 1,
+      missing: [],
+    })
+  })
   it('marks a PASS outdated after the artifacts changed', async () => {
     const workspace = await tempWorkspace()
     const digest = await currentChange(workspace)
@@ -1075,7 +1145,7 @@ describe('review summaries', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('a'.repeat(64), { scopeDigest: 'b'.repeat(64) }),
+      integrationValue(workspace, 'a'.repeat(64), { scopeDigest: 'b'.repeat(64) }),
     )
     const archivedName = `2026-11-18-${CHANGE}`
     await mkdir(join(workspace, 'openspec', 'changes', 'archive'), { recursive: true })
@@ -1269,6 +1339,7 @@ function shippedIntegrationEvidence(): RecordEvidence {
 const INTEGRATION_RECORD = `.dsh/workflows/records/integration-review/${CHANGE}/integration.json`
 
 function integrationValue(
+  workspace: string,
   digest: string,
   overrides: Record<string, unknown> = {},
 ): Record<string, unknown> {
@@ -1279,7 +1350,9 @@ function integrationValue(
     scope: 'whole',
     verdict: 'PASS',
     digest,
+    workspace,
     findings: [],
+    conformance: [],
     reviewer: 'codex',
     target: { provider: 'codex-subagent', model: 'gpt-5.1-codex' },
     time: '2026-11-18T21:00:00.000Z',
@@ -1347,7 +1420,7 @@ describe('integration review summary', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('a'.repeat(64), { scopeDigest }),
+      integrationValue(workspace, 'a'.repeat(64), { scopeDigest }),
     )
     const summary = await reviewSummary(workspace, CHANGE, undefined, {
       integration: shippedIntegrationEvidence(),
@@ -1364,6 +1437,25 @@ describe('integration review summary', () => {
     expect(summary?.tasks).toMatchObject({ checked: 1, passed: 0, missing: ['1.1'] })
   })
 
+  it('reports an integration PASS bound to another or unresolvable workspace as not current', async () => {
+    const workspace = await tempWorkspace()
+    const other = await tempWorkspace()
+    const specDigest = await completePlan(workspace)
+    gitRepo(workspace)
+    const scopeDigest = await scopedDigestOf(workspace, specDigest)
+    for (const recorded of [other, '', 'relative-workspace', join(other, 'missing-workspace')]) {
+      await writeJson(
+        workspace,
+        INTEGRATION_RECORD,
+        integrationValue(recorded, 'a'.repeat(64), { scopeDigest }),
+      )
+      const summary = await reviewSummary(workspace, CHANGE, undefined, {
+        integration: shippedIntegrationEvidence(),
+      })
+      expect(summary?.integration).toMatchObject({ verdict: 'PASS', current: false })
+    }
+  })
+
   it('reports a current legacy full-tree integration PASS', async () => {
     const workspace = await tempWorkspace()
     const specDigest = await completePlan(workspace)
@@ -1371,7 +1463,7 @@ describe('integration review summary', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue(await treeDigestOf(workspace, specDigest)),
+      integrationValue(workspace, await treeDigestOf(workspace, specDigest)),
     )
     const summary = await reviewSummary(workspace, CHANGE, undefined, {
       integration: shippedIntegrationEvidence(),
@@ -1390,7 +1482,7 @@ describe('integration review summary', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('f'.repeat(64), { scopeDigest, reviewedHead: reviewed }),
+      integrationValue(workspace, 'f'.repeat(64), { scopeDigest, reviewedHead: reviewed }),
     )
     git('checkout', '-b', 'work')
     git('branch', 'base')
@@ -1439,7 +1531,7 @@ describe('integration review summary', () => {
     expect(dirty?.integration).toMatchObject({ verdict: 'PASS', current: false })
     expect(
       await verifyIntegrationCoverage({ workspace, change: CHANGE, runGit: defaultGit }),
-    ).toMatchObject({ ok: true, cleanTransition: true })
+    ).toMatchObject({ ok: false, cleanTransition: false })
     git('add', '-A')
     git('commit', '-m', 'self implementation edit')
     const edited = await reviewSummary(workspace, CHANGE, undefined, {
@@ -1470,7 +1562,7 @@ describe('integration review summary', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('a'.repeat(64), { scopeDigest, reviewedHead: branchHead }),
+      integrationValue(workspace, 'a'.repeat(64), { scopeDigest, reviewedHead: branchHead }),
     )
     const mergePath = `.dsh/workflows/records/integration-review/${CHANGE}/merge.json`
     const conflictAt = { baseHead, branchHead }
@@ -1491,7 +1583,7 @@ describe('integration review summary', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('a'.repeat(64), {
+      integrationValue(workspace, 'a'.repeat(64), {
         scopeDigest,
         reviewedHead: branchHead,
         resolutionRevision: { head: branchHead, conflictAt },
@@ -1508,7 +1600,7 @@ describe('integration review summary', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('a'.repeat(64), {
+      integrationValue(workspace, 'a'.repeat(64), {
         scopeDigest: resolvedScopeDigest,
         reviewedHead: resolutionHead,
         resolutionRevision: { head: resolutionHead, conflictAt },
@@ -1550,7 +1642,12 @@ describe('integration review summary', () => {
       await writeJson(
         workspace,
         INTEGRATION_RECORD,
-        integrationValue('a'.repeat(64), { ...digestField, reviewedHead, verdict, ...extra }),
+        integrationValue(workspace, 'a'.repeat(64), {
+          ...digestField,
+          reviewedHead,
+          verdict,
+          ...extra,
+        }),
       )
       const before = await reviewSummary(workspace, CHANGE, undefined, {
         integration: shippedIntegrationEvidence(),
@@ -1575,7 +1672,7 @@ describe('integration review summary', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('a'.repeat(64), { scopeDigest }),
+      integrationValue(workspace, 'a'.repeat(64), { scopeDigest }),
     )
     await writeJson(workspace, 'openspec/review-approval.json', {
       version: 1,
@@ -1596,7 +1693,7 @@ describe('integration review summary', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('b'.repeat(64), {
+      integrationValue(workspace, 'b'.repeat(64), {
         scopeDigest,
         verdict: 'FINDINGS',
         findings: [{ severity: 'P1', title: 'A gap', evidence: 'x', fix: 'y' }],
@@ -1613,7 +1710,7 @@ describe('integration review summary', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('c'.repeat(64), {
+      integrationValue(workspace, 'c'.repeat(64), {
         scopeDigest,
         verdict: 'ERROR',
         error: 'provider did not start',
@@ -1632,7 +1729,7 @@ describe('integration review summary', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('d'.repeat(64), {
+      integrationValue(workspace, 'd'.repeat(64), {
         scopeDigest: 'e'.repeat(64),
       }),
     )
@@ -1689,7 +1786,11 @@ describe('integration review summary', () => {
       { reviewer: '' },
       { reviewer: null },
     ]) {
-      await writeJson(workspace, INTEGRATION_RECORD, integrationValue('a'.repeat(64), override))
+      await writeJson(
+        workspace,
+        INTEGRATION_RECORD,
+        integrationValue(workspace, 'a'.repeat(64), override),
+      )
       const summary = await reviewSummary(workspace, CHANGE, undefined, {
         integration: shippedIntegrationEvidence(),
       })
@@ -1707,7 +1808,9 @@ describe('integration review summary', () => {
       workspace,
       INTEGRATION_RECORD,
       JSON.stringify(
-        integrationValue('a'.repeat(64), { padding: 'x'.repeat(MAX_REVIEW_RECORD_BYTES) }),
+        integrationValue(workspace, 'a'.repeat(64), {
+          padding: 'x'.repeat(MAX_REVIEW_RECORD_BYTES),
+        }),
       ),
     )
     const summary = await reviewSummary(workspace, CHANGE, undefined, {
@@ -1791,7 +1894,7 @@ describe('integration review summary committed inputs', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('a'.repeat(64), { scopeDigest, reviewedHead }),
+      integrationValue(workspace, 'a'.repeat(64), { scopeDigest, reviewedHead }),
     )
     const summary = await reviewSummary(workspace, CHANGE, undefined, {
       integration: shippedIntegrationEvidence(),
@@ -1808,7 +1911,7 @@ describe('integration review summary committed inputs', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('a'.repeat(64), { scopeDigest, reviewedHead }),
+      integrationValue(workspace, 'a'.repeat(64), { scopeDigest, reviewedHead }),
     )
     await commitEngine(workspace, 'export const engine = 2\n')
     await writeArtifact(workspace, 'src/engine.ts', 'export const engine = 1\n')
@@ -1832,7 +1935,7 @@ describe('integration review summary committed inputs', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('a'.repeat(64), { scopeDigest, reviewedHead: sideHead }),
+      integrationValue(workspace, 'a'.repeat(64), { scopeDigest, reviewedHead: sideHead }),
     )
     const summary = await reviewSummary(workspace, CHANGE, undefined, {
       integration: shippedIntegrationEvidence(),
@@ -1848,7 +1951,7 @@ describe('integration review summary committed inputs', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('a'.repeat(64), { scopeDigest, reviewedHead: 'not-a-commit' }),
+      integrationValue(workspace, 'a'.repeat(64), { scopeDigest, reviewedHead: 'not-a-commit' }),
     )
     const summary = await reviewSummary(workspace, CHANGE, undefined, {
       integration: shippedIntegrationEvidence(),
@@ -1864,7 +1967,7 @@ describe('integration review summary committed inputs', () => {
     await writeJson(
       workspace,
       INTEGRATION_RECORD,
-      integrationValue('a'.repeat(64), { scopeDigest }),
+      integrationValue(workspace, 'a'.repeat(64), { scopeDigest }),
     )
     const before = await reviewSummary(workspace, CHANGE, undefined, {
       integration: shippedIntegrationEvidence(),
@@ -2343,6 +2446,137 @@ describe('durable settled reviews', () => {
     expect(entries.some((entry) => entry.verdict === 'FINDINGS')).toBe(true)
   }, 60_000)
 
+  it('reads a change’s current task settlement beyond the history cap and fails on corruption', async () => {
+    const workspace = await tempWorkspace()
+    const taskId = 'e7ad7f91daa6b9d2'
+    await writeJson(workspace, `.dsh/workflows/records/task-review/auth/tasks/${taskId}.json`, {
+      definition: 'task-review',
+      rule: 'task-review',
+      change: 'auth',
+      phase: 'task',
+      scope: 'task',
+      taskId,
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P0',
+          class: 'stale-input',
+          title: 'A finding',
+          evidence: 'evidence',
+          fix: 'fix',
+        },
+      ],
+      digest: 'a'.repeat(64),
+      session: 'session-1',
+      runId: 'run-auth-00000001',
+      target: { provider: 'codex-subagent' },
+      settledAt: '2025-11-01T20:00:00.000Z',
+      time: '2025-11-01T19:50:00.000Z',
+    })
+    for (let index = 0; index < MAX_RETAINED_REVIEWS + 5; index += 1) {
+      await writeJson(
+        workspace,
+        `.dsh/workflows/records/spec-review/other-${String(index)}/spec.json`,
+        {
+          definition: 'spec-review',
+          rule: 'spec-review',
+          change: `other-${String(index)}`,
+          phase: 'spec',
+          scope: 'whole',
+          verdict: 'PASS',
+          findings: [],
+          digest: 'd'.repeat(64),
+          session: 'session-1',
+          runId: runIdFor(index),
+          settledAt: new Date(1_762_600_000_000 + index * 1_000).toISOString(),
+          time: new Date(1_762_500_000_000 + index * 1_000).toISOString(),
+        },
+      )
+    }
+    const current = await settledReviewsForChange(workspace, 'auth', shipped)
+    expect(current.ok).toBe(true)
+    if (!current.ok) return
+    expect(current.entries).toHaveLength(1)
+    expect(current.entries[0]).toMatchObject({ change: 'auth', unit: 'tasks', verdict: 'FINDINGS' })
+    await writeArtifact(
+      workspace,
+      `.dsh/workflows/records/task-review/auth/tasks/${taskId}.json`,
+      '{ broken',
+    )
+    expect(await settledReviewsForChange(workspace, 'auth', shipped)).toMatchObject({ ok: false })
+  }, 60_000)
+
+  it('fails closed when a change record cannot be read or violates the local record contract', async () => {
+    const workspace = await tempWorkspace()
+    const taskId = 'e7ad7f91daa6b9d2'
+    const recordPath = `.dsh/workflows/records/task-review/auth/tasks/${taskId}.json`
+    const base: Record<string, unknown> = {
+      definition: 'task-review',
+      rule: 'task-review',
+      change: 'auth',
+      phase: 'task',
+      scope: 'task',
+      taskId,
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P0',
+          class: 'stale-input',
+          title: 'A finding',
+          evidence: 'evidence',
+          fix: 'fix',
+        },
+      ],
+      digest: 'a'.repeat(64),
+      session: 'session-1',
+      runId: 'run-auth-00000002',
+      target: { provider: 'codex-subagent' },
+      time: '2025-11-01T19:50:00.000Z',
+    }
+    await writeJson(workspace, recordPath, base)
+    const valid = await settledReviewsForChange(workspace, 'auth', shipped)
+    expect(valid.ok).toBe(true)
+    if (valid.ok) expect(valid.entries).toMatchObject([{ verdict: 'FINDINGS', unit: 'tasks' }])
+
+    fsFaults.readdir = 'EIO'
+    fsFaults.readdirFor = (path) => path.includes('/task-review/auth/tasks')
+    try {
+      expect(await settledReviewsForChange(workspace, 'auth', shipped)).toMatchObject({
+        ok: false,
+        reason: expect.stringContaining('EIO'),
+      })
+    } finally {
+      fsFaults.readdir = undefined
+      fsFaults.readdirFor = undefined
+    }
+
+    const withoutScope = { ...base }
+    delete withoutScope.scope
+    await writeJson(workspace, recordPath, withoutScope)
+    expect(await settledReviewsForChange(workspace, 'auth', shipped)).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('scope'),
+    })
+
+    await writeJson(workspace, recordPath, { ...base, change: 'other' })
+    expect(await settledReviewsForChange(workspace, 'auth', shipped)).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('another change'),
+    })
+
+    await writeJson(workspace, recordPath, { ...base, scope: 'whole' })
+    expect(await settledReviewsForChange(workspace, 'auth', shipped)).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('task-scoped'),
+    })
+
+    await writeJson(workspace, recordPath, { ...base, target: undefined })
+    expect(await settledReviewsForChange(workspace, 'auth', shipped)).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('target'),
+    })
+  })
+
   it('skips a record without a change name and never carries a prompt', async () => {
     const workspace = await tempWorkspace()
     await writeJson(workspace, '.dsh/workflows/records/spec-review/missing-name/spec.json', {
@@ -2359,6 +2593,47 @@ describe('durable settled reviews', () => {
     })
     const entries = await settledFromRecords(workspace, shipped)
     expect(entries).toEqual([])
+  })
+
+  it('marks only canonical policy refusal records with the validated refusal indication', async () => {
+    const workspace = await tempWorkspace()
+    const base = {
+      definition: 'spec-review',
+      rule: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      verdict: 'ERROR',
+      findings: [],
+      failureClass: 'permission',
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      digest: 'f'.repeat(64),
+    }
+    await writeJson(workspace, '.dsh/workflows/records/spec-review/auth/spec.json', {
+      ...base,
+      error:
+        'CYBER_POLICY: the provider refused this review under its cybersecurity policy (Subagent failure (code: CYBER_POLICY)); no approval was produced',
+      runId: 'run-policy-00000001',
+      time: '2026-11-18T20:56:00.000Z',
+    })
+    const entries = await settledFromRecords(workspace, shipped)
+    expect(entries).toHaveLength(1)
+    expect(entries[0]).toMatchObject({
+      verdict: 'ERROR',
+      failureClass: 'permission',
+      policyRefusal: true,
+    })
+    // Free-form text mentioning the provider policy is not a validated refusal.
+    await writeJson(workspace, '.dsh/workflows/records/spec-review/auth/spec.json', {
+      ...base,
+      error: 'the provider mentioned CYBER_POLICY in an ordinary failure',
+      runId: 'run-policy-00000002',
+      time: '2026-11-18T20:57:00.000Z',
+    })
+    const ordinary = await settledFromRecords(workspace, shipped)
+    expect(ordinary).toHaveLength(1)
+    expect(ordinary[0]?.policyRefusal).toBeUndefined()
   })
 
   it('merges the host tail with durable rows once per run id, newest settlement first', () => {

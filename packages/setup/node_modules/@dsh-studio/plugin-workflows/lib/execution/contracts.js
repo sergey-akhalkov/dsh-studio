@@ -9,6 +9,82 @@ export const CONTINUOUS_EXECUTION_DEFAULTS = {
     assessmentIntervalSeconds: 900,
 };
 export const ASSESSMENT_INTERVAL_LIMITS = { min: 1, max: 900 };
+export const HOST_EXECUTION_QUALIFICATION = Object.freeze({
+    unattendedExecution: false,
+    reasons: Object.freeze([
+        'no running DSH Host process was launched or observed: the pinned SubagentRuntime cannot be imported in this workspace and the official agent-loop testkit is absent',
+        'real SubagentRuntime activation, cwd, successor lifecycle and authorized lead return remain unverified',
+        'unconfined shell, run_code and delegated write channels cannot claim pre-write enforcement',
+    ]),
+});
+export const SESSION_REVIEW_DEFAULTS = {
+    enabled: true,
+    activeIntervalMinutes: 30,
+};
+/** Positive integer minutes; one day keeps the boundary explicit and bounded. */
+export const SESSION_REVIEW_INTERVAL_LIMITS = { min: 1, max: 1440 };
+/** Validate and resolve the sessionReview config block; fail loud on bad values. */
+export function resolveSessionReviewConfig(value) {
+    if (value === undefined) {
+        return { ok: true, config: { ...SESSION_REVIEW_DEFAULTS } };
+    }
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+        return {
+            ok: false,
+            issue: {
+                field: 'sessionReview',
+                message: 'workflows sessionReview must be an object',
+            },
+        };
+    }
+    const record = value;
+    for (const key of Object.keys(record)) {
+        if (key !== 'enabled' && key !== 'activeIntervalMinutes') {
+            return {
+                ok: false,
+                issue: {
+                    field: `sessionReview.${key}`,
+                    message: `workflows sessionReview has unknown field "${key}"`,
+                },
+            };
+        }
+    }
+    for (const field of ['enabled', 'activeIntervalMinutes']) {
+        if (Object.hasOwn(record, field) && record[field] === null) {
+            return {
+                ok: false,
+                issue: {
+                    field: `sessionReview.${field}`,
+                    message: `workflows sessionReview.${field} must not be null`,
+                },
+            };
+        }
+    }
+    const enabled = record.enabled ?? SESSION_REVIEW_DEFAULTS.enabled;
+    if (typeof enabled !== 'boolean') {
+        return {
+            ok: false,
+            issue: {
+                field: 'sessionReview.enabled',
+                message: 'workflows sessionReview.enabled must be a boolean',
+            },
+        };
+    }
+    const activeIntervalMinutes = record.activeIntervalMinutes ?? SESSION_REVIEW_DEFAULTS.activeIntervalMinutes;
+    if (typeof activeIntervalMinutes !== 'number' ||
+        !Number.isSafeInteger(activeIntervalMinutes) ||
+        activeIntervalMinutes < SESSION_REVIEW_INTERVAL_LIMITS.min ||
+        activeIntervalMinutes > SESSION_REVIEW_INTERVAL_LIMITS.max) {
+        return {
+            ok: false,
+            issue: {
+                field: 'sessionReview.activeIntervalMinutes',
+                message: `workflows sessionReview.activeIntervalMinutes must be an integer from ${String(SESSION_REVIEW_INTERVAL_LIMITS.min)} through ${String(SESSION_REVIEW_INTERVAL_LIMITS.max)}`,
+            },
+        };
+    }
+    return { ok: true, config: { enabled, activeIntervalMinutes } };
+}
 function foldedWorkspace(value) {
     const unified = value.replaceAll('\\', '/').replace(/\/+$/u, '');
     return process.platform === 'win32' ? unified.toLowerCase() : unified;
@@ -138,8 +214,18 @@ export const EMPTY_EXECUTION_REGISTRY = {
     waits: {},
     stopped: {},
 };
+export const EMPTY_SESSION_REVIEW_REGISTRY = {
+    sessions: {},
+    reviews: {},
+    history: {},
+    redFlags: {},
+    findings: {},
+    actions: {},
+    bottlenecks: {},
+    ownerDecisions: {},
+};
 /** Validate and resolve the continuousExecution config block; fail loud on bad values. */
-export function resolveContinuousExecutionConfig(value) {
+export function resolveContinuousExecutionConfig(value, qualification = HOST_EXECUTION_QUALIFICATION) {
     if (value === undefined) {
         return {
             ok: true,
@@ -199,6 +285,15 @@ export function resolveContinuousExecutionConfig(value) {
             issue: {
                 field: 'continuousExecution.assessmentIntervalSeconds',
                 message: 'workflows continuousExecution.assessmentIntervalSeconds must be an integer from 1 through 900',
+            },
+        };
+    }
+    if (enabled && !qualification.unattendedExecution) {
+        return {
+            ok: false,
+            issue: {
+                field: 'continuousExecution.enabled',
+                message: 'workflows continuousExecution.enabled is forbidden until isolated Host qualification proves unattended execution capabilities',
             },
         };
     }

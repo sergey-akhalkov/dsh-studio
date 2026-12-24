@@ -2,8 +2,12 @@ import { type Definition, type Evidence, type RecordEvidence, type Step } from '
 import { type EvidenceContext } from './evidence.js';
 import type { SubagentRunner } from './executors.js';
 import { type GitRunner } from './git.js';
+import { type PolicyRefusalEvidence } from './review-policy.js';
 import { type FailureClass } from './review-queue.js';
 import { type WorkflowRun } from './runs.js';
+import { type ReviewConformanceRow } from './spec-conformance.js';
+export { sanitizeReviewText } from './review-text.js';
+export type { ReviewConformanceRow } from './spec-conformance.js';
 /**
  * The native review executor. It resolves a reviewer from the row's
  * `reviewers` map, renders a bundled instruction with the change, task and
@@ -35,7 +39,7 @@ export declare class InputMutationError extends Error {
     constructor(message: string);
 }
 /** The fixed finding vocabulary every review producer shares. */
-export declare const FINDING_CLASSES: readonly ["spec-ambiguity", "missing-test", "path-boundary", "state-persistence", "stale-input", "api-contract", "plan-shape", "docs-drift", "security", "other"];
+export declare const FINDING_CLASSES: readonly ["spec-ambiguity", "missing-test", "path-boundary", "state-persistence", "stale-input", "api-contract", "plan-shape", "docs-drift", "security", "spec-conformance", "other"];
 export type FindingClass = (typeof FINDING_CLASSES)[number];
 export declare function normalizeFindingClass(value: unknown): FindingClass;
 /** One finding class repeated at least twice on a settled record. */
@@ -77,6 +81,8 @@ export interface ReviewFinding {
     readonly fix: string;
     /** A restated deferred prior finding: the confirmation it belongs to. */
     readonly previousId?: string;
+    /** The conformance gap row this finding repairs, when it is a delta-spec gap. */
+    readonly conformanceId?: string;
 }
 /** A focused re-review confirms every prior finding by its stable per-record id. */
 export interface ReviewConfirmation {
@@ -89,6 +95,12 @@ export interface ReviewConfirmation {
 export interface ReviewPriorFinding {
     readonly id: string;
     readonly severity: 'P0' | 'P1';
+    /** A prior blocking conformance finding stays blocking while open. */
+    readonly class?: FindingClass;
+    /** The conformance gap row this blocking finding repairs, when it has one. */
+    readonly conformanceId?: string;
+    /** An explicit blocking-conformance marker survives a class or link change. */
+    readonly blockingConformance?: boolean;
 }
 export type ReviewVerdict = 'PASS' | 'FINDINGS' | 'ERROR';
 /** Where a reviewer comes from: a profile target id, never a provider. */
@@ -250,6 +262,8 @@ export interface ReviewRecord {
     readonly previous?: readonly ReviewConfirmation[];
     readonly verdict: ReviewVerdict;
     readonly findings: readonly ReviewFinding[];
+    /** The required integration conformance ledger; absent on pre-change records. */
+    readonly conformance?: readonly ReviewConformanceRow[];
     readonly target: Readonly<{
         provider: string;
         model?: string;
@@ -262,17 +276,22 @@ export interface ReviewRecord {
     readonly attempts?: number;
     readonly failureClass?: string;
     readonly error?: string;
+    /**
+     * The reviewed content identity of a policy-refused unscoped task or section
+     * attempt: the snapshot input selection and normalized artifacts, never the
+     * ordinary live-fallback verdict digest. Local admission evidence only.
+     */
+    readonly refusalInputDigest?: string;
     readonly time: string;
     /** The actual publication time; older records lack it and fall back to `time`. */
     readonly settledAt?: string;
 }
-/** Redact machine paths and credentials, then bound the result. */
-export declare function sanitizeReviewText(text: string, maximum?: number): string;
 export type ParsedVerdict = {
     readonly ok: true;
     readonly verdict: 'PASS' | 'FINDINGS';
     readonly findings: ReviewFinding[];
     readonly previous?: readonly ReviewConfirmation[];
+    readonly conformance?: readonly ReviewConformanceRow[];
 } | {
     readonly ok: false;
     readonly error: string;
@@ -284,7 +303,7 @@ export type ParsedVerdict = {
  * prior ids the verdict is a focused re-review: it confirms every prior finding
  * by id, and an open prior id is repeated by exactly one finding.
  */
-export declare function parseReviewVerdict(text: string, expectedDigest: string, prior?: readonly (string | ReviewPriorFinding)[]): ParsedVerdict;
+export declare function parseReviewVerdict(text: string, expectedDigest: string, prior?: readonly (string | ReviewPriorFinding)[], expectedConformance?: readonly string[]): ParsedVerdict;
 /** The shipped bundled review instructions live beside the definitions. */
 export declare function reviewAssetsDirectory(): string;
 export declare function readReviewInstruction(id: string): string;
@@ -311,6 +330,8 @@ export interface ReviewChangeSet {
 export interface FocusedReviewContext {
     /** The complete prior-finding inventory, in the prior record's order. */
     readonly previous: readonly FocusedFinding[];
+    /** The prior integration conformance ledger, replayed for a focused verdict. */
+    readonly priorConformance?: readonly ReviewConformanceRow[];
     /** The bounded diff; absent means it could not be built. */
     readonly changes?: ReviewChangeSet;
     /** Why the diff is unavailable, named in the prompt. */
@@ -340,6 +361,11 @@ export interface ReviewPromptInput {
     readonly extra?: string;
     /** The prior findings and bounded diff when this unit's last record is a moved FINDINGS. */
     readonly focused?: FocusedReviewContext;
+    /** Integration conformance coverage expected in the verdict and any prior ledger. */
+    readonly conformance?: {
+        readonly expected: readonly string[];
+        readonly prior?: readonly ReviewConformanceRow[];
+    };
 }
 /**
  * The stable review key: `review:<change>:section:<key>` for a section unit,
@@ -454,6 +480,11 @@ export interface ReviewRunInput {
         readonly threadSequence?: number;
         /** The authoritative section coverage of a section-scope task review. */
         readonly section?: SectionReview;
+        /**
+         * The reviewed content identity captured for an unscoped task or section
+         * attempt; persisted on a CYBER_POLICY refusal for later admission checks.
+         */
+        readonly refusalInputDigest?: string;
         /** Re-check the reviewed input set after the run; a reason discards the verdict. */
         readonly liveGuard?: () => Promise<string | undefined>;
     };
@@ -508,6 +539,18 @@ export interface ReviewRecordBaseline {
 export declare function reviewRecordPathOf(input: Pick<ReviewRunInput, 'definition' | 'change' | 'step' | 'task' | 'prepared'>): string;
 /** Read the authoritative record's comparable fingerprint; absent or unreadable is undefined. */
 export declare function readReviewRecordFingerprint(workspace: string, input: Pick<ReviewRunInput, 'definition' | 'change' | 'step' | 'task' | 'prepared'>): Promise<string | undefined>;
+/**
+ * Confirmed run-level policy refusal evidence for an exceptional failure that
+ * preserves a prior blocking verdict. Other failures, including malformed
+ * prose, return undefined and keep their existing handling.
+ */
+export declare function exceptionalPolicyRefusalEvidence(input: {
+    readonly request: ReviewRunInput;
+    readonly failureClass: string;
+    readonly error: unknown;
+    readonly priorRecordText?: string;
+    readonly attempts?: number;
+}): Promise<PolicyRefusalEvidence | undefined>;
 /** Record an engine-side failure (queue full, timeout) as an ERROR review record. */
 export declare function recordReviewFailure(input: {
     readonly run: WorkflowRun;
@@ -596,8 +639,79 @@ export interface SettledReviewRound {
     /** The checked task ids the round covered; empty for a whole-scope unit. */
     readonly covered: readonly string[];
 }
-/** Whether an ERROR record carries the terminal failure class. */
+/** Whether an ERROR record carries the invalid-output failure class alone; use isTerminalReviewRecord for a full persisted record. */
 export declare function isTerminalReviewError(failureClass: unknown): boolean;
+/** Whether a persisted ERROR record is a terminal settled review outcome. */
+export declare function isTerminalReviewRecord(record: {
+    readonly verdict?: unknown;
+    readonly failureClass?: unknown;
+    readonly error?: unknown;
+}): boolean;
+/** Whether a record is a canonical confirmed CYBER_POLICY refusal. */
+export declare function isPolicyRefusalRecord(record: unknown): boolean;
+/** The reviewed unit label a refusal explanation names. */
+export declare function reviewUnitLabel(record: {
+    readonly phase?: unknown;
+    readonly section?: unknown;
+    readonly taskId?: unknown;
+}): string;
+/** The bounded operator recovery explanation for a confirmed refusal record. */
+export declare function policyRefusalGuidance(record: ReviewRecord, recordPath: string): string;
+export interface PolicyRefusalAdmission {
+    readonly record: ReviewRecord;
+    readonly recordPath: string;
+    /** Whether the refusal is the record itself or confirmed run evidence over a preserved verdict. */
+    readonly basis: 'record' | 'run-diagnostic';
+    /** The exact preserved record fingerprint when the refusal is run-confirmed. */
+    readonly recordFingerprint?: string;
+    /** False only when a verified material change to the reviewed inputs permits a new round. */
+    readonly blocked: boolean;
+    readonly comparison: 'unchanged' | 'changed' | 'unavailable';
+    readonly detail?: string;
+}
+/**
+ * The current authoritative policy refusal for one review unit, compared with
+ * the reviewed inputs now. A missing baseline, unreadable tree, or unavailable
+ * artifact digest is inconclusive and retains the restriction.
+ */
+export declare function policyRefusalFor(input: {
+    readonly workspace: string;
+    readonly definition: Definition;
+    readonly step: Step;
+    readonly change: string;
+    readonly recordId?: string;
+    readonly covered?: readonly string[];
+    readonly conflictAt?: {
+        readonly baseHead: string;
+        readonly branchHead: string;
+    };
+    readonly runGit?: GitRunner;
+    readonly signal?: AbortSignal;
+    readonly timeoutMs?: number;
+    /** Authenticated history used when a confirmed refusal rides on a preserved verdict. */
+    readonly readRuns?: () => Promise<readonly WorkflowRun[]>;
+}): Promise<PolicyRefusalAdmission | undefined>;
+/** What one review unit may do next at its current reviewed inputs. */
+export type ReviewDisposition = 'approved' | 'live' | 'needs_repair' | 'review_error' | 'due';
+/**
+ * The single disposition evaluation shared by starts, close, status, recovery,
+ * and readiness. `settled` is the authoritative record already matched to the
+ * unit's current binding and coverage; `approved: false` marks a stored PASS the
+ * evidence contract rejected (for example a missing portable approval), which
+ * stays due instead of suppressing an eligible round.
+ */
+export declare function reviewDisposition(input: {
+    readonly settled?: {
+        readonly verdict: ReviewVerdict;
+        readonly record: {
+            readonly verdict?: unknown;
+            readonly failureClass?: unknown;
+            readonly error?: unknown;
+        };
+    } | undefined;
+    readonly approved?: boolean;
+    readonly live?: boolean;
+}): ReviewDisposition;
 /**
  * The explicit fresh-round command naming the settled unit, so following it
  * retries that section or task instead of the first unapproved unit a bare
@@ -683,6 +797,8 @@ export type ReviewAttemptResult = {
     readonly findings: readonly ReviewFinding[];
     /** The focused re-review confirmations; present only with prior ids. */
     readonly previous?: readonly ReviewConfirmation[];
+    /** The integration conformance ledger; present on integration verdicts. */
+    readonly conformance?: readonly ReviewConformanceRow[];
 } | {
     readonly kind: 'failure';
     readonly error: string;

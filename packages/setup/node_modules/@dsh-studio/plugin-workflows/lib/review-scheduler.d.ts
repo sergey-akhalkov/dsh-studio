@@ -1,5 +1,6 @@
-import type { MergeConflictIdentity } from './merge-authorization.js';
-import { type ConcentratedFindingClass, type ResolvedReviewer, type ReviewRunInput, type ReviewRunResult } from './review.js';
+import { type MergeConflictIdentity } from './merge-authorization.js';
+import { type ConcentratedFindingClass, type ResolvedReviewer, type ReviewRunInput, type ReviewRunResult, type SettledReviewRound } from './review.js';
+import { type PolicyRecoveryBinding } from './review-policy.js';
 import { type FailureClass, type QueueLimits, type SettledRunState } from './review-queue.js';
 import { type ReviewPhases, type WorkflowRun } from './runs.js';
 /**
@@ -42,6 +43,13 @@ export interface ScheduledReview {
      */
     readonly reprepare?: (reprepared: boolean) => Promise<ReviewReprepareOutcome>;
 }
+/** Host-owned, single-use, in-memory policy recovery confirmations. */
+export interface PolicyRecoveryHost {
+    /** Whether a live, unconsumed confirmation matches this refusal and activation. */
+    match(binding: PolicyRecoveryBinding, runId?: string): boolean;
+    /** Atomically consume the matching confirmation immediately before dispatch. */
+    consume(binding: PolicyRecoveryBinding, runId?: string): boolean;
+}
 /** The host-owned operations the scheduler cannot perform alone. */
 export interface ReviewSchedulerHost {
     persistRun: (workspace: string, run: WorkflowRun) => Promise<WorkflowRun>;
@@ -58,6 +66,8 @@ export interface ReviewSchedulerHost {
     readTimeoutMs?: () => number;
     /** The next reviewer to try after a failed attempt, when the config declares one. */
     nextReviewer?: (reviewer: ResolvedReviewer) => ResolvedReviewer | undefined;
+    /** Authenticated history used to confirm refusals over preserved verdicts. */
+    listRuns?: (workspace: string) => Promise<readonly WorkflowRun[]>;
     /** Persist the bounded attempt facts on the stored review step of a run. */
     persistReviewAttempts?: (workspace: string, runId: string, stepId: string, attempts: number, failureClass?: FailureClass) => Promise<void>;
     /** Persist observed review-cycle boundaries on the stored review step. */
@@ -69,6 +79,17 @@ export interface ReviewSchedulerHost {
     onSettled?: (status: ReviewSettlementStatus) => void;
     /** Every terminal record this scheduler writes, before queue settlement bookkeeping. */
     onRecordedReview?: (workspace: string, result: ReviewRunResult, stepId?: string) => void;
+    /** Active host-lifetime confirmation store for `/workflows retry-policy`. */
+    policyRecovery?: PolicyRecoveryHost;
+    /**
+     * Whether this admitted run still carries the host-revalidated one-use owner
+     * authorization for the exact settled verdict it would otherwise suppress.
+     */
+    ownerOverrideApplies?: (runId: string, request: ReviewRunInput, settled: SettledReviewRound) => boolean;
+    /** Drop a consumed authorization when its attempt ends without a new verdict. */
+    releaseOwnerOverride?: (runId: string) => void;
+    /** Current scope digest of one legacy task-scoped record, when it has one. */
+    legacyTaskScopeDigest?: (request: ReviewRunInput, taskId: string) => Promise<string | undefined>;
 }
 /** One settled review's bounded facts, for the read-only review panel. */
 export interface ReviewSettlementStatus {
@@ -138,11 +159,20 @@ export declare class ReviewScheduler {
     hasPendingRollback(workspace: string): boolean;
     /** Resolve once every in-flight publication/rollback for a workspace ends. */
     whenPublicationsSettled(workspace: string): Promise<void>;
+    /**
+     * Retry every held rollback for a workspace now, so a manual archive can
+     * complete pending exceptional-publication recovery before moving the change.
+     * Returns false while any held rollback remains (for example an unreadable
+     * destination): the caller must keep the archive refused and fail closed.
+     */
+    settlePendingRollbacks(workspace: string, change?: string): Promise<boolean>;
     private beginPublication;
     /** Rollbacks held until the approval lock can confirm the destination. */
     private readonly pendingRestores;
     /** Workspaces whose persisted rollback registry was already reloaded. */
     private readonly loadedRestores;
+    /** Workspaces whose durable pending-publication journal was recovered. */
+    private readonly recoveredPublications;
     /** Serialize the registry writes of one workspace so a reload reads one state. */
     private readonly restoreWrites;
     /** Runs a fence discarded: their saved approvals must never be restored. */
@@ -187,6 +217,15 @@ export declare class ReviewScheduler {
      * old instance, so only the file carries a held rollback across the gap.
      */
     private loadPendingRestores;
+    /**
+     * Recover unfinished exceptional publications from the durable journal on
+     * first scheduler use of a workspace: a committed local verdict clears the
+     * entry, otherwise owned portable approvals are rolled back (prior bytes
+     * restored, created files removed, successors preserved). An unreadable
+     * destination keeps its entry and recovery retries; a malformed journal is
+     * left untouched so every reader fails closed.
+     */
+    private recoverPendingPublications;
     private discardFencedRecordUnlocked;
     /** The live review of this workflow run, regardless of current input changes. */
     liveRunById(runId: string): WorkflowRun | undefined;
@@ -248,11 +287,13 @@ export declare class ReviewScheduler {
      * unit. The record's own digest is computed by the same formula the attempt
      * would record, so a retry of unchanged inputs is recognized exactly.
      */
+    private currentPolicyRefusal;
+    private policyBindingFor;
     private storedVerdictFor;
     /**
      * Settle the queued attempt from the stored record without a new reviewer.
-     * Returns false when an unconsumed explicit request's PASS was rejected by
-     * the step contract: no round published, so the caller dispatches.
+     * Returns false when a stored PASS was rejected by the step contract with no
+     * replacement verdict: no round is settled, so the caller dispatches.
      */
     private settleStoredVerdict;
     /** Re-check and re-prepare a queued entry's inputs exactly once. */
@@ -260,7 +301,16 @@ export declare class ReviewScheduler {
     /** Settle a finished attempt: retry (publishing nothing) or publish once. */
     private finish;
     /** The request stamped with the transport attempts this settlement used. */
+    /** Preserve the prior verdict when an exceptional attempt ends without one. */
+    private completeJournalPaths;
+    /** Preserve the prior verdict when an exceptional attempt ends without one. */
+    private settleExceptionalWithoutVerdict;
     private attemptRequest;
+    /**
+     * Settle an authorized recovery attempt as an unsuccessful run without
+     * publishing a replacement review record over the authoritative refusal.
+     */
+    private persistPolicyRecoveryFailure;
     /**
      * Attempt-specific thread evidence: trusted provider metadata wins; without
      * it the checkout's map is compared (never `resumed`) or the fields are omitted.

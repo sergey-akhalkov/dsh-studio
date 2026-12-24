@@ -217,7 +217,7 @@ export function tokenomicsGap(overrides: Partial<NonNullable<TokenomicsCandidate
     missingMeasurement: 'originating task ownership for unlinked child sessions',
     blockedDecision: 'decide whether unlinked child consumption is recoverable',
     observedExposure: 5000,
-    currentExposure: 5000,
+    currentExposure: overrides.observedExposure ?? 5000,
     unit: 'tokens',
     coverage: 0.2,
     checkedSources: ['sessions', 'parent links', 'workflow evidence'],

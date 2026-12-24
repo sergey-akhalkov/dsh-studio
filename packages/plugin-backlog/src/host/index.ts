@@ -7,7 +7,7 @@ import type { SkillCandidate, SkillProvider } from '@deepseek-ai/dsh-skill'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { checkCheckout } from '@dsh-studio/plugin-dependencies'
 import { buildBoardTool } from './board.js'
-import { defaultCommandRunner } from './command.js'
+import { defaultCommandRunner, dependencyCommandRunner } from './command.js'
 import { readBacklogConfig, trackerBoundaryError } from './config.js'
 import { buildDependencyTool } from './dependency.js'
 import {
@@ -19,7 +19,11 @@ import {
 import {
   type AutomationReceiptApi,
   buildImplementationTool,
+  integrationPassContractError,
+  integrationStatusContractError,
   type MergeGateApi,
+  mergeAuthorizationContractError,
+  mergeBaseUpdateContractError,
   type ReviewStatusApi,
 } from './implementation.js'
 import { buildIssueTool, type IssueSessionApi } from './issue-delivery.js'
@@ -242,22 +246,47 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function reviewStatusService(service: unknown): ReviewStatusApi | undefined {
   if (!isRecord(service) || typeof service.summaries !== 'function') return undefined
   const summaries = service.summaries.bind(service) as ReviewStatusApi['summaries']
+  const integrationPass =
+    typeof service.integrationPass === 'function'
+      ? (service.integrationPass.bind(service) as NonNullable<ReviewStatusApi['integrationPass']>)
+      : undefined
+  const integrationStatus =
+    typeof service.integrationStatus === 'function'
+      ? (service.integrationStatus.bind(service) as NonNullable<
+          ReviewStatusApi['integrationStatus']
+        >)
+      : undefined
   return {
     summaries,
-    ...(typeof service.integrationPass === 'function'
-      ? {
-          integrationPass: service.integrationPass.bind(service) as NonNullable<
-            ReviewStatusApi['integrationPass']
-          >,
-        }
-      : {}),
-    ...(typeof service.integrationStatus === 'function'
-      ? {
-          integrationStatus: service.integrationStatus.bind(service) as NonNullable<
-            ReviewStatusApi['integrationStatus']
-          >,
-        }
-      : {}),
+    ...(integrationPass === undefined
+      ? {}
+      : {
+          integrationPass: async (workspace: string, change: string): Promise<boolean> => {
+            const result: unknown = await integrationPass(workspace, change)
+            const problem = integrationPassContractError(result)
+            if (problem !== undefined) {
+              throw new Error(`the workflows integrationPass response is incompatible: ${problem}`)
+            }
+            return result as boolean
+          },
+        }),
+    ...(integrationStatus === undefined
+      ? {}
+      : {
+          integrationStatus: async (
+            workspace: string,
+            change: string,
+          ): Promise<Awaited<ReturnType<NonNullable<ReviewStatusApi['integrationStatus']>>>> => {
+            const result: unknown = await integrationStatus(workspace, change)
+            const problem = integrationStatusContractError(result)
+            if (problem !== undefined) {
+              throw new Error(
+                `the workflows integrationStatus response is incompatible: ${problem}`,
+              )
+            }
+            return result as Awaited<ReturnType<NonNullable<ReviewStatusApi['integrationStatus']>>>
+          },
+        }),
     ...(typeof service.sectionVerdicts === 'function'
       ? {
           sectionVerdicts: service.sectionVerdicts.bind(service) as NonNullable<
@@ -301,9 +330,27 @@ export function mergeGateService(service: unknown): MergeGateApi | undefined {
   ) {
     return undefined
   }
+  const authorize = service.authorize.bind(service) as MergeGateApi['authorize']
+  const baseUpdate = service.baseUpdate.bind(service) as MergeGateApi['baseUpdate']
   return {
-    authorize: service.authorize.bind(service) as MergeGateApi['authorize'],
-    baseUpdate: service.baseUpdate.bind(service) as MergeGateApi['baseUpdate'],
+    authorize: async (input): Promise<Awaited<ReturnType<MergeGateApi['authorize']>>> => {
+      const result: unknown = await authorize(input)
+      const problem = mergeAuthorizationContractError(result)
+      if (problem !== undefined) {
+        throw new Error(
+          `the workflows merge gate authorization response is incompatible: ${problem}`,
+        )
+      }
+      return result as Awaited<ReturnType<MergeGateApi['authorize']>>
+    },
+    baseUpdate: async (input): Promise<Awaited<ReturnType<MergeGateApi['baseUpdate']>>> => {
+      const result: unknown = await baseUpdate(input)
+      const problem = mergeBaseUpdateContractError(result)
+      if (problem !== undefined) {
+        throw new Error(`the workflows merge gate base-update response is incompatible: ${problem}`)
+      }
+      return result as Awaited<ReturnType<MergeGateApi['baseUpdate']>>
+    },
   }
 }
 
@@ -700,6 +747,9 @@ export function apply(ctx: Context): void {
       git: defaultCommandRunner,
       openspec: defaultCommandRunner,
       token,
+      sessions,
+      schedule: seams.schedule,
+      callerSessionId: callerSessionIdOf,
       reviews: () => {
         try {
           return ctx.get('workflowsReviewStatus') as ReviewStatusApi | undefined
@@ -718,6 +768,9 @@ export function apply(ctx: Context): void {
       reviews,
       mergeGate,
       receipts,
+      sessions,
+      schedule: seams.schedule,
+      callerSessionId: callerSessionIdOf,
       readConfig,
       now: () => Date.now(),
     }),
@@ -745,7 +798,7 @@ export function apply(ctx: Context): void {
       resolveRoot: workspaceOf,
       git: defaultCommandRunner,
       gh: defaultCommandRunner,
-      run: defaultCommandRunner,
+      run: dependencyCommandRunner,
       readConfig,
       token,
       check: (input) => checkCheckout(input),

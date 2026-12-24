@@ -5,8 +5,15 @@ import { samePath } from './checkout.js'
 import { type CommandRunner, commandInvocation } from './command.js'
 import { type BacklogConfig, jobById, readBacklogConfig, trackerBoundaryError } from './config.js'
 import { type AppAccount, appTokenEnv, type GithubAccount, isAppAccount } from './github.js'
-import { assignSharedChange } from './issue-delivery.js'
+import {
+  assignSharedChange,
+  deliverPublishedChange,
+  ISSUE_SESSION_SERVICE_UNAVAILABLE,
+  type IssueSessionApi,
+} from './issue-delivery.js'
 import { transitionIssueLabels } from './publisher.js'
+import { markdownProseLines } from './release-markdown.js'
+import type { ScheduleApi } from './schedule.js'
 import {
   type IdentityRecord,
   listIssueBindings,
@@ -267,7 +274,7 @@ export interface TargetChanges {
 
 function fixesOf(text: string): number[] {
   const issues: number[] = []
-  for (const line of text.split(/\r?\n/u)) {
+  for (const line of markdownProseLines(text)) {
     const issue = FIXES_LINE.exec(line)?.[1]
     if (issue !== undefined) issues.push(Number(issue))
   }
@@ -1315,55 +1322,63 @@ async function finalizeProposalIssues(
         ...(input.signal === undefined ? {} : { signal: input.signal }),
       },
     )
-    if (viewed.exitCode !== 0) continue
     let labels: string[] = []
-    try {
-      const parsed = JSON.parse(viewed.stdout) as unknown
-      if (
-        typeof parsed === 'object' &&
-        parsed !== null &&
-        Array.isArray((parsed as { labels?: unknown }).labels)
-      ) {
-        labels = ((parsed as { labels: unknown[] }).labels ?? []).flatMap((entry) =>
-          typeof entry === 'string'
-            ? [entry]
-            : typeof entry === 'object' &&
-                entry !== null &&
-                typeof (entry as { name?: unknown }).name === 'string'
-              ? [(entry as { name: string }).name]
-              : [],
-        )
+    if (viewed.exitCode === 0) {
+      try {
+        const parsed = JSON.parse(viewed.stdout) as unknown
+        if (
+          typeof parsed === 'object' &&
+          parsed !== null &&
+          Array.isArray((parsed as { labels?: unknown }).labels)
+        ) {
+          labels = ((parsed as { labels: unknown[] }).labels ?? []).flatMap((entry) =>
+            typeof entry === 'string'
+              ? [entry]
+              : typeof entry === 'object' &&
+                  entry !== null &&
+                  typeof (entry as { name?: unknown }).name === 'string'
+                ? [(entry as { name: string }).name]
+                : [],
+          )
+        }
+      } catch {
+        labels = []
       }
-    } catch {
-      continue
     }
-    if (!labels.includes(input.config.labels.propose)) continue
-    await transitionIssueLabels({
-      root: input.root,
-      issue,
-      add: [input.config.labels.proposeDone],
-      remove: [input.config.labels.propose],
-      token: input.token,
-      gh: input.gh,
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
-    })
+    if (labels.includes(input.config.labels.propose)) {
+      await transitionIssueLabels({
+        root: input.root,
+        issue,
+        add: [input.config.labels.proposeDone],
+        remove: [input.config.labels.propose],
+        token: input.token,
+        gh: input.gh,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+    }
     const binding = await readIssueBinding(input.root, issue)
     if (binding !== undefined) {
       const at = new Date().toISOString()
+      const event = `pull-request:${String(opened.number)}`
       await updateIssueBinding(input.root, issue, (current) => ({
         ...current,
         change,
         stage: 'propose',
-        stageHistory: [
-          ...current.stageHistory,
-          {
-            stage: 'propose',
-            event: `pull-request:${String(opened.number)}`,
-            status: 'completed',
-            at,
-            change,
-          },
-        ],
+        stageHistory: current.stageHistory.some(
+          (entry) => entry.stage === 'propose' && entry.event === event,
+        )
+          ? current.stageHistory
+          : [
+              ...current.stageHistory,
+              {
+                stage: 'propose',
+                event,
+                status: 'completed',
+                at,
+                change,
+                pullRequest: opened.number,
+              },
+            ],
         updatedAt: at,
       }))
     }
@@ -1834,6 +1849,12 @@ export interface ProposalToolDeps {
   readonly openspec: CommandRunner
   readonly token: (root: string, signal?: AbortSignal) => Promise<string>
   readonly reviews: () => ReviewStatusApi | undefined
+  /** Delivers the published result to bound persistent issue sessions. */
+  readonly sessions?: () => IssueSessionApi | undefined
+  /** Establishes missing persistent issue tasks for the published issues. */
+  readonly schedule?: () => ScheduleApi | undefined
+  /** The calling Host session, so its own issue is not prompted twice. */
+  readonly callerSessionId?: (exec: ToolRunContext) => string | undefined
   /** Registry reader used by the tool; tests replace it. */
   readonly readConfig?: (root: string) => BacklogConfig
   readonly now?: () => number
@@ -1852,6 +1873,36 @@ function stringArray(value: unknown): number[] {
     (entry): entry is number =>
       typeof entry === 'number' && Number.isSafeInteger(entry) && entry > 0,
   )
+}
+
+/**
+ * Keep a published proposal recoverable when its issue-session delivery did
+ * not settle: the next open resolves the same pull request through the
+ * existing pending-publication path, then retries the idempotent delivery.
+ */
+async function retainProposalDelivery(input: {
+  readonly root: string
+  readonly runId: string
+  readonly change: string
+  readonly opened: OpenedProposal
+  readonly issues: readonly number[]
+  readonly now: () => number
+}): Promise<void> {
+  const run = await readProposalRun(input.root, input.runId)
+  if (run === undefined) return
+  await writeProposalRun(input.root, {
+    runId: input.runId,
+    used: run.used,
+    published: run.published,
+    pending: {
+      change: input.change,
+      branch: input.opened.branch,
+      issues: [...input.issues],
+      usedBefore: run.used.filter((issue) => !input.issues.includes(issue)),
+      publishedBefore: Math.max(0, run.published - 1),
+      startedAt: input.now(),
+    },
+  })
 }
 
 /** The proposal job tool: select, prepare, and open. */
@@ -1941,11 +1992,13 @@ export function buildProposalTool(deps: ProposalToolDeps): ToolDefinition {
       }
       const token = await deps.token(root, signal)
       const reviews = deps.reviews()
-      return openProposal({
+      const issues = stringArray(args.issues)
+      const name = typeof args.name === 'string' ? args.name : ''
+      const opened = await openProposal({
         root,
         config,
-        name: typeof args.name === 'string' ? args.name : '',
-        issues: stringArray(args.issues),
+        name,
+        issues,
         title: typeof args.title === 'string' ? args.title : '',
         ...(typeof args.body === 'string' ? { body: args.body } : {}),
         gh: deps.gh,
@@ -1957,6 +2010,68 @@ export function buildProposalTool(deps: ProposalToolDeps): ToolDefinition {
         ...(deps.now === undefined ? {} : { now: deps.now }),
         ...(signal === undefined ? {} : { signal }),
       })
+      const session = deps.sessions?.()
+      const schedule = deps.schedule?.()
+      const bindings = schedule === undefined ? await listIssueBindings(root) : []
+      const retainsDelivery =
+        schedule !== undefined || bindings.some((binding) => issues.includes(binding.issue))
+      const deliveryError = async (message: string): Promise<Record<string, unknown>> => {
+        if (retainsDelivery) {
+          await retainProposalDelivery({
+            root,
+            runId,
+            change: name,
+            opened,
+            issues,
+            now: deps.now ?? Date.now,
+          })
+        }
+        return { ...opened, deliveryError: message }
+      }
+      if (session === undefined) {
+        return deliveryError(ISSUE_SESSION_SERVICE_UNAVAILABLE)
+      }
+      const repository = config.repository ?? (await repositoryFromOrigin(root, deps.git, signal))
+      if (repository === undefined) {
+        return deliveryError(
+          'the repository identity of this checkout could not be verified; the published proposal pull request result was not delivered',
+        )
+      }
+      try {
+        const delivered = await deliverPublishedChange({
+          root,
+          repository,
+          change: name,
+          issues,
+          ...(schedule === undefined ? {} : { schedule }),
+          stage: 'proposal-result',
+          stageRecord: { stage: 'propose', pullRequest: opened.number },
+          participation: 'nightly',
+          event: `proposal-pull-request:${String(opened.number)}@${opened.head}`,
+          session,
+          promptForIssue: (binding) =>
+            `Proposal pull request #${String(opened.number)} (${opened.url}) was published for change "${name}", which covers issue #${String(binding.issue)}. The owner reviews the plan on the pull request; wait for further requests.`,
+          ...(deps.callerSessionId?.(exec) === undefined
+            ? {}
+            : { excludeSessionId: deps.callerSessionId?.(exec) }),
+          ...(deps.now === undefined ? {} : { now: deps.now }),
+          ...(signal === undefined ? {} : { signal }),
+        })
+        const deliveries = delivered.deliveries
+        return deliveries.length === 0 && delivered.errors.length === 0
+          ? opened
+          : {
+              ...opened,
+              deliveries: deliveries.map((entry) => ({
+                issue: entry.issue,
+                status: entry.result.status,
+                repeated: entry.result.repeated,
+              })),
+              ...(delivered.errors.length === 0 ? {} : { bindingErrors: delivered.errors }),
+            }
+      } catch (error) {
+        return deliveryError(error instanceof Error ? error.message : String(error))
+      }
     },
   }
 }

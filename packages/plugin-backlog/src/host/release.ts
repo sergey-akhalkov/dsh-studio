@@ -1,7 +1,11 @@
 import { join } from 'node:path'
+import { parseDocument } from 'yaml'
 import { type CommandRunner, defaultCommandRunner } from './command.js'
 import { appTokenEnv, isAppAccount } from './github.js'
 import { IMPLEMENTATION_PREFIX, RELEASE_PREFIX, TARGET_BRANCH } from './implementation.js'
+import { markdownProseLines } from './release-markdown.js'
+import { observeRelease, type ReleaseObservation } from './release-status.js'
+import { readIdentity } from './state.js'
 
 /**
  * The daily release window and version decision.
@@ -19,6 +23,8 @@ const STABLE_TAG = /^v(\d+\.\d+\.\d+)$/u
 const SHA = /^[0-9a-f]{40}$/u
 const CHANGE_NAME = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u
 const ARCHIVED_PROPOSAL = /^openspec\/changes\/archive\/([^/]+)\/proposal\.md$/u
+const ISO_DATE_TIME =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u
 
 /** Labels that exclude a completed issue from the eligible set. Keep in step with `scripts/lib/release-window.ts`. */
 const DECISION_LABELS = ['wontfix', 'invalid'] as const
@@ -57,6 +63,8 @@ export interface ReleaseChange {
   readonly name: string
   readonly directory: string
   readonly issues: readonly number[]
+  /** A bounded summary of the archived proposal for the release-note skill. */
+  readonly summary: string
 }
 
 export interface ReleaseWindowPlan {
@@ -75,9 +83,23 @@ export interface ReleaseWindowPlan {
   readonly blockers: readonly string[]
   /** A competing open release pull request defers publication, never the plan. */
   readonly deferred: boolean
+  /** The window carries only merged dependency maintenance. */
+  readonly dependencyOnly?: boolean
   readonly competingReleasePullRequest?: number
   readonly bump?: ReleaseBump
   readonly version?: string
+  /** An unfinished previous release that blocks a new release. */
+  readonly recovery?: ReleaseRecovery
+}
+
+/** The read-only recovery state of the previous release, without persisting or escalating. */
+export interface ReleaseRecovery {
+  readonly phase: ReleaseObservation['phase']
+  readonly reason: string
+  readonly recoveryStage?: ReleaseObservation['recoveryStage']
+  readonly incident?: string
+  readonly version?: string
+  readonly tag?: string
 }
 
 export interface ReleasePlannerInput {
@@ -116,6 +138,132 @@ function parseJson(text: string, what: string): unknown {
   }
 }
 
+interface PaginatedGhInput {
+  readonly gh: CommandRunner
+  readonly root: string
+  readonly tokenOptions: {
+    readonly cwd: string
+    readonly env?: NodeJS.ProcessEnv
+    readonly signal?: AbortSignal
+  }
+  readonly endpoint: string
+  readonly what: string
+}
+
+/** Every page `gh api --paginate --slurp` prints must be an array; no page means no proof. */
+function pageArrays(parsed: unknown, what: string): unknown[][] {
+  if (!Array.isArray(parsed)) fail(`${what} did not return a list`)
+  if (parsed.length === 0) fail(`${what} did not return a list of pages`)
+  const pages: unknown[][] = []
+  for (const page of parsed) {
+    if (!Array.isArray(page)) fail(`${what} returned a malformed page`)
+    pages.push(page)
+  }
+  return pages
+}
+
+/** Flatten the page arrays `gh api --paginate --slurp` prints into one list. */
+function flattenedPages(parsed: unknown, what: string): unknown[] {
+  return pageArrays(parsed, what).flat()
+}
+
+/** A complete GitHub Release record as the Releases list prints it. */
+export interface GitHubReleaseEntry {
+  readonly tag_name: string
+  readonly draft: boolean
+  readonly prerelease: boolean
+  readonly published_at: string | null
+}
+
+/** A tag name `git check-ref-format refs/tags/<name>` accepts. */
+function validGitTagName(tagName: string): boolean {
+  if (tagName === '' || /\s/u.test(tagName)) return false
+  for (const character of tagName) {
+    const code = character.codePointAt(0) ?? 0
+    if (code < 0x20 || code === 0x7f || '~^:?*[\\'.includes(character)) return false
+  }
+  if (tagName.startsWith('/') || tagName.endsWith('/') || tagName.endsWith('.')) return false
+  if (tagName.includes('//') || tagName.includes('..') || tagName.includes('@{')) return false
+  return tagName
+    .split('/')
+    .every((component) => !component.startsWith('.') && !component.endsWith('.lock'))
+}
+
+/** A GitHub Release timestamp is a real ISO 8601 date-time, or null for an unpublished draft. */
+function validPublishedAt(value: unknown): value is string | null {
+  if (value === null) return true
+  if (typeof value !== 'string') return false
+  const match = ISO_DATE_TIME.exec(value)
+  if (match === null) return false
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)
+  const monthDays = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > (monthDays[month - 1] ?? 0) ||
+    Number(match[4]) > 23 ||
+    Number(match[5]) > 59 ||
+    Number(match[6]) > 59
+  ) {
+    return false
+  }
+  return !Number.isNaN(Date.parse(value))
+}
+
+function isGitHubReleaseEntry(entry: unknown): entry is GitHubReleaseEntry {
+  if (
+    !isRecord(entry) ||
+    typeof entry.tag_name !== 'string' ||
+    !validGitTagName(entry.tag_name) ||
+    typeof entry.draft !== 'boolean' ||
+    typeof entry.prerelease !== 'boolean' ||
+    !validPublishedAt(entry.published_at) ||
+    (entry.name !== undefined && entry.name !== null && typeof entry.name !== 'string')
+  ) {
+    return false
+  }
+  return true
+}
+
+function parseReleasePages(parsed: unknown, what: string): GitHubReleaseEntry[] {
+  const releases: GitHubReleaseEntry[] = []
+  for (const page of pageArrays(parsed, what)) {
+    for (const entry of page) {
+      if (!isGitHubReleaseEntry(entry)) fail(`${what} returned a malformed release entry`)
+      releases.push(entry)
+    }
+  }
+  return releases
+}
+
+async function paginatedGh<T>(
+  input: PaginatedGhInput,
+  parse: (parsed: unknown, what: string) => T,
+): Promise<T> {
+  const result = await input.gh.run(
+    'gh',
+    ['api', '--paginate', '--slurp', input.endpoint],
+    input.tokenOptions,
+  )
+  if (result.timedOut === true) fail(`${input.what} timed out`)
+  if (result.exitCode !== 0) {
+    fail(`${input.what} could not be read: ${firstLine(result.stderr)}`)
+  }
+  return parse(parseJson(result.stdout, input.what), input.what)
+}
+
+export function paginatedGhApi(input: PaginatedGhInput): Promise<unknown[]> {
+  return paginatedGh(input, flattenedPages)
+}
+
+export function paginatedReleases(input: PaginatedGhInput): Promise<GitHubReleaseEntry[]> {
+  return paginatedGh(input, parseReleasePages)
+}
+
 /** The next version for a bump; a prerelease releases its own core version on a patch batch. */
 export function nextVersion(current: string, bump: ReleaseBump): string {
   const match = VERSION_TEXT.exec(current.trim())
@@ -132,7 +280,7 @@ export function nextVersion(current: string, bump: ReleaseBump): string {
 
 /** Every section body of one heading, up to the next heading of the same or a higher level. */
 function headingSection(text: string, heading: string): string {
-  const lines = text.split(/\r?\n/u)
+  const lines = markdownProseLines(text)
   const level = /^#+/u.exec(heading)?.[0].length ?? 3
   const bodies: string[] = []
   for (let index = 0; index < lines.length; index += 1) {
@@ -149,37 +297,142 @@ function headingSection(text: string, heading: string): string {
   return bodies.join('\n')
 }
 
-function withoutComments(text: string): string {
-  return text.replace(/<!--[\s\S]*?-->/gu, '')
+const MAX_CHANGE_SUMMARY = 1200
+
+/** A bounded plain-text summary of one archived proposal for release notes. */
+export function proposalSummary(text: string): string {
+  return markdownProseLines(text)
+    .map((line) => line.trim())
+    .filter(
+      (line) =>
+        line !== '' &&
+        !line.startsWith('#') &&
+        !/^(?:Fixes|Refs) #\d+$/u.test(line) &&
+        !/^[-*]\s+(?:none|n\/a)\.?$/iu.test(line),
+    )
+    .join(' ')
+    .replace(/\s+/gu, ' ')
+    .trim()
+    .slice(0, MAX_CHANGE_SUMMARY)
+}
+
+/** Explicit unresolved compatibility concerns recorded in commit or proposal text. */
+function compatibilityConcerns(text: string): string[] {
+  const rawLines = text.split(/\r?\n/u)
+  const lines = markdownProseLines(text)
+  const continuation = declarationContinuation(rawLines, lines)
+  const concerns: string[] = []
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? ''
+    const match = /^(?:unresolved\s+)?compatibility concern:\s*(.*)$/iu.exec(declarationLine(line))
+    if (match === null) continue
+    const listMarker = LIST_MARKER.exec(line)
+    const listIndent = listMarker === null ? undefined : (listMarker[1] ?? '').length
+    const concern = continuation(index, match[1] ?? '', listIndent).trim()
+    if (concern !== '') concerns.push(concern)
+  }
+  return concerns
 }
 
 /** Whether a section carries substantive content; a blank, comment-only, or "None." template does not. */
 function hasContent(text: string): boolean {
-  return withoutComments(text)
-    .split(/\r?\n/u)
-    .some((line) => {
-      const trimmed = line.trim()
-      return trimmed !== '' && !/^(?:none|n\/a)\.?$/iu.test(trimmed)
-    })
+  return markdownProseLines(text).some((line) => {
+    const trimmed = line.trim().replace(/^[-*]\s+/u, '')
+    return trimmed !== '' && !/^(?:none|n\/a)\.?$/iu.test(trimmed)
+  })
 }
 
 export interface ChangeClassification {
   readonly addsCapability: boolean
+  /** An explicit substantive breaking declaration, when the text carries one. */
+  readonly breaking?: boolean
   /** The removed capability or requirement, when the change removes one. */
   readonly removal?: string
 }
 
+function negatedBreaking(text: string): boolean {
+  const normalized = text.replace(/^[\s:;,.—–-]+/u, '').trim()
+  if (normalized === '') return true
+  return (
+    /^(?:none|n\/a|nothing)(?:\s*$|\s*[.;:,!—–-])/iu.test(normalized) ||
+    /^no\s+(?:breaking|incompatib)/iu.test(normalized) ||
+    /^not\s+(?:an?\s+)?(?:breaking|incompatible)\b/iu.test(normalized) ||
+    /^non[- ]?breaking\b/iu.test(normalized)
+  )
+}
+
+const LIST_MARKER = /^(\s*)(?:[-*+]|\d+[.)])\s+/u
+const BREAKING_DECLARATION =
+  /^BREAKING(?:\s+CHANGE|[ -]CHANGE)?\b\s*(?:\([^)]*\))?\s*(?:[:—–-]\s*)?(.*)$/iu
+
+/** Markdown prose with list and emphasis markers removed for declaration parsing. */
+function declarationProse(text: string): string {
+  return text.replace(/[*_]+/gu, '').trim()
+}
+
+/** One declaration line with its list marker and Markdown emphasis removed. */
+function declarationLine(line: string): string {
+  return declarationProse(line.replace(LIST_MARKER, ''))
+}
+
+/** Extends an empty declaration with prose from the following lines of the same list item. */
+function declarationContinuation(
+  rawLines: readonly string[],
+  lines: readonly string[],
+): (index: number, initial: string, listIndent?: number) => string {
+  return (index, initial, listIndent) => {
+    let combined = initial
+    if (combined.replace(/^[\s:;,.—–-]+/u, '').trim() !== '') return combined
+    for (let nextIndex = index + 1; nextIndex < lines.length; nextIndex += 1) {
+      const next = lines[nextIndex] ?? ''
+      const trimmed = next.trim()
+      if (trimmed === '') {
+        // A masked comment or fenced line ends the declaration, unlike a real blank line.
+        if ((rawLines[nextIndex] ?? '').trim() !== '') break
+        continue
+      }
+      if (/^#/u.test(trimmed)) break
+      const sibling = listIndent === undefined ? null : LIST_MARKER.exec(next)
+      if (sibling !== null && listIndent !== undefined && (sibling[1] ?? '').length <= listIndent)
+        break
+      combined += ` ${declarationLine(trimmed)}`
+      if (combined.replace(/^[\s:;,.—–-]+/u, '').trim() !== '') break
+    }
+    return combined
+  }
+}
+
+/** Whether text carries an explicit non-negated BREAKING declaration. */
+function hasBreakingDeclaration(text: string): boolean {
+  const rawLines = text.split(/\r?\n/u)
+  const lines = markdownProseLines(text)
+  const continuation = declarationContinuation(rawLines, lines)
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? ''
+    const listMarker = LIST_MARKER.exec(line)
+    const content = declarationLine(line)
+    const declaration = BREAKING_DECLARATION.exec(content)
+    if (declaration === null) continue
+    const listIndent = listMarker === null ? undefined : (listMarker[1] ?? '').length
+    const remainder = continuation(index, declaration[1] ?? '', listIndent)
+    if (!negatedBreaking(remainder)) return true
+  }
+  return false
+}
+
 /**
  * Classify one completed change from its proposal and delta specs. An empty
- * template section is not evidence; a removed capability or requirement is a
- * major decision the owner makes.
+ * template section or negated declaration is not evidence; a removed
+ * capability, removed requirement, or explicit BREAKING declaration is a major
+ * decision the owner makes.
  */
 export function classifyChangeText(text: string): ChangeClassification {
-  const newCapabilities = withoutComments(headingSection(text, '### New Capabilities'))
+  const newCapabilities = headingSection(text, '### New Capabilities')
   const removed = headingSection(text, '### Removed Capabilities')
   const added = headingSection(text, '## ADDED Requirements')
   const removedRequirements = headingSection(text, '## REMOVED Requirements')
-  const addsCapability = /^\s*-\s+\S/mu.test(newCapabilities) || hasContent(added)
+  const addsCapability = hasContent(newCapabilities) || hasContent(added)
+  const breaking = hasBreakingDeclaration(text)
   const removal = hasContent(removed)
     ? 'a removed capability'
     : hasContent(removedRequirements)
@@ -187,6 +440,7 @@ export function classifyChangeText(text: string): ChangeClassification {
       : undefined
   return {
     addsCapability,
+    ...(breaking ? { breaking: true } : {}),
     ...(removal === undefined ? {} : { removal }),
   }
 }
@@ -207,10 +461,22 @@ function declaredCapabilities(proposal: string): string[] {
   return [...names]
 }
 
+/** Whether `.openspec.yaml` explicitly declares the boolean `skip_specs: true`. */
+function declaresSkipSpecs(text: string): boolean {
+  try {
+    const document = parseDocument(text)
+    if (document.errors.length > 0) return false
+    const value: unknown = document.toJS()
+    return isRecord(value) && value.skip_specs === true
+  } catch {
+    return false
+  }
+}
+
 /**
  * An explicit classification a commit message declares outside OpenSpec:
- * conventional `feat:` describes a feature, and any `!` or `BREAKING CHANGE:`
- * marker describes a breaking change.
+ * conventional `feat:` describes a feature, and any `!` or substantive
+ * BREAKING declaration describes a breaking change.
  */
 export function declaredClassification(
   subject: string,
@@ -218,8 +484,7 @@ export function declaredClassification(
 ): 'breaking' | 'feature' | undefined {
   const title = subject.trim()
   const breaking =
-    /^[a-z]+(?:\([^)]*\))?!:?/iu.test(title) ||
-    /^(?:BREAKING[ -]CHANGE):/imu.test(`${title}\n${body}`)
+    /^[a-z]+(?:\([^)]*\))?!:?/iu.test(title) || hasBreakingDeclaration(`${title}\n${body}`)
   if (breaking) return 'breaking'
   return /^(?:feat|feature)(?:\([^)]*\))?:/iu.test(title) ? 'feature' : undefined
 }
@@ -235,6 +500,9 @@ interface WindowState {
   issues: number[]
   excludedIssues: number[]
   competingReleasePullRequest?: number
+  dependencyOnly?: boolean
+  recovery?: ReleaseRecovery
+  recoveryBlocker?: string
 }
 
 interface WindowOutcome {
@@ -248,9 +516,23 @@ interface WindowOutcome {
 }
 
 function finishPlan(state: WindowState, outcome: WindowOutcome): ReleaseWindowPlan {
+  const recoveryBlocker = state.recoveryBlocker
+  const blockers = [
+    ...new Set([
+      ...(outcome.blockers ?? []),
+      ...(recoveryBlocker === undefined ? [] : [recoveryBlocker]),
+    ]),
+  ]
+  const decision: ReleaseDecision = recoveryBlocker === undefined ? outcome.decision : 'blocked'
+  const reason =
+    recoveryBlocker === undefined
+      ? outcome.reason
+      : outcome.decision === 'blocked'
+        ? `${outcome.reason}; ${recoveryBlocker}`
+        : `${recoveryBlocker}; ${outcome.reason}`
   return {
-    decision: outcome.decision,
-    reason: outcome.reason,
+    decision,
+    reason,
     classification: outcome.classification,
     head: state.head,
     ...(state.baseline === undefined ? {} : { baseline: state.baseline }),
@@ -261,14 +543,55 @@ function finishPlan(state: WindowState, outcome: WindowOutcome): ReleaseWindowPl
     filesTruncated: state.filesTruncated,
     issues: state.issues,
     excludedIssues: state.excludedIssues,
-    blockers: outcome.blockers ?? [],
+    blockers,
     deferred: outcome.deferred ?? false,
+    ...(state.dependencyOnly === true ? { dependencyOnly: true } : {}),
     ...(state.competingReleasePullRequest === undefined
       ? {}
       : { competingReleasePullRequest: state.competingReleasePullRequest }),
-    ...(outcome.bump === undefined ? {} : { bump: outcome.bump }),
-    ...(outcome.version === undefined ? {} : { version: outcome.version }),
+    ...(decision === 'blocked'
+      ? {}
+      : {
+          ...(outcome.bump === undefined ? {} : { bump: outcome.bump }),
+          ...(outcome.version === undefined ? {} : { version: outcome.version }),
+        }),
+    ...(state.recovery === undefined ? {} : { recovery: state.recovery }),
   }
+}
+
+/** The previous release blocks a new plan while it is unfinished, failed, or inconsistent. */
+function priorReleaseRecovery(observation: ReleaseObservation): ReleaseRecovery | undefined {
+  if (!observation.found || observation.phase === 'none') return undefined
+  const phase = observation.phase
+  if (phase === 'completed' || phase === 'no_changes' || phase === 'deferred') return undefined
+  const active =
+    phase === 'prepared' ||
+    phase === 'push_pending' ||
+    phase === 'ci_pending' ||
+    phase === 'published' ||
+    phase === 'closing_issues'
+  if (!active && observation.recoveryStage === undefined && observation.incident === undefined) {
+    return undefined
+  }
+  return {
+    phase,
+    reason: observation.reason,
+    ...(observation.recoveryStage === undefined
+      ? {}
+      : { recoveryStage: observation.recoveryStage }),
+    ...(observation.incident === undefined ? {} : { incident: observation.incident }),
+    ...(observation.state?.version === undefined || observation.state.version === ''
+      ? {}
+      : { version: observation.state.version }),
+    ...(observation.tag === undefined ? {} : { tag: observation.tag.name }),
+  }
+}
+
+function recoveryBlockerOf(recovery: ReleaseRecovery): string {
+  const release = recovery.tag ?? (recovery.version === undefined ? '' : `v${recovery.version}`)
+  const stage =
+    recovery.recoveryStage === undefined ? '' : ` (recovery stage: ${recovery.recoveryStage})`
+  return `the previous release${release === '' ? '' : ` ${release}`} is unfinished in phase ${recovery.phase}${stage}: ${recovery.reason}; reconcile it with backlog_release status before preparing another release`
 }
 
 /** One commit log record: `%H%x1f%s%x1e` or `%H%x1f%b%x1e`. */
@@ -336,10 +659,63 @@ function parsePullRequests(value: unknown, what: string): PullRequestEntry[] {
   return entries
 }
 
-/** The issues one pull request body names with a standalone `Refs` line. */
+function normalizePullRequest(entry: unknown): unknown {
+  if (!isRecord(entry)) return entry
+  const head = isRecord(entry.head) ? entry.head : undefined
+  const base = isRecord(entry.base) ? entry.base : undefined
+  const author = isRecord(entry.user) ? entry.user : undefined
+  const headRepo = head !== undefined && isRecord(head.repo) ? head.repo : undefined
+  const owner = headRepo !== undefined && isRecord(headRepo.owner) ? headRepo.owner : undefined
+  return {
+    number: entry.number,
+    headRefName: head?.ref,
+    baseRefName: base?.ref,
+    title: entry.title,
+    body: entry.body,
+    ...(typeof entry.merge_commit_sha === 'string' && entry.merge_commit_sha !== ''
+      ? { mergeCommit: { oid: entry.merge_commit_sha } }
+      : {}),
+    ...(author === undefined ? {} : { author: { login: author.login, id: author.id } }),
+    ...(owner === undefined ? {} : { headRepositoryOwner: { login: owner.login } }),
+  }
+}
+
+export async function competingReleasePullRequest(input: {
+  readonly gh: CommandRunner
+  readonly root: string
+  readonly tokenOptions: {
+    readonly cwd: string
+    readonly env?: NodeJS.ProcessEnv
+    readonly signal?: AbortSignal
+  }
+}): Promise<number | undefined> {
+  const openList = (
+    await paginatedGhApi({
+      gh: input.gh,
+      root: input.root,
+      tokenOptions: input.tokenOptions,
+      endpoint: 'repos/{owner}/{repo}/pulls?state=open&per_page=100',
+      what: 'the open pull requests',
+    })
+  ).map(normalizePullRequest)
+  for (const entry of openList) {
+    if (
+      !isRecord(entry) ||
+      typeof entry.number !== 'number' ||
+      typeof entry.headRefName !== 'string'
+    ) {
+      fail('the open pull requests returned a malformed pull request entry')
+    }
+    if (!entry.headRefName.startsWith(RELEASE_PREFIX)) continue
+    return entry.number
+  }
+  return undefined
+}
+
+/** The issues one pull request body names with a standalone `Refs` line in Markdown prose. */
 export function attributedIssues(body: string): number[] {
   const found = new Set<number>()
-  for (const line of body.split(/\r?\n/u)) {
+  for (const line of markdownProseLines(body)) {
     const match = /^Refs #(\d+)$/u.exec(line.trim())
     if (match?.[1] !== undefined) found.add(Number(match[1]))
   }
@@ -410,6 +786,25 @@ async function readRevisionFile(
   return shown.stdout
 }
 
+/** The manifest version a release tag carries, or undefined when the tag cannot prove it. */
+async function tagManifestVersion(
+  git: CommandRunner,
+  tag: string,
+  path: string,
+  options: { readonly cwd: string; readonly signal?: AbortSignal },
+): Promise<string | undefined> {
+  const shown = await git.run('git', ['show', `${tag}:${path}`], options)
+  if (shown.exitCode !== 0) return undefined
+  try {
+    const parsed: unknown = JSON.parse(shown.stdout)
+    if (!isRecord(parsed) || typeof parsed.version !== 'string') return undefined
+    const version = parsed.version.trim()
+    return version === '' ? undefined : version
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * The release plan for the pinned `origin/main` head.
  *
@@ -422,6 +817,9 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     cwd: input.root,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   }
+  const storedIdentity = input.appLogin === undefined ? await readIdentity(input.root) : undefined
+  const appLogin = (input.appLogin ?? storedIdentity?.appLogin ?? '').trim()
+  const appAccountId = input.appAccountId ?? storedIdentity?.appAccountId
   const tokenOptions =
     input.token === undefined ? options : { ...options, env: appTokenEnv(input.token) }
   const fetched = await input.git.run(
@@ -448,6 +846,38 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     issues: [],
     excludedIssues: [],
   }
+  let repositoryOwner = ''
+  if (input.gh !== undefined) {
+    const repository = await input.gh.run(
+      'gh',
+      ['repo', 'view', '--json', 'nameWithOwner'],
+      tokenOptions,
+    )
+    const parsedRepository =
+      repository.exitCode === 0 ? parseJson(repository.stdout, 'gh repo view') : undefined
+    const repositoryName =
+      isRecord(parsedRepository) && typeof parsedRepository.nameWithOwner === 'string'
+        ? parsedRepository.nameWithOwner
+        : ''
+    if (repository.exitCode !== 0 || !/^[^/]+\/[^/]+$/u.test(repositoryName)) {
+      fail('the repository identity could not be read; no implementation merge can be confirmed')
+    }
+    repositoryOwner = repositoryName.split('/')[0] as string
+  }
+  if (input.gh !== undefined && input.token !== undefined) {
+    const observation = await observeRelease({
+      root: input.root,
+      git: input.git,
+      gh: input.gh,
+      token: input.token,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    const recovery = priorReleaseRecovery(observation)
+    if (recovery !== undefined) {
+      state.recovery = recovery
+      state.recoveryBlocker = recoveryBlockerOf(recovery)
+    }
+  }
 
   /** Every published stable release tag the checkout carries whose target is on `head` history. */
   const applicableTags: Array<{ tag: string; version: string }> = []
@@ -465,35 +895,22 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
       if (version !== undefined) applicableTags.push({ tag: `v${version}`, version })
     }
   } else {
-    // shortcut: 100 published releases; a repository with more history needs
-    // pagination before the applicable baseline can fall outside this page.
-    const releases = await input.gh.run(
-      'gh',
-      ['release', 'list', '--limit', '100', '--json', 'tagName,isDraft,isPrerelease,publishedAt'],
+    const parsed = await paginatedReleases({
+      gh: input.gh,
+      root: input.root,
       tokenOptions,
-    )
-    if (releases.exitCode !== 0) {
-      fail(`the published releases could not be read: ${firstLine(releases.stderr)}`)
-    }
-    const parsed = parseJson(releases.stdout, 'gh release list')
-    if (!Array.isArray(parsed)) fail('gh release list did not return a list')
-    if (parsed.length >= 100) {
-      fail(
-        'gh release list reached its 100-release page limit; pagination is required before the release baseline can be decided',
-      )
-    }
+      endpoint: 'repos/{owner}/{repo}/releases?per_page=100',
+      what: 'the published releases',
+    })
     const published: Array<{ tag: string; version: string; publishedAt: string }> = []
     for (const entry of parsed) {
-      if (!isRecord(entry) || typeof entry.tagName !== 'string') {
-        fail('gh release list returned a malformed release entry')
-      }
-      if (entry.isDraft === true || entry.isPrerelease === true) continue
-      const version = STABLE_TAG.exec(entry.tagName)?.[1]
+      if (entry.draft || entry.prerelease) continue
+      const version = STABLE_TAG.exec(entry.tag_name)?.[1]
       if (version === undefined) continue
       published.push({
-        tag: entry.tagName,
+        tag: entry.tag_name,
         version,
-        publishedAt: typeof entry.publishedAt === 'string' ? entry.publishedAt : '',
+        publishedAt: entry.published_at ?? '',
       })
     }
     published.sort((left, right) => right.publishedAt.localeCompare(left.publishedAt))
@@ -528,16 +945,29 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
   }
   state.baseline = baseline
 
-  const tagVersion = manifestVersion(
-    await readRevisionFile(input.git, baseline.tag, 'package.json', options),
-    `${baseline.tag} package.json`,
-  )
-  if (tagVersion !== baseline.version) {
-    return finishPlan(state, {
-      decision: 'blocked',
-      classification: 'maintenance',
-      reason: `the release tag ${baseline.tag} points at package version ${tagVersion}; reconcile the published release before preparing another`,
-    })
+  for (const [path, label] of [
+    ['package.json', 'package'],
+    ['packages/setup/package.json', 'setup package'],
+  ] as const) {
+    const version = await tagManifestVersion(input.git, baseline.tag, path, options)
+    if (version === undefined) {
+      const reason = `the release tag ${baseline.tag} carries no readable ${path}; reconcile the published release before preparing another`
+      return finishPlan(state, {
+        decision: 'blocked',
+        classification: 'maintenance',
+        reason,
+        blockers: [reason],
+      })
+    }
+    if (version !== baseline.version) {
+      const reason = `the release tag ${baseline.tag} points at ${label} version ${version}; reconcile the published release before preparing another`
+      return finishPlan(state, {
+        decision: 'blocked',
+        classification: 'maintenance',
+        reason,
+        blockers: [reason],
+      })
+    }
   }
   const headVersion = manifestVersion(
     await readRevisionFile(input.git, head, 'package.json', options),
@@ -555,10 +985,24 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     })
   }
   if (head === baseline.commit) {
+    if (input.gh !== undefined) {
+      const competing = await competingReleasePullRequest({
+        gh: input.gh,
+        root: input.root,
+        tokenOptions,
+      })
+      if (competing !== undefined) state.competingReleasePullRequest = competing
+    }
+    const competing = state.competingReleasePullRequest
     return finishPlan(state, {
       decision: 'no_changes',
       classification: 'empty',
-      reason: `origin/${TARGET_BRANCH} equals the published release ${baseline.tag}; no unpublished change is eligible`,
+      reason:
+        `origin/${TARGET_BRANCH} equals the published release ${baseline.tag}; no unpublished change is eligible` +
+        (competing === undefined
+          ? ''
+          : `; the open release pull request #${String(competing)} defers publication`),
+      ...(competing === undefined ? {} : { deferred: true }),
     })
   }
   if (headVersion !== baseline.version) {
@@ -620,76 +1064,25 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
   state.issues = [...window.value.issues]
 
   let mergedPullRequests: PullRequestEntry[] = []
-  let repositoryOwner = ''
   if (input.gh !== undefined) {
-    const repository = await input.gh.run(
-      'gh',
-      ['repo', 'view', '--json', 'nameWithOwner'],
-      tokenOptions,
+    const mergedParsed = (
+      await paginatedGhApi({
+        gh: input.gh,
+        root: input.root,
+        tokenOptions,
+        endpoint: 'repos/{owner}/{repo}/pulls?state=closed&per_page=100',
+        what: 'the merged pull requests',
+      })
     )
-    const parsedRepository =
-      repository.exitCode === 0 ? parseJson(repository.stdout, 'gh repo view') : undefined
-    const repositoryName =
-      isRecord(parsedRepository) && typeof parsedRepository.nameWithOwner === 'string'
-        ? parsedRepository.nameWithOwner
-        : ''
-    if (repository.exitCode !== 0 || !/^[^/]+\/[^/]+$/u.test(repositoryName)) {
-      fail('the repository identity could not be read; no implementation merge can be confirmed')
-    }
-    repositoryOwner = repositoryName.split('/')[0] as string
-    // shortcut: 100 merged pull requests; a window with more merges classifies
-    // its older commits as direct commits, so paginate before a window can exceed that.
-    const merged = await input.gh.run(
-      'gh',
-      [
-        'pr',
-        'list',
-        '--state',
-        'merged',
-        '--limit',
-        '100',
-        '--json',
-        'number,headRefName,baseRefName,mergeCommit,title,body,author,headRepositoryOwner',
-      ],
+      .filter((entry) => !isRecord(entry) || entry.merged_at !== null)
+      .map(normalizePullRequest)
+    mergedPullRequests = parsePullRequests(mergedParsed, 'the merged pull requests')
+    const competing = await competingReleasePullRequest({
+      gh: input.gh,
+      root: input.root,
       tokenOptions,
-    )
-    if (merged.exitCode !== 0) {
-      fail(`the merged pull requests could not be read: ${firstLine(merged.stderr)}`)
-    }
-    const mergedParsed = parseJson(merged.stdout, 'gh pr list')
-    if (Array.isArray(mergedParsed) && mergedParsed.length >= 100) {
-      fail(
-        'gh pr list (merged) reached its 100-pull-request page limit; pagination is required before the release window can be decided',
-      )
-    }
-    mergedPullRequests = parsePullRequests(mergedParsed, 'gh pr list')
-    const open = await input.gh.run(
-      'gh',
-      ['pr', 'list', '--state', 'open', '--limit', '100', '--json', 'number,headRefName'],
-      tokenOptions,
-    )
-    if (open.exitCode !== 0) {
-      fail(`the open pull requests could not be read: ${firstLine(open.stderr)}`)
-    }
-    const openList = parseJson(open.stdout, 'gh pr list')
-    if (!Array.isArray(openList)) fail('gh pr list (open) did not return a list')
-    if (openList.length >= 100) {
-      fail(
-        'gh pr list (open) reached its 100-pull-request page limit; pagination is required before competing release pull requests can be ruled out',
-      )
-    }
-    for (const entry of openList) {
-      if (
-        !isRecord(entry) ||
-        typeof entry.number !== 'number' ||
-        typeof entry.headRefName !== 'string'
-      ) {
-        fail('gh pr list (open) returned a malformed pull request entry')
-      }
-      if (!entry.headRefName.startsWith(RELEASE_PREFIX)) continue
-      state.competingReleasePullRequest = entry.number
-      break
-    }
+    })
+    if (competing !== undefined) state.competingReleasePullRequest = competing
   }
   const confirmedAutomation = (entry: PullRequestEntry): boolean => {
     if (!entry.headRefName.startsWith(IMPLEMENTATION_PREFIX)) return false
@@ -702,7 +1095,6 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     ) {
       return false
     }
-    const appLogin = input.appLogin?.trim() ?? ''
     if (entry.authorLogin === undefined || appLogin === '') return false
     return isAppAccount(
       {
@@ -711,7 +1103,7 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
       },
       {
         login: appLogin,
-        ...(input.appAccountId === undefined ? {} : { id: input.appAccountId }),
+        ...(appAccountId === undefined ? {} : { id: appAccountId }),
       },
     )
   }
@@ -775,22 +1167,32 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
               .filter((line) => line.endsWith('/spec.md'))
           : []
       if (deltaPaths.length === 0) {
-        return finishPlan(state, {
-          decision: 'blocked',
-          classification: 'maintenance',
-          reason: `the archived change ${directory} of implementation pull request #${String(number)} has no readable delta spec in ${head.slice(0, 12)}; the release class cannot be decided`,
-        })
+        const metadata = await input.git.run(
+          'git',
+          ['show', `${head}:${directory}/.openspec.yaml`],
+          options,
+        )
+        if (metadata.exitCode !== 0 || !declaresSkipSpecs(metadata.stdout)) {
+          return finishPlan(state, {
+            decision: 'blocked',
+            classification: 'maintenance',
+            reason: `the archived change ${directory} of implementation pull request #${String(number)} has no readable delta spec and no explicit skip_specs: true marker in ${head.slice(0, 12)}; the release class cannot be decided`,
+          })
+        }
       }
       archived.add(directory)
     }
   }
 
   const classifications = new Map<string, ChangeClassification>()
+  const recordedConcerns: string[] = []
   let archivedFeature = false
   let archivedBreaking = false
   const archivedBlockers: string[] = []
   for (const directory of [...archived].sort()) {
     const proposal = await readRevisionFile(input.git, head, `${directory}/proposal.md`, options)
+    recordedConcerns.push(...compatibilityConcerns(proposal))
+    const supportingTexts: string[] = []
     for (const artifact of ['design.md', 'tasks.md']) {
       const shownArtifact = await input.git.run(
         'git',
@@ -804,6 +1206,8 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
           reason: `the archived change ${directory} is incomplete: ${artifact} is missing from ${head}`,
         })
       }
+      recordedConcerns.push(...compatibilityConcerns(shownArtifact.stdout))
+      supportingTexts.push(shownArtifact.stdout)
     }
     const listed = await input.git.run(
       'git',
@@ -828,6 +1232,7 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
         })
       }
       deltaTexts.set(capability, shown.stdout)
+      recordedConcerns.push(...compatibilityConcerns(shown.stdout))
     }
     const declared = declaredCapabilities(proposal)
     const missing = declared.filter((capability) => !deltaTexts.has(capability))
@@ -842,16 +1247,23 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     // Each delta is classified on its own, and removal wins unconditionally
     // over an addition in another delta: no joined text can hide a removal.
     let addsCapability = false
+    let breaking = supportingTexts.some((text) => hasBreakingDeclaration(text))
     let removal: string | undefined
     for (const text of [proposal, ...deltaTexts.values()]) {
       const classified = classifyChangeText(text)
       if (classified.addsCapability) addsCapability = true
+      if (classified.breaking === true) breaking = true
       if (classified.removal !== undefined && removal === undefined) removal = classified.removal
     }
     classifications.set(name, {
       addsCapability,
+      ...(breaking ? { breaking: true } : {}),
       ...(removal === undefined ? {} : { removal }),
     })
+    if (breaking) {
+      archivedBreaking = true
+      archivedBlockers.push(`the archived change ${name} declares a breaking change`)
+    }
     if (removal !== undefined) {
       archivedBreaking = true
       archivedBlockers.push(`the archived change ${name} removes ${removal}`)
@@ -861,6 +1273,7 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
       name,
       directory,
       issues: window.value.changes.get(name) ?? [],
+      summary: proposalSummary(proposal),
     })
   }
 
@@ -868,13 +1281,34 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     entry.headRefName.startsWith('automation/dependencies/'),
   )
   const dependencyShas = new Set<string>()
+  const dependencyCommitOwners = new Map<string, PullRequestEntry>()
   for (const entry of dependencyMerges) {
     if (entry.mergeCommit === undefined) continue
     const merge = entry.mergeCommit
     dependencyShas.add(merge)
-    // A dependency PR merged with --merge brings its own branch commits into
-    // the first-parent history; excluding only the merge tip would classify
-    // them as direct main-branch changes and trigger a release.
+    dependencyCommitOwners.set(merge, entry)
+    // A two-parent dependency merge brings its own branch commits into the
+    // unreleased window; a single-parent squash merge carries its change in
+    // the commit itself. Record the merge and its branch commits, when any,
+    // as compatible maintenance contributions of that pull request.
+    const inspected = await input.git.run(
+      'git',
+      ['rev-list', '--parents', '-n', '1', merge],
+      options,
+    )
+    if (inspected.exitCode !== 0) {
+      return finishPlan(state, {
+        decision: 'blocked',
+        classification: 'maintenance',
+        reason: `the dependency merge ${merge} could not be resolved to its parents; the release window cannot be classified`,
+      })
+    }
+    const parents = inspected.stdout
+      .trim()
+      .split(/\s+/u)
+      .slice(1)
+      .filter((sha) => sha !== '')
+    if (parents.length < 2) continue
     const branch = await input.git.run(
       'git',
       ['rev-list', `${merge}^2`, '--not', `${merge}^1`],
@@ -889,15 +1323,18 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     }
     for (const line of branch.stdout.split(/\r?\n/u)) {
       const sha = line.trim()
-      if (sha !== '') dependencyShas.add(sha)
+      if (sha !== '') {
+        dependencyShas.add(sha)
+        dependencyCommitOwners.set(sha, entry)
+      }
     }
   }
-  const commitLog = rawLog.filter((record) => !dependencyShas.has(record.sha))
   const mergedByCommit = new Map<string, PullRequestEntry>()
   for (const entry of inWindow) {
     if (entry.mergeCommit !== undefined) mergedByCommit.set(entry.mergeCommit, entry)
   }
-  for (const record of commitLog) {
+  for (const [sha, entry] of dependencyCommitOwners) mergedByCommit.set(sha, entry)
+  for (const record of rawLog) {
     const entry = mergedByCommit.get(record.sha)
     const automation = entry !== undefined && confirmedAutomation(entry)
     const path: ContributionPath =
@@ -905,7 +1342,6 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     state.commits.push({ sha: record.sha, subject: record.text.trim(), path })
   }
   state.pullRequests = inWindow
-    .filter((entry) => !entry.headRefName.startsWith('automation/dependencies/'))
     .map((entry) => {
       const automation = confirmedAutomation(entry)
       const changeName = automation ? entry.headRefName.slice(IMPLEMENTATION_PREFIX.length) : ''
@@ -918,48 +1354,34 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
     })
     .sort((left, right) => left.number - right.number)
 
-  if (
+  state.dependencyOnly =
     dependencyMerges.length > 0 &&
-    state.commits.length === 0 &&
+    rawLog.every((record) => dependencyShas.has(record.sha)) &&
     state.changes.length === 0 &&
     state.issues.length === 0
-  ) {
-    return finishPlan(state, {
-      decision: 'no_changes',
-      classification: 'empty',
-      reason:
-        'only dependency update pull requests merged after the last release; no release content is eligible',
-    })
-  }
 
   // Eligibility: a completed issue the tracker closed as wontfix or invalid is
   // not released content. The caller reads the labels; the Host owns the rule.
   if (input.gh !== undefined && state.issues.length > 0) {
-    // shortcut: 200 issues; a completed set beyond one page leaves the extra
-    // labels unread, so paginate when a release can complete more issues.
-    const listedIssues = await input.gh.run(
-      'gh',
-      ['issue', 'list', '--state', 'all', '--limit', '200', '--json', 'number,labels'],
-      tokenOptions,
-    )
-    if (listedIssues.exitCode !== 0) {
-      fail(`the issue labels could not be read: ${firstLine(listedIssues.stderr)}`)
-    }
-    const parsed = parseJson(listedIssues.stdout, 'gh issue list')
-    if (!Array.isArray(parsed)) fail('gh issue list did not return a list')
-    if (parsed.length >= 200) {
-      fail(
-        'gh issue list reached its 200-issue page limit; pagination is required before issue eligibility can be decided',
-      )
-    }
     const labels = new Map<number, string[]>()
-    for (const entry of parsed) {
+    for (const issue of state.issues) {
+      const shown = await input.gh.run(
+        'gh',
+        ['api', `repos/{owner}/{repo}/issues/${String(issue)}`],
+        tokenOptions,
+      )
+      if (shown.exitCode !== 0) {
+        fail(
+          `the labels of completed issue #${String(issue)} could not be read: ${firstLine(shown.stderr)}`,
+        )
+      }
+      const entry = parseJson(shown.stdout, `the completed issue #${String(issue)}`)
       if (!isRecord(entry) || typeof entry.number !== 'number' || !Array.isArray(entry.labels)) {
-        fail('gh issue list returned a malformed issue entry')
+        fail(`the completed issue #${String(issue)} returned a malformed issue entry`)
       }
       const names = entry.labels.map((label) => {
         if (!isRecord(label) || typeof label.name !== 'string') {
-          fail(`gh issue list returned a malformed label on issue #${String(entry.number)}`)
+          fail(`the completed issue #${String(issue)} returned a malformed label`)
         }
         return label.name
       })
@@ -984,7 +1406,7 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
   let feature = archivedFeature
   let breaking = archivedBreaking
   for (const entry of inWindow) {
-    if (!entry.headRefName.startsWith(IMPLEMENTATION_PREFIX)) continue
+    if (!confirmedAutomation(entry)) continue
     const missing = attributedIssues(entry.body).filter((issue) => !canonicalIssues.has(issue))
     if (missing.length === 0) continue
     blockers.push(
@@ -993,18 +1415,23 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
         .join(', ')} but the archived proposals carry no completion directive for it`,
     )
   }
-  for (const record of commitLog) {
-    const declared = declaredClassification(record.text.trim(), bodyByCommit.get(record.sha) ?? '')
+  for (const record of rawLog) {
+    const subject = record.text.trim()
+    const body = bodyByCommit.get(record.sha) ?? ''
+    const declared = declaredClassification(subject, body)
     if (declared === 'breaking') {
       breaking = true
       blockers.push(`the commit ${record.sha.slice(0, 12)} declares a breaking change`)
     }
     if (declared === 'feature') feature = true
+    recordedConcerns.push(...compatibilityConcerns(`${subject}\n${body}`))
   }
-  for (const concern of input.concerns ?? []) {
-    if (concern.trim() === '') continue
+  const concerns = [
+    ...new Set([...(input.concerns ?? []), ...recordedConcerns].map((concern) => concern.trim())),
+  ].filter((concern) => concern !== '')
+  for (const concern of concerns) {
     breaking = true
-    blockers.push(`an unresolved compatibility concern: ${concern.trim()}`)
+    blockers.push(`an unresolved compatibility concern: ${concern}`)
   }
 
   if (blockers.length > 0) {

@@ -340,6 +340,8 @@ class ContinuousHarness {
       }
     | undefined
   private readonly planDigest = 'plan-digest-unchanged-fixture-v1'
+  private legacyNextDeadline: number | null = null
+  private legacyExpiryOrdinal = 0
 
   constructor(private readonly mutation?: Mutation) {
     this.schedule = createAssessmentSchedule({
@@ -776,6 +778,20 @@ class ContinuousHarness {
         )
       }
     }
+    const partitionTasks = new Set(proposedPartitions.flatMap((child) => child.taskIds))
+    for (const lane of lanes) {
+      if (this.activeConfirmedAttempt(lane.id) === undefined) continue
+      for (const task of lane.tasks) {
+        const obligationId = taskObligationId(lane.unitId, task)
+        if (this.settled.has(obligationId) || partitionTasks.has(task)) continue
+        if (retainedConstraints.some((item) => item.obligationId === obligationId)) continue
+        retainedConstraints.push({
+          obligationId,
+          reason: `owned by confirmed write lane ${lane.id} at fingerprint ${laneFingerprint(lane)} writing ${lane.paths.join(', ')}`,
+          releaseCondition: `worker settlement for ${lane.id} verified with task ${task} delivered`,
+        })
+      }
+    }
     const result: AssessmentResult = {
       assessmentId: capture.assessmentId,
       triggerIds: capture.triggerIds,
@@ -999,6 +1015,18 @@ class ContinuousHarness {
 
   private maybeAssess(at: number): void {
     if (this.schedule.terminal !== null || this.schedule.suspended !== null) return
+    if (this.legacyNextDeadline !== null && at >= this.legacyNextDeadline) {
+      while (this.legacyNextDeadline !== null && at >= this.legacyNextDeadline) {
+        const deadline: number = this.legacyNextDeadline
+        this.legacyExpiryOrdinal += 1
+        this.recordTrigger({
+          triggerId: `${EXECUTION_ID}:progress_expiry:${String(this.legacyExpiryOrdinal)}`,
+          kind: 'progress_expiry',
+          observedAt: deadline,
+        })
+        this.legacyNextDeadline = deadline + 900_000
+      }
+    }
     if (this.mutation === 'assess_only_at_intake' && this.plannerCalls > 0) return
     if (
       this.mutation === 'skip_unchanged_plan_digest' &&
@@ -1019,6 +1047,7 @@ class ContinuousHarness {
     const captured = captureAssessmentInputs(this.schedule, at, { inputDigest: digest })
     this.schedule = captured.schedule
     if (captured.capture === null) return
+    this.legacyNextDeadline = at + 900_000
     for (const trigger of captured.triggers) {
       if (!this.triggers.some((item) => item.triggerId === trigger.triggerId)) {
         this.triggers.push(trigger)
@@ -1207,9 +1236,9 @@ class ContinuousHarness {
     if (
       this.schedule.terminal === null &&
       this.schedule.suspended === null &&
-      this.schedule.nextAssessmentAt !== null
+      this.legacyNextDeadline !== null
     ) {
-      times.push(this.schedule.nextAssessmentAt)
+      times.push(this.legacyNextDeadline)
     }
     const current = this.clock.now()
     const upcoming = times.filter(

@@ -125,12 +125,37 @@ export async function rememberRetiredRoot(
   child: string,
   root: string,
   session: string,
+  link: { readonly change?: string; readonly lane?: string } = {},
 ): Promise<boolean> {
+  let change = link.change
+  let lane = link.lane
+  if (change === undefined || lane === undefined) {
+    try {
+      const existing = JSON.parse(await readFile(entryPath(workspace, child, session), 'utf8')) as {
+        readonly change?: unknown
+        readonly lane?: unknown
+      }
+      if (change === undefined && typeof existing.change === 'string') change = existing.change
+      if (lane === undefined && typeof existing.lane === 'string') lane = existing.lane
+    } catch {
+      // A missing or unreadable record contributes no link.
+    }
+  }
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       const path = entryPath(workspace, child, session)
       await mkdir(join(workspace, DIR), { recursive: true })
-      await writeFile(path, `${JSON.stringify({ child, root, session })}\n`, 'utf8')
+      await writeFile(
+        path,
+        `${JSON.stringify({
+          child,
+          root,
+          session,
+          ...(change === undefined ? {} : { change }),
+          ...(lane === undefined ? {} : { lane }),
+        })}\n`,
+        'utf8',
+      )
       return true
     } catch {
       // Retry a transient write failure; the reservation stays until it lands.

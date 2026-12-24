@@ -1,13 +1,20 @@
 import { isDeepStrictEqual } from 'node:util'
 import type { CommandRunner } from './command.js'
 import { appTokenEnv } from './github.js'
-import { ensureReleaseIncident, type ReleaseIncidentResult } from './release-incident.js'
+import {
+  ensureReleaseIncident,
+  incidentMarker,
+  type ReleaseIncidentResult,
+  releaseIdentityOf,
+} from './release-incident.js'
+import { markdownProseLines } from './release-markdown.js'
 import { type ReleaseMonitorDecision, releaseMonitorDecision } from './release-monitor.js'
 import {
   type ReleasePhase,
   type ReleaseState,
   type ReleaseWorkflowRun,
   readReleaseState,
+  releaseRunIdProblem,
   updateReleaseState,
   writeReleaseReport,
 } from './release-state.js'
@@ -33,6 +40,14 @@ const FAILED_CONCLUSIONS = new Set([
   'startup_failure',
   'action_required',
 ])
+const RECOVERY_TITLE = /^release recovery ([0-9a-f]{40}) (release|close-issues|publish)$/u
+const RECOVERY_RUN_JQ =
+  '{total_count: .total_count, workflow_runs: [.workflow_runs[] | {id, status, conclusion, html_url, display_title, event, head_sha, name, run_attempt, created_at}]}'
+const RECOVERY_PAGE_SIZE = 100
+const RECOVERY_MAX_PAGES = 1000
+const STATUS_PAGE_SIZE = 100
+const STATUS_MAX_PAGES = 1000
+const CLOSEOUT_CONTEXT = 'dsh-studio/closeout'
 
 function fail(message: string): never {
   throw new Error(`backlog release status: ${message}`)
@@ -115,13 +130,328 @@ function workflowRunFrom(value: Record<string, unknown>): ReleaseWorkflowRun | u
     ...(typeof value.name === 'string' ? { name: value.name } : {}),
     ...(status === undefined ? {} : { status }),
     ...(conclusion === undefined ? {} : { conclusion }),
+    ...(typeof value.createdAt === 'string' ? { createdAt: value.createdAt } : {}),
   }
 }
 
-/** Parse the trailers of one release commit message; all three must be present. */
-function releaseTrailers(
-  body: string,
-): { version: string; baselineTag: string; head: string; occurrence?: string } | undefined {
+function runNumericId(entry: Record<string, unknown>): number | undefined {
+  const id = entry.databaseId ?? entry.id
+  const value =
+    typeof id === 'number' ? id : typeof id === 'string' && /^\d+$/u.test(id) ? Number(id) : NaN
+  return Number.isSafeInteger(value) && value >= 0 ? value : undefined
+}
+
+function runCreatedAt(entry: Record<string, unknown>): number | undefined {
+  const raw = entry.createdAt ?? entry.created_at
+  if (typeof raw !== 'string') return undefined
+  const at = Date.parse(raw)
+  return Number.isNaN(at) ? undefined : at
+}
+
+function runAttempt(entry: Record<string, unknown>): number {
+  const raw = entry.attempt ?? entry.run_attempt
+  const value =
+    typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string' && /^[1-9]\d*$/u.test(raw)
+        ? Number(raw)
+        : NaN
+  return Number.isSafeInteger(value) && value >= 1 ? value : 1
+}
+
+function jobsOf(payload: unknown): readonly unknown[] | undefined {
+  return Array.isArray(payload)
+    ? payload
+    : isRecord(payload) && Array.isArray(payload.jobs)
+      ? payload.jobs
+      : undefined
+}
+
+function closeoutJobOutcome(payload: unknown): 'success' | 'none' | undefined {
+  const jobs = jobsOf(payload)
+  if (jobs === undefined) return undefined
+  return jobs.some(
+    (job) =>
+      isRecord(job) &&
+      job.name === 'close-issues' &&
+      job.conclusion === 'success' &&
+      (job.status === undefined || job.status === 'completed'),
+  )
+    ? 'success'
+    : 'none'
+}
+
+function attemptFailureDetected(payload: unknown): boolean {
+  if (
+    isRecord(payload) &&
+    typeof payload.conclusion === 'string' &&
+    FAILED_CONCLUSIONS.has(payload.conclusion)
+  ) {
+    return true
+  }
+  const jobs = jobsOf(payload)
+  if (jobs === undefined) return false
+  return jobs.some(
+    (job) =>
+      isRecord(job) &&
+      typeof job.conclusion === 'string' &&
+      FAILED_CONCLUSIONS.has(job.conclusion) &&
+      (job.status === undefined || job.status === 'completed'),
+  )
+}
+
+type CloseoutEvidence =
+  | { readonly status: 'confirmed' }
+  | { readonly status: 'not_completed'; readonly failureObserved?: boolean }
+  | {
+      readonly status: 'unavailable'
+      readonly reason: string
+      readonly failureObserved?: boolean
+    }
+
+/** Read one run's close-issues job outcome across every attempt, newest first. */
+async function runCloseoutEvidence(input: {
+  readonly gh: CommandRunner
+  readonly options: Parameters<CommandRunner['run']>[2]
+  readonly run: Record<string, unknown> | undefined
+}): Promise<CloseoutEvidence> {
+  if (input.run === undefined) return { status: 'not_completed' }
+  const id = runNumericId(input.run)
+  if (id === undefined) {
+    return { status: 'unavailable', reason: 'a release workflow run has no readable run id' }
+  }
+  const latestAttempt = runAttempt(input.run)
+  let unavailable: string | undefined
+  let failureObserved = false
+  for (let attempt = latestAttempt; attempt >= 1; attempt -= 1) {
+    const args = ['run', 'view', String(id)]
+    if (latestAttempt > 1) args.push('--attempt', String(attempt))
+    args.push('--json', 'status,conclusion,jobs')
+    const viewed = await input.gh.run('gh', args, input.options)
+    if (viewed.exitCode !== 0 || viewed.timedOut === true) {
+      unavailable ??= `the close-issues job evidence for run ${String(id)} attempt ${String(attempt)} could not be read${viewed.timedOut === true ? ' (timed out)' : ''}: ${firstLine(viewed.stderr) || `exit ${String(viewed.exitCode)}`}`
+      continue
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(viewed.stdout) as unknown
+    } catch {
+      unavailable ??= `the close-issues job evidence for run ${String(id)} attempt ${String(attempt)} returned unreadable JSON`
+      continue
+    }
+    if (attemptFailureDetected(parsed)) failureObserved = true
+    const outcome = closeoutJobOutcome(parsed)
+    if (outcome === 'success') return { status: 'confirmed' }
+    if (outcome === undefined) {
+      unavailable ??= `the close-issues job evidence for run ${String(id)} attempt ${String(attempt)} returned no job list`
+    }
+  }
+  return unavailable === undefined
+    ? { status: 'not_completed', ...(failureObserved ? { failureObserved: true } : {}) }
+    : {
+        status: 'unavailable',
+        reason: unavailable,
+        ...(failureObserved ? { failureObserved: true } : {}),
+      }
+}
+
+/** Whether one workflow run is ordered after another; unreadable order never confirms a recovery. */
+function runLaterThan(
+  candidate: Record<string, unknown>,
+  original: Record<string, unknown>,
+): boolean {
+  const candidateId = runNumericId(candidate)
+  const originalId = runNumericId(original)
+  if (candidateId !== undefined && originalId !== undefined) return candidateId > originalId
+  const candidateAt = runCreatedAt(candidate)
+  const originalAt = runCreatedAt(original)
+  if (candidateAt !== undefined && originalAt !== undefined) return candidateAt > originalAt
+  return false
+}
+
+function runAtOrBefore(
+  candidate: Record<string, unknown>,
+  original: Record<string, unknown>,
+): boolean {
+  const candidateId = runNumericId(candidate)
+  const originalId = runNumericId(original)
+  if (candidateId !== undefined && originalId !== undefined) return candidateId <= originalId
+  const candidateAt = runCreatedAt(candidate)
+  const originalAt = runCreatedAt(original)
+  if (candidateAt !== undefined && originalAt !== undefined) return candidateAt <= originalAt
+  return false
+}
+
+function normalizeRecoveryRun(entry: Record<string, unknown>): Record<string, unknown> {
+  return {
+    ...entry,
+    ...(entry.id !== undefined && entry.databaseId === undefined ? { databaseId: entry.id } : {}),
+    ...(typeof entry.html_url === 'string' && entry.url === undefined
+      ? { url: entry.html_url }
+      : {}),
+    ...(typeof entry.display_title === 'string' && entry.displayTitle === undefined
+      ? { displayTitle: entry.display_title }
+      : {}),
+    ...(typeof entry.head_sha === 'string' && entry.headSha === undefined
+      ? { headSha: entry.head_sha }
+      : {}),
+    ...(typeof entry.created_at === 'string' && entry.createdAt === undefined
+      ? { createdAt: entry.created_at }
+      : {}),
+    ...(entry.run_attempt !== undefined && entry.attempt === undefined
+      ? { attempt: entry.run_attempt }
+      : {}),
+  }
+}
+
+type RecoveryPageRead =
+  | { readonly ok: true; readonly runs: unknown[]; readonly totalCount?: number }
+  | { readonly ok: false; readonly reason: string }
+
+type CloseoutStatus =
+  | { readonly kind: 'none' | 'success' }
+  | { readonly kind: 'failure'; readonly createdAt: string }
+  | { readonly kind: 'unavailable'; readonly reason: string }
+
+async function readCloseoutCommitStatus(input: {
+  readonly gh: CommandRunner
+  readonly options: Parameters<CommandRunner['run']>[2]
+  readonly repository: string
+  readonly commit: string
+}): Promise<CloseoutStatus> {
+  const repository = input.repository !== '' ? input.repository : '{owner}/{repo}'
+  let failureCreatedAt: string | undefined
+  for (let page = 1; ; page += 1) {
+    if (page > STATUS_MAX_PAGES) {
+      return {
+        kind: 'unavailable',
+        reason: `the closeout commit statuses for ${input.commit} exceeded ${String(STATUS_MAX_PAGES * STATUS_PAGE_SIZE)} statuses before a closeout success could be ruled out`,
+      }
+    }
+    const endpoint = `repos/${repository}/commits/${input.commit}/statuses?per_page=${String(STATUS_PAGE_SIZE)}&page=${String(page)}`
+    const listed = await input.gh.run('gh', ['api', endpoint], input.options)
+    if (listed.exitCode !== 0 || listed.timedOut === true) {
+      return {
+        kind: 'unavailable',
+        reason: `the closeout commit statuses for ${input.commit} could not be read${listed.timedOut === true ? ' (timed out)' : ''}: ${firstLine(listed.stderr) || `exit ${String(listed.exitCode)}`}`,
+      }
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(listed.stdout) as unknown
+    } catch {
+      return {
+        kind: 'unavailable',
+        reason: `the closeout commit statuses for ${input.commit} returned unreadable JSON`,
+      }
+    }
+    if (!Array.isArray(parsed)) {
+      return {
+        kind: 'unavailable',
+        reason: `the closeout commit statuses for ${input.commit} returned no status list`,
+      }
+    }
+    for (const entry of parsed) {
+      if (!isRecord(entry)) {
+        return {
+          kind: 'unavailable',
+          reason: `the closeout commit statuses for ${input.commit} returned a malformed status entry`,
+        }
+      }
+      if (entry.context !== CLOSEOUT_CONTEXT) continue
+      // Success is irreversible: keep scanning older pages for it past newer failures.
+      if (entry.state === 'success') return { kind: 'success' }
+      if (entry.state === 'failure') {
+        const raw = entry.created_at ?? entry.createdAt
+        if (typeof raw !== 'string' || Number.isNaN(Date.parse(raw))) {
+          return {
+            kind: 'unavailable',
+            reason: `the closeout commit statuses for ${input.commit} returned a closeout failure without a readable timestamp`,
+          }
+        }
+        failureCreatedAt ??= raw
+      }
+    }
+    if (parsed.length < STATUS_PAGE_SIZE) {
+      return failureCreatedAt === undefined
+        ? { kind: 'none' }
+        : { kind: 'failure', createdAt: failureCreatedAt }
+    }
+  }
+}
+
+async function readRecoveryPage(input: {
+  readonly gh: CommandRunner
+  readonly options: Parameters<CommandRunner['run']>[2]
+  readonly repository: string
+  readonly commit: string
+  readonly page: number
+}): Promise<RecoveryPageRead> {
+  const repository = input.repository !== '' ? input.repository : '{owner}/{repo}'
+  const endpoint = `repos/${repository}/actions/workflows/release.yml/runs?event=workflow_dispatch&per_page=${String(RECOVERY_PAGE_SIZE)}&page=${String(input.page)}`
+  const listed = await input.gh.run('gh', ['api', endpoint, '--jq', RECOVERY_RUN_JQ], input.options)
+  if (listed.exitCode !== 0 || listed.timedOut === true) {
+    return {
+      ok: false,
+      reason: `the release workflow workflow_dispatch runs for ${input.commit} could not be read${listed.timedOut === true ? ' (timed out)' : ''}: ${firstLine(listed.stderr) || `exit ${String(listed.exitCode)}`}`,
+    }
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(listed.stdout) as unknown
+  } catch {
+    return {
+      ok: false,
+      reason: `the release workflow workflow_dispatch runs for ${input.commit} returned unreadable JSON`,
+    }
+  }
+  if (!isRecord(parsed) || !Array.isArray(parsed.workflow_runs)) {
+    return {
+      ok: false,
+      reason: `the release workflow workflow_dispatch runs for ${input.commit} returned no run list`,
+    }
+  }
+  const total = parsed.total_count
+  if (
+    total !== undefined &&
+    (typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0)
+  ) {
+    return {
+      ok: false,
+      reason: `the release workflow workflow_dispatch runs for ${input.commit} returned an invalid total count`,
+    }
+  }
+  return {
+    ok: true,
+    runs: parsed.workflow_runs,
+    ...(total === undefined ? {} : { totalCount: total }),
+  }
+}
+
+function parseIssueNumberList(raw: string): number[] | undefined {
+  const tokens = raw === '' ? [] : raw.split(',').map((token) => token.trim())
+  const issues: number[] = []
+  let previous = 0
+  for (const token of tokens) {
+    if (!/^[1-9]\d*$/u.test(token)) return undefined
+    const issue = Number(token)
+    if (!Number.isSafeInteger(issue) || issue <= previous) return undefined
+    previous = issue
+    issues.push(issue)
+  }
+  return issues.length === 0 ? undefined : issues
+}
+
+/** Parse the trailers of one release commit message; the three release identity trailers must be present. */
+function releaseTrailers(body: string):
+  | {
+      version: string
+      baselineTag: string
+      head: string
+      occurrence?: string
+      excludedIssues?: readonly number[]
+    }
+  | undefined {
   const field = (name: string): string | undefined => {
     for (const line of body.split(/\r?\n/u)) {
       const match = new RegExp(`^${name}:[ \\t]*(.+)$`, 'u').exec(line.trim())
@@ -133,6 +463,7 @@ function releaseTrailers(
   const baselineTag = field('Release-Base')
   const head = field('Release-Head')
   const occurrence = field('Backlog-Occurrence')
+  const excludedRaw = field('Release-Excluded-Issues')
   if (version === undefined || baselineTag === undefined || head === undefined) return undefined
   if (!VERSION.test(version) || !STABLE_TAG.test(baselineTag) || !SHA.test(head)) return undefined
   if (occurrence !== undefined) {
@@ -147,7 +478,19 @@ function releaseTrailers(
       return undefined
     }
   }
-  return { version, baselineTag, head, ...(occurrence === undefined ? {} : { occurrence }) }
+  let excludedIssues: readonly number[] | undefined
+  if (excludedRaw !== undefined) {
+    const parsed = parseIssueNumberList(excludedRaw)
+    if (parsed === undefined) return undefined
+    excludedIssues = parsed
+  }
+  return {
+    version,
+    baselineTag,
+    head,
+    ...(occurrence === undefined ? {} : { occurrence }),
+    ...(excludedIssues === undefined ? {} : { excludedIssues }),
+  }
 }
 
 interface LogRecord {
@@ -176,7 +519,7 @@ async function canonicalIssuesOf(input: {
   readonly options: { readonly cwd: string; readonly signal?: AbortSignal }
   readonly baselineTag: string
   readonly sha: string
-}): Promise<number[] | undefined> {
+}): Promise<number[]> {
   const log = await input.git.run(
     'git',
     [
@@ -190,7 +533,11 @@ async function canonicalIssuesOf(input: {
     ],
     input.options,
   )
-  if (log.exitCode !== 0) return undefined
+  if (log.exitCode !== 0) {
+    fail(
+      `the archived proposals of the release window could not be read${log.timedOut === true ? ' (timed out)' : ''}: ${firstLine(log.stderr)}`,
+    )
+  }
   const directories = new Set<string>()
   for (const line of log.stdout.split(/\r?\n/u)) {
     const match = /^openspec\/changes\/archive\/([^/]+)\/proposal\.md$/u.exec(line.trim())
@@ -203,8 +550,10 @@ async function canonicalIssuesOf(input: {
       ['show', `${input.sha}:openspec/changes/archive/${directory}/proposal.md`],
       input.options,
     )
-    if (shown.exitCode !== 0) return undefined
-    for (const line of shown.stdout.split(/\r?\n/u)) {
+    if (shown.exitCode !== 0) {
+      fail(`the archived proposal ${directory} could not be read: ${firstLine(shown.stderr)}`)
+    }
+    for (const line of markdownProseLines(shown.stdout)) {
       const issue = /^Fixes #(\d+)$/u.exec(line)?.[1]
       if (issue !== undefined) issues.add(Number(issue))
     }
@@ -230,16 +579,22 @@ async function reconstructState(input: {
   }
   const log = await input.git.run(
     'git',
-    ['log', 'origin/main', '-n', '50', '--format=%H%x1f%B%x1e'],
+    ['log', 'origin/main', '--grep=^release: ', '--format=%H%x1f%B%x1e'],
     options,
   )
-  if (log.exitCode !== 0) return undefined
+  if (log.exitCode !== 0) {
+    fail(`the release history of origin/main could not be read: ${firstLine(log.stderr)}`)
+  }
   for (const record of logRecords(log.stdout)) {
     if (!SHA.test(record.sha)) continue
     const trailers = releaseTrailers(record.body)
     if (trailers === undefined) continue
     const shown = await input.git.run('git', ['show', `${record.sha}:package.json`], options)
-    if (shown.exitCode !== 0) continue
+    if (shown.exitCode !== 0) {
+      fail(
+        `the manifest of detected release commit ${record.sha} could not be read${shown.timedOut === true ? ' (timed out)' : ''}: ${firstLine(shown.stderr)}`,
+      )
+    }
     let version = ''
     try {
       const parsed = JSON.parse(shown.stdout) as unknown
@@ -253,34 +608,44 @@ async function reconstructState(input: {
       ['rev-list', '--parents', '-n', '1', record.sha],
       options,
     )
+    if (parents.exitCode !== 0) {
+      fail(
+        `the parents of detected release commit ${record.sha} could not be read: ${firstLine(parents.stderr)}`,
+      )
+    }
     const ids = parents.stdout
       .trim()
       .split(/\s+/u)
       .filter((value) => value !== '')
-    if (
-      parents.exitCode !== 0 ||
-      ids.length !== 2 ||
-      ids[0] !== record.sha ||
-      ids[1] !== trailers.head
-    ) {
+    if (ids.length !== 2 || ids[0] !== record.sha || ids[1] !== trailers.head) {
       continue
     }
     const tree = await input.git.run('git', ['rev-parse', `${record.sha}^{tree}`], options)
+    if (tree.exitCode !== 0) {
+      fail(
+        `the tree of detected release commit ${record.sha} could not be read: ${firstLine(tree.stderr)}`,
+      )
+    }
     const treeSha = tree.stdout.trim()
-    if (tree.exitCode !== 0 || !SHA.test(treeSha)) continue
+    if (!SHA.test(treeSha)) continue
     const base = await input.git.run(
       'git',
       ['rev-parse', '--verify', `refs/tags/${trailers.baselineTag}^{commit}`],
       options,
     )
-    if (base.exitCode !== 0) continue
-    const expectedIssues = await canonicalIssuesOf({
+    if (base.exitCode !== 0) {
+      fail(
+        `the baseline tag ${trailers.baselineTag} of detected release commit ${record.sha} could not be read: ${firstLine(base.stderr)}`,
+      )
+    }
+    const canonicalIssues = await canonicalIssuesOf({
       git: input.git,
       options,
       baselineTag: trailers.baselineTag,
-      sha: record.sha,
+      sha: trailers.head,
     })
-    if (expectedIssues === undefined) continue
+    const excluded = new Set(trailers.excludedIssues ?? [])
+    const expectedIssues = canonicalIssues.filter((issue) => !excluded.has(issue))
     const at = new Date(input.now).toISOString()
     return {
       schemaVersion: 1,
@@ -298,7 +663,9 @@ async function reconstructState(input: {
       preparedCommit: record.sha,
       preparedTree: treeSha,
       phase: 'ci_pending',
-      timestamps: { createdAt: at, updatedAt: at, phaseChangedAt: at },
+      // The first confirmed observation of an accepted commit starts the
+      // publication clock that the two-hour pending threshold reads.
+      timestamps: { createdAt: at, updatedAt: at, phaseChangedAt: at, pushedAt: at },
     }
   }
   return undefined
@@ -365,17 +732,21 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
   const nowMs = input.now ?? Date.now()
   const nowIso = new Date(nowMs).toISOString()
   const stored = input.state ?? (await readReleaseState(input.root))
-  const repository = input.repository ?? stored?.repository ?? ''
+  const savedRepository = stored?.repository.trim() ?? ''
+  const repository = savedRepository !== '' ? savedRepository : (input.repository?.trim() ?? '')
   const state =
-    stored ??
-    (await reconstructState({
-      root: input.root,
-      git: input.git,
-      repository,
-      head: remoteMain,
-      now: nowMs,
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
-    }))
+    stored === undefined
+      ? await reconstructState({
+          root: input.root,
+          git: input.git,
+          repository,
+          head: remoteMain,
+          now: nowMs,
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+      : stored.repository === repository
+        ? stored
+        : { ...stored, repository }
   if (state === undefined) {
     return {
       found: false,
@@ -445,6 +816,16 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
     env: appTokenEnv(input.token),
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   }
+  let commitStatus: CloseoutStatus = { kind: 'none' }
+  if (commit !== undefined) {
+    commitStatus = await readCloseoutCommitStatus({
+      gh: input.gh,
+      options: ghOptions,
+      repository,
+      commit,
+    })
+    if (commitStatus.kind === 'unavailable') uncertain.push('workflow')
+  }
   let release: ReleaseGithubObservation = { exists: false }
   const viewed = await input.gh.run(
     'gh',
@@ -474,18 +855,23 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
   }
 
   let workflowRun: ReleaseWorkflowRun | undefined
+  let originalPushRun: Record<string, unknown> | undefined
   if (commit !== undefined) {
     const runs = await input.gh.run(
       'gh',
       [
         'run',
         'list',
+        '--workflow',
+        'release.yml',
+        '--event',
+        'push',
         '--commit',
         commit,
         '--limit',
         '10',
         '--json',
-        'databaseId,status,conclusion,url,name,headSha',
+        'databaseId,status,conclusion,url,name,headSha,displayTitle,event,createdAt,attempt',
       ],
       ghOptions,
     )
@@ -495,9 +881,15 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
       try {
         const parsed = JSON.parse(runs.stdout) as unknown
         if (Array.isArray(parsed)) {
-          const entries = parsed.filter(isRecord)
-          const matching = entries.find((entry) => entry.headSha === commit) ?? entries[0]
-          if (matching !== undefined) workflowRun = workflowRunFrom(matching)
+          for (const entry of parsed.filter(isRecord)) {
+            if (entry.event !== 'push' || entry.headSha !== commit) continue
+            const candidate = workflowRunFrom(entry)
+            if (candidate === undefined) continue
+            if (originalPushRun === undefined || runLaterThan(entry, originalPushRun)) {
+              originalPushRun = entry
+              workflowRun = candidate
+            }
+          }
         } else {
           uncertain.push('workflow')
         }
@@ -506,9 +898,201 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
       }
     }
   }
-  const workflowForState = workflowRun ?? state.workflowRun
+  const pushWorkflowRun = workflowRun
+  const statusCloseoutConfirmed = commitStatus.kind === 'success'
+  const originalCloseoutEvidence = statusCloseoutConfirmed
+    ? ({ status: 'confirmed' } as const)
+    : await runCloseoutEvidence({
+        gh: input.gh,
+        options: ghOptions,
+        run: originalPushRun,
+      })
+  const originalAttemptFailed =
+    originalCloseoutEvidence.status !== 'confirmed' &&
+    originalCloseoutEvidence.failureObserved === true
+  const persistedFailureRun =
+    state.workflowRun?.conclusion != null && FAILED_CONCLUSIONS.has(state.workflowRun.conclusion)
+      ? state.workflowRun
+      : undefined
+  // A saved failed push run is still a boundary when the current push-run list omits it.
+  const savedFailureBoundary =
+    state.phase === 'completed' || persistedFailureRun === undefined
+      ? undefined
+      : { ...persistedFailureRun }
+  let recoveryBoundary = savedFailureBoundary ?? originalPushRun
+  if (
+    savedFailureBoundary !== undefined &&
+    originalPushRun !== undefined &&
+    runLaterThan(originalPushRun, savedFailureBoundary)
+  ) {
+    recoveryBoundary = originalPushRun
+  }
+  if (commitStatus.kind === 'failure') {
+    const statusBoundary: Record<string, unknown> = { createdAt: commitStatus.createdAt }
+    const statusAt = runCreatedAt(statusBoundary)
+    const currentAt = recoveryBoundary === undefined ? undefined : runCreatedAt(recoveryBoundary)
+    if (
+      recoveryBoundary === undefined ||
+      currentAt === undefined ||
+      (statusAt !== undefined && statusAt > currentAt)
+    ) {
+      recoveryBoundary = statusBoundary
+    }
+  }
+  let closeoutEvidence = originalCloseoutEvidence
+  let chosenRecovery: Record<string, unknown> | undefined
+  let recoveryHistoryUnavailable: string | undefined
+  if (
+    commit !== undefined &&
+    !statusCloseoutConfirmed &&
+    (workflowRun?.conclusion !== 'success' || closeoutEvidence.status !== 'confirmed')
+  ) {
+    let fetched = 0
+    for (let page = 1; ; page += 1) {
+      if (page > RECOVERY_MAX_PAGES) {
+        recoveryHistoryUnavailable = `the release workflow workflow_dispatch history for ${commit} exceeded ${String(RECOVERY_MAX_PAGES * RECOVERY_PAGE_SIZE)} runs before reaching the release boundary or closeout proof`
+        break
+      }
+      const recovery = await readRecoveryPage({
+        gh: input.gh,
+        options: ghOptions,
+        repository,
+        commit,
+        page,
+      })
+      if (!recovery.ok) {
+        recoveryHistoryUnavailable = recovery.reason
+        break
+      }
+      fetched += recovery.runs.length
+      let reachedBoundary = false
+      let proofConfirmed = false
+      let latestRecoveryDecided = false
+      for (const raw of recovery.runs) {
+        if (!isRecord(raw)) {
+          recoveryHistoryUnavailable = `the release workflow workflow_dispatch history for ${commit} returned a malformed run entry`
+          break
+        }
+        const entry = normalizeRecoveryRun(raw)
+        if (recoveryBoundary !== undefined) {
+          if (runAtOrBefore(entry, recoveryBoundary)) {
+            reachedBoundary = true
+            break
+          }
+          if (!runLaterThan(entry, recoveryBoundary)) continue
+        }
+        if (
+          entry.event !== 'workflow_dispatch' ||
+          entry.status !== 'completed' ||
+          entry.conclusion !== 'success' ||
+          typeof entry.displayTitle !== 'string'
+        ) {
+          continue
+        }
+        const match = RECOVERY_TITLE.exec(entry.displayTitle.trim())
+        if (match === null || match[1] !== commit) continue
+        const recovered = workflowRunFrom(entry)
+        if (recovered === undefined) continue
+        if (chosenRecovery === undefined || runLaterThan(entry, chosenRecovery)) {
+          chosenRecovery = entry
+          workflowRun = recovered
+        }
+        if (closeoutEvidence.status !== 'confirmed') {
+          const proof = await runCloseoutEvidence({
+            gh: input.gh,
+            options: ghOptions,
+            run: entry,
+          })
+          if (proof.status === 'confirmed') {
+            closeoutEvidence = proof
+            proofConfirmed = true
+            break
+          }
+          if (closeoutEvidence.status === 'not_completed' && proof.status === 'unavailable') {
+            closeoutEvidence = proof
+          }
+          // Without a failure boundary the latest verified recovery dispatch decides.
+          // With a boundary, keep scanning strictly later runs for confirmed closeout proof.
+          if (recoveryBoundary === undefined) {
+            latestRecoveryDecided = true
+            break
+          }
+        }
+      }
+      if (recoveryHistoryUnavailable !== undefined) break
+      if (proofConfirmed || latestRecoveryDecided || reachedBoundary) break
+      if (recovery.totalCount !== undefined) {
+        if (fetched > recovery.totalCount) {
+          recoveryHistoryUnavailable = `the release workflow workflow_dispatch history for ${commit} returned more runs than its total count`
+          break
+        }
+        if (fetched === recovery.totalCount) break
+        if (recovery.runs.length < RECOVERY_PAGE_SIZE) {
+          recoveryHistoryUnavailable = `the release workflow workflow_dispatch history for ${commit} is truncated at ${String(fetched)} of ${String(recovery.totalCount)} runs before closeout proof`
+          break
+        }
+      } else if (recovery.runs.length < RECOVERY_PAGE_SIZE) {
+        break
+      }
+    }
+    if (recoveryHistoryUnavailable !== undefined && closeoutEvidence.status !== 'confirmed') {
+      closeoutEvidence = { status: 'unavailable', reason: recoveryHistoryUnavailable }
+    }
+  }
+  if (closeoutEvidence.status === 'unavailable' && !uncertain.includes('workflow')) {
+    uncertain.push('workflow')
+  }
+  // Closeout is proved by a close-issues job success in the original push run or
+  // any verified recovery dispatch after the original push/failure boundary.
+  const closeoutConfirmed = closeoutEvidence.status === 'confirmed'
+  const attemptFailureRun =
+    originalAttemptFailed && pushWorkflowRun !== undefined
+      ? { ...pushWorkflowRun, conclusion: 'failure' }
+      : undefined
+  const observedFailureRun =
+    workflowRun?.conclusion != null && FAILED_CONCLUSIONS.has(workflowRun.conclusion)
+      ? workflowRun
+      : undefined
+  const statusFailureRun: ReleaseWorkflowRun | undefined =
+    commitStatus.kind === 'failure'
+      ? { status: 'completed', conclusion: 'failure', createdAt: commitStatus.createdAt }
+      : undefined
+  const failureRun =
+    state.phase === 'completed' || closeoutConfirmed
+      ? undefined
+      : (observedFailureRun ??
+        statusFailureRun ??
+        (chosenRecovery !== undefined ? undefined : (persistedFailureRun ?? attemptFailureRun)))
+  const pushFailureRun =
+    pushWorkflowRun?.conclusion != null && FAILED_CONCLUSIONS.has(pushWorkflowRun.conclusion)
+      ? pushWorkflowRun
+      : undefined
+  let failureBoundaryRun = savedFailureBoundary
+  for (const candidate of [pushFailureRun, observedFailureRun, attemptFailureRun]) {
+    if (
+      candidate !== undefined &&
+      (failureBoundaryRun === undefined ||
+        runLaterThan({ ...candidate }, { ...failureBoundaryRun }))
+    ) {
+      failureBoundaryRun = { ...candidate }
+    }
+  }
+  const workflowForState = failureRun ?? workflowRun ?? state.workflowRun
+  // Keep a confirmed failure boundary in durable state until closeout is proved strictly after it.
+  const workflowForPersistence =
+    state.phase === 'completed' || closeoutConfirmed
+      ? workflowForState
+      : (failureBoundaryRun ?? workflowForState)
+  const tagAtCommit = tag.exists && tag.conflict === undefined && tag.target === commit
 
-  if (uncertain.length > 0) {
+  // A confirmed failure escalates even while recovery history is unreadable.
+  // A persisted closeout success survives an unreadable push-run list, while
+  // tag, Release and ancestry consistency checks below still run.
+  if (
+    uncertain.length > 0 &&
+    failureRun === undefined &&
+    !(statusCloseoutConfirmed && uncertain.every((item) => item === 'workflow'))
+  ) {
     return {
       found: true,
       phase: state.phase,
@@ -522,11 +1106,24 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
     }
   }
 
-  const tagAtCommit = tag.exists && tag.conflict === undefined && tag.target === commit
-  if (release.exists && !tagAtCommit) {
-    const reason = `the GitHub Release ${tagName} exists but the tag does not point to the intended release commit ${commit ?? 'unknown'}; reconcile the release evidence`
+  let contains = remoteMain === commit
+  if (!contains && commit !== undefined) {
+    const ancestor = await input.git.run(
+      'git',
+      ['merge-base', '--is-ancestor', commit, remoteMain],
+      options,
+    )
+    if (ancestor.exitCode === 0) contains = true
+    else if (ancestor.exitCode !== 1) {
+      fail(
+        `the ancestry of the intended release commit could not be checked: ${firstLine(ancestor.stderr)}`,
+      )
+    }
+  }
+  if (tagAtCommit && !contains) {
+    const reason = `the release tag ${tagName} points to ${commit ?? 'unknown'}, which is not on origin/main (${remoteMain.slice(0, 12)}); the release state is contradictory`
     const next = withObservedPhase(state, 'blocked', nowIso, {
-      workflowRun: workflowForState,
+      workflowRun: workflowForPersistence,
       lastErrorStage: 'inconsistent',
       lastError: reason,
     })
@@ -539,6 +1136,56 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
       release,
       ...(workflowForState === undefined ? {} : { workflowRun: workflowForState }),
       incident: 'inconsistent',
+      uncertain,
+      state: next,
+    }
+  }
+  if (release.exists && !tagAtCommit) {
+    const reason = `the GitHub Release ${tagName} exists but the tag does not point to the intended release commit ${commit ?? 'unknown'}; reconcile the release evidence`
+    const next = withObservedPhase(state, 'blocked', nowIso, {
+      workflowRun: workflowForPersistence,
+      lastErrorStage: 'inconsistent',
+      lastError: reason,
+    })
+    return {
+      found: true,
+      phase: 'blocked',
+      reason,
+      head: remoteMain,
+      tag,
+      release,
+      ...(workflowForState === undefined ? {} : { workflowRun: workflowForState }),
+      incident: 'inconsistent',
+      uncertain,
+      state: next,
+    }
+  }
+
+  if (failureRun !== undefined) {
+    const reason = `the release workflow concluded ${failureRun.conclusion}${failureRun.url === undefined ? '' : ` (${failureRun.url})`}`
+    const failureRecoveryStage: 'release' | 'close-issues' | 'publish' | undefined =
+      release.uncertain === true
+        ? undefined
+        : release.exists
+          ? 'close-issues'
+          : tagAtCommit
+            ? 'release'
+            : 'publish'
+    const next = withObservedPhase(state, 'failed', nowIso, {
+      workflowRun: workflowForPersistence,
+      lastErrorStage: 'ci',
+      lastError: reason,
+    })
+    return {
+      found: true,
+      phase: 'failed',
+      reason,
+      head: remoteMain,
+      tag,
+      release,
+      workflowRun: failureRun,
+      ...(failureRecoveryStage === undefined ? {} : { recoveryStage: failureRecoveryStage }),
+      incident: 'ci-failed',
       uncertain,
       state: next,
     }
@@ -589,11 +1236,33 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
       uncertain: issueUncertain,
     }
     const complete = issueUncertain.length === 0 && open.length === 0
-    const phase: ReleasePhase = complete ? 'completed' : 'closing_issues'
-    const reason = complete
-      ? `the release ${tagName} is published and every eligible issue is closed`
-      : `the release ${tagName} is published; ${String(open.length + issueUncertain.length)} issue(s) still need completion`
-    const next = withObservedPhase(state, phase, nowIso, { workflowRun: workflowForState })
+    const alreadyCompleted = state.phase === 'completed' || closeoutConfirmed
+    const workflowSuccessConfirmed =
+      workflowForState?.conclusion === 'success' &&
+      (workflowForState.status === undefined || workflowForState.status === 'completed')
+    const ciConfirmed = workflowSuccessConfirmed
+    const closeoutUnconfirmed = workflowSuccessConfirmed && !closeoutConfirmed
+    const phase: ReleasePhase = alreadyCompleted
+      ? 'completed'
+      : closeoutUnconfirmed
+        ? 'closing_issues'
+        : complete && ciConfirmed
+          ? 'completed'
+          : complete
+            ? 'published'
+            : 'closing_issues'
+    const reason = alreadyCompleted
+      ? complete
+        ? `the release ${tagName} is already completed`
+        : `the release ${tagName} is already completed; later issue changes do not reopen it`
+      : closeoutUnconfirmed
+        ? `the release ${tagName} is published; the close-issues job is not confirmed successful`
+        : complete && ciConfirmed
+          ? `the release ${tagName} is published and every eligible issue is closed`
+          : complete
+            ? `the release ${tagName} is published; the release workflow is not confirmed successful yet`
+            : `the release ${tagName} is published; ${String(open.length + issueUncertain.length)} issue(s) still need completion`
+    const next = withObservedPhase(state, phase, nowIso, { workflowRun: workflowForPersistence })
     return {
       found: true,
       phase,
@@ -603,28 +1272,43 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
       release,
       ...(workflowForState === undefined ? {} : { workflowRun: workflowForState }),
       issues,
+      ...(phase === 'closing_issues' ? { recoveryStage: 'close-issues' as const } : {}),
       uncertain,
       state: next,
     }
   }
 
-  let contains = remoteMain === commit
-  if (!contains && commit !== undefined) {
-    const ancestor = await input.git.run(
-      'git',
-      ['merge-base', '--is-ancestor', commit, remoteMain],
-      options,
-    )
-    contains = ancestor.exitCode === 0
-  }
   const accepted = tagAtCommit || contains
 
-  if (workflowRun?.conclusion !== undefined && workflowRun.conclusion !== null) {
-    if (FAILED_CONCLUSIONS.has(workflowRun.conclusion)) {
-      const reason = `the release workflow concluded ${workflowRun.conclusion}${workflowRun.url === undefined ? '' : ` (${workflowRun.url})`}`
+  if (!accepted) {
+    if (state.phase === 'failed' && commit !== undefined && workflowForState === undefined) {
+      const reason =
+        state.lastError ??
+        `the release commit ${commit.slice(0, 12)} was rejected and never published; a new plan is required`
       const next = withObservedPhase(state, 'failed', nowIso, {
-        workflowRun: workflowForState,
-        lastErrorStage: 'ci',
+        ...(state.lastErrorStage === undefined ? {} : { lastErrorStage: state.lastErrorStage }),
+        ...(state.lastError === undefined ? {} : { lastError: state.lastError }),
+      })
+      return {
+        found: true,
+        phase: 'failed',
+        reason,
+        head: remoteMain,
+        tag,
+        release,
+        uncertain,
+        state: next,
+      }
+    }
+    if (
+      (state.phase === 'push_pending' || state.phase === 'prepared') &&
+      state.head !== remoteMain &&
+      workflowForState === undefined
+    ) {
+      const reason = `remote main advanced to ${remoteMain.slice(0, 12)} without the prepared release commit ${commit?.slice(0, 12) ?? 'unknown'}; the stale release attempt is retired and a new plan is required`
+      const next = withObservedPhase(state, 'failed', nowIso, {
+        workflowRun: workflowForPersistence,
+        lastErrorStage: 'push',
         lastError: reason,
       })
       return {
@@ -635,14 +1319,10 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
         tag,
         release,
         ...(workflowForState === undefined ? {} : { workflowRun: workflowForState }),
-        incident: 'ci-failed',
         uncertain,
         state: next,
       }
     }
-  }
-
-  if (!accepted) {
     if (state.phase === 'push_pending' || state.phase === 'prepared' || state.phase === 'planned') {
       const phase = state.phase
       const reason =
@@ -651,7 +1331,7 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
           : phase === 'planned'
             ? 'the release is planned but not prepared'
             : `the release stays push_pending: origin/main is at ${remoteMain.slice(0, 12)} and does not carry the release commit`
-      const next = withObservedPhase(state, phase, nowIso, { workflowRun: workflowForState })
+      const next = withObservedPhase(state, phase, nowIso, { workflowRun: workflowForPersistence })
       return {
         found: true,
         phase,
@@ -666,7 +1346,7 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
     }
     const reason = `the release commit ${commit ?? 'unknown'} is not on origin/main (${remoteMain.slice(0, 12)}) and no release tag exists; reconcile the release state`
     const next = withObservedPhase(state, 'failed', nowIso, {
-      workflowRun: workflowForState,
+      workflowRun: workflowForPersistence,
       lastErrorStage: 'inconsistent',
       lastError: reason,
     })
@@ -693,7 +1373,7 @@ export async function observeRelease(input: ObserveReleaseInput): Promise<Releas
     { ...state, phase: state.phase === phase ? phase : state.phase },
     phase,
     nowIso,
-    { workflowRun: workflowForState },
+    { workflowRun: workflowForPersistence },
   )
   return {
     found: true,
@@ -726,6 +1406,11 @@ export interface StatusReleaseResult {
 
 /** Reconcile one release, persist its phase and report, and ensure one incident if needed. */
 export async function statusRelease(input: StatusReleaseInput): Promise<StatusReleaseResult> {
+  const requestedRunId = input.runId?.trim()
+  if (requestedRunId !== undefined && requestedRunId !== '') {
+    const runIdProblem = releaseRunIdProblem(requestedRunId, 'status')
+    if (runIdProblem !== undefined) fail(runIdProblem)
+  }
   const nowMs = input.now ?? Date.now()
   const nowIso = new Date(nowMs).toISOString()
   let settled:
@@ -771,10 +1456,27 @@ export async function statusRelease(input: StatusReleaseInput): Promise<StatusRe
   let incident: ReleaseIncidentResult | undefined
   let finalState = current
   if (decision.decision === 'escalate') {
+    const repository =
+      current.repository.trim() !== '' ? current.repository : (input.repository?.trim() ?? '')
+    const marker = incidentMarker(repository, releaseIdentityOf(current))
+    const intended = await updateReleaseState(input.root, (latest) => {
+      if (latest === undefined || latest.runId !== current.runId) return latest
+      const same = latest.escalation?.marker === marker
+      return {
+        ...latest,
+        escalation: {
+          ...(same && latest.escalation !== undefined ? latest.escalation : {}),
+          marker,
+          pending: true,
+          updatedAt: nowIso,
+        },
+      }
+    })
+    if (intended !== undefined) finalState = intended
     incident = await ensureReleaseIncident({
       root: input.root,
-      repository: input.repository ?? current.repository ?? '',
-      state: current,
+      repository,
+      state: intended ?? current,
       now: nowMs,
       token: input.token,
       gh: input.gh,
@@ -822,7 +1524,7 @@ export async function statusRelease(input: StatusReleaseInput): Promise<StatusRe
       if (saved !== undefined) finalState = saved
     }
   }
-  const reportRunId = `${input.runId?.trim() || current.runId}-status`
+  const reportRunId = `${requestedRunId || current.runId}-status`
   await writeReleaseReport(input.root, reportRunId, {
     action: 'status',
     phase: finalState.phase,

@@ -218,7 +218,11 @@ id, and starts auxiliary purpose requests on a private ephemeral thread. It
 fails the turn
 instead of retrying or falling back. A signed-out run is
 reported as a non-completed run with HTTP 401
-and the login next action. If a future bundled Codex version changes the
+and the login next action. An explicit Codex `cyberPolicy` failure reports
+the native failure code `CYBER_POLICY` and a bounded policy-refusal diagnostic;
+`misalignmentPolicyViolation`, `unauthorized`, and `sandboxError` keep their
+existing handling, and free-form provider text never establishes the policy
+classification. If a future bundled Codex version changes the
 protocol, patch `lib/index.js`/`lib/types/wire.d.ts` and re-run this package's
 tests plus the live acceptance.
 
@@ -241,7 +245,9 @@ tests plus the live acceptance.
   pre-response replayed requests/diagnostics/usage filtered against it,
   auxiliary purpose requests on a private ephemeral thread that never touches
   the child thread store, latest-actionable user or relayed agent message task
-  selection) with its child-keyed thread store, the native visible
+  selection, and the explicit `cyberPolicy` failure mapping to the structured
+  `cyberPolicy` fact, `CYBER_POLICY` terminal failure code, and bounded
+  policy-refusal diagnostic) with its child-keyed thread store, the native visible
   `codex_subagent` tool, `Config` fields (`codexPath`, `model`,
   `reasoningEffort`, no `providerName`/`permissionMode`), the `llm`, `sessions`,
   and `workingDirectory` injects plus the `@deepseek-ai/dsh-session` and
@@ -260,7 +266,13 @@ Rebase procedure on a DSH support bump:
    provider class, target-option mapping, review-thread store, review-key
    parsing, and provider registrations, and keeping the `codex-cli` adapter with
    its reasoning/text projection and thread store plus the package's
-   `sessions`/`workingDirectory` peer/dev dependencies.
+   `sessions`/`workingDirectory` peer/dev dependencies. Preserve the local
+   failure mapping: `failureInfo()` keeps `cyberPolicy` distinct from
+   `misalignmentPolicyViolation`, `unauthorized`, and `sandboxError`, the
+   structured `cyberPolicy` fact flows through `recordFailure()`/`collectFailure()`
+   into the terminal `CYBER_POLICY` failure code and bounded diagnostic, a
+   secondary disposal failure cannot erase an established policy refusal, and
+   `CodexWireFailureFacts` in `lib/types/wire.d.ts` declares `cyberPolicy?: true`.
 3. Keep `NOTICE`'s upstream version current.
 4. Run `pnpm exec vitest run packages/plugin-codex-subagent/test`, then the live
    app-server handshake/turn acceptance, before release.

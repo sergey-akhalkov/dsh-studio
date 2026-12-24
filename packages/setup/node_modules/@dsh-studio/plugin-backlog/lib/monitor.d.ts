@@ -81,6 +81,12 @@ export interface MonitorEntry {
     };
     /** Whether the current integration review PASS exists for the change. */
     readonly integration: boolean;
+    /** The Git-level status of the recorded conflict resolution in the change worktree. */
+    readonly localConflictResolution?: 'resolved' | 'unresolved' | 'unverifiable';
+    /** The local change branch head, when the dedicated worktree is readable. */
+    readonly localBranchHead?: string;
+    /** Why the integration readiness evidence is unavailable or incompatible. */
+    readonly integrationError?: string;
     /** Why the dedicated implementation worktree could not be resolved for this change. */
     readonly workspaceError?: string;
     /** The shared readiness and merge-state decision when the workflows service exposes it. */
@@ -110,6 +116,15 @@ export interface MonitorDecision {
     readonly ignored: readonly string[];
     /** Every outstanding owner remark, identified by event identity and revision. */
     readonly remarks?: readonly MonitorRemark[];
+    /** Whether owner remarks must stay unprocessed and unconfirmed while a conflict is unresolved. */
+    readonly remarksDeferred?: true;
+    /** The conflict pair an escalation belongs to, when the decision escalates a conflict. */
+    readonly escalation?: {
+        readonly baseHead: string;
+        readonly branchHead: string;
+    };
+    /** The non-conflict notification an escalation sends, separate from conflict evidence. */
+    readonly notice?: 'checks' | 'stall';
 }
 export interface MonitorSnapshot {
     readonly entries: readonly MonitorEntry[];

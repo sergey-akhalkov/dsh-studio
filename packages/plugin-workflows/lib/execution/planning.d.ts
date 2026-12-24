@@ -154,6 +154,7 @@ export interface AssessmentRunnerRequest {
     readonly delivery: 'caller';
     readonly readOnly: true;
     readonly reviewAuthority: false;
+    readonly delegation: 'none';
     readonly bounds: typeof ASSESSMENT_BOUNDS;
     readonly model?: string;
     readonly reasoningEffort?: string;
@@ -403,9 +404,9 @@ export interface CaptureAssessmentOutcome {
     readonly triggers: readonly AssessmentTrigger[];
 }
 /**
- * Freeze all triggers recorded before this snapshot, plus a due quiet-interval
- * expiry. A distinct initiation moves the next quiet deadline one interval
- * forward, anchored to the due time for expiries so polling cannot push it back.
+ * Freeze every event-driven trigger recorded before this snapshot. The legacy
+ * quiet-interval timer never fires a periodic expiry; Session Execution Review
+ * owns the unified periodic schedule.
  */
 export declare function captureAssessmentInputs(schedule: AssessmentSchedule, now: number, input: {
     readonly inputDigest: string;

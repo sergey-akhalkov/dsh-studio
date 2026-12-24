@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "enforce-implementation-conformance",
+  "scope": "task",
+  "taskId": "b123146cffe09752",
+  "digest": "905049236a4ef7da659d220793dce14a314ee5c11ee648bb5105365b52f179dd",
+  "worktreeDigest": "7230cfbb966a07d3e3b947941b578352befde3528fd4872308138e21585391d0",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "deepseek-flash",
+    "reasoningEffort": "max"
+  },
+  "time": "2026-12-21T05:53:50.464Z"
+}

@@ -9,6 +9,8 @@ export interface ChangeLeadBinding {
     readonly assignment: ChangeLeadAssignment;
     /** Claimed generation; omitted uses the assignment's recorded generation. */
     readonly generation?: number;
+    /** Set by an authenticated Host/manager read of the current registry state. */
+    readonly authoritative?: boolean;
 }
 export interface TaskDocumentBaseline {
     /** Heading/task text with checkbox states normalized away. */
@@ -307,6 +309,8 @@ export interface HandoffCheck {
     readonly result?: string;
     /** The handed-off revision the Host bound this check observation to. */
     readonly revision?: string;
+    /** True only when the Host itself observed this command's result at the revision. */
+    readonly observedByHost?: boolean;
 }
 export interface WorkerHandoffReport {
     readonly laneId: string;
@@ -560,8 +564,11 @@ export declare function verifyArchivedChangeLeadCandidate(input: {
     readonly workspace: string;
     readonly change: string;
     readonly changeLead: ChangeLeadBinding;
-    readonly reviewedHead: string;
+    /** Expected actual reviewed revision; omitted to read it from the record. */
+    readonly reviewedHead?: string;
     readonly archivedHead: string;
+    readonly baseHead?: string;
+    readonly baseRef?: string;
     readonly runGit?: GitRunner;
     readonly signal?: AbortSignal;
 }): Promise<ArchivedChangeLeadCandidateResult>;

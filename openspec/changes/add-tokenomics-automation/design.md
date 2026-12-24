@@ -135,8 +135,14 @@ The common boundary covers:
 - Validated project selection and explicit time bounds.
 - Session ancestry, descendants, inherited-event exclusion, and research exclusions.
 - Episode reconstruction, event-time clipping, child attribution, and unlinked work.
-- Recorded usage, original component presence, and available execution-route metadata.
-- Outcome classification, merged active intervals, distributions, and coverage.
+- Recorded usage, original component presence, available execution-route metadata, and each assistant
+  message's own consumption time so a tariff resolves at that message's instant rather than one rate
+  at the window end.
+- Outcome classification, merged active intervals, distributions, and coverage computed over the
+  full eligible cohort before any bounded detail list is truncated.
+- Bounded matched scorecard comparisons from the existing observability scorecards, with their
+  tool-call size and week matching, relaxed-week disclosure, sample counts, and cohort outcome and
+  active-time distributions.
 - Bounded evidence references and explicit omissions.
 
 Keep job-specific interpretation in `packages/plugin-backlog/`. The tokenomics Host exposes
@@ -183,8 +189,8 @@ Return one size-capped aggregate bundle per call.
 | `cost` | Supported charges, estimates, native units, and unknown values |
 | `outcomes` | Episode counts and outcome classifications |
 | `effectiveness` | Cost per verified result, horizon, sample size, and applicability |
-| `guardrails` | Quality, speed, verification, and autonomy comparisons |
-| `candidates` | Bounded candidate register |
+| `guardrails` | Quality, speed, verification, and autonomy comparisons from matched scorecards |
+| `candidates` | Bounded candidate register, including matched scorecard associations |
 | `research` | Separately accounted investigation consumption |
 | `missing` | Unavailable sources, dimensions, and calculations |
 | `omitted` | Counts withheld by the response bound |
@@ -210,6 +216,25 @@ Use three measurement modes.
 A confirmed charge takes precedence over an estimate for the same consumption. Never count the charge
 and its estimated equivalent together. Resource quantities remain available beside supported monetary
 values.
+
+When a confirmed charge covers the measured cohort, cost per verified result uses the full
+comparable confirmed charges for that cohort and the cohort's verified-result denominator. Coverage
+is established relative to the measured cohort: an unqualified `default` population covers the whole
+measured cohort, a route-qualified population covers only its measured `${provider}/${model}` route,
+and an `attempts` population covers only attributed independent attempts. Route-qualified charges
+cover the whole cohort only when every measured route and attributed attempt population is covered in
+one compatible currency. An unmatched population or any uncovered measured population is incomplete
+billing coverage and is never treated as whole-cohort coverage. Charge coverage is checked in both directions
+against the measured cohort: every measured route and attributed attempt population must be covered,
+and every confirmed charge population must match a measured group. An extra charge for a route outside
+the measured cohort makes billing coverage incomplete even when other charges cover every measured
+route, so its amount cannot enter whole-cohort monetary effectiveness. It does not fall back to an
+estimate or resource basis while supported billed entries exist; incompatible currencies, incomplete
+billing coverage, or mixed populations leave the monetary effectiveness value unknown and resource
+metrics separately visible. When an unqualified confirmed charge and route-qualified detail charges
+reference the same expenses, count the overlap once; when references and totals cannot prove whether
+charges duplicate or are independent, leave monetary effectiveness unknown and fabricate no combined
+total.
 
 Every candidate and comparison records its mode, unit, coverage, applicable population, and
 limitations. Preserve separate rankings where currencies, billing arrangements, or resource units
@@ -256,6 +281,11 @@ Use these recorded components.
 For applicable component prices per million tokens `Pi`, `Pr`, `Pw`, and `Po`, calculate:
 
 `EstimatedCost = (I * Pi + R * Pr + W * Pw + O * Po) / 1000000`
+
+Resolve the applicable tariff at each assistant message's own consumption time before aggregating,
+or aggregate only within explicit tariff interval boundaries, so a rate change applies to
+consumption on each side of the boundary and redistributing volume between messages changes the
+estimate accordingly.
 
 DSH input counts uncached input. The Codex adapter already subtracts cache reads and cache writes
 from the provider's input count. Reasoning already included in output must not be added again.
@@ -383,6 +413,18 @@ The numerator includes supported unsuccessful work attributable to the cohort. T
 denominator share eligibility criteria, observation horizon, cost mode, and cutoff. Use the same
 principle for a resource comparison and identify its native unit per verified result.
 
+The eligible cohort is selected by episode start time inside the observation window. Compute the
+numerator (in-window attributed spend of those episodes through the cutoff), denominator, outcome
+distribution, and percentiles over that complete eligible cohort before limiting the returned episode
+detail. The episode detail cap reports its omitted count without truncating cohort measurements.
+Event-time window spend still includes in-window work from episodes that started before the window;
+that crossing work stays outside the eligible-cohort efficiency aggregates and is reported separately
+by count and spend instead of invalidating an otherwise complete eligible cohort. Component coverage
+for the effectiveness basis uses the same start-time eligible cohort as the numerator and denominator:
+complete component messages over eligible assistant messages. Incomplete components in crossing work
+stay visible in event-time window coverage and its diagnostic without lowering the eligible cohort's
+component coverage or invalidating its otherwise complete resource metric.
+
 Keep work in progress, unlinked consumption, and work outside the selected cohort visible separately.
 Report their effect on coverage and comparability. Do not divide the entire workspace's daily
 consumption by the number of unrelated completions observed that day.
@@ -434,13 +476,24 @@ Reconstruct episodes from complete available records before selecting cohorts. A
 by event time and select episodes by their start time. Observe outcomes at the applicable cutoff.
 A baseline must never see a completion after its own cutoff.
 
-Clip crossing work at window boundaries so adjacent windows reconcile. State whether an episode cost
-covers activity through the cutoff or its complete lifetime. Compare cohorts with equivalent
-observation horizons and disclose incomplete follow-up.
+Keep event-time window spend aggregates separate from start-time eligible-cohort efficiency
+aggregates: episodes starting inside the window contribute their in-window attributed spend to the
+cohort numerator, while in-window spend from episodes that started before the window remains in
+window totals and is reported separately. Clip crossing work at window boundaries so adjacent
+windows reconcile. State whether an episode cost covers activity through the cutoff or its complete
+lifetime. Compare cohorts with equivalent observation horizons and disclose incomplete follow-up.
 
 Use the current window's actual exposure and occurrence frequency for daily ranking. Longer windows
 establish repeatability, attainable baselines, and comparable effectiveness. They cannot transfer
-historical occurrence counts into the current day.
+historical occurrence counts into the current day. Requested-window observations supply observed
+exposure and evidence samples, while `currentExposure` is confirmed only from the current-window
+`[T-24h, T)` observation for every selector. When the current window has no manifestation, a
+historical candidate or measurement gap has zero confirmed current exposure and remains private. An
+unavailable current-window observation fails closed with zero confirmed current exposure. Confirmed
+current exposure counts the actual eligible firings observed in the current window, not the matched
+current sample size. A single current firing confirms one occurrence even when no current control pair
+exists; comparative statistics, matched sample counts, and sufficiency requirements continue to come
+from the requested-window matched cohorts.
 
 The recent and historical windows overlap. Do not use their overlapping observations as independent
 comparison samples.
@@ -474,7 +527,10 @@ For the affected executions in the current window, calculate:
 `DailySaving = Sum(ObservedCost - AttainableBaselineCost)`
 
 For resource comparisons, retain the native unit throughout the calculation. Preserve a measured
-increase as a negative saving.
+increase as a negative saving. For an association-derived comparative candidate, aggregate the matched
+per-episode cost difference over confirmed current-window affected executions with the same
+`dailySaving` calculation. Keep the per-episode median difference as the comparative statistic; when
+current exposure is unconfirmed, daily saving stays unknown.
 
 Evaluate each candidate against the same observed state. Group symptoms that share a demonstrated
 mechanism. Never sum overlapping candidate estimates into a promised total.
@@ -516,8 +572,10 @@ A verified optimization requires a positive supported lower saving bound, applic
 thresholds, satisfied material guardrails, and a reproducible verification method.
 
 Within each comparable population, order eligible candidates by conservative daily saving, evidence
-quality, persistence, and stable identity. An unavailable value never counts as a measured zero.
-The ranking must remain deterministic under input permutation.
+quality, persistence, and stable identity. Comparability uses the actual measured population and basis,
+not the signal identifier, so different signals over one measured episode population and resource basis
+rank together while truly different measured populations remain incompatible. An unavailable value never
+counts as a measured zero. The ranking must remain deterministic under input permutation.
 
 Keep the initial calibration in one tested policy location and evaluate it against representative
 workloads. A single sample threshold would suppress rare directly measurable expenses, while ranking
@@ -528,6 +586,11 @@ by gross consumption would systematically overstate recoverable savings.
 Reuse the existing observability scorecards for eligible episodes where a signal fired and comparable
 eligible episodes where it did not. Preserve matching by tool-call size bin and week, including the
 disclosure when matching is relaxed across weeks.
+
+Carry the bounded matched scorecard results through the shared evidence source and reflect their
+deltas in the response guardrail checks and comparison candidates. A matched association may surface
+a measured comparative candidate, but it cannot by itself establish the causal mechanism or satisfy
+the unavailable material guardrails needed for a verified optimization.
 
 Check the additional conditions relevant to an economic comparison. These include task type, route,
 tariff interval, cache state, required verification, and workload differences. When routing itself
@@ -585,7 +648,8 @@ A measurement finding requires:
 - The smallest sufficient measurement and bounded acceptance criteria.
 - An explicit statement that recoverable savings remain unknown.
 
-Rank qualifying gaps by measured unattributed or unmeasured exposure within comparable units. Sum
+Rank qualifying gaps by confirmed current exposure of measured unattributed or unmeasured consumption
+within comparable units, retaining requested-window observed exposure as supporting history. Sum
 known affected consumption directly when coverage is available only as an event count. Never multiply
 a token total by a missing-message percentage and claim that the result measures missing expenditure.
 
@@ -680,8 +744,10 @@ private publication records, and related performance findings. Discover current 
 | Verified improvement | Record the comparison privately and stop routine recurrence comments |
 | Proven recurrence after closure | Reopen the canonical issue with fresh evidence |
 
-Preserve covered candidates in the impact ranking. If the leader has no eligible public action,
-select the highest-ranked candidate that does and explain its actual rank.
+Preserve covered candidates in the impact ranking. Apply reconciliation eligibility to optimization
+and measurement-request selection alike after computing original ranks: if the leader has no eligible
+public action, select the highest-ranked eligible candidate, preserve its actual rank, explain the
+selection, and return quiet when no request remains eligible.
 
 The job-specific fingerprint prevents duplicate tokenomics publications. Cross-job duplication
 requires comparison of the mechanism, affected work, and acceptance criteria because performance
@@ -794,6 +860,14 @@ A supported improvement stops routine recurrence comments. A remaining verified 
 regression may enter the normal ranking and publication process. An inactive window keeps verification
 pending.
 
+Persist the verdict in the private window record and pass stored verdicts into existing-work
+reconciliation. Reconcile with the latest confirmed follow-up verdict for the finding identity before
+any merged, archived, or implemented flag: an improved finding reconciles to no public action (no
+comment, reopen, or create) so the next eligible candidate is selected, a pending verdict leaves the
+existing issue unchanged, and missed-target and regressed findings keep their normal recurrence or
+ranking eligibility even when an implementing pull request was merged. Never rewrite the frozen
+selection or close an issue.
+
 Never infer success from a merged pull request, an archived change, reduced aggregate token volume,
 or the absence of subsequent observations. Never close an issue or grant approval automatically.
 
@@ -846,6 +920,36 @@ the limitation.
 The complete candidate register, commercial calculations, supporting references, rejected candidates,
 coverage limitations, experiment outcomes, follow-up comparisons, research expense, and publication
 diagnostics remain in the private run report.
+
+### Disclosure boundary
+
+The public finding contract is a fixed template: the canonical title prefix and the exact eight
+section headings for the frozen finding type. Only those fixed template strings are exempt from
+scanning; every variable slot — title component and mechanism, prose, table labels and values,
+labels, recurrence metrics, and comments — is user-authored and is scanned raw. Structure
+validation refuses missing, added, or reordered headings before any publication.
+
+The boundary is fail-closed and layered before the publisher sanitizer:
+
+- Private-value scanning checks every variable value against literal private values (tariff fields,
+  configuration values, and operational identifiers) and against the sanitizer rules for secrets,
+  machine paths, session identifiers, and session content. Exact canonical heading lines are the
+  only text removed from this scan, by whole-line equality; template words never exempt
+  user-authored text elsewhere.
+- Commercial and monetary terms are refused in every mode. In estimated and billed modes the
+  numeric scan fails closed on any absolute number not qualified as a structural exception: it
+  rejects currency amounts and names, per-unit rates, monetary claims, commercial-word lines with
+  unqualified numbers, and any remaining non-resource digit in prose or table cells.
+- The only numeric exceptions are context-scoped, structurally tokenized values: fixed template
+  heading and list ordinals, ISO dates and timestamps, issue and pull-request references, explicit
+  semantic versions, relative percentages attached to a measured metric, native resource
+  quantities in their natural unit, the fixed template table rows for affected results, rank,
+  occurrences, and independent samples, and lowercase percentile notation only when directly
+  attached to a measured duration metric (for example `active time p50 and p90`,
+  `active time p50/p90`, or that metric label in an allowed table field). Percentile tokens are
+  never stripped case-insensitively or globally: uppercase `P50` and any `pNN` outside an allowed
+  measured-metric context remain unqualified digits and are refused, including after commercial
+  wording such as a subscription price or tariff.
 
 ## Risks / Trade-offs
 
@@ -986,9 +1090,10 @@ within the supported envelope.
 - **P2 — hardening.** A theoretical interleaving or hypothetical failure without a reproduction.
   Record it in prose and follow the repository's issue procedure without spending a review round on it.
 
-A unit passes when it has no open in-envelope P0. After its third review round, only a new P0 with a
-reproduction blocks the unit. Defer remaining P1 findings to the change's `issues.md` and do not reopen
-a deferred class during review.
+A unit passes when it has no open in-envelope P0. The review policy allows one initial review plus at
+most one repair and re-review: fix reproduced P0s and demonstrated conformance gaps in repair order,
+defer non-blocking P1 findings, and accept only a current `PASS`. Deferred P1 findings move to the
+archived change's `issues.md` after archive rather than rewriting an active change's issue list.
 
 The existing `workflows` review ownership and archive requirements remain unchanged. The tokenomics
 job has no authority to issue a review verdict, override a stop, approve work, or close an approval gate.

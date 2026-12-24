@@ -168,10 +168,43 @@ export interface ScorecardInput {
     readonly verifiedShare?: number
     readonly tokensP50?: number
     readonly activeMinutesP50?: number
+    readonly activeMinutesP90?: number
     readonly stepsPerHumanMessageP50?: number
   }
-  readonly treated?: { readonly n?: number; readonly verifiedShare?: number }
-  readonly control?: { readonly n?: number; readonly verifiedShare?: number }
+  readonly treated?: {
+    readonly n?: number
+    readonly verifiedShare?: number
+    readonly activeMinutes?: { readonly n?: number; readonly p50?: number; readonly p90?: number }
+  }
+  readonly control?: {
+    readonly n?: number
+    readonly verifiedShare?: number
+    readonly activeMinutes?: { readonly n?: number; readonly p50?: number; readonly p90?: number }
+  }
+  readonly cohorts?: {
+    readonly treated?: {
+      readonly completed?: number
+      readonly verifiedResults?: number
+      readonly verifiedShare?: number
+      readonly overallCompletion?: number
+      readonly failureRate?: number
+      readonly cutRate?: number
+      readonly humanMessagesPerEpisode?: number
+      readonly tokensTotal?: number
+      readonly tokensPerVerifiedResult?: number
+    }
+    readonly control?: {
+      readonly completed?: number
+      readonly verifiedResults?: number
+      readonly verifiedShare?: number
+      readonly overallCompletion?: number
+      readonly failureRate?: number
+      readonly cutRate?: number
+      readonly humanMessagesPerEpisode?: number
+      readonly tokensTotal?: number
+      readonly tokensPerVerifiedResult?: number
+    }
+  }
   readonly association?: string
 }
 
@@ -401,6 +434,23 @@ export function evaluateGuardrails(input: GuardrailInput): GuardrailEvaluation {
         ),
       )
     }
+    const activeP90 =
+      delta.activeMinutesP90 ??
+      (scorecard.treated?.activeMinutes?.p90 !== undefined &&
+      scorecard.control?.activeMinutes?.p90 !== undefined
+        ? scorecard.treated.activeMinutes.p90 - scorecard.control.activeMinutes.p90
+        : undefined)
+    if (activeP90 !== undefined) {
+      checks.push(
+        check(
+          'active-time-p90',
+          activeP90 > 0 ? 'regressed' : 'preserved',
+          scorecard.control?.activeMinutes?.p90,
+          scorecard.treated?.activeMinutes?.p90,
+          scorecard.label,
+        ),
+      )
+    }
     if (delta.stepsPerHumanMessageP50 !== undefined) {
       checks.push(
         check(
@@ -408,6 +458,80 @@ export function evaluateGuardrails(input: GuardrailInput): GuardrailEvaluation {
           delta.stepsPerHumanMessageP50 > 0 ? 'regressed' : 'preserved',
           undefined,
           delta.stepsPerHumanMessageP50,
+          scorecard.label,
+        ),
+      )
+    }
+    const treated = scorecard.cohorts?.treated
+    const control = scorecard.cohorts?.control
+    if (treated?.overallCompletion !== undefined && control?.overallCompletion !== undefined) {
+      checks.push(
+        check(
+          'overall-completion',
+          treated.overallCompletion < control.overallCompletion ? 'regressed' : 'preserved',
+          control.overallCompletion,
+          treated.overallCompletion,
+          scorecard.label,
+        ),
+      )
+    }
+    if (
+      treated?.failureRate !== undefined &&
+      control?.failureRate !== undefined &&
+      treated?.cutRate !== undefined &&
+      control?.cutRate !== undefined
+    ) {
+      checks.push(
+        check(
+          'failures-and-cuts',
+          treated.failureRate > control.failureRate || treated.cutRate > control.cutRate
+            ? 'regressed'
+            : 'preserved',
+          control.failureRate + control.cutRate,
+          treated.failureRate + treated.cutRate,
+          scorecard.label,
+        ),
+      )
+    }
+    if (
+      treated?.humanMessagesPerEpisode !== undefined &&
+      control?.humanMessagesPerEpisode !== undefined
+    ) {
+      checks.push(
+        check(
+          'owner-autonomy',
+          treated.humanMessagesPerEpisode > control.humanMessagesPerEpisode
+            ? 'regressed'
+            : 'preserved',
+          control.humanMessagesPerEpisode,
+          treated.humanMessagesPerEpisode,
+          scorecard.label,
+        ),
+      )
+    }
+    if (treated?.verifiedShare !== undefined && control?.verifiedShare !== undefined) {
+      checks.push(
+        check(
+          'verification',
+          treated.verifiedShare < control.verifiedShare ? 'regressed' : 'preserved',
+          control.verifiedShare,
+          treated.verifiedShare,
+          scorecard.label,
+        ),
+      )
+    }
+    if (
+      treated?.tokensPerVerifiedResult !== undefined &&
+      control?.tokensPerVerifiedResult !== undefined
+    ) {
+      checks.push(
+        check(
+          'cost-per-verified-result',
+          treated.tokensPerVerifiedResult > control.tokensPerVerifiedResult
+            ? 'regressed'
+            : 'preserved',
+          control.tokensPerVerifiedResult,
+          treated.tokensPerVerifiedResult,
           scorecard.label,
         ),
       )
@@ -857,8 +981,10 @@ export function rankMeasurementGaps(
   }
   const out: RankedMeasurementGap[] = []
   for (const unit of [...byUnit.keys()].sort()) {
+    const current = (gap: MeasurementGap): number => gap.currentExposure ?? gap.observedExposure
     const list = (byUnit.get(unit) ?? []).sort(
       (left, right) =>
+        current(right) - current(left) ||
         right.observedExposure - left.observedExposure ||
         (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
     )
@@ -911,7 +1037,9 @@ export function selectFinding(input: {
       reason: 'highest-ranked verified optimization with satisfied guardrails',
     }
   }
-  const ranked = rankMeasurementGaps(input.gaps ?? [])
+  const rankedAll = rankMeasurementGaps(input.gaps ?? [])
+  const ranked =
+    eligible === undefined ? rankedAll : rankedAll.filter((gap) => eligible.has(gap.id))
   if (ranked.length > 0) {
     const units = [...new Set(ranked.map((gap) => gap.comparableUnit))]
     if (units.length === 1) {

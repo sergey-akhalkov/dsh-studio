@@ -3,8 +3,8 @@
  *
  * The plan is offline by default: it reads, at the selected revision, the proposal of every
  * change the window adds to the archive, and prints the issues those proposals fix. The
- * window is the previous tag .. `--version` (HEAD when no tag is given), so a run for an
- * older tag neither reads nor closes anything from a later release. `--apply --version <tag>`
+ * window is `--from` .. `--to`/`--version` (the previous tag and HEAD when omitted), so a run
+ * for an older tag neither reads nor closes anything from a later release. `--apply --version <tag>`
  * posts one comment naming the tag, the Release URL and the archived change, then closes the
  * issue as completed; a closed issue, `wontfix` and `invalid` are skipped, and a rerun posts
  * nothing.
@@ -14,6 +14,8 @@ import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { confirmedCloseoutCompletion } from './lib/release-closeout.ts'
+import { inspectBaselineTag, parseReleaseCommitMessage } from './lib/release-commit.ts'
 import {
   archivedChanges,
   decisionLabel,
@@ -25,10 +27,15 @@ import {
 } from './lib/release-window.ts'
 
 const USAGE =
-  'usage: close-issues [--change <name>] [--from <tag>] [--version <tag>] [--apply] [--json]'
+  'usage: close-issues [--change <name>] [--from <tag>] [--to <rev>] [--version <tag>] [--apply] [--json]'
 
 const ISSUE_URL = /\/issues\/\d+$/u
-const VALUE_FLAGS = { '--change': 'change', '--from': 'from', '--version': 'version' } as const
+const VALUE_FLAGS = {
+  '--change': 'change',
+  '--from': 'from',
+  '--to': 'to',
+  '--version': 'version',
+} as const
 
 export interface CommandResult {
   status: number | null
@@ -47,6 +54,7 @@ export interface MainOptions {
 interface Options {
   change?: string
   from?: string
+  to?: string
   version?: string
   apply: boolean
   json: boolean
@@ -73,6 +81,106 @@ function detailOf(result: CommandResult): string {
   return detail === ''
     ? `exit ${result.status ?? 'none'}`
     : detail.replace(/\s+/gu, ' ').slice(0, 300)
+}
+
+function gitAt(root: string, args: readonly string[]): CommandResult {
+  const result = spawnSync('git', [...args], { cwd: root, encoding: 'utf8' })
+  return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' }
+}
+
+function resolveCommit(root: string, revision: string): string | undefined {
+  const result = gitAt(root, ['rev-parse', '--verify', '--quiet', `${revision}^{commit}`])
+  const sha = result.stdout.trim()
+  return result.status === 0 && /^[0-9a-f]{40}$/u.test(sha) ? sha : undefined
+}
+
+/**
+ * Return the closeout window for an apply run after confirming it stays inside the release:
+ * manual releases are bounded by their tag, automated releases by their verified trailers.
+ */
+function applyWindow(
+  root: string,
+  options: Options,
+): { readonly revision: string; readonly from: string | undefined } {
+  const tag = options.version
+  if (tag === undefined) throw new Error('--apply needs --version <tag>')
+  const tagCommit = resolveCommit(root, `refs/tags/${tag}`)
+  if (tagCommit === undefined) {
+    throw new Error(`the release tag ${tag} does not resolve to a commit; no issue was changed`)
+  }
+  const message = gitAt(root, ['show', '-s', '--format=%B', tagCommit])
+  if (message.status !== 0) {
+    throw new Error(`the release commit for ${tag} could not be read; no issue was changed`)
+  }
+  const release = parseReleaseCommitMessage(message.stdout)
+  if (release.kind === 'malformed') {
+    throw new Error(
+      `the release commit for ${tag} is malformed: ${release.reason}; no issue was changed`,
+    )
+  }
+  if (release.kind === 'manual') {
+    if (options.to === undefined) return { revision: tag, from: options.from }
+    const toCommit = resolveCommit(root, options.to)
+    if (toCommit === undefined || toCommit !== tagCommit) {
+      throw new Error(
+        `--to ${options.to} conflicts with the release tag ${tag}; no issue was changed`,
+      )
+    }
+    return { revision: options.to, from: options.from }
+  }
+  const { trailers } = release
+  if (tag !== `v${trailers.version}`) {
+    throw new Error(
+      `the release tag ${tag} conflicts with the automated release version ${trailers.version}; no issue was changed`,
+    )
+  }
+  const headCommit = resolveCommit(root, trailers.head)
+  if (headCommit === undefined || headCommit !== trailers.head) {
+    throw new Error(
+      `the Release-Head ${trailers.head} for ${tag} does not resolve to a commit; no issue was changed`,
+    )
+  }
+  const parents = gitAt(root, ['rev-list', '--parents', '-n', '1', tagCommit])
+  const ids = parents.status === 0 ? parents.stdout.trim().split(/\s+/u).filter(Boolean) : []
+  if (ids.length !== 2 || ids[0] !== tagCommit || ids[1] !== headCommit) {
+    throw new Error(
+      `the release commit for ${tag} does not have Release-Head ${trailers.head} as its sole parent; no issue was changed`,
+    )
+  }
+  const baseline = inspectBaselineTag({
+    command: (command, args) =>
+      command === 'git' ? gitAt(root, args) : { status: 1, stdout: '', stderr: '' },
+    baselineTag: trailers.baselineTag,
+    descendant: headCommit,
+  })
+  if (!baseline.exists) {
+    throw new Error(
+      `the Release-Base ${trailers.baselineTag} for ${tag} does not exist; no issue was changed`,
+    )
+  }
+  if (baseline.ancestor !== true) {
+    throw new Error(
+      `the Release-Base ${trailers.baselineTag} for ${tag} is not in the history of Release-Head ${trailers.head}; no issue was changed`,
+    )
+  }
+  if (options.from !== undefined) {
+    const fromCommit = resolveCommit(root, options.from)
+    const baselineCommit = resolveCommit(root, `refs/tags/${trailers.baselineTag}`)
+    if (fromCommit === undefined || baselineCommit === undefined || fromCommit !== baselineCommit) {
+      throw new Error(
+        `--from ${options.from} conflicts with verified Release-Base ${trailers.baselineTag} for ${tag}; no issue was changed`,
+      )
+    }
+  }
+  if (options.to !== undefined) {
+    const toCommit = resolveCommit(root, options.to)
+    if (toCommit === undefined || toCommit !== headCommit) {
+      throw new Error(
+        `--to ${options.to} conflicts with verified Release-Head ${trailers.head} for ${tag}; no issue was changed`,
+      )
+    }
+  }
+  return { revision: headCommit, from: options.from ?? trailers.baselineTag }
 }
 
 /** The plan for one active change, read from its proposal before the archive. */
@@ -213,6 +321,23 @@ export function applyPlan(
   out: (line: string) => void,
 ): void {
   verifyPublishedRelease(tag, command)
+  const target = command('git', ['rev-parse', '--verify', '--quiet', `refs/tags/${tag}^{commit}`])
+  const sha = target.status === 0 ? target.stdout.trim() : ''
+  if (!/^[0-9a-f]{40}$/u.test(sha)) {
+    throw new Error(`the release tag ${tag} does not resolve to a commit; no issue was changed`)
+  }
+  const repository =
+    process.env['GITHUB_REPOSITORY']?.trim() || process.env['GH_REPO']?.trim() || ''
+  const completion = confirmedCloseoutCompletion({ command, repository, sha })
+  if (!completion.ok) {
+    throw new Error(
+      `the closeout completion for ${tag} could not be confirmed; no issue was changed: ${completion.reason}`,
+    )
+  }
+  if (completion.completed) {
+    out(`${tag}: skipped, closeout already completed`)
+    return
+  }
   const markers = commentMarkers(tag)
   for (const entry of plan) {
     const snapshot = readIssue(entry.issue, command)
@@ -225,8 +350,15 @@ export function applyPlan(
       out(`#${entry.issue}: skipped, labelled ${decision}`)
       continue
     }
+    const marked = snapshot.comments.some((comment) =>
+      markers.some((marker) => comment.includes(marker)),
+    )
+    if (completion.ambiguous === true) {
+      out(`#${entry.issue}: skipped, closeout history is ambiguous`)
+      continue
+    }
     const repoUrl = snapshot.url.replace(ISSUE_URL, '')
-    if (!snapshot.comments.some((comment) => markers.some((marker) => comment.includes(marker)))) {
+    if (!marked) {
       const posted = command('gh', [
         'issue',
         'comment',
@@ -297,12 +429,13 @@ export function main(argv: readonly string[], options: MainOptions = {}): number
   try {
     // The plan is read at the release tag, never at the worktree: replaying an older release
     // from a newer checkout must not close an issue that release did not fix.
-    const revision = parsed.version ?? 'HEAD'
+    const window =
+      parsed.apply && parsed.version !== undefined ? applyWindow(root, parsed) : undefined
+    const revision = window?.revision ?? parsed.to ?? parsed.version ?? 'HEAD'
+    const from = window?.from ?? parsed.from
     plan =
       parsed.change === undefined
-        ? planFromChanges(
-            archivedChanges(root, parsed.from ?? previousTag(root, revision), revision),
-          )
+        ? planFromChanges(archivedChanges(root, from ?? previousTag(root, revision), revision))
         : previewActiveChange(root, parsed.change)
   } catch (error) {
     console.error(message(error))

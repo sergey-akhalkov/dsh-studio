@@ -1,6 +1,7 @@
 import type { Evidence } from './definitions.js';
 import { type GitRunner } from './git.js';
 import type { RunEvidence } from './runs.js';
+export { declaresSkipSpecs, declaresSkipSpecsText } from './spec-conformance.js';
 /**
  * The evidence verifier. It is a pure-ish function over the workspace and the
  * DSH observations: it never calls a model, and a step completes only when the
@@ -118,20 +119,6 @@ export interface GlobExpansion {
  */
 export declare function expandGlob(root: string, pattern: string): Promise<GlobExpansion>;
 /**
- * Whether the metadata text declares the boolean `skip_specs: true`. The YAML
- * document is parsed and resolved the way OpenSpec parses it: duplicate keys
- * (including a quoted or escaped spelling of the same key) are invalid metadata
- * and fail closed, quoted keys and aliases decode to the same field, and a
- * string `"true"` is not the boolean.
- */
-export declare function declaresSkipSpecsText(text: string): boolean;
-/**
- * Whether the change's `.openspec.yaml` declares `skip_specs: true`. The marker
- * only counts while the file resolves inside the change directory; a link out of
- * the workspace is not a declaration.
- */
-export declare function declaresSkipSpecs(changeDir: string): Promise<boolean>;
-/**
  * The change artifact digest over an already-read file set, keyed by the
  * change-relative slash path. The caller excludes `reviews/` and harness state.
  * The commit-tree read hashes the exact same set without a checkout.
@@ -160,6 +147,14 @@ export declare function reviewDigest(input: {
 }): string;
 /** The scoped whole-worktree digest a scoped integration record binds. */
 export declare function scopedCurrentWorktreeDigest(workspace: string, change: string, specDigest: string | undefined, runGit: GitRunner): Promise<string | undefined>;
+/**
+ * A clean base update may preserve a PASS, but only while the current reviewed
+ * worktree still matches the resulting branch head. A committed or uncommitted
+ * self edit to the reviewed scope is not part of that automatic merge.
+ */
+export declare function cleanTransitionWorktreeCurrent(workspace: string, change: string, currentDigest: string | undefined, record: Readonly<Record<string, unknown>>, runGit: GitRunner): Promise<boolean>;
+/** Why an integration record does not belong to this canonical worktree, if it does not. */
+export declare function integrationWorkspaceError(record: Readonly<Record<string, unknown>>, workspace: string): Promise<string | undefined>;
 /**
  * The committed-input check for an integration record that names its reviewed
  * revision. The reviewed commit must be contained in the current branch, and no

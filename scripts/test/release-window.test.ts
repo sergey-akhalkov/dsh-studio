@@ -6,11 +6,13 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   decisionLabel,
   eligibleIssues,
+  parseFixes,
   planFromChanges,
   previousTag,
   releaseWindow,
 } from '../lib/release-window.ts'
 import { main } from '../release-window.ts'
+import { createReleaseBoundaryFixture } from './release-boundary-fixture.ts'
 
 const cleanups: Array<() => Promise<void>> = []
 
@@ -87,6 +89,76 @@ describe('release window', () => {
     expect(releaseWindow(root, 'v2.0.0', 'HEAD').issues).toEqual([])
   })
 
+  it('ignores fenced code blocks and HTML comments when extracting Fixes directives', () => {
+    const proposal = [
+      '# Proposal',
+      '',
+      'Refs #17',
+      '',
+      '```text',
+      'Fixes #17',
+      '```',
+      '',
+      '~~~text',
+      'Fixes #18',
+      '~~~',
+      '',
+      '<!--',
+      'Fixes #19',
+      '-->',
+      '',
+      'Fixes #20',
+    ].join('\n')
+    expect(parseFixes(proposal)).toEqual([20])
+  })
+
+  it('keeps HTML comment markers inside inline code from opening comments or fences', () => {
+    const proposal = [
+      '# Proposal',
+      '',
+      'Preserve the literal `<!--` marker.',
+      '',
+      'Nested `` `<!--` `` and ```<!--``` markers.',
+      '',
+      '```<!--```',
+      '',
+      '```text `<!--` and ``-->`` markers.',
+      '',
+      'Double ``<!--`` and triple ```<!--``` markers.',
+      '',
+      'Fixes #7',
+    ].join('\n')
+    expect(parseFixes(proposal)).toEqual([7])
+  })
+
+  it('plans no issue for a reference-only proposal with Markdown Fixes examples', async () => {
+    const root = await gitRepo()
+    git(root, ['tag', 'v1.0.0'])
+    await commitArchive(
+      root,
+      '2026-11-23-reference-only',
+      [
+        '# Proposal',
+        '',
+        'Refs #17',
+        '',
+        '~~~text',
+        'Fixes #17',
+        '~~~',
+        '',
+        '<!--',
+        'Fixes #18',
+        '-->',
+      ].join('\n'),
+    )
+    git(root, ['tag', 'v2.0.0'])
+    const window = releaseWindow(root, 'v1.0.0', 'v2.0.0')
+    expect(window.changes.map((change) => [change.name, change.fixes])).toEqual([
+      ['reference-only', []],
+    ])
+    expect(window.issues).toEqual([])
+  })
+
   it('prints the machine-readable window and defaults the lower bound to the previous tag', async () => {
     const root = await gitRepo()
     await commitArchive(root, '2026-11-01-old', '# Proposal\n\nFixes #4\n')
@@ -143,6 +215,28 @@ describe('release window', () => {
     }
     expect(parsed.from).toBe('v1.0.0')
     expect(parsed.issues.map((entry) => entry.issue)).toEqual([9])
+  })
+
+  it('reads the published baseline across an intermediate tag without a published Release', async () => {
+    const fixture = await createReleaseBoundaryFixture()
+    cleanups.push(fixture.cleanup)
+    expect(previousTag(fixture.root, 'HEAD')).toBe(fixture.intermediateTag)
+    expect(releaseWindow(fixture.root, previousTag(fixture.root, 'HEAD'), 'HEAD').issues).toEqual(
+      [],
+    )
+    expect(
+      releaseWindow(fixture.root, fixture.baselineTag, 'HEAD').issues.map((entry) => entry.issue),
+    ).toEqual([fixture.issue])
+    const json: string[] = []
+    expect(
+      main(['--from', fixture.baselineTag, '--to', 'HEAD', '--json'], {
+        root: fixture.root,
+        out: (line) => json.push(line),
+      }),
+    ).toBe(0)
+    const parsed = JSON.parse(json.join('\n')) as { from: string; issues: Array<{ issue: number }> }
+    expect(parsed.from).toBe(fixture.baselineTag)
+    expect(parsed.issues.map((entry) => entry.issue)).toEqual([fixture.issue])
   })
 
   it('exits 1 on a usage error, an unknown revision, and a missing lower bound', () => {

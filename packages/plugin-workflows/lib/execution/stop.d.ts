@@ -37,6 +37,7 @@ export type StopTransition = {
     readonly repeated: boolean;
     readonly preservedWorktrees: readonly string[];
     readonly preservedEvidence: readonly string[];
+    readonly releasedLeadSessionIds: readonly string[];
 } | {
     readonly ok: false;
     readonly executionId: string;

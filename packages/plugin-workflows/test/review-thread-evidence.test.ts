@@ -21,10 +21,12 @@ import {
   recordReviewFailure,
   resolveReviewers,
 } from '../src/host/review.ts'
+import { reviewRoleFingerprint, writeReviewRole } from '../src/host/review-roles.ts'
 import { ReviewScheduler as RealReviewScheduler } from '../src/host/review-scheduler.ts'
 import * as reviewSnapshot from '../src/host/review-snapshot.ts'
 import { mergeReviewThread, readReviewThreadSequence } from '../src/host/review-snapshot.ts'
 import { createRun, readAuthenticatedRun, type WorkflowRun, writeRun } from '../src/host/runs.ts'
+import { hostSubagentRunner } from '../src/host/subagent-adapter.ts'
 import { sectionRecordId, taskIdOf } from '../src/host/tasks.ts'
 import { notifySettlement, waitForSignal as waitFor } from './settlement-signal.ts'
 
@@ -136,6 +138,34 @@ function reviewers() {
   const found = map.codex
   if (found === undefined) throw new Error('test reviewer missing')
   return { id: 'codex', ...found }
+}
+
+function evidenceHub() {
+  const listeners = new Map<string, Set<(...args: unknown[]) => void>>()
+  const hub = {
+    on(name: string, listener: (...args: unknown[]) => void) {
+      const set = listeners.get(name) ?? new Set()
+      set.add(listener)
+      listeners.set(name, set)
+      return () => {
+        set.delete(listener)
+      }
+    },
+  }
+  const emit = (name: string, ...args: unknown[]): void => {
+    for (const listener of [...(listeners.get(name) ?? [])]) listener(...args)
+  }
+  const agent = {
+    id: 'parent-session',
+    session: { id: 'parent-session' },
+    ctx: hub,
+  } as never
+  const liveListeners = (): number => {
+    let count = 0
+    for (const set of listeners.values()) count += set.size
+    return count
+  }
+  return { agent, emit, liveListeners }
 }
 
 function fencedPASS(digest: string): string {
@@ -1360,6 +1390,475 @@ describe('thread record evidence', () => {
     expect(record.verdict).toBe('PASS')
     expect(record.threadId).toBeUndefined()
     expect(record.threadReuse).toBeUndefined()
+    scheduler.dispose()
+  })
+})
+
+describe('native CYBER_POLICY reviewer evidence', () => {
+  it('projects a matching committed turn/end through the adapter, runner, classifier, and scheduler', async () => {
+    const { root, digest } = await reviewWorkspace()
+    const def = definition()
+    const listeners = new Map<string, Set<(...args: unknown[]) => void>>()
+    const hub = {
+      on(name: string, listener: (...args: unknown[]) => void) {
+        const set = listeners.get(name) ?? new Set()
+        set.add(listener)
+        listeners.set(name, set)
+        return () => {
+          set.delete(listener)
+        }
+      },
+    }
+    const emit = (name: string, ...args: unknown[]): void => {
+      for (const listener of [...(listeners.get(name) ?? [])]) listener(...args)
+    }
+    const agent = {
+      id: 'parent-session',
+      session: { id: 'parent-session' },
+      ctx: hub,
+    } as never
+    let activations = 0
+    const runtime = {
+      getProvider: () => ({ name: 'codex-subagent', capabilities: { agentOptions: true } }),
+      startActivation: async () => {
+        activations += 1
+        const childId = 'child-1'
+        const messageId = 'message-start-1'
+        emit('subagent/start', { id: childId, runId: 'run-epoch-1' })
+        emit('agent/inbox/claimed', {
+          agent: { id: childId },
+          message: { id: messageId },
+          turn: 1,
+        })
+        emit(
+          'session/event',
+          { id: childId },
+          {
+            type: 'turn/end',
+            data: {
+              turn: 1,
+              reason: { kind: 'error', error: { code: 'CYBER_POLICY', status: 403 } },
+            },
+          },
+        )
+        return {
+          childId,
+          messageId,
+          result: Promise.resolve({ output: [], stopReason: 'error' }),
+          dispose: async () => undefined,
+        }
+      },
+    }
+    let nextReviewerCalls = 0
+    const statuses: string[] = []
+    const recorded: number[] = []
+    const scheduler = scheduledWithSignals(
+      { enabled: true, maxAttempts: 3, baseDelayMs: 10, maxDelayMs: 10 },
+      {
+        nextReviewer: () => {
+          nextReviewerCalls += 1
+          return { ...reviewers(), id: 'flash' }
+        },
+        persistRun: async (_workspace, run) => run,
+        discardSnapshot: async () => undefined,
+        onSettled: (status) => statuses.push(`${status.state}:${status.verdict ?? ''}`),
+        onRecordedReview: () => recorded.push(1),
+      },
+    )
+    const run = runFor(def)
+    const admission = await scheduler.enqueue({
+      workspace: root,
+      run,
+      request: requestFor(def, run, root, digest, hostSubagentRunner(runtime as never, agent)),
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    expect(admission.kind).toBe('accepted')
+    await waitFor(() => statuses.length === 1 && recorded.length === 1)
+    expect(activations).toBe(1)
+    expect(nextReviewerCalls).toBe(0)
+    expect(statuses).toEqual(['failed:ERROR'])
+    const record = JSON.parse(
+      await readFile(join(root, '.dsh/workflows/records/spec-review/auth/spec.json'), 'utf8'),
+    ) as ReviewRecord
+    expect(record).toMatchObject({
+      verdict: 'ERROR',
+      failureClass: 'permission',
+      attempts: 1,
+    })
+    expect(record.error).toContain('Subagent failure (code: CYBER_POLICY; HTTP status: 403)')
+    expect(record.error).toMatch(/^CYBER_POLICY: /u)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(activations).toBe(1)
+    expect(nextReviewerCalls).toBe(0)
+    expect(statuses).toEqual(['failed:ERROR'])
+    let liveListeners = 0
+    for (const set of listeners.values()) liveListeners += set.size
+    expect(liveListeners).toBe(0)
+    scheduler.dispose()
+  })
+
+  it('settles once with the configured fallback and retry budget untouched', async () => {
+    const { root, digest } = await reviewWorkspace()
+    const def = definition()
+    const seen: string[] = []
+    let nextReviewerCalls = 0
+    const statuses: string[] = []
+    const recorded: number[] = []
+    const scheduler = scheduledWithSignals(
+      { enabled: true, maxAttempts: 3, baseDelayMs: 10, maxDelayMs: 10 },
+      {
+        nextReviewer: () => {
+          nextReviewerCalls += 1
+          return { ...reviewers(), id: 'flash' }
+        },
+        persistRun: async (_workspace, run) => run,
+        discardSnapshot: async () => undefined,
+        onSettled: (status) => statuses.push(`${status.state}:${status.verdict ?? ''}`),
+        onRecordedReview: () => recorded.push(1),
+      },
+    )
+    const runner: SubagentRunner = {
+      run: async (request) => {
+        seen.push(String(request.reviewer))
+        return {
+          childId: 'child-1',
+          completed: false,
+          error: 'Subagent failure (code: CYBER_POLICY)',
+        }
+      },
+    }
+    const run = runFor(def)
+    const admission = await scheduler.enqueue({
+      workspace: root,
+      run,
+      request: requestFor(def, run, root, digest, runner),
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    expect(admission.kind).toBe('accepted')
+    await waitFor(() => statuses.length === 1 && recorded.length === 1)
+    expect(seen).toEqual(['codex'])
+    expect(nextReviewerCalls).toBe(0)
+    expect(statuses).toEqual(['failed:ERROR'])
+    const record = JSON.parse(
+      await readFile(join(root, '.dsh/workflows/records/spec-review/auth/spec.json'), 'utf8'),
+    ) as ReviewRecord
+    expect(record).toMatchObject({
+      verdict: 'ERROR',
+      failureClass: 'permission',
+      attempts: 1,
+    })
+    expect(record.error).toMatch(/^CYBER_POLICY: /u)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(seen).toEqual(['codex'])
+    expect(nextReviewerCalls).toBe(0)
+    expect(statuses).toEqual(['failed:ERROR'])
+    scheduler.dispose()
+  })
+
+  it('keeps the native refusal after 256 unrelated-session claims on an activation', async () => {
+    const { root, digest } = await reviewWorkspace()
+    const def = definition()
+    const { agent, emit, liveListeners } = evidenceHub()
+    let activations = 0
+    const runtime = {
+      getProvider: () => ({ name: 'codex-subagent', capabilities: { agentOptions: true } }),
+      startActivation: async () => {
+        activations += 1
+        const childId = 'child-1'
+        const messageId = 'message-start-1'
+        const result = new Promise<{ output: never[]; stopReason: 'error' }>((resolve) => {
+          setTimeout(() => {
+            emit('subagent/start', { id: childId, runId: 'run-epoch-1' })
+            emit('agent/inbox/claimed', {
+              agent: { id: childId },
+              message: { id: messageId },
+              turn: 1,
+            })
+            for (let index = 0; index < 256; index += 1) {
+              emit('agent/inbox/claimed', {
+                agent: { id: `other-${String(index)}` },
+                message: { id: `foreign-${String(index)}` },
+                turn: index,
+              })
+            }
+            emit(
+              'session/event',
+              { id: childId },
+              {
+                type: 'turn/end',
+                data: {
+                  turn: 1,
+                  reason: { kind: 'error', error: { code: 'CYBER_POLICY', status: 403 } },
+                },
+              },
+            )
+            resolve({ output: [], stopReason: 'error' })
+          }, 0)
+        })
+        return { childId, messageId, result, dispose: async () => undefined }
+      },
+    }
+    let nextReviewerCalls = 0
+    const statuses: string[] = []
+    const recorded: number[] = []
+    const scheduler = scheduledWithSignals(
+      { enabled: true, maxAttempts: 3, baseDelayMs: 10, maxDelayMs: 10 },
+      {
+        nextReviewer: () => {
+          nextReviewerCalls += 1
+          return { ...reviewers(), id: 'flash' }
+        },
+        persistRun: async (_workspace, run) => run,
+        discardSnapshot: async () => undefined,
+        onSettled: (status) => statuses.push(`${status.state}:${status.verdict ?? ''}`),
+        onRecordedReview: () => recorded.push(1),
+      },
+    )
+    const run = runFor(def)
+    const admission = await scheduler.enqueue({
+      workspace: root,
+      run,
+      request: requestFor(def, run, root, digest, hostSubagentRunner(runtime as never, agent)),
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    expect(admission.kind).toBe('accepted')
+    await waitFor(() => statuses.length === 1 && recorded.length === 1)
+    expect(activations).toBe(1)
+    expect(nextReviewerCalls).toBe(0)
+    expect(statuses).toEqual(['failed:ERROR'])
+    const record = JSON.parse(
+      await readFile(join(root, '.dsh/workflows/records/spec-review/auth/spec.json'), 'utf8'),
+    ) as ReviewRecord
+    expect(record).toMatchObject({
+      verdict: 'ERROR',
+      failureClass: 'permission',
+      attempts: 1,
+    })
+    expect(record.error).toMatch(/^CYBER_POLICY: /u)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(activations).toBe(1)
+    expect(nextReviewerCalls).toBe(0)
+    expect(statuses).toEqual(['failed:ERROR'])
+    expect(liveListeners()).toBe(0)
+    scheduler.dispose()
+  })
+
+  it('keeps the native refusal after 256 unrelated-session claims on a continuation', async () => {
+    const { root, digest } = await reviewWorkspace()
+    const def = definition()
+    const { agent, emit, liveListeners } = evidenceHub()
+    await writeReviewRole(root, {
+      unit: review.reviewUnitKey({ change: 'auth', scope: 'whole', phase: 'spec' }),
+      reviewer: 'codex',
+      owner: 'parent-session',
+      provider: 'codex-subagent',
+      fingerprint: reviewRoleFingerprint({ provider: 'codex-subagent' }),
+      childId: 'child-1',
+      name: 'agent-1',
+      cwd: root,
+      updatedAt: new Date().toISOString(),
+    })
+    let sends = 0
+    const runtime = {
+      getProvider: () => ({
+        name: 'codex-subagent',
+        capabilities: { agentOptions: true },
+        continuable: true,
+      }),
+      sendMessage: async () => {
+        sends += 1
+        const childId = 'child-1'
+        const messageId = 'message-continued-1'
+        setTimeout(() => {
+          emit('subagent/start', { id: childId, runId: 'run-epoch-2' })
+          emit('agent/inbox/claimed', {
+            agent: { id: childId },
+            message: { id: messageId },
+            turn: 7,
+          })
+          for (let index = 0; index < 256; index += 1) {
+            emit('agent/inbox/claimed', {
+              agent: { id: `other-${String(index)}` },
+              message: { id: `foreign-${String(index)}` },
+              turn: index,
+            })
+          }
+          emit(
+            'session/event',
+            { id: childId },
+            {
+              type: 'turn/end',
+              data: {
+                turn: 7,
+                reason: { kind: 'error', error: { code: 'CYBER_POLICY', status: 403 } },
+              },
+            },
+          )
+          emit('subagent/end', {
+            id: childId,
+            runId: 'run-epoch-2',
+            stopReason: 'error',
+            lastAssistantMessage: [{ type: 'text', text: 'partial' }],
+          })
+        }, 0)
+        return messageId
+      },
+    }
+    let nextReviewerCalls = 0
+    const statuses: string[] = []
+    const recorded: number[] = []
+    const scheduler = scheduledWithSignals(
+      { enabled: true, maxAttempts: 3, baseDelayMs: 10, maxDelayMs: 10 },
+      {
+        nextReviewer: () => {
+          nextReviewerCalls += 1
+          return { ...reviewers(), id: 'flash' }
+        },
+        persistRun: async (_workspace, run) => run,
+        discardSnapshot: async () => undefined,
+        onSettled: (status) => statuses.push(`${status.state}:${status.verdict ?? ''}`),
+        onRecordedReview: () => recorded.push(1),
+      },
+    )
+    const run = runFor(def)
+    const base = requestFor(def, run, root, digest, hostSubagentRunner(runtime as never, agent))
+    const request = { ...base, prepared: { ...base.prepared, reviewCwd: root } }
+    const admission = await scheduler.enqueue({
+      workspace: root,
+      run,
+      request,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    expect(admission.kind).toBe('accepted')
+    await waitFor(() => statuses.length === 1 && recorded.length === 1)
+    expect(sends).toBe(1)
+    expect(nextReviewerCalls).toBe(0)
+    expect(statuses).toEqual(['failed:ERROR'])
+    const record = JSON.parse(
+      await readFile(join(root, '.dsh/workflows/records/spec-review/auth/spec.json'), 'utf8'),
+    ) as ReviewRecord
+    expect(record).toMatchObject({
+      verdict: 'ERROR',
+      failureClass: 'permission',
+      attempts: 1,
+    })
+    expect(record.error).toMatch(/^CYBER_POLICY: /u)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(sends).toBe(1)
+    expect(nextReviewerCalls).toBe(0)
+    expect(statuses).toEqual(['failed:ERROR'])
+    expect(liveListeners()).toBe(0)
+    scheduler.dispose()
+  })
+
+  it('settles an early continued-child end as a permanent refusal without quarantine', async () => {
+    const { root, digest } = await reviewWorkspace()
+    const def = definition()
+    const { agent, emit, liveListeners } = evidenceHub()
+    await writeReviewRole(root, {
+      unit: review.reviewUnitKey({ change: 'auth', scope: 'whole', phase: 'spec' }),
+      reviewer: 'codex',
+      owner: 'parent-session',
+      provider: 'codex-subagent',
+      fingerprint: reviewRoleFingerprint({ provider: 'codex-subagent' }),
+      childId: 'child-1',
+      name: 'agent-1',
+      cwd: root,
+      updatedAt: new Date().toISOString(),
+    })
+    let sends = 0
+    const runtime = {
+      getProvider: () => ({
+        name: 'codex-subagent',
+        capabilities: { agentOptions: true },
+        continuable: true,
+      }),
+      sendMessage: async () => {
+        sends += 1
+        const childId = 'child-1'
+        const messageId = 'message-early-end'
+        emit('subagent/start', { id: childId, runId: 'run-epoch-2' })
+        emit('agent/inbox/claimed', {
+          agent: { id: childId },
+          message: { id: messageId },
+          turn: 5,
+        })
+        emit(
+          'session/event',
+          { id: childId },
+          {
+            type: 'turn/end',
+            data: {
+              turn: 5,
+              reason: { kind: 'error', error: { code: 'CYBER_POLICY', status: 403 } },
+            },
+          },
+        )
+        emit('subagent/end', {
+          id: childId,
+          runId: 'run-epoch-2',
+          stopReason: 'error',
+          lastAssistantMessage: [{ type: 'text', text: 'partial' }],
+        })
+        return messageId
+      },
+    }
+    let nextReviewerCalls = 0
+    const statuses: string[] = []
+    const recorded: number[] = []
+    const scheduler = scheduledWithSignals(
+      { enabled: true, maxAttempts: 3, baseDelayMs: 10, maxDelayMs: 10 },
+      {
+        nextReviewer: () => {
+          nextReviewerCalls += 1
+          return { ...reviewers(), id: 'flash' }
+        },
+        persistRun: async (_workspace, run) => run,
+        discardSnapshot: async () => undefined,
+        onSettled: (status) => statuses.push(`${status.state}:${status.verdict ?? ''}`),
+        onRecordedReview: () => recorded.push(1),
+      },
+    )
+    const run = runFor(def)
+    const runner = hostSubagentRunner(runtime as never, agent)
+    const base = requestFor(def, run, root, digest, runner)
+    const request = { ...base, prepared: { ...base.prepared, reviewCwd: root } }
+    const admission = await scheduler.enqueue({
+      workspace: root,
+      run,
+      request,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    expect(admission.kind).toBe('accepted')
+    await waitFor(() => statuses.length === 1 && recorded.length === 1)
+    expect(sends).toBe(1)
+    expect(nextReviewerCalls).toBe(0)
+    expect(statuses).toEqual(['failed:ERROR'])
+    const record = JSON.parse(
+      await readFile(join(root, '.dsh/workflows/records/spec-review/auth/spec.json'), 'utf8'),
+    ) as ReviewRecord
+    expect(record).toMatchObject({
+      verdict: 'ERROR',
+      failureClass: 'permission',
+      attempts: 1,
+    })
+    expect(record.error).toMatch(/^CYBER_POLICY: /u)
+    await expect(runner.waitForTeardown?.()).resolves.toBeUndefined()
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(sends).toBe(1)
+    expect(nextReviewerCalls).toBe(0)
+    expect(statuses).toEqual(['failed:ERROR'])
+    expect(liveListeners()).toBe(0)
     scheduler.dispose()
   })
 })

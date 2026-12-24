@@ -283,13 +283,19 @@
       maxDelayMs: 60000
     timeouts:
       review: 1800000
-    # Continuous execution is enabled setup-wide with the verified repository
-    # ceiling and assessment interval. Rollback disables this flag and keeps
-    # every other Workflows setting.
+    # Continuous execution stays disabled in the shipped setup until isolated
+    # running-Host qualification proves unattended execution capabilities.
+    # The Host refuses enabled: true while that qualification is negative.
     continuousExecution:
-      enabled: true
+      enabled: false
       maxWriteLanes: 8
       assessmentIntervalSeconds: 900
+    # Session Execution Review is always on setup-wide for ordinary sessions
+    # and subagents at each 30 accumulated active minutes. Rollback disables
+    # this flag and keeps every other Workflows setting and retained records.
+    sessionReview:
+      enabled: true
+      activeIntervalMinutes: 30
 
 # Worktree cleanup: a safe daily sweep over merged and clean lane worktrees.
 # A configuration patch replaces the whole object, so every key is restated.
@@ -312,12 +318,20 @@
     consecutiveFailures: 2
     answerMinutes: 30
 
-# The retired gates are switched off only for the setup bundle; standalone
-# plugin installs keep their legacy enforcement. The notice-only `periodic`
-# switch keeps the bounded mid-turn request under the workflows close gate.
+# Goal execution remains on the previous verified stack: the stock goal-round
+# driver and the legacy goal-continuity supervisor own execution. The Goal
+# Controller row stays mounted but disabled until native /goal retry-time status,
+# production blocker confirmation/resolution observation, production independent
+# assessment, and the single target-composition switch have recorded evidence.
+- id: dsh-studio-goal-controller
+  disabled: true
+
+# The notice-only `periodic` switch keeps the bounded mid-turn request under the
+# workflows close gate while the legacy supervisor runs.
 - id: dsh-studio-goal-continuity
   config:
     enabled: true
+    supervise: true
     resumeAfterRestart: unattended
     resumeAfterUserStop: never
     autoGoal: substantial

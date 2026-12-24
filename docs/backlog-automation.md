@@ -61,8 +61,9 @@ never a linked worktree, so the worktree sweep never removes it. The bootstrap c
 main checkout's `origin`, and copies the machine-local registry into it; the main checkout's working
 tree and index are never written.
 
-The automation checkout's `.dsh` holds the whole-spec review records, the signed receipts, and the
-backlog state. The retro job is the exception: it reads the owner's sessions and keeps the publisher
+The automation checkout's `.dsh` holds the proposal whole-spec review records, the signed proposal
+receipts, and the backlog state; each dedicated change worktree's `.dsh` holds that change's
+whole-spec `PASS` and H1 adoption receipt. The retro job is the exception: it reads the owner's sessions and keeps the publisher
 progress in the **main** checkout's `.dsh/session-retro`, so the saved cutoff, positions, and pending
 window survive the move to the scheduled job.
 
@@ -227,22 +228,53 @@ and incompatible currencies, quota units, or billing arrangements remain separat
 total. Four components are priced independently with
 `(I * Pi + R * Pr + W * Pw + O * Po) / 1000000`; `totalTokens` is never a pricing input. Missing
 or invalid components and unknown prices for positive usage leave the complete estimate unknown,
-while explicit zeros are preserved. Routes come from the assistant message's execution source,
+while explicit zeros are preserved. Each assistant message is priced at its own consumption time, so
+tariff changes apply separately on each side of an interval boundary. Routes come from the assistant message's execution source,
 not title generation, and sentinels such as `codex-default` remain unresolved without explicit
 applicability. Failed attempts, retries, cancellations with reported usage, rework, and attributed
 children count exactly once; ambiguous attempts, inherited prefixes, unlinked children, and work
 outside episodes remain separate. Effectiveness is `CostPerVerifiedResult` over comparable
 seven- to thirty-day cohorts; a verified result needs a completed episode and verified `done`
-checkpoint, and zero verified results or incompatible bases remain unknown.
+checkpoint, and zero verified results or incompatible bases remain unknown. Outcome counts, cohort
+spend, and cost per verified result cover the full eligible start-time cohort even when the returned
+episode detail list is capped at 200, and the response reports the omitted count. Event-time window
+spend stays separate from start-time cohort efficiency: boundary-start episodes remain in window
+spend totals and are reported outside the eligible cohort without invalidating an otherwise complete
+cohort. Cohort resource completeness uses component coverage of the same start-time eligible messages
+as its numerator and denominator, while incomplete crossing work remains a separate window diagnostic.
+When comparable confirmed billed charges cover the measured cohort, cost per verified result uses
+those charges: an unqualified `default` charge covers the whole cohort, while route- and
+attempts-qualified charges must cover every measured population in one compatible currency. Charge
+populations and measured groups must match in both directions, so an extra unmatched charge
+invalidates whole-cohort monetary effectiveness even when other charges cover every measured route.
+Native resource metrics stay separate; route-partial or unmatched charge populations leave monetary
+effectiveness unknown, as do incompatible confirmed charges. When an unqualified confirmed charge and
+route-qualified detail charges reference the same expenses, count the overlap once; when references
+and totals cannot prove whether charges duplicate or are independent, leave monetary effectiveness
+unknown and fabricate no combined total.
 
 Ranking uses current daily exposure, attainable baselines in controlled, comparable, historical,
 then demonstrably attainable budget precedence, and conservative daily saving inside comparable
-populations. Initial policy remains 3 independent direct observations, 10 per side for
+populations. Requested-window observations supply observed exposure and evidence samples, while
+confirmed current-day exposure comes only from the current `[T-24h, T)` window for every selector and
+counts actual eligible firings rather than the matched sample size; a single current firing can
+confirm exposure without a current control pair, while comparative sufficiency and matched counts
+stay with the requested window. Historical-only candidates and measurement gaps have zero confirmed
+current exposure, stay private, and cannot enter daily ranking or selection. Comparative daily saving
+sums per-episode differences over confirmed current-window affected executions, keeping the median
+difference as the comparative metric and leaving daily saving unknown without confirmed current
+exposure. Comparability uses the actual measured population and basis rather than the signal id, so
+different signals over one measured episode population and resource basis rank together while truly
+different populations remain incompatible. Measurement gaps rank by confirmed current exposure. Initial policy remains 3 independent direct observations, 10 per side for
 comparative claims, 20 per side for statistical claims, 80% coverage, 25% maximum relative
 uncertainty, seven- to thirty-day horizons, 30 minutes, one experiment, three repetitions, and
 five minutes. Material guardrails cover verified and overall completion, failures/cuts, p50/p90
 active time, verification, owner autonomy, process effort, and cost per verified result; missing
 or regressed guardrails block a verified optimization, and scorecards establish association only.
+Matched scorecard comparisons are computed through the shared observability source with configured
+signal rows, carried into the evidence guardrails and comparative candidates, and preserve
+tool-call size matching, week matching, relaxed-week disclosure, and cohort statistics. Unavailable
+optional workflow and billing sources are named in `missing`.
 Research excludes itself from ordinary exposure and never produces an unsupported net saving.
 The investigation prefers a verified optimization, then a specific measurement gap with measured
 exposure, a blocked decision, checked sources, minimal measurement, bounded acceptance, and
@@ -255,7 +287,11 @@ measurement evidence, mechanism or gap, direction or smallest measurement, accep
 guardrails, related work). Recurrence comments preserve the order with previous/current/delta
 metrics. Reconcile existing issues, pull requests, active changes, private records, and
 performance findings with different job fingerprints before selecting the next eligible candidate
-and preserve its actual rank. At most one public finding is allowed per fixed UTC window,
+and preserve its actual rank. Apply reconciliation eligibility to measurement requests as well after
+original ranking, returning quiet when none is eligible. Reconcile with the latest confirmed follow-up
+verdict for the identity before merged, archived, or implemented flags: improved suppresses public
+action, pending keeps the existing issue unchanged, and missed-target or regressed findings stay
+eligible for canonical comment, reopen, or creation even after a merged implementing pull request. At most one public finding is allowed per fixed UTC window,
 independently of a configured cap above one; a create, canonical comment, or reopen with its
 occurrence comment consumes that allowance. State lives privately under
 `.dsh/backlog/tokenomics/<YYYYMMDDTHHMMSSZ>.json` and
@@ -343,10 +379,12 @@ coordinates them and drafts the English summary. The Host owns every decision an
   commits, ordinary merged pull requests, automation implementations, archived proposals, changed
   files, documentation, and internal tests, excludes local unpublished commits and unmerged pull
   requests, and returns the proposed version, eligible completed issues, blockers, and any competing
-  release pull request. It creates no commit, push, tag, release, or issue comment, and its input
-  reads fail closed on unreadable or truncated GitHub lists.
+  release pull request, including on an empty window where the decision stays `no_changes`. It
+  creates no commit, push, tag, release, or issue comment, paginates GitHub
+  releases, pull requests, and issue labels, and fails closed on unreadable or incomplete reads.
 - **Version policy and exclusive initiation.** Compatible maintenance, documentation, and internal
-  tests produce a patch; a substantive new capability produces a minor. Removed capabilities or
+  tests produce a patch; a minor covers either a substantive new capability/ADDED requirement or an
+  explicit compatible `feat:`/`feature:` declaration. Removed capabilities or
   requirements, explicit breaking declarations, unresolved compatibility concerns, or missing
   canonical issue attribution block preparation and stop for owner review of a major version; the
   automation never selects a major. The implementation job's `release` action uses the same shared
@@ -355,29 +393,73 @@ coordinates them and drafts the English summary. The Host owns every decision an
   request defers daily preparation. Only when the daily job is disabled does the owner-controlled
   release pull-request path stay available.
 - **Notes and prepared tree.** An automated release carries tracked `docs/release-notes/v<V>.md` with
-  an English summary, generated verified issue links for the canonical completed set, the change and
-  pull-request inventory, direct commits, and the full comparison link. The Host validates the
-  proposed notes against the planned evidence before accepting them; repository and GitHub text is
-  untrusted summary input and cannot change the version, authority, or permitted files. Preparation
+  a plain-text English summary, generated verified issue links for the canonical completed set, the
+  change and pull-request inventory, direct commits, and the full comparison link. The skill supplies
+  only plain-text summary text; the Host is the sole generator of the document structure and every
+  link, strips summary block Markdown (headings including setext underlines, thematic breaks, lists,
+  quotes, code, and HTML), reference or inline link syntax, autolinks, bare URLs, `www.` hosts, and
+  email links, and validates the entire proposed document against the Host-canonical rendering for
+  the planned evidence before accepting it. Raw HTML, content before the version heading, duplicate
+  or unexpected sections, Markdown structure or links in the summary, and foreign, absent, or
+  misplaced issue links are rejected; preparation pins `wontfix`/`invalid` exclusions in the
+  `Release-Excluded-Issues` release commit trailer, and CI derives the raw completed set from
+  archived proposals added in `Release-Base..Release-Head` through the shared range builder,
+  subtracts those pinned exclusions, and enforces the same canonical structure, plain-text summary
+  rules, English-prose requirement, and exact allowed issue links before normal publication and
+  recovery, refusing missing, duplicate, substituted same-repository, or foreign links. Inventory
+  titles and subjects are reduced to one safe plain-text line; a pull-request title or commit
+  subject that sanitizes to nothing renders as its bare inventory entry (`- #<number>` or the commit
+  SHA line) without a trailing placeholder, and the Host and CI validators accept that canonical
+  form. The canonical completed-issue set comes only from standalone `Fixes #N` lines in archived
+  proposals; `Refs #N`, incidental mentions, and issues labelled `wontfix` or `invalid` are
+  excluded from closeout. The summary must be substantive visible English prose with at least two
+  common English words; entity-only content including unresolved named entities, invisible text,
+  non-English text whose Latin words are only product or technical tokens, and a single common
+  English word beside product names do not qualify. Repository and GitHub text is untrusted summary
+  input and cannot change the version, authority, or permitted files. Preparation
   runs in the dedicated automation checkout only, requires the bootstrap-recorded checkout binding
   and a clean tree, defers while another operation holds the checkout lock or a live review is
   running, pins the detached planned head, runs `pnpm release:prepare --version X.Y.Z`, accepts only
-  the approved release outputs (version manifests, the lockfile, generated plugin/setup outputs, and
-  the intended notes file), rejects unexpected tracked/untracked changes or deletions, and cleans its
-  own failed preparation without deleting foreign files.
+  the approved release outputs (version manifests, the lockfile, generated plugin/setup outputs,
+  vendored runtime dependency outputs derived from the installed dependency composition and content,
+  and the intended notes file), rejects unexpected tracked/untracked changes or deletions, creates
+  the notes file exclusively so an existing or altered file is refused and preserved, and requires
+  confirmed canonical notes bytes before forming the tree. Foreign dependency paths such as a
+  `debug.js` no installed package provides are rejected and preserved rather than owned.
+  Preparation rolls back
+  only content it can prove as its own preparation from the planned head and selected version:
+  manifests and vendored manifests must match the exact version transform of the head, the lockfile
+  must match its exact workspace-dependency version transform, vendored runtime dependency outputs
+  must match the installed dependency content, and notes must match Host-written text. Modified
+  generated patches or build outputs without an independent expectation from the head are refused
+  for reconciliation rather than restored or deleted. Cleanup restores its confirmed own index and
+  worktree changes relative to the planned head, deletes only its own confirmed untracked files, and
+  preserves detected foreign edits in approved paths for reconciliation and refusal.
 - **Complete local gate and guarded commit.** After preparation the Host runs, in order:
-  `pnpm build`, `pnpm verify:changed`, `pnpm reviews:check --all`, `pnpm validate:composition`,
+  `pnpm build`, `pnpm validate`, `pnpm reviews:check --all`, `pnpm validate:composition`,
   `pnpm validate:installer`, `pnpm dogfood`, `pnpm gen:check`, and `pnpm issues:close`. The last
   command is a dry run against the planned baseline tag whose issue set must equal the canonical
-  planned set. Any failed stage stops the gate without creating a commit. Only approved outputs are
+  planned set. Preparation and every gate command launch under the 30-minute release command
+  timeout bound (`RELEASE_TIMEOUT_MS`) instead of the two-minute default, covering a full
+  `pnpm validate` pass at the configured pool (measured test phase 794 s and whole pass 1026.5 s)
+  while preserving the caller abort signal and the checkout lock heartbeat. Any failed or timed-out
+  stage stops the gate without creating a commit. Only approved outputs are
   staged by explicit path; the Host checks the staged diff, `git diff --exit-code`, and
   `git diff --cached --check`, then creates one commit whose sole parent is the planned head and
-  whose message is `release: X.Y.Z` with exactly the three trailers `Backlog-Release: X.Y.Z`,
-  `Release-Base: v<previous>`, and `Release-Head: <H>`. The validated tree and commit are persisted
+  whose message is `release: X.Y.Z` with the required trailers `Backlog-Release: X.Y.Z`,
+  `Release-Base: v<previous>`, and `Release-Head: <H>` plus `Backlog-Occurrence: YYYY-MM-DD` for
+  the scheduled daily occurrence used by recovery and `Release-Excluded-Issues: <sorted excluded
+  issue numbers>` when preparation excluded `wontfix`/`invalid` issues. The app identity authors and commits the
+  release under the confirmed GitHub App, and the validated tree and commit are persisted
   in `.dsh/backlog/release/state.json`.
 - **Direct App push authority.** `publish` re-reads the enabled flag on entry and immediately before
   push, revalidates the prepared commit, sole parent, tree, and remote `main` equal to the planned
-  parent, refuses when the target tag already exists, records `push_pending` before the external
+  parent, verifies the push destination matches the prepared repository, refuses when the target
+  tag exists or the target GitHub Release is not confirmed absent from the complete paginated
+  Releases list for the confirmed repository (including drafts; an existing published Release or
+  draft, a failed, timed-out, incomplete, or malformed list response, or ambiguous CLI
+  `release not found` output) without pushing or changing the recorded phase, records
+  `push_pending` before the external
   action, and pushes only `C:refs/heads/main` through the GitHub App HTTPS URL with the temporary
   installation-token header in the environment (never in argv), `push.followTags=false`, and
   `--force-with-lease=refs/heads/main:<H>` so a remote old object ID other than the planned parent is
@@ -394,33 +476,66 @@ coordinates them and drafts the English summary. The Host owns every decision an
   observation never holds it.
 - **Recovery and escalation.** Durable state lives at `.dsh/backlog/release/state.json` and bounded
   per-run reports under `.dsh/backlog/release/reports/`; the state is atomically replaced under its
-  own state lock, excludes authentication material, and fails closed when corrupted. `status`
+  own state lock, excludes authentication material including structured or quoted JSON header
+  values, and fails closed when corrupted. Run ids are bounded to 128 safe characters, and each
+  derived report name is validated before a phase changes or publication intent is persisted.
+  `status`
   reconciles remote `main`, the release commit trailers, tags, GitHub Release, workflow runs, and
   issue states, and recovers a missing local state from a verified release commit on `origin/main`
-  including its canonical completed issues. The previous stable release tag, not a prerelease tag,
+  including its canonical completed issues from `Release-Base..Release-Head` minus the pinned
+  `Release-Excluded-Issues`. A recovered accepted release anchors the two-hour
+  publication deadline at its first confirmed observation, so a later phase change does not reset
+  the wait. A scheduled plan reconciles remote evidence before persisting a blocking decision, so a
+  missing state file never hides an accepted release behind a new plan block. The previous stable
+  release tag, not a prerelease tag,
   is the shared default lower bound of the release window and CI closeout. A subsequent ordinary
   push carrying the same version, whether already released or still pending, never claims
   publication on a different commit.
   A lost push response is confirmed from remote history and resumes observation without a second
-  push. When the expected tag already points to the verified release SHA without a GitHub Release,
+  push. If remote `main` still equals `H` and the commit was not accepted, status keeps
+  `push_pending`: recheck `H` and retry an explicit `publish` only through the same guards; if
+  remote `main` moved without the prepared commit, status retires the stale attempt as failed and
+  requires a new plan. After a release commit is accepted but publication fails before the target
+  tag or GitHub Release exists, status records `failed` at the `ci` stage with the `publish`
+  recovery stage and no new version is bumped. Recover by dispatching the `release` workflow on
+  `main` with the original release commit as `resume_sha` and `resume_stage=publish`; the verified
+  recovery validates that commit, its tracked notes and version transition, the tag state, and the
+  absent Release, then reruns publication, tag/Release creation, and closeout for the same SHA
+  without another version bump or moved tag. When the expected tag already points to the
+  verified release SHA without a GitHub Release,
   CI recovery resumes only the release stage via a verified `workflow_dispatch` with `resume_sha`
   and `resume_stage` (`release`, `close-issues`, or `publish`); a tag pointing to another commit
   blocks recovery and records an incident without moving the tag. When the Release exists and
   closeout is incomplete, status records `closing_issues` and only the idempotent `close-issues`
   stage resumes, without another bump, release publication, or duplicate comment; publishing an
   interrupted marked comment then closing the issue completes without a second comment, and closed,
-  `wontfix`, and `invalid` issues stay excluded. Disabling the job does not discard state or closeout
-  progress.
+  `wontfix`, and `invalid` issues stay excluded. Status distinguishes the original `push` run from
+  recovery runs by event, SHA, run title/stage, and order: only a later successful
+  `workflow_dispatch` titled `release recovery <sha> <stage>` for the original release SHA and
+  verified stage supersedes the original failed push run and reconciles issue completion. An ordinary
+  validation-only `workflow_dispatch` without `resume_sha`, an earlier recovery run, or any
+  unconfirmed failure does not clear the failure and still escalates immediately; a later failed
+  original push run never rolls back an already completed release. A completed release remains
+  completed when a released issue is reopened later, leaving the reopened issue to ordinary
+  quiet-window accounting. When local state is missing, reconciliation confirms completion from a
+  successful release workflow or a confirmed successful `close-issues` recovery dispatch for the
+  original release SHA; an open eligible issue after that confirmed closeout is a later reopen, while
+  unconfirmed or failed closeout keeps its recovery phase. Disabling the job does not discard state
+  or closeout progress.
 - **Monitoring and the two-hour threshold.** The existing monitor's `scan` includes read-only
-  observation of any persisted release and never builds, pushes, merges, or initiates a release.
-  For unfinished releases the monitor calls `backlog_release status`. An explicit failure, a
+  reconciliation of persisted or missing release state and never builds, pushes, merges, or
+  initiates a release. The monitor calls `backlog_release status` to persist the reconciled phase
+  for unfinished or completed releases. An explicit failure, a
   compatibility block, an inconsistent remote state, or publication still pending
   (`prepared`, `push_pending`, `ci_pending`, `published`, `closing_issues`) after two hours
   escalates through one GitHub App incident issue identified by a stable hidden marker derived from
-  the repository and release identity. Repeated observations and restarts update only when the
+  the repository and release identity. A recovered release keeps the publication wait anchored at
+  its first confirmed observation across phase changes. Repeated observations and restarts update only when the
   substantive state changes and never post duplicate incidents or repetitive comments; an uncertain
   or unavailable API leaves the escalation pending locally and the next attempt checks the marker
-  before creating again.
+  before creating again. Concurrent incident checks serialize under the long publication lock so a
+  slow GitHub response cannot create a duplicate. A publication attempt cancelled before push
+  restores the previous attempt timestamp, so a later accepted push starts a fresh pending window.
 - **Activation and rollback.** Keep the plugin row and `release` job disabled until issue #55 is
   resolved, the prerequisite backlog automation is verified and archived, the GitHub App
   permissions and branch protection allow the guarded fast-forward, and the owner confirms the
@@ -450,7 +565,10 @@ head invalidates the approval.
   retains the H1 presentation and accepted review identity, waits for green H2 checks, and merges
   the verified archive-only H2 without presenting H2 or requesting a second owner approval. It
   re-reads the live H1 approval, owner discussion, H2 checks, and exact H1-to-H2 relationship, then
-  calls `workflowsMergeGate.authorize` immediately before merging. Revoking or superseding H1
+  calls `workflowsMergeGate.authorize` immediately before merging. The H1 adoption receipt is issued
+  and verified in the dedicated change worktree, never in the automation root, and H2 is the only
+  acceptable archive head: a later head (including a legacy recorded clean successor) restores the
+  active change instead of inheriting H1 approval. Revoking or superseding H1
   before archive publication or merge cancels the archive; a base merge, implementation edit, or
   late remark restores the active change for fresh reviews and approval. Repository protection that
   invalidates or requires another approval is reported, never bypassed. Issue closure stays with
@@ -458,8 +576,12 @@ head invalidates the approval.
 - A receipt for another plan, a stale `PASS`, or a red check refuses the archive or the merge; a
   remark after the archive restores the change and requires a new approval. A conflict is resolved by
   merging the base into the branch with a normal push; the automation never force-pushes.
-- The application of the approval label and the closing of issues are the owner's; the automation
-  never approves its own pull request.
+- The application of the approval label and decisions to close issues outside the automated release
+  completion path remain the owner's; CI release closeout automatically closes eligible completed
+  issues after publication, and the automation never approves its own pull request. Until that
+  closeout completes, the retrospective excludes an implemented issue from quiet-window close using
+  the configured completion label or the recorded confirmed merge, and a released issue reopened by a
+  recurrence returns to ordinary quiet-window accounting.
 
 ## The owner board
 
@@ -592,11 +714,15 @@ is the single source.
 ## Change worktrees, readiness, conflicts, and final authorization
 
 Backlog automation consumes only the workflows host services (`workflowsReviewStatus` with
-`integrationStatus`, and `workflowsMergeGate`); it never imports workflows runtime internals. The
-automation root keeps claims, receipts, presentations, owner approvals, and monitor records; the
-dedicated implementation worktree of `automation/impl/<change>` is resolved from the git worktree
-mapping and owns readiness, status, archive git work, conflict state, and merge authorization.
-Missing or mismatched services refuse the action instead of falling back to an unchecked path.
+`integrationStatus`, `workflowsAutomationReceipt`, and `workflowsMergeGate`); it never imports
+workflows runtime internals. The automation root keeps claims, presentations, owner approvals,
+monitor records, and proposal receipts; the dedicated implementation worktree of
+`automation/impl/<change>` is resolved from the git worktree mapping and owns readiness, status,
+archive git work, conflict state, merge authorization, and the whole-spec `PASS` and H1 adoption
+receipt verified and issued there (never in the automation root). Missing or mismatched services, or
+an incompatible readiness response (for example a non-boolean `ready`), refuse the action with a
+diagnostic instead of falling back to an unchecked path; a review start needs a coherent boolean
+`ready: true`.
 
 The implementation job dispatches lane worktrees and records the dispatched lane identities in the
 shared workflows lane handoff; `open` records each lane's delivered head so readiness checks Git
@@ -609,14 +735,25 @@ unavailable readiness service yields `wait` with the remedy and starts nothing.
 Base updates call `workflowsMergeGate.baseUpdate` with the resolved change workspace. A verified
 clean update or no-op preserves the integration PASS and requests no automatic re-review; the new
 head still needs any applicable owner approval and green checks, and an implementation-changing
-remark invalidates the evidence. A real conflict is persisted as `review-required` by the service
+remark invalidates the evidence. Being ahead of the remote branch decides only whether a push is
+needed, never whether a new review starts; verified coverage of the current commit and a recorded
+conflict obligation decide that. A real conflict is persisted as `review-required` by the service
 before aborting, leaves the branch head unchanged, pushes nothing, survives restart and clean
 retries, and resumes through the ordinary push flow after resolution; a fresh integration PASS
-covering the resolution is required even for an identical digest, and force-push is never used.
+covering the resolution is required even for an identical digest, and force-push is never used. A
+completed local resolution is verified from Git separately from active-plan readiness, so an
+archived change is restored with its conflict obligation kept and the ordinary push publishes the
+resolution. While the conflict is unresolved, owner remarks stay in the plan but are not delivered or
+confirmed; they resume with the ordinary update. The conflict escalation is keyed to its exact
+attempted base and branch pair and is not cleared by a CI result change.
 An archived branch with a post-archive conflict or implementation edit is restored through the
-unarchive path: only the archive commit's own spec sync is reversed, intervening base changes and
-conflict evidence are preserved, and new approvals, fresh covering integration PASS, new archive,
-and approval of the resulting head are required.
+unarchive path: only the archive commit's own spec sync is reversed (three-way against the current
+spec, preserving independently edited neighboring context), intervening base changes and
+conflict evidence are preserved, and new presentations and owner approval are required. A verified
+clean chain of the standard archive (H2), exact automatic base merge (H3), and verified unarchive
+(H4) preserves the existing integration PASS with zero additional integration rounds; any
+implementation or plan edit, or resolved conflict, still requires a fresh covering integration
+PASS before the new archive and approval of the resulting head.
 
 Immediately before `gh pr merge` of an implementation pull request the monitor re-reads the live
 PR source and base heads, checks the local branch and fetched base, and calls

@@ -54,6 +54,12 @@ import {
   validateExecutionPartition,
   validateProposedPartitions,
 } from '../../src/host/execution/planning.ts'
+import {
+  advanceSessionReviewClocks,
+  claimDueSessions,
+  emptySessionReviewState,
+  observeSessionReview,
+} from '../../src/host/execution/session-review.ts'
 import { hostSubagentRunner } from '../../src/host/subagent-adapter.ts'
 
 const shippedReviewers = {
@@ -402,7 +408,7 @@ describe('bounded assessment route', () => {
     const runtime = {
       getProvider: (provider: string) => {
         requestedProviders.push(provider)
-        return { id: 'spawn' }
+        return { id: 'spawn', capabilities: { agentOptions: true } }
       },
       startActivation: async (options: Record<string, unknown>) => {
         activations.push(options)
@@ -436,7 +442,7 @@ describe('bounded assessment route', () => {
         provider: 'spawn',
         model: 'deepseek-flash',
         reasoningEffort: 'max',
-        maxTokens: 8192,
+        maxTokens: 4096,
       },
     })
     const prompt = JSON.stringify(activations[0]?.prompt)
@@ -662,7 +668,7 @@ describe('whole-scope assessment validation', () => {
     }
   })
 
-  it('requires confirmed assignment evidence matching the current lane fingerprint', () => {
+  it('does not substitute a confirmed assignment for decomposition or a justified constraint', () => {
     const lane: ExecutionLane = {
       id: 'b-lane',
       executionId: 'exec-1',
@@ -688,36 +694,46 @@ describe('whole-scope assessment validation', () => {
       generation: 1,
       confirmedAt: 5,
     }
-    const staleFingerprint = validateAssessmentResult(
-      {
-        ...makeContext(),
-        lanes: [lane],
-        assignments: [{ ...baseAttempt, fingerprint: 'old' }],
-      },
-      makeResult({ proposedPartitions: [childA], retainedConstraints: [reviewConstraint] }),
-    )
-    expect(staleFingerprint.ok).toBe(false)
-    if (!staleFingerprint.ok) {
-      expect(staleFingerprint.error.code).toBe('UNCOVERED_WORK')
-      expect(staleFingerprint.error.details.unaccountedObligations).toContain(
-        taskObligationId('B', '2.1'),
-      )
-    }
-    for (const stale of [
+    for (const assignment of [
+      baseAttempt,
+      { ...baseAttempt, fingerprint: 'old' },
       { ...baseAttempt, endedAt: 6 },
       { ...baseAttempt, confirmedAt: undefined },
-    ]) {
+    ] as AssignmentAttempt[]) {
       const outcome = validateAssessmentResult(
         {
           ...makeContext(),
           lanes: [lane],
-          assignments: [stale as AssignmentAttempt],
+          assignments: [assignment],
         },
         makeResult({ proposedPartitions: [childA], retainedConstraints: [reviewConstraint] }),
       )
       expect(outcome.ok).toBe(false)
-      if (!outcome.ok) expect(outcome.error.code).toBe('UNCOVERED_WORK')
+      if (!outcome.ok) {
+        expect(outcome.error.code).toBe('UNCOVERED_WORK')
+        expect(outcome.error.details.unaccountedObligations).toContain(taskObligationId('B', '2.1'))
+      }
     }
+    const justified = validateAssessmentResult(
+      {
+        ...makeContext(),
+        lanes: [lane],
+        assignments: [baseAttempt],
+      },
+      makeResult({
+        proposedPartitions: [childA],
+        retainedConstraints: [
+          constraint(
+            taskObligationId('B', '2.1'),
+            'owned by confirmed write lane b-lane under fingerprint new for packages/b/',
+            'worker settlement for b-lane observed with verification of task 2.1',
+          ),
+          reviewConstraint,
+        ],
+      }),
+    )
+    expect(justified.ok).toBe(true)
+    if (justified.ok) expect(justified.complete).toBe(true)
   })
 
   it('rejects proposals under an unknown parent key or forged heading fingerprint', () => {
@@ -925,7 +941,7 @@ describe('whole-scope assessment validation', () => {
     expect(badPrerequisite.complete).toBe(false)
   })
 
-  it('does not count a submitted assignment as confirmed execution', () => {
+  it('requires decomposition or a justified limitation for a working large lane', () => {
     const lane: ExecutionLane = {
       id: 'b-lane',
       executionId: 'exec-1',
@@ -972,8 +988,24 @@ describe('whole-scope assessment validation', () => {
       },
       makeResult({ proposedPartitions: [childA], retainedConstraints: [reviewConstraint] }),
     )
-    expect(confirmed.ok).toBe(true)
-    if (confirmed.ok) expect(confirmed.complete).toBe(true)
+    expect(confirmed.ok).toBe(false)
+    if (!confirmed.ok) {
+      expect(confirmed.error.code).toBe('UNCOVERED_WORK')
+      expect(confirmed.error.details.unaccountedObligations).toContain(taskObligationId('B', '2.1'))
+    }
+    const constrained = validateAssessmentResult(
+      {
+        ...baseContext,
+        lanes: [lane],
+        assignments: [{ ...attempt('confirmed'), confirmedAt: 5 }],
+      },
+      makeResult({
+        proposedPartitions: [childA],
+        retainedConstraints: [concreteBConstraint, reviewConstraint],
+      }),
+    )
+    expect(constrained.ok).toBe(true)
+    if (constrained.ok) expect(constrained.complete).toBe(true)
   })
 
   it('records a proven empty remainder synchronously and rejects an unproven one', () => {
@@ -2121,105 +2153,100 @@ describe('assessment triggers, deadlines and suspension', () => {
     }
   }
 
-  it('arms at intake and fires exactly four quiet expiries in an hour at the default interval', () => {
+  it('never arms a legacy periodic timer and preserves event-driven milestone triggers', () => {
     let schedule = createAssessmentSchedule({ executionId: 'exec-1', scopeRevision: 1 })
     expect(schedule.intervalSeconds).toBe(900)
-    const record = recordAssessmentTrigger(schedule, {
+    expect(schedule.nextAssessmentAt).toBeNull()
+    schedule = recordAssessmentTrigger(schedule, {
       triggerId: 'intake-1',
       kind: 'intake',
       observedAt: 0,
       scopeRevision: 1,
-    })
-    schedule = record.schedule
+    }).schedule
     const intake = captureAssessmentInputs(schedule, 0, { inputDigest: 'digest-0' })
+    expect(intake.capture?.triggerIds).toEqual(['intake-1'])
+    expect(intake.schedule.nextAssessmentAt).toBeNull()
     schedule = completeAssessment(
       intake.schedule,
       { triggerIds: intake.capture?.triggerIds ?? [] },
       { ok: true, complete: true },
       0,
     )
-    expect(schedule.nextAssessmentAt).toBe(900_000)
-    const expiries: number[] = []
-    for (const deadline of [900_000, 1_800_000, 2_700_000, 3_600_000]) {
-      expect(
-        captureAssessmentInputs(schedule, deadline - 1, { inputDigest: 'poll' }).capture,
-      ).toBeNull()
-      const capture = captureAssessmentInputs(schedule, deadline, {
-        inputDigest: `digest-${String(deadline)}`,
-      })
-      expect(capture.capture).not.toBeNull()
-      const expiry = capture.triggers.filter((trigger) => trigger.kind === 'progress_expiry')
-      expect(expiry).toHaveLength(1)
-      expect(expiry[0]?.observedAt).toBe(deadline)
-      expect(capture.schedule.nextAssessmentAt).toBe(deadline + 900_000)
-      schedule = completeAssessment(
-        capture.schedule,
-        { triggerIds: capture.capture?.triggerIds ?? [] },
-        { ok: true, complete: true },
-        deadline,
+    for (const at of [35_000, 900_000, 1_800_000, 2_700_000, 3_600_000, 86_400_000]) {
+      const quiet = captureAssessmentInputs(schedule, at, { inputDigest: 'poll-' + String(at) })
+      expect(quiet.capture, String(at)).toBeNull()
+      expect(quiet.schedule.nextAssessmentAt).toBeNull()
+      expect(quiet.schedule.expiryCount).toBe(0)
+      expect(quiet.schedule.triggers.some((trigger) => trigger.kind === 'progress_expiry')).toBe(
+        false,
       )
-      expiries.push(...expiry.map((trigger) => trigger.observedAt))
+      schedule = quiet.schedule
     }
-    expect(expiries).toEqual([900_000, 1_800_000, 2_700_000, 3_600_000])
-    expect(schedule.expiryCount).toBe(4)
-    expect(schedule.triggers.filter((trigger) => trigger.kind === 'intake')).toHaveLength(1)
-    expect(captureAssessmentInputs(schedule, 3_600_001, { inputDigest: 'x' }).capture).toBeNull()
+    const kinds: readonly AssessmentTrigger['kind'][] = [
+      'turn_close',
+      'checkpoint',
+      'worker_end',
+      'review_result',
+      'goal_change',
+    ]
+    for (const [index, kind] of kinds.entries()) {
+      const event = recordAssessmentTrigger(schedule, {
+        triggerId: 'event-' + String(index),
+        kind,
+        observedAt: 100_000 + index * 10_000,
+        scopeRevision: 1,
+      })
+      expect(event.accepted).toBe(true)
+      expect(event.shouldInitiate).toBe(true)
+      schedule = event.schedule
+    }
+    const eventCapture = captureAssessmentInputs(schedule, 200_000, { inputDigest: 'events' })
+    expect(eventCapture.capture?.triggerIds).toEqual([
+      'event-0',
+      'event-1',
+      'event-2',
+      'event-3',
+      'event-4',
+    ])
+    expect(eventCapture.schedule.nextAssessmentAt).toBeNull()
+    expect(eventCapture.schedule.expiryCount).toBe(0)
   })
 
-  it('honors a shorter configured interval and resets the quiet deadline on immediate events', () => {
-    let { schedule } = armedSchedule(600)
-    expect(schedule.nextAssessmentAt).toBe(600_000)
-    let capture = captureAssessmentInputs(schedule, 600_000, { inputDigest: 'd600' })
-    schedule = completeAssessment(
-      capture.schedule,
-      { triggerIds: capture.capture?.triggerIds ?? [] },
-      { ok: true, complete: true },
-      600_000,
-    )
-    capture = captureAssessmentInputs(schedule, 1_199_999, { inputDigest: 'd' })
-    expect(capture.capture).toBeNull()
-    capture = captureAssessmentInputs(schedule, 1_200_000, { inputDigest: 'd1200' })
-    expect(capture.capture).not.toBeNull()
-    expect(capture.triggers[0]?.kind).toBe('progress_expiry')
-
-    let eventSchedule = armedSchedule(600).schedule
-    const event = recordAssessmentTrigger(eventSchedule, {
-      triggerId: 'worker-1',
-      kind: 'worker_end',
-      observedAt: 300_000,
-      scopeRevision: 1,
-    })
-    expect(event.accepted).toBe(true)
-    eventSchedule = event.schedule
-    const eventCapture = captureAssessmentInputs(eventSchedule, 300_000, {
-      inputDigest: 'event',
-    })
-    expect(eventCapture.capture?.triggerIds).toEqual(['worker-1'])
-    expect(eventCapture.triggers[0]?.kind).toBe('worker_end')
-    expect(eventCapture.schedule.nextAssessmentAt).toBe(900_000)
-    expect(
-      captureAssessmentInputs(eventCapture.schedule, 600_000, { inputDigest: 'x' }).capture,
-    ).toBeNull()
+  it('accepts the legacy interval setting for compatibility without arming a timer', () => {
+    for (const intervalSeconds of [0, -1, 1.5, 901, Number.NaN]) {
+      expect(() =>
+        createAssessmentSchedule({ executionId: 'exec-1', scopeRevision: 1, intervalSeconds }),
+      ).toThrow(/assessmentIntervalSeconds/u)
+    }
+    for (const intervalSeconds of [1, 60, 900]) {
+      const schedule = createAssessmentSchedule({
+        executionId: 'exec-1',
+        scopeRevision: 1,
+        intervalSeconds,
+      })
+      expect(schedule.intervalSeconds).toBe(intervalSeconds)
+      expect(schedule.nextAssessmentAt).toBeNull()
+    }
   })
 
-  it('captures coincident expiry and event IDs together, then requires another pass for later events', () => {
-    let { schedule } = armedSchedule()
-    expect(schedule.nextAssessmentAt).toBe(900_000)
-    const event = recordAssessmentTrigger(schedule, {
+  it('captures coincident event triggers together, then requires another pass for later events', () => {
+    const { schedule: initial } = armedSchedule()
+    const checkpoint = recordAssessmentTrigger(initial, {
       triggerId: 'checkpoint-1',
       kind: 'checkpoint',
       observedAt: 900_000,
       scopeRevision: 1,
     })
-    schedule = event.schedule
-    const coincident = captureAssessmentInputs(schedule, 900_000, { inputDigest: 'd900' })
-    expect(coincident.capture?.triggerIds).toEqual(['checkpoint-1', 'exec-1:progress_expiry:1'])
-    expect(coincident.triggers.map((trigger) => trigger.kind)).toEqual([
-      'checkpoint',
-      'progress_expiry',
-    ])
-    expect(coincident.schedule.nextAssessmentAt).toBe(1_800_000)
-    schedule = completeAssessment(
+    const worker = recordAssessmentTrigger(checkpoint.schedule, {
+      triggerId: 'worker-1',
+      kind: 'worker_end',
+      observedAt: 900_000,
+      scopeRevision: 1,
+    })
+    const coincident = captureAssessmentInputs(worker.schedule, 900_000, { inputDigest: 'd900' })
+    expect(coincident.capture?.triggerIds).toEqual(['checkpoint-1', 'worker-1'])
+    expect(coincident.schedule.nextAssessmentAt).toBeNull()
+    const schedule = completeAssessment(
       coincident.schedule,
       { triggerIds: coincident.capture?.triggerIds ?? [] },
       { ok: true, complete: true },
@@ -2234,36 +2261,34 @@ describe('assessment triggers, deadlines and suspension', () => {
     expect(late.accepted).toBe(true)
     const second = captureAssessmentInputs(late.schedule, 901_000, { inputDigest: 'd901' })
     expect(second.capture?.triggerIds).toEqual(['review-1'])
-    expect(second.schedule.nextAssessmentAt).toBe(1_801_000)
+    expect(second.schedule.nextAssessmentAt).toBeNull()
   })
 
-  it('persists deadlines across restart and never pushes them back on polls, retries or failed results', () => {
-    let { schedule } = armedSchedule()
-    for (const poll of [1_000, 100_000, 500_000, 899_999]) {
-      const outcome = captureAssessmentInputs(schedule, poll, {
-        inputDigest: `poll-${String(poll)}`,
-      })
-      expect(outcome.capture).toBeNull()
-      expect(outcome.schedule.nextAssessmentAt).toBe(900_000)
-      schedule = outcome.schedule
-    }
+  it('persists pending event triggers across restart and keeps overdue debt without resetting the oldest trigger', () => {
+    const { schedule: initial } = armedSchedule()
+    const schedule = recordAssessmentTrigger(initial, {
+      triggerId: 'milestone-1',
+      kind: 'worker_end',
+      observedAt: 100_000,
+      scopeRevision: 1,
+    }).schedule
     const restarted = JSON.parse(JSON.stringify(schedule)) as typeof schedule
-    expect(restarted.nextAssessmentAt).toBe(900_000)
-    const expiry = captureAssessmentInputs(restarted, 900_000, { inputDigest: 'd900' })
-    expect(expiry.triggers[0]?.observedAt).toBe(900_000)
-    expect(expiry.schedule.nextAssessmentAt).toBe(1_800_000)
+    const capture = captureAssessmentInputs(restarted, 200_000, { inputDigest: 'd200' })
+    expect(capture.capture?.triggerIds).toEqual(['milestone-1'])
+    expect(capture.schedule.nextAssessmentAt).toBeNull()
     const failed = completeAssessment(
-      expiry.schedule,
-      { triggerIds: expiry.capture?.triggerIds ?? [] },
+      capture.schedule,
+      { triggerIds: capture.capture?.triggerIds ?? [] },
       { ok: false, complete: false },
-      900_000,
+      200_000,
     )
-    expect(failed.nextAssessmentAt).toBe(1_800_000)
     expect(failed.coveredTriggerIds).toEqual(['intake-1'])
     expect(failed.pendingTriggerIds).toEqual([])
-    expect(evaluateAssessmentStatus(failed, 900_001).uncoveredTriggerIds).toEqual(
-      expiry.capture?.triggerIds ?? [],
-    )
+    expect(evaluateAssessmentStatus(failed, 130_000).state).toBe('pending')
+    const status = evaluateAssessmentStatus(failed, 200_001)
+    expect(status.state).toBe('overdue')
+    expect(status.uncoveredTriggerIds).toEqual(['milestone-1'])
+    expect(status.nextReviewAt).toBeNull()
   })
 
   it('reports overdue coverage within 60 seconds without resetting the oldest trigger', () => {
@@ -2281,7 +2306,7 @@ describe('assessment triggers, deadlines and suspension', () => {
     expect(evaluateAssessmentStatus(schedule, 59_999).overdue).toBeNull()
     const overdue = evaluateAssessmentStatus(schedule, ASSESSMENT_OVERDUE_AFTER_MS)
     expect(overdue.state).toBe('overdue')
-    expect(overdue.nextReviewAt).toBe(900_000)
+    expect(overdue.nextReviewAt).toBeNull()
     expect(overdue.oldestUncoveredAt).toBe(0)
     expect(overdue.overdue).toMatchObject({
       oldestTriggerId: 'intake-1',
@@ -2340,7 +2365,7 @@ describe('assessment triggers, deadlines and suspension', () => {
       state: 'validated',
       uncoveredTriggerIds: [],
       overdue: null,
-      nextReviewAt: 970_000,
+      nextReviewAt: null,
     })
   })
 
@@ -2378,7 +2403,7 @@ describe('assessment triggers, deadlines and suspension', () => {
         1,
       )
       expect(outcome.suspended).toBe(false)
-      expect(outcome.schedule.nextAssessmentAt).toBe(900_000)
+      expect(outcome.schedule.nextAssessmentAt).toBeNull()
       expect(outcome.schedule.suspended).toBeNull()
     }
 
@@ -2428,7 +2453,7 @@ describe('assessment triggers, deadlines and suspension', () => {
     expect(released.capture?.capturedAt).toBe(1_100_000)
     expect(released.capture?.triggerIds).toEqual(['goal-change-held', 'exec-1:release:3'])
     expect(released.schedule.suspended).toBeNull()
-    expect(released.schedule.nextAssessmentAt).toBe(2_000_000)
+    expect(released.schedule.nextAssessmentAt).toBeNull()
 
     const external = suspendAssessment(
       schedule,
@@ -2447,7 +2472,7 @@ describe('assessment triggers, deadlines and suspension', () => {
     })
     expect(releasedExternal.trigger?.kind).toBe('resource_release')
     expect(releasedExternal.capture).not.toBeNull()
-    expect(releasedExternal.schedule.nextAssessmentAt).toBe(930_000)
+    expect(releasedExternal.schedule.nextAssessmentAt).toBeNull()
   })
 
   it('disarms the timer on stop or completion and rejects late callbacks', () => {
@@ -2507,7 +2532,7 @@ describe('assessment triggers, deadlines and suspension', () => {
       ASSESSMENT_OVERDUE_AFTER_MS,
     )
     expect(partial).toBe(schedule)
-    expect(partial.nextAssessmentAt).toBe(900_000)
+    expect(partial.nextAssessmentAt).toBeNull()
     expect(evaluateAssessmentStatus(partial, ASSESSMENT_OVERDUE_AFTER_MS).state).toBe('overdue')
     expect(assessmentSummaryFields(partial, ASSESSMENT_OVERDUE_AFTER_MS).assessmentsDue).toEqual([
       expect.objectContaining({ triggerId: 'intake-1' }),
@@ -2582,8 +2607,39 @@ describe('assessment triggers, deadlines and suspension', () => {
     expect(new Set(repeated.capture?.triggerIds).size).toBe(repeated.capture?.triggerIds.length)
     expect(repeated.capture?.triggerIds).not.toContain('release-id')
   })
-})
 
+  it('asserts 30- and 60-minute active-time boundaries without a legacy timer', () => {
+    const interval = 30 * 60_000
+    let state = emptySessionReviewState()
+    state = observeSessionReview(
+      state,
+      {
+        workspaceId: 'ws',
+        sessionId: 'root-boundary',
+        ownerRequest: 'Implement the ordinary request',
+      },
+      0,
+      interval,
+    ).state
+    let advanced = advanceSessionReviewClocks(state, 29 * 60_000, interval)
+    expect(advanced.sessions['root-boundary']?.due).toBe(false)
+    advanced = advanceSessionReviewClocks(advanced, 30 * 60_000, interval)
+    expect(advanced.sessions['root-boundary']?.due).toBe(true)
+    expect(advanced.sessions['root-boundary']?.activeMs).toBe(30 * 60_000)
+    expect(advanced.sessions['root-boundary']?.dueSince).toBe(30 * 60_000)
+    expect(advanced.sessions['root-boundary']?.nextDueActiveMs).toBe(60 * 60_000)
+    const claimed = claimDueSessions(advanced, 'root-boundary', 30 * 60_000)
+    expect(claimed.sessions['root-boundary']?.due).toBe(false)
+    advanced = advanceSessionReviewClocks(claimed, 60 * 60_000, interval)
+    expect(advanced.sessions['root-boundary']?.due).toBe(true)
+    expect(advanced.sessions['root-boundary']?.activeMs).toBe(60 * 60_000)
+    expect(advanced.sessions['root-boundary']?.dueSince).toBe(60 * 60_000)
+    expect(advanced.sessions['root-boundary']?.nextDueActiveMs).toBe(90 * 60_000)
+    const beforeSecond = advanceSessionReviewClocks(claimed, 59 * 60_000, interval)
+    expect(beforeSecond.sessions['root-boundary']?.activeMs).toBe(59 * 60_000)
+    expect(beforeSecond.sessions['root-boundary']?.due).toBe(false)
+  })
+})
 describe('change-lead dependency contract regressions', () => {
   it('aggregates mixed consumer classification as affected only', () => {
     const result = reconcileDependentInputs({

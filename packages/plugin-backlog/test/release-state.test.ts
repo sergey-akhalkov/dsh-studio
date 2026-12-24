@@ -8,7 +8,9 @@ import {
   RELEASE_REPORTS_DIR,
   RELEASE_STATE_PATH,
   readReleaseState,
+  redactReleaseSecrets,
   releaseReportFile,
+  releaseRunIdProblem,
   releaseStateFile,
   updateReleaseState,
   writeReleaseReport,
@@ -133,7 +135,247 @@ describe('durable release state', () => {
     expect(String(nested.long)).toHaveLength(4000)
     expect(parsed.list as unknown[]).toHaveLength(100)
     expect(JSON.stringify(parsed)).not.toContain('secret-token')
+    await writeReleaseReport(root, 'run-1', {
+      reason: 'Authorization: Bearer synthetic-secret failed',
+      detail: 'https://x-access-token:synthetic-secret@github.com/owner/repo.git',
+      lastError: 'token=synthetic-secret',
+    })
+    const redacted = await readFile(releaseReportFile(root, 'run-1'), 'utf8')
+    expect(redacted).not.toContain('synthetic-secret')
+    expect(redacted).toContain('[REDACTED]')
+    await updateReleaseState(root, () =>
+      stateFixture({
+        lastError: 'Authorization: Bearer synthetic-secret failed; token=synthetic-secret',
+      }),
+    )
+    const stored = await readFile(releaseStateFile(root), 'utf8')
+    expect(stored).not.toContain('synthetic-secret')
     await expect(writeReleaseReport(root, '../escape', {})).rejects.toThrow(/report name/u)
+    const longRun = 'a'.repeat(121)
+    expect(releaseReportFile(root, longRun)).toContain(`${longRun}.json`)
+    expect(releaseReportFile(root, `${longRun}-publish`)).toContain(`${longRun}-publish.json`)
+  })
+
+  it('redacts quoted and escaped authorization headers in structured diagnostics', async () => {
+    const root = await tempRoot()
+    const secret = 'synthetic-basic-secret'
+    const stderr = JSON.stringify({
+      message: 'push refused',
+      headers: { Authorization: `Basic ${secret}` },
+    })
+    const escaped = JSON.stringify({ stderr })
+    expect(redactReleaseSecrets(stderr)).not.toContain(secret)
+    expect(redactReleaseSecrets(escaped)).not.toContain(secret)
+    const spaced = JSON.stringify({
+      message: 'push refused',
+      headers: { Authorization: ` Basic ${secret}` },
+    })
+    const spacedEscaped = JSON.stringify({ stderr: spaced })
+    expect(redactReleaseSecrets(spaced)).not.toContain(secret)
+    expect(redactReleaseSecrets(spacedEscaped)).not.toContain(secret)
+    expect(redactReleaseSecrets(`{headers:{Authorization:' Basic ${secret}'}}`)).not.toContain(
+      secret,
+    )
+    const arrayStderr = JSON.stringify({
+      message: 'push refused',
+      headers: { Authorization: [`Basic ${secret}`] },
+    })
+    const escapedArray = JSON.stringify({ stderr: arrayStderr })
+    expect(redactReleaseSecrets(arrayStderr)).not.toContain(secret)
+    expect(redactReleaseSecrets(escapedArray)).not.toContain(secret)
+    await writeReleaseReport(root, 'run-1', {
+      raw: stderr,
+      escaped,
+      array: arrayStderr,
+      escapedArray,
+      headers: {
+        Authorization: [`Basic ${secret}`],
+        nested: { ProxyAuthorization: `Basic ${secret}` },
+      },
+      token: secret,
+    })
+    const report = await readFile(releaseReportFile(root, 'run-1'), 'utf8')
+    expect(report).not.toContain(secret)
+    expect(report).toContain('[REDACTED]')
+    await updateReleaseState(root, () =>
+      stateFixture({ lastError: `remote rejected ${arrayStderr}` }),
+    )
+    const state = await readFile(releaseStateFile(root), 'utf8')
+    expect(state).not.toContain(secret)
+    expect(state).toContain('[REDACTED]')
+    await updateReleaseState(root, () =>
+      stateFixture({ lastError: `remote rejected ${escapedArray}` }),
+    )
+    const escapedState = await readFile(releaseStateFile(root), 'utf8')
+    expect(escapedState).not.toContain(secret)
+    expect(escapedState).toContain('[REDACTED]')
+  })
+
+  it('scrubs leading-space Basic credentials, header arrays, and escaped diagnostics', async () => {
+    const root = await tempRoot()
+    const secret = 'SYNTHETIC_1234'
+    const objectHeaders = JSON.stringify({
+      message: 'push refused',
+      headers: {
+        Authorization: ` Basic ${secret}`,
+        'Proxy-Authorization': ` Basic ${secret}`,
+        'x-access-token': ` Basic ${secret}`,
+        token: ` Basic ${secret}`,
+      },
+    })
+    const escapedObjectHeaders = JSON.stringify({ stderr: objectHeaders })
+    const pairHeaders = JSON.stringify({
+      message: 'push refused',
+      headers: [
+        { name: 'Authorization', value: ` Basic ${secret}` },
+        { name: 'Proxy-Authorization', value: ` Basic ${secret}` },
+        { name: 'x-access-token', value: ` Basic ${secret}` },
+        { name: 'token', value: ` Basic ${secret}` },
+      ],
+    })
+    const escapedPairHeaders = JSON.stringify({ stderr: pairHeaders })
+    const unquotedPair = `{ name: 'Authorization', value: ' Basic ${secret}' }`
+    const tupleHeaders = JSON.stringify({ headers: [['Authorization', ` Basic ${secret}`]] })
+
+    for (const diagnostic of [
+      objectHeaders,
+      escapedObjectHeaders,
+      pairHeaders,
+      escapedPairHeaders,
+      unquotedPair,
+      tupleHeaders,
+    ]) {
+      const redacted = redactReleaseSecrets(diagnostic)
+      expect(redacted).not.toContain(secret)
+      expect(redacted).toContain('[REDACTED]')
+    }
+    expect(redactReleaseSecrets(objectHeaders)).toContain('push refused')
+    expect(redactReleaseSecrets(pairHeaders)).toContain('push refused')
+
+    await writeReleaseReport(root, 'run-1', {
+      action: 'publish',
+      ok: 'kept',
+      message: `failed with ${secret} but kept the note`,
+      raw: objectHeaders,
+      escaped: escapedObjectHeaders,
+      pairs: pairHeaders,
+      escapedPairs: escapedPairHeaders,
+      unquotedPair,
+      tupleHeaders,
+      headers: {
+        Authorization: ` Basic ${secret}`,
+        'Proxy-Authorization': ` Basic ${secret}`,
+        'x-access-token': ` Basic ${secret}`,
+        token: ` Basic ${secret}`,
+        nested: { name: 'Authorization', value: ` Basic ${secret}` },
+      },
+      headerList: [
+        { name: 'Authorization', value: ` Basic ${secret}` },
+        { name: 'x-access-token', value: ` Basic ${secret}` },
+        ['Proxy-Authorization', ` Basic ${secret}`],
+      ],
+    })
+    const report = await readFile(releaseReportFile(root, 'run-1'), 'utf8')
+    expect(report).not.toContain(secret)
+    expect(report).toContain('[REDACTED]')
+    const parsed = JSON.parse(report) as Record<string, unknown>
+    expect(parsed.action).toBe('publish')
+    expect(parsed.ok).toBe('kept')
+    expect(String(parsed.message)).toContain('kept the note')
+    expect(String(parsed.message)).not.toContain(secret)
+    expect(String(parsed.raw)).toContain('push refused')
+    expect(String(parsed.pairs)).toContain('push refused')
+
+    await updateReleaseState(root, () =>
+      stateFixture({
+        lastError: `remote rejected ${objectHeaders}`,
+        lastErrorStage: `remote rejected ${escapedPairHeaders}`,
+      }),
+    )
+    const state = await readFile(releaseStateFile(root), 'utf8')
+    expect(state).not.toContain(secret)
+    expect(state).toContain('[REDACTED]')
+    const saved = await readReleaseState(root)
+    expect(saved?.lastError).toContain('push refused')
+    expect(saved?.lastErrorStage).toContain('push refused')
+  })
+
+  it('redacts serialized header objects with extra fields and re-escaped JSON', async () => {
+    const root = await tempRoot()
+    const secret = 'DUMMY_SENTINEL_123'
+    const structured = JSON.stringify({
+      headers: [{ name: 'Authorization', sensitive: true, value: ` Basic ${secret}` }],
+    })
+    const reordered = JSON.stringify({
+      headers: [{ value: ` Basic ${secret}`, sensitive: true, name: 'Authorization' }],
+    })
+    const reescaped = JSON.stringify({ stderr: structured })
+    const quoted = JSON.stringify(structured)
+    const doubleEscaped = JSON.stringify({ stderr: reescaped })
+
+    for (const diagnostic of [structured, reordered, reescaped, quoted, doubleEscaped]) {
+      const redacted = redactReleaseSecrets(diagnostic)
+      expect(redacted).not.toContain(secret)
+      expect(redacted).toContain('[REDACTED]')
+      expect(redacted).toContain('Authorization')
+      expect(redacted).toContain('sensitive')
+    }
+
+    await writeReleaseReport(root, 'run-1', {
+      action: 'publish',
+      raw: structured,
+      escaped: reescaped,
+    })
+    const report = await readFile(releaseReportFile(root, 'run-1'), 'utf8')
+    expect(report).not.toContain(secret)
+    expect(report).toContain('[REDACTED]')
+    const parsedReport = JSON.parse(report) as Record<string, unknown>
+    expect(parsedReport.action).toBe('publish')
+    expect(String(parsedReport.raw)).toContain('"sensitive":true')
+    expect(String(parsedReport.raw)).toContain('"name":"Authorization"')
+    expect(String(parsedReport.raw)).not.toContain(secret)
+    expect(String(parsedReport.escaped)).toContain('Authorization')
+    expect(String(parsedReport.escaped)).toContain('sensitive')
+    expect(String(parsedReport.escaped)).not.toContain(secret)
+
+    await updateReleaseState(root, () =>
+      stateFixture({
+        lastError: `remote rejected ${structured}`,
+        lastErrorStage: `remote rejected ${reescaped}`,
+      }),
+    )
+    const state = await readFile(releaseStateFile(root), 'utf8')
+    expect(state).not.toContain(secret)
+    expect(state).toContain('[REDACTED]')
+    expect(state).toContain('Authorization')
+    expect(state).toContain('sensitive')
+    const saved = await readReleaseState(root)
+    expect(saved?.lastError).toContain('"sensitive":true')
+    expect(saved?.lastError).toContain('"name":"Authorization"')
+    expect(saved?.lastError).not.toContain(secret)
+    expect(saved?.lastErrorStage).toContain('Authorization')
+    expect(saved?.lastErrorStage).toContain('sensitive')
+    expect(saved?.lastErrorStage).not.toContain(secret)
+  })
+
+  it('bounds run ids at 128 characters and validates their derived report names', async () => {
+    const root = await tempRoot()
+    const max = 'a'.repeat(128)
+    const tooLong = 'a'.repeat(129)
+    expect(releaseRunIdProblem(max, 'prepare')).toBeUndefined()
+    expect(releaseRunIdProblem(max, 'publish')).toBeUndefined()
+    expect(releaseRunIdProblem(max, 'status')).toBeUndefined()
+    expect(releaseRunIdProblem(tooLong, 'prepare')).toMatch(/128/u)
+    expect(releaseRunIdProblem(tooLong, 'publish')).toMatch(/128/u)
+    expect(releaseRunIdProblem(tooLong, 'status')).toMatch(/128/u)
+    expect(releaseReportFile(root, max)).toContain(`${max}.json`)
+    expect(releaseReportFile(root, `${max}-publish`)).toContain(`${max}-publish.json`)
+    expect(() => releaseReportFile(root, `${tooLong}-publish`)).toThrow(/report name/u)
+    await expect(updateReleaseState(root, () => stateFixture({ runId: tooLong }))).rejects.toThrow(
+      /unusable runId/u,
+    )
+    const saved = await updateReleaseState(root, () => stateFixture({ runId: max }))
+    expect(saved?.runId).toBe(max)
   })
 
   it('derives the UTC occurrence from the scheduled instant', () => {

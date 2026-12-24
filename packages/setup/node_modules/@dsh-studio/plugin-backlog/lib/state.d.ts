@@ -33,6 +33,7 @@ export declare function writeJsonFile(file: string, value: unknown): Promise<voi
  */
 export declare function withStateLock<T>(file: string, action: () => Promise<T>, options?: {
     readonly staleMs?: number;
+    readonly waitMs?: number;
 }): Promise<T>;
 /** The ownership pair one fact or record belongs to. */
 export interface Owner {
@@ -220,6 +221,8 @@ export declare function readPresentation(root: string, pullRequest: number): Pro
 export interface ApprovalRecord {
     /** The GitHub review id: the REST API numbers it, the CLI may report a string. */
     readonly reviewId: number | string;
+    /** The GraphQL review node id of the same review, when both are known. */
+    readonly nodeId?: string;
     readonly commitSha: string;
     readonly approvedAt: string;
 }
@@ -234,7 +237,7 @@ export interface ArchiveRecord {
     readonly h1: string;
     /** The archive commit the owner reviews before the merge; a base merge never rewrites it. */
     readonly h2: string;
-    /** The branch head awaiting the owner's approval after a base merge; `h2` stays the archive commit. */
+    /** Legacy recorded successor; `h2` is the only archive head a merge may accept. */
     readonly branchHead?: string;
     readonly archivedAt: string;
     /** The owner's standing H1 review identity retained across the archive cycle. */
@@ -253,8 +256,17 @@ export interface ArchiveRecord {
 export interface MonitorRecord {
     /** Owner reviews already handled; a review is never processed twice. */
     readonly processedReviews?: readonly (number | string)[];
-    /** When the one escalation was sent, so a stall or repeat failure escalates once. */
+    /** Legacy single-escalation timestamp; conflict evidence is keyed by conflictEscalation. */
     readonly escalatedAt?: string;
+    /** The conflict pair whose escalation was sent; untouched by CI result changes. */
+    readonly conflictEscalation?: {
+        readonly baseHead: string;
+        readonly branchHead: string;
+    };
+    /** When the repeated check-failure notification was sent; cleared on green recovery. */
+    readonly checkNotificationAt?: string;
+    /** When the owner-review stall notification was sent; cleared by a new presentation. */
+    readonly stallEscalatedAt?: string;
     /** Consecutive red or failed observations behind the repeated-failure escalation. */
     readonly failures?: number;
     /** The newest owner remark already handled; an older remark never re-triggers. */

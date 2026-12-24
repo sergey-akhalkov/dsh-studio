@@ -70,6 +70,7 @@ async function setup(
       readonly revision: string | null
     }[]
     lookup?: WorkflowApiServices['readAuthenticatedRun']
+    dshEvents?: readonly unknown[] | ((session: string) => Promise<readonly unknown[]>)
   } = {},
 ): Promise<Setup> {
   const root = await mkdtemp(join(tmpdir(), 'workflows-api-'))
@@ -128,6 +129,14 @@ async function setup(
       : { definitionEntriesFor: async () => ({ definitions: options.entries as never }) }),
     ...(options.feed === undefined ? {} : { reviewFeedFor: options.feed }),
     ...(options.lookup === undefined ? {} : { readAuthenticatedRun: options.lookup }),
+    ...(options.dshEvents === undefined
+      ? {}
+      : {
+          readDshSessionEvents: async (session: string) =>
+            typeof options.dshEvents === 'function'
+              ? options.dshEvents(session)
+              : (options.dshEvents ?? []),
+        }),
   }
   return {
     routes: createWorkflowRoutes(services),
@@ -897,6 +906,169 @@ describe('workflows read API', () => {
     } finally {
       readSpy.mockRestore()
     }
+  })
+
+  it('merges DSH session marks with the Workflows journal and pairs them by execution id', async () => {
+    const mark = (
+      turn: number,
+      step: number,
+      phase: string,
+      executionId: string,
+      boundary: 'start' | 'end',
+      time: number,
+      extra: Record<string, unknown> = {},
+    ): Record<string, unknown> => ({
+      type: 'step/phase',
+      time,
+      data: { turn, step, phase, executionId, boundary, ...extra },
+    })
+    const dshEvents: Array<Record<string, unknown>> = [
+      { type: 'turn/start', time: 1_000, data: { turn: 1 } },
+      { type: 'step/start', time: 1_010, data: { turn: 1, step: 1 } },
+      mark(1, 1, 'tool-permission', 'exec-tool-perm', 'start', 1_020, {
+        prompt: 'private prompt text',
+      }),
+      mark(1, 1, 'tool-permission', 'exec-tool-perm', 'end', 1_050),
+      mark(1, 1, 'tools-resolve', 'exec-tools', 'start', 1_051),
+      mark(1, 1, 'tools-resolve', 'exec-tools', 'end', 1_070),
+      mark(1, 1, 'prompt-assembly', 'exec-prompt', 'start', 1_071),
+      mark(1, 1, 'prompt-assembly', 'exec-prompt', 'end', 1_090),
+      mark(1, 1, 'after-recorder', 'exec-after', 'start', 1_091),
+      mark(1, 1, 'after-recorder', 'exec-after', 'end', 1_100),
+      mark(1, 1, 'request-to-first-chunk', 'exec-chunk', 'start', 1_101),
+      mark(1, 1, 'request-to-first-chunk', 'exec-chunk', 'end', 1_600),
+      mark(1, 1, 'listener:agent/pre-step:loop-guard:before', 'exec-lg', 'start', 1_110),
+      mark(1, 1, 'listener:agent/pre-step:loop-guard:before', 'exec-lg', 'end', 1_120),
+      mark(1, 1, 'listener:agent/pre-step:goal-continuity:before', 'exec-gc', 'start', 1_121),
+      mark(1, 1, 'listener:agent/pre-step:goal-continuity:before', 'exec-gc', 'end', 1_130),
+      mark(1, 1, 'unknown-secret-phase', 'exec-bad', 'start', 1_140),
+      mark(1, 1, 'prompt-assembly', 'exec-mismatch', 'start', 1_150),
+      mark(1, 1, 'prompt-assembly', 'exec-mismatch-end', 'end', 1_160),
+      // A later step's end mark never closes an earlier step's start mark.
+      mark(1, 2, 'request-to-first-chunk', 'exec-cross', 'start', 2_000),
+      mark(1, 3, 'request-to-first-chunk', 'exec-cross', 'end', 3_000),
+      {
+        type: 'step/phases',
+        time: 3_050,
+        data: {
+          turn: 1,
+          step: 4,
+          phases: [
+            { phase: 'after-recorder', start: 3_010, end: 3_040, secret: 'private' },
+            { phase: 'prompt-assembly', start: 3_050 },
+          ],
+        },
+      },
+    ]
+    const value = await setup({ dshEvents })
+    const append = async (record: JournalInput): Promise<void> => {
+      await value.journal.append(value.workspaceOne, value.journal.record(record).record)
+    }
+    await append(
+      input({
+        at: 1_700,
+        kind: 'agent/step-phases',
+        subject: 'complete',
+        turn: 1,
+        step: 1,
+        summary: 'step 1 measured',
+        phases: [
+          { phase: 'queue-wait', start: 900, end: 1_010 },
+          { phase: 'recorder', start: 1_010, end: 1_019 },
+          { phase: 'listener:agent/pre-step:workflows:before', start: 900, end: 1_010 },
+          { phase: 'listener:agent/pre-step:workflows:after', start: 1_019, end: 1_020 },
+        ],
+      }),
+    )
+    await append(
+      input({
+        at: 1_800,
+        kind: 'agent/pre-step',
+        turn: 1,
+        step: 5,
+        summary: 'step 5',
+      }),
+    )
+    const response = await request(value, PHASES_ROUTE, { session: 's1' })
+    expect(response.status).toBe(200)
+    const body = response.body as {
+      steps: Array<{ turn?: number; step?: number; phases: Array<Record<string, unknown>> }>
+    }
+    const stepOne = body.steps.find((entry) => entry.step === 1)
+    const phases = stepOne?.phases ?? []
+    expect(phases.find((span) => span.phase === 'queue-wait')).toEqual({
+      phase: 'queue-wait',
+      start: 900,
+      end: 1_010,
+    })
+    expect(phases.find((span) => span.phase === 'recorder')).toEqual({
+      phase: 'recorder',
+      start: 1_010,
+      end: 1_019,
+    })
+    for (const [phase, start, end] of [
+      ['tool-permission', 1_020, 1_050],
+      ['tools-resolve', 1_051, 1_070],
+      ['prompt-assembly', 1_071, 1_090],
+      ['after-recorder', 1_091, 1_100],
+      ['request-to-first-chunk', 1_101, 1_600],
+      ['listener:agent/pre-step:loop-guard:before', 1_110, 1_120],
+      ['listener:agent/pre-step:goal-continuity:before', 1_121, 1_130],
+      ['listener:agent/pre-step:workflows:before', 900, 1_010],
+      ['listener:agent/pre-step:workflows:after', 1_019, 1_020],
+    ] as const) {
+      expect(phases.find((span) => span.phase === phase)).toEqual({ phase, start, end })
+    }
+    expect(phases.find((span) => span.phase === 'prompt-assembly' && span.start === 1_150)).toEqual(
+      { phase: 'prompt-assembly', start: 1_150 },
+    )
+    expect(phases.some((span) => span.phase === 'unknown-secret-phase')).toBe(false)
+    expect(JSON.stringify(body)).not.toContain('private')
+    expect(JSON.stringify(body)).not.toContain('secret')
+
+    const stepTwo = body.steps.find((entry) => entry.step === 2)
+    expect(stepTwo?.phases).toEqual([{ phase: 'request-to-first-chunk', start: 2_000 }])
+    expect(body.steps.find((entry) => entry.step === 3)).toBeUndefined()
+    const stepFour = body.steps.find((entry) => entry.step === 4)
+    expect(stepFour?.phases).toEqual([
+      { phase: 'after-recorder', start: 3_010, end: 3_040 },
+      { phase: 'prompt-assembly', start: 3_050 },
+    ])
+    const stepFive = body.steps.find((entry) => entry.step === 5)
+    expect(stepFive?.phases).toEqual([])
+  })
+
+  it('keeps an unmeasured phase record instead of dropping it with its pre-step placeholder', async () => {
+    const value = await setup()
+    const append = async (record: JournalInput): Promise<void> => {
+      await value.journal.append(value.workspaceOne, value.journal.record(record).record)
+    }
+    await append(
+      input({
+        at: 1_762_500_000_000,
+        kind: 'agent/pre-step',
+        turn: 1,
+        step: 9,
+        summary: 'step 9',
+      }),
+    )
+    await append(
+      input({
+        at: 1_762_500_000_100,
+        kind: 'agent/step-phases',
+        subject: 'interrupted',
+        turn: 1,
+        step: 9,
+        summary: 'step 9 interrupted',
+      }),
+    )
+    const response = await request(value, PHASES_ROUTE, { session: 's1' })
+    expect(response.status).toBe(200)
+    const body = response.body as {
+      steps: Array<{ turn?: number; step?: number; legacy?: boolean; phases: unknown[] }>
+    }
+    expect(body.steps).toHaveLength(1)
+    expect(body.steps[0]).toMatchObject({ turn: 1, step: 9, legacy: true, phases: [] })
   })
 
   it('rejects a non-GET and bounds an internal error body', async () => {

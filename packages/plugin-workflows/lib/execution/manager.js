@@ -6,20 +6,21 @@ import { dirname, join, resolve } from 'node:path';
 import { managedCompletionRefusal, } from '../gates.js';
 import { defaultGit, isAncestor, resolveCommit } from '../git.js';
 import { startTagsOf } from '../lanes.js';
-import { verifyMergeCommit } from '../merge-authorization.js';
 import { buildCheckpointCoverage, issueCapacityDeferral, resolveManagedStandaloneLane, } from '../parity.js';
-import { observeSubagentRuntime, SubagentAssignmentError, subagentRuntimeObservable, submitAssignment, } from '../subagent-adapter.js';
-import { assessBottlenecks } from './bottlenecks.js';
-import { EMPTY_EXECUTION_REGISTRY, evaluateChangeLeadCapability, } from './contracts.js';
-import { acceptedMainSpecRevision, changeDependencyBlockers, evaluateChangeDependencies, reconcileDependentInputs, } from './dependencies.js';
-import { batchFailureRecipients, evaluateLiveReviewExclusion, freezeIntegrationBatch, groupCompatiblePreparedRevisions, integrateRootCandidate, verifyIntegrationBatch as runIntegrationBatchGate, validateBatchCoverage, verifyAdministrativeTransition, } from './integration.js';
-import { captureAssessmentInputs, createAssessmentSchedule, recordAssessmentTrigger, } from './planning.js';
+import { hostSubagentRunner, observeSubagentRuntime, SubagentAssignmentError, subagentRuntimeObservable, submitAssignment, } from '../subagent-adapter.js';
+import { assessBottlenecks, assessSessionReviewBottlenecks, planSessionReviewActions, sessionReviewCoverageFact, } from './bottlenecks.js';
+import { EMPTY_EXECUTION_REGISTRY, evaluateChangeLeadCapability, resolveSessionReviewConfig, SESSION_REVIEW_DEFAULTS, } from './contracts.js';
+import { acceptedMainSpecRevision, changeDependencyBlockers, evaluateChangeDependencies, isCanonicalRepoPath, normalizeRepoPath, reconcileDependentInputs, verifiedDependencyCommitParents, } from './dependencies.js';
+import { batchFailureRecipients, evaluateLiveReviewExclusion, freezeIntegrationBatch, groupCompatiblePreparedRevisions, integrateRootCandidate, verifyIntegrationBatch as runIntegrationBatchGate, validateBatchCoverage, verifyAdministrativeTransition, verifyBaseTransitionForBatch, } from './integration.js';
+import { ASSESSMENT_BOUNDS, captureAssessmentInputs, createAssessmentSchedule, recordAssessmentTrigger, resolveAssessmentRoute, } from './planning.js';
 import { projectChangePortfolio, projectExecutionStatus, unavailableExecutionProjection, } from './projection.js';
+import { collectSessionReviewRedFlags, } from './redflags.js';
 import { executionCoordinationPaths } from './registry.js';
 import { verifyArchivedChangeLeadCandidate } from './reviews.js';
-import { computeSchedulingCapacity, createSystemSchedulerClock, ExecutionScheduler, replaceChangeLeadOwner, verifyCapacityWait, } from './scheduler.js';
+import { computeSchedulingCapacity, createSystemSchedulerClock, ExecutionScheduler, evaluateReviewLaneAction, replaceChangeLeadOwner, verifyCapacityWait, } from './scheduler.js';
 import { createInMemoryExecutionService, executionFailure, } from './scope.js';
-import { admitChangeLeadSubordinate } from './stop.js';
+import { advanceSessionReviewClocks, appendSessionReviewRecord, recordSessionReviewActivity as applySessionReviewActivity, applyValidatedSessionReview, captureSessionReview, claimDueSessions, closeSessionReview, observeSessionReview, pauseSessionReview, rebaseSessionReviewClocks, replaceRedFlags, sessionReviewState, sessionReviewUsage, validateSessionReviewResult, } from './session-review.js';
+import { admitChangeLeadSubordinate, resumeStoppedChangeLead } from './stop.js';
 import { prepareChangeLeadWorkspace, prepareExecutionWorktree } from './worktrees.js';
 const STATE_VERSION = 1;
 const STATE_DOMAIN = 'workflows/execution-state/v1';
@@ -199,6 +200,10 @@ function mergePreservingStops(previous, proposed) {
         }
         assessmentSchedules[id] = keepProposed ? proposedSchedule : previousSchedule;
     }
+    const sessionReviewSignals = {
+        ...(previousManager.sessionReviewSignals ?? {}),
+        ...(proposedManager.sessionReviewSignals ?? {}),
+    };
     const leadObligations = {
         ...(previousManager.leadObligations ?? {}),
         ...(proposedManager.leadObligations ?? {}),
@@ -207,15 +212,10 @@ function mergePreservingStops(previous, proposed) {
         const proposedObligation = proposedManager.leadObligations?.[id];
         if (proposedObligation === undefined)
             continue;
-        const rank = (obligation) => obligation.state === 'delivered'
-            ? 4
-            : obligation.state === 'blocked'
-                ? 3
-                : obligation.state === 'delivering'
-                    ? 2
-                    : 1;
         leadObligations[id] =
-            rank(previousObligation) > rank(proposedObligation) ? previousObligation : proposedObligation;
+            previousObligation.state === 'delivered' && proposedObligation.state !== 'delivered'
+                ? previousObligation
+                : proposedObligation;
     }
     const queuedLeadMessages = {
         ...(previousManager.queuedLeadMessages ?? {}),
@@ -230,10 +230,9 @@ function mergePreservingStops(previous, proposed) {
         ...(proposedManager.remedyDeclarations ?? {}),
     };
     const changeLeads = { ...(previous.changeLeads ?? {}), ...(proposed.changeLeads ?? {}) };
-    const changeDependencies = {
-        ...(previous.changeDependencies ?? {}),
-        ...(proposed.changeDependencies ?? {}),
-    };
+    const changeDependencies = proposed.changeDependencies !== undefined
+        ? proposed.changeDependencies
+        : (previous.changeDependencies ?? {});
     const integrationBatches = {
         ...(previous.integrationBatches ?? {}),
         ...(proposed.integrationBatches ?? {}),
@@ -266,6 +265,10 @@ function mergePreservingStops(previous, proposed) {
         ...(Object.keys(changeLeads).length === 0 ? {} : { changeLeads }),
         ...(Object.keys(changeDependencies).length === 0 ? {} : { changeDependencies }),
         ...(Object.keys(integrationBatches).length === 0 ? {} : { integrationBatches }),
+        ...(Object.keys(sessionReviewSignals).length === 0 ? {} : { sessionReviewSignals }),
+        ...((proposed.sessionReviews ?? previous.sessionReviews) === undefined
+            ? {}
+            : { sessionReviews: proposed.sessionReviews ?? previous.sessionReviews }),
     };
 }
 function sleep(milliseconds) {
@@ -320,6 +323,56 @@ function resolveIntegrationReturn(state, obligation) {
     }
     return { kind: 'ready', recipient: assignment.leadSessionId };
 }
+function resolveWorkerReturn(state, obligation) {
+    let change = obligation.change;
+    if (change === undefined) {
+        const summary = state.executions[obligation.executionId];
+        const lane = summary?.lanes.find((entry) => entry.id === obligation.laneId);
+        const unit = summary?.units.find((entry) => entry.id === lane?.unitId);
+        change = unit?.change;
+    }
+    const assignment = change === undefined ? undefined : state.changeLeads?.[change];
+    if (assignment !== undefined) {
+        if (assignment.state !== 'active' || assignment.leadSessionId === undefined) {
+            return { kind: 'waiting' };
+        }
+        return { kind: 'ready', recipient: assignment.leadSessionId };
+    }
+    const summary = state.executions[obligation.executionId];
+    const recipient = summary?.rootSessionId ??
+        (obligation.rootSessionId === '' ? undefined : obligation.rootSessionId);
+    return recipient === undefined ? { kind: 'waiting' } : { kind: 'ready', recipient };
+}
+function rootIntegrationOwnershipDenial(state, ownerSessionId, changes) {
+    if (ownerSessionId.trim() === '') {
+        return 'the root integration caller session is missing';
+    }
+    for (const change of changes) {
+        const assignment = state.changeLeads?.[change];
+        if (assignment === undefined) {
+            return `change "${change}" has no Change Lead assignment owned by this root session`;
+        }
+        if (assignment.rootSessionId !== ownerSessionId) {
+            return `change "${change}" belongs to another root session`;
+        }
+        const execution = state.executions[assignment.rootExecutionId];
+        if (execution === undefined || execution.rootSessionId !== ownerSessionId) {
+            return `change "${change}" has no owning root execution for this session`;
+        }
+        const authorization = state.authorizations[execution.authorizationId];
+        if (authorization === undefined || authorization.rootSessionId !== ownerSessionId) {
+            return `change "${change}" has no root authorization for this session`;
+        }
+        if (state.stopped[execution.executionId] !== undefined ||
+            execution.state === 'stopping' ||
+            execution.state === 'stopped' ||
+            execution.state === 'completed' ||
+            execution.state === 'failed') {
+            return `the owning root execution for change "${change}" is stopped or terminal`;
+        }
+    }
+    return undefined;
+}
 function leadReturnObligationFor(state, assignment, workspace, kind, obligationId, change, reason, now) {
     const summary = state.executions[assignment.rootExecutionId];
     return {
@@ -361,133 +414,8 @@ function assignmentSatisfiesCompletionBoundary(assignment, boundary) {
     return (assignment.state !== 'stopped' &&
         assignment.state !== 'suspended' &&
         assignment.state !== 'replaced' &&
-        delivery.implementationRevision !== undefined);
-}
-function isPreservedBaseTransitionPath(path) {
-    const normalized = path.replaceAll('\\', '/');
-    // Only non-shipped documentation changes preserve coverage; shipped
-    // instruction assets, generated copies, manifests and code require a batch.
-    if (normalized.startsWith('packages/') ||
-        normalized.startsWith('assets/') ||
-        normalized.includes('/assets/') ||
-        normalized.startsWith('scripts/') ||
-        normalized.startsWith('.github/') ||
-        normalized.includes('/lib/') ||
-        normalized.startsWith('node_modules/')) {
-        return false;
-    }
-    return normalized.startsWith('docs/') || /\.(?:md|mdx)$/iu.test(normalized);
-}
-async function changedPathsBetween(workspace, from, to) {
-    try {
-        const raw = await defaultGit(['diff', '--name-only', from, to], workspace);
-        return raw
-            .toString('utf8')
-            .split(/\r?\n/u)
-            .map((line) => line.trim())
-            .filter((line) => line !== '');
-    }
-    catch {
-        return undefined;
-    }
-}
-async function verifyBaseTransitionForBatch(input) {
-    let commits;
-    try {
-        const raw = await defaultGit([
-            'rev-list',
-            '--reverse',
-            '--first-parent',
-            `${input.batch.targetBaseHead}..${input.currentBase}`,
-        ], input.targetWorkspace);
-        commits = raw
-            .toString('utf8')
-            .split(/\r?\n/u)
-            .map((line) => line.trim())
-            .filter((line) => line !== '');
-    }
-    catch {
-        return { ok: false, reason: 'the target base commits cannot be inspected' };
-    }
-    if (commits.length === 0) {
-        return { ok: false, reason: 'the target base transition has no inspectable commit' };
-    }
-    const batchHeads = new Map(input.batch.candidates.map((candidate) => [candidate.head, candidate.change]));
-    const batchChanges = new Set([
-        input.inputChange,
-        ...input.batch.candidates.map((candidate) => candidate.change),
-    ]);
-    for (const commit of commits) {
-        let parents;
-        try {
-            const raw = await defaultGit(['rev-list', '--parents', '-n', '1', commit], input.targetWorkspace);
-            parents = raw.toString('utf8').trim().split(/\s+/u).slice(1);
-        }
-        catch {
-            return { ok: false, reason: `target base commit ${commit} parents cannot be read` };
-        }
-        const previous = parents[0];
-        if (previous === undefined) {
-            return { ok: false, reason: `target base commit ${commit} has no parent` };
-        }
-        const mergedHeads = parents.slice(1);
-        if (mergedHeads.length > 0 && mergedHeads.every((head) => batchHeads.has(head))) {
-            let verified = true;
-            for (const head of mergedHeads) {
-                const invalid = await verifyMergeCommit({
-                    workspace: input.targetWorkspace,
-                    previousHead: previous,
-                    baseHead: head,
-                    commit,
-                }, defaultGit);
-                if (invalid !== undefined) {
-                    verified = false;
-                    break;
-                }
-            }
-            if (verified)
-                continue;
-        }
-        const changed = await changedPathsBetween(input.targetWorkspace, previous, commit);
-        if (changed === undefined) {
-            return { ok: false, reason: `target base commit ${commit} changed paths cannot be read` };
-        }
-        for (const path of changed) {
-            const activeMatch = /^openspec\/changes\/([a-z0-9][a-z0-9-]*)\//u.exec(path);
-            if (activeMatch?.[1] !== undefined && activeMatch[1] !== 'archive') {
-                batchChanges.add(activeMatch[1]);
-            }
-            const archiveMatch = /^openspec\/changes\/archive\/\d{4}-\d{2}-\d{2}-([a-z0-9][a-z0-9-]*)\//u.exec(path);
-            if (archiveMatch?.[1] !== undefined)
-                batchChanges.add(archiveMatch[1]);
-        }
-        let adminVerified = false;
-        for (const change of batchChanges) {
-            const transition = await verifyAdministrativeTransition({
-                workspace: input.targetWorkspace,
-                change,
-                reviewedHead: previous,
-                head: commit,
-                runGit: defaultGit,
-            });
-            if (transition?.verified === true) {
-                adminVerified = true;
-                break;
-            }
-        }
-        if (adminVerified)
-            continue;
-        if (changed.every(isPreservedBaseTransitionPath))
-            continue;
-        return {
-            ok: false,
-            reason: `target base commit ${commit} changed covered inputs: ${changed
-                .filter((path) => !isPreservedBaseTransitionPath(path))
-                .slice(0, 5)
-                .join(', ')}`,
-        };
-    }
-    return { ok: true };
+        delivery.implementationRevision !== undefined &&
+        (delivery.verificationRevision !== undefined || delivery.verificationInputDigest !== undefined));
 }
 function dependencyFactsForLeads(state) {
     const facts = [];
@@ -565,23 +493,21 @@ function gitAncestorAt(cwd, ancestor, descendant, cache) {
     return result;
 }
 function observedLaneRevision(lane) {
-    if (lane.worktree !== undefined && lane.worktree !== '') {
-        try {
-            const head = execFileSync('git', ['rev-parse', 'HEAD'], {
-                cwd: lane.worktree,
-                encoding: 'utf8',
-                stdio: ['ignore', 'pipe', 'ignore'],
-                windowsHide: true,
-                timeout: 5_000,
-            }).trim();
-            if (head !== '')
-                return head;
-        }
-        catch {
-            // Fall back to the persisted observation when the worktree is unreadable.
-        }
+    if (lane.worktree === undefined || lane.worktree === '')
+        return undefined;
+    try {
+        const head = execFileSync('git', ['rev-parse', 'HEAD'], {
+            cwd: lane.worktree,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+            windowsHide: true,
+            timeout: 5_000,
+        }).trim();
+        return head === '' ? undefined : head;
     }
-    return lane.baseRevision !== undefined && lane.baseRevision !== '' ? lane.baseRevision : undefined;
+    catch {
+        return undefined;
+    }
 }
 /**
  * Verified Git ancestry and per-lane checkout observations for the standard
@@ -635,7 +561,7 @@ function verifiedDependencyWorld(workspace, state) {
         if (parent === undefined)
             continue;
         const actual = parentInputRevisionFor(dependency.kind, parent.delivery);
-        const pinned = dependency.requiredRevision ?? actual;
+        const pinned = dependencyAppliedRevision(dependency) ?? actual;
         if (pinned === undefined)
             continue;
         const cwd = workspace !== '' ? workspace : parent.canonicalWorkspace;
@@ -654,10 +580,35 @@ function verifiedDependencyWorld(workspace, state) {
 }
 function parentInputRevisionFor(kind, delivery) {
     if (kind === 'completion')
-        return delivery.archivedRevision ?? delivery.mergedRevision;
+        return delivery.archivedRevision;
     if (kind === 'contract')
         return delivery.contractRevision;
-    return delivery.implementationRevision ?? delivery.archivedRevision ?? delivery.mergedRevision;
+    return delivery.implementationRevision ?? delivery.mergedRevision;
+}
+function dependencyAppliedRevision(dependency) {
+    // Prefer the confirmed applied revision; a changed declaration keeps its required pin separate.
+    return dependency.appliedRevision ?? dependency.requiredRevision;
+}
+function executionCompletionBoundary(state, assignment) {
+    const summary = state.executions[assignment.rootExecutionId];
+    const authorization = summary === undefined ? undefined : state.authorizations[summary.authorizationId];
+    return authorization?.completion ?? 'implement';
+}
+function pendingInputReconciliationIds(state, change) {
+    const pending = [];
+    for (const dependency of Object.values(state.changeDependencies ?? {})) {
+        if (dependency.change !== change)
+            continue;
+        const parent = state.changeLeads?.[dependency.predecessor];
+        if (parent === undefined)
+            continue;
+        const currentParent = parentInputRevisionFor(dependency.kind, parent.delivery);
+        const applied = dependencyAppliedRevision(dependency);
+        if (currentParent === undefined || applied === undefined || applied === currentParent)
+            continue;
+        pending.push(...inputReconciliationObligationIds(dependency.predecessor, currentParent));
+    }
+    return [...new Set(pending)];
 }
 function dependencyVerificationInputs(state, change) {
     const inputs = {};
@@ -666,10 +617,10 @@ function dependencyVerificationInputs(state, change) {
             continue;
         const parent = state.changeLeads?.[dependency.predecessor];
         const revision = parent === undefined
-            ? dependency.requiredRevision
+            ? dependencyAppliedRevision(dependency)
             : parentInputRevisionFor(dependency.kind, parent.delivery);
         if (revision !== undefined)
-            inputs[dependency.predecessor] = revision;
+            inputs[`${dependency.predecessor}:${dependency.kind}`] = revision;
     }
     return inputs;
 }
@@ -711,9 +662,7 @@ function applyParentInputReconciliation(input) {
     const observations = [];
     const previousContract = input.previous.contractRevision;
     const updatedContract = input.updated.contractRevision;
-    if (previousContract !== undefined &&
-        updatedContract !== undefined &&
-        previousContract !== updatedContract) {
+    if (updatedContract !== undefined && previousContract !== updatedContract) {
         observations.push({
             kinds: ['contract'],
             update: {
@@ -723,16 +672,34 @@ function applyParentInputReconciliation(input) {
             },
         });
     }
-    if (input.updated.implementationRevision !== undefined &&
-        input.previous.implementationRevision !== input.updated.implementationRevision) {
-        observations.push({
-            kinds: ['implementation'],
-            update: {
-                change: input.parentChange,
-                previousRevision: input.previous.implementationRevision ?? '',
-                newRevision: input.updated.implementationRevision,
-            },
-        });
+    if (input.updated.implementationRevision !== input.previous.implementationRevision) {
+        const updatedImplementation = input.updated.implementationRevision ?? input.updated.mergedRevision;
+        const previousImplementation = input.previous.implementationRevision ?? input.previous.mergedRevision;
+        if (updatedImplementation !== undefined && updatedImplementation !== previousImplementation) {
+            observations.push({
+                kinds: ['implementation'],
+                update: {
+                    change: input.parentChange,
+                    previousRevision: previousImplementation ?? '',
+                    newRevision: updatedImplementation,
+                },
+            });
+        }
+    }
+    else if (input.updated.mergedRevision !== input.previous.mergedRevision) {
+        if (input.updated.implementationRevision === undefined) {
+            const updatedImplementation = input.updated.mergedRevision;
+            if (updatedImplementation !== undefined) {
+                observations.push({
+                    kinds: ['implementation'],
+                    update: {
+                        change: input.parentChange,
+                        previousRevision: input.previous.mergedRevision ?? '',
+                        newRevision: updatedImplementation,
+                    },
+                });
+            }
+        }
     }
     if (input.updated.archivedRevision !== undefined &&
         input.previous.archivedRevision !== input.updated.archivedRevision) {
@@ -752,9 +719,9 @@ function applyParentInputReconciliation(input) {
             consumer: dependency.change,
             predecessor: dependency.predecessor,
             kind: dependency.kind,
-            ...(dependency.requiredRevision === undefined
+            ...(dependencyAppliedRevision(dependency) === undefined
                 ? {}
-                : { pinnedRevision: dependency.requiredRevision }),
+                : { pinnedRevision: dependencyAppliedRevision(dependency) }),
         }));
         if (tracked.length === 0)
             continue;
@@ -762,17 +729,6 @@ function applyParentInputReconciliation(input) {
         for (const affected of result.affected) {
             addAffected(affected.consumer, affected.predecessor, affected.newRevision);
         }
-    }
-    for (const dependency of dependencies) {
-        const parentRevision = parentInputRevisionFor(dependency.kind, input.updated);
-        if (parentRevision === undefined || dependency.requiredRevision === undefined)
-            continue;
-        if (dependency.requiredRevision === parentRevision)
-            continue;
-        const consumer = leads[dependency.change];
-        if (consumer === undefined)
-            continue;
-        addAffected(dependency.change, dependency.predecessor, parentRevision);
     }
     let changed = false;
     for (const [consumerChange, entries] of affectedConsumers) {
@@ -872,7 +828,13 @@ async function acquireDirectoryLock(lock, timeoutMs = LOCK_TIMEOUT_MS) {
 export class ContinuousExecutionManager {
     config;
     enabled;
+    sessionReviewConfig;
+    sessionReviewEnabled;
     options;
+    sessionReviewConfigured;
+    sessionReviewHydrated = new Set();
+    sessionReviewRunning = new Set();
+    reviewProcessSessions = new Set();
     stateFiles = new Map();
     repositoryKeys = new Map();
     observationQueues = new Map();
@@ -882,6 +844,7 @@ export class ContinuousExecutionManager {
     knownWorkspaces = new Set();
     reconcileQueues = new Map();
     activationControllers = new Map();
+    integrationVerifications = new Set();
     disposed = false;
     onExecution;
     timer;
@@ -889,8 +852,15 @@ export class ContinuousExecutionManager {
         this.options = options;
         this.config = options.config;
         this.enabled = options.config.enabled;
+        const resolvedSessionReview = resolveSessionReviewConfig(options.sessionReview);
+        this.sessionReviewConfig = resolvedSessionReview.ok
+            ? resolvedSessionReview.config
+            : { ...SESSION_REVIEW_DEFAULTS };
+        this.sessionReviewEnabled = this.sessionReviewConfig.enabled;
+        this.sessionReviewConfigured = options.sessionReview !== undefined;
         this.onExecution = options.onAdmit;
-        if (this.enabled && options.runtime !== undefined) {
+        if ((this.enabled && options.runtime !== undefined) ||
+            (this.sessionReviewConfigured && this.sessionReviewEnabled)) {
             this.timer = setInterval(() => {
                 void this.reconcileAll();
             }, RECONCILE_INTERVAL_MS);
@@ -899,6 +869,237 @@ export class ContinuousExecutionManager {
     }
     now() {
         return this.options.now?.() ?? Date.now();
+    }
+    sessionReviewIntervalMs() {
+        return this.sessionReviewConfig.activeIntervalMinutes * 60_000;
+    }
+    stripReviewProcessSessions(review) {
+        if (this.reviewProcessSessions.size === 0)
+            return review;
+        const sessions = { ...review.sessions };
+        let changed = false;
+        for (const id of this.reviewProcessSessions) {
+            if (sessions[id] === undefined)
+                continue;
+            delete sessions[id];
+            changed = true;
+        }
+        return changed ? { ...review, sessions } : review;
+    }
+    async mutateSessionReview(workspace, at, mutate) {
+        const key = foldPath(workspace);
+        let result;
+        let changed = false;
+        try {
+            await this.mutateLocked(workspace, async (base) => {
+                const original = sessionReviewState(base);
+                const hydrated = this.sessionReviewHydrated.has(key);
+                const rebased = hydrated ? original : rebaseSessionReviewClocks(original, at);
+                const cleaned = this.stripReviewProcessSessions(rebased);
+                const mutated = mutate(cleaned, base);
+                result = mutated.result;
+                changed = mutated.changed || cleaned !== original || mutated.review !== cleaned;
+                return {
+                    state: changed ? { ...base, sessionReviews: mutated.review } : base,
+                    changed,
+                    result: undefined,
+                };
+            });
+            if (changed)
+                this.sessionReviewHydrated.add(key);
+        }
+        catch {
+            // Session review bookkeeping is contained; the next event reconciles it.
+        }
+        return result;
+    }
+    redFlagInputFor(review, base, now, signals, rootSessionId) {
+        const allSessions = Object.values(review.sessions);
+        const sessions = rootSessionId === undefined
+            ? allSessions
+            : allSessions.filter((session) => session.rootSessionId === rootSessionId);
+        const treeSessionIds = new Set(sessions.map((session) => session.sessionId));
+        const agents = sessions.map((session) => ({
+            sessionId: session.sessionId,
+            ...(session.parentSessionId === undefined
+                ? {}
+                : { parentSessionId: session.parentSessionId }),
+            role: session.role,
+            state: session.status === 'active'
+                ? 'active'
+                : session.status === 'stopped'
+                    ? 'stopped'
+                    : session.status === 'completed'
+                        ? 'completed'
+                        : session.lastActivityKind === 'subagent_end'
+                            ? 'exited'
+                            : session.pauseReason === 'owner_decision'
+                                ? 'blocked'
+                                : 'paused',
+            ...(session.lastProgressAt === undefined ? {} : { lastProgressAt: session.lastProgressAt }),
+            openObligationIds: session.obligations
+                .filter((obligation) => obligation.status === 'open')
+                .map((obligation) => obligation.id),
+            ...(session.lastActivityKind === undefined
+                ? {}
+                : { lastActivityKind: session.lastActivityKind }),
+        }));
+        const obligations = sessions.flatMap((session) => session.obligations.filter((obligation) => obligation.status === 'open'));
+        const ownerDecisions = Object.values(review.ownerDecisions)
+            .filter((decision) => rootSessionId === undefined ||
+            decision.sessionId === rootSessionId ||
+            treeSessionIds.has(decision.sessionId))
+            .map((decision) => ({
+            id: decision.id,
+            sessionId: decision.sessionId,
+            question: decision.question,
+            requestedAt: decision.requestedAt,
+            status: decision.status,
+            ...(decision.answer === undefined ? {} : { answer: decision.answer }),
+            ...(decision.releaseCondition === undefined
+                ? {}
+                : { releaseCondition: decision.releaseCondition }),
+        }));
+        const efforts = sessions
+            .filter((session) => session.status === 'active' && session.activeMs > 0)
+            .map((session) => ({
+            subject: session.sessionId,
+            sessionId: session.sessionId,
+            baseline: {
+                at: session.firstSeenAt,
+                activeMs: 0,
+                inputTokens: 0,
+                outputTokens: 0,
+            },
+            current: {
+                at: now,
+                activeMs: session.activeMs,
+                inputTokens: session.tokens?.input ?? 0,
+                outputTokens: session.tokens?.output ?? 0,
+            },
+            ...(session.lastProgressAt === undefined
+                ? {}
+                : { lastVerifiedProgressAt: session.lastProgressAt }),
+            progress: session.lastProgressAt === undefined
+                ? []
+                : [{ at: session.lastProgressAt, evidence: 'verified progress observed' }],
+        }));
+        const scopedExecutions = rootSessionId === undefined
+            ? Object.values(base.executions)
+            : Object.values(base.executions).filter((summary) => summary.rootSessionId === rootSessionId);
+        const waits = [
+            ...sessions
+                .filter((session) => session.status === 'paused' && session.pauseReason === 'owner_decision')
+                .map((session) => ({
+                id: `owner-wait:${session.sessionId}`,
+                kind: 'decision',
+                waitingSince: session.updatedAt,
+                progressBlocked: true,
+                reason: 'waiting for the owner decision',
+                owner: session.rootSessionId,
+                subject: session.sessionId,
+            })),
+            ...scopedExecutions.flatMap((summary) => summary.lanes.flatMap((lane) => lane.capacityWait === undefined || !treeSessionIds.has(lane.capacityWait.ownerSessionId)
+                ? []
+                : [
+                    {
+                        id: `capacity:${summary.executionId}:${lane.id}`,
+                        kind: 'resource',
+                        waitingSince: lane.capacityWait.firstWaitingAt,
+                        progressBlocked: true,
+                        reason: lane.capacityWait.releaseCondition,
+                        owner: summary.rootSessionId,
+                        subject: lane.id,
+                    },
+                ])),
+        ];
+        const executions = scopedExecutions.filter((summary) => summary.state !== 'stopped' &&
+            summary.state !== 'stopping' &&
+            summary.state !== 'completed' &&
+            summary.state !== 'failed');
+        const lanes = executions.flatMap((summary) => summary.lanes);
+        const freeWriteSlots = executions.reduce((free, summary) => {
+            const occupied = summary.lanes.filter((lane) => ['reserved', 'preparing', 'starting', 'running', 'recovering'].includes(lane.state)).length;
+            return free + Math.max(0, Math.min(summary.writingLimit, summary.maxWriteLanes) - occupied);
+        }, 0);
+        const capacityObservation = lanes.length === 0
+            ? undefined
+            : {
+                freeWriteSlots,
+                lanes: lanes.map((lane) => ({
+                    laneId: lane.id,
+                    independent: lane.dependencies.length === 0,
+                    ready: lane.state === 'ready' || lane.state === 'planned',
+                    mode: lane.mode,
+                    hasActiveWriter: ['reserved', 'preparing', 'starting', 'running'].includes(lane.state),
+                })),
+            };
+        return {
+            now,
+            previousFlags: Object.values(review.redFlags),
+            ...(signals ?? {}),
+            agents,
+            obligations,
+            ownerDecisions,
+            efforts,
+            waits,
+            ...(capacityObservation === undefined ? {} : { capacity: capacityObservation }),
+        };
+    }
+    mergeSessionReviewSignals(signals, sessionIds) {
+        if (signals === undefined)
+            return undefined;
+        const entries = [...sessionIds]
+            .sort()
+            .map((id) => signals[id])
+            .filter((entry) => entry !== undefined);
+        if (entries.length === 0)
+            return undefined;
+        let merged = {};
+        const reviewRounds = [];
+        const seenRounds = new Set();
+        const commandAttempts = [];
+        const seenAttempts = new Set();
+        for (const entry of entries) {
+            merged = { ...merged, ...entry };
+            for (const round of entry.reviewRounds ?? []) {
+                if (seenRounds.has(round.id))
+                    continue;
+                seenRounds.add(round.id);
+                reviewRounds.push(round);
+            }
+            for (const attempt of entry.commandAttempts ?? []) {
+                const key = `${attempt.sessionId}\u0000${attempt.callId}`;
+                if (seenAttempts.has(key))
+                    continue;
+                seenAttempts.add(key);
+                commandAttempts.push(attempt);
+            }
+        }
+        return {
+            ...merged,
+            ...(reviewRounds.length === 0 ? {} : { reviewRounds }),
+            ...(commandAttempts.length === 0 ? {} : { commandAttempts }),
+        };
+    }
+    refreshSessionReviewFlags(review, base, now, signals) {
+        const roots = [
+            ...new Set(Object.values(review.sessions).map((session) => session.rootSessionId)),
+        ].sort();
+        const active = [];
+        for (const rootSessionId of roots) {
+            const sessionIds = new Set(Object.values(review.sessions)
+                .filter((session) => session.rootSessionId === rootSessionId)
+                .map((session) => session.sessionId));
+            const previousFlags = Object.values(review.redFlags).filter((flag) => flag.rootSessionId === rootSessionId);
+            const collection = collectSessionReviewRedFlags({
+                ...this.redFlagInputFor(review, base, now, this.mergeSessionReviewSignals(signals, sessionIds), rootSessionId),
+                rootSessionId,
+                previousFlags,
+            });
+            active.push(...collection.active);
+        }
+        return replaceRedFlags(review, active);
     }
     async stateFile(workspace) {
         const cached = this.stateFiles.get(workspace);
@@ -1033,7 +1234,7 @@ export class ContinuousExecutionManager {
                 const envelope = {
                     version: STATE_VERSION,
                     state: next,
-                    signature: auth.sign(STATE_DOMAIN, next),
+                    signature: auth.sign(STATE_DOMAIN, JSON.parse(JSON.stringify(next))),
                 };
                 await mkdir(dirname(file), { recursive: true, mode: 0o700 });
                 const temporary = `${file}.${String(process.pid)}-${randomUUID()}.tmp`;
@@ -1116,6 +1317,51 @@ export class ContinuousExecutionManager {
             return { ok: false, reason: 'the subagent runtime capacity cannot be observed' };
         }
         return { ok: true, runtime };
+    }
+    observedLeadSessionState(sessionId) {
+        const adapter = this.options.runtime;
+        if (adapter === undefined)
+            return 'released';
+        let runtime;
+        try {
+            runtime = adapter.runtime();
+        }
+        catch {
+            runtime = undefined;
+        }
+        if (runtime === undefined || !subagentRuntimeObservable(runtime))
+            return 'unavailable';
+        const live = observeSubagentRuntime(runtime).some((occupant) => occupant.childId === sessionId &&
+            (occupant.phase === 'resident' ||
+                occupant.phase === 'pending' ||
+                occupant.phase === 'materializing' ||
+                occupant.phase === 'cleanup' ||
+                occupant.phase === 'stopping'));
+        return live ? 'live' : 'released';
+    }
+    executionManagedPortfolio(summary) {
+        if (summary?.changeLeadMode !== undefined)
+            return summary.changeLeadMode === 'managed';
+        return this.changeLeadCapability()?.managed === true;
+    }
+    async freezeChangeLeadMode(workspace, executionId, mode) {
+        await this.mutateLocked(workspace, async (base) => {
+            const summary = base.executions[executionId];
+            if (summary === undefined || summary.changeLeadMode !== undefined) {
+                return { state: base, changed: false, result: undefined };
+            }
+            return {
+                state: {
+                    ...base,
+                    executions: {
+                        ...base.executions,
+                        [executionId]: { ...summary, changeLeadMode: mode },
+                    },
+                },
+                changed: true,
+                result: undefined,
+            };
+        });
     }
     changeLeadCapability() {
         if (this.options.runtime === undefined)
@@ -1413,9 +1659,956 @@ export class ContinuousExecutionManager {
     assessMilestones(workspace, state, executionIds, now) {
         return this.cycleAssessments(workspace, state, executionIds, now);
     }
+    /**
+     * Observe an ordinary root prompt or subagent independently of authorization,
+     * goal presence, OpenSpec scope, or execution_begin.
+     */
+    async recordSessionReviewSignals(workspace, sessionId, signals) {
+        if (this.disposed || !this.sessionReviewEnabled)
+            return;
+        const now = this.now();
+        this.knownWorkspaces.add(workspace);
+        try {
+            await this.mutateLocked(workspace, async (base) => {
+                const managerState = base;
+                const existing = managerState.sessionReviewSignals ?? {};
+                const merged = {
+                    ...existing,
+                    [sessionId]: {
+                        ...(existing[sessionId] ?? {}),
+                        ...signals,
+                    },
+                };
+                const review = this.refreshSessionReviewFlags(sessionReviewState(base), base, now, merged);
+                return {
+                    state: {
+                        ...base,
+                        sessionReviewSignals: merged,
+                        sessionReviews: review,
+                    },
+                    changed: true,
+                    result: undefined,
+                };
+            });
+        }
+        catch {
+            // Deterministic red-flag observation is contained.
+        }
+    }
+    async observeSessionPrompt(input) {
+        if (this.disposed)
+            return { ok: false, reason: 'the execution service is disposed' };
+        if (!this.sessionReviewEnabled) {
+            return { ok: false, reason: 'session review is disabled by Host configuration' };
+        }
+        const now = input.observedAt ?? this.now();
+        this.knownWorkspaces.add(input.workspaceId);
+        const result = await this.mutateSessionReview(input.workspaceId, now, (review) => {
+            const mutated = observeSessionReview(review, input, now, this.sessionReviewIntervalMs());
+            return {
+                review: mutated.state,
+                changed: mutated.changed,
+                result: { ok: true, sessionId: input.sessionId },
+            };
+        });
+        if (result?.ok === true) {
+            void this.requestReconcile(input.workspaceId).catch(() => undefined);
+        }
+        return result ?? { ok: false, reason: 'session review state is unavailable' };
+    }
+    /** Record active work, progress evidence, token usage, or a verified owner wait. */
+    async recordSessionActivity(input) {
+        if (this.disposed || !this.sessionReviewEnabled)
+            return;
+        const now = this.now();
+        this.knownWorkspaces.add(input.workspaceId);
+        const result = await this.mutateSessionReview(input.workspaceId, now, (review) => {
+            const mutated = applySessionReviewActivity(review, { ...input, ...(input.observedAt === undefined ? {} : { observedAt: input.observedAt }) }, now, this.sessionReviewIntervalMs());
+            return { review: mutated.state, changed: mutated.changed, result: mutated.dueRoots };
+        });
+        if ((result?.length ?? 0) > 0) {
+            void this.requestReconcile(input.workspaceId).catch(() => undefined);
+        }
+    }
+    /** Pause or resume a tree only for a verified authenticated owner decision wait. */
+    async recordSessionOwnerWait(workspaceId, rootSessionId, waiting) {
+        if (this.disposed || !this.sessionReviewEnabled)
+            return;
+        const now = this.now();
+        this.knownWorkspaces.add(workspaceId);
+        await this.mutateSessionReview(workspaceId, now, (review) => {
+            if (waiting) {
+                const paused = pauseSessionReview(review, rootSessionId, now, 'owner_decision');
+                return { review: paused, changed: true, result: undefined };
+            }
+            const resumed = { ...review, sessions: { ...review.sessions } };
+            for (const [id, session] of Object.entries(resumed.sessions)) {
+                if (session.rootSessionId !== rootSessionId || session.status !== 'paused')
+                    continue;
+                if (session.pauseReason !== 'owner_decision')
+                    continue;
+                const copy = {
+                    ...session,
+                    status: 'active',
+                    lastAccountedAt: now,
+                    updatedAt: now,
+                    ...(session.nextReviewAt === null || session.due
+                        ? {}
+                        : { nextReviewAt: now + Math.max(0, session.nextDueActiveMs - session.activeMs) }),
+                };
+                delete copy.pauseReason;
+                resumed.sessions[id] = copy;
+            }
+            return { review: resumed, changed: true, result: undefined };
+        });
+    }
+    /** A subagent exit pauses its own clock while the lead may still have work. */
+    async pauseExitedSubagentSession(workspaceId, sessionId) {
+        if (this.disposed || !this.sessionReviewEnabled)
+            return;
+        const now = this.now();
+        await this.mutateSessionReview(workspaceId, now, (review) => {
+            const session = review.sessions[sessionId];
+            if (session === undefined || session.status !== 'active') {
+                return { review, changed: false, result: undefined };
+            }
+            return {
+                review: {
+                    ...review,
+                    sessions: {
+                        ...review.sessions,
+                        [sessionId]: {
+                            ...session,
+                            status: 'paused',
+                            pauseReason: 'external_wait',
+                            lastAccountedAt: now,
+                            updatedAt: now,
+                            lastActivityKind: 'subagent_end',
+                        },
+                    },
+                },
+                changed: true,
+                result: undefined,
+            };
+        });
+    }
+    /** Disarm review automation on stop, completion, or disabled rollout. */
+    async closeSessionReview(workspaceId, sessionId, status, reason) {
+        if (this.disposed)
+            return;
+        const now = this.now();
+        await this.mutateSessionReview(workspaceId, now, (review) => {
+            const next = closeSessionReview(review, sessionId, status, now, reason);
+            return {
+                review: next,
+                changed: JSON.stringify(next) !== JSON.stringify(review),
+                result: undefined,
+            };
+        });
+    }
+    nextSessionReviewAt(review, rootSessionId, now) {
+        const active = Object.values(review.sessions).filter((session) => session.rootSessionId === rootSessionId && session.status === 'active');
+        if (active.length === 0)
+            return null;
+        const remaining = Math.min(...active.map((session) => Math.max(0, session.nextDueActiveMs - session.activeMs)));
+        return now + remaining;
+    }
+    isReviewProcessSession(sessionId) {
+        return this.reviewProcessSessions.has(sessionId);
+    }
+    async runSessionReviewModel(workspace, rootSessionId, request, signal) {
+        const custom = this.options.sessionReviewRunner;
+        if (custom !== undefined)
+            return custom.run(request, signal);
+        if (request.route === 'lead_read_only') {
+            const leadRunner = this.options.sessionReviewLeadRunner;
+            if (leadRunner !== undefined)
+                return leadRunner.run(request, signal);
+            return {
+                completed: false,
+                error: 'the authorized lead context has no bounded assessment runner; no child was launched',
+            };
+        }
+        const adapter = this.options.runtime;
+        const runtime = adapter?.runtime();
+        if (adapter === undefined || runtime === undefined) {
+            return {
+                completed: false,
+                error: 'the subagent runtime is unavailable; no assessment was launched',
+            };
+        }
+        const agent = adapter.agent(rootSessionId);
+        if (agent === undefined) {
+            return {
+                completed: false,
+                error: 'the owning lead session is offline; no assessment was launched',
+            };
+        }
+        const provider = request.provider;
+        if (provider === undefined || provider.trim() === '') {
+            return {
+                completed: false,
+                error: 'the Flash assessment route has no provider; no assessment was launched',
+            };
+        }
+        try {
+            const providerEntry = typeof runtime.getProvider === 'function'
+                ? runtime.getProvider(provider)
+                : undefined;
+            if (typeof runtime.getProvider === 'function' && providerEntry === undefined) {
+                return {
+                    completed: false,
+                    error: `provider "${provider}" is not registered; no assessment was launched`,
+                };
+            }
+            if (providerEntry?.capabilities?.agentOptions !== true) {
+                return {
+                    completed: false,
+                    error: `provider "${provider}" cannot enforce the bounded output token limit; no assessment was launched`,
+                };
+            }
+            const excludeReviewProcessChild = (childId) => {
+                this.reviewProcessSessions.add(childId);
+                void this.mutateSessionReview(workspace, this.now(), (review) => {
+                    if (review.sessions[childId] === undefined) {
+                        return { review, changed: false, result: undefined };
+                    }
+                    const sessions = { ...review.sessions };
+                    delete sessions[childId];
+                    return { review: { ...review, sessions }, changed: true, result: undefined };
+                });
+            };
+            const runner = hostSubagentRunner(runtime, agent);
+            const result = await runner.run({
+                provider,
+                prompt: request.prompt,
+                label: `workflows session review ${request.reviewId}`.slice(0, 120),
+                delivery: 'caller',
+                ...(request.model === undefined ? {} : { model: request.model }),
+                ...(request.reasoningEffort === undefined
+                    ? {}
+                    : { reasoningEffort: request.reasoningEffort }),
+                agentOptions: {
+                    provider,
+                    ...(request.model === undefined ? {} : { model: request.model }),
+                    ...(request.reasoningEffort === undefined
+                        ? {}
+                        : { reasoningEffort: request.reasoningEffort }),
+                    maxTokens: request.maxOutputTokens,
+                },
+                readOnly: true,
+                reviewAuthority: false,
+                delegation: 'none',
+                bounds: ASSESSMENT_BOUNDS,
+                onChildStarted: excludeReviewProcessChild,
+            }, signal);
+            if (typeof result.childId === 'string') {
+                excludeReviewProcessChild(result.childId);
+            }
+            return {
+                completed: result.completed,
+                ...(result.result === undefined ? {} : { result: result.result }),
+                ...(result.text === undefined ? {} : { text: result.text }),
+                ...(result.error === undefined ? {} : { error: result.error }),
+            };
+        }
+        catch (error) {
+            return {
+                completed: false,
+                error: error instanceof Error ? error.message : String(error),
+            };
+        }
+    }
+    async deliverSessionReviewActions(workspace, rootSessionId, record, actions, state, now) {
+        const updated = [];
+        const steerActions = actions.filter((action) => action.delivery === 'agent_steer' && action.status === 'pending');
+        const appliedReview = sessionReviewState(state);
+        const recordFindings = record.findingIds
+            .map((id) => appliedReview.findings[id])
+            .filter((finding) => finding !== undefined);
+        const findingText = recordFindings
+            .map((finding) => `${finding.severity} finding: ${finding.title} — ${finding.description}`)
+            .join(' ');
+        const steerText = steerActions.length === 0
+            ? undefined
+            : `Session Execution Review found actionable work (${record.reviewId}). ${findingText === '' ? '' : `${findingText} `}${steerActions
+                .map((action) => `${action.description}${action.expectedEffect === undefined ? '' : ` Expected effect: ${action.expectedEffect}`}${action.verificationCriterion === undefined ? '' : ` Verify by: ${action.verificationCriterion}`}`)
+                .join(' ')}`.slice(0, 2000);
+        let deliveredMessageId;
+        let deliveryFailure;
+        if (steerActions.length > 0 && steerText !== undefined) {
+            const fresh = await this.readVerified(workspace);
+            const rootState = fresh.status === 'ok' ? fresh.state : state;
+            const session = sessionReviewState(rootState).sessions[rootSessionId];
+            const stopped = session === undefined ||
+                session.status === 'stopped' ||
+                session.status === 'completed' ||
+                session.status === 'paused' ||
+                rootState.stopped[`session:${rootSessionId}`] !== undefined;
+            if (stopped) {
+                deliveryFailure = 'the owning session is stopped, completed, or paused; no steer was sent';
+            }
+            else if (this.options.runtime?.deliverSessionReview === undefined) {
+                deliveryFailure = 'the Host session-review delivery adapter is unavailable';
+            }
+            else {
+                try {
+                    const delivered = await this.options.runtime.deliverSessionReview({
+                        sessionId: rootSessionId,
+                        rootSessionId,
+                        text: steerText,
+                        reviewId: record.reviewId,
+                        kind: 'agent_steer',
+                    });
+                    if (delivered.delivered)
+                        deliveredMessageId = delivered.messageId;
+                    else
+                        deliveryFailure =
+                            delivered.reason ?? 'the owning active session could not accept the steer';
+                }
+                catch (error) {
+                    deliveryFailure = error instanceof Error ? error.message : String(error);
+                }
+            }
+        }
+        for (const action of actions) {
+            if (action.status !== 'pending') {
+                updated.push(action);
+                continue;
+            }
+            if (action.delivery === 'no_action' || action.kind === 'no_action') {
+                updated.push({ ...action, status: 'no_action' });
+                continue;
+            }
+            if (action.delivery === 'owner_clarification' || action.kind === 'owner_clarification') {
+                updated.push({
+                    ...action,
+                    status: 'blocked',
+                    blockedReason: 'owner clarification is required; no automatic action was taken',
+                });
+                continue;
+            }
+            if (action.delivery === 'agent_steer') {
+                updated.push(deliveredMessageId === undefined
+                    ? {
+                        ...action,
+                        status: 'blocked',
+                        ...(deliveryFailure === undefined ? {} : { blockedReason: deliveryFailure }),
+                    }
+                    : { ...action, status: 'executed', executedAt: now });
+                continue;
+            }
+            // Direct mechanical actions are executed only through an existing
+            // authorized managed execution; review findings never grant authority.
+            const summary = Object.values(state.executions).find((entry) => entry.rootSessionId === rootSessionId &&
+                entry.state !== 'stopped' &&
+                entry.state !== 'stopping' &&
+                entry.state !== 'completed' &&
+                entry.state !== 'failed' &&
+                state.stopped[entry.executionId] === undefined);
+            const authorization = summary === undefined ? undefined : state.authorizations[summary.authorizationId];
+            const delegatedAllowed = authorization !== undefined &&
+                authorization.childDelegation !== 'forbidden';
+            if (summary === undefined ||
+                authorization === undefined ||
+                !delegatedAllowed ||
+                (action.kind !== 'dispatch_lane' &&
+                    action.kind !== 'queue_worker' &&
+                    action.kind !== 'unblock_dependency')) {
+                updated.push({
+                    ...action,
+                    status: 'refused',
+                    blockedReason: summary === undefined || authorization === undefined
+                        ? 'no authorized managed execution exists; review findings grant no write authority'
+                        : !delegatedAllowed
+                            ? 'the owner forbids child delegation; no worker was dispatched'
+                            : 'the action is outside the existing mechanical authority',
+                });
+            }
+            else {
+                // Pending until the scheduler confirms a launch or queue placement.
+                updated.push(action);
+            }
+        }
+        return updated;
+    }
+    async confirmSessionReviewMechanicalActions(workspace, deliveries) {
+        if (deliveries.length === 0)
+            return;
+        const now = this.now();
+        await this.mutateSessionReview(workspace, now, (review, base) => {
+            const actions = { ...review.actions };
+            let changed = false;
+            for (const delivery of deliveries) {
+                const action = actions[delivery.actionId];
+                if (action === undefined ||
+                    action.status !== 'pending' ||
+                    action.delivery !== 'direct_mechanical') {
+                    continue;
+                }
+                const laneId = action.laneId;
+                let confirmed = false;
+                if (laneId !== undefined) {
+                    for (const execution of Object.values(base.executions)) {
+                        if (execution.rootSessionId !== delivery.rootSessionId)
+                            continue;
+                        const assignment = Object.values(base.assignments).some((attempt) => attempt.executionId === execution.executionId &&
+                            attempt.laneId === laneId &&
+                            (attempt.attemptState === 'intent' ||
+                                attempt.attemptState === 'submitted' ||
+                                attempt.attemptState === 'accepted' ||
+                                attempt.attemptState === 'confirmed'));
+                        const lane = execution.lanes.find((entry) => entry.id === laneId);
+                        const waitKey = `${execution.executionId}\u0000${laneId}`;
+                        const queued = lane?.state === 'capacity_wait' &&
+                            (base.waits[waitKey] !== undefined || lane.capacityWait !== undefined);
+                        if (assignment || queued) {
+                            confirmed = true;
+                            break;
+                        }
+                    }
+                }
+                actions[delivery.actionId] = confirmed
+                    ? { ...action, status: 'executed', executedAt: now }
+                    : {
+                        ...action,
+                        status: 'blocked',
+                        blockedReason: `scheduler did not confirm launch or queue placement for lane "${laneId ?? ''}"`,
+                    };
+                changed = true;
+            }
+            return {
+                review: changed ? { ...review, actions } : review,
+                changed,
+                result: undefined,
+            };
+        });
+    }
+    async reconcileSessionReviews(workspace) {
+        if (this.disposed || !this.sessionReviewEnabled)
+            return [];
+        const now = this.now();
+        this.knownWorkspaces.add(workspace);
+        const launches = await this.mutateSessionReview(workspace, now, (review, base) => {
+            const intervalMs = this.sessionReviewIntervalMs();
+            const signals = base.sessionReviewSignals;
+            let next = this.refreshSessionReviewFlags(advanceSessionReviewClocks(review, now, intervalMs), base, now, signals);
+            let changed = next !== review;
+            const recorded = [];
+            const dueRoots = [
+                ...new Set(Object.values(next.sessions)
+                    .filter((session) => session.due && session.status === 'active')
+                    .map((session) => session.rootSessionId)),
+            ].sort();
+            const retryableRecords = Object.values(next.reviews)
+                .filter((record) => (record.status === 'pending' ||
+                record.status === 'overdue' ||
+                record.status === 'invalid') &&
+                record.attempts < ASSESSMENT_BOUNDS.maxAttempts &&
+                !this.sessionReviewRunning.has(`${foldPath(workspace)}\u0000${record.reviewId}`) &&
+                now >=
+                    record.capturedAt +
+                        Math.min(ASSESSMENT_BOUNDS.retryDelayMs * record.attempts, 5_000) &&
+                next.sessions[record.rootSessionId]?.status === 'active')
+                .sort((left, right) => left.capturedAt - right.capturedAt);
+            const roots = new Set([...dueRoots]);
+            for (const record of retryableRecords)
+                roots.add(record.rootSessionId);
+            for (const rootSessionId of [...roots].sort()) {
+                const rootSession = next.sessions[rootSessionId];
+                if (rootSession === undefined || rootSession.status !== 'active')
+                    continue;
+                const existing = retryableRecords.find((record) => record.rootSessionId === rootSessionId) ??
+                    Object.values(next.reviews)
+                        .filter((record) => record.rootSessionId === rootSessionId &&
+                        record.status === 'pending' &&
+                        !this.sessionReviewRunning.has(`${foldPath(workspace)}\u0000${record.reviewId}`))
+                        .sort((left, right) => right.capturedAt - left.capturedAt)[0];
+                const running = Object.values(next.reviews).some((record) => record.rootSessionId === rootSessionId &&
+                    this.sessionReviewRunning.has(`${foldPath(workspace)}\u0000${record.reviewId}`));
+                if (running)
+                    continue;
+                const captureResult = captureSessionReview(next, rootSessionId, now, {
+                    executionState: base,
+                    ...(existing === undefined
+                        ? {}
+                        : { reviewId: existing.reviewId, triggerSessionIds: existing.triggerSessionIds }),
+                });
+                if (!captureResult.ok) {
+                    if (existing !== undefined) {
+                        next = appendSessionReviewRecord(next, {
+                            ...existing,
+                            status: 'overdue',
+                            overdueSince: existing.overdueSince ?? now,
+                            overdueCause: captureResult.reason,
+                            error: captureResult.reason,
+                            capabilityGap: captureResult.reason,
+                        });
+                        changed = true;
+                        continue;
+                    }
+                    if (dueRoots.includes(rootSessionId)) {
+                        const blockedRecord = {
+                            reviewId: `session-review:${rootSessionId}:blocked:${String(now)}`,
+                            rootSessionId,
+                            workspaceId: workspace,
+                            treeSessionIds: Object.values(next.sessions)
+                                .filter((session) => session.rootSessionId === rootSessionId)
+                                .map((session) => session.sessionId),
+                            triggerSessionIds: captureResult.triggerSessionIds,
+                            cause: 'timer',
+                            status: 'overdue',
+                            capturedAt: now,
+                            inputDigest: captureResult.inputDigest,
+                            attempts: ASSESSMENT_BOUNDS.maxAttempts,
+                            retries: 0,
+                            overdueSince: now,
+                            overdueCause: captureResult.reason,
+                            error: captureResult.reason,
+                            capabilityGap: captureResult.reason,
+                            coveredSessionIds: [],
+                            coveredObligations: [],
+                            uncoveredObligations: Object.values(next.sessions)
+                                .filter((session) => session.rootSessionId === rootSessionId)
+                                .flatMap((session) => session.obligations
+                                .filter((entry) => entry.status === 'open')
+                                .map((entry) => entry.id)),
+                            missingObligations: [],
+                            redFlagIds: [],
+                            findingIds: [],
+                            actionIds: [],
+                            remedyOutcomes: [],
+                            usage: sessionReviewUsage('timer', undefined, 0),
+                        };
+                        next = appendSessionReviewRecord(next, blockedRecord);
+                        next = claimDueSessions(next, rootSessionId, now);
+                        changed = true;
+                    }
+                    continue;
+                }
+                const capture = captureResult.capture;
+                const routeDecision = resolveAssessmentRoute(this.options.reviewers ?? {}, { childDelegation: rootSession.childDelegation }, undefined);
+                const route = routeDecision.ok ? routeDecision.route : undefined;
+                const previousAttempts = existing?.attempts ?? 0;
+                const attempts = Math.min(previousAttempts + 1, ASSESSMENT_BOUNDS.maxAttempts);
+                const cause = capture.cause;
+                const baseRecord = {
+                    reviewId: capture.reviewId,
+                    rootSessionId,
+                    workspaceId: workspace,
+                    treeSessionIds: capture.treeSessionIds,
+                    triggerSessionIds: capture.triggerSessionIds,
+                    cause,
+                    status: 'pending',
+                    capturedAt: existing?.capturedAt ?? now,
+                    inputDigest: capture.inputDigest,
+                    attempts,
+                    retries: Math.max(0, attempts - 1),
+                    ...(route === undefined
+                        ? {}
+                        : {
+                            routeKind: route.kind,
+                            ...(route.kind === 'flash_subagent'
+                                ? {
+                                    provider: route.provider,
+                                    ...(route.model === undefined ? {} : { model: route.model }),
+                                }
+                                : {}),
+                        }),
+                    coveredSessionIds: existing?.coveredSessionIds ?? [],
+                    coveredObligations: existing?.coveredObligations ?? [],
+                    uncoveredObligations: capture.obligations.map((obligation) => obligation.id),
+                    missingObligations: [],
+                    redFlagIds: capture.redFlags.map((flag) => flag.id),
+                    findingIds: existing?.findingIds ?? [],
+                    actionIds: existing?.actionIds ?? [],
+                    remedyOutcomes: existing?.remedyOutcomes ?? [],
+                    usage: existing?.usage ?? sessionReviewUsage(cause, undefined, Math.max(0, attempts - 1)),
+                    inputPreview: capture.storedPreview,
+                };
+                if (!routeDecision.ok) {
+                    next = appendSessionReviewRecord(next, {
+                        ...baseRecord,
+                        status: attempts >= ASSESSMENT_BOUNDS.maxAttempts ? 'overdue' : 'overdue',
+                        overdueSince: existing?.overdueSince ?? now,
+                        overdueCause: routeDecision.error.message,
+                        error: routeDecision.error.message,
+                        capabilityGap: routeDecision.error.message,
+                    });
+                    next = claimDueSessions(next, rootSessionId, now);
+                    changed = true;
+                    continue;
+                }
+                if (route === undefined)
+                    continue;
+                next = appendSessionReviewRecord(next, baseRecord);
+                next = claimDueSessions(next, rootSessionId, now);
+                changed = true;
+                recorded.push({
+                    capture,
+                    record: baseRecord,
+                    route: route.kind,
+                    ...(route.kind === 'flash_subagent'
+                        ? {
+                            provider: route.provider,
+                            ...(route.model === undefined ? {} : { model: route.model }),
+                            ...(route.reasoningEffort === undefined
+                                ? {}
+                                : { reasoningEffort: route.reasoningEffort }),
+                        }
+                        : {}),
+                });
+            }
+            return { review: next, changed, result: recorded };
+        });
+        if (launches === undefined)
+            return [];
+        const mechanicalDeliveries = [];
+        for (const launch of launches ?? []) {
+            const key = `${foldPath(workspace)}\u0000${launch.record.reviewId}`;
+            if (this.sessionReviewRunning.has(key))
+                continue;
+            this.sessionReviewRunning.add(key);
+            try {
+                const request = {
+                    reviewId: launch.capture.reviewId,
+                    rootSessionId: launch.capture.rootSessionId,
+                    route: launch.route,
+                    ...(launch.provider === undefined ? {} : { provider: launch.provider }),
+                    ...(launch.model === undefined ? {} : { model: launch.model }),
+                    ...(launch.reasoningEffort === undefined
+                        ? {}
+                        : { reasoningEffort: launch.reasoningEffort }),
+                    prompt: launch.capture.prompt,
+                    maxOutputTokens: ASSESSMENT_BOUNDS.maxOutputTokens,
+                    maxInputCharacters: ASSESSMENT_BOUNDS.maxInputCharacters,
+                    timeoutMs: ASSESSMENT_BOUNDS.timeoutMs,
+                    readOnly: true,
+                    reviewAuthority: false,
+                    delegation: 'none',
+                };
+                const controller = new AbortController();
+                const timer = setTimeout(() => controller.abort(), ASSESSMENT_BOUNDS.timeoutMs);
+                timer.unref?.();
+                let model;
+                try {
+                    model = await this.runSessionReviewModel(workspace, launch.capture.rootSessionId, request, controller.signal);
+                }
+                catch (error) {
+                    model = {
+                        completed: false,
+                        error: error instanceof Error ? error.message : String(error),
+                    };
+                }
+                finally {
+                    clearTimeout(timer);
+                }
+                if (!model.completed) {
+                    await this.mutateSessionReview(workspace, now, (review) => {
+                        const prior = review.reviews[launch.record.reviewId];
+                        if (prior === undefined)
+                            return { review, changed: false, result: undefined };
+                        const nextRecord = {
+                            ...prior,
+                            status: 'overdue',
+                            overdueSince: prior.overdueSince ?? now,
+                            overdueCause: model.error ?? 'the bounded semantic review did not complete',
+                            error: model.error ?? 'the bounded semantic review did not complete',
+                            capabilityGap: model.error ?? 'the bounded semantic review did not complete',
+                            usage: sessionReviewUsage(prior.cause, model.usage, prior.retries),
+                        };
+                        return {
+                            review: appendSessionReviewRecord(review, nextRecord),
+                            changed: true,
+                            result: undefined,
+                        };
+                    });
+                    continue;
+                }
+                const validated = validateSessionReviewResult(launch.capture, model.result ?? model.text, now);
+                if (!validated.ok) {
+                    await this.mutateSessionReview(workspace, now, (review) => {
+                        const prior = review.reviews[launch.record.reviewId];
+                        if (prior === undefined)
+                            return { review, changed: false, result: undefined };
+                        const nextRecord = {
+                            ...prior,
+                            status: 'invalid',
+                            error: validated.reason,
+                            overdueSince: prior.overdueSince ?? now,
+                            overdueCause: `invalid semantic review output: ${validated.reason}`,
+                            usage: sessionReviewUsage(prior.cause, model.usage, prior.retries),
+                        };
+                        return {
+                            review: appendSessionReviewRecord(review, nextRecord),
+                            changed: true,
+                            result: undefined,
+                        };
+                    });
+                    continue;
+                }
+                let deliveredActions = [];
+                const completion = await this.mutateSessionReview(workspace, now, (review, base) => {
+                    const root = review.sessions[launch.capture.rootSessionId];
+                    if (!this.sessionReviewEnabled ||
+                        this.disposed ||
+                        root === undefined ||
+                        root.status === 'stopped' ||
+                        root.status === 'completed') {
+                        const prior = review.reviews[launch.record.reviewId];
+                        const nextRecord = prior === undefined
+                            ? prior
+                            : {
+                                ...prior,
+                                status: 'stopped',
+                                error: 'session stopped or completed before validation',
+                            };
+                        return {
+                            review: nextRecord === undefined ? review : appendSessionReviewRecord(review, nextRecord),
+                            changed: nextRecord !== undefined,
+                            result: { stopped: true, actions: [], state: { ...base, sessionReviews: review } },
+                        };
+                    }
+                    const prior = review.reviews[launch.record.reviewId] ?? launch.record;
+                    const usage = sessionReviewUsage(prior.cause, model.usage, prior.retries);
+                    const nextReviewAt = this.nextSessionReviewAt(review, launch.capture.rootSessionId, now);
+                    const activeExecution = Object.values(base.executions).find((summary) => summary.rootSessionId === launch.capture.rootSessionId &&
+                        summary.state !== 'stopped' &&
+                        summary.state !== 'stopping' &&
+                        summary.state !== 'completed' &&
+                        summary.state !== 'failed' &&
+                        base.stopped[summary.executionId] === undefined);
+                    const authorization = activeExecution === undefined
+                        ? undefined
+                        : base.authorizations[activeExecution.authorizationId];
+                    const occupiedWriters = activeExecution?.lanes.filter((lane) => ['reserved', 'preparing', 'starting', 'running', 'recovering'].includes(lane.state)).length ?? 0;
+                    const schedulerEnvironment = activeExecution === undefined ? undefined : this.runtimeEnvironment(workspace, base);
+                    const readyLaneIds = [];
+                    const unavailableLaneReasons = {};
+                    if (activeExecution !== undefined && schedulerEnvironment !== undefined) {
+                        for (const lane of activeExecution.lanes) {
+                            if (!['ready', 'planned', 'capacity_wait'].includes(lane.state))
+                                continue;
+                            const eligibility = evaluateReviewLaneAction(base, activeExecution.executionId, lane.id, schedulerEnvironment);
+                            if (eligibility.eligible)
+                                readyLaneIds.push(lane.id);
+                            else
+                                unavailableLaneReasons[lane.id] = eligibility.reason ?? 'lane is unavailable';
+                        }
+                    }
+                    const ownerDecisionObligationIds = validated.value.result.obligations
+                        .filter((obligation) => obligation.requiresOwnerDecision === true)
+                        .map((obligation) => obligation.id);
+                    const proposals = validated.value.actions.map((action) => ({
+                        ...(action.id === undefined ? {} : { id: action.id }),
+                        kind: action.kind,
+                        description: action.description,
+                        owner: action.owner,
+                        ...(action.obligationId === undefined ? {} : { obligationId: action.obligationId }),
+                        ...(action.bottleneckId === undefined ? {} : { bottleneckId: action.bottleneckId }),
+                        ...(action.findingId === undefined ? {} : { findingId: action.findingId }),
+                        ...(action.laneId === undefined ? {} : { laneId: action.laneId }),
+                        ...(action.expectedEffect === undefined
+                            ? {}
+                            : { expectedEffect: action.expectedEffect }),
+                        ...(action.verificationCriterion === undefined
+                            ? {}
+                            : { verificationCriterion: action.verificationCriterion }),
+                        ...(action.kind === 'owner_clarification' ? { requiresOwnerDecision: true } : {}),
+                    }));
+                    const actionPlan = planSessionReviewActions({
+                        reviewId: launch.capture.reviewId,
+                        createdAt: now,
+                        findings: validated.value.findings,
+                        proposals,
+                        ownerDecisionObligationIds,
+                        ...(authorization === undefined || activeExecution === undefined
+                            ? {}
+                            : {
+                                authority: {
+                                    authorization,
+                                    readyLaneIds,
+                                    unavailableLaneReasons,
+                                    availableCapacity: Math.max(0, Math.min(activeExecution.writingLimit, activeExecution.maxWriteLanes) -
+                                        occupiedWriters),
+                                },
+                            }),
+                    });
+                    const treeSessionIds = new Set(launch.capture.treeSessionIds);
+                    const previousBottlenecks = Object.values(review.bottlenecks).filter((bottleneck) => bottleneck.rootSessionId === launch.capture.rootSessionId ||
+                        (bottleneck.rootSessionId === undefined &&
+                            (treeSessionIds.has(bottleneck.subject) ||
+                                bottleneck.subject === launch.capture.rootSessionId)));
+                    const modelBottlenecks = validated.value.bottlenecks;
+                    const observedCauses = new Set(modelBottlenecks.map((bottleneck) => bottleneck.cause));
+                    const bottleneckAssessment = assessSessionReviewBottlenecks({
+                        now,
+                        rootSessionId: launch.capture.rootSessionId,
+                        previous: previousBottlenecks,
+                        actions: actionPlan.actions,
+                        observations: [
+                            ...modelBottlenecks.map((bottleneck) => ({
+                                id: bottleneck.id,
+                                cause: bottleneck.cause,
+                                description: bottleneck.description,
+                                owner: bottleneck.owner,
+                                subject: bottleneck.subject,
+                                ...(bottleneck.releaseObserved === true ? { releaseObserved: true } : {}),
+                                ...(bottleneck.changedObserved === true ? { changedObserved: true } : {}),
+                                evidence: bottleneck.evidence ?? 'semantic review reported this bottleneck',
+                            })),
+                            ...previousBottlenecks
+                                .filter((bottleneck) => bottleneck.status !== 'released' && !observedCauses.has(bottleneck.cause))
+                                .map((bottleneck) => ({
+                                id: bottleneck.id,
+                                cause: bottleneck.cause,
+                                description: bottleneck.description,
+                                owner: bottleneck.owner,
+                                subject: bottleneck.subject,
+                                evidence: 'previous bottleneck remains unresolved at the next review',
+                            })),
+                        ],
+                    });
+                    const remedyOutcomes = [
+                        ...prior.remedyOutcomes.filter((outcome) => !bottleneckAssessment.outcomes.some((next) => next.bottleneckId === outcome.bottleneckId &&
+                            next.actionId === outcome.actionId)),
+                        ...bottleneckAssessment.outcomes,
+                    ].slice(-50);
+                    const actionIds = actionPlan.actions.map((action) => action.id);
+                    const coverageFact = sessionReviewCoverageFact({
+                        reviewId: launch.capture.reviewId,
+                        coveredSessionIds: validated.value.result.coveredSessionIds,
+                        coveredObligations: validated.value.coveredObligations,
+                        uncoveredObligations: validated.value.uncoveredObligations,
+                        findingIds: validated.value.findings.map((finding) => finding.id),
+                        actionIds,
+                    });
+                    const { overdueSince: _clearedOverdueSince, overdueCause: _clearedOverdueCause, error: _clearedError, capabilityGap: _clearedCapabilityGap, ...priorValidated } = prior;
+                    void _clearedOverdueSince;
+                    void _clearedOverdueCause;
+                    void _clearedError;
+                    void _clearedCapabilityGap;
+                    const record = {
+                        ...priorValidated,
+                        status: 'validated',
+                        validatedAt: now,
+                        nextReviewAt,
+                        coveredSessionIds: validated.value.result.coveredSessionIds,
+                        coveredObligations: validated.value.coveredObligations,
+                        uncoveredObligations: validated.value.uncoveredObligations,
+                        missingObligations: validated.value.missingObligations,
+                        findingIds: validated.value.findings.map((finding) => finding.id),
+                        actionIds,
+                        remedyOutcomes,
+                        usage,
+                        summary: validated.value.findings.length === 0 ? coverageFact : validated.value.result.summary,
+                    };
+                    const applied = applyValidatedSessionReview(review, launch.capture, {
+                        ...validated.value,
+                        actions: actionPlan.actions,
+                        bottlenecks: [],
+                    }, record, now);
+                    const bottlenecks = {
+                        ...applied.bottlenecks,
+                    };
+                    for (const bottleneck of bottleneckAssessment.bottlenecks) {
+                        bottlenecks[bottleneck.id] = bottleneck;
+                    }
+                    const appliedWithBottlenecks = { ...applied, bottlenecks };
+                    const openActions = actionIds
+                        .map((id) => appliedWithBottlenecks.actions[id])
+                        .filter((action) => action !== undefined);
+                    return {
+                        review: appliedWithBottlenecks,
+                        changed: true,
+                        result: {
+                            stopped: false,
+                            record,
+                            actions: openActions,
+                            state: { ...base, sessionReviews: appliedWithBottlenecks },
+                        },
+                    };
+                });
+                if (completion === undefined || completion.stopped || completion.record === undefined)
+                    continue;
+                if (completion.actions.length > 0) {
+                    deliveredActions = await this.deliverSessionReviewActions(workspace, launch.capture.rootSessionId, completion.record, completion.actions, completion.state, now);
+                    const statusById = new Map(deliveredActions.map((action) => [action.id, action]));
+                    for (const action of deliveredActions) {
+                        if (action.status === 'pending' && action.delivery === 'direct_mechanical') {
+                            mechanicalDeliveries.push({
+                                actionId: action.id,
+                                rootSessionId: launch.capture.rootSessionId,
+                            });
+                        }
+                    }
+                    await this.mutateSessionReview(workspace, now, (review) => {
+                        const actions = { ...review.actions };
+                        let changed = false;
+                        for (const action of deliveredActions) {
+                            if (actions[action.id] !== undefined &&
+                                JSON.stringify(actions[action.id]) !== JSON.stringify(action)) {
+                                actions[action.id] = action;
+                                changed = true;
+                            }
+                        }
+                        const decisions = { ...review.ownerDecisions };
+                        for (const action of deliveredActions) {
+                            if (action.delivery !== 'owner_clarification' &&
+                                action.kind !== 'owner_clarification')
+                                continue;
+                            if (decisions[action.id] !== undefined)
+                                continue;
+                            decisions[action.id] = {
+                                id: action.id,
+                                sessionId: launch.capture.rootSessionId,
+                                question: action.description,
+                                requestedAt: now,
+                                status: 'open',
+                                releaseCondition: action.verificationCriterion ??
+                                    action.expectedEffect ??
+                                    'owner answers the clarification',
+                            };
+                            changed = true;
+                        }
+                        return {
+                            review: changed ? { ...review, actions, ownerDecisions: decisions } : review,
+                            changed,
+                            result: undefined,
+                        };
+                    });
+                    void statusById;
+                }
+            }
+            finally {
+                this.sessionReviewRunning.delete(key);
+            }
+        }
+        return mechanicalDeliveries;
+    }
     async recordOwnerEvent(event) {
         if (this.disposed)
             return { status: 'ignored', reason: 'the execution service is disposed' };
+        if (this.sessionReviewConfigured && this.sessionReviewEnabled) {
+            const sourceKind = event.sourceKind;
+            const authenticated = sourceKind === 'direct_owner_event' ||
+                sourceKind === 'structured_owner_action' ||
+                sourceKind === 'authenticated_clarification';
+            if (authenticated) {
+                await this.observeSessionPrompt({
+                    workspaceId: event.workspaceId,
+                    repositoryId: event.repositoryId,
+                    sessionId: event.rootSessionId,
+                    rootSessionId: event.rootSessionId,
+                    role: 'root',
+                    ...(event.text === undefined ? {} : { ownerRequest: event.text }),
+                    requestEventId: event.eventId,
+                    ...(event.childDelegation === undefined
+                        ? {}
+                        : { childDelegation: event.childDelegation, delegationSource: sourceKind }),
+                });
+            }
+        }
         if (!this.enabled) {
             return { status: 'ignored', reason: 'continuous execution is disabled' };
         }
@@ -1435,6 +2628,323 @@ export class ContinuousExecutionManager {
                 return { status: 'ignored', reason: error.message, retryable: true };
             }
             throw error;
+        }
+    }
+    async resumeStoppedChangeLeadForExecution(workspace, sessionId, executionId, change) {
+        try {
+            return await this.mutateLocked(workspace, async (base) => {
+                const state = base;
+                const existing = state.changeLeads?.[change];
+                if (existing === undefined ||
+                    (existing.state !== 'suspended' && existing.state !== 'stopped')) {
+                    return { state: base, changed: false, result: { kind: 'none' } };
+                }
+                if (existing.rootSessionId !== sessionId) {
+                    return { state: base, changed: false, result: { kind: 'none' } };
+                }
+                const summary = state.executions[executionId];
+                const authorization = summary === undefined ? undefined : state.authorizations[summary.authorizationId];
+                if (summary === undefined ||
+                    authorization === undefined ||
+                    authorization.rootSessionId !== sessionId ||
+                    !authorization.units.includes(change)) {
+                    return { state: base, changed: false, result: { kind: 'none' } };
+                }
+                const predecessor = existing.releasedLeadSessionId ?? existing.leadSessionId;
+                const checkoutHead = await resolveCommit(existing.canonicalWorkspace, 'HEAD', defaultGit);
+                const checkoutBranch = await resolveCommit(existing.canonicalWorkspace, existing.branch, defaultGit);
+                if (checkoutHead === undefined ||
+                    checkoutBranch === undefined ||
+                    checkoutHead !== checkoutBranch) {
+                    return {
+                        state: base,
+                        changed: false,
+                        result: {
+                            kind: 'failed',
+                            code: 'WORKTREE_UNVERIFIED',
+                            reason: `the canonical Change Lead checkout for "${change}" is missing, foreign or not on branch "${existing.branch}"`,
+                        },
+                    };
+                }
+                if (this.options.runtime !== undefined) {
+                    const availability = this.runtimeAvailability();
+                    if (!availability.ok) {
+                        return {
+                            state: base,
+                            changed: false,
+                            result: {
+                                kind: 'failed',
+                                code: 'CAPABILITY_UNAVAILABLE',
+                                reason: `${availability.reason}; managed resumption was not admitted`,
+                            },
+                        };
+                    }
+                    if (predecessor !== undefined && predecessor !== '') {
+                        const observed = this.observedLeadSessionState(predecessor);
+                        if (observed === 'live') {
+                            return {
+                                state: base,
+                                changed: false,
+                                result: {
+                                    kind: 'failed',
+                                    code: 'SESSION_STILL_ACTIVE',
+                                    reason: `prior lead session "${predecessor}" is still observed live; replacement is refused`,
+                                },
+                            };
+                        }
+                        if (observed === 'unavailable') {
+                            return {
+                                state: base,
+                                changed: false,
+                                result: {
+                                    kind: 'failed',
+                                    code: 'CAPABILITY_UNAVAILABLE',
+                                    reason: 'the prior Change Lead session release cannot be observed',
+                                },
+                            };
+                        }
+                    }
+                    for (const attempt of Object.values(state.assignments)) {
+                        if (attempt.executionId !== existing.rootExecutionId || attempt.childId === undefined) {
+                            continue;
+                        }
+                        if (attempt.attemptState !== 'intent' &&
+                            attempt.attemptState !== 'submitted' &&
+                            attempt.attemptState !== 'accepted' &&
+                            attempt.attemptState !== 'confirmed') {
+                            continue;
+                        }
+                        if (this.observedLeadSessionState(attempt.childId) === 'live') {
+                            return {
+                                state: base,
+                                changed: false,
+                                result: {
+                                    kind: 'failed',
+                                    code: 'SESSION_STILL_ACTIVE',
+                                    reason: `child session "${attempt.childId}" from the stopped execution is still observed live; resumption is refused`,
+                                },
+                            };
+                        }
+                    }
+                    if (this.runtimeEnvironment(workspace, base) === undefined) {
+                        return {
+                            state: base,
+                            changed: false,
+                            result: {
+                                kind: 'failed',
+                                code: 'CAPABILITY_UNAVAILABLE',
+                                reason: 'the subagent runtime capacity cannot be observed; managed resumption was not admitted',
+                            },
+                        };
+                    }
+                }
+                const resumed = resumeStoppedChangeLead(state, {
+                    change,
+                    authorizationId: authorization.authorizationId,
+                    now: this.now(),
+                });
+                if (!resumed.ok) {
+                    return {
+                        state: base,
+                        changed: false,
+                        result: { kind: 'failed', code: resumed.code, reason: resumed.reason },
+                    };
+                }
+                let nextState = resumed.state;
+                const obligations = nextState.leadObligations;
+                if (obligations !== undefined) {
+                    const migrated = { ...obligations };
+                    let changed = false;
+                    const now = this.now();
+                    for (const [id, obligation] of Object.entries(obligations)) {
+                        if (obligation.executionId !== existing.rootExecutionId ||
+                            obligation.change !== change ||
+                            obligation.state === 'delivered') {
+                            continue;
+                        }
+                        const copy = {
+                            ...obligation,
+                            executionId,
+                            state: 'pending',
+                            generation: summary.cancellationGeneration ?? 0,
+                            updatedAt: now,
+                        };
+                        delete copy.reason;
+                        delete copy.messageId;
+                        delete copy.deliveredAt;
+                        migrated[id] = copy;
+                        changed = true;
+                    }
+                    if (changed)
+                        nextState = { ...nextState, leadObligations: migrated };
+                }
+                return {
+                    state: nextState,
+                    changed: true,
+                    result: { kind: 'resumed' },
+                };
+            });
+        }
+        catch (error) {
+            return {
+                kind: 'failed',
+                code: 'STATE_UNAVAILABLE',
+                reason: error instanceof Error ? error.message : String(error),
+            };
+        }
+    }
+    async activateChangeLeadSession(workspace, assignment, rootSessionId) {
+        const executionId = assignment.rootExecutionId;
+        const verify = (state) => {
+            const summary = state.executions[executionId];
+            const current = state.changeLeads?.[assignment.change];
+            if (summary === undefined ||
+                summary.state === 'stopped' ||
+                summary.state === 'stopping' ||
+                summary.state === 'completed' ||
+                summary.state === 'failed' ||
+                state.stopped[executionId] !== undefined) {
+                return {
+                    ok: false,
+                    reason: 'the execution is stopped or terminal and admits no Change Lead activation',
+                };
+            }
+            if (current === undefined ||
+                current.state !== 'active' ||
+                current.rootExecutionId !== executionId ||
+                current.generation !== assignment.generation ||
+                current.leadSessionId !== undefined) {
+                return { ok: false, reason: 'the Change Lead assignment changed before activation' };
+            }
+            return { ok: true, cancellationGeneration: summary.cancellationGeneration };
+        };
+        const fresh = await this.readVerified(workspace);
+        if (fresh.status !== 'ok') {
+            return {
+                ok: false,
+                reason: `the execution state is unavailable: ${fresh.status === 'unavailable' ? fresh.reason : 'not verified'}`,
+            };
+        }
+        const before = verify(fresh.state);
+        if (!before.ok)
+            return before;
+        const adapter = this.options.runtime;
+        if (adapter === undefined) {
+            return { ok: false, reason: 'the execution runtime adapter is unavailable' };
+        }
+        const availability = this.runtimeAvailability();
+        if (!availability.ok)
+            return { ok: false, reason: availability.reason };
+        let root;
+        try {
+            root = adapter.agent(rootSessionId);
+        }
+        catch {
+            root = undefined;
+        }
+        if (root === undefined) {
+            return {
+                ok: false,
+                reason: `the authorized root session "${rootSessionId}" is not active`,
+            };
+        }
+        const preLaunch = await this.readVerified(workspace);
+        if (preLaunch.status !== 'ok') {
+            return {
+                ok: false,
+                reason: 'the execution state is unavailable immediately before activation',
+            };
+        }
+        const rechecked = verify(preLaunch.state);
+        if (!rechecked.ok)
+            return rechecked;
+        if (rechecked.cancellationGeneration !== before.cancellationGeneration) {
+            return {
+                ok: false,
+                reason: 'the execution cancellation generation changed before activation',
+            };
+        }
+        const controller = new AbortController();
+        const controllers = this.activationControllers.get(executionId) ?? new Set();
+        controllers.add(controller);
+        this.activationControllers.set(executionId, controllers);
+        let childId = '';
+        let dispose;
+        const cancel = async () => {
+            if (childId !== '') {
+                try {
+                    if (typeof availability.runtime.interrupt === 'function') {
+                        availability.runtime.interrupt(childId, { kind: 'user' });
+                    }
+                }
+                catch {
+                    // The activation may already have settled.
+                }
+            }
+            try {
+                await dispose?.();
+            }
+            catch {
+                // The activation may already have settled.
+            }
+        };
+        try {
+            if (controller.signal.aborted) {
+                return { ok: false, reason: 'the execution stopped before Change Lead activation' };
+            }
+            const activation = await availability.runtime.startActivation({
+                provider: 'spawn',
+                label: `change-lead:${assignment.change}`,
+                parent: root,
+                prompt: [
+                    {
+                        type: 'text',
+                        text: `You are the accountable Change Lead for change "${assignment.change}" in canonical workspace ${assignment.canonicalWorkspace} on branch ${assignment.branch}.`,
+                    },
+                ],
+                cwd: assignment.canonicalWorkspace,
+                delivery: 'parent',
+                signal: controller.signal,
+            });
+            const activationRecord = activation;
+            if (typeof activationRecord.dispose === 'function') {
+                dispose = activationRecord.dispose.bind(activation);
+            }
+            try {
+                void Promise.resolve(activationRecord.result).catch(() => undefined);
+            }
+            catch {
+                // A non-promise result is not this adapter's observation channel.
+            }
+            childId = String(activationRecord.childId ?? '');
+            if (childId.trim() === '') {
+                await cancel();
+                return { ok: false, reason: 'the runtime returned no physical lead session identity' };
+            }
+            const after = await this.readVerified(workspace);
+            const verified = after.status === 'ok' &&
+                !controller.signal.aborted &&
+                (() => {
+                    const check = verify(after.state);
+                    return check.ok && check.cancellationGeneration === rechecked.cancellationGeneration;
+                })();
+            if (!verified) {
+                await cancel();
+                return {
+                    ok: false,
+                    reason: 'the execution stopped or the Change Lead assignment changed during activation',
+                };
+            }
+            return { ok: true, leadSessionId: childId, cancel };
+        }
+        catch (error) {
+            await cancel();
+            return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+        }
+        finally {
+            controllers.delete(controller);
+            if (controllers.size === 0)
+                this.activationControllers.delete(executionId);
         }
     }
     async begin(caller, input) {
@@ -1460,19 +2970,105 @@ export class ContinuousExecutionManager {
                 return result;
             }
             if (result.ok) {
-                const changeLeadCapability = this.changeLeadCapability();
+                let changeLeadCapability = this.changeLeadCapability();
+                const loaded = await this.readVerified(caller.workspace);
+                const authorizationRecord = loaded.status === 'ok' ? loaded.state.authorizations[result.authorizationId] : undefined;
+                const existingSummary = loaded.status === 'ok' ? loaded.state.executions[result.executionId] : undefined;
+                if (existingSummary?.changeLeadMode === 'manual' &&
+                    changeLeadCapability?.managed === true) {
+                    changeLeadCapability = {
+                        ...changeLeadCapability,
+                        managed: false,
+                        fallback: 'manual',
+                        missing: [...new Set([...changeLeadCapability.missing, 'manual_mode_frozen'])],
+                        reason: 'this execution was admitted with the manual orchestration mode; runtime capability changes do not upgrade it',
+                    };
+                }
+                if (changeLeadCapability?.managed === true &&
+                    authorizationRecord?.childDelegation ===
+                        'forbidden') {
+                    changeLeadCapability = {
+                        ...changeLeadCapability,
+                        managed: false,
+                        fallback: 'manual',
+                        missing: [...new Set([...changeLeadCapability.missing, 'child_delegation_forbidden'])],
+                        reason: 'the owner forbids child agents; managed Change Lead delegation is unavailable (child_delegation_forbidden); preserve obligations on the supported manual path',
+                    };
+                }
+                const admittedMode = changeLeadCapability?.managed === true ? 'managed' : 'manual';
+                await this.freezeChangeLeadMode(caller.workspace, result.executionId, admittedMode);
                 const changeNames = [
                     ...new Set(result.units
                         .map((unit) => unit.change)
                         .filter((change) => change !== undefined)),
                 ];
-                if (changeLeadCapability !== undefined && changeLeadCapability.managed) {
+                if (changeLeadCapability?.managed) {
                     for (const change of changeNames) {
-                        await this.assignChangeLead(caller.workspace, {
+                        const resumed = await this.resumeStoppedChangeLeadForExecution(caller.workspace, caller.sessionId, result.executionId, change);
+                        if (resumed.kind === 'failed') {
+                            return executionFailure('ASSIGNMENT_CONFLICT', resumed.reason, {
+                                executionId: result.executionId,
+                            });
+                        }
+                    }
+                    for (const change of changeNames) {
+                        const assigned = await this.assignChangeLead(caller.workspace, {
                             rootSessionId: caller.sessionId,
                             rootExecutionId: result.executionId,
                             change,
                         });
+                        if (!assigned.ok) {
+                            const existing = assigned.existingAssignment;
+                            const ownerSuffix = existing === undefined
+                                ? ''
+                                : `; existing owner is root session "${existing.rootSessionId}" (${existing.state})`;
+                            return executionFailure(existing !== undefined || assigned.code === 'ASSIGNMENT_CONFLICT'
+                                ? 'ASSIGNMENT_CONFLICT'
+                                : 'SCOPE_NOT_AUTHORIZED', `${assigned.reason}${ownerSuffix}`, {
+                                executionId: result.executionId,
+                                ...(existing === undefined
+                                    ? {}
+                                    : {
+                                        details: {
+                                            existingOwner: existing.rootSessionId,
+                                            existingAssignmentId: existing.assignmentId,
+                                            change,
+                                        },
+                                    }),
+                            });
+                        }
+                    }
+                    for (const change of changeNames) {
+                        const current = await this.getChangeLead(caller.workspace, change);
+                        if (current === undefined ||
+                            current.state !== 'active' ||
+                            current.leadSessionId !== undefined) {
+                            continue;
+                        }
+                        const activated = await this.activateChangeLeadSession(caller.workspace, current, caller.sessionId);
+                        if (!activated.ok) {
+                            return executionFailure('CAPABILITY_UNAVAILABLE', `Change Lead activation for "${change}" failed: ${activated.reason}`, { executionId: result.executionId, retryable: true });
+                        }
+                        let bound;
+                        try {
+                            bound = await this.assignChangeLead(caller.workspace, {
+                                rootSessionId: caller.sessionId,
+                                rootExecutionId: result.executionId,
+                                change,
+                                leadSessionId: activated.leadSessionId,
+                            });
+                        }
+                        catch (error) {
+                            await activated.cancel();
+                            throw error;
+                        }
+                        if (!bound.ok) {
+                            await activated.cancel();
+                            return executionFailure('CAPABILITY_UNAVAILABLE', bound.reason, {
+                                executionId: result.executionId,
+                                retryable: true,
+                            });
+                        }
                     }
                 }
                 await this.requestReconcile(caller.workspace);
@@ -1503,15 +3099,18 @@ export class ContinuousExecutionManager {
         const at = this.now();
         const stateForPortfolio = loaded.status === 'ok' ? loaded.state : EMPTY_EXECUTION_REGISTRY;
         const changeLeadCapability = this.changeLeadCapability();
+        const authorizedChanges = [
+            ...new Set(result.units
+                .map((unit) => unit.change)
+                .filter((change) => change !== undefined)),
+        ];
         const changePortfolio = projectChangePortfolio(stateForPortfolio, {
             now: at,
             workspaceId: caller.workspace,
             authorizedExecutionIds: new Set([result.executionId]),
-            authorizedChanges: [
-                ...new Set(result.units
-                    .map((unit) => unit.change)
-                    .filter((change) => change !== undefined)),
-            ],
+            authorizedChanges: this.executionManagedPortfolio(stateForPortfolio.executions[result.executionId])
+                ? authorizedChanges
+                : [],
             dependencyBlockers: changeDependencyBlockers(stateForPortfolio),
             ...(input.offset === undefined ? {} : { offset: input.offset }),
         });
@@ -1558,8 +3157,9 @@ export class ContinuousExecutionManager {
                 },
             });
             if (result.ok) {
-                if (stoppedNow)
-                    await this.applyStopEffects(caller.workspace, result.executionId);
+                if (stoppedNow) {
+                    await this.applyStopEffects(caller.workspace, result.executionId, result.releasedLeadSessionIds ?? []);
+                }
                 this.notifyScheduler(caller.workspace, 'stop', result.executionId);
             }
             return result;
@@ -1568,7 +3168,7 @@ export class ContinuousExecutionManager {
             return this.stateFailure(error);
         }
     }
-    async applyStopEffects(workspace, executionId) {
+    async applyStopEffects(workspace, executionId, releasedLeadSessionIds = []) {
         for (const controller of this.activationControllers.get(executionId) ?? []) {
             controller.abort();
         }
@@ -1580,27 +3180,66 @@ export class ContinuousExecutionManager {
         catch {
             runtime = undefined;
         }
+        const interruptedSessions = new Set();
+        const interruptLead = (leadSessionId) => {
+            if (leadSessionId === '' || interruptedSessions.has(leadSessionId))
+                return;
+            interruptedSessions.add(leadSessionId);
+            let requested = false;
+            if (runtime !== undefined && typeof runtime.interrupt === 'function') {
+                try {
+                    runtime.interrupt(leadSessionId, { kind: 'user' });
+                    requested = true;
+                }
+                catch {
+                    requested = false;
+                }
+            }
+            if (!requested) {
+                const leadAgent = adapter?.agent(leadSessionId);
+                try {
+                    leadAgent?.cancel?.({ kind: 'user' });
+                }
+                catch {
+                    // The lead activation already settled.
+                }
+            }
+        };
+        for (const leadSessionId of releasedLeadSessionIds)
+            interruptLead(leadSessionId);
         const loaded = await this.readVerified(workspace);
         if (loaded.status !== 'ok')
             return;
         const state = loaded.state;
         const rootSessionId = state.executions[executionId]?.rootSessionId;
-        const rootAgent = rootSessionId === undefined
-            ? undefined
-            : adapter?.agent(rootSessionId);
+        if (rootSessionId !== undefined) {
+            await this.closeSessionReview(workspace, rootSessionId, 'stopped', 'stop');
+        }
+        const messageRecipients = new Map();
         const queuedMessageIds = new Set(state.queuedLeadMessages?.[executionId] ?? []);
         for (const obligation of Object.values(state.leadObligations ?? {})) {
-            if (obligation.executionId === executionId && obligation.messageId !== undefined) {
-                queuedMessageIds.add(obligation.messageId);
-            }
+            if (obligation.executionId !== executionId || obligation.messageId === undefined)
+                continue;
+            queuedMessageIds.add(obligation.messageId);
+            messageRecipients.set(obligation.messageId, obligation.rootSessionId);
         }
         for (const messageId of queuedMessageIds) {
+            const recipient = messageRecipients.get(messageId) ?? rootSessionId;
+            if (recipient === undefined)
+                continue;
+            const mailbox = adapter?.agent(recipient);
             try {
-                rootAgent?.inbox?.remove?.(messageId);
+                mailbox?.inbox?.remove?.(messageId);
             }
             catch {
                 // The message was already claimed or its mailbox is gone.
             }
+        }
+        for (const assignment of Object.values(state.changeLeads ?? {})) {
+            if (assignment.rootExecutionId !== executionId || assignment.leadSessionId === undefined) {
+                continue;
+            }
+            interruptLead(assignment.leadSessionId);
         }
         for (const attempt of Object.values(state.assignments)) {
             if (attempt.executionId !== executionId)
@@ -1692,7 +3331,12 @@ export class ContinuousExecutionManager {
     }
     /** Stop every active managed execution owned by a root session. */
     async stopSession(workspace, sessionId, reason) {
-        if (!this.enabled || this.disposed)
+        if (this.disposed)
+            return;
+        if (this.sessionReviewEnabled) {
+            await this.closeSessionReview(workspace, sessionId, 'stopped', 'stop');
+        }
+        if (!this.enabled)
             return;
         const loaded = await this.readVerified(workspace);
         if (loaded.status !== 'ok')
@@ -1742,17 +3386,17 @@ export class ContinuousExecutionManager {
                         const unit = summary.units.find((entry) => entry.id === lane?.unitId);
                         const change = unit?.change;
                         const assignment = change === undefined ? undefined : base.changeLeads?.[change];
-                        const responsibleLead = assignment !== undefined &&
-                            (assignment.state === 'active' || assignment.state === 'parked')
+                        const responsibleLead = assignment !== undefined && assignment.state === 'active'
                             ? assignment.leadSessionId
                             : undefined;
                         obligations[obligationId] = {
                             obligationId,
                             executionId: summary.executionId,
-                            rootSessionId: responsibleLead ?? summary.rootSessionId,
+                            rootSessionId: assignment === undefined ? summary.rootSessionId : (responsibleLead ?? ''),
                             workspace,
                             laneId: attempt.laneId,
                             assignmentId: attempt.assignmentId,
+                            ...(change === undefined ? {} : { change }),
                             kind: 'worker_completion',
                             state: 'pending',
                             attempts: 0,
@@ -1824,14 +3468,20 @@ export class ContinuousExecutionManager {
                 }
                 recipient = resolved.recipient;
             }
-            else if (this.executionClosed(freshState, obligation.executionId) ||
-                summary?.cancellationGeneration !== obligation.generation) {
-                await this.updateLeadObligation(workspace, obligation.obligationId, {
-                    state: 'blocked',
-                    reason: 'the execution is stopped or terminal',
-                    updatedAt: now,
-                });
-                continue;
+            else {
+                if (this.executionClosed(freshState, obligation.executionId) ||
+                    summary?.cancellationGeneration !== obligation.generation) {
+                    await this.updateLeadObligation(workspace, obligation.obligationId, {
+                        state: 'blocked',
+                        reason: 'the execution is stopped or terminal',
+                        updatedAt: now,
+                    });
+                    continue;
+                }
+                const resolved = resolveWorkerReturn(freshState, obligation);
+                if (resolved.kind === 'waiting')
+                    continue;
+                recipient = resolved.recipient;
             }
             const current = freshState.leadObligations?.[obligation.obligationId];
             if (current === undefined || current.state !== 'pending')
@@ -1900,24 +3550,31 @@ export class ContinuousExecutionManager {
                         }
                         liveRecipient = resolved.recipient;
                     }
-                    else if (this.executionClosed(base, live.executionId) ||
-                        liveSummary?.cancellationGeneration !== live.generation) {
-                        return {
-                            state: {
-                                ...base,
-                                leadObligations: {
-                                    ...managerState.leadObligations,
-                                    [live.obligationId]: {
-                                        ...live,
-                                        state: 'blocked',
-                                        reason: 'the execution is stopped or terminal',
-                                        updatedAt: now,
+                    else {
+                        if (this.executionClosed(base, live.executionId) ||
+                            liveSummary?.cancellationGeneration !== live.generation) {
+                            return {
+                                state: {
+                                    ...base,
+                                    leadObligations: {
+                                        ...managerState.leadObligations,
+                                        [live.obligationId]: {
+                                            ...live,
+                                            state: 'blocked',
+                                            reason: 'the execution is stopped or terminal',
+                                            updatedAt: now,
+                                        },
                                     },
                                 },
-                            },
-                            changed: true,
-                            result: undefined,
-                        };
+                                changed: true,
+                                result: undefined,
+                            };
+                        }
+                        const resolved = resolveWorkerReturn(base, live);
+                        if (resolved.kind === 'waiting') {
+                            return { state: base, changed: false, result: undefined };
+                        }
+                        liveRecipient = resolved.recipient;
                     }
                     if (live.attempts >= live.maxAttempts) {
                         return {
@@ -1971,9 +3628,21 @@ export class ContinuousExecutionManager {
                         source: { kind: 'workflows-lead-return' },
                     };
                     try {
-                        if (typeof liveAgent.steer !== 'function')
-                            throw new Error('the lead cannot be steered');
-                        liveAgent.steer(message);
+                        const controller = this.options.goalController?.(liveRecipient);
+                        if (controller?.suppress === true) {
+                            return { state: base, changed: false, result: undefined };
+                        }
+                        if (typeof controller?.notify === 'function') {
+                            await controller.notify(liveRecipient, {
+                                kind: 'worker-event',
+                                detail: message.content[0]?.text ?? 'workflows worker event',
+                            });
+                        }
+                        else {
+                            if (typeof liveAgent.steer !== 'function')
+                                throw new Error('the lead cannot be steered');
+                            liveAgent.steer(message);
+                        }
                     }
                     catch (error) {
                         return {
@@ -2062,8 +3731,10 @@ export class ContinuousExecutionManager {
                 }, {
                     afterPersist: (state) => this.assessMilestones(workspace, state, [executionId], observedAt ?? this.now()),
                 });
-                if (result.ok)
+                if (result.ok) {
+                    await this.reconcileChangeLeadInputs(workspace);
                     this.notifyScheduler(workspace, schedulerEventKind(kind), executionId);
+                }
                 return result;
             }
             catch (error) {
@@ -2107,6 +3778,7 @@ export class ContinuousExecutionManager {
             }, {
                 afterPersist: (state) => this.assessMilestones(workspace, state, ids, observedAt ?? this.now()),
             }, 150);
+            await this.reconcileChangeLeadInputs(workspace);
             this.notifyScheduler(workspace, schedulerEventKind(kind));
         }
         catch {
@@ -2139,6 +3811,7 @@ export class ContinuousExecutionManager {
             }, {
                 afterPersist: (state) => this.assessMilestones(workspace, state, ids, observedAt ?? this.now()),
             }, 150);
+            await this.reconcileChangeLeadInputs(workspace);
             this.notifyScheduler(workspace, schedulerEventKind(kind));
         }
         catch {
@@ -2174,10 +3847,15 @@ export class ContinuousExecutionManager {
                         continue;
                     }
                     const parentRevision = parentInputRevisionFor(dependency.kind, parent.delivery);
-                    if (parentRevision === undefined || dependency.requiredRevision === undefined)
+                    const applied = dependencyAppliedRevision(dependency);
+                    if (parentRevision === undefined || applied === undefined)
                         continue;
-                    if (dependency.requiredRevision === parentRevision)
+                    if (applied === parentRevision)
                         continue;
+                    const requiredIds = inputReconciliationObligationIds(dependency.predecessor, parentRevision);
+                    if (requiredIds.every((id) => consumer.obligations.includes(id) || consumer.delivery.outstanding.includes(id))) {
+                        continue;
+                    }
                     const next = withInputReconciliationObligations(consumer, dependency.predecessor, parentRevision, now);
                     if (JSON.stringify(next) !== JSON.stringify(consumer)) {
                         leads[dependency.change] = next;
@@ -2230,7 +3908,7 @@ export class ContinuousExecutionManager {
         }
         return loaded.status === 'ok' ? loaded.state : EMPTY_EXECUTION_REGISTRY;
     }
-    async projection(workspace, now) {
+    async projection(workspace, now, sessionId) {
         const at = now ?? this.now();
         const loaded = await this.readVerified(workspace);
         if (loaded.status === 'unavailable') {
@@ -2243,7 +3921,11 @@ export class ContinuousExecutionManager {
             ...(observations === undefined ? {} : { observations }),
             availability: 'available',
         };
-        return projectExecutionStatus(source, { workspaceId: workspace, now: at });
+        return projectExecutionStatus(source, {
+            workspaceId: workspace,
+            now: at,
+            ...(sessionId === undefined ? {} : { sessionId }),
+        });
     }
     runtimeLimit(runtime) {
         if (runtime === undefined)
@@ -2304,6 +3986,7 @@ export class ContinuousExecutionManager {
             runtime: runtimeSnapshots,
             leadRoots,
             dependencyWorld: verifiedDependencyWorld(workspace, state),
+            dependencyCheckoutsAuthoritative: true,
         };
     }
     async observationsFor(workspace, state) {
@@ -2503,10 +4186,10 @@ export class ContinuousExecutionManager {
         }
     }
     async requestReconcile(workspace, _event) {
-        if (!this.enabled || this.disposed)
+        if ((!this.enabled && !this.sessionReviewEnabled) || this.disposed)
             return;
         await this.reconcileChangeLeadInputs(workspace);
-        if (this.options.runtime === undefined)
+        if (this.options.runtime === undefined && !this.sessionReviewEnabled)
             return;
         const key = await this.stateFile(workspace);
         const previous = this.reconcileQueues.get(key) ?? Promise.resolve();
@@ -2515,38 +4198,64 @@ export class ContinuousExecutionManager {
         return next;
     }
     async reconcileOnce(workspace) {
-        if (this.disposed || !this.enabled)
+        if (this.disposed || (!this.enabled && !this.sessionReviewEnabled))
             return;
         await this.reconcileChangeLeadInputs(workspace);
-        let loaded = await this.readVerified(workspace);
-        if (loaded.status !== 'ok')
+        const pendingMechanicalDeliveries = this.sessionReviewEnabled
+            ? await this.reconcileSessionReviews(workspace)
+            : [];
+        const finish = async () => {
+            if (pendingMechanicalDeliveries.length > 0) {
+                await this.confirmSessionReviewMechanicalActions(workspace, pendingMechanicalDeliveries);
+            }
+        };
+        if (!this.enabled) {
+            await finish();
             return;
+        }
+        let loaded = await this.readVerified(workspace);
+        if (loaded.status !== 'ok') {
+            await finish();
+            return;
+        }
         const active = (state) => Object.values(state.executions).some((summary) => summary.state !== 'stopped' &&
             summary.state !== 'stopping' &&
             summary.state !== 'completed' &&
             summary.state !== 'failed' &&
             state.stopped[summary.executionId] === undefined);
-        if (!active(loaded.state))
+        if (!active(loaded.state)) {
+            await finish();
             return;
+        }
         await this.runAssessmentCycle(workspace);
         await this.deliverLeadReturns(workspace);
         loaded = await this.readVerified(workspace);
-        if (loaded.status !== 'ok' || !active(loaded.state))
+        if (loaded.status !== 'ok' || !active(loaded.state)) {
+            await finish();
             return;
+        }
         const capability = this.runtimeAvailability();
-        if (!capability.ok)
+        if (!capability.ok) {
+            await finish();
             return;
+        }
         await this.prepareWorktrees(workspace, loaded.state);
         loaded = await this.readVerified(workspace);
-        if (loaded.status !== 'ok' || !active(loaded.state))
+        if (loaded.status !== 'ok' || !active(loaded.state)) {
+            await finish();
             return;
+        }
         const state = loaded.state;
         const adapter = this.options.runtime;
-        if (adapter === undefined)
+        if (adapter === undefined) {
+            await finish();
             return;
+        }
         const adapterEnvironment = this.runtimeEnvironment(workspace, state);
-        if (adapterEnvironment === undefined)
+        if (adapterEnvironment === undefined) {
+            await finish();
             return;
+        }
         const observedGenerations = new Map(Object.values(state.executions).map((summary) => [
             summary.executionId,
             summary.cancellationGeneration,
@@ -2688,6 +4397,7 @@ export class ContinuousExecutionManager {
         finally {
             scheduler.dispose();
         }
+        await finish();
     }
     async recordSessionAdmissionMilestone(workspace, _state) {
         // Admission changes are persisted by scheduler state writes; a scope change
@@ -2912,12 +4622,11 @@ export class ContinuousExecutionManager {
         }
     }
     async summaryFor(state, workspace, sessionId, goalEpoch) {
-        const workspaceKey = await this.repositoryKey(workspace);
         const candidates = [];
         for (const summary of Object.values(state.executions)) {
             if (summary.rootSessionId !== sessionId)
                 continue;
-            if (!(await this.matchesRepository(workspace, workspaceKey, summary)))
+            if (foldPath(summary.workspaceId) !== foldPath(workspace))
                 continue;
             const authorization = state.authorizations[summary.authorizationId];
             if (goalEpoch !== undefined &&
@@ -2932,13 +4641,14 @@ export class ContinuousExecutionManager {
             right.cancellationGeneration - left.cancellationGeneration)[0];
     }
     async authorizationFor(state, workspace, sessionId, goalEpoch) {
-        const workspaceKey = await this.repositoryKey(workspace);
         const candidates = [];
         for (const authorization of Object.values(state.authorizations)) {
             if (authorization.rootSessionId !== sessionId)
                 continue;
-            if (!(await this.matchesRepository(workspace, workspaceKey, authorization)))
+            if (authorization.workspaceId !== undefined &&
+                foldPath(authorization.workspaceId) !== foldPath(workspace)) {
                 continue;
+            }
             if (goalEpoch !== undefined &&
                 authorization.goalEpoch !== undefined &&
                 authorization.goalEpoch.split(':')[0] !== goalEpoch.split(':')[0]) {
@@ -3245,7 +4955,7 @@ export class ContinuousExecutionManager {
         }
         return obligations;
     }
-    changeCompletionBlocker(state, changes) {
+    changeCompletionBlocker(state, changes, boundary = 'integrate') {
         if (changes.length === 0)
             return undefined;
         const dependencies = Object.values(state.changeDependencies ?? {});
@@ -3258,36 +4968,43 @@ export class ContinuousExecutionManager {
             ]),
         ];
         const checkouts = {};
-        for (const execution of Object.values(state.executions)) {
-            for (const lane of execution.lanes) {
-                const unit = execution.units.find((entry) => entry.id === lane.unitId);
-                const change = unit?.change;
-                if (change !== undefined &&
-                    lane.baseRevision !== undefined &&
-                    lane.baseRevision !== '' &&
-                    checkouts[change] === undefined) {
-                    checkouts[change] = lane.baseRevision;
-                }
-            }
-        }
         for (const lead of Object.values(state.changeLeads ?? {})) {
-            if (checkouts[lead.change] === undefined &&
-                lead.delivery.baseRevision !== undefined &&
-                lead.delivery.baseRevision !== '') {
-                checkouts[lead.change] = lead.delivery.baseRevision;
+            try {
+                const observed = execFileSync('git', ['rev-parse', 'HEAD'], {
+                    cwd: lead.canonicalWorkspace,
+                    encoding: 'utf8',
+                    stdio: ['ignore', 'pipe', 'ignore'],
+                    windowsHide: true,
+                    timeout: 5_000,
+                }).trim();
+                if (observed !== '')
+                    checkouts[lead.change] = observed;
+            }
+            catch {
+                // An unreadable canonical checkout stays unobserved and fails closed.
             }
         }
+        const commitParents = verifiedDependencyCommitParents(state, checkouts);
         const report = evaluateChangeDependencies({
             changes: names.map((change) => ({
                 change,
                 dependencies: dependencies.filter((dependency) => dependency.change === change),
             })),
-            world: { facts: dependencyFactsForLeads(state), checkouts },
+            world: {
+                facts: dependencyFactsForLeads(state),
+                checkouts,
+                ...(Object.keys(commitParents).length === 0 ? {} : { commitParents }),
+            },
         });
         for (const change of changes) {
             const readiness = report.changes.find((entry) => entry.change === change);
-            if (readiness !== undefined && !readiness.completionReady) {
-                return `change "${change}" has unmet completion dependency: ${readiness.blockers[0]?.message ?? 'completion prerequisite unsatisfied'}`;
+            const ready = readiness === undefined
+                ? true
+                : boundary === 'implement'
+                    ? readiness.implementationReady
+                    : readiness.completionReady;
+            if (!ready) {
+                return `change "${change}" has unmet ${boundary === 'implement' ? 'implementation' : 'completion'} dependency: ${readiness?.blockers[0]?.message ?? 'dependency prerequisite unsatisfied'}`;
             }
         }
         return undefined;
@@ -3331,14 +5048,35 @@ export class ContinuousExecutionManager {
         const occupiedCapacity = computeSchedulingCapacity(state, schedulerEnvironment, {});
         const occupiedRepository = occupiedCapacity.repositories[summary.repositoryId];
         const occupiedTree = occupiedCapacity.trees[summary.rootSessionId];
+        const ownChanges = new Set(summary.units
+            .map((unit) => unit.change)
+            .filter((change) => change !== undefined));
+        const ownAssignmentIds = new Set(Object.values(state.assignments)
+            .filter((attempt) => attempt.executionId === summary.executionId)
+            .map((attempt) => attempt.assignmentId));
+        const ownReservation = (id) => {
+            if (ownAssignmentIds.has(id))
+                return true;
+            if (id === `reserve:assessment:${summary.rootSessionId}` ||
+                id === `reserve:review:${summary.rootSessionId}`) {
+                return true;
+            }
+            if (id.startsWith('change-lead:')) {
+                const assignmentId = id.slice('change-lead:'.length);
+                return [...ownChanges].some((change) => state.changeLeads?.[change]?.assignmentId === assignmentId);
+            }
+            return false;
+        };
+        const occupiedRepositoryIds = (occupiedRepository?.occupyingIds ?? []).filter(ownReservation);
+        const occupiedTreeIds = (occupiedTree?.occupyingIds ?? []).filter(ownReservation);
         const occupiedByResource = {
-            ...(occupiedRepository === undefined ? {} : { writing: occupiedRepository.occupyingIds }),
-            ...(occupiedTree === undefined ? {} : { runtime_child: occupiedTree.occupyingIds }),
+            ...(occupiedRepository === undefined ? {} : { writing: occupiedRepositoryIds }),
+            ...(occupiedTree === undefined ? {} : { runtime_child: occupiedTreeIds }),
         };
         const occupiedReservationIds = [
             ...new Set([
-                ...(occupiedRepository?.occupyingIds ?? []),
-                ...(occupiedTree?.occupyingIds ?? []),
+                ...occupiedRepositoryIds,
+                ...occupiedTreeIds,
                 ...live.filter((lane) => lane.mode === 'write').map((lane) => lane.assignmentId),
             ]),
         ].sort();
@@ -3573,6 +5311,8 @@ export class ContinuousExecutionManager {
         };
     }
     async completionRefusal(request) {
+        if (this.enabled && !this.disposed)
+            await this.reconcileChangeLeadInputs(request.workspace);
         const loaded = await this.readVerified(request.workspace);
         if (loaded.status === 'missing')
             return undefined;
@@ -3603,7 +5343,7 @@ export class ContinuousExecutionManager {
         const portfolioLeads = Object.values(state.changeLeads ?? {}).filter((assignment) => assignment.rootSessionId === request.sessionId &&
             (executionId === undefined || assignment.rootExecutionId === executionId));
         if (portfolioLeads.length > 0) {
-            const unresolved = portfolioLeads.filter((assignment) => !assignmentSatisfiesCompletionBoundary(assignment, completion));
+            const unresolved = portfolioLeads.filter((assignment) => !assignmentSatisfiesCompletionBoundary(assignment, executionCompletionBoundary(state, assignment)));
             if (unresolved.length > 0) {
                 const names = unresolved
                     .slice(0, 5)
@@ -3626,13 +5366,16 @@ export class ContinuousExecutionManager {
         const changedUnits = (summary?.units ?? [])
             .map((unit) => unit.change)
             .filter((change) => change !== undefined);
-        const missingAssignments = Object.keys(state.changeLeads ?? {}).length === 0
-            ? []
-            : [...new Set(changedUnits)].filter((change) => state.changeLeads?.[change] === undefined);
-        if (missingAssignments.length > 0) {
-            return `managed completion refused: authorized change(s) have no Change Lead assignment: ${missingAssignments.slice(0, 5).join(', ')}${missingAssignments.length > 5 ? ' …' : ''}`;
-        }
-        const completionBlocker = this.changeCompletionBlocker(state, changedUnits);
+        const managedPortfolio = this.executionManagedPortfolio(summary);
+        const missingAssignments = managedPortfolio
+            ? [...new Set(changedUnits)].filter((change) => {
+                const assignment = state.changeLeads?.[change];
+                return (assignment === undefined ||
+                    assignment.rootSessionId !== request.sessionId ||
+                    (executionId !== undefined && assignment.rootExecutionId !== executionId));
+            })
+            : [];
+        const completionBlocker = this.changeCompletionBlocker(state, changedUnits, completion);
         if (completionBlocker !== undefined) {
             return `managed completion refused: ${completionBlocker}`;
         }
@@ -3665,7 +5408,13 @@ export class ContinuousExecutionManager {
             completion,
             obligations: obligated,
         };
-        return managedCompletionRefusal(input);
+        const refusal = managedCompletionRefusal(input);
+        if (refusal !== undefined)
+            return refusal;
+        if (missingAssignments.length > 0) {
+            return `managed completion refused: authorized change(s) have no Change Lead assignment: ${missingAssignments.slice(0, 5).join(', ')}${missingAssignments.length > 5 ? ' …' : ''}`;
+        }
+        return undefined;
     }
     async resolveLaneStart(request) {
         const loaded = await this.readVerified(request.workspace);
@@ -3827,18 +5576,21 @@ export class ContinuousExecutionManager {
             blockedLaneIds: summary.lanes
                 .filter((lane) => lane.state === 'blocked')
                 .map((lane) => lane.id),
-            ...(state.changeLeads === undefined
+            ...(state.changeLeads === undefined &&
+                !summary.units.some((unit) => unit.change !== undefined)
                 ? {}
                 : {
                     changePortfolio: projectChangePortfolio(state, {
                         now: at,
                         workspaceId: workspace,
                         authorizedExecutionIds: new Set([summary.executionId]),
-                        authorizedChanges: [
-                            ...new Set(summary.units
-                                .map((unit) => unit.change)
-                                .filter((change) => change !== undefined)),
-                        ],
+                        authorizedChanges: this.executionManagedPortfolio(summary)
+                            ? [
+                                ...new Set(summary.units
+                                    .map((unit) => unit.change)
+                                    .filter((change) => change !== undefined)),
+                            ]
+                            : [],
                         dependencyBlockers: changeDependencyBlockers(state),
                     }),
                 }),
@@ -3868,14 +5620,57 @@ export class ContinuousExecutionManager {
                 reason: 'the execution service is disposed',
             };
         }
+        const workspaceKey = await this.repositoryKey(workspace);
         try {
             return await this.mutateLocked(workspace, async (base) => {
                 const state = base;
-                const owner = input.rootExecutionId === undefined
-                    ? Object.values(state.executions).find((summary) => summary.rootSessionId === input.rootSessionId &&
-                        summary.units.some((unit) => unit.change === input.change))
-                    : state.executions[input.rootExecutionId];
-                if (owner === undefined) {
+                let owner;
+                let authorization;
+                const coversChange = (summary, record) => summary.units.some((unit) => unit.change === input.change) &&
+                    record !== undefined &&
+                    record.rootSessionId === input.rootSessionId &&
+                    (record.units.includes(input.change) ||
+                        record.outcomes.some((outcome) => outcome.id === input.change));
+                const activeOwner = (summary) => summary.state !== 'stopped' &&
+                    summary.state !== 'stopping' &&
+                    summary.state !== 'completed' &&
+                    summary.state !== 'failed' &&
+                    state.stopped[summary.executionId] === undefined;
+                if (input.rootExecutionId !== undefined) {
+                    const candidate = state.executions[input.rootExecutionId];
+                    const record = candidate === undefined ? undefined : state.authorizations[candidate.authorizationId];
+                    if (candidate === undefined ||
+                        candidate.rootSessionId !== input.rootSessionId ||
+                        !activeOwner(candidate) ||
+                        !coversChange(candidate, record)) {
+                        return {
+                            state: base,
+                            changed: false,
+                            result: {
+                                ok: false,
+                                code: 'ROOT_EXECUTION_REQUIRED',
+                                reason: `execution "${input.rootExecutionId}" is not an active authorized root execution for "${input.change}" owned by session "${input.rootSessionId}"`,
+                            },
+                        };
+                    }
+                    owner = candidate;
+                    authorization = record;
+                }
+                else {
+                    for (const summary of Object.values(state.executions)) {
+                        if (summary.rootSessionId !== input.rootSessionId)
+                            continue;
+                        if (!activeOwner(summary))
+                            continue;
+                        const record = state.authorizations[summary.authorizationId];
+                        if (!coversChange(summary, record))
+                            continue;
+                        owner = summary;
+                        authorization = record;
+                        break;
+                    }
+                }
+                if (owner === undefined || authorization === undefined) {
                     return {
                         state: base,
                         changed: false,
@@ -3886,25 +5681,138 @@ export class ContinuousExecutionManager {
                         },
                     };
                 }
+                if ((input.repositoryId !== undefined &&
+                    foldPath(input.repositoryId) !== foldPath(owner.repositoryId)) ||
+                    !(await this.matchesRepository(workspace, workspaceKey, owner)) ||
+                    (authorization.workspaceId !== undefined &&
+                        foldPath(authorization.workspaceId) !== foldPath(workspace) &&
+                        foldPath(owner.repositoryId) !== foldPath(workspace) &&
+                        !(await this.matchesRepository(workspace, workspaceKey, authorization)))) {
+                    return {
+                        state: base,
+                        changed: false,
+                        result: {
+                            ok: false,
+                            code: 'FOREIGN_WORKSPACE',
+                            reason: `change "${input.change}" is not authorized in this repository`,
+                        },
+                    };
+                }
                 const existing = state.changeLeads?.[input.change];
+                const conflictingLeadSessionOwner = (leadSessionId, ignoreChange) => {
+                    if (leadSessionId === undefined)
+                        return undefined;
+                    return Object.values(state.changeLeads ?? {}).find((other) => other.change !== ignoreChange &&
+                        other.leadSessionId === leadSessionId &&
+                        (other.state === 'active' ||
+                            other.state === 'parked' ||
+                            other.state === 'suspended' ||
+                            other.state === 'delivered'));
+                };
                 const branch = input.branch ?? `change/${input.change}`;
                 if (existing !== undefined) {
-                    if ((existing.state === 'active' || existing.state === 'parked') &&
-                        existing.rootSessionId === input.rootSessionId &&
+                    const sameOwner = existing.rootSessionId === input.rootSessionId &&
+                        existing.rootExecutionId === owner.executionId;
+                    if (sameOwner &&
+                        (existing.state === 'active' || existing.state === 'parked') &&
                         existing.branch === branch &&
-                        (input.leadSessionId === undefined || existing.leadSessionId === input.leadSessionId) &&
                         (input.worktree === undefined ||
                             foldPath(input.worktree) === foldPath(existing.canonicalWorkspace))) {
-                        return {
-                            state: base,
-                            changed: false,
-                            result: {
-                                ok: true,
-                                assignment: existing,
-                                created: false,
-                                reused: true,
-                            },
-                        };
+                        if (input.leadSessionId !== undefined &&
+                            existing.state === 'active' &&
+                            existing.leadSessionId === undefined) {
+                            const conflict = conflictingLeadSessionOwner(input.leadSessionId, input.change);
+                            if (conflict !== undefined) {
+                                return {
+                                    state: base,
+                                    changed: false,
+                                    result: {
+                                        ok: false,
+                                        code: 'ASSIGNMENT_CONFLICT',
+                                        reason: `lead session "${input.leadSessionId}" already owns change "${conflict.change}"`,
+                                        existingAssignment: conflict,
+                                    },
+                                };
+                            }
+                            const released = existing.releasedLeadSessionId;
+                            const replacingPhysical = released !== undefined && input.leadSessionId !== released;
+                            if (replacingPhysical) {
+                                const observed = this.observedLeadSessionState(released);
+                                if (observed === 'live') {
+                                    return {
+                                        state: base,
+                                        changed: false,
+                                        result: {
+                                            ok: false,
+                                            code: 'ASSIGNMENT_CONFLICT',
+                                            reason: `prior lead session "${released}" is still observed live; replacement is refused`,
+                                            existingAssignment: existing,
+                                        },
+                                    };
+                                }
+                                if (observed === 'unavailable') {
+                                    return {
+                                        state: base,
+                                        changed: false,
+                                        result: {
+                                            ok: false,
+                                            code: 'CAPABILITY_UNAVAILABLE',
+                                            reason: 'the prior Change Lead session release cannot be observed',
+                                            existingAssignment: existing,
+                                        },
+                                    };
+                                }
+                            }
+                            const boundCopy = {
+                                ...existing,
+                                leadSessionId: input.leadSessionId,
+                                ...(replacingPhysical ? { generation: existing.generation + 1 } : {}),
+                                updatedAt: this.now(),
+                            };
+                            delete boundCopy.releasedLeadSessionId;
+                            const bound = boundCopy;
+                            const nextObligations = {};
+                            let obligationsChanged = false;
+                            for (const [id, obligation] of Object.entries(state.leadObligations ?? {})) {
+                                if (obligation.change === input.change &&
+                                    obligation.executionId === existing.rootExecutionId &&
+                                    obligation.state !== 'delivered' &&
+                                    obligation.rootSessionId !== input.leadSessionId) {
+                                    nextObligations[id] = {
+                                        ...obligation,
+                                        rootSessionId: input.leadSessionId,
+                                        updatedAt: this.now(),
+                                    };
+                                    obligationsChanged = true;
+                                }
+                                else {
+                                    nextObligations[id] = obligation;
+                                }
+                            }
+                            const nextState = {
+                                ...base,
+                                changeLeads: { ...(state.changeLeads ?? {}), [input.change]: bound },
+                                ...(obligationsChanged ? { leadObligations: nextObligations } : {}),
+                            };
+                            return {
+                                state: nextState,
+                                changed: true,
+                                result: { ok: true, assignment: bound, created: false, reused: false },
+                            };
+                        }
+                        if (input.leadSessionId === undefined ||
+                            existing.leadSessionId === input.leadSessionId) {
+                            return {
+                                state: base,
+                                changed: false,
+                                result: {
+                                    ok: true,
+                                    assignment: existing,
+                                    created: false,
+                                    reused: true,
+                                },
+                            };
+                        }
                     }
                     return {
                         state: base,
@@ -3912,8 +5820,21 @@ export class ContinuousExecutionManager {
                         result: {
                             ok: false,
                             code: 'ASSIGNMENT_CONFLICT',
-                            reason: `change "${input.change}" already has Change Lead assignment "${existing.assignmentId}" (${existing.state}); conflicting ownership is refused`,
+                            reason: `change "${input.change}" already has Change Lead assignment "${existing.assignmentId}" (${existing.state}, owner ${existing.rootSessionId}); conflicting ownership is refused`,
                             existingAssignment: existing,
+                        },
+                    };
+                }
+                const ownerConflict = conflictingLeadSessionOwner(input.leadSessionId, input.change);
+                if (ownerConflict !== undefined) {
+                    return {
+                        state: base,
+                        changed: false,
+                        result: {
+                            ok: false,
+                            code: 'ASSIGNMENT_CONFLICT',
+                            reason: `lead session "${input.leadSessionId}" already owns change "${ownerConflict.change}"`,
+                            existingAssignment: ownerConflict,
                         },
                     };
                 }
@@ -3934,18 +5855,6 @@ export class ContinuousExecutionManager {
                             },
                         };
                     }
-                    if (input.leadSessionId !== undefined && other.leadSessionId === input.leadSessionId) {
-                        return {
-                            state: base,
-                            changed: false,
-                            result: {
-                                ok: false,
-                                code: 'ASSIGNMENT_CONFLICT',
-                                reason: `lead session "${input.leadSessionId}" already owns change "${other.change}"`,
-                                existingAssignment: other,
-                            },
-                        };
-                    }
                     if (input.worktree !== undefined &&
                         foldPath(other.canonicalWorkspace) === foldPath(input.worktree)) {
                         return {
@@ -3956,6 +5865,25 @@ export class ContinuousExecutionManager {
                                 code: 'ASSIGNMENT_CONFLICT',
                                 reason: `canonical workspace already belongs to change "${other.change}"`,
                                 existingAssignment: other,
+                            },
+                        };
+                    }
+                }
+                if (input.writing === true) {
+                    const capacity = computeSchedulingCapacity(state, {
+                        ...(this.runtimeEnvironment(workspace, state) ?? {}),
+                        repositoryWritingLimit: this.options.config.maxWriteLanes,
+                    });
+                    const repositoryId = input.repositoryId ?? owner.repositoryId;
+                    const repository = capacity.repositories[repositoryId];
+                    if (repository === undefined || repository.available <= 0) {
+                        return {
+                            state: base,
+                            changed: false,
+                            result: {
+                                ok: false,
+                                code: 'CAPACITY_WAIT',
+                                reason: `the repository writing limit ${String(repository?.limit ?? this.options.config.maxWriteLanes)} is saturated; Change Lead "${input.change}" cannot receive a direct writing permit`,
                             },
                         };
                     }
@@ -4135,6 +6063,22 @@ export class ContinuousExecutionManager {
                     };
                 }
                 const now = input.now ?? this.now();
+                const checkoutHead = await resolveCommit(existing.canonicalWorkspace, 'HEAD', defaultGit);
+                const checkoutBranch = await resolveCommit(existing.canonicalWorkspace, existing.branch, defaultGit);
+                if (checkoutHead === undefined ||
+                    checkoutBranch === undefined ||
+                    checkoutHead !== checkoutBranch) {
+                    return {
+                        state: base,
+                        changed: false,
+                        result: {
+                            ok: false,
+                            code: 'WORKTREE_UNVERIFIED',
+                            reason: `the canonical Change Lead checkout for "${input.change}" is missing, foreign or not on branch "${existing.branch}"`,
+                            existingAssignment: existing,
+                        },
+                    };
+                }
                 if (this.options.runtime !== undefined) {
                     const capability = this.runtimeAvailability();
                     if (!capability.ok || this.runtimeEnvironment(workspace, state) === undefined) {
@@ -4148,6 +6092,36 @@ export class ContinuousExecutionManager {
                                 existingAssignment: existing,
                             },
                         };
+                    }
+                }
+                if (this.options.runtime !== undefined) {
+                    let observedRuntime;
+                    try {
+                        observedRuntime = this.options.runtime.runtime();
+                    }
+                    catch {
+                        observedRuntime = undefined;
+                    }
+                    if (observedRuntime !== undefined && subagentRuntimeObservable(observedRuntime)) {
+                        const ownerSummary = state.executions[existing.rootExecutionId];
+                        const treeId = ownerSummary?.rootSessionId ?? existing.rootSessionId;
+                        const occupants = observeSubagentRuntime(observedRuntime, treeId);
+                        if (existing.leadSessionId !== undefined &&
+                            occupants.some((occupant) => occupant.childId === existing.leadSessionId &&
+                                (occupant.phase === 'resident' ||
+                                    occupant.phase === 'pending' ||
+                                    occupant.phase === 'materializing'))) {
+                            return {
+                                state: base,
+                                changed: false,
+                                result: {
+                                    ok: false,
+                                    code: 'SESSION_STILL_ACTIVE',
+                                    reason: `lead session "${existing.leadSessionId}" is still observed live by the runtime; replacement is refused`,
+                                    existingAssignment: existing,
+                                },
+                            };
+                        }
                     }
                 }
                 const environment = {
@@ -4327,19 +6301,30 @@ export class ContinuousExecutionManager {
                         },
                     };
                 }
-                if (existing.state === 'suspended' || existing.state === 'stopped') {
+                if (existing.state !== 'active') {
                     return {
                         state: base,
                         changed: false,
                         result: {
                             ok: false,
                             code: 'INACTIVE_ASSIGNMENT',
-                            reason: `Change Lead assignment "${existing.assignmentId}" is ${existing.state}`,
+                            reason: `Change Lead assignment "${existing.assignmentId}" is ${existing.state}, not active`,
                         },
                     };
                 }
-                if (input.leadSessionId !== undefined &&
-                    existing.leadSessionId !== undefined &&
+                if (foldPath(workspace) !== foldPath(existing.canonicalWorkspace)) {
+                    return {
+                        state: base,
+                        changed: false,
+                        result: {
+                            ok: false,
+                            code: 'FOREIGN_WORKSPACE',
+                            reason: 'delegated delivery updates may only be made in the canonical Change Lead workspace',
+                        },
+                    };
+                }
+                if (input.leadSessionId === undefined ||
+                    existing.leadSessionId === undefined ||
                     existing.leadSessionId !== input.leadSessionId) {
                     return {
                         state: base,
@@ -4351,19 +6336,49 @@ export class ContinuousExecutionManager {
                         },
                     };
                 }
+                if (input.milestone === 'merged' || input.mergedRevision !== undefined) {
+                    return {
+                        state: base,
+                        changed: false,
+                        result: {
+                            ok: false,
+                            code: 'ROOT_ONLY',
+                            reason: 'merge confirmation and mergedRevision are recorded only by the verified root integration path',
+                        },
+                    };
+                }
                 const now = input.now ?? this.now();
-                const appliedDependencies = Object.values(state.changeDependencies ?? {}).filter((dependency) => dependency.change === input.change);
+                const appliedDependencies = Object.entries(state.changeDependencies ?? {}).filter(([, dependency]) => dependency.change === input.change);
                 const existingPending = [
-                    ...new Set([...existing.obligations, ...existing.delivery.outstanding]),
+                    ...new Set([
+                        ...existing.obligations,
+                        ...existing.delivery.outstanding,
+                        ...pendingInputReconciliationIds(state, input.change),
+                    ]),
                 ].filter(isInputReconciliationObligation);
-                const nextCompleted = new Set(input.completedOperations ?? existing.completedOperations);
+                const requestedCompleted = new Set(input.completedOperations ?? []);
+                const nextCompleted = new Set(requestedCompleted);
                 const remainingPending = existingPending.filter((id) => !nextCompleted.has(id));
+                const completionConfirmation = input.archivedRevision !== undefined || input.milestone === 'ready_for_merge';
+                if (completionConfirmation) {
+                    const completionBlocker = this.changeCompletionBlocker(state, [input.change]);
+                    if (completionBlocker !== undefined) {
+                        return {
+                            state: base,
+                            changed: false,
+                            result: {
+                                ok: false,
+                                code: 'DEPENDENCY_UNSATISFIED',
+                                reason: completionBlocker,
+                            },
+                        };
+                    }
+                }
                 if (remainingPending.length > 0 &&
                     (input.verificationBatchId !== undefined ||
                         input.verificationRevision !== undefined ||
                         input.verificationInputDigest !== undefined ||
-                        input.archivedRevision !== undefined ||
-                        input.milestone === 'ready_for_merge')) {
+                        completionConfirmation)) {
                     return {
                         state: base,
                         changed: false,
@@ -4374,6 +6389,7 @@ export class ContinuousExecutionManager {
                         },
                     };
                 }
+                let nextOutstanding = existing.delivery.outstanding;
                 let delivery = {
                     ...existing.delivery,
                     ...(input.milestone === undefined ? {} : { milestone: input.milestone }),
@@ -4398,15 +6414,7 @@ export class ContinuousExecutionManager {
                     ...(input.verificationInputDigest === undefined
                         ? {}
                         : { verificationInputDigest: input.verificationInputDigest }),
-                    ...(input.outstanding === undefined
-                        ? remainingPending.length > 0
-                            ? {
-                                outstanding: [
-                                    ...new Set([...existing.delivery.outstanding, ...remainingPending]),
-                                ],
-                            }
-                            : {}
-                        : { outstanding: [...new Set([...input.outstanding, ...remainingPending])] }),
+                    outstanding: nextOutstanding,
                 };
                 if (remainingPending.length > 0) {
                     const cleared = { ...delivery };
@@ -4418,13 +6426,15 @@ export class ContinuousExecutionManager {
                 // Closing re-verification obligations requires one validated passed
                 // batch whose covered obligations name every changed parent input.
                 const changedInputs = [];
-                for (const dependency of appliedDependencies) {
+                for (const [, dependency] of appliedDependencies) {
                     const parent = state.changeLeads?.[dependency.predecessor];
                     if (parent === undefined)
                         continue;
                     const currentParent = parentInputRevisionFor(dependency.kind, parent.delivery);
-                    if (currentParent === undefined || dependency.requiredRevision === currentParent)
+                    const applied = dependencyAppliedRevision(dependency);
+                    if (currentParent === undefined || applied === undefined || applied === currentParent) {
                         continue;
+                    }
                     const [reconcileId, reverifyId] = inputReconciliationObligationIds(dependency.predecessor, currentParent);
                     if (reconcileId === undefined || reverifyId === undefined)
                         continue;
@@ -4432,7 +6442,18 @@ export class ContinuousExecutionManager {
                         continue;
                     changedInputs.push({ dependency, currentParent, reconcileId, reverifyId });
                 }
-                if (changedInputs.length > 0) {
+                const verificationReplacementRequested = input.verificationBatchId !== undefined ||
+                    input.verificationRevision !== undefined ||
+                    input.verificationInputDigest !== undefined;
+                const completedReconciliationRequested = [...requestedCompleted].some((id) => isInputReconciliationObligation(id));
+                const requestedVerifyFailed = [...requestedCompleted].filter((id) => id.startsWith('verify-failed:'));
+                const replacementNeedsBatch = appliedDependencies.length > 0 &&
+                    (verificationReplacementRequested || completedReconciliationRequested);
+                let coveredByVerification;
+                const verificationBatchCandidate = input.verificationBatchId ?? existing.delivery.verificationBatchId;
+                if (changedInputs.length > 0 ||
+                    replacementNeedsBatch ||
+                    (requestedVerifyFailed.length > 0 && verificationBatchCandidate !== undefined)) {
                     const batchId = input.verificationBatchId ?? existing.delivery.verificationBatchId;
                     const batch = batchId === undefined ? undefined : state.integrationBatches?.[batchId];
                     if (batch === undefined) {
@@ -4442,7 +6463,7 @@ export class ContinuousExecutionManager {
                             result: {
                                 ok: false,
                                 code: 'RECONCILIATION_REQUIRED',
-                                reason: 'closing re-verification obligations requires a recorded integration batch result',
+                                reason: 'confirmation requires a recorded integration batch result covering the current inputs',
                             },
                         };
                     }
@@ -4470,11 +6491,12 @@ export class ContinuousExecutionManager {
                             result: {
                                 ok: false,
                                 code: 'RECONCILIATION_REQUIRED',
-                                reason: `the saved integration batch does not cover the changed inputs: ${coverage.code}: ${coverage.reason}`,
+                                reason: `the saved integration batch does not cover the current inputs: ${coverage.code}: ${coverage.reason}`,
                             },
                         };
                     }
                     const covered = new Set(coverage.coveredObligations);
+                    coveredByVerification = covered;
                     for (const changed of changedInputs) {
                         if (!covered.has(changed.reconcileId) || !covered.has(changed.reverifyId)) {
                             return {
@@ -4484,6 +6506,19 @@ export class ContinuousExecutionManager {
                                     ok: false,
                                     code: 'RECONCILIATION_REQUIRED',
                                     reason: `the saved integration batch does not cover ${changed.dependency.predecessor}@${changed.currentParent}`,
+                                },
+                            };
+                        }
+                    }
+                    for (const id of requestedCompleted) {
+                        if (isInputReconciliationObligation(id) && !covered.has(id)) {
+                            return {
+                                state: base,
+                                changed: false,
+                                result: {
+                                    ok: false,
+                                    code: 'RECONCILIATION_REQUIRED',
+                                    reason: `the saved integration batch does not cover completed obligation ${id}`,
                                 },
                             };
                         }
@@ -4506,25 +6541,49 @@ export class ContinuousExecutionManager {
                         verificationInputDigest: batch.verification.coveredInputDigest,
                     };
                 }
+                const confirmedCompleted = new Set(existing.completedOperations);
+                for (const id of requestedCompleted) {
+                    const pending = existing.obligations.includes(id) ||
+                        existing.delivery.outstanding.includes(id) ||
+                        existingPending.includes(id);
+                    if (!pending || coveredByVerification?.has(id) === true)
+                        confirmedCompleted.add(id);
+                }
+                nextOutstanding = [
+                    ...new Set([
+                        ...existing.delivery.outstanding,
+                        ...(input.outstanding ?? []),
+                        ...remainingPending,
+                    ]),
+                ].filter((id) => !confirmedCompleted.has(id));
+                delivery = { ...delivery, outstanding: nextOutstanding };
                 const nextDependencies = {
                     ...(state.changeDependencies ?? {}),
                 };
                 let dependenciesChanged = false;
-                for (const dependency of appliedDependencies) {
+                for (const [key, dependency] of appliedDependencies) {
                     const parent = state.changeLeads?.[dependency.predecessor];
                     if (parent === undefined)
                         continue;
                     const currentParent = parentInputRevisionFor(dependency.kind, parent.delivery);
-                    if (currentParent === undefined || dependency.requiredRevision === currentParent)
+                    const applied = dependencyAppliedRevision(dependency);
+                    if (currentParent === undefined || applied === undefined || applied === currentParent) {
                         continue;
+                    }
                     const [reconcileId, reverifyId] = inputReconciliationObligationIds(dependency.predecessor, currentParent);
                     if (reconcileId === undefined ||
                         reverifyId === undefined ||
-                        !nextCompleted.has(reconcileId) ||
-                        !nextCompleted.has(reverifyId)) {
+                        !confirmedCompleted.has(reconcileId) ||
+                        !confirmedCompleted.has(reverifyId)) {
                         continue;
                     }
-                    nextDependencies[dependency.id] = { ...dependency, requiredRevision: currentParent };
+                    const declaredRevision = dependency.declaredRevision ?? dependency.requiredRevision;
+                    nextDependencies[key] = {
+                        ...dependency,
+                        ...(declaredRevision === undefined ? {} : { declaredRevision }),
+                        requiredRevision: currentParent,
+                        appliedRevision: currentParent,
+                    };
                     dependenciesChanged = true;
                 }
                 if (delivery.milestone === 'ready_for_merge') {
@@ -4541,26 +6600,21 @@ export class ContinuousExecutionManager {
                         };
                     }
                     const resolvedArchived = await resolveCommit(existing.canonicalWorkspace, archivedHead, defaultGit);
-                    let reviewedHead;
-                    if (resolvedArchived !== undefined) {
-                        try {
-                            const raw = await defaultGit(['rev-list', '--parents', '-n', '1', resolvedArchived], existing.canonicalWorkspace);
-                            const parents = raw.toString('utf8').trim().split(/\s+/u).slice(1);
-                            if (parents.length === 1)
-                                reviewedHead = parents[0];
-                        }
-                        catch {
-                            reviewedHead = undefined;
-                        }
-                    }
-                    const verified = resolvedArchived === undefined || reviewedHead === undefined
+                    const baseRef = Object.values(state.integrationBatches ?? {})
+                        .filter((batch) => batch.candidates.some((candidate) => candidate.change === input.change))
+                        .sort((left, right) => right.createdAt - left.createdAt)[0]?.targetBaseRef;
+                    const verified = resolvedArchived === undefined
                         ? undefined
                         : await verifyArchivedChangeLeadCandidate({
                             workspace: existing.canonicalWorkspace,
                             change: input.change,
-                            changeLead: { assignment: existing, generation: existing.generation },
-                            reviewedHead,
+                            changeLead: {
+                                assignment: existing,
+                                generation: existing.generation,
+                                authoritative: true,
+                            },
                             archivedHead: resolvedArchived,
+                            ...(baseRef === undefined ? {} : { baseRef }),
                             runGit: defaultGit,
                         });
                     if (verified === undefined || !verified.ok) {
@@ -4570,7 +6624,7 @@ export class ContinuousExecutionManager {
                             result: {
                                 ok: false,
                                 code: 'READY_FOR_MERGE_UNVERIFIED',
-                                reason: `ready_for_merge requires a verified archived change candidate in the canonical workspace: ${verified === undefined ? 'the archived revision and its reviewed parent cannot be resolved' : `${verified.code}: ${verified.reason}`}`,
+                                reason: `ready_for_merge requires a verified archived change candidate in the canonical workspace: ${verified === undefined ? 'the archived revision cannot be resolved' : `${verified.code}: ${verified.reason}`}`,
                             },
                         };
                     }
@@ -4592,18 +6646,14 @@ export class ContinuousExecutionManager {
                         archivedPath: verified.archivedPath,
                     };
                 }
-                const nextObligations = input.obligations === undefined
-                    ? remainingPending.length > 0
-                        ? [...new Set([...existing.obligations, ...remainingPending])]
-                        : existing.obligations
-                    : [...new Set([...input.obligations, ...remainingPending])];
+                const nextObligations = [
+                    ...new Set([...existing.obligations, ...(input.obligations ?? []), ...remainingPending]),
+                ].filter((id) => !confirmedCompleted.has(id));
                 const updated = {
                     ...existing,
                     ...(input.phase === undefined ? {} : { phase: input.phase }),
-                    ...(nextObligations === existing.obligations ? {} : { obligations: nextObligations }),
-                    ...(input.completedOperations === undefined
-                        ? {}
-                        : { completedOperations: [...new Set(input.completedOperations)] }),
+                    obligations: nextObligations,
+                    completedOperations: [...confirmedCompleted],
                     delivery,
                     updatedAt: now,
                 };
@@ -4637,6 +6687,34 @@ export class ContinuousExecutionManager {
         }
     }
     /** Resolve the current active Change Lead assignment bound to one session. */
+    /** Completion-dependency refusal for a dependent synchronization, archive or confirmation. */
+    async changeCompletionRefusal(workspace, change) {
+        if (!this.enabled || this.disposed)
+            return undefined;
+        const loaded = await this.readVerified(workspace);
+        if (loaded.status === 'missing')
+            return undefined;
+        if (loaded.status === 'unavailable') {
+            return `change "${change}" completion dependencies cannot be verified: ${loaded.reason}`;
+        }
+        const blocker = this.changeCompletionBlocker(loaded.state, [change]);
+        if (blocker !== undefined)
+            return blocker;
+        const assignment = loaded.state.changeLeads?.[change];
+        if (assignment === undefined)
+            return undefined;
+        const pending = [
+            ...new Set([
+                ...assignment.obligations,
+                ...assignment.delivery.outstanding,
+                ...pendingInputReconciliationIds(loaded.state, change),
+            ]),
+        ].filter(isInputReconciliationObligation);
+        if (pending.length > 0) {
+            return `change "${change}" has pending input reconciliation obligations (${pending.join(', ')})`;
+        }
+        return undefined;
+    }
     async resolveChangeLeadBySession(workspace, sessionId) {
         if (sessionId.trim() === '')
             return undefined;
@@ -4644,6 +6722,129 @@ export class ContinuousExecutionManager {
         if (loaded.status === 'unavailable')
             return undefined;
         return Object.values(loaded.state.changeLeads ?? {}).find((assignment) => assignment.state === 'active' && assignment.leadSessionId === sessionId);
+    }
+    /**
+     * Admit a model-originated write only inside the session's current owner
+     * authorization and confirmed assignment. Opaque shell/code channels stay
+     * withheld until verified confinement exists.
+     */
+    async authorizeSessionWrite(workspace, input) {
+        if (!this.enabled || this.disposed)
+            return { ok: true };
+        const deny = (code, reason) => ({
+            ok: false,
+            code,
+            reason,
+        });
+        if (input.opaqueChannel !== undefined) {
+            return deny('CAPABILITY_UNAVAILABLE', `managed execution has no verified confinement for opaque write channel "${input.opaqueChannel}"; the channel is withheld until confinement is proven`);
+        }
+        if (input.paths.length === 0) {
+            return deny('SCOPE_NOT_AUTHORIZED', 'the write call names no canonical target path');
+        }
+        const targets = [];
+        for (const raw of input.paths) {
+            const normalized = normalizeRepoPath(raw);
+            if (!isCanonicalRepoPath(normalized)) {
+                return deny('SCOPE_NOT_AUTHORIZED', `the write target "${raw}" is not a canonical repository-relative path`);
+            }
+            targets.push(normalized);
+        }
+        const loaded = await this.readVerified(workspace);
+        if (loaded.status === 'unavailable') {
+            return deny('STATE_UNAVAILABLE', `write admission cannot verify the current execution authorization: ${loaded.reason}`);
+        }
+        const state = loaded.state;
+        const terminal = new Set(['stopped', 'completed', 'failed']);
+        const activeExecutions = Object.values(state.executions).filter((summary) => !terminal.has(summary.state) && state.stopped[summary.executionId] === undefined);
+        const fold = (value) => process.platform === 'win32' ? value.toLowerCase() : value;
+        const within = (target, scopes) => {
+            const foldedTarget = fold(target);
+            return scopes.some((scope) => {
+                let normalized = normalizeRepoPath(scope);
+                if (normalized === '*' || normalized === '**')
+                    return true;
+                if (normalized.endsWith('/**'))
+                    normalized = normalized.slice(0, -3);
+                else if (normalized.endsWith('/*'))
+                    normalized = normalized.slice(0, -2);
+                const base = fold(normalized);
+                if (base === '')
+                    return true;
+                return foldedTarget === base || foldedTarget.startsWith(`${base}/`);
+            });
+        };
+        const allowedFor = (auth, scopes) => targets.find((target) => !scopes.some((scope) => within(target, [scope]))) ??
+            targets.find((target) => !within(target, Object.values(auth.allowedPaths).flat()));
+        const rootAllowed = [];
+        let rootAuth;
+        for (const summary of activeExecutions) {
+            const auth = state.authorizations[summary.authorizationId];
+            if (auth?.rootSessionId !== input.sessionId)
+                continue;
+            rootAuth = auth;
+            rootAllowed.push(...Object.values(auth.allowedPaths).flat());
+        }
+        if (rootAuth !== undefined) {
+            const deniedTarget = targets.find((target) => !within(target, rootAllowed));
+            if (deniedTarget !== undefined) {
+                return deny('SCOPE_NOT_AUTHORIZED', `write target "${deniedTarget}" is outside the current authorized write scope for session "${input.sessionId}"`);
+            }
+            return { ok: true };
+        }
+        for (const summary of activeExecutions) {
+            const auth = state.authorizations[summary.authorizationId];
+            for (const candidate of Object.values(state.assignments)) {
+                if (candidate.executionId !== summary.executionId ||
+                    candidate.childId !== input.sessionId ||
+                    candidate.attemptState !== 'confirmed' ||
+                    candidate.endedAt !== undefined ||
+                    (candidate.generation !== summary.generation && candidate.generation !== auth?.generation)) {
+                    continue;
+                }
+                const lane = summary.lanes.find((entry) => entry.id === candidate.laneId) ??
+                    state.lanes[`${summary.executionId}\u0000${candidate.laneId}`];
+                if (lane?.mode === 'read')
+                    continue;
+                const attemptRecord = candidate;
+                const metadata = attemptRecord.metadata;
+                const extraScope = [
+                    attemptRecord.scope,
+                    isRecord(metadata) ? metadata.scope : undefined,
+                ].find((value) => Array.isArray(value) && value.every((entry) => typeof entry === 'string'));
+                const scopes = extraScope ?? lane?.paths;
+                if (auth === undefined || scopes === undefined || scopes.length === 0) {
+                    return deny('SCOPE_NOT_AUTHORIZED', `the confirmed assignment for session "${input.sessionId}" has no current write scope`);
+                }
+                const deniedTarget = allowedFor(auth, scopes);
+                if (deniedTarget !== undefined) {
+                    return deny('SCOPE_NOT_AUTHORIZED', `write target "${deniedTarget}" is outside the current authorized write scope for confirmed assignment "${candidate.assignmentId}"`);
+                }
+                return { ok: true };
+            }
+        }
+        const changeLead = Object.values(state.changeLeads ?? {}).find((assignment) => assignment.state === 'active' && assignment.leadSessionId === input.sessionId);
+        if (changeLead !== undefined) {
+            const summary = Object.values(state.executions).find((entry) => entry.executionId === changeLead.rootExecutionId);
+            const auth = summary === undefined ? undefined : state.authorizations[summary.authorizationId];
+            const scopes = auth === undefined
+                ? undefined
+                : (auth.allowedPaths[changeLead.change] ??
+                    auth.units
+                        .filter((unit) => unit === changeLead.change)
+                        .flatMap((unit) => auth.allowedPaths[unit] ?? []));
+            if (auth === undefined || scopes === undefined || scopes.length === 0) {
+                return deny('SCOPE_NOT_AUTHORIZED', `the Change Lead write for "${changeLead.change}" has no current authorized write scope`);
+            }
+            const deniedTarget = allowedFor(auth, scopes);
+            if (deniedTarget !== undefined) {
+                return deny('SCOPE_NOT_AUTHORIZED', `write target "${deniedTarget}" is outside the current authorized write scope for change "${changeLead.change}"`);
+            }
+            return { ok: true };
+        }
+        return deny('SCOPE_NOT_AUTHORIZED', activeExecutions.length > 0
+            ? `session "${input.sessionId}" has no current write authorization or confirmed assignment in the active execution`
+            : 'no accepted execution scope covers this write; registration must resolve first');
     }
     /**
      * Admit one direct Change Lead write through the shared repository writing
@@ -4787,10 +6988,11 @@ export class ContinuousExecutionManager {
                     };
                 }
                 const [change, existing] = entry;
-                if (!existing.writing ||
-                    (input.callId !== undefined &&
-                        existing.writingCallId !== undefined &&
-                        existing.writingCallId !== input.callId)) {
+                if (input.leadSessionId === undefined ||
+                    existing.leadSessionId === undefined ||
+                    existing.leadSessionId !== input.leadSessionId ||
+                    existing.writingCallId !== input.callId ||
+                    !existing.writing) {
                     return {
                         state: base,
                         changed: false,
@@ -4829,6 +7031,7 @@ export class ContinuousExecutionManager {
                 reason: 'the execution service is disposed',
             };
         }
+        await this.reconcileChangeLeadInputs(workspace);
         const loaded = await this.readVerified(workspace);
         if (loaded.status === 'unavailable') {
             return { ok: false, code: 'STATE_UNAVAILABLE', reason: loaded.reason };
@@ -4843,21 +7046,31 @@ export class ContinuousExecutionManager {
             };
         }
         const requested = input.changes === undefined ? undefined : new Set(input.changes);
-        if (requested !== undefined && input.ownerSessionId !== undefined) {
-            for (const change of requested) {
-                const owned = state.changeLeads?.[change];
-                if (owned !== undefined && owned.rootSessionId !== input.ownerSessionId) {
-                    return {
-                        ok: false,
-                        code: 'OWNERSHIP_DENIED',
-                        reason: `change "${change}" is owned by another root session`,
-                        failedChange: change,
-                    };
-                }
+        if (input.ownerSessionId === undefined || input.ownerSessionId.trim() === '') {
+            return {
+                ok: false,
+                code: 'OWNERSHIP_DENIED',
+                reason: 'the authenticated root session is required for integration queue operations',
+            };
+        }
+        {
+            const ownedChanges = requested === undefined
+                ? Object.values(state.changeLeads ?? {})
+                    .filter((assignment) => assignment.rootSessionId === input.ownerSessionId)
+                    .map((assignment) => assignment.change)
+                : [...requested].filter((change) => state.changeLeads?.[change] !== undefined);
+            const denial = rootIntegrationOwnershipDenial(state, input.ownerSessionId, ownedChanges);
+            if (denial !== undefined) {
+                return {
+                    ok: false,
+                    code: 'OWNERSHIP_DENIED',
+                    reason: denial,
+                    ...(ownedChanges[0] === undefined ? {} : { failedChange: ownedChanges[0] }),
+                };
             }
         }
         const assignments = Object.values(state.changeLeads ?? {}).filter((assignment) => (requested === undefined || requested.has(assignment.change)) &&
-            (input.ownerSessionId === undefined || assignment.rootSessionId === input.ownerSessionId) &&
+            assignment.rootSessionId === input.ownerSessionId &&
             assignment.delivery.milestone === 'prepared_for_verification');
         if (requested !== undefined) {
             for (const change of requested) {
@@ -4993,14 +7206,30 @@ export class ContinuousExecutionManager {
         if (loaded.status === 'unavailable') {
             return { ok: false, code: 'STATE_UNAVAILABLE', reason: loaded.reason };
         }
-        const batches = Object.values(loaded.state.integrationBatches ?? {})
-            .filter((batch) => input.ownerSessionId === undefined ||
-            batch.candidates.every((candidate) => loaded.state.changeLeads?.[candidate.change]?.rootSessionId === input.ownerSessionId))
+        if (input.ownerSessionId === undefined || input.ownerSessionId.trim() === '') {
+            return {
+                ok: false,
+                code: 'OWNERSHIP_DENIED',
+                reason: 'the authenticated root session is required for integration queue status',
+            };
+        }
+        const ownerSessionId = input.ownerSessionId;
+        const allBatches = Object.values(loaded.state.integrationBatches ?? {});
+        const owned = (batch) => rootIntegrationOwnershipDenial(loaded.state, ownerSessionId, batch.candidates.map((candidate) => candidate.change)) === undefined;
+        const batches = allBatches
+            .filter(owned)
             .sort((left, right) => left.createdAt - right.createdAt || left.batchId.localeCompare(right.batchId));
         if (input.batchId === undefined)
             return { ok: true, batches };
         const batch = batches.find((entry) => entry.batchId === input.batchId);
         if (batch === undefined) {
+            const existing = allBatches.find((entry) => entry.batchId === input.batchId);
+            if (existing !== undefined && input.ownerSessionId !== undefined) {
+                const denial = rootIntegrationOwnershipDenial(loaded.state, input.ownerSessionId, existing.candidates.map((candidate) => candidate.change));
+                if (denial !== undefined) {
+                    return { ok: false, code: 'OWNERSHIP_DENIED', reason: denial };
+                }
+            }
             return {
                 ok: false,
                 code: 'BATCH_NOT_FOUND',
@@ -5014,7 +7243,16 @@ export class ContinuousExecutionManager {
         if (this.disposed) {
             return { ok: false, code: 'STATE_UNAVAILABLE', reason: 'the execution service is disposed' };
         }
+        if (input.ownerSessionId === undefined || input.ownerSessionId.trim() === '') {
+            return {
+                ok: false,
+                code: 'OWNERSHIP_DENIED',
+                reason: 'the authenticated root session is required to verify an integration batch',
+            };
+        }
+        await this.reconcileChangeLeadInputs(workspace);
         const now = input.now ?? this.now();
+        const verificationKey = `${foldPath(workspace)}\u0000${input.batchId}`;
         let step;
         try {
             step = await this.mutateLocked(workspace, async (base) => {
@@ -5033,8 +7271,8 @@ export class ContinuousExecutionManager {
                         },
                     };
                 }
-                if (input.ownerSessionId !== undefined &&
-                    !batch.candidates.every((candidate) => state.changeLeads?.[candidate.change]?.rootSessionId === input.ownerSessionId)) {
+                const ownershipDenial = rootIntegrationOwnershipDenial(state, input.ownerSessionId ?? '', batch.candidates.map((candidate) => candidate.change));
+                if (ownershipDenial !== undefined) {
                     return {
                         state: base,
                         changed: false,
@@ -5042,7 +7280,7 @@ export class ContinuousExecutionManager {
                             final: {
                                 ok: false,
                                 code: 'OWNERSHIP_DENIED',
-                                reason: 'the batch belongs to another root session or an unowned assignment',
+                                reason: ownershipDenial,
                             },
                         },
                     };
@@ -5073,6 +7311,27 @@ export class ContinuousExecutionManager {
                     };
                 }
                 if (batch.status === 'verifying') {
+                    const inFlight = this.integrationVerifications.has(verificationKey);
+                    if (!inFlight && batch.gateRunId === undefined) {
+                        // Recovery: the reservation persisted but no gate launch was ever
+                        // recorded, so a replacement reservation may run the gate.
+                        const recovered = {
+                            ...batch,
+                            status: 'verifying',
+                            updatedAt: now,
+                        };
+                        return {
+                            state: {
+                                ...base,
+                                integrationBatches: {
+                                    ...(base.integrationBatches ?? {}),
+                                    [batch.batchId]: recovered,
+                                },
+                            },
+                            changed: true,
+                            result: { reserved: recovered },
+                        };
+                    }
                     return {
                         state: base,
                         changed: false,
@@ -5080,7 +7339,9 @@ export class ContinuousExecutionManager {
                             final: {
                                 ok: false,
                                 code: 'VERIFICATION_IN_PROGRESS',
-                                reason: 'the frozen batch already has a verification request in flight',
+                                reason: inFlight
+                                    ? 'the frozen batch already has a verification request in flight'
+                                    : 'a prior verification launch outcome is uncertain; reconfirm its result before retrying',
                                 batch,
                                 ranGate: false,
                             },
@@ -5112,17 +7373,22 @@ export class ContinuousExecutionManager {
                     ...batch,
                     status: 'verifying',
                     updatedAt: now,
+                    gateRunId: undefined,
+                    gateStartedAt: undefined,
                 };
+                const copy = { ...reserved };
+                delete copy.gateRunId;
+                delete copy.gateStartedAt;
                 return {
                     state: {
                         ...base,
                         integrationBatches: {
                             ...(base.integrationBatches ?? {}),
-                            [reserved.batchId]: reserved,
+                            [reserved.batchId]: copy,
                         },
                     },
                     changed: true,
-                    result: { reserved },
+                    result: { reserved: reserved },
                 };
             });
         }
@@ -5134,78 +7400,115 @@ export class ContinuousExecutionManager {
         }
         if ('final' in step)
             return step.final;
-        const batch = step.reserved;
-        const result = await runIntegrationBatchGate({
-            batch,
-            ...(input.live === undefined ? {} : { live: input.live }),
-            runGate: input.runGate ?? ((request) => runFrozenIntegrationGate(workspace, request)),
-            now,
-            reserved: true,
-        });
+        this.integrationVerifications.add(verificationKey);
+        let batch = step.reserved;
         try {
-            await this.mutateLocked(workspace, async (base) => {
-                const state = base;
-                const existing = state.integrationBatches?.[batch.batchId];
-                if (existing === undefined || existing.status !== 'verifying') {
-                    return { state: base, changed: false, result: undefined };
-                }
-                if (!result.ranGate && result.batch === batch) {
+            const launchId = randomUUID();
+            const launchTime = this.now();
+            try {
+                await this.mutateLocked(workspace, async (base) => {
+                    const state = base;
+                    const existing = state.integrationBatches?.[batch.batchId];
+                    if (existing === undefined || existing.status !== 'verifying') {
+                        return { state: base, changed: false, result: undefined };
+                    }
                     return {
                         state: {
                             ...base,
                             integrationBatches: {
                                 ...(state.integrationBatches ?? {}),
-                                [batch.batchId]: { ...batch, status: 'frozen', updatedAt: batch.updatedAt },
+                                [batch.batchId]: {
+                                    ...existing,
+                                    gateRunId: launchId,
+                                    gateStartedAt: launchTime,
+                                    updatedAt: launchTime,
+                                },
                             },
                         },
                         changed: true,
                         result: undefined,
                     };
-                }
-                const leads = { ...(state.changeLeads ?? {}) };
-                const leadReturns = { ...(state.leadObligations ?? {}) };
-                let leadsChanged = false;
-                let leadReturnsChanged = false;
-                if (!result.ok && result.ranGate) {
-                    for (const recipient of batchFailureRecipients(result.batch)) {
-                        const current = leads[recipient.change];
-                        if (current === undefined ||
-                            current.state === 'delivered' ||
-                            current.state === 'replaced') {
-                            continue;
-                        }
-                        const obligation = `verify-failed:${result.batch.batchId}:${recipient.change}:${result.batch.frozenRevision}:${result.batch.targetBaseHead}`;
-                        leads[recipient.change] = withLeadObligation(current, obligation, now);
-                        const leadKey = `integration:${obligation}`;
-                        if (leadReturns[leadKey] === undefined) {
-                            leadReturns[leadKey] = leadReturnObligationFor(state, current, workspace, 'verification_failure', leadKey, recipient.change, `${result.reason} (batch ${result.batch.batchId}, revision ${result.batch.frozenRevision}, base ${result.batch.targetBaseHead})`, now);
-                            leadReturnsChanged = true;
-                        }
-                        leadsChanged = true;
-                    }
-                }
-                return {
-                    state: {
-                        ...base,
-                        integrationBatches: {
-                            ...(state.integrationBatches ?? {}),
-                            [result.batch.batchId]: result.batch,
-                        },
-                        ...(leadsChanged ? { changeLeads: leads } : {}),
-                        ...(leadReturnsChanged ? { leadObligations: leadReturns } : {}),
-                    },
-                    changed: true,
-                    result: undefined,
-                };
-            });
-        }
-        catch (error) {
-            if (error instanceof ManagerStateError) {
-                return { ok: false, code: 'STATE_UNAVAILABLE', reason: error.message };
+                });
             }
-            throw error;
+            catch {
+                // The launch marker stays best-effort; an unrecorded launch stays reserved.
+            }
+            batch = { ...batch, gateRunId: launchId, gateStartedAt: launchTime };
+            const result = await runIntegrationBatchGate({
+                batch,
+                ...(input.live === undefined ? {} : { live: input.live }),
+                runGate: input.runGate ?? ((request) => runFrozenIntegrationGate(workspace, request)),
+                now,
+                reserved: true,
+            });
+            try {
+                await this.mutateLocked(workspace, async (base) => {
+                    const state = base;
+                    const existing = state.integrationBatches?.[batch.batchId];
+                    if (existing === undefined || existing.status !== 'verifying') {
+                        return { state: base, changed: false, result: undefined };
+                    }
+                    if (!result.ranGate && result.batch === batch) {
+                        return {
+                            state: {
+                                ...base,
+                                integrationBatches: {
+                                    ...(state.integrationBatches ?? {}),
+                                    [batch.batchId]: { ...batch, status: 'frozen', updatedAt: batch.updatedAt },
+                                },
+                            },
+                            changed: true,
+                            result: undefined,
+                        };
+                    }
+                    const leads = { ...(state.changeLeads ?? {}) };
+                    const leadReturns = { ...(state.leadObligations ?? {}) };
+                    let leadsChanged = false;
+                    let leadReturnsChanged = false;
+                    if (!result.ok && result.ranGate) {
+                        for (const recipient of batchFailureRecipients(result.batch)) {
+                            const current = leads[recipient.change];
+                            if (current === undefined ||
+                                current.state === 'delivered' ||
+                                current.state === 'replaced') {
+                                continue;
+                            }
+                            const obligation = `verify-failed:${result.batch.batchId}:${recipient.change}:${result.batch.frozenRevision}:${result.batch.targetBaseHead}`;
+                            leads[recipient.change] = withLeadObligation(current, obligation, now);
+                            const leadKey = `integration:${obligation}`;
+                            if (leadReturns[leadKey] === undefined) {
+                                leadReturns[leadKey] = leadReturnObligationFor(state, current, workspace, 'verification_failure', leadKey, recipient.change, `${result.reason} (batch ${result.batch.batchId}, revision ${result.batch.frozenRevision}, base ${result.batch.targetBaseHead})`, now);
+                                leadReturnsChanged = true;
+                            }
+                            leadsChanged = true;
+                        }
+                    }
+                    return {
+                        state: {
+                            ...base,
+                            integrationBatches: {
+                                ...(state.integrationBatches ?? {}),
+                                [result.batch.batchId]: result.batch,
+                            },
+                            ...(leadsChanged ? { changeLeads: leads } : {}),
+                            ...(leadReturnsChanged ? { leadObligations: leadReturns } : {}),
+                        },
+                        changed: true,
+                        result: undefined,
+                    };
+                });
+            }
+            catch (error) {
+                if (error instanceof ManagerStateError) {
+                    return { ok: false, code: 'STATE_UNAVAILABLE', reason: error.message };
+                }
+                throw error;
+            }
+            return result;
         }
-        return result;
+        finally {
+            this.integrationVerifications.delete(verificationKey);
+        }
     }
     /**
      * Root integration of one queued archived Change Lead candidate. The
@@ -5224,6 +7527,7 @@ export class ContinuousExecutionManager {
         if (this.disposed) {
             return fail('CAPABILITY_UNAVAILABLE', 'the execution service is disposed');
         }
+        await this.reconcileChangeLeadInputs(workspace);
         const loaded = await this.readVerified(workspace);
         if (loaded.status === 'unavailable') {
             return fail('STATE_UNAVAILABLE', loaded.reason);
@@ -5235,20 +7539,17 @@ export class ContinuousExecutionManager {
                 failedChange: input.change,
             });
         }
-        if (input.ownerSessionId !== undefined) {
-            if (assignment.rootSessionId !== input.ownerSessionId) {
-                return fail('OWNERSHIP_DENIED', 'the change belongs to another root session', {
-                    failedChange: input.change,
-                });
+        if (input.ownerSessionId === undefined || input.ownerSessionId.trim() === '') {
+            return fail('OWNERSHIP_DENIED', 'the authenticated root session is required for integration merge operations', { failedChange: input.change });
+        }
+        {
+            const denial = rootIntegrationOwnershipDenial(state, input.ownerSessionId, [input.change]);
+            if (denial !== undefined) {
+                return fail('OWNERSHIP_DENIED', denial, { failedChange: input.change });
             }
-            const ownerExecution = state.executions[assignment.rootExecutionId];
-            const ownerAuthorization = ownerExecution === undefined
-                ? undefined
-                : state.authorizations[ownerExecution.authorizationId];
-            if (ownerAuthorization === undefined ||
-                ownerAuthorization.rootSessionId !== input.ownerSessionId) {
-                return fail('OWNERSHIP_DENIED', 'the owning root execution or authorization is not active for this session', { failedChange: input.change });
-            }
+        }
+        if (executionCompletionBoundary(state, assignment) !== 'integrate') {
+            return fail('BOUNDARY_DENIED', `change "${input.change}" is owned by an execution authorized only for "${executionCompletionBoundary(state, assignment)}"; integration merge requires the integrate boundary`, { failedChange: input.change });
         }
         if (assignment.state === 'suspended' || assignment.state === 'stopped') {
             return fail('INACTIVE_ASSIGNMENT', `Change Lead assignment is ${assignment.state}`, {
@@ -5269,6 +7570,49 @@ export class ContinuousExecutionManager {
                 ? `no passed verification batch covers change "${input.change}"`
                 : `integration batch "${input.batchId}" is not recorded`, { failedChange: input.change });
         }
+        const targetWorkspace = input.targetWorkspace ?? workspace;
+        const persistFailure = async (code, reason, batchId) => {
+            const now = input.now ?? this.now();
+            const currentBranchHead = await resolveCommit(assignment.canonicalWorkspace, assignment.branch, defaultGit);
+            const currentBaseHead = await resolveCommit(targetWorkspace, input.base, defaultGit);
+            const confirmedConflict = code === 'MERGE_CONFLICT';
+            const kind = confirmedConflict ? 'merge_conflict' : 'authorization_blocked';
+            const prefix = confirmedConflict ? 'resolve-conflict' : 'integration-blocked';
+            const obligationId = `${prefix}:${batchId ?? 'unbatched'}:${code}:${currentBranchHead ?? 'unknown'}:${currentBaseHead ?? 'unknown'}`;
+            const returnReason = `${code}: ${reason} (candidate ${currentBranchHead ?? 'unknown'}, base ${currentBaseHead ?? 'unknown'}, batch ${batchId ?? 'unknown'})`;
+            try {
+                await this.mutateLocked(workspace, async (base) => {
+                    const baseState = base;
+                    const current = baseState.changeLeads?.[input.change];
+                    if (current === undefined ||
+                        current.state === 'delivered' ||
+                        current.state === 'replaced') {
+                        return { state: base, changed: false, result: undefined };
+                    }
+                    const leadReturns = { ...(baseState.leadObligations ?? {}) };
+                    const leadKey = `integration:${obligationId}`;
+                    if (leadReturns[leadKey] === undefined) {
+                        leadReturns[leadKey] = leadReturnObligationFor(baseState, current, workspace, kind, leadKey, input.change, returnReason, now);
+                    }
+                    return {
+                        state: {
+                            ...base,
+                            changeLeads: {
+                                ...(baseState.changeLeads ?? {}),
+                                [input.change]: withLeadObligation(current, obligationId, now),
+                            },
+                            leadObligations: leadReturns,
+                        },
+                        changed: true,
+                        result: undefined,
+                    };
+                });
+            }
+            catch {
+                // The returned failure still reaches the lead; the obligation record
+                // is best-effort only when the state itself is unavailable.
+            }
+        };
         const allDependencies = Object.values(state.changeDependencies ?? {});
         const dependencyChanges = [
             ...new Set([
@@ -5294,7 +7638,7 @@ export class ContinuousExecutionManager {
                 if (parent === undefined)
                     continue;
                 const actual = parentInputRevisionFor(dependency.kind, parent.delivery);
-                const pinned = dependency.requiredRevision ?? actual;
+                const pinned = dependencyAppliedRevision(dependency) ?? actual;
                 if (pinned === undefined)
                     continue;
                 if (actual !== undefined && actual !== pinned) {
@@ -5325,25 +7669,38 @@ export class ContinuousExecutionManager {
             dependenciesSatisfied = readiness?.completionReady ?? false;
             dependencyReason = readiness?.blockers[0]?.message;
         }
-        const targetWorkspace = input.targetWorkspace ?? workspace;
-        let verifiedBaseTransition = input.verifiedBaseTransition;
-        const verificationInputs = candidate?.verificationInputs;
+        const verificationInputs = dependencyVerificationInputs(state, input.change);
         if (!dependenciesSatisfied) {
-            return fail('DEPENDENCY_UNSATISFIED', dependencyReason ??
+            const failure = fail('DEPENDENCY_UNSATISFIED', dependencyReason ??
                 `change "${input.change}" has an unmet change dependency under current facts; the candidate is held without updating the target`, { failedChange: input.change, batchId: batch.batchId });
+            await persistFailure(failure.code, failure.reason, batch.batchId);
+            return failure;
         }
-        if (verifiedBaseTransition === undefined && batch.status === 'passed') {
+        let verifiedBaseTransition;
+        if (typeof input.verifiedBaseTransition === 'object' &&
+            (input.verifiedBaseTransition.from !== batch.targetBaseHead ||
+                (await resolveCommit(targetWorkspace, input.base, defaultGit)) !==
+                    input.verifiedBaseTransition.to)) {
+            const failure = fail('BASE_MOVED', 'the verified base transition does not bind the current target base revision; renewed coverage is required', { failedChange: input.change, batchId: batch.batchId });
+            await persistFailure(failure.code, failure.reason, batch.batchId);
+            return failure;
+        }
+        if (batch.status === 'passed') {
             const currentBase = await resolveCommit(targetWorkspace, input.base, defaultGit);
             if (currentBase === undefined) {
-                return fail('BASE_MOVED', `the target base "${input.base}" cannot be resolved`, {
+                const failure = fail('BASE_MOVED', `the target base "${input.base}" cannot be resolved`, {
                     failedChange: input.change,
                     batchId: batch.batchId,
                 });
+                await persistFailure(failure.code, failure.reason, batch.batchId);
+                return failure;
             }
             if (currentBase !== batch.targetBaseHead) {
                 const cleanBase = await isAncestor(targetWorkspace, batch.targetBaseHead, currentBase, defaultGit);
                 if (cleanBase !== true) {
-                    return fail('BASE_MOVED', 'the target base moved without a clean descendant transition from the tested base; renewed coverage is required', { failedChange: input.change, batchId: batch.batchId });
+                    const failure = fail('BASE_MOVED', 'the target base moved without a clean descendant transition from the tested base; renewed coverage is required', { failedChange: input.change, batchId: batch.batchId });
+                    await persistFailure(failure.code, failure.reason, batch.batchId);
+                    return failure;
                 }
                 const baseTransition = await verifyBaseTransitionForBatch({
                     targetWorkspace,
@@ -5352,7 +7709,9 @@ export class ContinuousExecutionManager {
                     inputChange: input.change,
                 });
                 if (!baseTransition.ok) {
-                    return fail('INPUTS_CHANGED', `the target base moved through an unverified transition: ${baseTransition.reason}; renewed coverage is required`, { failedChange: input.change, batchId: batch.batchId });
+                    const failure = fail('INPUTS_CHANGED', `the target base moved through an unverified transition: ${baseTransition.reason}; renewed coverage is required`, { failedChange: input.change, batchId: batch.batchId });
+                    await persistFailure(failure.code, failure.reason, batch.batchId);
+                    return failure;
                 }
                 verifiedBaseTransition = { from: batch.targetBaseHead, to: currentBase };
             }
@@ -5393,48 +7752,8 @@ export class ContinuousExecutionManager {
             ...(input.signal === undefined ? {} : { signal: input.signal }),
         });
         if (!result.ok) {
-            if (result.returnedToLead) {
-                const now = input.now ?? this.now();
-                const currentBranchHead = await resolveCommit(assignment.canonicalWorkspace, assignment.branch, defaultGit);
-                const currentBaseHead = await resolveCommit(targetWorkspace, input.base, defaultGit);
-                const confirmedConflict = result.code === 'MERGE_CONFLICT';
-                const kind = confirmedConflict ? 'merge_conflict' : 'authorization_blocked';
-                const prefix = confirmedConflict ? 'resolve-conflict' : 'integration-blocked';
-                const obligationId = `${prefix}:${batch.batchId}:${result.code}:${currentBranchHead ?? 'unknown'}:${currentBaseHead ?? 'unknown'}`;
-                const returnReason = `${result.code}: ${result.reason} (candidate ${currentBranchHead ?? 'unknown'}, base ${currentBaseHead ?? 'unknown'}, batch ${batch.batchId})`;
-                try {
-                    await this.mutateLocked(workspace, async (base) => {
-                        const baseState = base;
-                        const current = baseState.changeLeads?.[input.change];
-                        if (current === undefined ||
-                            current.state === 'delivered' ||
-                            current.state === 'replaced') {
-                            return { state: base, changed: false, result: undefined };
-                        }
-                        const leadReturns = { ...(baseState.leadObligations ?? {}) };
-                        const leadKey = `integration:${obligationId}`;
-                        if (leadReturns[leadKey] === undefined) {
-                            leadReturns[leadKey] = leadReturnObligationFor(baseState, current, workspace, kind, leadKey, input.change, returnReason, now);
-                        }
-                        return {
-                            state: {
-                                ...base,
-                                changeLeads: {
-                                    ...(baseState.changeLeads ?? {}),
-                                    [input.change]: withLeadObligation(current, obligationId, now),
-                                },
-                                leadObligations: leadReturns,
-                            },
-                            changed: true,
-                            result: undefined,
-                        };
-                    });
-                }
-                catch {
-                    // The returned failure still reaches the lead; the obligation record
-                    // is best-effort only when the state itself is unavailable.
-                }
-            }
+            if (result.returnedToLead)
+                await persistFailure(result.code, result.reason, batch.batchId);
             return result;
         }
         const now = input.now ?? this.now();

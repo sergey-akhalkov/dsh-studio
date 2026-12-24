@@ -53,7 +53,17 @@ export function releaseMonitorDecision(
       reason: `the release is blocked${state.lastError === undefined ? '' : `: ${state.lastError}`}`,
     }
   }
-  const since = Date.parse(state.timestamps.phaseChangedAt || state.timestamps.updatedAt)
+  const publicationPhases: ReadonlySet<ReleasePhase> = new Set<ReleasePhase>([
+    'push_pending',
+    'ci_pending',
+    'published',
+    'closing_issues',
+  ])
+  const since = Date.parse(
+    publicationPhases.has(state.phase) && state.timestamps.pushedAt !== undefined
+      ? state.timestamps.pushedAt
+      : state.timestamps.phaseChangedAt || state.timestamps.updatedAt,
+  )
   const elapsed = Number.isNaN(since) ? 0 : now - since
   if (elapsed >= RELEASE_PENDING_THRESHOLD_MS) {
     return {

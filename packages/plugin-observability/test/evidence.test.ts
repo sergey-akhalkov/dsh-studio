@@ -846,18 +846,118 @@ describe('presence-aware project usage source', () => {
     if (!current.ok || !previous.ok || !whole.ok) return
     expect(current.evidence.usage.attributed.inputTokens).toBe(300)
     expect(previous.evidence.usage.attributed.inputTokens).toBe(2000)
-    // The completion after cutoff is open in the earlier observation, never completed.
-    const lateEpisode = current.evidence.episodes.find(
-      (episode) => episode.sessionId === 'boundaries',
-    )
-    expect(lateEpisode?.outcome).not.toBe('completed')
-    expect(lateEpisode?.finalOutcome).toBe('completed')
-    expect(lateEpisode?.verifiedResult).toBe(false)
-    expect(lateEpisode?.durationMs).toBe(to - from)
+    // Episodes that started before the window stay outside the start-time cohort,
+    // while their in-window consumption still belongs to event-time window totals.
+    expect(current.evidence.episodes).toEqual([])
+    expect(current.evidence.outcomes).toMatchObject({
+      total: 0,
+      outsideWindow: 2,
+      verifiedResult: 0,
+    })
+    expect(current.evidence.cohort?.usage.inputTokens).toBe(0)
+    expect(current.evidence.cohort?.routes).toEqual([])
+    // The completion after cutoff stays open in the earlier observation, never completed.
+    const crossed = previous.evidence.episodes.find((episode) => episode.sessionId === 'boundaries')
+    expect(crossed?.outcome).not.toBe('completed')
+    expect(crossed?.finalOutcome).toBe('completed')
+    expect(crossed?.verifiedResult).toBe(false)
+    expect(whole.evidence.outcomes).toMatchObject({
+      total: 2,
+      completed: 1,
+      open: 1,
+      outsideWindow: 0,
+    })
     expect(
       current.evidence.usage.attributed.inputTokens +
         previous.evidence.usage.attributed.inputTokens,
     ).toBe(whole.evidence.usage.attributed.inputTokens)
+  })
+
+  it('keeps start-time cohort outcomes, distributions, and cohort spend complete before the detail cap', async () => {
+    const base = INSTANT - 4 * HOUR
+    const eligible = Array.from({ length: EVIDENCE_EPISODE_LIMIT + 1 }, (_unused, index) => {
+      const at = base - index * 1000
+      return session(`cohort-${String(index)}`, [
+        human(at),
+        ...step(1, at),
+        richMessage(at + 10_000, 100),
+        closer('completed', at + 20_000),
+      ])
+    })
+    const crossing = session('crossing-before-start', [
+      human(CURRENT.from - 4000),
+      ...step(1, CURRENT.from - 4000, 2 * MINUTE),
+      richMessage(CURRENT.from + 2000, 4000),
+      closer('completed', CURRENT.from + 30_000),
+    ])
+    const result = await collectProjectUsageEvidence({
+      query: new FixtureQuery([...eligible, crossing]),
+      root: PROJECT,
+      from: CURRENT.from,
+      to: CURRENT.to,
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const evidence = result.evidence
+    expect(evidence.episodes).toHaveLength(EVIDENCE_EPISODE_LIMIT)
+    expect(evidence.omittedEpisodes).toBe(1)
+    expect(evidence.outcomes).toMatchObject({
+      total: EVIDENCE_EPISODE_LIMIT + 1,
+      completed: EVIDENCE_EPISODE_LIMIT + 1,
+      outsideWindow: 1,
+    })
+    expect(evidence.outcomes?.tokensPerEpisode.n).toBe(EVIDENCE_EPISODE_LIMIT + 1)
+    expect(evidence.cohort?.usage.inputTokens).toBe((EVIDENCE_EPISODE_LIMIT + 1) * 100)
+    expect(evidence.cohort?.routes.reduce((sum, route) => sum + route.usage.inputTokens, 0)).toBe(
+      (EVIDENCE_EPISODE_LIMIT + 1) * 100,
+    )
+    expect(evidence.usage.attributed.inputTokens).toBe((EVIDENCE_EPISODE_LIMIT + 1) * 100 + 4000)
+    expect(evidence.routes.reduce((sum, route) => sum + route.usage.inputTokens, 0)).toBe(
+      (EVIDENCE_EPISODE_LIMIT + 1) * 100 + 4000,
+    )
+  })
+
+  it('computes cohort component coverage over start-time eligible messages separately from window coverage', async () => {
+    const base = INSTANT - 4 * HOUR
+    const eligible = [0, 1, 2].map((index) => {
+      const at = base + index * 1000
+      return session(`cohort-complete-${String(index)}`, [
+        human(at),
+        ...step(1, at),
+        richMessage(at + 10_000, 1000),
+        closer('completed', at + 20_000),
+      ])
+    })
+    const crossing = session('crossing-incomplete', [
+      human(CURRENT.from - 4000),
+      ...step(1, CURRENT.from - 4000, 2 * MINUTE),
+      richEvent(
+        'assistant/message',
+        {
+          turn: 1,
+          step: 1,
+          usage: { inputTokens: 4000, cacheReadTokens: 0, outputTokens: 0 },
+          message: {
+            role: 'assistant',
+            source: { provider: 'synthetic-provider', model: 'model-a' },
+          },
+        },
+        CURRENT.from + 2000,
+      ),
+      closer('completed', CURRENT.from + 30_000),
+    ])
+    const result = await collectProjectUsageEvidence({
+      query: new FixtureQuery([...eligible, crossing]),
+      root: PROJECT,
+      from: CURRENT.from,
+      to: CURRENT.to,
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.evidence.coverage.componentCoverage).toBeCloseTo(0.75)
+    expect(result.evidence.cohort?.componentCoverage).toBe(1)
+    expect(result.evidence.usage.attributed.inputTokens).toBe(7000)
+    expect(result.evidence.cohort?.usage.inputTokens).toBe(3000)
   })
 
   it('refuses unrelated or unresolved roots without event reads, narrows with exclusions, and isolates research from workload', async () => {

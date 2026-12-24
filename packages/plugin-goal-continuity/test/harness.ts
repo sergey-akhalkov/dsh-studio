@@ -351,6 +351,8 @@ export interface HarnessOptions {
   }
   /** Preset ids the fake agent-preset roster exposes. */
   readonly presets?: readonly string[]
+  /** Provide an active Goal Controller service before mounting the plugin. */
+  readonly goalController?: boolean
 }
 
 export async function flush(): Promise<void> {
@@ -472,6 +474,12 @@ export function createHarness(options: HarnessOptions = {}): Harness {
       }),
     } as never)
   } else if (options.subagents === true) ctx.provide('subagents', {} as never)
+  if (options.goalController === true) {
+    ctx.provide('goalController', {
+      status: () => ({ state: 'absent', phase: 'absent' }),
+      notify: async () => undefined,
+    } as never)
+  }
   const mountedAt = Date.now()
   if (options.events !== undefined) events.push(...options.events)
   apply(ctx, options.config)

@@ -48,15 +48,50 @@ export interface ScorecardInput {
         readonly verifiedShare?: number;
         readonly tokensP50?: number;
         readonly activeMinutesP50?: number;
+        readonly activeMinutesP90?: number;
         readonly stepsPerHumanMessageP50?: number;
     };
     readonly treated?: {
         readonly n?: number;
         readonly verifiedShare?: number;
+        readonly activeMinutes?: {
+            readonly n?: number;
+            readonly p50?: number;
+            readonly p90?: number;
+        };
     };
     readonly control?: {
         readonly n?: number;
         readonly verifiedShare?: number;
+        readonly activeMinutes?: {
+            readonly n?: number;
+            readonly p50?: number;
+            readonly p90?: number;
+        };
+    };
+    readonly cohorts?: {
+        readonly treated?: {
+            readonly completed?: number;
+            readonly verifiedResults?: number;
+            readonly verifiedShare?: number;
+            readonly overallCompletion?: number;
+            readonly failureRate?: number;
+            readonly cutRate?: number;
+            readonly humanMessagesPerEpisode?: number;
+            readonly tokensTotal?: number;
+            readonly tokensPerVerifiedResult?: number;
+        };
+        readonly control?: {
+            readonly completed?: number;
+            readonly verifiedResults?: number;
+            readonly verifiedShare?: number;
+            readonly overallCompletion?: number;
+            readonly failureRate?: number;
+            readonly cutRate?: number;
+            readonly humanMessagesPerEpisode?: number;
+            readonly tokensTotal?: number;
+            readonly tokensPerVerifiedResult?: number;
+        };
     };
     readonly association?: string;
 }

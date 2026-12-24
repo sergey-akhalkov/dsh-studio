@@ -596,6 +596,31 @@ export function apply(ctx: Context, config?: Config): void {
     }
     state.resets += 1
     try {
+      const controller = ctx.get('goalController') as
+        | {
+            status?: (sessionId: string) => { state?: string }
+            notify?: (sessionId: string, event: Record<string, unknown>) => Promise<void>
+          }
+        | undefined
+      const status = controller?.status?.(agent.id)
+      if (
+        status !== undefined &&
+        status.state !== undefined &&
+        status.state !== 'absent' &&
+        status.state !== 'COMPLETED' &&
+        status.state !== 'PAUSED' &&
+        typeof controller?.notify === 'function'
+      ) {
+        void controller.notify(agent.id, {
+          kind: 'guard-reset',
+          detail: `loop-guard reset: repeated ${pending.detection.kind} line`,
+        })
+        return
+      }
+    } catch {
+      // Fall through to the legacy non-goal follow-up.
+    }
+    try {
       agent.followup(resetNotice(pending.detection, state.resets, resolved))
     } catch {
       // Fail open: a disposed agent simply receives no follow-up.

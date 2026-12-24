@@ -49,6 +49,7 @@ export interface ExecutionProjectionView {
     readonly queued: number | null
     readonly blocked: number | null
   }
+  readonly sessionReviews?: SessionReviewsView
 }
 
 export interface WorkspaceObservationsView {
@@ -56,6 +57,166 @@ export interface WorkspaceObservationsView {
   readonly decisions: ExecutionList<PendingDecisionView>
   readonly reviews: ExecutionList<ReviewStageView>
   readonly integration: ExecutionList<IntegrationActivityView>
+}
+
+export interface SessionReviewObligationView {
+  readonly id: string
+  readonly sessionId?: string
+  readonly description: string
+  readonly status: 'open' | 'completed'
+  readonly source: string
+  readonly observedAt: number
+  readonly updatedAt: number
+  readonly completedAt?: number
+  readonly owner?: string
+  readonly nextAction?: string
+  readonly requiresOwnerDecision?: boolean
+  readonly evidence: readonly string[]
+}
+
+export interface SessionReviewRedFlagView {
+  readonly id: string
+  readonly kind: string
+  readonly severity: 'low' | 'medium' | 'high' | 'critical'
+  readonly subject: string
+  readonly summary: string
+  readonly evidence: readonly string[]
+  readonly firstSeenAt: number
+  readonly lastSeenAt: number
+  readonly suggestedOwner?: string
+  readonly suggestedAction?: string
+  readonly active: boolean
+}
+
+export interface SessionReviewFindingView {
+  readonly id: string
+  readonly severity: 'low' | 'medium' | 'high' | 'critical'
+  readonly title: string
+  readonly description: string
+  readonly evidence: readonly string[]
+  readonly obligationId?: string
+  readonly bottleneckId?: string
+  readonly owner?: string
+  readonly suggestedAction?: string
+}
+
+export interface SessionReviewActionView {
+  readonly id: string
+  readonly kind: string
+  readonly delivery: string
+  readonly description: string
+  readonly reason?: string
+  readonly owner: string
+  readonly status: string
+  readonly obligationId?: string
+  readonly bottleneckId?: string
+  readonly laneId?: string
+  readonly expectedEffect?: string
+  readonly verificationCriterion?: string
+  readonly blockedReason?: string
+  readonly createdAt: number
+  readonly executedAt?: number
+}
+
+export interface SessionReviewRemedyOutcomeView {
+  readonly bottleneckId: string
+  readonly actionId?: string
+  readonly outcome: string
+  readonly observedAt: number
+  readonly evidence: string
+}
+
+export interface SessionReviewUsageView {
+  readonly timer: UsageCauseView
+  readonly events: UsageCauseView
+  readonly retries: number | null
+  readonly unknownUsage: boolean
+}
+
+export interface SessionReviewView {
+  readonly reviewId: string
+  readonly rootSessionId: string
+  readonly cause: string
+  readonly status: string
+  readonly capturedAt: number
+  readonly validatedAt?: number
+  readonly nextReviewAt: number | null
+  readonly overdueSince?: number
+  readonly overdueCause?: string
+  readonly routeKind?: string
+  readonly provider?: string
+  readonly model?: string
+  readonly attempts: number
+  readonly retries: number
+  readonly coveredSessionIds: readonly string[]
+  readonly coveredObligations: readonly string[]
+  readonly uncoveredObligations: readonly string[]
+  readonly coveredObligationCount: number
+  readonly uncoveredObligationCount: number
+  readonly missingObligations: ExecutionList<SessionReviewObligationView>
+  readonly redFlags: ExecutionList<SessionReviewRedFlagView>
+  readonly findings: ExecutionList<SessionReviewFindingView>
+  readonly actions: ExecutionList<SessionReviewActionView>
+  readonly remedyOutcomes: ExecutionList<SessionReviewRemedyOutcomeView>
+  readonly usage: SessionReviewUsageView
+  readonly summary?: string
+  readonly error?: string
+  readonly capabilityGap?: string
+}
+
+export interface SessionReviewSessionView {
+  readonly sessionId: string
+  readonly rootSessionId: string
+  readonly parentSessionId?: string
+  readonly role: string
+  readonly status: string
+  readonly reviewState: string
+  readonly activeMs: number
+  readonly nextDueActiveMs: number
+  readonly remainingActiveMs: number
+  readonly nextDueAt: number | null
+  readonly nextReviewAt: number | null
+  readonly lastAccountedAt: number
+  readonly due: boolean
+  readonly dueSince?: number
+  readonly pauseReason?: string
+  readonly childDelegation?: string
+  readonly delegationSource?: string
+  readonly firstSeenAt: number
+  readonly updatedAt: number
+  readonly stoppedAt?: number
+  readonly completedAt?: number
+  readonly lastProgressAt?: number
+  readonly lastMilestoneAt?: number
+  readonly lastReviewAt?: number
+  readonly lastActivityKind?: string
+  readonly obligations: ExecutionList<SessionReviewObligationView>
+  readonly coveredObligations: readonly string[]
+  readonly uncoveredObligations: readonly string[]
+  readonly redFlags: ExecutionList<SessionReviewRedFlagView>
+  readonly findings: ExecutionList<SessionReviewFindingView>
+  readonly actions: ExecutionList<SessionReviewActionView>
+  readonly remedyOutcomes: ExecutionList<SessionReviewRemedyOutcomeView>
+  readonly usage: SessionReviewUsageView
+  readonly latestReview?: SessionReviewView
+}
+
+export interface SessionReviewsView {
+  readonly generatedAt: number
+  readonly sessions: ExecutionList<SessionReviewSessionView>
+  readonly reviews: ExecutionList<SessionReviewView>
+  readonly totals: {
+    readonly sessions: number
+    readonly reviews: number
+    readonly obligations: number
+    readonly coveredObligations: number
+    readonly uncoveredObligations: number
+    readonly redFlags: number
+    readonly activeRedFlags: number
+    readonly findings: number
+    readonly actions: number
+    readonly remedyOutcomes: number
+  }
 }
 
 export interface LeadObligationView {
@@ -1107,6 +1268,323 @@ function IntegrationSection(props: {
   )
 }
 
+function reviewUsageBucketText(bucket: UsageCauseView, t: Translate): string {
+  return [
+    `${t('execution.usage.input')}: ${valueText(bucket.inputTokens, t)}`,
+    `${t('execution.usage.output')}: ${valueText(bucket.outputTokens, t)}`,
+    ...(bucket.unknownUsage ? [t('execution.usage.unknown')] : []),
+  ].join(' · ')
+}
+
+/** Read-only Session Execution Review projection; never starts or arms a review. */
+function SessionReviewsSection(props: {
+  readonly reviews: SessionReviewsView
+  readonly t: Translate
+}): ReactNode {
+  const { reviews, t } = props
+  const sessions = reviews.sessions.items
+  const reviewItems = reviews.reviews.items
+  if (sessions.length === 0 && reviewItems.length === 0) return null
+  const flagRows = new Map<
+    string,
+    { readonly flag: SessionReviewRedFlagView; readonly sessionId: string }
+  >()
+  for (const session of sessions) {
+    for (const flag of session.redFlags.items) {
+      if (!flagRows.has(flag.id)) flagRows.set(flag.id, { flag, sessionId: session.sessionId })
+    }
+  }
+  for (const review of reviewItems) {
+    for (const flag of review.redFlags.items) {
+      if (!flagRows.has(flag.id)) flagRows.set(flag.id, { flag, sessionId: review.rootSessionId })
+    }
+  }
+  const flags = [...flagRows.values()]
+  const findings = reviewItems.flatMap((review) =>
+    review.findings.items.map((finding) => ({ reviewId: review.reviewId, finding })),
+  )
+  const actions = reviewItems.flatMap((review) =>
+    review.actions.items.map((action) => ({ reviewId: review.reviewId, action })),
+  )
+  const outcomes = reviewItems.flatMap((review) =>
+    review.remedyOutcomes.items.map((outcome) => ({ reviewId: review.reviewId, outcome })),
+  )
+  const obligations = sessions.flatMap((session) =>
+    session.obligations.items.map((obligation) => ({ sessionId: session.sessionId, obligation })),
+  )
+  return (
+    <section
+      className="dsh-wf-group"
+      data-section="session-reviews"
+      aria-labelledby="dsh-wf-session-reviews-heading"
+    >
+      <h4 id="dsh-wf-session-reviews-heading" className="dsh-wf-group-title">
+        Session execution reviews
+      </h4>
+      {sessions.length === 0 ? (
+        <p className="dsh-wf-muted">No session execution review state is recorded.</p>
+      ) : (
+        <table className="dsh-wf-table" aria-label="Session execution review status">
+          <thead>
+            <tr>
+              <th scope="col">Session</th>
+              <th scope="col">Role</th>
+              <th scope="col">State</th>
+              <th scope="col">Review state</th>
+              <th scope="col">Active time</th>
+              <th scope="col">Next due</th>
+              <th scope="col">Red flags</th>
+            </tr>
+          </thead>
+          <tbody>
+            {sessions.map((session) => {
+              const activeFlags = session.redFlags.items.filter((flag) => flag.active)
+              return (
+                <tr key={session.sessionId} data-session={session.sessionId}>
+                  <td>{session.sessionId}</td>
+                  <td>{session.role}</td>
+                  <td>{session.status}</td>
+                  <td>{`${session.reviewState}${session.due ? ` (${t('execution.overdue')})` : ''}`}</td>
+                  <td>{durationText(session.activeMs)}</td>
+                  <td>
+                    {session.nextDueAt === null
+                      ? 'not scheduled'
+                      : formatTime(session.nextDueAt ?? undefined, t)}
+                  </td>
+                  <td>
+                    {activeFlags.length === 0
+                      ? t('execution.none')
+                      : activeFlags.map((flag) => `${flag.severity}: ${flag.subject}`).join('; ')}
+                  </td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      )}
+      {flags.length === 0 ? (
+        <p className="dsh-wf-muted">No red flag is recorded.</p>
+      ) : (
+        <>
+          <h5 className="dsh-wf-group-title">Red flags</h5>
+          <table className="dsh-wf-table" aria-label="Session execution red flags">
+            <thead>
+              <tr>
+                <th scope="col">Session</th>
+                <th scope="col">Severity</th>
+                <th scope="col">Flag</th>
+                <th scope="col">Subject</th>
+                <th scope="col">Summary</th>
+                <th scope="col">Evidence</th>
+                <th scope="col">State</th>
+              </tr>
+            </thead>
+            <tbody>
+              {flags.map(({ flag, sessionId }) => (
+                <tr key={flag.id} data-red-flag={flag.id}>
+                  <td>{sessionId}</td>
+                  <td>{flag.severity}</td>
+                  <td>{flag.kind}</td>
+                  <td>{flag.subject}</td>
+                  <td>{flag.summary}</td>
+                  <td>
+                    {flag.evidence.length === 0 ? t('execution.none') : flag.evidence.join(', ')}
+                  </td>
+                  <td>{flag.active ? 'active' : 'resolved'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+      {reviewItems.length === 0 ? null : (
+        <>
+          <h5 className="dsh-wf-group-title">Review coverage</h5>
+          <table className="dsh-wf-table" aria-label="Session execution review coverage">
+            <thead>
+              <tr>
+                <th scope="col">Review</th>
+                <th scope="col">Status</th>
+                <th scope="col">Captured</th>
+                <th scope="col">Covered obligations</th>
+                <th scope="col">Uncovered obligations</th>
+              </tr>
+            </thead>
+            <tbody>
+              {reviewItems.map((review) => (
+                <tr key={review.reviewId} data-review={review.reviewId}>
+                  <td>{review.reviewId}</td>
+                  <td>{review.status}</td>
+                  <td>{formatTime(review.capturedAt, t)}</td>
+                  <td>
+                    {review.coveredObligations.length === 0
+                      ? t('execution.none')
+                      : review.coveredObligations.join(', ')}
+                  </td>
+                  <td>
+                    {review.uncoveredObligations.length === 0
+                      ? t('execution.none')
+                      : review.uncoveredObligations.join(', ')}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+      {obligations.length === 0 ? null : (
+        <>
+          <h5 className="dsh-wf-group-title">Session obligations</h5>
+          <table className="dsh-wf-table" aria-label="Session execution review obligations">
+            <thead>
+              <tr>
+                <th scope="col">Session</th>
+                <th scope="col">Obligation</th>
+                <th scope="col">State</th>
+                <th scope="col">Description</th>
+                <th scope="col">Next action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {obligations.map(({ sessionId, obligation }) => (
+                <tr key={`${sessionId}:${obligation.id}`}>
+                  <td>{sessionId}</td>
+                  <td>{obligation.id}</td>
+                  <td>{obligation.status}</td>
+                  <td>{obligation.description}</td>
+                  <td>{obligation.nextAction ?? obligation.owner ?? t('execution.none')}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+      {findings.length === 0 ? null : (
+        <>
+          <h5 className="dsh-wf-group-title">Findings</h5>
+          <table className="dsh-wf-table" aria-label="Session execution review findings">
+            <thead>
+              <tr>
+                <th scope="col">Review</th>
+                <th scope="col">Severity</th>
+                <th scope="col">Finding</th>
+                <th scope="col">Description</th>
+                <th scope="col">Evidence</th>
+                <th scope="col">Suggested action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {findings.map(({ reviewId, finding }) => (
+                <tr key={`${reviewId}:${finding.id}`} data-finding={finding.id}>
+                  <td>{reviewId}</td>
+                  <td>{finding.severity}</td>
+                  <td>{finding.title}</td>
+                  <td>{finding.description}</td>
+                  <td>
+                    {finding.evidence.length === 0
+                      ? t('execution.none')
+                      : finding.evidence.join(', ')}
+                  </td>
+                  <td>{finding.suggestedAction ?? t('execution.none')}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+      {actions.length === 0 ? null : (
+        <>
+          <h5 className="dsh-wf-group-title">Actions</h5>
+          <table className="dsh-wf-table" aria-label="Session execution review actions">
+            <thead>
+              <tr>
+                <th scope="col">Review</th>
+                <th scope="col">Action</th>
+                <th scope="col">Kind</th>
+                <th scope="col">Delivery</th>
+                <th scope="col">State</th>
+                <th scope="col">Description</th>
+                <th scope="col">Expected effect</th>
+                <th scope="col">Owner</th>
+              </tr>
+            </thead>
+            <tbody>
+              {actions.map(({ reviewId, action }) => (
+                <tr key={`${reviewId}:${action.id}`} data-action={action.id}>
+                  <td>{reviewId}</td>
+                  <td>{action.id}</td>
+                  <td>{action.kind}</td>
+                  <td>{action.delivery}</td>
+                  <td>{action.status}</td>
+                  <td>{action.description}</td>
+                  <td>{action.expectedEffect ?? action.blockedReason ?? t('execution.none')}</td>
+                  <td>{action.owner}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+      {outcomes.length === 0 ? null : (
+        <>
+          <h5 className="dsh-wf-group-title">Remedy outcomes</h5>
+          <table className="dsh-wf-table" aria-label="Session execution review remedy outcomes">
+            <thead>
+              <tr>
+                <th scope="col">Review</th>
+                <th scope="col">Bottleneck</th>
+                <th scope="col">Outcome</th>
+                <th scope="col">Observed</th>
+                <th scope="col">Evidence</th>
+              </tr>
+            </thead>
+            <tbody>
+              {outcomes.map(({ reviewId, outcome }) => (
+                <tr key={`${reviewId}:${outcome.bottleneckId}:${String(outcome.observedAt)}`}>
+                  <td>{reviewId}</td>
+                  <td>{outcome.bottleneckId}</td>
+                  <td>{outcome.outcome}</td>
+                  <td>{formatTime(outcome.observedAt, t)}</td>
+                  <td>{outcome.evidence}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+      {reviewItems.length === 0 ? null : (
+        <>
+          <h5 className="dsh-wf-group-title">Review usage</h5>
+          <table className="dsh-wf-table" aria-label="Session execution review usage">
+            <thead>
+              <tr>
+                <th scope="col">Review</th>
+                <th scope="col">{t('execution.usage.timer')}</th>
+                <th scope="col">{t('execution.usage.event')}</th>
+                <th scope="col">Retries</th>
+                <th scope="col">Usage</th>
+              </tr>
+            </thead>
+            <tbody>
+              {reviewItems.map((review) => (
+                <tr key={review.reviewId} data-review-usage={review.reviewId}>
+                  <td>{review.reviewId}</td>
+                  <td>{valueText(review.usage.timer.runs, t)}</td>
+                  <td>{valueText(review.usage.events.runs, t)}</td>
+                  <td>{valueText(review.usage.retries, t)}</td>
+                  <td>
+                    {`${t('execution.usage.timer')}: ${reviewUsageBucketText(review.usage.timer, t)} · ${t('execution.usage.event')}: ${reviewUsageBucketText(review.usage.events, t)}${review.usage.unknownUsage ? ` · ${t('execution.usage.unknown')}` : ''}`}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+    </section>
+  )
+}
+
 /** The bounded read-only execution section of the Workflows overview. */
 export function ExecutionPanel(props: {
   readonly execution?: ExecutionProjectionView
@@ -1196,6 +1674,9 @@ export function ExecutionPanel(props: {
             <IntegrationSection integration={view.integration} t={t} />
           </article>
         ))
+      )}
+      {execution.sessionReviews === undefined ? null : (
+        <SessionReviewsSection reviews={execution.sessionReviews} t={t} />
       )}
       {workspaceHasItems && workspace !== undefined ? (
         <div className="dsh-wf-group" data-section="execution-workspace">

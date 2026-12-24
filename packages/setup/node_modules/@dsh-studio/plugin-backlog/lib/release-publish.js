@@ -1,8 +1,11 @@
+import { samePath } from './checkout.js';
 import { readBacklogConfig } from './config.js';
+import { appTokenEnv } from './github.js';
 import { appPushUrl, pushEnvironment } from './implementation.js';
+import { competingReleasePullRequest, paginatedReleases } from './release.js';
 import { releaseJobEnabled } from './release-gate.js';
-import { readReleaseState, updateReleaseState, writeReleaseReport, } from './release-state.js';
-import { acquireCheckoutLock, holdCheckoutLock, releaseCheckoutLock } from './state.js';
+import { readReleaseState, redactReleaseSecrets, releaseRunIdProblem, updateReleaseState, writeReleaseReport, } from './release-state.js';
+import { acquireCheckoutLock, holdCheckoutLock, readTaskBinding, releaseCheckoutLock, verifyCheckoutLock, } from './state.js';
 /**
  * Guarded publication of one prepared release commit through the GitHub App
  * installation token. Only the exact validated commit may fast-forward
@@ -23,7 +26,7 @@ export async function remoteRef(input) {
     if (listed.exitCode !== 0) {
         return {
             ok: false,
-            reason: `the remote ref ${input.ref} could not be read: ${firstLine(listed.stderr)}`,
+            reason: `the remote ref ${input.ref} could not be read: ${firstLine(redactReleaseSecrets(listed.stderr))}`,
         };
     }
     const line = listed.stdout
@@ -67,6 +70,66 @@ export async function remoteTag(input) {
         ...(peeled.sha === undefined && direct.sha !== undefined ? { target: direct.sha } : {}),
     };
 }
+function phaseRank(phase) {
+    const order = [
+        'planned',
+        'prepared',
+        'push_pending',
+        'ci_pending',
+        'published',
+        'closing_issues',
+        'completed',
+    ];
+    return order.indexOf(phase);
+}
+function githubRepositoryOf(url) {
+    const match = /^https:\/\/github\.com\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/iu.exec(url.trim());
+    if (match?.[1] === undefined || match[2] === undefined)
+        return undefined;
+    return `${match[1]}/${match[2]}`.toLowerCase();
+}
+async function githubReleaseExists(input) {
+    if (input.gh === undefined) {
+        return {
+            ok: false,
+            exists: false,
+            reason: 'the GitHub CLI seam is unavailable; the existing GitHub Release cannot be ruled out',
+        };
+    }
+    const tagName = `v${input.version}`;
+    try {
+        const entries = await paginatedReleases({
+            gh: input.gh,
+            root: input.root,
+            tokenOptions: {
+                cwd: input.root,
+                env: appTokenEnv(input.token),
+                ...(input.signal === undefined ? {} : { signal: input.signal }),
+            },
+            endpoint: `repos/${input.repository}/releases?per_page=100`,
+            what: 'the repository releases',
+        });
+        let exists = false;
+        let draft = false;
+        for (const release of entries) {
+            if (release.tag_name !== tagName)
+                continue;
+            exists = true;
+            if (release.draft)
+                draft = true;
+        }
+        if (!exists)
+            return { ok: true, exists: false };
+        return draft ? { ok: true, exists: true, draft: true } : { ok: true, exists: true };
+    }
+    catch (error) {
+        return {
+            ok: false,
+            exists: false,
+            reason: redactReleaseSecrets(error instanceof Error ? error.message : String(error)),
+        };
+    }
+}
 /** Reconcile an attempted fast-forward push against remote `main`. */
 export async function reconcilePushOutcome(input) {
     const head = await remoteHead({
@@ -83,18 +146,34 @@ export async function reconcilePushOutcome(input) {
         return { outcome: 'accepted', head: head.sha };
     if (head.sha === input.expectedHead)
         return { outcome: 'not_accepted', head: head.sha };
+    const fetched = await input.git.run('git', ['fetch', '--quiet', '--no-tags', input.url, head.sha], {
+        cwd: input.root,
+        env: pushEnvironment(input.token),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    if (fetched.exitCode !== 0) {
+        return {
+            outcome: 'unresolved',
+            reason: `the remote history at ${head.sha.slice(0, 12)} could not be fetched: ${firstLine(redactReleaseSecrets(fetched.stderr))}`,
+        };
+    }
     const ancestor = await input.git.run('git', ['merge-base', '--is-ancestor', input.commit, head.sha], {
         cwd: input.root,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
     if (ancestor.exitCode === 0)
         return { outcome: 'accepted', head: head.sha };
-    return { outcome: 'advanced', head: head.sha };
+    if (ancestor.exitCode === 1)
+        return { outcome: 'advanced', head: head.sha };
+    return {
+        outcome: 'unresolved',
+        reason: `the ancestry of ${input.commit.slice(0, 12)} in remote main could not be checked: ${firstLine(redactReleaseSecrets(ancestor.stderr))}`,
+    };
 }
 function pushFailureReason(result) {
     if (result.timedOut === true)
         return 'the push timed out before its remote outcome could be confirmed';
-    return `the release commit could not be pushed: ${firstLine(result.stderr) || `exit ${String(result.exitCode)}`}`;
+    return `the release commit could not be pushed: ${firstLine(redactReleaseSecrets(result.stderr)) || `exit ${String(result.exitCode)}`}`;
 }
 function withPhase(state, phase, nowIso, extra = {}) {
     const changed = state.phase !== phase;
@@ -123,7 +202,7 @@ function withPhase(state, phase, nowIso, extra = {}) {
         ...(extra.lastError === undefined ? {} : { lastError: extra.lastError }),
     };
 }
-async function persistState(root, state) {
+async function persistState(root, state, allowBackward = false) {
     const saved = await updateReleaseState(root, (current) => {
         if (current !== undefined &&
             (current.runId !== state.runId ||
@@ -131,7 +210,50 @@ async function persistState(root, state) {
                 current.preparedCommit !== state.preparedCommit)) {
             throw new Error('backlog release: the durable release state changed for another release while publishing; nothing was pushed');
         }
-        return state;
+        if (current === undefined)
+            return state;
+        const { pushedAt: storedPushedAt, ...storedTimestamps } = current.timestamps;
+        const currentRank = phaseRank(current.phase);
+        const incomingRank = phaseRank(state.phase);
+        const ahead = !allowBackward &&
+            current.phase !== state.phase &&
+            (current.phase === 'failed' ||
+                current.phase === 'blocked' ||
+                current.phase === 'no_changes' ||
+                current.phase === 'deferred' ||
+                (currentRank >= 0 && incomingRank >= 0 && currentRank > incomingRank));
+        const phase = ahead ? current.phase : state.phase;
+        return {
+            ...current,
+            ...state,
+            phase,
+            ...(current.workflowRun === undefined
+                ? state.workflowRun === undefined
+                    ? {}
+                    : { workflowRun: state.workflowRun }
+                : { workflowRun: current.workflowRun }),
+            ...(current.escalation === undefined
+                ? state.escalation === undefined
+                    ? {}
+                    : { escalation: state.escalation }
+                : { escalation: current.escalation }),
+            ...(ahead
+                ? {
+                    ...(current.lastErrorStage === undefined
+                        ? {}
+                        : { lastErrorStage: current.lastErrorStage }),
+                    ...(current.lastError === undefined ? {} : { lastError: current.lastError }),
+                }
+                : {}),
+            timestamps: {
+                ...(allowBackward ? storedTimestamps : current.timestamps),
+                ...state.timestamps,
+                ...(phase === current.phase ? { phaseChangedAt: current.timestamps.phaseChangedAt } : {}),
+                ...(allowBackward || storedPushedAt === undefined || state.timestamps.pushedAt !== undefined
+                    ? {}
+                    : { pushedAt: storedPushedAt }),
+            },
+        };
     });
     return saved ?? state;
 }
@@ -146,13 +268,35 @@ export async function publishPreparedRelease(input) {
     const runId = input.runId.trim();
     if (runId === '')
         return { ok: false, reason: 'publish needs the runId that holds the checkout lock' };
-    const getConfig = () => input.readConfig !== undefined
-        ? input.readConfig(input.root)
-        : (input.config ?? readBacklogConfig(input.root));
-    if (!releaseJobEnabled(getConfig())) {
+    const runIdProblem = releaseRunIdProblem(runId, 'publish');
+    if (runIdProblem !== undefined)
+        return { ok: false, reason: runIdProblem };
+    const jobId = typeof input.jobId === 'string' ? input.jobId : '';
+    const readConfigAt = (root) => input.readConfig !== undefined
+        ? input.readConfig(root)
+        : samePath(root, input.root) && input.config !== undefined
+            ? input.config
+            : readBacklogConfig(root);
+    const authorization = async () => {
+        const binding = await readTaskBinding(input.root);
+        if (binding === undefined || !samePath(binding.checkout, input.root))
+            return 'checkout';
+        if (!releaseJobEnabled(readConfigAt(input.root), jobId) || binding.jobs[jobId] === undefined) {
+            return 'disabled';
+        }
+        const mainRoot = binding.mainRoot?.trim();
+        if (mainRoot === undefined || mainRoot === '' || samePath(mainRoot, input.root))
+            return 'ok';
+        return releaseJobEnabled(readConfigAt(mainRoot), jobId) ? 'ok' : 'disabled';
+    };
+    const deniedReason = (result, disabled) => result === 'disabled'
+        ? disabled
+        : 'this working root is not the automation checkout assigned by the saved task binding; no release commit was published';
+    const initialAuthorization = await authorization();
+    if (initialAuthorization !== 'ok') {
         return {
             ok: false,
-            reason: 'the release job is disabled in .dsh/backlog.json; no release commit was published',
+            reason: deniedReason(initialAuthorization, 'the release job is disabled in .dsh/backlog.json; no release commit was published'),
         };
     }
     const initial = await readReleaseState(input.root);
@@ -215,12 +359,21 @@ export async function publishPreparedRelease(input) {
         };
     }
     const stopHeartbeat = holdCheckoutLock(input.root, runId, 'release', acquired.lock.attempt, 10 * 60_000, undefined, input.signal);
+    const ownsCheckoutLock = async () => (await verifyCheckoutLock({
+        root: input.root,
+        runId,
+        job: 'release',
+        attempt: acquired.lock.attempt,
+        git: input.git,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })).owned;
     try {
-        if (!releaseJobEnabled(getConfig())) {
+        const lockedAuthorization = await authorization();
+        if (lockedAuthorization !== 'ok') {
             return {
                 ok: false,
                 phase: initial.phase,
-                reason: 'the release job was disabled before publication; no release commit was published',
+                reason: deniedReason(lockedAuthorization, 'the release job was disabled before publication; no release commit was published'),
             };
         }
         const state = await readReleaseState(input.root);
@@ -270,10 +423,22 @@ export async function publishPreparedRelease(input) {
         catch (error) {
             return {
                 ok: false,
-                reason: error instanceof Error ? error.message : String(error),
+                reason: redactReleaseSecrets(error instanceof Error ? error.message : String(error)),
             };
         }
         const remote = { root: input.root, git: input.git, url, token: input.token };
+        const destination = githubRepositoryOf(url);
+        if (destination === undefined ||
+            state.repository.trim() === '' ||
+            destination !== state.repository.trim().toLowerCase()) {
+            return {
+                ok: false,
+                phase: state.phase,
+                commit,
+                reason: `the push destination ${destination ?? 'unreadable'} does not match the prepared release repository ${state.repository === '' ? 'unrecorded' : state.repository}; nothing was pushed`,
+                state,
+            };
+        }
         if (state.phase === 'push_pending') {
             const reconciled = await reconcilePushOutcome({
                 ...remote,
@@ -293,7 +458,7 @@ export async function publishPreparedRelease(input) {
                     head,
                     version,
                 });
-                return { ok: true, accepted: true, phase: 'ci_pending', commit, state: saved };
+                return { ok: true, accepted: true, phase: saved.phase, commit, state: saved };
             }
             if (reconciled.outcome === 'unresolved') {
                 return {
@@ -384,11 +549,91 @@ export async function publishPreparedRelease(input) {
                 state,
             };
         }
-        if (!releaseJobEnabled(getConfig())) {
+        const release = await githubReleaseExists({
+            gh: input.gh,
+            root: input.root,
+            repository: destination,
+            token: input.token,
+            version,
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+        });
+        if (!release.ok) {
+            return {
+                ok: false,
+                pending: state.phase === 'push_pending',
+                phase: state.phase,
+                commit,
+                reason: `the existing GitHub Release v${version} could not be ruled out (${release.reason ?? 'unreadable'}); nothing was pushed`,
+                state,
+            };
+        }
+        if (release.exists) {
+            return {
+                ok: false,
+                pending: state.phase === 'push_pending',
+                phase: state.phase,
+                commit,
+                reason: `the GitHub Release v${version} already exists${release.draft === true ? ' as a draft' : ''}; reconcile it with status instead of publishing again`,
+                state,
+            };
+        }
+        if (input.gh === undefined) {
+            return {
+                ok: false,
+                pending: state.phase === 'push_pending',
+                phase: state.phase,
+                commit,
+                reason: 'the open release pull requests could not be confirmed (the GitHub CLI seam is unavailable); nothing was pushed',
+                state,
+            };
+        }
+        let competing;
+        try {
+            competing = await competingReleasePullRequest({
+                gh: input.gh,
+                root: input.root,
+                tokenOptions: {
+                    cwd: input.root,
+                    env: appTokenEnv(input.token),
+                    ...(input.signal === undefined ? {} : { signal: input.signal }),
+                },
+            });
+        }
+        catch (error) {
+            return {
+                ok: false,
+                pending: state.phase === 'push_pending',
+                phase: state.phase,
+                commit,
+                reason: `the open release pull requests could not be confirmed (${redactReleaseSecrets(error instanceof Error ? error.message : String(error))}); nothing was pushed`,
+                state,
+            };
+        }
+        if (competing !== undefined) {
+            return {
+                ok: false,
+                deferred: true,
+                phase: state.phase,
+                commit,
+                reason: `the open competing release pull request #${String(competing)} defers publication until the competing release is resolved; nothing was pushed`,
+                state,
+            };
+        }
+        const beforePublication = await authorization();
+        if (beforePublication !== 'ok') {
             return {
                 ok: false,
                 phase: state.phase,
-                reason: 'the release job was disabled immediately before publication; no release commit was published',
+                reason: deniedReason(beforePublication, 'the release job was disabled immediately before publication; no release commit was published'),
+            };
+        }
+        if (!(await ownsCheckoutLock())) {
+            return {
+                ok: false,
+                phase: state.phase,
+                commit,
+                reason: 'the checkout lock was lost before publication; no release commit was published',
+                state,
             };
         }
         const nowIso = new Date(nowMs).toISOString();
@@ -401,13 +646,14 @@ export async function publishPreparedRelease(input) {
             head,
             version,
         });
-        if (!releaseJobEnabled(getConfig())) {
+        const beforePush = await authorization();
+        if (beforePush !== 'ok') {
             const reverted = withPhase({
                 ...saved,
                 phase: 'prepared',
-                timestamps: { ...saved.timestamps, phaseChangedAt: nowIso },
+                timestamps: { ...state.timestamps, phaseChangedAt: nowIso },
             }, 'prepared', new Date(nowMs + 1).toISOString());
-            saved = await persistState(input.root, reverted);
+            saved = await persistState(input.root, reverted, true);
             await writeReleaseReport(input.root, `${runId}-publish`, {
                 action: 'publish',
                 phase: 'prepared',
@@ -417,9 +663,23 @@ export async function publishPreparedRelease(input) {
                 ok: false,
                 phase: 'prepared',
                 commit,
-                reason: 'the release job was disabled immediately before push; no release commit was published',
+                reason: deniedReason(beforePush, 'the release job was disabled immediately before push; no release commit was published'),
                 state: saved,
             };
+        }
+        if (!(await ownsCheckoutLock())) {
+            const reason = 'the checkout lock was lost immediately before push; no release commit was published';
+            saved = await persistState(input.root, withPhase(saved, 'failed', new Date(nowMs + 1).toISOString(), {
+                lastErrorStage: 'checkout-lock',
+                lastError: reason,
+            }));
+            await writeReleaseReport(input.root, `${runId}-publish`, {
+                action: 'publish',
+                phase: 'failed',
+                stage: 'checkout-lock',
+                reason,
+            });
+            return { ok: false, phase: 'failed', commit, reason, state: saved };
         }
         const pushed = await input.git.run('git', [
             '-c',
@@ -449,11 +709,16 @@ export async function publishPreparedRelease(input) {
                     head,
                     version,
                 });
-                return { ok: true, accepted: true, phase: 'ci_pending', commit, state: saved };
+                return { ok: true, accepted: true, phase: saved.phase, commit, state: saved };
             }
             if (confirmed.ok && confirmed.sha !== undefined) {
-                const ancestor = await input.git.run('git', ['merge-base', '--is-ancestor', commit, confirmed.sha], options);
-                if (ancestor.exitCode === 0) {
+                const reconciled = await reconcilePushOutcome({
+                    ...remote,
+                    commit,
+                    expectedHead: head,
+                    ...(input.signal === undefined ? {} : { signal: input.signal }),
+                });
+                if (reconciled.outcome === 'accepted') {
                     const next = withPhase(saved, 'ci_pending', confirmedAt);
                     saved = await persistState(input.root, next);
                     await writeReleaseReport(input.root, `${runId}-publish`, {
@@ -464,7 +729,17 @@ export async function publishPreparedRelease(input) {
                         version,
                         remoteHead: confirmed.sha,
                     });
-                    return { ok: true, accepted: true, phase: 'ci_pending', commit, state: saved };
+                    return { ok: true, accepted: true, phase: saved.phase, commit, state: saved };
+                }
+                if (reconciled.outcome === 'unresolved') {
+                    return {
+                        ok: false,
+                        pending: true,
+                        phase: 'push_pending',
+                        commit,
+                        reason: `the push reported success but its remote ancestry could not be confirmed (${reconciled.reason}); the outcome stays pending reconciliation`,
+                        state: saved,
+                    };
                 }
             }
             return {
@@ -493,7 +768,7 @@ export async function publishPreparedRelease(input) {
                 head,
                 version,
             });
-            return { ok: true, accepted: true, phase: 'ci_pending', commit, state: saved };
+            return { ok: true, accepted: true, phase: saved.phase, commit, state: saved };
         }
         if (pushed.timedOut === true || reconciled.outcome === 'unresolved') {
             return {
@@ -522,7 +797,7 @@ export async function publishPreparedRelease(input) {
         return { ok: false, phase: 'failed', commit, reason, state: saved };
     }
     catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
+        const reason = redactReleaseSecrets(error instanceof Error ? error.message : String(error));
         await writeReleaseReport(input.root, `${runId}-publish`, {
             action: 'publish',
             phase: 'failed',

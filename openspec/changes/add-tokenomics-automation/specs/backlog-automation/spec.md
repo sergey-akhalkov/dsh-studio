@@ -5,8 +5,8 @@
 ### Requirement: Job registry
 
 The machine-local `.dsh/backlog.json` registry SHALL define each job by its id, kind (`proposal`,
-`discovery`, `implementation`, `monitor`, or `dependency-update`), skill, enabled flag, recurrence
-rule, and applicable publication or execution limits. The registry SHALL contain exactly one entry
+`discovery`, `implementation`, `dependency-update`, `monitor`, or `release`), skill, enabled flag,
+recurrence rule, and applicable publication or execution limits. The registry SHALL contain exactly one entry
 of kind `monitor`.
 A new job SHALL require one configuration entry and one skill. The scheduler, publisher, and monitor
 MUST NOT require changes for each new job of a supported kind.
@@ -78,6 +78,11 @@ separate ownership records and MUST NOT require an entry in the configured job r
 - **WHEN** the owner enables the existing `dependency-update` job with its skill and cap
 - **THEN** the bootstrap creates its task and the other jobs are unchanged
 
+#### Scenario: Supported optional jobs load together
+
+- **WHEN** the registry enables the existing `release`, `dependency-update`, and `tokenomics` jobs together
+- **THEN** the loader accepts all six supported kinds with one monitor entry and preserves every configured job
+
 #### Scenario: Performance discovery is opt-in
 
 - **WHEN** the owner bootstraps a registry that omits `performance-tuning`
@@ -119,7 +124,7 @@ separate ownership records and MUST NOT require an entry in the configured job r
 
 #### Scenario: An unknown kind is refused
 
-- **WHEN** the configuration names a kind outside the five supported kinds
+- **WHEN** the configuration names a kind outside the six supported kinds
 - **THEN** the loader stops with the offending key and the accepted kinds
 
 #### Scenario: The registry requires one monitor entry
@@ -276,7 +281,7 @@ user gates SHALL remain in effect for the fix phase.
 
 #### Scenario: Discovery writes no code
 
-- **WHEN** an exploratory, refactoring, or tokenomics discovery job completes
+- **WHEN** an exploratory, refactoring, performance, or tokenomics discovery job completes
 - **THEN** tracked working-tree files, indexes, and the OpenSpec change set are unchanged
 
 #### Scenario: The issue cap applies
@@ -408,8 +413,11 @@ Only confirmation of the create or a complete unlabelled marker search that prov
 clear the record under the publication lock; an indeterminate result without that proof keeps it.
 
 An indeterminate create failure SHALL preserve the unfinished-create record until reconciliation.
-A failure proving that the request never reached GitHub or a complete authoritative lookup proving
-the expected resource absent SHALL permit the unfinished-create record to be cleared for a retry.
+Only a failure proven to occur before dispatch, with no timeout or ambiguity about whether the
+request could have been sent, SHALL drop the finding's unfinished-create record immediately under
+the publication lock. A failure that may have reached GitHub keeps the record until a complete
+authoritative lookup proves the expected resource absent; only that proof or confirmation of the
+create clears the record for a retry.
 
 For tokenomics, the Host SHALL enforce the job's frozen window decision independently of the shared
 new-issue cap. It SHALL accept only the selected canonical finding, stable occurrence, logical run
@@ -502,9 +510,10 @@ exception MUST NOT authorize private session evidence in tokenomics findings.
 
 #### Scenario: A create never reached the server
 
-- **WHEN** a failure proves the request was never sent
-- **THEN** the unfinished-create record can be cleared and the same selected intent can be retried
-  without a stale record blocking it
+- **WHEN** a create fails with a proven pre-dispatch failure before any request could have been sent
+  and without a timeout
+- **THEN** the unfinished-create record can be cleared under the publication lock and the same
+  selected intent can be retried without a stale record blocking it
 
 #### Scenario: An authoritative lookup establishes absence
 

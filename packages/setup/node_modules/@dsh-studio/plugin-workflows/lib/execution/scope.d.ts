@@ -1,4 +1,4 @@
-import { type AssessmentTrigger, type AssessmentTriggerKind, type AssignmentAttempt, type AuthorizationRecord, type AuthorizationSourceKind, type AuthorizedOutcome, type BottleneckRecord, type ChangeLeadRuntimeCapability, type CompletionBoundary, type ContinuousExecutionConfig, type ContinuousExecutionConfigIssue, type ExecutableUnit, type ExecutionError, type ExecutionFailureCode, type ExecutionLane, type ExecutionRegistryState, type ExecutionResponse, type ExecutionState, type ExecutionSummary, type ScopeInput } from './contracts.js';
+import { type AssessmentTrigger, type AssessmentTriggerKind, type AssignmentAttempt, type AuthorizationRecord, type AuthorizationSourceKind, type AuthorizedOutcome, type BottleneckRecord, type ChangeDependency, type ChangeLeadRuntimeCapability, type CompletionBoundary, type ContinuousExecutionConfig, type ContinuousExecutionConfigIssue, type ContinuousExecutionQualification, type ExecutableUnit, type ExecutionError, type ExecutionFailureCode, type ExecutionLane, type ExecutionRegistryState, type ExecutionResponse, type ExecutionState, type ExecutionSummary, type ScopeInput } from './contracts.js';
 import type { ChangePortfolioView } from './projection.js';
 /** Persisted intake facts kept alongside the execution registry state. */
 export interface ProcessedOwnerEvent {
@@ -30,7 +30,7 @@ export type ScopeAuthorizationRecord = AuthorizationRecord & {
  * Resolve continuousExecution settings. The base contract treats an explicit
  * null field as omitted through `??`; Host validation must refuse it instead.
  */
-export declare function resolveContinuousExecutionSettings(value: unknown): {
+export declare function resolveContinuousExecutionSettings(value: unknown, qualification?: ContinuousExecutionQualification): {
     readonly ok: true;
     readonly config: ContinuousExecutionConfig;
 } | {
@@ -43,6 +43,9 @@ export interface ChangePlanFact {
         readonly text: string;
     }[];
     readonly paths: readonly string[];
+    readonly dependencies?: readonly ChangeDependency[];
+    /** Set when the declared prerequisite file exists but cannot be trusted. */
+    readonly dependenciesBlocked?: string;
 }
 /** Host-owned read of accepted plan facts; tests pass an in-memory copy. */
 export interface ScopeResolver {
@@ -178,6 +181,7 @@ export interface ExecutionStopResult {
     readonly admissionEnabled: false;
     readonly cancellationRequested: boolean;
     readonly preservedWorktrees: readonly string[];
+    readonly releasedLeadSessionIds?: readonly string[];
 }
 /** Persistence and manager seams for the execution facade. */
 export interface ExecutionHooks {

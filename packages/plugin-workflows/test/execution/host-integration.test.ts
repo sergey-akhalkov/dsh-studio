@@ -184,6 +184,10 @@ const STATE_DOMAIN = 'workflows/execution-state/v1'
 const CONFIG = {
   continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
 } as const
+const TEST_QUALIFICATION = {
+  unattendedExecution: true,
+  reasons: ['controlled Host integration fixture'],
+} as const
 
 function hostAuth(): HostAuth {
   return HostAuth.fromKey(Buffer.from(HOST_KEY, 'hex'))
@@ -271,6 +275,13 @@ interface HostExecutionService {
     attemptKey?: string,
   ): Promise<void>
   deliverLeadReturns(workspace: string): Promise<void>
+  observeSessionPrompt(input: Record<string, unknown>): Promise<{ ok: boolean }>
+  recordSessionActivity(input: Record<string, unknown>): Promise<void>
+  snapshotState(workspace: string): Promise<{
+    sessionReviews?: {
+      sessions: Record<string, { due?: boolean; activeMs?: number }>
+    }
+  }>
   projection(
     workspace: string,
     now?: number,
@@ -284,7 +295,9 @@ function executionOf(host: ReturnType<typeof fakeHost>): HostExecutionService {
 }
 
 function enableHost(host: ReturnType<typeof fakeHost>, config: Record<string, unknown> = {}): void {
-  apply(host.ctx as never, { ...CONFIG, ...config } as never)
+  apply(host.ctx as never, { ...CONFIG, ...config } as never, {
+    executionQualification: TEST_QUALIFICATION,
+  })
 }
 
 async function signedState(workspace: string): Promise<{
@@ -316,6 +329,60 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<voi
   }
 }
 
+async function seedLeadReturnHost(workspace: string) {
+  await addChange(workspace, 'add-alpha')
+  const host = fakeHost(workspace)
+  enableHost(host)
+  const service = executionOf(host)
+  const intake = await service.recordOwnerEvent({
+    eventId: `lead-${workspace.slice(-8)}`,
+    sourceKind: 'direct_owner_event',
+    rootSessionId: 'session-1',
+    originTurn: 1,
+    workspaceId: workspace,
+    repositoryId: workspace,
+    scope: { kind: 'changes', changes: ['add-alpha'] },
+  })
+  expect(intake.status).toBe('authorized')
+  if (intake.status !== 'authorized') return undefined
+  const executionId = String(intake.executionId)
+  await mutateSignedState(workspace, (state) => {
+    const executions = state.executions as Record<
+      string,
+      { state: string; lanes: Array<Record<string, unknown>> }
+    >
+    const summary = executions[executionId]
+    if (summary === undefined) return
+    summary.state = 'running'
+    const lane = summary.lanes[0]
+    if (lane !== undefined) {
+      lane.state = 'running'
+      lane.worktree = workspace
+      state.assignments = {
+        'assignment-a': {
+          assignmentId: 'assignment-a',
+          executionId,
+          laneId: lane.id,
+          kind: 'activation',
+          attemptState: 'exited',
+          parentSessionId: 'session-1',
+          childId: 'child-a',
+          runId: 'run-a',
+          root: workspace,
+          fingerprint: lane.fingerprint,
+          tag: `lane-tag: ${String(lane.id)}`,
+          generation: 1,
+          startedAt: 1,
+          confirmedAt: 2,
+          endedAt: 3,
+        },
+      }
+    }
+  })
+  await host.emit('agent/created', { agent: host.agent })
+  return { host, service, executionId }
+}
+
 describe('continuous execution Host integration', () => {
   it('wires the managed completion guard into goal completion without task-review', async () => {
     const workspace = await tempWorkspace()
@@ -331,6 +398,7 @@ describe('continuous execution Host integration', () => {
       {
         continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
       } as never,
+      { executionQualification: TEST_QUALIFICATION },
     )
     const execution = host.provided.get('workflowsExecution') as {
       recordOwnerEvent(event: Record<string, unknown>): Promise<{ status: string }>
@@ -378,6 +446,7 @@ describe('continuous execution Host integration', () => {
       {
         continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
       } as never,
+      { executionQualification: TEST_QUALIFICATION },
     )
     const execution = host.provided.get('workflowsExecution') as {
       recordOwnerEvent(event: Record<string, unknown>): Promise<{ status: string }>
@@ -622,7 +691,7 @@ describe('continuous execution Host integration', () => {
     expect(new Set(triggers?.map((trigger) => trigger.triggerId)).size).toBe(3)
   })
 
-  it('leaves root writes and shell unblocked while an execution is active', async () => {
+  it('enforces current authorization on root writes and withholds unconfined channels while an execution is active', async () => {
     const workspace = await tempWorkspace()
     const host = fakeHost(workspace)
     enableHost(host)
@@ -638,17 +707,13 @@ describe('continuous execution Host integration', () => {
       completion: 'implement',
     })
     expect(intake.status).toBe('authorized')
-    for (const [name, args] of [
-      ['write', { file_path: 'src/add-beta/a.md' }],
-      ['edit', { file_path: 'src/add-beta/a.md' }],
-      ['write', { path: 'src/add-alpha/../add-beta/a.md' }],
-    ] as const) {
+    const decide = async (callId: string, name: string, args: Record<string, unknown>) => {
       let nextCalled = false
       const decision = (await host.emit(
         'tools/pre-execute',
         {
           agent: host.agent,
-          callId: `call-${name}-${String(nextCalled)}`,
+          callId,
           name,
           arguments: args,
         },
@@ -657,64 +722,46 @@ describe('continuous execution Host integration', () => {
           return { kind: 'continue' }
         },
       )) as { kind?: string; reason?: string } | undefined
-      expect(decision?.kind, name).toBe('continue')
-      expect(nextCalled, name).toBe(true)
+      return { decision, nextCalled }
     }
-    let allowedNext = false
-    await host.emit(
-      'tools/pre-execute',
-      {
-        agent: host.agent,
-        callId: 'call-allowed',
-        name: 'write',
-        arguments: { file_path: 'src/add-alpha/a.ts' },
-      },
-      async () => {
-        allowedNext = true
-        return { kind: 'continue' }
-      },
-    )
-    expect(allowedNext).toBe(true)
-    let directNext = false
-    const directSubagent = (await host.emit(
-      'tools/pre-execute',
-      {
-        agent: host.agent,
-        callId: 'call-direct-subagent',
-        name: 'subagent',
-        arguments: { description: 'Inspect the repository', prompt: 'List the files.' },
-      },
-      async () => {
-        directNext = true
-        return { kind: 'continue' }
-      },
-    )) as { kind?: string; reason?: string } | undefined
-    expect(directSubagent?.kind).toBe('continue')
-    expect(directNext).toBe(true)
+    for (const [label, name, args] of [
+      ['write-outside', 'write', { file_path: 'src/add-beta/a.md' }],
+      ['edit-outside', 'edit', { file_path: 'src/add-beta/a.md' }],
+      ['normalized-outside', 'write', { path: 'src/add-alpha/../add-beta/a.md' }],
+      ['backslash-outside', 'write', { path: 'src\\add-beta\\a.md' }],
+      ['absolute-outside', 'write', { file_path: join(workspace, 'src', 'add-beta', 'a.md') }],
+    ] as const) {
+      const { decision, nextCalled } = await decide(`call-${label}`, name, args)
+      expect(decision?.kind, label).toBe('deny')
+      expect(decision?.reason, label).toContain('outside the current authorized write scope')
+      expect(nextCalled, label).toBe(false)
+    }
+    for (const [label, name, args] of [
+      ['allowed', 'write', { file_path: 'src/add-alpha/a.ts' }],
+      ['allowed-normalized', 'edit', { path: 'src/add-alpha/../add-alpha/a.ts' }],
+    ] as const) {
+      const { decision, nextCalled } = await decide(`call-${label}`, name, args)
+      expect(decision?.kind, label).toBe('continue')
+      expect(nextCalled, label).toBe(true)
+    }
+    const directSubagent = await decide('call-direct-subagent', 'subagent', {
+      description: 'Inspect the repository',
+      prompt: 'List the files.',
+    })
+    expect(directSubagent.decision?.kind).toBe('continue')
+    expect(directSubagent.nextCalled).toBe(true)
     for (const [name, args] of [
       ['run_code', { code: 'require("fs").readFileSync("x", "utf8")' }],
       ['pwsh', { command: 'Get-ChildItem' }],
     ] as const) {
-      let nextCalled = false
-      const decision = (await host.emit(
-        'tools/pre-execute',
-        {
-          agent: host.agent,
-          callId: `call-root-${name}`,
-          name,
-          arguments: args,
-        },
-        async () => {
-          nextCalled = true
-          return { kind: 'continue' }
-        },
-      )) as { kind?: string; reason?: string } | undefined
-      expect(decision?.kind, name).toBe('continue')
-      expect(nextCalled, name).toBe(true)
+      const { decision, nextCalled } = await decide(`call-root-${name}`, name, args)
+      expect(decision?.kind, name).toBe('deny')
+      expect(decision?.reason, name).toContain('opaque write channel')
+      expect(nextCalled, name).toBe(false)
     }
   })
 
-  it('leaves ordinary tools unblocked without an execution scope or after unstructured owner text', async () => {
+  it('withholds managed writes without accepted scope while read-only discovery stays available', async () => {
     const workspace = await tempWorkspace()
     const host = fakeHost(workspace)
     enableHost(host)
@@ -740,8 +787,9 @@ describe('continuous execution Host integration', () => {
     const unregistered = await decide('call-unregistered', 'write', {
       file_path: 'src/unregistered.ts',
     })
-    expect(unregistered.decision?.kind).toBe('continue')
-    expect(unregistered.nextCalled).toBe(true)
+    expect(unregistered.decision?.kind).toBe('deny')
+    expect(unregistered.decision?.reason).toContain('registration must resolve first')
+    expect(unregistered.nextCalled).toBe(false)
     const readOnly = await decide('call-read', 'read', { path: 'README.md' })
     expect(readOnly.decision?.kind).toBe('continue')
     expect(readOnly.nextCalled).toBe(true)
@@ -757,11 +805,62 @@ describe('continuous execution Host integration', () => {
     })
     expect(pending.status).toBe('unresolved')
     const allowedWrite = await decide('call-pending', 'write', { file_path: 'src/widget.ts' })
-    expect(allowedWrite.decision?.kind).toBe('continue')
-    expect(allowedWrite.nextCalled).toBe(true)
+    expect(allowedWrite.decision?.kind).toBe('deny')
+    expect(allowedWrite.decision?.reason).toContain('registration must resolve first')
+    expect(allowedWrite.nextCalled).toBe(false)
     const opaque = await decide('call-pending-shell', 'pwsh', { command: 'Get-ChildItem' })
-    expect(opaque.decision?.kind).toBe('continue')
-    expect(opaque.nextCalled).toBe(true)
+    expect(opaque.decision?.kind).toBe('deny')
+    expect(opaque.decision?.reason).toContain('opaque write channel')
+    expect(opaque.nextCalled).toBe(false)
+  })
+
+  it('enforces current authorization at the tool execution write fallthrough without a Change Lead assignment', async () => {
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    enableHost(host)
+    const intake = await executionOf(host).recordOwnerEvent({
+      eventId: 'scope-execute-1',
+      sourceKind: 'structured_owner_action',
+      rootSessionId: 'session-1',
+      originTurn: 1,
+      workspaceId: workspace,
+      repositoryId: workspace,
+      scope: { kind: 'task', description: 'Add alpha', paths: ['src/add-alpha'] },
+      completion: 'implement',
+    })
+    expect(intake.status).toBe('authorized')
+    const executeWrite = async (callId: string, args: Record<string, unknown>) => {
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        let nextCalled = false
+        const result = await host.emit(
+          'tools/execute',
+          { agent: host.agent, callId, name: 'write', arguments: args },
+          async () => {
+            nextCalled = true
+            return {
+              isError: false,
+              value: { text: 'written' },
+              content: [{ type: 'text', text: 'written' }],
+            }
+          },
+        )
+        if (!JSON.stringify(result ?? '').includes('being prepared; retry the call')) {
+          return { result, nextCalled }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      throw new Error('write admission did not settle')
+    }
+    const outside = await executeWrite('call-execute-outside', {
+      file_path: 'src/add-alpha/../add-beta/a.md',
+    })
+    expect(outside.result).toMatchObject({ isError: true })
+    expect(JSON.stringify(outside.result)).toContain('outside the current authorized write scope')
+    const allowed = await executeWrite('call-execute-allowed', {
+      file_path: 'src/add-alpha/a.ts',
+    })
+    expect(allowed.result).toMatchObject({ isError: false })
+    expect(allowed.nextCalled).toBe(true)
   })
 
   it('does not reject direct subagents at the tool guard even when child agents are forbidden', async () => {
@@ -799,7 +898,7 @@ describe('continuous execution Host integration', () => {
     expect(nextCalled).toBe(true)
   })
 
-  it('leaves confirmed and unassigned worker tool calls unblocked while preserving assignment state', async () => {
+  it('confines confirmed worker writes to current authorization and withholds unassigned or opaque channels', async () => {
     const workspace = await tempWorkspace()
     const host = fakeHost(workspace)
     enableHost(host)
@@ -887,8 +986,17 @@ describe('continuous execution Host integration', () => {
     const outside = await decide(host.agents[1], 'call-child-out', 'write', {
       file_path: 'src/add-beta/b.ts',
     })
-    expect(outside.decision?.kind).toBe('continue')
-    expect(outside.nextCalled).toBe(true)
+    expect(outside.decision?.kind).toBe('deny')
+    expect(outside.decision?.reason).toContain('outside the current authorized write scope')
+    expect(outside.nextCalled).toBe(false)
+    const normalizedOutside = await decide(host.agents[1], 'call-child-normalized-out', 'write', {
+      path: 'src/add-alpha/../add-beta/b.ts',
+    })
+    expect(normalizedOutside.decision?.kind).toBe('deny')
+    expect(normalizedOutside.decision?.reason).toContain(
+      'outside the current authorized write scope',
+    )
+    expect(normalizedOutside.nextCalled).toBe(false)
     const edited = await decide(host.agents[1], 'call-child-edit', 'edit', {
       file_path: 'src/add-alpha/a.ts',
     })
@@ -897,13 +1005,15 @@ describe('continuous execution Host integration', () => {
     const shell = await decide(host.agents[1], 'call-child-shell', 'pwsh', {
       command: 'Write-Output ok',
     })
-    expect(shell.decision?.kind).toBe('continue')
-    expect(shell.nextCalled).toBe(true)
+    expect(shell.decision?.kind).toBe('deny')
+    expect(shell.decision?.reason).toContain('opaque write channel')
+    expect(shell.nextCalled).toBe(false)
     const unassigned = await decide(host.agents[2], 'call-foreign-child', 'write', {
       file_path: 'src/add-alpha/a.ts',
     })
-    expect(unassigned.decision?.kind).toBe('continue')
-    expect(unassigned.nextCalled).toBe(true)
+    expect(unassigned.decision?.kind).toBe('deny')
+    expect(unassigned.decision?.reason).toContain('no current write authorization')
+    expect(unassigned.nextCalled).toBe(false)
   })
 
   it('does not persist a blocking intake and still accepts an authenticated OpenSpec command', async () => {
@@ -1355,36 +1465,31 @@ describe('continuous execution Host integration', () => {
       expect(intake.status).toBe('authorized')
       if (intake.status !== 'authorized') return
       const executionId = String(intake.executionId)
+      const beforeTimer = await signedState(workspace)
+      const assessmentsBefore = (
+        (beforeTimer.state.assessments as Record<string, unknown[]>)[executionId] ?? []
+      ).length
       await vi.advanceTimersByTimeAsync(5_500)
       await service.reconcileNow(workspace)
-      for (let attempt = 0; attempt < 100; attempt += 1) {
-        const envelope = await signedState(workspace)
-        const triggers =
-          (envelope.state.triggers as Record<string, Array<{ kind: string }>>)[executionId] ?? []
-        if (triggers.some((trigger) => trigger.kind === 'progress_expiry')) break
-        await new Promise((resolve) => setTimeout(resolve, 20))
-      }
       const before = await signedState(workspace)
       const stateBefore = before.state as {
         triggers: Record<string, Array<{ kind: string }>>
         assessments: Record<string, Array<{ uncovered: string[]; triggerIds: string[] }>>
         assessmentSchedules: Record<
           string,
-          { triggers: Array<{ kind: string }>; coveredTriggerIds: string[] }
+          { triggers: Array<{ kind: string }>; coveredTriggerIds: string[]; expiryCount: number }
         >
       }
       expect(stateBefore.triggers[executionId]?.some((t) => t.kind === 'progress_expiry')).toBe(
-        true,
+        false,
       )
-      expect(stateBefore.assessments[executionId]?.length).toBeGreaterThan(0)
-      expect(
-        stateBefore.assessments[executionId]?.every((entry) => entry.uncovered.length > 0),
-      ).toBe(true)
       expect(
         stateBefore.assessmentSchedules[executionId]?.triggers.some(
           (trigger) => trigger.kind === 'progress_expiry',
         ),
-      ).toBe(true)
+      ).toBe(false)
+      expect(stateBefore.assessmentSchedules[executionId]?.expiryCount).toBe(0)
+      expect(stateBefore.assessments[executionId]?.length).toBe(assessmentsBefore)
       expect(stateBefore.assessmentSchedules[executionId]?.coveredTriggerIds).toEqual([])
       await service.recordSessionMilestone(
         workspace,
@@ -1410,8 +1515,8 @@ describe('continuous execution Host integration', () => {
         assessmentSchedules: Record<string, { coveredTriggerIds: string[] }>
       }
       const kinds = new Set(stateAfter.triggers[executionId]?.map((trigger) => trigger.kind))
+      expect(kinds.has('progress_expiry')).toBe(false)
       for (const kind of [
-        'progress_expiry',
         'turn_close',
         'review_result',
         'dependency_change',
@@ -1427,7 +1532,6 @@ describe('continuous execution Host integration', () => {
       )
       const milestoneTriggers = (stateAfter.triggers[executionId] ?? []).filter((trigger) =>
         [
-          'progress_expiry',
           'turn_close',
           'review_result',
           'dependency_change',
@@ -1442,6 +1546,40 @@ describe('continuous execution Host integration', () => {
       expect(
         stateAfter.assessments[executionId]?.every((entry) => entry.uncovered.length > 0),
       ).toBe(true)
+      await service.observeSessionPrompt({
+        workspaceId: workspace,
+        sessionId: 'ordinary-boundary',
+        ownerRequest: 'Implement alpha with tests',
+      })
+      const startAt = Date.now()
+      await service.recordSessionActivity({
+        workspaceId: workspace,
+        sessionId: 'ordinary-boundary',
+      })
+      vi.setSystemTime(startAt + 29 * 60_000)
+      await service.recordSessionActivity({
+        workspaceId: workspace,
+        sessionId: 'ordinary-boundary',
+      })
+      let reviewState = await service.snapshotState(workspace)
+      expect(reviewState.sessionReviews?.sessions['ordinary-boundary']?.due).toBe(false)
+      vi.setSystemTime(startAt + 30 * 60_000)
+      await service.recordSessionActivity({
+        workspaceId: workspace,
+        sessionId: 'ordinary-boundary',
+      })
+      reviewState = await service.snapshotState(workspace)
+      expect(reviewState.sessionReviews?.sessions['ordinary-boundary']?.due).toBe(true)
+      expect(reviewState.sessionReviews?.sessions['ordinary-boundary']?.activeMs).toBe(30 * 60_000)
+      await service.reconcileNow(workspace)
+      vi.setSystemTime(startAt + 60 * 60_000)
+      await service.recordSessionActivity({
+        workspaceId: workspace,
+        sessionId: 'ordinary-boundary',
+      })
+      reviewState = await service.snapshotState(workspace)
+      expect(reviewState.sessionReviews?.sessions['ordinary-boundary']?.due).toBe(true)
+      expect(reviewState.sessionReviews?.sessions['ordinary-boundary']?.activeMs).toBe(60 * 60_000)
     } finally {
       host.dispose()
       vi.useRealTimers()
@@ -1449,61 +1587,8 @@ describe('continuous execution Host integration', () => {
   })
 
   it('routes worker completion to one lead return through idle, busy, stop and restart checks', async () => {
-    async function seededHost(workspace: string) {
-      await addChange(workspace, 'add-alpha')
-      const host = fakeHost(workspace)
-      enableHost(host)
-      const service = executionOf(host)
-      const intake = await service.recordOwnerEvent({
-        eventId: `lead-${workspace.slice(-8)}`,
-        sourceKind: 'direct_owner_event',
-        rootSessionId: 'session-1',
-        originTurn: 1,
-        workspaceId: workspace,
-        repositoryId: workspace,
-        scope: { kind: 'changes', changes: ['add-alpha'] },
-      })
-      expect(intake.status).toBe('authorized')
-      if (intake.status !== 'authorized') return undefined
-      const executionId = String(intake.executionId)
-      await mutateSignedState(workspace, (state) => {
-        const executions = state.executions as Record<
-          string,
-          { state: string; lanes: Array<Record<string, unknown>> }
-        >
-        const summary = executions[executionId]
-        if (summary === undefined) return
-        summary.state = 'running'
-        const lane = summary.lanes[0]
-        if (lane !== undefined) {
-          lane.state = 'running'
-          lane.worktree = workspace
-          state.assignments = {
-            'assignment-a': {
-              assignmentId: 'assignment-a',
-              executionId,
-              laneId: lane.id,
-              kind: 'activation',
-              attemptState: 'exited',
-              parentSessionId: 'session-1',
-              childId: 'child-a',
-              runId: 'run-a',
-              root: workspace,
-              fingerprint: lane.fingerprint,
-              tag: `lane-tag: ${String(lane.id)}`,
-              generation: 1,
-              startedAt: 1,
-              confirmedAt: 2,
-              endedAt: 3,
-            },
-          }
-        }
-      })
-      await host.emit('agent/created', { agent: host.agent })
-      return { host, service, executionId }
-    }
     const idleWorkspace = await tempWorkspace()
-    const idle = await seededHost(idleWorkspace)
+    const idle = await seedLeadReturnHost(idleWorkspace)
     expect(idle).toBeDefined()
     if (idle !== undefined) {
       await idle.host.emitAgent('subagent/end', {
@@ -1523,7 +1608,7 @@ describe('continuous execution Host integration', () => {
     }
 
     const busyWorkspace = await tempWorkspace()
-    const busy = await seededHost(busyWorkspace)
+    const busy = await seedLeadReturnHost(busyWorkspace)
     expect(busy).toBeDefined()
     if (busy !== undefined) {
       busy.host.setAgentStatus('running')
@@ -1545,7 +1630,7 @@ describe('continuous execution Host integration', () => {
     }
 
     const restartWorkspace = await tempWorkspace()
-    const beforeRestart = await seededHost(restartWorkspace)
+    const beforeRestart = await seedLeadReturnHost(restartWorkspace)
     expect(beforeRestart).toBeDefined()
     if (beforeRestart !== undefined) {
       beforeRestart.host.setAgentStatus('running')
@@ -1567,7 +1652,7 @@ describe('continuous execution Host integration', () => {
     }
 
     const stoppedWorkspace = await tempWorkspace()
-    const stopped = await seededHost(stoppedWorkspace)
+    const stopped = await seedLeadReturnHost(stoppedWorkspace)
     expect(stopped).toBeDefined()
     if (stopped !== undefined) {
       const stopResult = await stopped.service.stop(
@@ -1577,6 +1662,59 @@ describe('continuous execution Host integration', () => {
       expect(stopResult.ok).toBe(true)
       await stopped.service.deliverLeadReturns(stoppedWorkspace)
       expect(stopped.host.steered).toHaveLength(0)
+    }
+  })
+
+  it('routes live worker completion through the Goal Controller instead of a competing lead steer', async () => {
+    const workspace = await tempWorkspace()
+    const seeded = await seedLeadReturnHost(workspace)
+    expect(seeded).toBeDefined()
+    if (seeded === undefined) return
+    const notifications: Array<{ sessionId: string; event: Record<string, unknown> }> = []
+    seeded.host.provided.set('goalController', {
+      status: () => ({ state: 'RUNNING' }),
+      notify: async (sessionId: string, event: Record<string, unknown>) => {
+        notifications.push({ sessionId, event })
+      },
+    })
+    await seeded.host.emitAgent('subagent/end', {
+      id: 'child-a',
+      runId: 'run-a',
+      parentSessionId: 'session-1',
+      provider: 'spawn',
+      stopReason: 'completed',
+    })
+    await seeded.service.deliverLeadReturns(workspace)
+    expect(seeded.host.steered).toHaveLength(0)
+    expect(notifications).toHaveLength(1)
+    expect(notifications[0]?.sessionId).toBe('session-1')
+    expect(notifications[0]?.event.kind).toBe('worker-event')
+    expect(String(notifications[0]?.event.detail)).toContain('completed worker')
+  })
+
+  it('suppresses live worker lead returns while the controlled goal is paused or complete', async () => {
+    for (const state of ['PAUSED', 'COMPLETED']) {
+      const workspace = await tempWorkspace()
+      const seeded = await seedLeadReturnHost(workspace)
+      expect(seeded).toBeDefined()
+      if (seeded === undefined) continue
+      let notified = 0
+      seeded.host.provided.set('goalController', {
+        status: () => ({ state }),
+        notify: async () => {
+          notified += 1
+        },
+      })
+      await seeded.host.emitAgent('subagent/end', {
+        id: 'child-a',
+        runId: 'run-a',
+        parentSessionId: 'session-1',
+        provider: 'spawn',
+        stopReason: 'completed',
+      })
+      await seeded.service.deliverLeadReturns(workspace)
+      expect(seeded.host.steered).toHaveLength(0)
+      expect(notified).toBe(0)
     }
   })
 
@@ -1645,5 +1783,173 @@ describe('continuous execution Host integration', () => {
     expect((host.steered[0] as { source?: { kind?: string } }).source?.kind).toBe(
       'workflows-lead-return',
     )
+  })
+
+  it('routes worker completion to the active Change Lead and never falls back to the root for a parked assignment', async () => {
+    const workspace = await tempWorkspace()
+    await addChange(workspace, 'add-alpha')
+    const host = fakeHost(workspace)
+    enableHost(host)
+    const service = executionOf(host)
+    const intake = await service.recordOwnerEvent({
+      eventId: 'lead-route-event',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-1',
+      originTurn: 1,
+      workspaceId: workspace,
+      repositoryId: workspace,
+      scope: { kind: 'changes', changes: ['add-alpha'] },
+    })
+    expect(intake.status).toBe('authorized')
+    if (intake.status !== 'authorized') return
+    const executionId = String(intake.executionId)
+    const leadSteered: unknown[] = []
+    host.agents.push({
+      id: 'lead-alpha',
+      status: 'idle',
+      steer: (message: unknown) => {
+        leadSteered.push(message)
+      },
+      cancel: () => {},
+      inbox: { remove: () => true },
+    })
+    await mutateSignedState(workspace, (state) => {
+      const executions = state.executions as Record<
+        string,
+        { state: string; lanes: Array<Record<string, unknown>> }
+      >
+      const summary = executions[executionId]
+      if (summary === undefined) return
+      summary.state = 'running'
+      const lane = summary.lanes[0]
+      if (lane !== undefined) {
+        lane.state = 'running'
+        lane.worktree = workspace
+      }
+      state.assignments = {
+        'assignment-lead-route': {
+          assignmentId: 'assignment-lead-route',
+          executionId,
+          laneId: lane?.id,
+          kind: 'activation',
+          attemptState: 'exited',
+          parentSessionId: 'session-1',
+          childId: 'child-lead-route',
+          runId: 'run-lead-route',
+          root: workspace,
+          fingerprint: lane?.fingerprint,
+          tag: `lane-tag: ${String(lane?.id)}`,
+          generation: (summary as { generation?: number }).generation ?? 1,
+          startedAt: 1,
+          confirmedAt: 2,
+          endedAt: 3,
+        },
+      }
+      state.changeLeads = {
+        'add-alpha': {
+          assignmentId: 'change-lead:add-alpha',
+          change: 'add-alpha',
+          repositoryId: workspace,
+          rootExecutionId: executionId,
+          rootSessionId: 'session-1',
+          canonicalWorkspace: workspace,
+          branch: 'change/add-alpha',
+          generation: 1,
+          state: 'parked',
+          phase: 'implementing',
+          writing: false,
+          createdAt: 1,
+          updatedAt: 1,
+          completedOperations: [],
+          obligations: [],
+          delivery: { milestone: 'implementing', outstanding: [] },
+        },
+      }
+    })
+    const runtime = fakeRuntime()
+    host.runtimeRef.current = runtime.runtime
+    await service.deliverLeadReturns(workspace)
+    expect(host.steered).toHaveLength(0)
+    expect(leadSteered).toHaveLength(0)
+    await mutateSignedState(workspace, (state) => {
+      const leads = state.changeLeads as Record<string, Record<string, unknown>>
+      leads['add-alpha'] = {
+        ...leads['add-alpha'],
+        generation: 2,
+        leadSessionId: 'lead-alpha',
+        state: 'active',
+      }
+    })
+    await service.deliverLeadReturns(workspace)
+    expect(host.steered).toHaveLength(0)
+    expect(leadSteered).toHaveLength(1)
+    expect((leadSteered[0] as { source?: { kind?: string } }).source?.kind).toBe(
+      'workflows-lead-return',
+    )
+  })
+
+  it('refuses dependent archive gates until parent completion dependencies are satisfied', async () => {
+    const workspace = await tempWorkspace()
+    await addChange(workspace, 'add-alpha')
+    await addChange(workspace, 'add-beta')
+    const betaDirectory = join(workspace, 'openspec', 'changes', 'add-beta')
+    await mkdir(betaDirectory, { recursive: true })
+    await writeFile(
+      join(betaDirectory, 'dependencies.json'),
+      JSON.stringify([
+        {
+          id: 'add-beta->add-alpha:completion',
+          predecessor: 'add-alpha',
+          kind: 'completion',
+          prerequisite: 'archive and accepted main spec',
+          requiredRevision: 'archive-alpha',
+        },
+      ]),
+      'utf8',
+    )
+    const host = fakeHost(workspace)
+    enableHost(host)
+    const service = executionOf(host)
+    const intake = await service.recordOwnerEvent({
+      eventId: 'archive-dependency',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-1',
+      originTurn: 1,
+      workspaceId: workspace,
+      repositoryId: workspace,
+      scope: { kind: 'changes', changes: ['add-alpha', 'add-beta'] },
+    })
+    expect(intake.status).toBe('authorized')
+    const signed = await signedState(workspace)
+    const dependencies = signed.state.changeDependencies as Record<string, unknown>
+    expect(dependencies['add-beta->add-alpha:completion']).toBeDefined()
+    const gate = host.provided.get('workflowsArchiveGate') as {
+      authorizeAndCheck(
+        workspace: string,
+        change: string,
+      ): Promise<{ readonly ok: boolean; readonly reason?: string }>
+    }
+    const click = await gate.authorizeAndCheck(workspace, 'add-beta')
+    expect(click.ok).toBe(false)
+    expect(click.reason).toContain('unmet completion dependency')
+    let decision: { readonly kind?: string; readonly reason?: string } | undefined
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      decision = (await host.emit(
+        'tools/pre-execute',
+        {
+          agent: host.agent,
+          callId: `call-archive-${String(attempt)}`,
+          name: 'pwsh',
+          arguments: { command: 'openspec archive add-beta' },
+        },
+        async () => ({ kind: 'continue' }),
+      )) as { readonly kind?: string; readonly reason?: string } | undefined
+      if (decision?.kind === 'deny' && decision.reason?.includes('unmet completion dependency')) {
+        break
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    expect(decision?.kind).toBe('deny')
+    expect(decision?.reason).toContain('unmet completion dependency')
   })
 })

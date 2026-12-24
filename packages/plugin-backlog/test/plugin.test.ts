@@ -7,12 +7,13 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 // Any registration-time spawn would land here and fail this suite.
 const spawned = vi.hoisted(() => [] as string[])
-vi.mock('node:child_process', () => ({
-  execFile: (command: unknown) => {
+vi.mock('node:child_process', () => {
+  const refuse = (command: unknown): never => {
     spawned.push(String(command))
     throw new Error(`registration must not spawn ${String(command)}`)
-  },
-}))
+  }
+  return { execFile: refuse, spawn: refuse }
+})
 
 // Installed before the first dynamic import below, so a module-level network
 // call is caught even on the first load.
@@ -152,6 +153,29 @@ describe('backlog plugin', () => {
     }
     expect(spawned).toEqual([])
     expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('does not create, edit, or list scheduled tasks while registering', async () => {
+    const plugin = await loadPlugin()
+    const calls: string[] = []
+    const schedule = {
+      create: () => {
+        calls.push('create')
+        return Promise.reject(new Error('registration must not create a task'))
+      },
+      list: () => {
+        calls.push('list')
+        return Promise.resolve({ items: [], total: 0 })
+      },
+      edit: () => {
+        calls.push('edit')
+        return Promise.resolve(undefined)
+      },
+    }
+    const { ctx } = createContext({ schedule })
+    plugin.apply(ctx)
+    await Promise.resolve()
+    expect(calls).toEqual([])
   })
 
   it('lists the backlog skill with the bundled rank and its own asset directory', async () => {
@@ -337,6 +361,60 @@ describe('backlog plugin', () => {
         'auth',
       )
       expect(seen).toEqual([['/separate/change-workspace', 'auth']])
+
+      const malformed = plugin.reviewStatusService({
+        summaries: async () => ({}),
+        integrationPass: async () => 'false',
+        integrationStatus: async () => ({
+          readiness: { ready: 'false', state: 'incomplete', detail: '', remedy: '' },
+          state: 'incomplete',
+        }),
+      })
+      expect(malformed).toBeDefined()
+      if (malformed === undefined) throw new Error('the incompatible adapter was not bound')
+      await expect(
+        (malformed.integrationPass as (workspace: string, change: string) => Promise<unknown>)(
+          '/w',
+          'auth',
+        ),
+      ).rejects.toThrow(/integrationPass response is incompatible/u)
+      await expect(
+        (malformed.integrationStatus as (workspace: string, change: string) => Promise<unknown>)(
+          '/w',
+          'auth',
+        ),
+      ).rejects.toThrow(/integrationStatus response is incompatible/u)
+
+      const contradictory = plugin.reviewStatusService({
+        summaries: async () => ({}),
+        integrationStatus: async () => ({
+          readiness: { ready: true, state: 'incomplete', detail: 'task is live', remedy: 'wait' },
+          state: 'ready',
+        }),
+      })
+      expect(contradictory).toBeDefined()
+      if (contradictory === undefined) throw new Error('the contradictory adapter was not bound')
+      await expect(
+        (
+          contradictory.integrationStatus as (workspace: string, change: string) => Promise<unknown>
+        )('/w', 'auth'),
+      ).rejects.toThrow(/readiness\.ready is true only when readiness\.state is "ready"/u)
+
+      const unknownState = plugin.reviewStatusService({
+        summaries: async () => ({}),
+        integrationStatus: async () => ({
+          readiness: { ready: false, state: 'pending', detail: '', remedy: '' },
+          state: 'ready',
+        }),
+      })
+      expect(unknownState).toBeDefined()
+      if (unknownState === undefined) throw new Error('the unknown-state adapter was not bound')
+      await expect(
+        (unknownState.integrationStatus as (workspace: string, change: string) => Promise<unknown>)(
+          '/w',
+          'auth',
+        ),
+      ).rejects.toThrow(/readiness\.state must be/u)
     } finally {
       await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
     }

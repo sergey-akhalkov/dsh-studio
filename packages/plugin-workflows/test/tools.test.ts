@@ -5,6 +5,11 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { runWorkflowCommand } from '../src/host/commands.ts'
 import { type Definition, validateDefinition } from '../src/host/definitions.ts'
 import type { ExecutionResponse } from '../src/host/execution/contracts.ts'
+import {
+  captureAssessmentInputs,
+  createAssessmentSchedule,
+  recordAssessmentTrigger,
+} from '../src/host/execution/planning.ts'
 import type {
   ExecutionBeginResult,
   ExecutionStatusResult,
@@ -12,6 +17,7 @@ import type {
 } from '../src/host/execution/scope.ts'
 import { createInMemoryExecutionService, type ScopeResolver } from '../src/host/execution/scope.ts'
 import { HostAuth } from '../src/host/host-auth.ts'
+import { Config } from '../src/host/index.ts'
 import { registerActiveRunsContext, renderActiveRunsContext } from '../src/host/prompt.ts'
 import { createRun, type WorkflowRun } from '../src/host/runs.ts'
 import {
@@ -569,6 +575,199 @@ describe('workflows tool', () => {
   })
 })
 
+describe('execution review scheduler compatibility', () => {
+  it('accepts legacy continuousExecution alongside sessionReview and arms no second periodic timer', () => {
+    const config = Config({
+      continuousExecution: { enabled: false, maxWriteLanes: 8, assessmentIntervalSeconds: 1 },
+      sessionReview: { activeIntervalMinutes: 30 },
+    }) as unknown as {
+      continuousExecution: Record<string, unknown>
+      sessionReview: Record<string, unknown>
+    }
+    expect(config.continuousExecution).toEqual({
+      enabled: false,
+      maxWriteLanes: 8,
+      assessmentIntervalSeconds: 1,
+    })
+    expect(() =>
+      Config({
+        continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 1 },
+      } as never),
+    ).toThrow(/continuousExecution\.enabled.*qualification/u)
+    expect(config.sessionReview).toEqual({ enabled: true, activeIntervalMinutes: 30 })
+    let schedule = createAssessmentSchedule({
+      executionId: 'exec-1',
+      scopeRevision: 1,
+      intervalSeconds: 1,
+    })
+    expect(schedule.nextAssessmentAt).toBeNull()
+    schedule = recordAssessmentTrigger(schedule, {
+      triggerId: 'intake-1',
+      kind: 'intake',
+      observedAt: 0,
+      scopeRevision: 1,
+    }).schedule
+    const captured = captureAssessmentInputs(schedule, 0, { inputDigest: 'd0' })
+    expect(captured.capture?.triggerIds).toEqual(['intake-1'])
+    const later = captureAssessmentInputs(captured.schedule, 3_600_000, { inputDigest: 'd-hour' })
+    expect(later.capture).toBeNull()
+    expect(later.schedule.nextAssessmentAt).toBeNull()
+    expect(later.schedule.expiryCount).toBe(0)
+    expect(later.schedule.triggers.some((trigger) => trigger.kind === 'progress_expiry')).toBe(
+      false,
+    )
+  })
+})
+describe('requestOwnerOverride arguments', () => {
+  it('accepts an explicit review unit start with the flag', () => {
+    expect(
+      parseWorkflowsToolArgs({
+        action: 'start',
+        definitionId: 'task-review',
+        change: 'auth',
+        task: '0123456789abcdef',
+        requestOwnerOverride: true,
+      }),
+    ).toMatchObject({ requestOwnerOverride: true, task: '0123456789abcdef' })
+  })
+
+  it('rejects batch starts, other actions, missing targets, and non-boolean values', () => {
+    expect(() =>
+      parseWorkflowsToolArgs({ action: 'start', all: true, requestOwnerOverride: true }),
+    ).toThrow(/not available to batch starts/u)
+    expect(() =>
+      parseWorkflowsToolArgs({
+        action: 'resume',
+        runId: 'run-1',
+        requestOwnerOverride: true,
+      }),
+    ).toThrow(/only to the start action/u)
+    expect(() =>
+      parseWorkflowsToolArgs({
+        action: 'start',
+        definitionId: 'task-review',
+        requestOwnerOverride: true,
+      }),
+    ).toThrow(/needs the change/u)
+    expect(() =>
+      parseWorkflowsToolArgs({
+        action: 'start',
+        change: 'auth',
+        requestOwnerOverride: true,
+      }),
+    ).toThrow(/needs a review definitionId/u)
+    expect(() =>
+      parseWorkflowsToolArgs({
+        action: 'start',
+        definitionId: 'task-review',
+        change: 'auth',
+        requestOwnerOverride: 'yes',
+      }),
+    ).toThrow(/must be a boolean/u)
+  })
+
+  it('rejects non-review definitions, task reviews without a selector, and whole-scope selectors', async () => {
+    const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
+    const taskReview = definition('task-review', {
+      settings: {
+        allowModelStart: true,
+        risk: 'low',
+        gateOwnership: 'own',
+        maxBlocks: 3,
+        allowIntent: false,
+        gate: 'review',
+        gateIdentity: 'task-review',
+      },
+      steps: [
+        {
+          id: 'review',
+          title: 'Review the checked task',
+          executor: 'review',
+          review: { target: 'codex', instruction: 'review-task', scope: 'task' },
+          evidence: {
+            kind: 'record',
+            rule: 'task-review',
+            change: '{name}',
+            scope: 'task',
+            task: '{taskId}',
+            verdicts: ['PASS', 'ERROR'],
+            path: '.dsh/workflows/records/task-review/{name}/tasks/{taskId}.json',
+          },
+          next: 'end',
+          blockTurnClose: true,
+        },
+      ],
+    })
+    const wholeReview = definition('spec-review', {
+      settings: {
+        allowModelStart: true,
+        risk: 'low',
+        gateOwnership: 'own',
+        maxBlocks: 3,
+        allowIntent: false,
+        gate: 'review',
+        gateIdentity: 'spec-review',
+      },
+      steps: [
+        {
+          id: 'review',
+          title: 'Review the spec',
+          executor: 'review',
+          review: { target: 'codex', instruction: 'review-spec', scope: 'whole' },
+          evidence: {
+            kind: 'record',
+            rule: 'spec-review',
+            change: '{name}',
+            scope: 'whole',
+            phase: 'spec',
+            verdict: 'PASS',
+            digest: 'current',
+            path: '.dsh/workflows/records/spec-review/{name}/spec.json',
+          },
+          next: 'end',
+          blockTurnClose: true,
+        },
+      ],
+    })
+    const plain = definition('plain')
+    const target = host([taskReview, wholeReview, plain], [], calls)
+    await expect(
+      executeWorkflowsTool(
+        {
+          action: 'start',
+          definitionId: 'plain',
+          change: 'auth',
+          requestOwnerOverride: true,
+        },
+        target,
+      ),
+    ).rejects.toThrow(/only to a review start/u)
+    await expect(
+      executeWorkflowsTool(
+        {
+          action: 'start',
+          definitionId: 'task-review',
+          change: 'auth',
+          requestOwnerOverride: true,
+        },
+        target,
+      ),
+    ).rejects.toThrow(/needs one explicit task or section selector/u)
+    await expect(
+      executeWorkflowsTool(
+        {
+          action: 'start',
+          definitionId: 'spec-review',
+          change: 'auth',
+          section: '1',
+          requestOwnerOverride: true,
+        },
+        target,
+      ),
+    ).rejects.toThrow(/omit task and section/u)
+    expect(calls.starts).toBe(0)
+  })
+})
 describe('batch review start', () => {
   function settings(allowModelStart = true): Record<string, unknown> {
     return { allowModelStart, risk: 'low', gateOwnership: 'own', maxBlocks: 3, allowIntent: false }
@@ -669,6 +868,50 @@ describe('batch review start', () => {
     expect(calls.starts).toBe(0)
   })
 
+  it('reports five unchanged blocking units with stored dispositions and starts zero reviewers', async () => {
+    const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
+    const entry = definition('task-review', { settings: settings() })
+    let starts = 0
+    const due: DueReviewStart[] = [
+      ...Array.from({ length: 4 }, (_, index) => ({
+        definition: 'task-review',
+        change: `change-${String(index)}`,
+        unit: `1.${String(index + 1)} Unit ${String(index)}`,
+        selection: { change: `change-${String(index)}`, section: `1` },
+        disposition: 'needs_repair' as const,
+        detail: `FINDINGS at digest ${'a'.repeat(12)}…; findings 2`,
+      })),
+      {
+        definition: 'task-review',
+        change: 'change-error',
+        unit: '1.5 Error',
+        selection: { change: 'change-error', section: '1' },
+        disposition: 'review_error' as const,
+        detail: `ERROR (invalid-output) at digest ${'b'.repeat(12)}…; findings 0`,
+      },
+    ]
+    const target: WorkflowsToolHost = {
+      ...host([entry], [], calls),
+      dueReviewStarts: async () => due,
+      startRun: async () => {
+        starts += 1
+        return { run: runFor('/workspace'), firstStep: 'review' }
+      },
+    }
+    const text = await executeWorkflowsTool({ action: 'start', all: true }, target)
+    expect(text.split('\n')[0]).toBe(
+      '5 due review units: 0 started, 5 suppressed, 0 refused, 0 already live',
+    )
+    expect(text).toContain('change-0 task-review 1.1 Unit 0: suppressed (needs_repair:')
+    expect(text).toContain('change-3 task-review 1.4 Unit 3: suppressed (needs_repair:')
+    expect(text).toContain(
+      'change-error task-review 1.5 Error: suppressed (review_error: ERROR (invalid-output) at digest bbbbbbbbbbbb…; findings 0)',
+    )
+    expect(text).toContain('FINDINGS at digest aaaaaaaaaaaa')
+    expect(starts).toBe(0)
+    expect(calls.starts).toBe(0)
+  })
+
   it('bounds the report and turns one failed start into its own refusal line', async () => {
     const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
     const entry = definition('task-review', { settings: settings() })
@@ -751,6 +994,50 @@ describe('batch review start', () => {
     const text = await executeWorkflowsTool({ action: 'start', all: true }, target)
     expect(text.split('\n')[0]).toBe('2 due review units: 1 started, 1 refused, 0 already live')
     expect(text).toContain('refused (the host subagent service is unavailable)')
+    expect(calls.starts).toBe(2)
+  })
+
+  it('reports a policy-refused unit with its guidance while other batch units start', async () => {
+    const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
+    const entry = definition('spec-review', { settings: settings() })
+    const asks: string[] = []
+    const target: WorkflowsToolHost = {
+      ...host([entry], [], calls),
+      questions: {
+        ask: async () => {
+          asks.push('ask')
+          return { answer: 'yes' }
+        },
+      },
+      dueReviewStarts: async () => [
+        {
+          definition: 'spec-review',
+          change: 'auth',
+          unit: 'spec',
+          selection: { change: 'auth' },
+        },
+        {
+          definition: 'spec-review',
+          change: 'other',
+          unit: 'spec',
+          selection: { change: 'other' },
+        },
+      ],
+      startRun: async (_definition, _at, selection) => {
+        calls.starts += 1
+        if (selection?.change === 'auth') {
+          throw new Error(
+            'CYBER_POLICY permission refusal for auth phase spec: no approval was produced and unchanged redispatch is suspended; use /workflows retry-policy run-a',
+          )
+        }
+        return { run: runFor('/workspace', 'run-other'), firstStep: 'requirements' }
+      },
+    }
+    const text = await executeWorkflowsTool({ action: 'start', all: true }, target)
+    expect(text.split('\n')[0]).toBe('2 due review units: 1 started, 1 refused, 0 already live')
+    expect(text).toContain('refused (CYBER_POLICY')
+    expect(text).toContain(': started')
+    expect(asks).toEqual([])
     expect(calls.starts).toBe(2)
   })
 
@@ -860,6 +1147,64 @@ describe('workflows command and prompt context', () => {
     const no = { ...commandHost({}), questions: { ask: async () => ({ answer: 'no' }) } }
     expect(await runWorkflowCommand('install x.json', no)).toMatchObject({ kind: 'error' })
     expect(await runWorkflowCommand('unknown', host)).toMatchObject({ kind: 'error' })
+  })
+
+  it('confirms policy recovery only on an explicit non-timeout yes and passes the token once', async () => {
+    const calls: Record<string, number> = {}
+    const recovered: Array<readonly [string, string | undefined]> = []
+    const asked: string[] = []
+    const base = commandHost(calls)
+    const host = {
+      ...base,
+      questions: {
+        ask: async (request: { question: string }) => {
+          asked.push(request.question)
+          return { answer: 'yes' }
+        },
+      },
+      retryPolicyQuestion: async (runId: string) => ({
+        question: `Confirm one recovery for ${runId}?`,
+        token: 'single-use-token',
+      }),
+      retryPolicy: async (runId: string, token?: string) => {
+        recovered.push([runId, token])
+        return { ok: true, text: 'one-review policy recovery authorized' }
+      },
+    }
+    expect(await runWorkflowCommand('retry-policy run-1', host)).toEqual({
+      kind: 'result',
+      text: 'one-review policy recovery authorized',
+    })
+    expect(recovered).toEqual([['run-1', 'single-use-token']])
+    expect(asked).toEqual(['Confirm one recovery for run-1?'])
+
+    for (const answer of [
+      { answer: 'no' },
+      { answer: 'yes!' },
+      { timedOut: true, answer: 'yes' },
+      {},
+    ]) {
+      const refusedHost = {
+        ...host,
+        questions: { ask: async () => answer },
+        retryPolicy: async (runId: string, token?: string) => {
+          recovered.push([runId, token])
+          return { ok: true, text: 'must not dispatch' }
+        },
+      }
+      const result = await runWorkflowCommand('retry-policy run-2', refusedHost)
+      expect(result.kind).toBe('error')
+      expect(result.text).toContain('not confirmed')
+    }
+    expect(recovered).toEqual([['run-1', 'single-use-token']])
+
+    const unavailable = await runWorkflowCommand('retry-policy run-1', base)
+    expect(unavailable.kind).toBe('error')
+    expect(unavailable.text).toContain('unavailable')
+    expect(await runWorkflowCommand('retry-policy', host)).toMatchObject({ kind: 'error' })
+    expect(await runWorkflowCommand('retry-policy run-1 extra', host)).toMatchObject({
+      kind: 'error',
+    })
   })
 
   it('renders no context when no run is active and caps the active lines', () => {

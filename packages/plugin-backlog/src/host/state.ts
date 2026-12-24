@@ -230,14 +230,15 @@ async function removeStaleGuard(
 export async function withStateLock<T>(
   file: string,
   action: () => Promise<T>,
-  options: { readonly staleMs?: number } = {},
+  options: { readonly staleMs?: number; readonly waitMs?: number } = {},
 ): Promise<T> {
   const staleMs = options.staleMs ?? STATE_LOCK_STALE_MS
+  const waitMs = options.waitMs ?? STATE_LOCK_TIMEOUT_MS
   const guard = `${file}.guard`
   const recovery = `${guard}.recovery`
   const token = `${process.pid}-${randomUUID()}`
   await mkdir(dirname(guard), { recursive: true })
-  const deadline = Date.now() + STATE_LOCK_TIMEOUT_MS
+  const deadline = Date.now() + waitMs
   for (;;) {
     if (await createGuard(guard, token)) break
     const observed = await readGuard(guard)
@@ -940,6 +941,8 @@ export function readPresentation(
 export interface ApprovalRecord {
   /** The GitHub review id: the REST API numbers it, the CLI may report a string. */
   readonly reviewId: number | string
+  /** The GraphQL review node id of the same review, when both are known. */
+  readonly nodeId?: string
   readonly commitSha: string
   readonly approvedAt: string
 }
@@ -968,7 +971,7 @@ export interface ArchiveRecord {
   readonly h1: string
   /** The archive commit the owner reviews before the merge; a base merge never rewrites it. */
   readonly h2: string
-  /** The branch head awaiting the owner's approval after a base merge; `h2` stays the archive commit. */
+  /** Legacy recorded successor; `h2` is the only archive head a merge may accept. */
   readonly branchHead?: string
   readonly archivedAt: string
   /** The owner's standing H1 review identity retained across the archive cycle. */
@@ -988,8 +991,17 @@ export interface ArchiveRecord {
 export interface MonitorRecord {
   /** Owner reviews already handled; a review is never processed twice. */
   readonly processedReviews?: readonly (number | string)[]
-  /** When the one escalation was sent, so a stall or repeat failure escalates once. */
+  /** Legacy single-escalation timestamp; conflict evidence is keyed by conflictEscalation. */
   readonly escalatedAt?: string
+  /** The conflict pair whose escalation was sent; untouched by CI result changes. */
+  readonly conflictEscalation?: {
+    readonly baseHead: string
+    readonly branchHead: string
+  }
+  /** When the repeated check-failure notification was sent; cleared on green recovery. */
+  readonly checkNotificationAt?: string
+  /** When the owner-review stall notification was sent; cleared by a new presentation. */
+  readonly stallEscalatedAt?: string
   /** Consecutive red or failed observations behind the repeated-failure escalation. */
   readonly failures?: number
   /** The newest owner remark already handled; an older remark never re-triggers. */
@@ -1322,6 +1334,9 @@ export function withPublicationLock<T>(
   // guard heartbeat if a run can legitimately outlive it.
   return withStateLock(publicationFile(root, job), action, {
     staleMs: PUBLICATION_LOCK_STALE_MS,
+    // A concurrent observer waits through the same slow-search/create bound
+    // before re-reading the marker, so deduplication stays serialized.
+    waitMs: PUBLICATION_LOCK_STALE_MS,
   })
 }
 

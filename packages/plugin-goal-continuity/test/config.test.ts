@@ -51,6 +51,7 @@ describe('goal continuity configuration', () => {
   it('applies the documented defaults', () => {
     expect(DEFAULT_CONFIG).toEqual({
       enabled: true,
+      supervise: true,
       resumeAfterRestart: 'unattended',
       resumeAfterUserStop: 'never',
       autoGoal: 'substantial',
@@ -74,12 +75,15 @@ describe('goal continuity configuration', () => {
     expect(Object.isFrozen(DEFAULT_CONFIG.recovery)).toBe(true)
     expect(resolveConfig(undefined)).toEqual(DEFAULT_CONFIG)
     expect(resolveConfig({})).toEqual(DEFAULT_CONFIG)
+    expect(resolveConfig({ supervise: false }).supervise).toBe(false)
+    expect(() => resolveConfig({ supervise: 'no' } as never)).toThrow(/supervise/u)
   })
 
   it('accepts every documented override', () => {
     expect(
       resolveConfig({
         enabled: false,
+        supervise: false,
         resumeAfterRestart: 'unattended',
         resumeAfterUserStop: 'never',
         autoGoal: 'checkpoint',
@@ -123,6 +127,7 @@ describe('goal continuity configuration', () => {
       }),
     ).toEqual({
       enabled: false,
+      supervise: false,
       resumeAfterRestart: 'unattended',
       resumeAfterUserStop: 'never',
       autoGoal: 'checkpoint',

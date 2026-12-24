@@ -5,11 +5,15 @@ import { describe, expect, it } from 'vitest'
 import { parse as parseYaml } from 'yaml'
 import { rootDir } from '../lib/workspace.ts'
 import {
+  assertBaselineGoalComposition,
   assertCodexRouteDefaults,
+  assertGoalComposition,
   assertGoalContinuityDefaults,
   assertLazyOptOutComposition,
   assertNoRemovedNuphusPackage,
   assertSerenaComposition,
+  assertTargetGoalComposition,
+  EXPECTED_GOAL_COMPOSITION,
   findPackageManifest,
   rowBlock,
 } from '../validate-composition.ts'
@@ -53,6 +57,78 @@ describe('setup goal-continuity defaults', () => {
     expect(misplaced).not.toBe(row)
     expect(() => assertGoalContinuityDefaults(misplaced, 'defaults.yml')).toThrow(
       /maxContinuityStops/u,
+    )
+  })
+})
+
+describe('goal execution composition validation modes', () => {
+  const controllerRow = [
+    '- id: dsh-studio-goal-controller',
+    '  config:',
+    '    enabled: true',
+    '    retryDelaysMs:',
+    '      - 5000',
+    '      - 15000',
+    '    leaseMs: 120000',
+    '    reconcileIntervalMs: 30000',
+    '    roundCeilingIncrement: 1000',
+  ].join('\n')
+  const workflowsRow = [
+    '- id: dsh-studio-workflows',
+    '  config:',
+    '    checkpointApplicability:',
+    '      minToolCalls: 4',
+    '    reviewers:',
+    '      flash:',
+    '        provider: spawn',
+    '    reviewAutostart: false',
+  ].join('\n')
+  const baselineDump = [
+    row,
+    controllerRow.replace('  config:', '  disabled: true\n  config:'),
+    '- id: goal-round-driver',
+    workflowsRow,
+  ].join('\n')
+  const targetDump = [
+    row.replace('supervise: true', 'supervise: false'),
+    controllerRow,
+    '- id: goal-round-driver\n  disabled: true',
+    workflowsRow,
+  ].join('\n')
+
+  it('keeps the previous stack as the shipped baseline while the target switch is pending', () => {
+    expect(EXPECTED_GOAL_COMPOSITION).toBe('baseline')
+    expect(() => assertGoalComposition(baselineDump, 'baseline', 'fixture')).not.toThrow()
+    expect(() => assertBaselineGoalComposition(baselineDump, 'fixture')).not.toThrow()
+    expect(() => assertTargetGoalComposition(baselineDump, 'fixture')).toThrow(
+      /goal-controller row is disabled/u,
+    )
+  })
+
+  it('validates exclusive target ownership while retaining Workflows and checkpoint', () => {
+    expect(() => assertGoalComposition(targetDump, 'target', 'fixture')).not.toThrow()
+    expect(() => assertTargetGoalComposition(targetDump, 'fixture')).not.toThrow()
+    expect(() => assertBaselineGoalComposition(targetDump, 'fixture')).toThrow(
+      /goal-controller row is enabled|goal-continuity row lacks "supervise: true"/u,
+    )
+  })
+
+  it('rejects a target that loses Workflows, checkpoint, or exclusive supervisor control', () => {
+    const noWorkflows = targetDump.replace(workflowsRow, '')
+    expect(() => assertTargetGoalComposition(noWorkflows, 'fixture')).toThrow(
+      /target Workflows row is missing/u,
+    )
+    const disabledCheckpoint = targetDump.replace(
+      '    checkpoint:\n      enabled: true',
+      '    checkpoint:\n      enabled: false',
+    )
+    expect(disabledCheckpoint).not.toBe(targetDump)
+    expect(() => assertTargetGoalComposition(disabledCheckpoint, 'fixture')).toThrow(
+      /lost the enabled checkpoint/u,
+    )
+    const legacySupervisor = targetDump.replace('supervise: false', 'supervise: true')
+    expect(() => assertTargetGoalComposition(legacySupervisor, 'fixture')).toThrow(
+      /must set supervise: false/u,
     )
   })
 })

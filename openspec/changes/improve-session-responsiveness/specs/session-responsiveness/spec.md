@@ -64,4 +64,4 @@ On the controlled bench, p95 SHALL be at most 100 ms from each Open or Stop clic
 #### Scenario: Compare two history sizes
 
 - **WHEN** the same bench exercises a small history and a large history under otherwise equivalent conditions
-- **THEN** each history size meets each p95 threshold independently, and request-to-first-chunk latency is reported separately
+- **THEN** each history size meets each p95 threshold independently, request-to-first-chunk latency is reported separately, and exceeding a threshold in either history size or leaving a target unmeasured excludes successful acceptance

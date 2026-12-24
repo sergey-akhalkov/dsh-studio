@@ -52,6 +52,7 @@ export function parseWorkflowsToolArgs(value) {
         'evidence',
         'task',
         'section',
+        'requestOwnerOverride',
         'status',
         'reason',
         'scope',
@@ -146,6 +147,20 @@ export function parseWorkflowsToolArgs(value) {
     const all = args.all;
     if (all !== undefined && typeof all !== 'boolean')
         fail('all must be a boolean');
+    const requestOwnerOverride = args.requestOwnerOverride;
+    if (requestOwnerOverride !== undefined && typeof requestOwnerOverride !== 'boolean') {
+        fail('requestOwnerOverride must be a boolean');
+    }
+    if (requestOwnerOverride === true) {
+        if (action !== 'start')
+            fail('requestOwnerOverride is available only to the start action');
+        if (all === true)
+            fail('requestOwnerOverride is not available to batch starts');
+        if (definitionId === undefined)
+            fail('requestOwnerOverride needs a review definitionId');
+        if (change === undefined)
+            fail('requestOwnerOverride needs the change it reviews');
+    }
     let scope;
     if (args.scope !== undefined) {
         const raw = objectArgs(args.scope);
@@ -292,6 +307,7 @@ export function parseWorkflowsToolArgs(value) {
         ...(evidence === undefined ? {} : { evidence }),
         ...(task === undefined ? {} : { task }),
         ...(section === undefined ? {} : { section }),
+        ...(requestOwnerOverride === undefined ? {} : { requestOwnerOverride }),
         ...(status === undefined ? {} : { status }),
         ...(reason === undefined ? {} : { reason }),
         ...(scope === undefined ? {} : { scope }),
@@ -351,8 +367,12 @@ function batchLine(text, max = MAX_BATCH_LINE_CHARS) {
  * reason never clips away the definition, the unit, or the outcome.
  */
 function batchUnitLine(entry) {
-    const reason = clipField(entry.reason ?? 'no reason', MAX_BATCH_REASON_CHARS);
-    const tail = entry.outcome === 'refused' ? `: refused (${reason})` : `: ${entry.outcome}`;
+    const reason = clipField(entry.reason ?? 'no reason', entry.outcome === 'suppressed' ? 110 : MAX_BATCH_REASON_CHARS);
+    const tail = entry.outcome === 'refused'
+        ? `: refused (${reason})`
+        : entry.outcome === 'suppressed'
+            ? `: suppressed (${entry.disposition ?? 'blocked'}: ${reason})`
+            : `: ${entry.outcome}`;
     const head = `- ${clipField(entry.change, MAX_BATCH_CHANGE_CHARS)} ${clipField(entry.definition, 24)} ${clipField(entry.unit, MAX_BATCH_UNIT_CHARS)}`;
     return batchLine(`${head}${tail}`);
 }
@@ -376,6 +396,14 @@ async function startDueReviews(host, at) {
     const issued = due.map(async (unit) => {
         if (unit.live === true)
             return { ...fields(unit), outcome: 'live' };
+        if (unit.disposition !== undefined) {
+            return {
+                ...fields(unit),
+                outcome: 'suppressed',
+                disposition: unit.disposition,
+                ...(unit.detail === undefined ? {} : { reason: unit.detail }),
+            };
+        }
         const definition = host.definitions.find((entry) => entry.id === unit.definition);
         if (definition === undefined) {
             return {
@@ -436,9 +464,12 @@ async function startDueReviews(host, at) {
         });
     const started = outcomes.filter((entry) => entry.outcome === 'started').length;
     const live = outcomes.filter((entry) => entry.outcome === 'live').length;
-    const lines = [
-        `${String(outcomes.length)} due review unit${outcomes.length === 1 ? '' : 's'}: ${String(started)} started, ${String(outcomes.length - started - live)} refused, ${String(live)} already live`,
-    ];
+    const suppressed = outcomes.filter((entry) => entry.outcome === 'suppressed').length;
+    const refused = outcomes.length - started - live - suppressed;
+    const summary = suppressed === 0
+        ? `${String(outcomes.length)} due review unit${outcomes.length === 1 ? '' : 's'}: ${String(started)} started, ${String(refused)} refused, ${String(live)} already live`
+        : `${String(outcomes.length)} due review unit${outcomes.length === 1 ? '' : 's'}: ${String(started)} started, ${String(suppressed)} suppressed, ${String(refused)} refused, ${String(live)} already live`;
+    const lines = [summary];
     for (const entry of outcomes.slice(0, MAX_BATCH_UNIT_LINES)) {
         lines.push(batchUnitLine(entry));
     }
@@ -488,6 +519,7 @@ function mutationFingerprint(operation, request) {
         request.change ?? null,
         request.task ?? null,
         request.section ?? null,
+        request.requestOwnerOverride === true ? true : null,
     ]);
 }
 function abortReason(signal) {
@@ -530,7 +562,7 @@ function queueMutation(host, operation, request, admit) {
     return JSON.stringify(result.receipt);
 }
 /** The admission half of a start: bounded run-limit check, user confirmation, durable start. */
-async function admitStartRun(host, definition, at, selection, signal, requestId) {
+async function admitStartRun(host, definition, at, selection, signal, requestId, requestOwnerOverride) {
     throwIfStopped(host, signal);
     const maxRuns = host.maxRuns ?? 20;
     // A review start is bounded by the plan, not by the run history, so it
@@ -548,11 +580,15 @@ async function admitStartRun(host, definition, at, selection, signal, requestId)
     }
     throwIfStopped(host, signal);
     if (signal === undefined && requestId === undefined) {
+        if (requestOwnerOverride === true) {
+            return await host.startRun(definition, at, selection, { requestOwnerOverride: true });
+        }
         return await host.startRun(definition, at, selection);
     }
     return await host.startRun(definition, at, selection, {
         ...(signal === undefined ? {} : { signal }),
         ...(requestId === undefined ? {} : { requestId }),
+        ...(requestOwnerOverride === true ? { requestOwnerOverride: true } : {}),
     });
 }
 /** Execute one tool action. */
@@ -590,6 +626,19 @@ export async function executeWorkflowsTool(value, host, requestedAt) {
             if (!definition.settings.allowModelStart) {
                 fail(`definition "${definition.id}" refuses a model start; the user must run /workflows run ${definition.id}`);
             }
+            if (request.requestOwnerOverride === true) {
+                const reviewStep = definition.steps.find((step) => step.executor === 'review');
+                if (reviewStep === undefined) {
+                    fail(`requestOwnerOverride is available only to a review start, not "${definition.id}"`);
+                }
+                const taskScoped = reviewStep.review?.scope === 'task';
+                if (taskScoped && request.task === undefined && request.section === undefined) {
+                    fail('requestOwnerOverride needs one explicit task or section selector for a task-scoped review');
+                }
+                if (!taskScoped && (request.task !== undefined || request.section !== undefined)) {
+                    fail(`definition "${definition.id}" reviews the whole scope; omit task and section`);
+                }
+            }
             const selection = request.change === undefined && request.task === undefined && request.section === undefined
                 ? undefined
                 : {
@@ -599,7 +648,7 @@ export async function executeWorkflowsTool(value, host, requestedAt) {
                 };
             if (host.enqueueWorkflowsMutation !== undefined) {
                 return queueMutation(host, 'start', request, async (signal, requestId) => {
-                    const started = await admitStartRun(host, definition, at, selection, signal, requestId);
+                    const started = await admitStartRun(host, definition, at, selection, signal, requestId, request.requestOwnerOverride === true);
                     const failedStep = started.run.steps.find((step) => step.state === 'failed');
                     if (failedStep !== undefined || started.run.status === 'failed') {
                         return {
@@ -631,7 +680,7 @@ export async function executeWorkflowsTool(value, host, requestedAt) {
                     };
                 });
             }
-            const started = await admitStartRun(host, definition, at, selection);
+            const started = await admitStartRun(host, definition, at, selection, undefined, undefined, request.requestOwnerOverride === true);
             return `run ${started.run.id} started at step "${started.firstStep}"`;
         }
         case 'resume': {
@@ -921,6 +970,44 @@ function serializeExecutionResponse(response) {
         !Array.isArray(response) &&
         response.ok === true) {
         const record = response;
+        const portfolio = record.changePortfolio;
+        if (typeof portfolio === 'object' && portfolio !== null) {
+            const view = portfolio;
+            const items = Array.isArray(view.changes?.items) ? view.changes.items : [];
+            if (items.length > 1) {
+                const originalOffset = typeof view.offset === 'number' ? view.offset : 0;
+                const total = typeof view.changes?.total === 'number'
+                    ? view.changes.total
+                    : typeof view.totalChanges === 'number'
+                        ? view.totalChanges
+                        : items.length;
+                for (let keep = items.length - 1; keep >= 1; keep -= 1) {
+                    const kept = items.slice(0, keep);
+                    const nextOffset = originalOffset + keep < total ? originalOffset + keep : undefined;
+                    const compressedPortfolio = {
+                        ...portfolio,
+                        changes: {
+                            ...view.changes,
+                            items: kept,
+                            truncated: true,
+                        },
+                        offset: originalOffset,
+                    };
+                    if (nextOffset === undefined)
+                        delete compressedPortfolio.nextOffset;
+                    else
+                        compressedPortfolio.nextOffset = nextOffset;
+                    const candidate = JSON.stringify({
+                        ...record,
+                        changePortfolio: compressedPortfolio,
+                        bounded: true,
+                        omitted: { changePortfolio: items.length - keep },
+                    });
+                    if (candidate.length <= MAX_EXECUTION_RESPONSE_CHARS)
+                        return candidate;
+                }
+            }
+        }
         const boundedFields = [
             'outcomes',
             'units',

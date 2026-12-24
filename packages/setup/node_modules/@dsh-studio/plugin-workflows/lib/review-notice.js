@@ -233,8 +233,30 @@ export function deliverReviewNotice(agent, notice, childId) {
             warnBounded(agent, `workflows: skipped the forwarded review notice for child "${childId}"; the session is not registered`);
             return false;
         }
-        if (agent.status === 'idle')
+        if (agent.status === 'idle') {
+            const controller = ctx.get?.('goalController');
+            const status = controller?.status?.(agent.id);
+            if (status?.state === 'PAUSED' || status?.state === 'COMPLETED')
+                return false;
+            if (status?.state !== undefined &&
+                status.state !== 'absent' &&
+                status.state !== 'COMPLETED' &&
+                status.state !== 'PAUSED' &&
+                typeof controller?.notify === 'function') {
+                const text = (notice.content ?? [])
+                    .map((part) => typeof part === 'object' && part !== null && 'text' in part ? String(part.text) : '')
+                    .join(' ')
+                    .slice(0, 400);
+                void controller
+                    .notify(agent.id, {
+                    kind: 'worker-event',
+                    detail: `review notice for child ${childId}: ${text}`,
+                })
+                    .catch(() => undefined);
+                return true;
+            }
             agent.followup(notice);
+        }
         else
             agent.steer(notice);
         return true;

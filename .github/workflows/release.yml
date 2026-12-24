@@ -1,4 +1,5 @@
 name: release
+run-name: ${{ (github.event_name == 'workflow_dispatch' && inputs.resume_sha != '') && format('release recovery {0} {1}', inputs.resume_sha, inputs.resume_stage) || github.workflow }}
 
 on:
   pull_request:
@@ -161,14 +162,18 @@ jobs:
       actions: read
       contents: read
       issues: read
+      statuses: read
     outputs:
       version: ${{ steps.check.outputs.version }}
       publish: ${{ steps.check.outputs.publish }}
       automated: ${{ steps.check.outputs.automated }}
+      baseline_tag: ${{ steps.check.outputs.baseline_tag }}
+      release_head: ${{ steps.check.outputs.release_head }}
       previous_version: ${{ steps.check.outputs.previous_version }}
       release_sha: ${{ steps.check.outputs.release_sha }}
       resume_stage: ${{ steps.check.outputs.resume_stage }}
       resume: ${{ steps.check.outputs.resume }}
+      closeout_completed: ${{ steps.check.outputs.closeout_completed }}
     steps:
       - name: Check out the pushed commit with its tags
         uses: actions/checkout@v4
@@ -176,10 +181,19 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.resume_sha != '' && inputs.resume_sha || github.sha }}
 
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.28.5
+
       - name: Install Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
 
       - name: Fetch all tags and main
         run: |
@@ -325,12 +339,15 @@ jobs:
     needs: [gate, release]
     if: |
       always() && needs.gate.result == 'success' && (
-        needs.release.result == 'success' || needs.gate.outputs.resume_stage == 'close-issues'
+        needs.release.result == 'success' ||
+        (needs.gate.outputs.resume_stage == 'close-issues' && needs.gate.outputs.closeout_completed != 'true')
       )
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
       issues: write
+      statuses: write
     steps:
       # The window is previous tag .. tag, so the planner needs the tag history.
       - name: Check out the pushed commit with its tags
@@ -348,4 +365,32 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: node scripts/close-issues.ts --apply --version "v${{ needs.gate.outputs.version }}"
+          AUTOMATED: ${{ needs.gate.outputs.automated }}
+          BASELINE_TAG: ${{ needs.gate.outputs.baseline_tag }}
+          RELEASE_HEAD: ${{ needs.gate.outputs.release_head }}
+        run: |
+          if [ "$AUTOMATED" = "true" ]; then
+            if [ -z "$BASELINE_TAG" ] || [ -z "$RELEASE_HEAD" ]; then
+              echo "automated release gate returned no verified baseline tag or release head" >&2
+              exit 1
+            fi
+            node scripts/close-issues.ts --apply --version "v${{ needs.gate.outputs.version }}" --from "$BASELINE_TAG" --to "$RELEASE_HEAD"
+          else
+            node scripts/close-issues.ts --apply --version "v${{ needs.gate.outputs.version }}"
+          fi
+
+      - name: Record closeout success status
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh api -X POST "repos/$GH_REPO/statuses/${{ needs.gate.outputs.release_sha }}" -f state=success -f context=dsh-studio/closeout -f description="Issue closeout completed"
+
+      - name: Record closeout failure status
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh api -X POST "repos/$GH_REPO/statuses/${{ needs.gate.outputs.release_sha }}" -f state=failure -f context=dsh-studio/closeout -f description="Issue closeout failed; recovery required"

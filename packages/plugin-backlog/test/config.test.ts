@@ -106,6 +106,54 @@ describe('backlog registry', () => {
     expect(DEFAULT_LABELS.dependencies).toBe('dependencies-updates')
   })
 
+  it('loads release, dependency-update, and tokenomics together with all six supported kinds', () => {
+    const resolved = config(
+      JSON.stringify({
+        jobs: [
+          { id: 'release', enabled: true },
+          { id: 'dependency-update', enabled: true },
+          { id: 'tokenomics', enabled: true },
+        ],
+      }),
+    )
+    expect(resolved.jobs.filter((job) => job.enabled && job.id !== 'monitor')).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: 'tokenomics', kind: 'discovery', enabled: true }),
+        expect.objectContaining({
+          id: 'dependency-update',
+          kind: 'dependency-update',
+          enabled: true,
+        }),
+        expect.objectContaining({ id: 'release', kind: 'release', enabled: true }),
+      ]),
+    )
+    expect(new Set(resolved.jobs.map((job) => job.kind))).toEqual(
+      new Set([
+        'proposal',
+        'discovery',
+        'implementation',
+        'dependency-update',
+        'monitor',
+        'release',
+      ]),
+    )
+    expect(resolved.jobs.filter((job) => job.kind === 'monitor')).toHaveLength(1)
+    expect(() =>
+      config(
+        JSON.stringify({
+          jobs: [
+            {
+              id: 'extra',
+              kind: 'publish',
+              skill: 'backlog-x',
+              rrule: 'DTSTART:20270101T000000Z\nRRULE:FREQ=DAILY',
+            },
+          ],
+        }),
+      ),
+    ).toThrow(/jobs\[0\]\.kind.*publish.*release/u)
+  })
+
   it('ships the release job disabled with backlog-release, 06:15 UTC daily, and cap 1', () => {
     const resolved = config(undefined)
     expect(resolved.jobs.filter((job) => job.kind === 'release')).toEqual([
@@ -144,6 +192,20 @@ describe('backlog registry', () => {
     expect(() => config(JSON.stringify({ jobs: [{ id: 'release', kind: 'publish' }] }))).toThrow(
       /jobs\[0\]\.kind.*publish.*release/u,
     )
+    expect(() =>
+      config(
+        JSON.stringify({
+          jobs: [{ id: 'release', rrule: 'DTSTART:20260230T061500Z\nRRULE:FREQ=DAILY' }],
+        }),
+      ),
+    ).toThrow(/invalid DTSTART/u)
+    expect(() =>
+      config(
+        JSON.stringify({
+          jobs: [{ id: 'release', rrule: 'DTSTART:20260101T061500Z\nRRULE:FREQ=DAILY;INTERVAL=0' }],
+        }),
+      ),
+    ).toThrow(/invalid INTERVAL/u)
     // Every pre-existing kind remains accepted; monitor stays single.
     for (const kind of [
       'proposal',
@@ -169,6 +231,116 @@ describe('backlog registry', () => {
       ).toBe(true)
     }
     expect(config(undefined).jobs.filter((job) => job.kind === 'monitor')).toHaveLength(1)
+  })
+
+  it('preserves an existing custom release-id job with another kind and enabled defaulting to true', () => {
+    const resolved = config(
+      JSON.stringify({
+        jobs: [
+          {
+            id: 'release',
+            kind: 'discovery',
+            skill: 'backlog-docs',
+            cap: 1,
+            rrule: 'DTSTART:20260101T061500Z\nRRULE:FREQ=WEEKLY',
+          },
+        ],
+      }),
+    )
+    const job = resolved.jobs.find((entry) => entry.id === 'release')
+    expect(job).toMatchObject({ kind: 'discovery', skill: 'backlog-docs', enabled: true })
+    expect(resolved.jobs.some((entry) => entry.kind === 'release')).toBe(false)
+  })
+
+  it('preserves standard job field-merge behavior when an entry changes kind', () => {
+    const rrule = 'DTSTART:20260101T061500Z\nRRULE:FREQ=DAILY'
+    const dependency = config(
+      JSON.stringify({
+        jobs: [
+          {
+            id: 'dependency-update',
+            kind: 'discovery',
+            skill: 'backlog-refactoring',
+            rrule,
+          },
+        ],
+      }),
+    )
+    expect(dependency.jobs.find((job) => job.id === 'dependency-update')).toMatchObject({
+      kind: 'discovery',
+      skill: 'backlog-refactoring',
+      enabled: false,
+      rrule,
+      cap: 1,
+    })
+    const proposal = config(
+      JSON.stringify({
+        jobs: [{ id: 'proposal', kind: 'discovery', skill: 'backlog-refactoring' }],
+      }),
+    )
+    expect(proposal.jobs.find((job) => job.id === 'proposal')).toMatchObject({
+      kind: 'discovery',
+      skill: 'backlog-refactoring',
+      enabled: true,
+      rrule: 'DTSTART:20260101T033000Z\nRRULE:FREQ=DAILY',
+      cap: 1,
+    })
+  })
+
+  it('does not implicitly enable a new release-kind job without an explicit enabled true', () => {
+    const resolved = config(
+      JSON.stringify({
+        jobs: [
+          { id: 'release', enabled: false },
+          {
+            id: 'extra-release',
+            kind: 'release',
+            skill: 'backlog-release',
+            rrule: 'DTSTART:20260101T061500Z\nRRULE:FREQ=DAILY',
+          },
+        ],
+      }),
+    )
+    expect(resolved.jobs.find((job) => job.id === 'extra-release')?.enabled).toBe(false)
+    expect(resolved.jobs.some((job) => job.kind === 'release' && job.enabled)).toBe(false)
+  })
+
+  it('requires explicit enabled true when a standard task changes kind to release', () => {
+    const rrule = 'DTSTART:20260101T061500Z\nRRULE:FREQ=DAILY'
+    const implicit = config(
+      JSON.stringify({
+        jobs: [
+          { id: 'release', enabled: false },
+          { id: 'proposal', kind: 'release', skill: 'backlog-release', rrule },
+        ],
+      }),
+    )
+    expect(implicit.jobs.find((job) => job.id === 'proposal')).toEqual({
+      id: 'proposal',
+      kind: 'release',
+      skill: 'backlog-release',
+      enabled: false,
+      rrule,
+      cap: 1,
+    })
+    expect(implicit.jobs.some((job) => job.kind === 'release' && job.enabled)).toBe(false)
+    const explicit = config(
+      JSON.stringify({
+        jobs: [
+          { id: 'release', enabled: false },
+          { id: 'proposal', kind: 'release', skill: 'backlog-release', rrule, enabled: true },
+        ],
+      }),
+    )
+    expect(explicit.jobs.find((job) => job.id === 'proposal')?.enabled).toBe(true)
+    const merged = config(JSON.stringify({ jobs: [{ id: 'proposal', kind: 'release' }] }))
+    expect(merged.jobs.find((job) => job.id === 'proposal')).toMatchObject({
+      kind: 'release',
+      skill: 'backlog-proposal',
+      enabled: false,
+      rrule: 'DTSTART:20260101T033000Z\nRRULE:FREQ=DAILY',
+      cap: 1,
+    })
   })
 
   it('ships the performance-tuning discovery job disabled with its daily 03:00 UTC rule', () => {

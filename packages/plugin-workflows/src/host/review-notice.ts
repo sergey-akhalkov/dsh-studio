@@ -315,8 +315,38 @@ export function deliverReviewNotice(agent: Agent, notice: ReviewNotice, childId:
       )
       return false
     }
-    if (agent.status === 'idle') agent.followup(notice)
-    else agent.steer(notice)
+    if (agent.status === 'idle') {
+      const controller = ctx.get?.('goalController') as
+        | {
+            status?: (sessionId: string) => { state?: string }
+            notify?: (sessionId: string, event: Record<string, unknown>) => Promise<void>
+          }
+        | undefined
+      const status = controller?.status?.(agent.id)
+      if (status?.state === 'PAUSED' || status?.state === 'COMPLETED') return false
+      if (
+        status?.state !== undefined &&
+        status.state !== 'absent' &&
+        status.state !== 'COMPLETED' &&
+        status.state !== 'PAUSED' &&
+        typeof controller?.notify === 'function'
+      ) {
+        const text = (notice.content ?? [])
+          .map((part) =>
+            typeof part === 'object' && part !== null && 'text' in part ? String(part.text) : '',
+          )
+          .join(' ')
+          .slice(0, 400)
+        void controller
+          .notify(agent.id, {
+            kind: 'worker-event',
+            detail: `review notice for child ${childId}: ${text}`,
+          })
+          .catch(() => undefined)
+        return true
+      }
+      agent.followup(notice)
+    } else agent.steer(notice)
     return true
   } catch (error) {
     warnBounded(

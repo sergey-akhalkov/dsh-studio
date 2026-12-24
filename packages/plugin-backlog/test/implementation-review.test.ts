@@ -111,15 +111,16 @@ class Stub implements CommandRunner {
     private readonly handle: (
       command: string,
       args: readonly string[],
+      options?: { readonly env?: NodeJS.ProcessEnv; readonly cwd?: string },
     ) => CommandResult | Promise<CommandResult>,
   ) {}
 
   async run(
     command: string,
     args: readonly string[],
-    options?: { readonly env?: NodeJS.ProcessEnv },
+    options?: { readonly env?: NodeJS.ProcessEnv; readonly cwd?: string },
   ): Promise<CommandResult> {
-    const result = await this.handle(command, args)
+    const result = await this.handle(command, args, options)
     this.calls.push({
       command,
       args: [...args],
@@ -779,7 +780,7 @@ describe('direct openspec-apply entry regressions', () => {
       revision: SHA,
       branchExists: false,
     }
-    const git = new Stub((command, args) => {
+    const git = new Stub((command, args, options) => {
       if (command === 'openspec' || /cmd(?:\.exe)?$/iu.test(command)) return ok()
       if (command === 'gh') return ok('[]')
       if (command !== 'git') return ok()
@@ -787,10 +788,13 @@ describe('direct openspec-apply entry regressions', () => {
       if (args[0] === 'remote' && args[1] === 'get-url') {
         return ok('https://github.com/owner/repo.git\n')
       }
+      const inWorkspace = options?.cwd === workspace
       if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
-        return ok(`${state.branch}\n`)
+        return ok(`${inWorkspace ? state.branch : 'main'}\n`)
       }
-      if (args[0] === 'rev-parse' && args[1] === 'HEAD') return ok(`${state.revision}\n`)
+      if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
+        return ok(`${inWorkspace ? state.revision : SHA}\n`)
+      }
       if (args[0] === 'rev-parse' && args[1] === 'origin/main') return ok(`${SHA}\n`)
       if (args[0] === 'rev-parse' && args[1] === '--verify') {
         if (args.includes('--quiet')) {

@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -8,6 +8,10 @@ import { currentSpecDigest } from '../src/host/evidence.ts'
 import { OwnedCalls, type SubagentRunner } from '../src/host/executors.ts'
 import { defaultGit } from '../src/host/git.ts'
 import { advanceIntake } from '../src/host/intake.ts'
+import {
+  beginPendingPublication,
+  readPendingPublications,
+} from '../src/host/publication-journal.ts'
 import {
   localReviewRecordPath,
   portableApprovalPath,
@@ -24,6 +28,11 @@ import {
   writeLocalReviewRecord,
   writePortableApproval,
 } from '../src/host/review.ts'
+import {
+  createPolicyRecoveryStore,
+  cyberPolicyError,
+  policyReviewerFingerprint,
+} from '../src/host/review-policy.ts'
 import type { QueueLimits } from '../src/host/review-queue.ts'
 import {
   ReviewScheduler as RealReviewScheduler,
@@ -1098,6 +1107,390 @@ describe('review scheduler', () => {
     expect(persisted[0]?.id).toBe(activeRun.id)
     expect(activeRunCalls).toBe(1)
     scheduler.dispose()
+  })
+})
+
+describe('owner-authorized exceptional unchanged round', () => {
+  it('activates only a host-revalidated grant and suppresses the next ordinary start', async () => {
+    const { root, digest } = await reviewWorkspace()
+    const written = await writeLocalReviewRecord(root, {
+      definition: 'spec-review',
+      rule: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest,
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P0',
+          class: 'state-persistence',
+          title: 'Lost state',
+          evidence: 'the state is lost',
+          fix: 'repair the state',
+        },
+      ],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      time: new Date().toISOString(),
+    })
+    expect(written.ok).toBe(true)
+    const persisted: WorkflowRun[] = []
+    let calls = 0
+    const until = async (condition: () => boolean): Promise<void> => {
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        if (condition()) return
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      throw new Error(
+        `condition not reached: persisted=${String(persisted.length)} calls=${String(calls)}`,
+      )
+    }
+    const grantedRunId = `granted-${String(Date.now())}`
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
+      persistRun: async (_workspace, run) => {
+        persisted.push(run)
+        return run
+      },
+      discardSnapshot: async () => undefined,
+      ownerOverrideApplies: (runId) => runId === grantedRunId,
+    })
+    const runner: SubagentRunner = {
+      run: async () => {
+        calls += 1
+        return {
+          childId: 'child-grant',
+          completed: true,
+          text: `Review.\n\n\`\`\`json\n${JSON.stringify({
+            digest,
+            verdict: 'FINDINGS',
+            findings: [
+              {
+                severity: 'P0',
+                class: 'state-persistence',
+                title: 'Still broken',
+                evidence: 'a probe still loses one write',
+                fix: 'repair the root cause',
+              },
+            ],
+          })}\n\`\`\``,
+        }
+      },
+    }
+    // Ordinary start at unchanged FINDINGS: suppressed with zero activations.
+    const ordinary = requestFor(root, digest, { runner })
+    await scheduler.enqueue({
+      workspace: root,
+      run: ordinary.run,
+      request: ordinary,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await until(() => persisted.length === 1)
+    expect(calls).toBe(0)
+    const granted = requestFor(root, digest, {
+      runner,
+      run: {
+        ...requestFor(root, digest).run,
+        id: grantedRunId,
+        context: { name: 'auth', ownerOverrideGrant: 'grant-1' },
+      },
+    })
+    await scheduler.enqueue({
+      workspace: root,
+      run: granted.run,
+      request: granted,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await until(() => calls === 1 && persisted.length === 2)
+    // The next ordinary request sees the new unchanged FINDINGS and activates nothing.
+    const next = requestFor(root, digest, { runner })
+    await scheduler.enqueue({
+      workspace: root,
+      run: next.run,
+      request: next,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await until(() => persisted.length === 3)
+    expect(calls).toBe(1)
+    scheduler.dispose()
+  })
+
+  it('preserves prior FINDINGS when an authorized exceptional round returns prose only', async () => {
+    const { root, digest } = await reviewWorkspace()
+    const written = await writeLocalReviewRecord(root, {
+      definition: 'spec-review',
+      rule: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest,
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P0',
+          class: 'state-persistence',
+          title: 'Lost state',
+          evidence: 'the state is lost',
+          fix: 'repair the state',
+        },
+      ],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      time: new Date().toISOString(),
+    })
+    expect(written.ok).toBe(true)
+    const recordFile = join(
+      root,
+      localReviewRecordPath({
+        definition: 'spec-review',
+        change: 'auth',
+        phase: 'spec',
+        scope: 'whole',
+      }),
+    )
+    const priorBytes = await readFile(recordFile, 'utf8')
+    const persisted: WorkflowRun[] = []
+    let calls = 0
+    const until = async (condition: () => boolean): Promise<void> => {
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        if (condition()) return
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      throw new Error(
+        `condition not reached: persisted=${String(persisted.length)} calls=${String(calls)}`,
+      )
+    }
+    const grantedRunId = `granted-prose-${String(Date.now())}`
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
+      persistRun: async (_workspace, run) => {
+        persisted.push(run)
+        return run
+      },
+      discardSnapshot: async () => undefined,
+      ownerOverrideApplies: (runId) => runId === grantedRunId,
+    })
+    const runner: SubagentRunner = {
+      run: async () => {
+        calls += 1
+        return {
+          childId: 'child-prose',
+          completed: true,
+          text: 'Prose only, with no fenced JSON verdict.',
+        }
+      },
+    }
+    const granted = requestFor(root, digest, {
+      runner,
+      run: {
+        ...requestFor(root, digest).run,
+        id: grantedRunId,
+        context: { name: 'auth', ownerOverrideGrant: 'grant-1' },
+      },
+    })
+    await scheduler.enqueue({
+      workspace: root,
+      run: granted.run,
+      request: granted,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await until(() => calls === 1 && persisted.length === 1)
+    expect(await readFile(recordFile, 'utf8')).toBe(priorBytes)
+    const failedRun = persisted[0]
+    expect(failedRun?.status).toBe('failed')
+    const failedStep = failedRun?.steps.find((entry) => entry.id === 'review')
+    expect(failedStep?.state).toBe('failed')
+    expect(failedStep?.failureClass).toBe('invalid-output')
+    expect(failedStep?.reason).toContain('invalid-output')
+    expect((JSON.parse(priorBytes) as ReviewRecord).verdict).toBe('FINDINGS')
+
+    // The preserved FINDINGS still suppresses the next ordinary start.
+    const ordinary = requestFor(root, digest, { runner })
+    await scheduler.enqueue({
+      workspace: root,
+      run: ordinary.run,
+      request: ordinary,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await until(() => persisted.length === 2)
+    expect(calls).toBe(1)
+    expect(await readFile(recordFile, 'utf8')).toBe(priorBytes)
+    scheduler.dispose()
+  })
+
+  it('preserves prior FINDINGS and restricts activation after an exceptional CYBER_POLICY refusal', async () => {
+    const { root, digest } = await reviewWorkspace()
+    const def = definition()
+    const written = await writeLocalReviewRecord(root, {
+      definition: 'spec-review',
+      rule: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest,
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P0',
+          class: 'state-persistence',
+          title: 'Lost state',
+          evidence: 'the state is lost',
+          fix: 'repair the state',
+        },
+      ],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      time: new Date().toISOString(),
+    })
+    expect(written.ok).toBe(true)
+    const recordRelative = localReviewRecordPath({
+      definition: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+    })
+    const recordFile = join(root, recordRelative)
+    const priorBytes = await readFile(recordFile, 'utf8')
+    const prior = JSON.parse(priorBytes) as ReviewRecord
+    const persisted: WorkflowRun[] = []
+    const grantedRunId = `granted-policy-${String(Date.now())}`
+    const runWith = (id: string, context: Readonly<Record<string, unknown>>): WorkflowRun =>
+      createRun({
+        definition: def.id,
+        trigger: 'turn.stopping',
+        session: 'session-1',
+        workspace: root,
+        context: { name: 'auth', ...context },
+        steps: ['review'],
+        now: 1_000,
+        id,
+      })
+    let calls = 0
+    const until = async (condition: () => boolean): Promise<void> => {
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        if (condition()) return
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      throw new Error(
+        `condition not reached: persisted=${String(persisted.length)} calls=${String(calls)}`,
+      )
+    }
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
+      persistRun: async (_workspace, run) => {
+        persisted.push(run)
+        return run
+      },
+      discardSnapshot: async () => undefined,
+      ownerOverrideApplies: (runId) => runId === grantedRunId,
+      listRuns: async () => persisted,
+    })
+    const partialRunner: SubagentRunner = {
+      run: async () => {
+        calls += 1
+        return {
+          childId: 'child-policy-partial',
+          completed: false,
+          text: fencedPASS(digest),
+          error: 'Subagent failure (code: CYBER_POLICY; HTTP status: 403)',
+        }
+      },
+    }
+    const granted = requestFor(root, digest, {
+      runner: partialRunner,
+      run: runWith(grantedRunId, { ownerOverrideGrant: 'grant-1' }),
+    })
+    await scheduler.enqueue({
+      workspace: root,
+      run: granted.run,
+      request: granted,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await until(() => calls === 1 && persisted.length === 1)
+    expect(await readFile(recordFile, 'utf8')).toBe(priorBytes)
+    const failedRun = persisted[0]
+    const failedStep = failedRun?.steps.find((entry) => entry.id === 'review')
+    expect(failedRun?.status).toBe('failed')
+    expect(failedStep?.state).toBe('failed')
+    expect(failedStep?.failureClass).toBe('permission')
+    expect(failedStep?.attempts).toBe(1)
+    expect(failedStep?.reason).toContain('CYBER_POLICY')
+    expect(failedStep?.policyRefusal).toMatchObject({
+      code: 'CYBER_POLICY',
+      reviewer: 'codex',
+      attempts: 1,
+      digest,
+      recordPath: recordRelative,
+      recordDigest: prior.digest,
+      covered: [],
+    })
+    expect(failedStep?.policyRefusal?.error).toMatch(/^CYBER_POLICY: /u)
+    expect(failedStep?.policyRefusal?.recordFingerprint).toMatch(/^[a-f0-9]{64}$/u)
+    scheduler.dispose()
+
+    let restartCalls = 0
+    const restartRunner: SubagentRunner = {
+      run: async () => {
+        restartCalls += 1
+        return { childId: 'child-restart', completed: true, text: fencedPASS(digest) }
+      },
+    }
+    const restarted = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
+      persistRun: async (_workspace, run) => {
+        persisted.push(run)
+        return run
+      },
+      discardSnapshot: async () => undefined,
+      ownerOverrideApplies: () => true,
+      listRuns: async () => persisted,
+    })
+    const ordinary = requestFor(root, digest, {
+      runner: restartRunner,
+      run: runWith('ordinary-after-refusal', {}),
+    })
+    await restarted.enqueue({
+      workspace: root,
+      run: ordinary.run,
+      request: ordinary,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await until(() => persisted.length === 2)
+    expect(restartCalls).toBe(0)
+    expect(persisted[1]?.steps.find((entry) => entry.id === 'review')?.reason).toContain(
+      'CYBER_POLICY',
+    )
+    expect(await readFile(recordFile, 'utf8')).toBe(priorBytes)
+    const newGrant = requestFor(root, digest, {
+      runner: restartRunner,
+      run: runWith('granted-after-refusal', { ownerOverrideGrant: 'grant-2' }),
+    })
+    await restarted.enqueue({
+      workspace: root,
+      run: newGrant.run,
+      request: newGrant,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await until(() => persisted.length === 3)
+    expect(restartCalls).toBe(0)
+    expect(persisted[2]?.steps.find((entry) => entry.id === 'review')?.reason).toContain(
+      'CYBER_POLICY',
+    )
+    expect(await readFile(recordFile, 'utf8')).toBe(priorBytes)
+    restarted.dispose()
   })
 })
 
@@ -2485,7 +2878,7 @@ describe('review scheduler retries and publication', () => {
     expect(run.status).toBe('blocked')
     const step = run.steps.find((entry) => entry.id === 'review')
     expect(step?.state).toBe('blocked')
-    expect(step?.reason).toContain(`task: "${TASK_ID}"`)
+    expect(step?.reason).not.toContain('workflows(action: "start"')
     expect(step?.reason).toContain('FINDINGS (2 P0/P1)')
     expect(step?.reason).toContain(taskDigest)
     expect(step?.reason).toContain(
@@ -2498,7 +2891,7 @@ describe('review scheduler retries and publication', () => {
     )
     expect(step?.reason).toContain('state-persistence (2)')
     expect(step?.reason).toContain(
-      'fix reproduced P0 blockers and defer P1 observations in local review records',
+      'fix reproduced P0 blockers and blocking conformance gaps, defer only non-blocking P1 observations in local review records, and re-review after the reviewed inputs change',
     )
     expect(step?.reason).toContain('then re-review the repaired unit')
     expect(step?.reason).not.toContain('fix the findings')
@@ -2655,10 +3048,10 @@ describe('review scheduler retries and publication', () => {
     })
     expect(written.ok).toBe(true)
     await waitFor(async () => persisted.length === 1 && statuses.length === 1, 5_000)
-    expect(calls).toBe(1)
-    expect(persisted[0]?.steps[0]?.state).toBe('blocked')
-    // Verification refused the PASS, so the panel must not report one.
-    expect(statuses[0]?.state).toBe('failed')
+    // Verification refused the stored PASS, so it does not suppress the
+    // eligible round: the scheduler dispatches the retry.
+    expect(calls).toBe(2)
+    expect(statuses[0]?.state).toBe('discarded')
     expect(statuses[0]?.verdict).toBeUndefined()
     scheduler.dispose()
   })
@@ -4171,5 +4564,437 @@ describe('review scheduler unit ownership', () => {
       }),
     ).toBeUndefined()
     scheduler.dispose()
+  })
+})
+
+describe('codex policy refusal scheduling', () => {
+  async function refusalWorkspace(): Promise<{
+    readonly root: string
+    readonly digest: string
+    readonly recordError: string
+  }> {
+    const { root, digest } = await reviewWorkspace()
+    const recordError = cyberPolicyError('Subagent failure (code: CYBER_POLICY; HTTP status: 403)')
+    const written = await writeLocalReviewRecord(root, {
+      definition: 'spec-review',
+      rule: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest,
+      verdict: 'ERROR',
+      failureClass: 'permission',
+      error: recordError,
+      findings: [],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      runId: 'run-a',
+      time: new Date().toISOString(),
+    })
+    expect(written.ok).toBe(true)
+    return { root, digest, recordError }
+  }
+
+  function bindingFor(root: string, digest: string, recordError: string, reviewer = reviewers()) {
+    return {
+      workspace: root,
+      change: 'auth',
+      rule: 'spec-review',
+      recordPath: localReviewRecordPath({
+        definition: 'spec-review',
+        change: 'auth',
+        scope: 'whole',
+        phase: 'spec',
+      }),
+      recordDigest: digest,
+      recordError,
+      inputDigest: digest,
+      reviewerFingerprint: policyReviewerFingerprint(reviewer),
+    }
+  }
+
+  it('settles a native CYBER_POLICY refusal once without retry timers or fallback selection', async () => {
+    const { root, digest } = await reviewWorkspace()
+    const seen: string[] = []
+    let nextReviewerCalls = 0
+    const statuses: ReviewSettlementStatus[] = []
+    const recorded: ReviewRunResult[] = []
+    const persisted: WorkflowRun[] = []
+    const scheduler = scheduledWithSignals(
+      limitsFor({ maxAttempts: 3, baseDelayMs: 10, maxDelayMs: 10 }),
+      {
+        nextReviewer: () => {
+          nextReviewerCalls += 1
+          return { id: 'flash', provider: 'spawn', model: 'deepseek-flash' }
+        },
+        persistRun: async (_workspace, run) => {
+          persisted.push(run)
+          return run
+        },
+        discardSnapshot: async () => undefined,
+        onSettled: (status) => statuses.push(status),
+        onRecordedReview: (_workspace, result) => recorded.push(result),
+      },
+    )
+    const runner: SubagentRunner = {
+      run: async (request) => {
+        seen.push(String(request.reviewer))
+        return {
+          childId: 'child-1',
+          completed: false,
+          error: 'Subagent failure (code: CYBER_POLICY; HTTP status: 403)',
+        }
+      },
+    }
+    const request = requestFor(root, digest, { runner })
+    await scheduler.enqueue({
+      workspace: root,
+      run: request.run,
+      request,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await waitFor(async () => statuses.length === 1 && persisted.length >= 1)
+    expect(seen).toEqual(['codex'])
+    expect(nextReviewerCalls).toBe(0)
+    expect(statuses).toHaveLength(1)
+    expect(statuses[0]).toMatchObject({ state: 'failed', verdict: 'ERROR' })
+    expect(recorded).toHaveLength(1)
+    const record = JSON.parse(await readFile(recordPath(root), 'utf8')) as ReviewRecord
+    expect(record.verdict).toBe('ERROR')
+    expect(record.failureClass).toBe('permission')
+    expect(record.error).toMatch(/^CYBER_POLICY: /u)
+    expect(record.attempts).toBe(1)
+    const step = persisted[0]?.steps[0]
+    expect(step?.state).toBe('failed')
+    expect(step?.failureClass).toBe('permission')
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(seen).toEqual(['codex'])
+    expect(nextReviewerCalls).toBe(0)
+    expect(statuses).toHaveLength(1)
+    scheduler.dispose()
+  })
+
+  it('settles a diagnostic-free authorized recovery once and preserves the refusal', async () => {
+    const { root, digest, recordError } = await refusalWorkspace()
+    const before = await readFile(recordPath(root), 'utf8')
+    const seen: string[] = []
+    let nextReviewerCalls = 0
+    const statuses: ReviewSettlementStatus[] = []
+    const recorded: ReviewRunResult[] = []
+    const persisted: WorkflowRun[] = []
+    const policyRecovery = createPolicyRecoveryStore()
+    const scheduler = scheduledWithSignals(
+      limitsFor({ maxAttempts: 3, baseDelayMs: 20, maxDelayMs: 20 }),
+      {
+        policyRecovery,
+        nextReviewer: () => {
+          nextReviewerCalls += 1
+          return { id: 'flash', provider: 'spawn', model: 'deepseek-flash' }
+        },
+        persistRun: async (_workspace, run) => {
+          persisted.push(run)
+          return run
+        },
+        discardSnapshot: async () => undefined,
+        onSettled: (status) => statuses.push(status),
+        onRecordedReview: (_workspace, result) => recorded.push(result),
+      },
+    )
+    const runner: SubagentRunner = {
+      run: async (request) => {
+        seen.push(String(request.reviewer))
+        return { childId: 'child-1', completed: false }
+      },
+    }
+    const request = requestFor(root, digest, { runner })
+    const binding = bindingFor(root, digest, recordError)
+    policyRecovery.authorize(binding)
+    expect(policyRecovery.bind(binding, request.run.id)).toBe(true)
+    await scheduler.enqueue({
+      workspace: root,
+      run: request.run,
+      request,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await waitFor(async () => statuses.length === 1)
+    expect(seen).toEqual(['codex'])
+    expect(nextReviewerCalls).toBe(0)
+    expect(statuses).toHaveLength(1)
+    expect(statuses[0]?.state).toBe('failed')
+    expect(recorded).toEqual([])
+    expect(await readFile(recordPath(root), 'utf8')).toBe(before)
+    expect(policyRecovery.match(binding)).toBe(false)
+    expect(policyRecovery.match(binding, request.run.id)).toBe(false)
+    const settled = persisted.find((run) => run.id === request.run.id)
+    expect(settled?.status).toBe('failed')
+    expect(settled?.steps[0]?.state).toBe('failed')
+    expect(settled?.steps[0]?.failureClass).toBe('provider-not-started')
+    expect(settled?.steps[0]?.attempts).toBe(1)
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    expect(seen).toEqual(['codex'])
+    expect(nextReviewerCalls).toBe(0)
+    expect(statuses).toHaveLength(1)
+    expect(await readFile(recordPath(root), 'utf8')).toBe(before)
+
+    const later = requestFor(root, digest, { runner })
+    await scheduler.enqueue({
+      workspace: root,
+      run: later.run,
+      request: later,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await waitFor(async () => statuses.length === 2)
+    expect(seen).toEqual(['codex'])
+    expect(nextReviewerCalls).toBe(0)
+    expect(recorded).toEqual([])
+    expect(await readFile(recordPath(root), 'utf8')).toBe(before)
+    scheduler.dispose()
+  })
+
+  it('settles a transient authorized start rejection without retry or fallback', async () => {
+    const { root, digest, recordError } = await refusalWorkspace()
+    const before = await readFile(recordPath(root), 'utf8')
+    let calls = 0
+    let nextReviewerCalls = 0
+    const statuses: ReviewSettlementStatus[] = []
+    const persisted: WorkflowRun[] = []
+    const policyRecovery = createPolicyRecoveryStore()
+    const scheduler = scheduledWithSignals(
+      limitsFor({ maxAttempts: 3, baseDelayMs: 20, maxDelayMs: 20 }),
+      {
+        policyRecovery,
+        nextReviewer: () => {
+          nextReviewerCalls += 1
+          return { id: 'flash', provider: 'spawn', model: 'deepseek-flash' }
+        },
+        persistRun: async (_workspace, run) => {
+          persisted.push(run)
+          return run
+        },
+        discardSnapshot: async () => undefined,
+        onSettled: (status) => statuses.push(status),
+      },
+    )
+    const runner: SubagentRunner = {
+      run: async () => {
+        calls += 1
+        throw new Error('active child limit reached')
+      },
+    }
+    const request = requestFor(root, digest, { runner })
+    const binding = bindingFor(root, digest, recordError)
+    policyRecovery.authorize(binding)
+    policyRecovery.bind(binding, request.run.id)
+    await scheduler.enqueue({
+      workspace: root,
+      run: request.run,
+      request,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await waitFor(async () => statuses.length === 1)
+    expect(calls).toBe(1)
+    expect(nextReviewerCalls).toBe(0)
+    expect(statuses).toHaveLength(1)
+    expect(statuses[0]?.state).toBe('failed')
+    expect(policyRecovery.match(binding)).toBe(false)
+    expect(policyRecovery.match(binding, request.run.id)).toBe(false)
+    expect(await readFile(recordPath(root), 'utf8')).toBe(before)
+    const settled = persisted.find((run) => run.id === request.run.id)
+    expect(settled?.steps[0]?.failureClass).toBe('child-limit')
+    expect(settled?.steps[0]?.attempts).toBe(1)
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    expect(calls).toBe(1)
+    expect(nextReviewerCalls).toBe(0)
+    expect(statuses).toHaveLength(1)
+    scheduler.dispose()
+  })
+
+  it('lets a successful authorized round replace the refusal and consumes its authorization', async () => {
+    const { root, digest, recordError } = await refusalWorkspace()
+    const seen: string[] = []
+    const statuses: ReviewSettlementStatus[] = []
+    const policyRecovery = createPolicyRecoveryStore()
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 3 }), {
+      policyRecovery,
+      persistRun: async (_workspace, run) => run,
+      discardSnapshot: async () => undefined,
+      onSettled: (status) => statuses.push(status),
+    })
+    const runner: SubagentRunner = {
+      run: async (request) => {
+        seen.push(String(request.reviewer))
+        return { childId: 'child-1', completed: true, text: fencedPASS(digest) }
+      },
+    }
+    const request = requestFor(root, digest, { runner })
+    const binding = bindingFor(root, digest, recordError)
+    policyRecovery.authorize(binding)
+    policyRecovery.bind(binding, request.run.id)
+    await scheduler.enqueue({
+      workspace: root,
+      run: request.run,
+      request,
+      rule: 'spec-review',
+      change: 'auth',
+      digest,
+    })
+    await waitFor(async () => statuses.length === 1)
+    expect(seen).toEqual(['codex'])
+    expect(statuses[0]).toMatchObject({ state: 'completed', verdict: 'PASS' })
+    expect(policyRecovery.match(binding)).toBe(false)
+    expect(policyRecovery.match(binding, request.run.id)).toBe(false)
+    const record = JSON.parse(await readFile(recordPath(root), 'utf8')) as ReviewRecord
+    expect(record.verdict).toBe('PASS')
+    expect(record.runId).toBe(request.run.id)
+    scheduler.dispose()
+  })
+})
+
+describe('exceptional publication restart recovery guards', () => {
+  const recoveryHost = () => ({
+    persistRun: async (_workspace: string, run: WorkflowRun) => run,
+    discardSnapshot: async () => undefined,
+  })
+
+  function priorFindings(digest: string): string {
+    return `${JSON.stringify(
+      {
+        definition: 'task-review',
+        rule: 'task-review',
+        change: 'auth',
+        phase: 'task',
+        scope: 'task',
+        taskId: TASK_ID,
+        digest,
+        verdict: 'FINDINGS',
+        findings: [{ severity: 'P0', title: 'Open', evidence: 'x', fix: 'y' }],
+        target: { provider: 'codex-subagent' },
+        time: '2026-12-18T00:00:00.000Z',
+      },
+      null,
+      2,
+    )}\n`
+  }
+
+  function passedApproval(digest: string, time: string): string {
+    return `${JSON.stringify(
+      {
+        rule: 'task-review',
+        change: 'auth',
+        scope: 'task',
+        taskId: TASK_ID,
+        digest,
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'codex-subagent' },
+        time,
+      },
+      null,
+      2,
+    )}\n`
+  }
+
+  it('rolls back an unfinished approval moved into the archive on restart', async () => {
+    const { root } = await reviewWorkspace()
+    const specDigest = 'a'.repeat(64)
+    const taskDigest = reviewDigest({ scope: 'task', specDigest })
+    const relativeApproval = portableApprovalPath('auth', TASK_ID)
+    const recordRelative = `.dsh/workflows/records/task-review/auth/tasks/${TASK_ID}.json`
+    const recordFile = taskRecordPath(root)
+    await mkdir(join(root, 'openspec/changes/auth/reviews'), { recursive: true })
+    await mkdir(join(root, '.dsh/workflows/records/task-review/auth/tasks'), { recursive: true })
+    const time = '2026-12-19T00:00:00.000Z'
+    await writeFile(recordFile, priorFindings(taskDigest), 'utf8')
+    await beginPendingPublication(root, {
+      change: 'auth',
+      runId: 'run-new',
+      recordPath: recordRelative,
+      approvalTime: time,
+      paths: [{ path: relativeApproval }],
+    })
+    await writeFile(join(root, relativeApproval), passedApproval(taskDigest, time), 'utf8')
+    const archiveDir = join(root, 'openspec/changes/archive/2026-12-19-auth')
+    await mkdir(join(root, 'openspec/changes/archive'), { recursive: true })
+    await rename(join(root, 'openspec/changes/auth'), archiveDir)
+    expect(readPendingPublications(root).kind).toBe('ok')
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), recoveryHost())
+    expect(await scheduler.settlePendingRollbacks(root)).toBe(true)
+    scheduler.dispose()
+    expect(readPendingPublications(root)).toEqual({ kind: 'none' })
+    await expect(readFile(join(archiveDir, 'reviews', `${TASK_ID}.json`), 'utf8')).rejects.toThrow()
+    const prior = JSON.parse(await readFile(recordFile, 'utf8')) as ReviewRecord
+    expect(prior.verdict).toBe('FINDINGS')
+  })
+
+  it('keeps a committed approval when the written verdict is temporarily unreadable', async () => {
+    const { root } = await reviewWorkspace()
+    const specDigest = 'a'.repeat(64)
+    const taskDigest = reviewDigest({ scope: 'task', specDigest })
+    const relativeApproval = portableApprovalPath('auth', TASK_ID)
+    const recordRelative = `.dsh/workflows/records/task-review/auth/tasks/${TASK_ID}.json`
+    const recordFile = taskRecordPath(root)
+    await mkdir(join(root, 'openspec/changes/auth/reviews'), { recursive: true })
+    await mkdir(join(root, '.dsh/workflows/records/task-review/auth/tasks'), { recursive: true })
+    const time = '2026-12-19T00:00:00.000Z'
+    await writeFile(recordFile, priorFindings(taskDigest), 'utf8')
+    await beginPendingPublication(root, {
+      change: 'auth',
+      runId: 'run-new',
+      recordPath: recordRelative,
+      approvalTime: time,
+      paths: [{ path: relativeApproval }],
+    })
+    await writeFile(join(root, relativeApproval), passedApproval(taskDigest, time), 'utf8')
+    await writeFile(
+      recordFile,
+      `${JSON.stringify(
+        {
+          definition: 'task-review',
+          rule: 'task-review',
+          change: 'auth',
+          phase: 'task',
+          scope: 'task',
+          taskId: TASK_ID,
+          digest: taskDigest,
+          verdict: 'PASS',
+          findings: [],
+          target: { provider: 'codex-subagent' },
+          runId: 'run-new',
+          time,
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    )
+    fsFaults.lockedApproval = { suffix: recordRelative, until: Date.now() + 60_000 }
+    const first = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), recoveryHost())
+    try {
+      expect(await first.settlePendingRollbacks(root)).toBe(false)
+      expect(readPendingPublications(root).kind).toBe('ok')
+      expect(existsSync(join(root, relativeApproval))).toBe(true)
+    } finally {
+      first.dispose()
+      fsFaults.lockedApproval = undefined
+    }
+    const second = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), recoveryHost())
+    try {
+      expect(await second.settlePendingRollbacks(root)).toBe(true)
+    } finally {
+      second.dispose()
+    }
+    expect(readPendingPublications(root)).toEqual({ kind: 'none' })
+    expect(existsSync(join(root, relativeApproval))).toBe(true)
+    const committed = JSON.parse(await readFile(recordFile, 'utf8')) as ReviewRecord
+    expect(committed.runId).toBe('run-new')
+    expect(committed.verdict).toBe('PASS')
   })
 })

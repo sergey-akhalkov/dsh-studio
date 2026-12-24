@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "add-explore-visual-report",
+  "scope": "task",
+  "taskId": "72e6783b8c038bd5",
+  "digest": "1c73ddab18da542a50b145bcc02c71e5938783b978bf8604b080fabaafadc398",
+  "worktreeDigest": "1425e79c8cb0ab71114193b798f6bc5c5061925ec0f440d00653e9cfcdb3368a",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.3-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-21T05:49:35.419Z"
+}

@@ -1,11 +1,21 @@
-import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join, relative } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   buildSetupManifest,
   computeGenerated,
   diffGenerated,
+  gitHeadBaseline,
   parseDefaults,
   renderBundlePatch,
   renderSetupPatch,
@@ -18,6 +28,7 @@ import {
 import { HINDSIGHT_PACKAGE } from '../lib/hindsight.ts'
 import { validatePackageManifest } from '../lib/manifest.ts'
 import type { DshVersions, PackageManifest, WorkspacePackage } from '../lib/workspace.ts'
+import { rootDir } from '../lib/workspace.ts'
 
 const VERSIONS: DshVersions = {
   runtime: '0.2.1-rc.3',
@@ -441,6 +452,111 @@ describe('writeGenerated', () => {
       expect(statSync(file).mtimeMs).toBeGreaterThan(older.getTime())
     } finally {
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('exercises real generation on a temp tree and refuses unconfirmed writes and deletions without mutating', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-generate-guard-'))
+    try {
+      const packageDir = join(root, 'packages', 'plugin-a')
+      const sourceDir = join(root, 'node_modules', 'yaml', 'dist')
+      mkdirSync(packageDir, { recursive: true })
+      mkdirSync(sourceDir, { recursive: true })
+      writeFileSync(
+        join(root, 'node_modules', 'yaml', 'package.json'),
+        `${JSON.stringify({ name: 'yaml', version: '2.9.1' }, null, 2)}\n`,
+      )
+      writeFileSync(join(sourceDir, 'index.js'), 'export const yaml = true\n')
+      const manifest = {
+        name: '@dsh-studio/plugin-a',
+        version: '0.1.0',
+        dependencies: { yaml: '2.9.1' },
+        dsh: { bundle: { patch: './cordis.patch.yml' } },
+      } as PackageManifest
+      writeFileSync(join(packageDir, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`)
+      const rows = [{ id: 'dsh-studio-a', name: '@dsh-studio/plugin-a' }]
+      const vendorRoot = join(root, 'packages', 'setup', 'node_modules')
+      const relocate = (files: ReturnType<typeof computeGenerated>): typeof files =>
+        new Map(
+          [...files].map(([path, content]) => {
+            const rel = relative(rootDir, path)
+            const target =
+              rel.startsWith('..') || rel === '..' || isAbsolute(rel) ? path : join(root, rel)
+            return [target, content] as const
+          }),
+        )
+      const base = relocate(
+        computeGenerated(
+          [{ pkg: { dir: packageDir, relativeDir: 'packages/plugin-a', manifest }, rows }],
+          [],
+          '0.1.0',
+          VERSIONS,
+        ),
+      )
+      writeGenerated(base, vendorRoot)
+      const git = (args: string[]): void => {
+        execFileSync('git', args, { cwd: root, stdio: 'ignore' })
+      }
+      git(['init', '-q'])
+      git(['config', 'user.email', 'fixture@example.com'])
+      git(['config', 'user.name', 'fixture'])
+      git(['add', '-A'])
+      git(['commit', '-q', '-m', 'baseline'])
+
+      const bumped = { ...manifest, version: '0.2.0' }
+      writeFileSync(join(packageDir, 'package.json'), `${JSON.stringify(bumped, null, 2)}\n`)
+      const expected = relocate(
+        computeGenerated(
+          [{ pkg: { dir: packageDir, relativeDir: 'packages/plugin-a', manifest: bumped }, rows }],
+          [],
+          '0.2.0',
+          VERSIONS,
+        ),
+      )
+      const foreignFile = join(vendorRoot, 'yaml', 'debug.js')
+      const foreignContent = 'throw new Error("foreign")\n'
+      writeFileSync(foreignFile, foreignContent)
+      const setupPatch = join(root, 'packages', 'setup', 'cordis.patch.yml')
+      const foreignPatch = '# foreign setup patch edit\n'
+      writeFileSync(setupPatch, foreignPatch)
+      const untouched = readFileSync(join(vendorRoot, '@dsh-studio', 'plugin-a', 'package.json'))
+
+      expect(() => writeGenerated(expected, vendorRoot, gitHeadBaseline(root))).toThrow(
+        /refusing to overwrite or delete unconfirmed changes/u,
+      )
+      expect(readFileSync(foreignFile, 'utf8')).toBe(foreignContent)
+      expect(readFileSync(setupPatch, 'utf8')).toBe(foreignPatch)
+      expect(
+        readFileSync(join(vendorRoot, '@dsh-studio', 'plugin-a', 'package.json')).equals(untouched),
+      ).toBe(true)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('reads the confirmed baseline from the committed head', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-generate-head-'))
+    try {
+      const git = (args: string[]): void => {
+        execFileSync('git', args, { cwd: root, stdio: 'ignore' })
+      }
+      git(['init', '-q'])
+      git(['config', 'user.email', 'fixture@example.com'])
+      git(['config', 'user.name', 'fixture'])
+      const file = join(root, 'generated.txt')
+      writeFileSync(file, 'committed')
+      git(['add', 'generated.txt'])
+      git(['commit', '-q', '-m', 'seed'])
+      const baseline = gitHeadBaseline(root)
+      expect(baseline(file)?.toString('utf8')).toBe('committed')
+      expect(baseline(join(root, 'absent.txt'))).toBeUndefined()
+      writeFileSync(file, 'foreign')
+      expect(() =>
+        writeGenerated(new Map([[file, Buffer.from('fresh')]]), join(root, 'vendor'), baseline),
+      ).toThrow(/refusing to overwrite or delete unconfirmed changes/u)
+      expect(readFileSync(file, 'utf8')).toBe('foreign')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
     }
   })
 })

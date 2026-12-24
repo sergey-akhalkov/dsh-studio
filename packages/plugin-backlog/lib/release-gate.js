@@ -1,15 +1,14 @@
-import { existsSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { commandInvocation } from './command.js';
+import { commandInvocation, RELEASE_TIMEOUT_MS, withTimeout, } from './command.js';
 import { appTokenEnv } from './github.js';
 import { planReleaseWindow } from './release.js';
-import { stageAndCommitRelease } from './release-commit.js';
-import { releaseEvidence, releaseNotesPath, renderReleaseNotes, validateReleaseNotes, } from './release-notes.js';
-import { initialReleaseState, occurrenceOf, updateReleaseState, writeReleaseReport, } from './release-state.js';
+import { releaseCommitMessage, stageAndCommitRelease, } from './release-commit.js';
+import { releaseEvidence, renderReleaseNotes, validateReleaseNotes } from './release-notes.js';
+import { initialReleaseState, occurrenceOf, releaseRunIdProblem, updateReleaseState, writeReleaseReport, } from './release-state.js';
 import { statusRelease } from './release-status.js';
-import { prepareReleaseTree } from './release-tree.js';
-import { acquireCheckoutLock, holdCheckoutLock, releaseCheckoutLock } from './state.js';
+import { parseStatus, prepareReleaseTree, RELEASE_CLEANUP_TIMEOUT_MS, releaseContentDigest, } from './release-tree.js';
+import { acquireCheckoutLock, holdCheckoutLock, releaseCheckoutLock, verifyCheckoutLock, } from './state.js';
 /**
  * The complete local release gate and isolated preparation.
  *
@@ -22,7 +21,7 @@ import { acquireCheckoutLock, holdCheckoutLock, releaseCheckoutLock } from './st
 /** The exact local gate sequence of design D6 after `release:prepare`. */
 export const RELEASE_GATE_STEPS = [
     'pnpm build',
-    'pnpm verify:changed',
+    'pnpm validate',
     'pnpm reviews:check --all',
     'pnpm validate:composition',
     'pnpm validate:installer',
@@ -33,13 +32,13 @@ export const RELEASE_GATE_STEPS = [
 /** The pnpm argument list of each gate step; `issues:close` asks for JSON. */
 export const RELEASE_GATE_COMMANDS = [
     { name: 'pnpm build', args: ['run', 'build'] },
-    { name: 'pnpm verify:changed', args: ['run', 'verify:changed'] },
+    { name: 'pnpm validate', args: ['run', 'validate'] },
     { name: 'pnpm reviews:check --all', args: ['run', 'reviews:check', '--', '--all'] },
     { name: 'pnpm validate:composition', args: ['run', 'validate:composition'] },
     { name: 'pnpm validate:installer', args: ['run', 'validate:installer'] },
     { name: 'pnpm dogfood', args: ['run', 'dogfood'] },
     { name: 'pnpm gen:check', args: ['run', 'gen:check'] },
-    { name: 'pnpm issues:close', args: ['run', 'issues:close', '--', '--json'] },
+    { name: 'pnpm issues:close', args: ['--silent', 'run', 'issues:close', '--json'] },
 ];
 function firstLine(text) {
     return text.trim().split('\n')[0]?.trim() ?? '';
@@ -50,22 +49,26 @@ function fail(message) {
 /** Run every local release gate step in order against the prepared tree. */
 export async function runReleaseGate(input) {
     const stages = [];
+    const runner = withTimeout(input.runner, RELEASE_TIMEOUT_MS);
     for (const step of RELEASE_GATE_COMMANDS) {
         const args = step.name === 'pnpm issues:close' && input.baselineTag !== undefined
             ? [...step.args, '--from', input.baselineTag]
             : step.args;
         const invocation = commandInvocation('pnpm', args);
-        const result = await input.runner.run(invocation.command, invocation.args, {
+        const result = await runner.run(invocation.command, invocation.args, {
             cwd: input.root,
             ...(input.signal === undefined ? {} : { signal: input.signal }),
         });
+        const detail = result.timedOut === true
+            ? 'timed out at the command time bound'
+            : result.stderr.trim() === '' && result.stdout.trim() === ''
+                ? undefined
+                : firstLine(result.stderr || result.stdout).slice(0, 300);
         const stage = {
             name: step.name,
             ok: result.exitCode === 0,
             exitCode: result.exitCode,
-            ...(result.stderr.trim() === '' && result.stdout.trim() === ''
-                ? {}
-                : { detail: firstLine(result.stderr || result.stdout).slice(0, 300) }),
+            ...(detail === undefined ? {} : { detail }),
         };
         stages.push(stage);
         if (!stage.ok) {
@@ -77,7 +80,9 @@ export async function runReleaseGate(input) {
             };
         }
         if (step.name === 'pnpm issues:close') {
-            const preview = parseCloseout(result.stdout, input.expectedIssues);
+            const preview = parseCloseout(result.stdout, input.expectedIssues === undefined
+                ? undefined
+                : [...input.expectedIssues, ...(input.excludedIssues ?? [])]);
             if (!preview.ok) {
                 return {
                     ok: false,
@@ -156,8 +161,8 @@ async function repositoryFromGh(input) {
     }
     return undefined;
 }
-export function releaseJobEnabled(config) {
-    return config.jobs.some((job) => job.kind === 'release' && job.enabled);
+export function releaseJobEnabled(config, jobId) {
+    return config.jobs.some((job) => job.kind === 'release' && job.enabled && (jobId === undefined || job.id === jobId));
 }
 function activePhase(phase) {
     return (phase === 'planned' ||
@@ -223,13 +228,164 @@ function buildState(previous, input) {
     };
 }
 async function cleanupPreparedTree(input) {
-    await input.git.run('git', ['reset', '--hard', input.head], {
-        cwd: input.root,
-        ...(input.signal === undefined ? {} : { signal: input.signal }),
-    });
-    if (!input.notesExisted) {
-        await rm(join(input.root, input.notesPath), { force: true }).catch(() => undefined);
+    // Cleanup runs after a cancelled command and must finish under its own bounded Git calls.
+    const options = { cwd: input.root, timeoutMs: RELEASE_CLEANUP_TIMEOUT_MS };
+    if (Object.keys(input.owned).length === 0)
+        return true;
+    const status = await input.git
+        .run('git', ['status', '--porcelain', '-z'], options)
+        .catch(() => undefined);
+    if (status === undefined || status.exitCode !== 0)
+        return false;
+    let clean = true;
+    for (const entry of parseStatus(status.stdout)) {
+        const expected = input.owned[entry.path];
+        if (expected === undefined)
+            continue;
+        const file = join(input.root, ...entry.path.split('/'));
+        const index = await input.git
+            .run('git', ['show', `:${entry.path}`], options)
+            .catch(() => undefined);
+        const indexPresent = index !== undefined && index.exitCode === 0;
+        const indexOwned = indexPresent && releaseContentDigest(index.stdout) === expected;
+        if (indexOwned) {
+            const unstaged = await input.git
+                .run('git', ['restore', `--source=${input.head}`, '--staged', '--', entry.path], options)
+                .catch(() => undefined);
+            if (unstaged === undefined || unstaged.exitCode !== 0)
+                clean = false;
+        }
+        const worktree = await readFile(file).catch(() => undefined);
+        if (worktree === undefined || releaseContentDigest(worktree) !== expected)
+            continue;
+        if (entry.status === '??') {
+            if (!indexPresent || indexOwned) {
+                try {
+                    await rm(file, { force: true });
+                }
+                catch {
+                    clean = false;
+                }
+            }
+            continue;
+        }
+        const restored = await input.git
+            .run('git', ['restore', `--source=${input.head}`, '--worktree', '--', entry.path], options)
+            .catch(() => undefined);
+        if (restored !== undefined && restored.exitCode === 0)
+            continue;
+        const inHead = await input.git
+            .run('git', ['cat-file', '-e', `${input.head}:${entry.path}`], options)
+            .catch(() => undefined);
+        if (inHead !== undefined && inHead.exitCode !== 0) {
+            const current = await readFile(file).catch(() => undefined);
+            if (current !== undefined && releaseContentDigest(current) === expected) {
+                try {
+                    await rm(file, { force: true });
+                }
+                catch {
+                    clean = false;
+                }
+            }
+            continue;
+        }
+        clean = false;
     }
+    return clean;
+}
+async function reconcileFailedCommit(input) {
+    const options = { cwd: input.root, timeoutMs: RELEASE_CLEANUP_TIMEOUT_MS };
+    const readHead = async () => {
+        const parsed = await input.git.run('git', ['rev-parse', 'HEAD'], options).catch(() => undefined);
+        if (parsed !== undefined && parsed.exitCode === 0 && parsed.stdout.trim() !== '') {
+            return parsed.stdout.trim();
+        }
+        const shown = await input.git
+            .run('git', ['show', '-s', '--format=%H', 'HEAD'], options)
+            .catch(() => undefined);
+        return shown !== undefined && shown.exitCode === 0 ? shown.stdout.trim() : '';
+    };
+    const current = await input.ownership();
+    if (!current.owned) {
+        return {
+            ok: false,
+            reason: `the checkout lock is no longer confirmed (${current.reason})`,
+        };
+    }
+    let headSha = await readHead();
+    const sha = /^[0-9a-f]{40}$/u;
+    let proven = sha.test(headSha) && headSha === input.head;
+    if (!proven && sha.test(headSha) && input.postCommit.commit !== undefined) {
+        proven = headSha === input.postCommit.commit;
+    }
+    if (!proven) {
+        const shown = await input.git
+            .run('git', ['show', '-s', '--format=%H%x1f%P%x1f%T%x1f%B', 'HEAD'], options)
+            .catch(() => undefined);
+        if (shown !== undefined && shown.exitCode === 0) {
+            const [shownHead = '', parents = '', tree = '', ...messageParts] = shown.stdout.split('\u001f');
+            const candidate = shownHead.trim();
+            const expectedMessage = releaseCommitMessage({
+                version: input.version,
+                baselineTag: input.baselineTag,
+                head: input.head,
+                occurrence: input.occurrence,
+                ...(input.excludedIssues === undefined ? {} : { excludedIssues: input.excludedIssues }),
+            }).trim();
+            proven =
+                sha.test(candidate) &&
+                    candidate !== input.head &&
+                    parents.trim() === input.head &&
+                    tree.trim() === input.expectedTree &&
+                    messageParts.join('\u001f').trim() === expectedMessage &&
+                    (input.postCommit.commit === undefined || candidate === input.postCommit.commit);
+            if (proven)
+                headSha = candidate;
+        }
+    }
+    if (!proven) {
+        return {
+            ok: false,
+            reason: `the current HEAD${headSha === '' ? '' : ` ${headSha}`} could not be proven to belong to this attempt`,
+        };
+    }
+    if (headSha !== input.head) {
+        const stillOwned = await input.ownership();
+        if (!stillOwned.owned) {
+            return {
+                ok: false,
+                reason: `the checkout lock is no longer confirmed (${stillOwned.reason})`,
+            };
+        }
+        const reset = await input.git
+            .run('git', ['reset', '--soft', input.head], options)
+            .catch(() => undefined);
+        if (reset === undefined || reset.exitCode !== 0) {
+            return {
+                ok: false,
+                reason: `the created release commit could not be reset to ${input.head}: ${firstLine(reset?.stderr ?? '')}`,
+            };
+        }
+        if ((await readHead()) !== input.head) {
+            return {
+                ok: false,
+                reason: `HEAD could not be confirmed back at the planned head ${input.head}`,
+            };
+        }
+    }
+    const cleaned = await cleanupPreparedTree({
+        root: input.root,
+        git: input.git,
+        head: input.head,
+        owned: input.owned,
+    });
+    if (!cleaned) {
+        return {
+            ok: false,
+            reason: 'restoring the confirmed own changes could not be confirmed',
+        };
+    }
+    return { ok: true };
 }
 /**
  * Prepare one validated release commit in the automation checkout.
@@ -242,6 +398,9 @@ export async function prepareRelease(input) {
     const runId = input.runId.trim();
     if (runId === '')
         return { ok: false, reason: 'prepare needs the runId that holds the checkout lock' };
+    const runIdProblem = releaseRunIdProblem(runId, 'prepare');
+    if (runIdProblem !== undefined)
+        return { ok: false, reason: runIdProblem };
     if (!releaseJobEnabled(input.config)) {
         return {
             ok: false,
@@ -274,12 +433,36 @@ export async function prepareRelease(input) {
         };
     }
     const stopHeartbeat = holdCheckoutLock(input.root, runId, 'release', acquired.lock.attempt, 10 * 60_000, undefined, input.signal);
+    const checkoutOwnership = (signal = input.signal) => verifyCheckoutLock({
+        root: input.root,
+        runId,
+        job: 'release',
+        attempt: acquired.lock.attempt,
+        git: input.git,
+        ...(signal === undefined ? {} : { signal }),
+    });
     let previous;
     let attemptState;
     let treeStarted = false;
-    let notesPath = '';
-    let notesExisted = false;
+    let owned = {};
     let plannedHead = '';
+    const cleanFailedTree = async (reason, head) => {
+        const ownership = await checkoutOwnership(undefined);
+        if (!ownership.owned) {
+            treeStarted = false;
+            return `${reason}; the checkout lock is no longer confirmed (${ownership.reason}), so the checkout requires reconciliation`;
+        }
+        const cleaned = await cleanupPreparedTree({
+            root: input.root,
+            git: input.git,
+            head,
+            owned,
+        });
+        treeStarted = false;
+        return cleaned
+            ? reason
+            : `${reason}; the checkout requires reconciliation because cleanup of its confirmed own changes could not be confirmed`;
+    };
     try {
         const reviews = input.reviews;
         if (reviews === undefined || typeof reviews.live !== 'function') {
@@ -332,7 +515,7 @@ export async function prepareRelease(input) {
             previous = await updateReleaseState(input.root, (current) => current);
         }
         if (previous !== undefined) {
-            if (activePhase(previous.phase)) {
+            if (activePhase(previous.phase) && previous.phase !== 'planned') {
                 return {
                     ok: false,
                     phase: previous.phase,
@@ -472,9 +655,25 @@ export async function prepareRelease(input) {
                 fail(`the rendered release notes are invalid: ${problems.join('; ')}`);
             }
         }
-        notesPath = releaseNotesPath(version);
-        notesExisted = existsSync(join(input.root, ...notesPath.split('/')));
         plannedHead = plan.head;
+        const ownershipBeforePrepare = await checkoutOwnership();
+        if (!ownershipBeforePrepare.owned) {
+            const reason = `the checkout lock was lost before preparation (${ownershipBeforePrepare.reason}); no checkout change was made`;
+            const next = buildState(previous, {
+                ...base,
+                phase: 'failed',
+                lastErrorStage: 'checkout-lock',
+                lastError: reason,
+            });
+            await updateReleaseState(input.root, () => next);
+            await writeReleaseReport(input.root, runId, {
+                action: 'prepare',
+                phase: 'failed',
+                stage: 'checkout-lock',
+                reason,
+            });
+            return { ok: false, phase: 'failed', reason, plan, state: next };
+        }
         const planned = buildState(previous, {
             ...base,
             phase: 'planned',
@@ -514,39 +713,33 @@ export async function prepareRelease(input) {
             runner: input.runner,
             head: plan.head,
             version,
+            baselineTag: plan.baseline.tag,
             notes,
             ...(input.signal === undefined ? {} : { signal: input.signal }),
         });
+        owned = prepared.owned;
         treeStarted = true;
-        if (!prepared.ok) {
-            await cleanupPreparedTree({
-                root: input.root,
-                git: input.git,
-                head: plan.head,
-                notesPath,
-                notesExisted,
-                ...(input.signal === undefined ? {} : { signal: input.signal }),
-            });
-            treeStarted = false;
+        if (!prepared.ok || prepared.tree === undefined) {
+            const reason = await cleanFailedTree(prepared.reason ?? 'release preparation failed', plan.head);
             const next = buildState(planned, {
                 ...base,
                 phase: 'failed',
                 version,
                 baseline: plan.baseline,
                 lastErrorStage: 'prepare',
-                lastError: prepared.reason,
+                lastError: reason,
             });
             await updateReleaseState(input.root, () => next);
             await writeReleaseReport(input.root, runId, {
                 action: 'prepare',
                 phase: 'failed',
                 stage: 'prepare',
-                reason: prepared.reason,
+                reason,
             });
             return {
                 ok: false,
                 phase: 'failed',
-                reason: prepared.reason ?? 'release preparation failed',
+                reason,
                 plan,
                 state: next,
             };
@@ -555,27 +748,20 @@ export async function prepareRelease(input) {
             root: input.root,
             runner: input.runner,
             expectedIssues: plan.issues,
+            excludedIssues: plan.excludedIssues,
             baselineTag: plan.baseline.tag,
             ...(input.signal === undefined ? {} : { signal: input.signal }),
         });
         if (!gate.ok) {
-            await cleanupPreparedTree({
-                root: input.root,
-                git: input.git,
-                head: plan.head,
-                notesPath,
-                notesExisted,
-                ...(input.signal === undefined ? {} : { signal: input.signal }),
-            });
-            treeStarted = false;
             const stage = gate.failedStage ?? 'gate';
+            const reason = await cleanFailedTree(gate.reason ?? `the release gate failed at ${stage}`, plan.head);
             const next = buildState(planned, {
                 ...base,
                 phase: 'failed',
                 version,
                 baseline: plan.baseline,
                 lastErrorStage: stage,
-                lastError: gate.reason,
+                lastError: reason,
             });
             await updateReleaseState(input.root, () => next);
             await writeReleaseReport(input.root, runId, {
@@ -587,11 +773,29 @@ export async function prepareRelease(input) {
             return {
                 ok: false,
                 phase: 'failed',
-                reason: gate.reason ?? `the release gate failed at ${stage}`,
+                reason,
                 plan,
                 gate,
                 state: next,
             };
+        }
+        const ownershipBeforeCommit = await checkoutOwnership();
+        if (!ownershipBeforeCommit.owned) {
+            const reason = `the checkout lock was lost before the release commit (${ownershipBeforeCommit.reason}); no release commit was created and the prepared checkout requires reconciliation`;
+            const next = buildState(planned, {
+                ...base,
+                phase: 'failed',
+                lastErrorStage: 'checkout-lock',
+                lastError: reason,
+            });
+            await updateReleaseState(input.root, () => next);
+            await writeReleaseReport(input.root, runId, {
+                action: 'prepare',
+                phase: 'failed',
+                stage: 'checkout-lock',
+                reason,
+            });
+            return { ok: false, phase: 'failed', reason, plan, gate, state: next };
         }
         const committed = await stageAndCommitRelease({
             root: input.root,
@@ -600,34 +804,56 @@ export async function prepareRelease(input) {
             version,
             baselineTag,
             occurrence,
+            excludedIssues: plan.excludedIssues,
+            expectedTree: prepared.tree,
             ...(input.signal === undefined ? {} : { signal: input.signal }),
         });
         if (!committed.ok) {
-            await cleanupPreparedTree({
-                root: input.root,
-                git: input.git,
-                head: plan.head,
-                notesPath,
-                notesExisted,
-                ...(input.signal === undefined ? {} : { signal: input.signal }),
-            });
-            treeStarted = false;
+            let reason = committed.reason;
+            if (committed.postCommit !== undefined) {
+                const reconciled = await reconcileFailedCommit({
+                    root: input.root,
+                    git: input.git,
+                    head: plan.head,
+                    expectedTree: prepared.tree,
+                    version,
+                    baselineTag,
+                    occurrence,
+                    ...(plan.excludedIssues === undefined ? {} : { excludedIssues: plan.excludedIssues }),
+                    postCommit: committed.postCommit,
+                    owned,
+                    ownership: () => verifyCheckoutLock({
+                        root: input.root,
+                        runId,
+                        job: 'release',
+                        attempt: acquired.lock.attempt,
+                        git: input.git,
+                    }),
+                });
+                treeStarted = false;
+                if (!reconciled.ok) {
+                    reason = `${committed.reason}; the checkout requires reconciliation: ${reconciled.reason}`;
+                }
+            }
+            else {
+                reason = await cleanFailedTree(committed.reason, plan.head);
+            }
             const next = buildState(planned, {
                 ...base,
                 phase: 'failed',
                 version,
                 baseline: plan.baseline,
                 lastErrorStage: 'commit',
-                lastError: committed.reason,
+                lastError: reason,
             });
             await updateReleaseState(input.root, () => next);
             await writeReleaseReport(input.root, runId, {
                 action: 'prepare',
                 phase: 'failed',
                 stage: 'commit',
-                reason: committed.reason,
+                reason,
             });
-            return { ok: false, phase: 'failed', reason: committed.reason, plan, gate, state: next };
+            return { ok: false, phase: 'failed', reason, plan, gate, state: next };
         }
         const preparedAt = new Date(nowMs).toISOString();
         const next = {
@@ -646,7 +872,8 @@ export async function prepareRelease(input) {
                 preparedAt,
             },
         };
-        await updateReleaseState(input.root, () => next);
+        const saved = await updateReleaseState(input.root, () => next);
+        attemptState = saved ?? next;
         await writeReleaseReport(input.root, runId, {
             action: 'prepare',
             phase: 'prepared',
@@ -658,7 +885,7 @@ export async function prepareRelease(input) {
             tree: committed.tree,
             expectedIssues: plan.issues,
             gate: { ok: true, stages: gate.stages, closeout: gate.closeout },
-        });
+        }).catch(() => undefined);
         return {
             ok: true,
             phase: 'prepared',
@@ -667,21 +894,19 @@ export async function prepareRelease(input) {
             version,
             plan,
             gate,
-            state: next,
+            state: saved ?? next,
         };
     }
     catch (error) {
+        let reason = error instanceof Error ? error.message : String(error);
         if (treeStarted && plannedHead !== '') {
-            await cleanupPreparedTree({
-                root: input.root,
-                git: input.git,
-                head: plannedHead,
-                notesPath,
-                notesExisted,
-                ...(input.signal === undefined ? {} : { signal: input.signal }),
-            });
+            try {
+                reason = await cleanFailedTree(reason, plannedHead);
+            }
+            catch {
+                reason = `${reason}; the checkout requires reconciliation because cleanup could not be confirmed`;
+            }
         }
-        const reason = error instanceof Error ? error.message : String(error);
         await writeReleaseReport(input.root, runId, {
             action: 'prepare',
             phase: 'failed',

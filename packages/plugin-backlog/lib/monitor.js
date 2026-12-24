@@ -2,15 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { readBacklogConfig } from './config.js';
-import { dependencyMergeGate } from './dependency.js';
+import { confirmDependencyHead, dependencyMergeGate } from './dependency.js';
 import { appTokenEnv, isAppAccount, isAppLogin, } from './github.js';
-import { appPushUrl, commitArchive, implementationBranch, prepareArchive, pushEnvironment, readArchivePreparation, resolveChangeWorkspace, unarchiveChange, verifyArchiveCommit, } from './implementation.js';
-import { deliverIssueWork, ensureIssueTask, recordIssueStage, } from './issue-delivery.js';
-import { transitionIssueLabels } from './publisher.js';
+import { appPushUrl, commitArchive, implementationBranch, integrationPassContractError, integrationStatusContractError, prepareArchive, pushEnvironment, readArchivePreparation, resolveChangeWorkspace, unarchiveChange, verifyArchiveCommit, } from './implementation.js';
+import { deliverIssueWork, deliverSharedDecision, ensureIssueTask, recordIssueStage, } from './issue-delivery.js';
+import { transitionIssueLabels, writeIssueSessionMarker } from './publisher.js';
 import { attributedIssues } from './release.js';
-import { releaseMonitorDecision } from './release-monitor.js';
-import { readReleaseState } from './release-state.js';
-import { observeRelease } from './release-status.js';
+import { statusRelease } from './release-status.js';
 import { acquireLease, appendJournalEntry, listIssueBindings, listMonitorRecords, readApproval, readCheckoutLock, readIdentity, readIssueBinding, readLease, readMonitorRecord, readPresentation, reconcileExpiration, releaseLease, stateDirectory, updateIssueBinding, verifyCheckoutLock, writeApproval, writeMonitorRecord, writePresentation, } from './state.js';
 /** The automation branch a pull request belongs to. */
 export function pullRequestKind(headRefName) {
@@ -43,6 +41,20 @@ function sameIssueSet(left, right) {
     const a = [...new Set(left)].sort((x, y) => x - y);
     const b = [...new Set(right)].sort((x, y) => x - y);
     return a.length === b.length && a.every((value, index) => value === b[index]);
+}
+/**
+ * The shared change all covered issue bindings participate in, when every
+ * binding names the same change and coordinating session.
+ */
+function sharedChangeOf(bindings) {
+    const first = bindings[0];
+    if (bindings.length <= 1 ||
+        first?.change === undefined ||
+        first.coordinator === undefined ||
+        !bindings.every((binding) => binding.change === first.change && binding.coordinator === first.coordinator)) {
+        return undefined;
+    }
+    return { change: first.change, coordinator: first.coordinator };
 }
 /** Whether a GitHub account is the configured app for this monitor identity. */
 function isAppReview(review, identity) {
@@ -277,6 +289,57 @@ export function replyMarker(remark) {
 export function remarkReplyConfirmed(entry, remark, appLogin, appAccountId) {
     return replyForRemark(entry, remark, appLogin, appAccountId) !== undefined;
 }
+/** Whether this exact conflict pair already had its one escalation. */
+function conflictEscalated(monitor, conflict) {
+    const recorded = monitor?.conflictEscalation;
+    if (recorded !== undefined) {
+        return recorded.baseHead === conflict.baseHead && recorded.branchHead === conflict.branchHead;
+    }
+    // A legacy record may carry only the shared timestamp; check and stall notices never write it.
+    return monitor?.escalatedAt !== undefined;
+}
+/**
+ * Bind a legacy single-timestamp escalation to the conflict pair it belonged
+ * to before a newer pair replaces it. Generic check/stall notices carry
+ * checkNotificationAt and are never treated as conflict escalations.
+ */
+function bindLegacyConflictEscalation(record, conflict) {
+    if (record === undefined ||
+        conflict === undefined ||
+        record.conflictEscalation !== undefined ||
+        record.escalatedAt === undefined ||
+        record.checkNotificationAt !== undefined) {
+        return undefined;
+    }
+    return { ...record, escalatedAt: undefined, conflictEscalation: conflict };
+}
+/** Whether the local change branch carries a committed, merged, conflict-free resolution. */
+async function conflictResolutionOf(git, workspace, conflict, signal) {
+    const options = { cwd: workspace, ...(signal === undefined ? {} : { signal }) };
+    const head = await git.run('git', ['rev-parse', 'HEAD'], options).catch(() => undefined);
+    const localHead = head?.stdout.trim() ?? '';
+    if (head === undefined || head.exitCode !== 0 || !COMMIT.test(localHead))
+        return 'unverifiable';
+    if (localHead === conflict.branchHead)
+        return 'unresolved';
+    for (const ancestor of [conflict.branchHead, conflict.baseHead]) {
+        const contained = await git
+            .run('git', ['merge-base', '--is-ancestor', ancestor, localHead], options)
+            .catch(() => undefined);
+        if (contained === undefined)
+            return 'unverifiable';
+        if (contained.exitCode === 1)
+            return 'unresolved';
+        if (contained.exitCode !== 0)
+            return 'unverifiable';
+    }
+    const unmerged = await git.run('git', ['ls-files', '-u'], options).catch(() => undefined);
+    if (unmerged === undefined || unmerged.exitCode !== 0)
+        return 'unverifiable';
+    if (unmerged.stdout.trim() !== '')
+        return 'unresolved';
+    return 'resolved';
+}
 /** The one app-authored reply that confirms a remark, in its own thread/context. */
 function replyForRemark(entry, remark, appLogin, appAccountId) {
     const marker = replyMarker(remark);
@@ -407,6 +470,31 @@ function foreignPullRequest(entry, input) {
     }
     return undefined;
 }
+/** Whether the shared integration status allows an integration review to start. */
+function integrationReviewEligible(entry) {
+    if (entry.integrationError !== undefined)
+        return false;
+    const status = entry.integrationStatus;
+    if (status === undefined || integrationStatusContractError(status) !== undefined)
+        return false;
+    return status.readiness.ready === true && status.readiness.state === 'ready';
+}
+/** Whether the owner approval and receipt are current for this implementation head. */
+function currentImplementationApproval(entry, identity, head) {
+    if (entry.receipt !== 'match' || entry.presentation?.headSha !== head)
+        return false;
+    const approval = acceptedMonitorApproval({
+        reviews: entry.reviews,
+        presentation: entry.presentation,
+        ownerLogin: identity.ownerLogin,
+        appLogin: identity.appLogin,
+        ...(identity.appAccountId === undefined ? {} : { appAccountId: identity.appAccountId }),
+        ...(entry.approval === undefined ? {} : { stored: entry.approval }),
+    });
+    return (approval !== undefined &&
+        entry.monitor?.processedReviews?.includes(approval.id) === true &&
+        entry.approval?.commitSha === head);
+}
 function decideEntry(entry, input) {
     const kind = pullRequestKind(entry.pullRequest.headRefName);
     const head = entry.pullRequest.headRefOid;
@@ -453,12 +541,28 @@ function decideEntry(entry, input) {
     }
     const remarks = outstandingRemarks(entry, input.identity);
     const archive = kind.kind === 'implementation' ? entry.monitor?.archive : undefined;
+    const conflictObligation = kind.kind === 'implementation' && entry.integrationStatus?.state === 'review-required';
+    const conflictAttempt = conflictObligation ? entry.integrationStatus?.conflictAt : undefined;
+    const newBaseConflict = kind.kind === 'implementation' &&
+        conflictObligation &&
+        entry.pullRequest.mergeable === 'CONFLICTING' &&
+        entry.localConflictResolution === 'resolved' &&
+        entry.localBranchHead === head &&
+        conflictAttempt !== undefined &&
+        head !== conflictAttempt.branchHead &&
+        typeof entry.pullRequest.baseRefOid === 'string' &&
+        COMMIT.test(entry.pullRequest.baseRefOid) &&
+        entry.pullRequest.baseRefOid !== conflictAttempt.baseHead;
+    const conflictDetected = kind.kind === 'implementation' &&
+        (conflictObligation || entry.pullRequest.mergeable === 'CONFLICTING');
+    const remarksDeferred = conflictDetected && (entry.localConflictResolution !== 'resolved' || newBaseConflict);
     const base = {
         number: entry.pullRequest.number,
         kind: kind.kind,
         change: kind.change,
         head,
         ...(remarks.length === 0 ? {} : { remarks }),
+        ...(remarksDeferred ? { remarksDeferred: true } : {}),
     };
     const green = monitorChecksGreen(entry.checks);
     const presentation = entry.presentation;
@@ -475,13 +579,15 @@ function decideEntry(entry, input) {
     const archiveRemark = [...remarks]
         .filter((candidate) => archive !== undefined && candidate.at > parseTime(archive.archivedAt))
         .sort((left, right) => right.at - left.at)[0];
-    const archivedCandidate = archive === undefined ? undefined : (archive.branchHead ?? archive.h2);
-    if (archive !== undefined && head !== archivedCandidate) {
+    const archivedCandidate = archive === undefined ? undefined : archive.h2;
+    if (archive !== undefined &&
+        (head !== archivedCandidate ||
+            (entry.localBranchHead !== undefined && entry.localBranchHead !== archive.h2))) {
         return {
             ...base,
             action: 'unarchive',
             reasons: [
-                'the head is not the verified archive commit or its recorded clean successor; restore the active change, repeat reviews, and present a fresh implementation',
+                'the local or published head is not the verified archive commit; restore the active change, repeat reviews, and present a fresh implementation',
             ],
             ignored,
         };
@@ -521,63 +627,160 @@ function decideEntry(entry, input) {
             ignored,
         };
     }
-    if (entry.pullRequest.mergeable === 'CONFLICTING') {
+    if (conflictObligation) {
+        if (archive !== undefined && entry.localConflictResolution === 'resolved') {
+            return {
+                ...base,
+                action: 'unarchive',
+                reasons: [
+                    'the archived branch carries a completed local conflict resolution; restore the active change, keep the conflict obligation, and publish the resolution by an ordinary push',
+                ],
+                ignored,
+            };
+        }
         const status = entry.integrationStatus;
-        if (kind.kind === 'implementation') {
-            if (status === undefined) {
+        if (status === undefined) {
+            return {
+                ...base,
+                action: 'wait',
+                remarksDeferred: true,
+                reasons: [
+                    entry.integrationError ??
+                        'the shared integration readiness and merge state are unavailable; the conflict cannot be verified',
+                ],
+                ignored,
+            };
+        }
+        const contractProblem = integrationStatusContractError(status);
+        if (contractProblem !== undefined) {
+            return {
+                ...base,
+                action: 'wait',
+                remarksDeferred: true,
+                reasons: [
+                    `the shared integration readiness and merge state are incompatible (${contractProblem}); the conflict cannot be verified`,
+                ],
+                ignored,
+            };
+        }
+        if (entry.localConflictResolution === 'resolved') {
+            if (entry.localBranchHead !== head) {
                 return {
                     ...base,
-                    action: 'wait',
+                    action: 'update',
                     reasons: [
-                        'the shared integration readiness and merge state are unavailable; the conflict cannot be verified',
+                        'the recorded conflict has a confirmed completed local resolution that is not published yet; the ordinary update push publishes it and requires a fresh integration PASS',
                     ],
                     ignored,
                 };
             }
-            if (status.state === 'review-required') {
-                const attemptHead = status.conflictAt?.branchHead;
-                if (attemptHead === undefined || !COMMIT.test(attemptHead)) {
-                    return {
-                        ...base,
-                        action: 'wait',
-                        reasons: [
-                            'the persisted review-required conflict state names no readable attempted head; the conflict cannot be automated',
-                        ],
-                        ignored,
-                    };
-                }
-                if (head === attemptHead) {
-                    if (status.readiness.ready) {
-                        return {
-                            ...base,
-                            action: 'update',
-                            reasons: [
-                                'the recorded conflict has a confirmed completed local resolution that is not published yet; the ordinary update push publishes it and requires a fresh integration PASS',
-                            ],
-                            ignored,
-                        };
-                    }
-                    if (entry.monitor?.escalatedAt === undefined) {
-                        return {
-                            ...base,
-                            action: 'escalate',
-                            reasons: [
-                                'the base merge conflicts with the branch; the conflict obligation is recorded and the branch is unchanged, so the owner is escalated once to resolve it',
-                            ],
-                            ignored,
-                        };
-                    }
-                    return {
-                        ...base,
-                        action: 'wait',
-                        reasons: [
-                            'the recorded conflict obligation waits for a completed resolution on the branch',
-                        ],
-                        ignored,
-                    };
-                }
+            if (newBaseConflict) {
+                return {
+                    ...base,
+                    action: 'update',
+                    reasons: [
+                        'the branch conflicts with its advanced base after an earlier resolution was published; the ordinary managed update merges the new base before checks or remarks',
+                    ],
+                    ignored,
+                };
             }
-            else {
+        }
+        else if (entry.localConflictResolution === 'unverifiable') {
+            if (archive !== undefined) {
+                return {
+                    ...base,
+                    action: 'unarchive',
+                    reasons: [
+                        'a recorded post-archive conflict obligation requires restoring the active change for a fresh integration review',
+                    ],
+                    ignored,
+                };
+            }
+            return {
+                ...base,
+                action: 'wait',
+                remarksDeferred: true,
+                reasons: [
+                    'the local conflict resolution of the change worktree cannot be verified; repair the worktree before publishing',
+                ],
+                ignored,
+            };
+        }
+        else {
+            const attempt = status.conflictAt;
+            const attemptHead = attempt?.branchHead;
+            if (attempt === undefined || attemptHead === undefined || !COMMIT.test(attemptHead)) {
+                return {
+                    ...base,
+                    action: 'wait',
+                    remarksDeferred: true,
+                    reasons: [
+                        'the persisted review-required conflict state names no readable attempted head; the conflict cannot be automated',
+                    ],
+                    ignored,
+                };
+            }
+            if (!conflictEscalated(entry.monitor, attempt)) {
+                return {
+                    ...base,
+                    action: 'escalate',
+                    remarksDeferred: true,
+                    escalation: { baseHead: attempt.baseHead, branchHead: attempt.branchHead },
+                    reasons: [
+                        'the base merge conflicts with the branch; the conflict obligation is recorded and the branch is unchanged, so the owner is escalated once to resolve it',
+                    ],
+                    ignored,
+                };
+            }
+            if (archive !== undefined) {
+                return {
+                    ...base,
+                    action: 'unarchive',
+                    reasons: [
+                        'a recorded post-archive conflict obligation requires restoring the active change for a fresh integration review',
+                    ],
+                    ignored,
+                };
+            }
+            return {
+                ...base,
+                action: 'wait',
+                remarksDeferred: true,
+                reasons: [
+                    'the recorded conflict obligation waits for a completed resolution on the branch',
+                ],
+                ignored,
+            };
+        }
+    }
+    if (entry.pullRequest.mergeable === 'CONFLICTING') {
+        if (kind.kind === 'implementation') {
+            const status = entry.integrationStatus;
+            if (status === undefined) {
+                return {
+                    ...base,
+                    action: 'wait',
+                    remarksDeferred: true,
+                    reasons: [
+                        entry.integrationError ??
+                            'the shared integration readiness and merge state are unavailable; the conflict cannot be verified',
+                    ],
+                    ignored,
+                };
+            }
+            const contractProblem = integrationStatusContractError(status);
+            if (contractProblem !== undefined) {
+                return {
+                    ...base,
+                    action: 'wait',
+                    remarksDeferred: true,
+                    reasons: [
+                        `the shared integration readiness and merge state are incompatible (${contractProblem}); the conflict cannot be verified`,
+                    ],
+                    ignored,
+                };
+            }
+            if (status.state !== 'review-required') {
                 return {
                     ...base,
                     action: 'update',
@@ -596,16 +799,12 @@ function decideEntry(entry, input) {
         }
     }
     if (archive === undefined && (presentation === undefined || presentation.headSha !== head)) {
-        if (presentation !== undefined &&
-            kind.kind !== 'dependency' &&
-            (!green || entry.receipt !== 'match')) {
+        if (presentation !== undefined && kind.kind !== 'dependency' && !green) {
             return {
                 ...base,
                 action: 'wait',
                 reasons: [
-                    !green
-                        ? 'the changed head has no green check set yet; revalidate before a new presentation'
-                        : 'the changed head has no current verified receipt; revalidate before a new presentation',
+                    'the changed head has no green check set yet; revalidate before a new presentation',
                 ],
                 ignored,
             };
@@ -636,10 +835,13 @@ function decideEntry(entry, input) {
     // A red check never merges; a repeated failure escalates once.
     if (!green) {
         const failures = entry.monitor?.failures ?? 0;
-        if (failures >= 2 && entry.monitor?.escalatedAt === undefined) {
+        if (failures >= 2 &&
+            entry.monitor?.checkNotificationAt === undefined &&
+            entry.monitor?.escalatedAt === undefined) {
             return {
                 ...base,
                 action: 'escalate',
+                notice: 'checks',
                 reasons: ['checks failed twice in a row; the owner is told once'],
                 ignored,
             };
@@ -724,10 +926,13 @@ function decideEntry(entry, input) {
         const presentedAt = parseTime(presentation?.presentedAt ?? '');
         const stale = input.staleMs ?? STALE_MS;
         const idle = input.now - presentedAt;
-        if (idle >= stale && entry.monitor?.escalatedAt === undefined) {
+        if (idle >= stale &&
+            entry.monitor?.stallEscalatedAt === undefined &&
+            entry.monitor?.escalatedAt === undefined) {
             return {
                 ...base,
                 action: 'escalate',
+                notice: 'stall',
                 reasons: [
                     `the presented head has waited ${String(Math.round(idle / 3_600_000))}h without the owner's review`,
                 ],
@@ -838,6 +1043,16 @@ function decideEntry(entry, input) {
         };
     }
     const status = entry.integrationStatus;
+    if (entry.integrationError !== undefined) {
+        return {
+            ...base,
+            action: 'wait',
+            reasons: [
+                `the shared integration evidence is incompatible or unavailable: ${entry.integrationError}`,
+            ],
+            ignored,
+        };
+    }
     if (status === undefined) {
         return {
             ...base,
@@ -848,7 +1063,18 @@ function decideEntry(entry, input) {
             ignored,
         };
     }
-    if (!status.readiness.ready) {
+    const contractProblem = integrationStatusContractError(status);
+    if (contractProblem !== undefined) {
+        return {
+            ...base,
+            action: 'wait',
+            reasons: [
+                `the shared integration readiness response is incompatible (${contractProblem}); no integration review or archive can start`,
+            ],
+            ignored,
+        };
+    }
+    if (status.readiness.ready !== true || status.readiness.state !== 'ready') {
         return {
             ...base,
             action: 'wait',
@@ -929,10 +1155,25 @@ async function verifyArchiveSuccessor(input) {
             reason: 'the workflows automation receipt service is unavailable; H1 adoption evidence cannot be verified',
         };
     }
+    let changeWorkspace;
+    try {
+        changeWorkspace = await resolveChangeWorkspace({
+            root,
+            change,
+            git: deps.git,
+            ...(signal === undefined ? {} : { signal }),
+        });
+    }
+    catch (error) {
+        return {
+            ok: false,
+            reason: `the dedicated change worktree of "${change}" could not be resolved for the H1 receipt check: ${error instanceof Error ? error.message : String(error)}`,
+        };
+    }
     let digest;
     try {
         const verified = await receipts.verify({
-            workspace: root,
+            workspace: changeWorkspace,
             change,
             commit: h1,
             ...(signal === undefined ? {} : { signal }),
@@ -951,7 +1192,7 @@ async function verifyArchiveSuccessor(input) {
         return { ok: true, planDigest: digest };
     const proof = await verifyArchiveCommit({
         git: deps.git,
-        workspace: root,
+        workspace: changeWorkspace,
         h1,
         h2,
         change,
@@ -1111,6 +1352,7 @@ async function readReviews(api, repository, token, pullRequest, signal) {
         }
         reviews.push({
             id: entry.id,
+            ...(typeof entry.node_id === 'string' ? { nodeId: entry.node_id } : {}),
             login: user.login,
             account: {
                 login: user.login,
@@ -1337,12 +1579,35 @@ function githubAccountOf(record, login) {
         ...(typeof record?.is_bot === 'boolean' ? { is_bot: record.is_bot } : {}),
     };
 }
+/** The verified integration-pass acknowledgement, or the reason it cannot be trusted. */
+async function integrationPassResult(deps, root, change) {
+    const reviews = deps.reviews();
+    if (reviews?.integrationPass === undefined) {
+        return { ok: false, reason: 'the workflows integrationPass service is unavailable' };
+    }
+    let value;
+    try {
+        value = await reviews.integrationPass(root, change);
+    }
+    catch (error) {
+        return {
+            ok: false,
+            reason: `the workflows integrationPass call failed: ${error instanceof Error ? error.message : String(error)}`,
+        };
+    }
+    const problem = integrationPassContractError(value);
+    if (problem !== undefined) {
+        return {
+            ok: false,
+            reason: `the workflows integrationPass response is incompatible: ${problem}`,
+        };
+    }
+    return { ok: true, value: value };
+}
 /** The change's current integration PASS, from the workflows review status service. */
 async function integrationPass(deps, root, change) {
-    const reviews = deps.reviews();
-    if (reviews?.integrationPass === undefined)
-        return false;
-    return reviews.integrationPass(root, change);
+    const result = await integrationPassResult(deps, root, change);
+    return result.ok && result.value === true;
 }
 async function readEntry(deps, root, repository, token, pullRequest, identity, signal) {
     const split = pullRequestKind(pullRequest.headRefName);
@@ -1358,53 +1623,98 @@ async function readEntry(deps, root, repository, token, pullRequest, identity, s
     let receipt = 'missing';
     let integration = false;
     let integrationStatus;
+    let integrationError;
+    let localConflictResolution;
+    let localBranchHead;
     let dependencyAssessment;
     let workspaceError;
-    if (!foreign && split !== undefined && split.kind !== 'dependency') {
-        const receipts = deps.receipts();
-        if (receipts !== undefined) {
-            // An archived candidate (H2 or its recorded clean successor) inherits
-            // the H1 adoption evidence; the archived tree no longer carries the
-            // active plan to sign.
-            const archivedRecord = monitor?.archive;
-            const archivedHead = archivedRecord !== undefined &&
-                (pullRequest.headRefOid === archivedRecord.h2 ||
-                    (archivedRecord.branchHead !== undefined &&
-                        pullRequest.headRefOid === archivedRecord.branchHead));
-            const receiptCommit = archivedHead && archivedRecord !== undefined ? archivedRecord.h1 : pullRequest.headRefOid;
-            const verified = await receipts.verify({
-                workspace: root,
+    let changeWorkspace;
+    if (!foreign && split?.kind === 'implementation') {
+        try {
+            changeWorkspace = await resolveChangeWorkspace({
+                root,
                 change: split.change,
-                commit: receiptCommit,
+                git: deps.git,
                 ...(signal === undefined ? {} : { signal }),
             });
-            receipt = verified.ok
-                ? 'match'
-                : verified.reason.includes('no valid host-signed receipt')
-                    ? 'missing'
-                    : 'mismatch';
         }
-        if (split.kind === 'implementation') {
-            let changeWorkspace;
-            try {
-                changeWorkspace = await resolveChangeWorkspace({
-                    root,
+        catch (error) {
+            workspaceError = error instanceof Error ? error.message : String(error);
+        }
+    }
+    if (!foreign && split !== undefined && split.kind !== 'dependency') {
+        // A proposal's plan and receipt live in the automation checkout; an
+        // implementation's plan, whole-spec PASS, and H1 adoption receipt live in
+        // its dedicated change worktree.
+        const receiptWorkspace = split.kind === 'implementation' ? changeWorkspace : root;
+        if (receiptWorkspace !== undefined) {
+            const receipts = deps.receipts();
+            if (receipts !== undefined) {
+                // The verified archive commit H2 inherits the H1 adoption evidence;
+                // the archived tree no longer carries the active plan to sign.
+                const archivedRecord = monitor?.archive;
+                const archivedHead = split.kind === 'implementation' &&
+                    archivedRecord !== undefined &&
+                    pullRequest.headRefOid === archivedRecord.h2;
+                const receiptCommit = archivedHead && archivedRecord !== undefined ? archivedRecord.h1 : pullRequest.headRefOid;
+                const verified = await receipts.verify({
+                    workspace: receiptWorkspace,
                     change: split.change,
-                    git: deps.git,
+                    commit: receiptCommit,
                     ...(signal === undefined ? {} : { signal }),
                 });
+                receipt = verified.ok
+                    ? 'match'
+                    : verified.reason.includes('no valid host-signed receipt')
+                        ? 'missing'
+                        : 'mismatch';
             }
-            catch (error) {
-                workspaceError = error instanceof Error ? error.message : String(error);
-            }
-            if (changeWorkspace !== undefined) {
-                integration = await integrationPass(deps, changeWorkspace, split.change);
-                const reviewsService = deps.reviews();
-                if (reviewsService?.integrationStatus !== undefined) {
-                    integrationStatus = await reviewsService
-                        .integrationStatus(changeWorkspace, split.change)
-                        .catch(() => undefined);
+        }
+        if (split.kind === 'implementation' && changeWorkspace !== undefined) {
+            const pass = await integrationPassResult(deps, changeWorkspace, split.change);
+            integration = pass.ok && pass.value === true;
+            if (!pass.ok)
+                integrationError = pass.reason;
+            const reviewsService = deps.reviews();
+            if (reviewsService?.integrationStatus !== undefined) {
+                try {
+                    const result = await reviewsService.integrationStatus(changeWorkspace, split.change);
+                    const problem = integrationStatusContractError(result);
+                    if (problem === undefined) {
+                        integrationStatus = result;
+                    }
+                    else {
+                        integrationError =
+                            integrationError ??
+                                `the workflows integrationStatus response is incompatible: ${problem}`;
+                    }
                 }
+                catch (error) {
+                    integrationError =
+                        integrationError ??
+                            `the workflows integrationStatus call failed: ${error instanceof Error ? error.message : String(error)}`;
+                }
+            }
+            else {
+                integrationError =
+                    integrationError ?? 'the workflows integrationStatus service is unavailable';
+            }
+            if (monitor?.archive !== undefined ||
+                (integrationStatus?.state === 'review-required' &&
+                    integrationStatus.conflictAt !== undefined)) {
+                const local = await deps.git
+                    .run('git', ['rev-parse', 'HEAD'], {
+                    cwd: changeWorkspace,
+                    ...(signal === undefined ? {} : { signal }),
+                })
+                    .catch(() => undefined);
+                const localHead = local?.stdout.trim() ?? '';
+                if (local?.exitCode === 0 && COMMIT.test(localHead))
+                    localBranchHead = localHead;
+            }
+            if (integrationStatus?.state === 'review-required' &&
+                integrationStatus.conflictAt !== undefined) {
+                localConflictResolution = await conflictResolutionOf(deps.git, changeWorkspace, integrationStatus.conflictAt, signal);
             }
         }
     }
@@ -1441,6 +1751,9 @@ async function readEntry(deps, root, repository, token, pullRequest, identity, s
         ...(monitor === undefined ? {} : { monitor }),
         receipt,
         integration,
+        ...(localConflictResolution === undefined ? {} : { localConflictResolution }),
+        ...(localBranchHead === undefined ? {} : { localBranchHead }),
+        ...(integrationError === undefined ? {} : { integrationError }),
         ...(workspaceError === undefined ? {} : { workspaceError }),
         ...(dependencyAssessment === undefined ? {} : { dependencyAssessment }),
         ...(integrationStatus === undefined ? {} : { integrationStatus }),
@@ -1544,6 +1857,7 @@ async function recordApplyCompleted(input) {
 function approvalRecordOf(review, identity) {
     return {
         reviewId: review.id,
+        ...(review.nodeId === undefined ? {} : { nodeId: review.nodeId }),
         commitSha: review.commitId,
         approvedAt: review.submittedAt,
         reviewerLogin: identity.ownerLogin,
@@ -1708,7 +2022,7 @@ export function buildMonitorTool(deps) {
                     // Count one distinct completed failed check-attempt per head; repeated
                     // polls of the same attempt and multiple jobs of one attempt are one.
                     for (const entry of entries) {
-                        const state = entry.monitor ?? {};
+                        let state = entry.monitor ?? {};
                         if (foreignPullRequest(entry, {
                             identity: {
                                 ownerLogin: identity.ownerLogin,
@@ -1721,13 +2035,35 @@ export function buildMonitorTool(deps) {
                         }) !== undefined) {
                             continue;
                         }
+                        const legacyConflict = state.conflictEscalation === undefined &&
+                            state.escalatedAt !== undefined &&
+                            state.checkNotificationAt === undefined &&
+                            entry.integrationStatus?.state === 'review-required'
+                            ? entry.integrationStatus.conflictAt
+                            : undefined;
+                        const legacyMigration = bindLegacyConflictEscalation(state, legacyConflict);
+                        if (legacyMigration !== undefined) {
+                            state = legacyMigration;
+                            await writeMonitorRecord(root, entry.pullRequest.number, state);
+                        }
                         if (monitorChecksGreen(entry.checks)) {
-                            if ((state.failures ?? 0) !== 0 || state.failureKey !== undefined) {
+                            const implementation = pullRequestKind(entry.pullRequest.headRefName)?.kind === 'implementation';
+                            const keepLegacyEscalation = state.escalatedAt !== undefined &&
+                                state.conflictEscalation === undefined &&
+                                legacyConflict === undefined &&
+                                implementation &&
+                                entry.integrationStatus?.state !== 'ready';
+                            if ((state.failures ?? 0) !== 0 ||
+                                state.failureKey !== undefined ||
+                                state.checkNotificationAt !== undefined ||
+                                legacyConflict !== undefined) {
                                 await writeMonitorRecord(root, entry.pullRequest.number, {
                                     ...state,
                                     failures: 0,
                                     failureKey: undefined,
-                                    escalatedAt: undefined,
+                                    checkNotificationAt: undefined,
+                                    ...(keepLegacyEscalation ? {} : { escalatedAt: undefined }),
+                                    ...(legacyConflict === undefined ? {} : { conflictEscalation: legacyConflict }),
                                 });
                             }
                             continue;
@@ -2034,7 +2370,7 @@ export function buildMonitorTool(deps) {
                                 continue;
                             }
                             if (kind === 'implementation') {
-                                const candidate = record.archive?.branchHead ?? record.archive?.h2;
+                                const candidate = record.archive?.h2;
                                 if (record.archive === undefined ||
                                     record.archive.change !== change ||
                                     record.archive.pullRequest !== tracked.pullRequest ||
@@ -2144,22 +2480,20 @@ export function buildMonitorTool(deps) {
                         for (const entry of refreshed.entries) {
                             const decision = decisions.find((candidate) => candidate.number === entry.pullRequest.number);
                             const remarks = decision?.remarks ?? [];
-                            if (remarks.length === 0)
+                            if (decision?.remarksDeferred === true || remarks.length === 0)
                                 continue;
                             const covered = coveredIssuesOf(entry.pullRequest.body);
                             const coveredBindings = covered
                                 .map((issue) => bindings.find((candidate) => candidate.issue === issue && candidate.repository === repository))
                                 .filter((binding) => binding !== undefined);
-                            const sharedChange = coveredBindings.length > 1 &&
-                                coveredBindings.every((binding) => binding.change !== undefined &&
-                                    binding.change === coveredBindings[0]?.change &&
-                                    binding.coordinator !== undefined &&
-                                    binding.coordinator === coveredBindings[0]?.coordinator)
-                                ? coveredBindings[0]?.change
-                                : undefined;
-                            const coordinatorSession = coveredBindings[0]?.coordinator;
-                            const targets = sharedChange !== undefined
-                                ? coveredBindings.filter((binding) => binding.sessionId === coordinatorSession)
+                            // Only a pull request bound to an issue routes to its original
+                            // issue session. A standalone dependency pull request has no issue
+                            // session; its answer uses the monitor's app reply-confirmation flow.
+                            if (coveredBindings.length === 0)
+                                continue;
+                            const shared = sharedChangeOf(coveredBindings);
+                            const targets = shared !== undefined
+                                ? coveredBindings.filter((binding) => binding.sessionId === shared.coordinator)
                                 : coveredBindings;
                             for (const binding of targets) {
                                 const issue = binding.issue;
@@ -2247,6 +2581,11 @@ export function buildMonitorTool(deps) {
                             isRecord(issueView.data) &&
                             Array.isArray(issueView.data.labels)
                             ? new Set(issueView.data.labels.flatMap((label) => isRecord(label) && typeof label.name === 'string' ? [label.name] : []))
+                            : undefined;
+                        const issueBody = issueView.status === 200 &&
+                            isRecord(issueView.data) &&
+                            typeof issueView.data.body === 'string'
+                            ? issueView.data.body
                             : undefined;
                         if (currentLabels === undefined) {
                             deliveries.push({
@@ -2347,14 +2686,36 @@ export function buildMonitorTool(deps) {
                                     event: chosen.eventId,
                                     prompt,
                                     session,
+                                    ...(issueBody === undefined ? {} : { issueBody }),
                                     ...(signal === undefined ? {} : { signal }),
                                     now,
                                 });
+                                const bound = await readIssueBinding(root, issue);
+                                let marker;
+                                if (bound?.sessionId !== undefined) {
+                                    try {
+                                        marker = {
+                                            action: (await writeIssueSessionMarker({
+                                                root,
+                                                issue,
+                                                sessionId: bound.sessionId,
+                                                token,
+                                                gh: deps.gh,
+                                                ...(signal === undefined ? {} : { signal }),
+                                                now: new Date(now()).toISOString(),
+                                            })).action,
+                                        };
+                                    }
+                                    catch (error) {
+                                        marker = { error: error instanceof Error ? error.message : String(error) };
+                                    }
+                                }
                                 deliveries.push({
                                     issue: chosen.issue,
                                     stage: chosen.stage,
                                     eventId: chosen.eventId,
                                     ...delivery,
+                                    ...(marker === undefined ? {} : { marker }),
                                 });
                             }
                             const binding = await readIssueBinding(root, issue);
@@ -2382,46 +2743,35 @@ export function buildMonitorTool(deps) {
                     }
                     const releases = [];
                     try {
-                        const releaseState = await readReleaseState(root);
-                        if (releaseState !== undefined) {
-                            try {
-                                const observed = await observeRelease({
-                                    root,
-                                    git: deps.git,
-                                    gh: deps.gh,
-                                    token,
-                                    repository,
-                                    state: releaseState,
-                                    now: now(),
-                                    ...(signal === undefined ? {} : { signal }),
-                                });
-                                const decisionState = observed.state ?? releaseState;
-                                const releaseDecision = releaseMonitorDecision(decisionState, now());
-                                releases.push({
-                                    phase: decisionState.phase,
-                                    decision: releaseDecision.decision,
-                                    reason: releaseDecision.reason,
-                                    observation: {
-                                        found: observed.found,
-                                        phase: observed.phase,
-                                        reason: observed.reason,
-                                        tag: observed.tag,
-                                        release: observed.release,
-                                        workflowRun: observed.workflowRun,
-                                        issues: observed.issues,
-                                        recoveryStage: observed.recoveryStage,
-                                        incident: observed.incident,
-                                        uncertain: observed.uncertain,
-                                    },
-                                });
-                            }
-                            catch (error) {
-                                releases.push({
-                                    phase: releaseState.phase,
-                                    decision: 'observe',
-                                    error: error instanceof Error ? error.message : String(error),
-                                });
-                            }
+                        const reconciled = await statusRelease({
+                            root,
+                            git: deps.git,
+                            gh: deps.gh,
+                            token,
+                            repository,
+                            now: now(),
+                            ...(signal === undefined ? {} : { signal }),
+                        });
+                        if (reconciled.found) {
+                            const observed = reconciled.observation;
+                            releases.push({
+                                phase: reconciled.phase,
+                                decision: reconciled.decision?.decision ?? 'none',
+                                reason: reconciled.decision?.reason ?? reconciled.reason,
+                                observation: {
+                                    found: observed.found,
+                                    phase: observed.phase,
+                                    reason: observed.reason,
+                                    tag: observed.tag,
+                                    release: observed.release,
+                                    workflowRun: observed.workflowRun,
+                                    issues: observed.issues,
+                                    recoveryStage: observed.recoveryStage,
+                                    incident: observed.incident,
+                                    uncertain: observed.uncertain,
+                                },
+                                ...(reconciled.incident === undefined ? {} : { incident: reconciled.incident }),
+                            });
                         }
                     }
                     catch (error) {
@@ -2450,11 +2800,35 @@ export function buildMonitorTool(deps) {
                     ok: false,
                     reason: `the monitor plans "${live.decision.action}" for #${String(number)} (${live.decision.reasons.join('; ')}); nothing was ${attempt}`,
                 });
-                const records = live.entry.monitor;
+                let records = live.entry.monitor;
                 if (action === 'present') {
                     if (live.decision.action !== 'present')
                         return refusal('presented');
                     const head = live.entry.pullRequest.headRefOid;
+                    const kind = pullRequestKind(live.entry.pullRequest.headRefName)?.kind;
+                    if (kind === 'dependency') {
+                        const lostBeforeBind = await lostLease();
+                        if (lostBeforeBind !== undefined)
+                            return lostBeforeBind;
+                        const bound = await confirmDependencyHead(root, {
+                            git: deps.git,
+                            number,
+                            branch: live.entry.pullRequest.headRefName,
+                            head,
+                            ownership: {
+                                job: 'monitor',
+                                runId: leaseRunId,
+                                attempt: lease.lease.attempt,
+                            },
+                            now,
+                        });
+                        if (!bound.ok) {
+                            return {
+                                ok: false,
+                                reason: `the refreshed dependency head ${head} could not be bound to its saved evidence (${bound.reason}); nothing was presented`,
+                            };
+                        }
+                    }
                     await refreshToken();
                     const lostBeforePresent = await lostLease();
                     if (lostBeforePresent !== undefined)
@@ -2483,6 +2857,8 @@ export function buildMonitorTool(deps) {
                         kind: live.decision.kind,
                         failures: 0,
                         failureKey: undefined,
+                        checkNotificationAt: undefined,
+                        stallEscalatedAt: undefined,
                         escalatedAt: undefined,
                     }));
                     return { presented: record };
@@ -2526,8 +2902,7 @@ export function buildMonitorTool(deps) {
                     // the archive and the plan no longer sits at the active change directory,
                     // so an archived head never re-signs a plan digest.
                     const archiveRecord = records?.archive;
-                    if (archiveRecord !== undefined &&
-                        pullRequest.headRefOid === (archiveRecord.branchHead ?? archiveRecord.h2)) {
+                    if (archiveRecord !== undefined && pullRequest.headRefOid === archiveRecord.h2) {
                         const lostBeforeApprove = await lostLease();
                         if (lostBeforeApprove !== undefined)
                             return lostBeforeApprove;
@@ -2547,8 +2922,28 @@ export function buildMonitorTool(deps) {
                     }
                     // A current receipt for this head needs no second signing; a re-planned
                     // head signs the plan the owner just approved.
+                    let receiptWorkspace;
+                    if (split.kind === 'proposal') {
+                        receiptWorkspace = root;
+                    }
+                    else {
+                        try {
+                            receiptWorkspace = await resolveChangeWorkspace({
+                                root,
+                                change: split.change,
+                                git: deps.git,
+                                ...(signal === undefined ? {} : { signal }),
+                            });
+                        }
+                        catch (error) {
+                            return {
+                                ok: false,
+                                reason: error instanceof Error ? error.message : String(error),
+                            };
+                        }
+                    }
                     const verified = await requireReceipts(deps).verify({
-                        workspace: root,
+                        workspace: receiptWorkspace,
                         change: split.change,
                         commit: pullRequest.headRefOid,
                         ...(signal === undefined ? {} : { signal }),
@@ -2556,7 +2951,7 @@ export function buildMonitorTool(deps) {
                     const issued = verified.ok
                         ? { ok: true, digest: verified.digest }
                         : await requireReceipts(deps).issue({
-                            workspace: root,
+                            workspace: receiptWorkspace,
                             change: split.change,
                             presentation: {
                                 headSha: accepted.commitId,
@@ -2587,11 +2982,14 @@ export function buildMonitorTool(deps) {
                     return { ok: true, digest: issued.digest, reviewId: accepted.id };
                 }
                 if (action === 'escalate') {
-                    if (records?.escalatedAt !== undefined) {
-                        return { escalated: false, reason: 'this pull request was already escalated once' };
-                    }
-                    if (live.decision.action !== 'escalate')
+                    if (live.decision.action !== 'escalate') {
+                        if (records?.escalatedAt !== undefined ||
+                            records?.checkNotificationAt !== undefined ||
+                            records?.stallEscalatedAt !== undefined) {
+                            return { escalated: false, reason: 'this pull request was already escalated once' };
+                        }
                         return refusal('escalated');
+                    }
                     await refreshToken();
                     const lostBeforeEscalate = await lostLease();
                     if (lostBeforeEscalate !== undefined)
@@ -2608,33 +3006,38 @@ export function buildMonitorTool(deps) {
                     if (response.status !== 201) {
                         fail(`the escalation comment on #${String(number)} could not be posted (HTTP ${String(response.status)})`);
                     }
+                    const at = new Date(now()).toISOString();
                     await writeMonitorRecord(root, number, {
                         ...records,
-                        escalatedAt: new Date(now()).toISOString(),
+                        ...(live.decision.escalation === undefined
+                            ? live.decision.notice === 'checks'
+                                ? { checkNotificationAt: at }
+                                : live.decision.notice === 'stall'
+                                    ? { stallEscalatedAt: at }
+                                    : { escalatedAt: at }
+                            : { escalatedAt: at, conflictEscalation: live.decision.escalation }),
                     });
                     return { escalated: true };
                 }
                 const pullRequest = live.entry.pullRequest;
                 if (action === 'confirm-reply') {
+                    const deferred = live.decision.remarksDeferred === true;
                     const confirms = (remark) => remarkReplyConfirmed(live.entry, remark, live.identity.appLogin, live.identity.appAccountId);
-                    const pending = (live.decision.remarks ?? []).filter((remark) => !confirms(remark));
-                    const confirmed = (live.decision.remarks ?? []).filter((remark) => confirms(remark));
+                    const pending = (live.decision.remarks ?? []).filter((remark) => deferred || !confirms(remark));
+                    const confirmed = deferred
+                        ? []
+                        : (live.decision.remarks ?? []).filter((remark) => confirms(remark));
                     if (confirmed.length > 0) {
                         const lostBeforeConfirm = await lostLease();
                         if (lostBeforeConfirm !== undefined)
                             return lostBeforeConfirm;
-                        await writeMonitorRecord(root, number, {
-                            ...records,
-                            processedRemarks: {
-                                ...(records?.processedRemarks ?? {}),
-                                ...Object.fromEntries(confirmed.map((remark) => [remark.id, remark.revision])),
-                            },
-                        });
                         const coveredIssues = coveredIssuesOf(pullRequest.body);
+                        const coveredBindings = [];
                         for (const issue of coveredIssues) {
                             const binding = await readIssueBinding(root, issue);
                             if (binding === undefined)
                                 continue;
+                            coveredBindings.push(binding);
                             const newReplies = confirmed.flatMap((remark) => {
                                 const reply = replyForRemark(live.entry, remark, live.identity.appLogin, live.identity.appAccountId);
                                 if (reply === undefined)
@@ -2654,6 +3057,41 @@ export function buildMonitorTool(deps) {
                                 }));
                             }
                         }
+                        // The coordinator handled the remark once; the other participating
+                        // sessions receive the confirmed outcome through their own delivery
+                        // records, so a retry cannot prompt them twice.
+                        const shared = sharedChangeOf(coveredBindings);
+                        const outcomeSession = deps.sessions?.();
+                        if (shared !== undefined && outcomeSession !== undefined) {
+                            for (const remark of confirmed) {
+                                const reply = replyForRemark(live.entry, remark, live.identity.appLogin, live.identity.appAccountId);
+                                const outcome = (reply?.body ?? '').replace(replyMarker(remark), '').trim();
+                                await deliverSharedDecision({
+                                    root,
+                                    repository,
+                                    change: shared.change,
+                                    stage: 'outcome',
+                                    event: `${remark.id}@${remark.revision}`,
+                                    session: outcomeSession,
+                                    excludeSessionId: shared.coordinator,
+                                    promptForIssue: (binding) => `Confirmed outcome of the owner remark on pull request #${String(number)} for shared change "${shared.change}" (issue #${String(binding.issue)}): ${outcome === '' ? 'the app reply is confirmed' : outcome}`,
+                                    now,
+                                    ...(signal === undefined ? {} : { signal }),
+                                });
+                            }
+                        }
+                        // Record the confirmation only after every outcome delivery settled,
+                        // so a failed delivery is retried instead of being hidden as processed.
+                        const lostBeforeRecord = await lostLease();
+                        if (lostBeforeRecord !== undefined)
+                            return lostBeforeRecord;
+                        await writeMonitorRecord(root, number, {
+                            ...records,
+                            processedRemarks: {
+                                ...(records?.processedRemarks ?? {}),
+                                ...Object.fromEntries(confirmed.map((remark) => [remark.id, remark.revision])),
+                            },
+                        });
                     }
                     return {
                         ok: pending.length === 0,
@@ -2681,14 +3119,14 @@ export function buildMonitorTool(deps) {
                                 reason: 'the implementation merge names no change; merge refused',
                             };
                         }
-                        const archiveHead = archiveRecord?.branchHead ?? archiveRecord?.h2;
+                        const archiveHead = archiveRecord?.h2;
                         if (archiveRecord === undefined ||
                             archiveRecord.change !== mergeChange ||
                             archiveRecord.pullRequest !== number ||
                             pullRequest.headRefOid !== archiveHead) {
                             return {
                                 ok: false,
-                                reason: 'the pull-request head is not the confirmed archive commit or its recorded clean successor; merge refused',
+                                reason: 'the pull-request head is not the confirmed archive commit; merge refused',
                             };
                         }
                         if (archiveRecord.h2 === archiveRecord.h1) {
@@ -2711,16 +3149,6 @@ export function buildMonitorTool(deps) {
                                 ok: false,
                                 reason: `the archive head is not the exact archive-only successor of H1 (${archiveRecord.h1} -> ${archiveRecord.h2}): ${proof.reason}; merge refused`,
                             };
-                        }
-                        if (archiveRecord.branchHead !== undefined &&
-                            archiveRecord.branchHead !== archiveRecord.h2) {
-                            const containsArchive = await deps.git.run('git', ['merge-base', '--is-ancestor', archiveRecord.h2, archiveRecord.branchHead], { cwd: root, ...(signal === undefined ? {} : { signal }) });
-                            if (containsArchive.exitCode !== 0) {
-                                return {
-                                    ok: false,
-                                    reason: 'the recorded clean successor does not descend from the verified archive commit; merge refused',
-                                };
-                            }
                         }
                     }
                     const currentCovered = coveredIssuesOf(pullRequest.body);
@@ -2866,13 +3294,10 @@ export function buildMonitorTool(deps) {
                         mergeChange !== undefined &&
                         archiveRecord !== undefined) {
                         const freshArchive = fresh.entry.monitor?.archive;
-                        const freshArchiveHead = freshArchive?.branchHead ?? freshArchive?.h2;
-                        const expectedArchiveHead = archiveRecord.branchHead ?? archiveRecord.h2;
                         if (freshArchive === undefined ||
                             freshArchive.h1 !== archiveRecord.h1 ||
                             freshArchive.h2 !== archiveRecord.h2 ||
-                            freshArchiveHead !== expectedArchiveHead ||
-                            freshArchiveHead !== fresh.entry.pullRequest.headRefOid) {
+                            freshArchive.h2 !== fresh.entry.pullRequest.headRefOid) {
                             return {
                                 ok: false,
                                 reason: 'the archive relationship changed before merge; merge refused',
@@ -3279,6 +3704,13 @@ export function buildMonitorTool(deps) {
                                 reason: 'the workflows merge gate service is unavailable or incompatible; no base update was attempted',
                             };
                         }
+                        if (live.entry.integrationStatus?.state === 'review-required') {
+                            const migrated = bindLegacyConflictEscalation(records, live.entry.integrationStatus.conflictAt);
+                            if (migrated !== undefined) {
+                                await writeMonitorRecord(root, number, migrated);
+                                records = migrated;
+                            }
+                        }
                         let updated;
                         try {
                             updated = await gate.baseUpdate({
@@ -3340,6 +3772,13 @@ export function buildMonitorTool(deps) {
                                     branchHead: rawConflict['branchHead'],
                                 };
                             }
+                            if (conflict !== undefined &&
+                                live.entry.integrationStatus?.state === 'ready' &&
+                                records?.conflictEscalation === undefined &&
+                                records?.escalatedAt !== undefined) {
+                                // A conflict registered from a confirmed ready state cannot own an earlier generic notice timestamp.
+                                await writeMonitorRecord(root, number, { ...records, escalatedAt: undefined });
+                            }
                             return {
                                 ok: false,
                                 ...(conflict === undefined ? {} : { conflict: true, obligation: conflict }),
@@ -3371,6 +3810,22 @@ export function buildMonitorTool(deps) {
                             };
                         }
                     }
+                    // Only the verified coverage of the current commit and an outstanding
+                    // conflict obligation require a new integration review; being ahead of
+                    // the remote branch only decides whether this update has to push.
+                    const covered = implementation ? await integrationPass(deps, workspace, change) : false;
+                    const requestedHead = COMMIT.test(head) ? head : before;
+                    // Conflict and remark obligations never bypass the current readiness prerequisites.
+                    const integrationReady = integrationReviewEligible(live.entry);
+                    const missingInitialReview = implementation &&
+                        !covered &&
+                        integrationReady &&
+                        currentImplementationApproval(live.entry, live.identity, requestedHead);
+                    const integrationReview = implementation &&
+                        integrationReady &&
+                        (remark !== undefined || hadConflictObligation || missingInitialReview)
+                        ? { change, definition: 'integration-review' }
+                        : undefined;
                     if (noOp && !localAhead) {
                         const revalidate = dependency
                             ? remark === undefined
@@ -3385,9 +3840,7 @@ export function buildMonitorTool(deps) {
                                         'pnpm validate:installer',
                                     ],
                                 }
-                            : implementation && (remark !== undefined || hadConflictObligation)
-                                ? { change, definition: 'integration-review' }
-                                : undefined;
+                            : integrationReview;
                         // A base merge can be a no-op. The remark content is then the whole
                         // handoff: the agent applies it on this branch, commits, and pushes.
                         return {
@@ -3454,6 +3907,35 @@ export function buildMonitorTool(deps) {
                             reason: `the updated branch could not be pushed: ${firstLine(pushed.stderr)}`,
                         };
                     }
+                    if (dependency) {
+                        const lostBeforeBind = await lostLease();
+                        if (lostBeforeBind !== undefined) {
+                            return {
+                                ...lostBeforeBind,
+                                head,
+                                reason: `${lostBeforeBind.reason}; the refreshed dependency head was not bound`,
+                            };
+                        }
+                        const bound = await confirmDependencyHead(root, {
+                            git: deps.git,
+                            number,
+                            branch,
+                            head,
+                            ownership: {
+                                job: 'monitor',
+                                runId: leaseRunId,
+                                attempt: lease.lease.attempt,
+                            },
+                            now,
+                        });
+                        if (!bound.ok) {
+                            return {
+                                ok: false,
+                                head,
+                                reason: `the refreshed dependency head ${head} could not be bound to its saved evidence (${bound.reason}); run a fresh dependency check before merge`,
+                            };
+                        }
+                    }
                     const revalidate = dependency
                         ? {
                             checks: [
@@ -3465,9 +3947,7 @@ export function buildMonitorTool(deps) {
                                 'pnpm validate:installer',
                             ],
                         }
-                        : implementation && (remark !== undefined || hadConflictObligation || localAhead)
-                            ? { change, definition: 'integration-review' }
-                            : undefined;
+                        : integrationReview;
                     return {
                         ok: true,
                         head,

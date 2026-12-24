@@ -1,5 +1,5 @@
 import type { CommandRunner } from './command.js';
-import type { ReleaseState } from './release-state.js';
+import { type ReleaseState } from './release-state.js';
 /**
  * One GitHub App escalation issue per unresolved release incident.
  *

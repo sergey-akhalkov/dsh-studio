@@ -20,6 +20,12 @@ import { submitManagedReviewStarts } from '../../src/host/execution/reviews.ts'
 import { defaultGit } from '../../src/host/git.ts'
 import { HostAuth } from '../../src/host/host-auth.ts'
 import { apply } from '../../src/host/index.ts'
+import {
+  authorizeMerge,
+  readMergeState,
+  runManagedBaseUpdate,
+} from '../../src/host/merge-authorization.ts'
+import { readExpectedConformance } from '../../src/host/spec-conformance.ts'
 import { taskIdOf } from '../../src/host/tasks.ts'
 import {
   ControlledRuntime,
@@ -30,6 +36,10 @@ import {
 } from './fixtures.ts'
 
 const cleanups: Array<() => Promise<void> | void> = []
+const TEST_QUALIFICATION = {
+  unattendedExecution: true,
+  reasons: ['controlled Host integration fixture'],
+} as const
 
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
@@ -64,6 +74,7 @@ describe('Change Lead portfolio projection acceptance', () => {
             : index === 6
               ? 'prepared_for_verification'
               : 'implementing',
+          ...(delivered ? { mergedRevision: 'f'.repeat(40) } : {}),
           outstanding: index === 4 ? ['tick:change-04#2'] : [],
         },
       })
@@ -150,7 +161,11 @@ describe('Change Lead portfolio projection acceptance', () => {
         canonicalWorkspace: `/worktrees/wt-${change}`,
         state: 'delivered',
         phase: 'delivered',
-        delivery: { milestone: 'merged', outstanding: [] },
+        delivery: {
+          milestone: 'merged',
+          outstanding: [],
+          mergedRevision: 'f'.repeat(40),
+        },
       }),
     )
     const complete = projectChangePortfolio(
@@ -179,6 +194,95 @@ describe('Change Lead portfolio projection acceptance', () => {
     )
     expect(pendingObligation.complete).toBe(false)
     expect(pendingObligation.progress.outstandingObligations).toBe(1)
+  })
+
+  it('isolates portfolio and status projections to the requesting worktree and surfaces authorized changes without assignments', () => {
+    const execution = (
+      executionId: string,
+      rootSessionId: string,
+      workspaceId: string,
+      changes: readonly string[],
+    ) =>
+      ({
+        executionId,
+        authorizationId: `auth-${executionId}`,
+        rootSessionId,
+        workspaceId,
+        repositoryId: 'repo-shared',
+        scopeRevision: 1,
+        state: 'running',
+        completion: 'integrate',
+        parallel: true,
+        writingLimit: 8,
+        maxWriteLanes: 8,
+        assessmentIntervalSeconds: 900,
+        outcomes: [],
+        units: changes.map((change) => ({
+          id: change,
+          change,
+          tasks: [],
+          paths: [`src/${change}/**`],
+        })),
+        lanes: [],
+        assessmentsDue: [],
+        bottleneckIds: [],
+        generation: 1,
+        cancellationGeneration: 0,
+      }) as never
+    const alpha = changeLeadAssignmentFixture({
+      change: 'change-alpha',
+      rootSessionId: 'root-a',
+      rootExecutionId: 'exec-a',
+      canonicalWorkspace: '/worktrees/wt-alpha',
+      leadSessionId: 'lead-alpha',
+    })
+    const beta = changeLeadAssignmentFixture({
+      change: 'change-beta',
+      rootSessionId: 'root-b',
+      rootExecutionId: 'exec-b',
+      canonicalWorkspace: '/worktrees/wt-beta',
+      leadSessionId: 'lead-beta',
+      obligations: ['review:secret-beta'],
+    })
+    const state = {
+      ...EMPTY_EXECUTION_REGISTRY,
+      executions: {
+        'exec-a': execution('exec-a', 'root-a', 'workspace-a', ['change-alpha', 'change-missing']),
+        'exec-b': execution('exec-b', 'root-b', 'workspace-b', ['change-beta']),
+      },
+      changeLeads: { 'change-alpha': alpha, 'change-beta': beta },
+    }
+    const portfolio = projectChangePortfolio(state, {
+      now: 70_000,
+      authorizedExecutionIds: new Set(['exec-a']),
+      authorizedChanges: ['change-alpha', 'change-missing'],
+    })
+    expect(portfolio.totalChanges).toBe(2)
+    expect(portfolio.changes.items.map((entry) => entry.change)).toEqual([
+      'change-alpha',
+      'change-missing',
+    ])
+    expect(portfolio.complete).toBe(false)
+    expect(portfolio.progress.outstandingObligations).toBe(1)
+    expect(portfolio.changes.items.some((entry) => entry.change === 'change-beta')).toBe(false)
+    expect(JSON.stringify(portfolio)).not.toContain('secret-beta')
+    const missing = portfolio.changes.items.find((entry) => entry.change === 'change-missing')
+    expect(missing).toMatchObject({
+      state: 'blocked',
+      outstandingObligations: ['assignment:missing'],
+    })
+    expect(missing?.nextAction).toContain('assign an accountable Change Lead')
+    const status = projectExecutionStatus(state, {
+      workspaceId: 'workspace-a',
+      now: 70_000,
+    })
+    expect(status.executions.items.map((entry) => entry.executionId)).toEqual(['exec-a'])
+    expect(status.changePortfolio?.totalChanges).toBe(2)
+    expect(
+      status.changePortfolio?.changes.items.some((entry) => entry.change === 'change-beta'),
+    ).toBe(false)
+    expect(status.changePortfolio?.complete).toBe(false)
+    expect(status.foreignPressure.executionCount).toBe(1)
   })
 })
 
@@ -253,8 +357,10 @@ async function prepareArchivedCandidate(
   worktree: string,
   change: string,
   files: Readonly<Record<string, string>>,
+  options?: { readonly cleanBaseUpdate?: { readonly root: string } },
 ): Promise<{
   readonly activeHead: string
+  readonly updatedHead?: string
   readonly archivedHead: string
   readonly archivedPath: string
 }> {
@@ -270,6 +376,12 @@ async function prepareArchivedCandidate(
     `openspec/changes/${change}/specs/${change}/spec.md`,
     `# ${change}\n\n## ADDED Requirements\n\n### Requirement: ${change} behavior\n${change} behavior.\n`,
   )
+  const conformanceDerived = await readExpectedConformance(
+    join(worktree, 'openspec', 'changes', change),
+  )
+  const conformance = conformanceDerived.ok
+    ? conformanceDerived.expected.ids.map((id) => ({ id, status: 'met', evidence: 'test' }))
+    : []
   await write(
     worktree,
     `openspec/changes/${change}/reviews/${taskId}.json`,
@@ -313,15 +425,32 @@ async function prepareArchivedCandidate(
       change,
       phase: 'integration',
       scope: 'whole',
+      workspace: worktree,
       digest: scopeDigest,
       scopeDigest,
       reviewedHead: activeHead,
       verdict: 'PASS',
       findings: [],
+      conformance,
       target: { provider: 'spawn' },
       time: '2026-01-01T00:00:00.000Z',
     }),
   )
+  let updatedHead: string | undefined
+  if (options?.cleanBaseUpdate !== undefined) {
+    const root = options.cleanBaseUpdate.root
+    await write(root, `docs/base-${change}.md`, `${change} base advance\n`)
+    await commit(root, `${change} base advance`)
+    const updated = await runManagedBaseUpdate({
+      workspace: worktree,
+      change,
+      branch: `change/${change}`,
+      base: 'main',
+      runGit: defaultGit,
+    })
+    if (!updated.ok) throw new Error(updated.reason)
+    updatedHead = updated.head
+  }
   await mkdir(join(worktree, 'openspec', 'changes', 'archive'), { recursive: true })
   git(worktree, 'mv', `openspec/changes/${change}`, `openspec/changes/archive/2026-12-17-${change}`)
   try {
@@ -345,6 +474,7 @@ async function prepareArchivedCandidate(
   const archivedHead = await commit(worktree, `${change} archive`)
   return {
     activeHead,
+    ...(updatedHead === undefined ? {} : { updatedHead }),
     archivedHead,
     archivedPath: `openspec/changes/archive/2026-12-17-${change}`,
   }
@@ -364,6 +494,7 @@ function fakeHost(workspace: string) {
   const disposers: Array<() => void> = []
   const toolCalls: Array<{ name: string; arguments?: unknown }> = []
   let status = 'idle'
+  let subagents: unknown
   const agent: Record<string, unknown> = {
     id: 'session-1',
     session: {
@@ -419,7 +550,7 @@ function fakeHost(workspace: string) {
           },
         }
       }
-      if (name === 'subagents') return undefined
+      if (name === 'subagents') return subagents
       if (name === 'systemPrompt') return { context: () => () => {} }
       if (name === 'delegationRulesStatus') {
         return {
@@ -501,6 +632,9 @@ function fakeHost(workspace: string) {
     emit,
     emitOnce: (name: string, ...args: unknown[]) => dispatch(name, args),
     shellNext,
+    setSubagents: (runtime: unknown) => {
+      subagents = runtime
+    },
     dispose: () => {
       for (const disposer of disposers.splice(0).reverse()) {
         try {
@@ -513,7 +647,172 @@ function fakeHost(workspace: string) {
   }
 }
 
+function fakeSubagentRuntime(options: { readonly managed: boolean }) {
+  let sequence = 0
+  return {
+    manager: { resident: new Map<string, unknown>(), materializations: new Set<unknown>() },
+    config: {
+      maxDepth: { get: () => (options.managed ? 2 : 1) },
+      maxActiveSubagents: { get: () => (options.managed ? 32 : 8) },
+    },
+    getProvider: (name: string) =>
+      name === 'spawn'
+        ? { name: 'spawn', continuable: true, coldResume: options.managed }
+        : undefined,
+    interrupt: () => true,
+    async startActivation() {
+      sequence += 1
+      return {
+        childId: `child-${String(sequence)}`,
+        messageId: `message-${String(sequence)}`,
+        result: Promise.resolve({ stopReason: 'completed' }),
+        dispose: async () => undefined,
+      }
+    },
+  }
+}
+
 describe('Host integration queue and Change Lead write admission', () => {
+  it('creates fifteen durable Change Lead assignments through the authorized Host begin path and reports manual fallback without claiming managed delegation', async () => {
+    const { root } = await repository()
+    await write(root, 'README.md', 'base\n')
+    const changes = Array.from(
+      { length: 15 },
+      (_, index) => `change-${String(index).padStart(2, '0')}`,
+    )
+    for (const change of changes) await writeActiveChange(root, change)
+    await commit(root, 'fifteen active changes')
+    const host = fakeHost(root)
+    cleanups.push(host.dispose)
+    apply(
+      host.ctx as never,
+      {
+        continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
+      } as never,
+      { executionQualification: TEST_QUALIFICATION },
+    )
+    const execution = host.provided.get(
+      'workflowsExecution',
+    ) as unknown as ContinuousExecutionManager
+    cleanups.push(() => execution.dispose())
+    const intake = await execution.recordOwnerEvent({
+      eventId: 'host-begin-fifteen',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-1',
+      originTurn: 1,
+      workspaceId: root,
+      repositoryId: root,
+      scope: { kind: 'changes', changes },
+      completion: 'integrate',
+    })
+    expect(intake.status).toBe('authorized')
+    host.setSubagents(fakeSubagentRuntime({ managed: true }))
+    const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows')
+    expect(tool?.execute).toBeTypeOf('function')
+    if (tool?.execute === undefined) return
+    const begun = JSON.parse(
+      String(
+        (
+          (await tool.execute(
+            {
+              action: 'execution_begin',
+              scope: { kind: 'changes', changes },
+              completion: 'integrate',
+              parallel: false,
+            },
+            { agent: host.agent },
+          )) as { text: string }
+        ).text,
+      ),
+    ) as {
+      readonly ok: boolean
+      readonly executionId?: string
+      readonly changeLeadCapability?: { readonly managed: boolean; readonly fallback: string }
+    }
+    expect(begun.ok, JSON.stringify(begun)).toBe(true)
+    expect(begun.changeLeadCapability).toMatchObject({ managed: true, fallback: 'managed' })
+    const leads = await execution.listChangeLeads(root)
+    expect(leads.map((entry) => entry.change)).toEqual(changes)
+    expect(new Set(leads.map((entry) => entry.canonicalWorkspace)).size).toBe(15)
+    expect(leads.every((entry) => entry.state === 'active' && entry.generation === 1)).toBe(true)
+    expect(begun.executionId).toBeDefined()
+    const statusPage = JSON.parse(
+      String(
+        (
+          (await tool.execute(
+            { action: 'execution_status', executionId: begun.executionId, offset: 10 },
+            { agent: host.agent },
+          )) as { text: string }
+        ).text,
+      ),
+    ) as {
+      readonly ok: boolean
+      readonly changePortfolio?: {
+        readonly totalChanges: number
+        readonly nextOffset?: number
+        readonly changes: { readonly items: readonly unknown[] }
+      }
+    }
+    expect(statusPage.ok).toBe(true)
+    expect(statusPage.changePortfolio).toMatchObject({ totalChanges: 15 })
+    expect(statusPage.changePortfolio?.nextOffset).toBeUndefined()
+    expect(statusPage.changePortfolio?.changes.items).toHaveLength(5)
+    await execution.dispose()
+
+    const fallbackRepo = await repository()
+    await write(fallbackRepo.root, 'README.md', 'base\n')
+    await writeActiveChange(fallbackRepo.root, 'change-solo')
+    await commit(fallbackRepo.root, 'manual fallback change')
+    const fallbackHost = fakeHost(fallbackRepo.root)
+    cleanups.push(fallbackHost.dispose)
+    apply(
+      fallbackHost.ctx as never,
+      {
+        continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
+      } as never,
+      { executionQualification: TEST_QUALIFICATION },
+    )
+    const fallbackExecution = fallbackHost.provided.get(
+      'workflowsExecution',
+    ) as unknown as ContinuousExecutionManager
+    cleanups.push(() => fallbackExecution.dispose())
+    const fallbackIntake = await fallbackExecution.recordOwnerEvent({
+      eventId: 'host-begin-manual',
+      sourceKind: 'direct_owner_event',
+      rootSessionId: 'session-1',
+      originTurn: 1,
+      workspaceId: fallbackRepo.root,
+      repositoryId: fallbackRepo.root,
+      scope: { kind: 'changes', changes: ['change-solo'] },
+      completion: 'implement',
+    })
+    expect(fallbackIntake.status).toBe('authorized')
+    fallbackHost.setSubagents(fakeSubagentRuntime({ managed: false }))
+    const fallbackTool = fallbackHost.toolDefinitions.find((entry) => entry.name === 'workflows')
+    if (fallbackTool?.execute === undefined) return
+    const fallback = JSON.parse(
+      String(
+        (
+          (await fallbackTool.execute(
+            {
+              action: 'execution_begin',
+              scope: { kind: 'changes', changes: ['change-solo'] },
+              completion: 'implement',
+            },
+            { agent: fallbackHost.agent },
+          )) as { text: string }
+        ).text,
+      ),
+    ) as {
+      readonly ok: boolean
+      readonly changeLeadCapability?: { readonly managed: boolean; readonly fallback: string }
+    }
+    expect(fallback.ok, JSON.stringify(fallback)).toBe(true)
+    expect(fallback.changeLeadCapability).toMatchObject({ managed: false, fallback: 'manual' })
+    expect(await fallbackExecution.listChangeLeads(fallbackRepo.root)).toEqual([])
+    await fallbackExecution.dispose()
+  }, 120_000)
+
   it('wires the queue through the workflows tool and command, persists batches, and calls the real merge gate for exact-head integration', async () => {
     const { root } = await repository()
     await write(root, 'README.md', 'base\n')
@@ -526,6 +825,7 @@ describe('Host integration queue and Change Lead write admission', () => {
       {
         continuousExecution: { enabled: true, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
       } as never,
+      { executionQualification: TEST_QUALIFICATION },
     )
     const execution = host.provided.get(
       'workflowsExecution',
@@ -538,6 +838,7 @@ describe('Host integration queue and Change Lead write admission', () => {
       workspaceId: root,
       repositoryId: root,
       scope: { kind: 'changes', changes: ['alpha'] },
+      completion: 'integrate',
     })
     expect(intake.status).toBe('authorized')
     if (intake.status !== 'authorized') return
@@ -554,14 +855,21 @@ describe('Host integration queue and Change Lead write admission', () => {
       assigned.assignment.canonicalWorkspace,
       'alpha',
       { 'src/alpha.ts': 'export const alpha = 1\n' },
+      { cleanBaseUpdate: { root } },
     )
+    expect(candidate.updatedHead).toBeDefined()
+    expect(candidate.updatedHead).not.toBe(candidate.activeHead)
+    expect(candidate.archivedHead).not.toBe(candidate.updatedHead)
     expect(
-      await execution.updateChangeLeadDelivery(root, {
+      git(assigned.assignment.canonicalWorkspace, 'rev-parse', `${candidate.archivedHead}^`),
+    ).toBe(candidate.updatedHead)
+    expect(
+      await execution.updateChangeLeadDelivery(assigned.assignment.canonicalWorkspace, {
         change: 'alpha',
         generation: 1,
         leadSessionId: 'lead-alpha',
         milestone: 'prepared_for_verification',
-        baseRevision: base,
+        baseRevision: git(root, 'rev-parse', 'main'),
         implementationRevision: candidate.archivedHead,
         archivedRevision: candidate.archivedHead,
         archivedPath: candidate.archivedPath,
@@ -587,6 +895,34 @@ describe('Host integration queue and Change Lead write admission', () => {
     const batch = enqueued.batches?.[0]
     expect(batch).toMatchObject({ status: 'frozen' })
     if (batch === undefined) return
+    expect(
+      await execution.enqueueIntegrationBatches(root, {
+        targetBaseRef: 'main',
+        changes: ['alpha'],
+        ownerSessionId: 'foreign-root',
+      }),
+    ).toMatchObject({ ok: false, code: 'OWNERSHIP_DENIED' })
+    expect(
+      await execution.integrationQueueStatus(root, {
+        batchId: batch.batchId,
+        ownerSessionId: 'foreign-root',
+      }),
+    ).toMatchObject({ ok: false, code: 'OWNERSHIP_DENIED' })
+    expect(
+      await execution.integrationQueueStatus(root, { ownerSessionId: 'foreign-root' }),
+    ).toMatchObject({ ok: true, batches: [] })
+    let foreignGateCalls = 0
+    expect(
+      await execution.verifyQueuedIntegrationBatch(root, {
+        batchId: batch.batchId,
+        ownerSessionId: 'lead-alpha',
+        runGate: async () => {
+          foreignGateCalls += 1
+          return { exitCode: 0 }
+        },
+      }),
+    ).toMatchObject({ ok: false, code: 'OWNERSHIP_DENIED' })
+    expect(foreignGateCalls).toBe(0)
     const command = host.commandDefinitions.find((entry) => entry.name === 'workflows')
     expect(command?.handler).toBeTypeOf('function')
     const commandStatus = (await command?.handler?.({
@@ -595,13 +931,33 @@ describe('Host integration queue and Change Lead write admission', () => {
     })) as { text?: string }
     expect(commandStatus.text).toContain(batch.batchId)
     const gateRequests: unknown[] = []
-    const verified = await execution.verifyQueuedIntegrationBatch(root, {
+    const gateStarted = deferred<void>()
+    const gateRelease = deferred<void>()
+    const inFlight = execution.verifyQueuedIntegrationBatch(root, {
       batchId: batch.batchId,
+      ownerSessionId: 'session-1',
       runGate: async (request: unknown) => {
         gateRequests.push(request)
+        gateStarted.resolve()
+        await gateRelease.promise
         return { exitCode: 0, output: 'checks passed' }
       },
     })
+    await gateStarted.promise
+    let duplicateGateCalls = 0
+    expect(
+      await execution.verifyQueuedIntegrationBatch(root, {
+        batchId: batch.batchId,
+        ownerSessionId: 'session-1',
+        runGate: async () => {
+          duplicateGateCalls += 1
+          return { exitCode: 0 }
+        },
+      }),
+    ).toMatchObject({ ok: false, code: 'VERIFICATION_IN_PROGRESS', ranGate: false })
+    expect(duplicateGateCalls).toBe(0)
+    gateRelease.resolve()
+    const verified = await inFlight
     expect(verified.ok).toBe(true)
     expect(gateRequests).toHaveLength(1)
     expect(await execution.listIntegrationBatches(root)).toMatchObject([
@@ -622,13 +978,26 @@ describe('Host integration queue and Change Lead write admission', () => {
       ),
     ).toMatchObject({ status: 'passed', gateRequests: 1 })
     expect(
-      await execution.updateChangeLeadDelivery(root, {
+      await execution.updateChangeLeadDelivery(assigned.assignment.canonicalWorkspace, {
         change: 'alpha',
         generation: 1,
         leadSessionId: 'lead-alpha',
         milestone: 'ready_for_merge',
       }),
     ).toMatchObject({ ok: true })
+    let foreignAuthorizeCalls = 0
+    expect(
+      await execution.integrateQueuedChange(root, {
+        change: 'alpha',
+        base: 'main',
+        ownerSessionId: 'lead-alpha',
+        authorize: async () => {
+          foreignAuthorizeCalls += 1
+          return { ok: true }
+        },
+      }),
+    ).toMatchObject({ ok: false, code: 'OWNERSHIP_DENIED' })
+    expect(foreignAuthorizeCalls).toBe(0)
     const integrated = JSON.parse(
       String(
         (
@@ -675,6 +1044,7 @@ describe('Host integration queue and Change Lead write admission', () => {
       {
         continuousExecution: { enabled: true, maxWriteLanes: 1, assessmentIntervalSeconds: 900 },
       } as never,
+      { executionQualification: TEST_QUALIFICATION },
     )
     const execution = host.provided.get(
       'workflowsExecution',
@@ -889,6 +1259,7 @@ describe('Host integration queue and Change Lead write admission', () => {
       workspaceId: workspace.repo,
       repositoryId: workspace.repo,
       scope: { kind: 'changes', changes: ['backlog', 'daily', 'alpha', 'beta', 'gamma'] },
+      completion: 'integrate',
     })
     expect(intake.status).toBe('authorized')
     if (intake.status !== 'authorized') return
@@ -961,6 +1332,11 @@ describe('Host integration queue and Change Lead write admission', () => {
     expect(betaAssigned.ok).toBe(true)
     expect(gammaAssigned.ok).toBe(true)
     if (!alphaAssigned.ok || !betaAssigned.ok || !gammaAssigned.ok) return
+    const deliveryMilestones = new Map<string, number>()
+    const recordDeliveryMilestone = (change: string, milestone: string): void => {
+      const key = `${change}:${milestone}`
+      deliveryMilestones.set(key, (deliveryMilestones.get(key) ?? 0) + 1)
+    }
 
     const reviewDefinition = taskReviewDefinition()
     const reviewCalls: Array<{ change?: string }> = []
@@ -1117,8 +1493,9 @@ describe('Host integration queue and Change Lead write admission', () => {
       ['beta', betaAssigned.assignment, betaCandidate],
       ['gamma', gammaAssigned.assignment, gammaCandidate],
     ] as const) {
+      recordDeliveryMilestone(change, 'prepared_for_verification')
       expect(
-        await manager.updateChangeLeadDelivery(workspace.repo, {
+        await manager.updateChangeLeadDelivery(assignment.canonicalWorkspace, {
           change,
           generation: assignment.generation,
           leadSessionId: assignment.leadSessionId,
@@ -1134,10 +1511,12 @@ describe('Host integration queue and Change Lead write admission', () => {
     const betaBatch = await manager.enqueueIntegrationBatches(workspace.repo, {
       targetBaseRef: targetBase,
       changes: ['beta'],
+      ownerSessionId: 'root-session',
     })
     const gammaBatch = await manager.enqueueIntegrationBatches(workspace.repo, {
       targetBaseRef: targetBase,
       changes: ['gamma'],
+      ownerSessionId: 'root-session',
     })
     expect(betaBatch.ok).toBe(true)
     expect(gammaBatch.ok).toBe(true)
@@ -1146,6 +1525,7 @@ describe('Host integration queue and Change Lead write admission', () => {
     for (const batch of [...betaBatch.batches, ...gammaBatch.batches]) {
       const verified = await manager.verifyQueuedIntegrationBatch(workspace.repo, {
         batchId: batch.batchId,
+        ownerSessionId: 'root-session',
         runGate: async () => {
           verificationCount += 1
           return { exitCode: 0, output: 'gate ok' }
@@ -1158,7 +1538,8 @@ describe('Host integration queue and Change Lead write admission', () => {
       ['beta', betaAssigned.assignment],
       ['gamma', gammaAssigned.assignment],
     ] as const) {
-      const updated = await manager.updateChangeLeadDelivery(workspace.repo, {
+      recordDeliveryMilestone(change, 'ready_for_merge')
+      const updated = await manager.updateChangeLeadDelivery(assignment.canonicalWorkspace, {
         change,
         generation: assignment.generation,
         leadSessionId: assignment.leadSessionId,
@@ -1171,6 +1552,7 @@ describe('Host integration queue and Change Lead write admission', () => {
     const conflict = await manager.integrateQueuedChange(workspace.repo, {
       change: 'beta',
       base: targetBase,
+      ownerSessionId: 'root-session',
       authorize: async () => ({ ok: true }),
     })
     expect(conflict).toMatchObject({
@@ -1181,6 +1563,17 @@ describe('Host integration queue and Change Lead write admission', () => {
     })
     expect(git(workspace.repo, 'rev-parse', targetBase)).toBe(advancedBase)
     expect(git(workspace.repo, 'status', '--porcelain')).toBe('')
+    expect(await readMergeState(betaAssigned.assignment.canonicalWorkspace, 'beta')).toMatchObject({
+      ok: true,
+      state: {
+        version: 1,
+        baseRef: targetBase,
+        baseHead: advancedBase,
+        branchHead: betaCandidate.archivedHead,
+        state: 'review-required',
+        conflictAt: { baseHead: advancedBase, branchHead: betaCandidate.archivedHead },
+      },
+    })
     const betaAfterConflict = await manager.getChangeLead(workspace.repo, 'beta')
     expect(betaAfterConflict).toMatchObject({
       state: 'active',
@@ -1195,6 +1588,7 @@ describe('Host integration queue and Change Lead write admission', () => {
     const integrated = await manager.integrateQueuedChange(workspace.repo, {
       change: 'gamma',
       base: targetBase,
+      ownerSessionId: 'root-session',
       authorize: async () => ({ ok: true }),
     })
     expect(integrated.ok, JSON.stringify(integrated)).toBe(true)
@@ -1208,7 +1602,10 @@ describe('Host integration queue and Change Lead write admission', () => {
       peakOccupancy,
       concurrentReviews: reviewCalls.length,
       verificationCount,
-      duplicateWrites: 0,
+      duplicateWrites: [...deliveryMilestones.values()].reduce(
+        (sum, count) => sum + Math.max(0, count - 1),
+        0,
+      ),
       unresolvedObligations: betaAfterConflict?.obligations ?? [],
       finalTargetRevision: finalHead,
     }
@@ -1219,6 +1616,45 @@ describe('Host integration queue and Change Lead write admission', () => {
       duplicateWrites: 0,
       unresolvedObligations: [expect.stringMatching(/^resolve-conflict:/u)],
       finalTargetRevision: finalHead,
+    })
+    const finalManager = vendored.createContinuousExecutionManager({
+      config,
+      resolver,
+      auth: async () => auth,
+      now: () => clock,
+    })
+    cleanups.push(() => finalManager.dispose())
+    const betaAfterRestart = await finalManager.getChangeLead(workspace.repo, 'beta')
+    expect(betaAfterRestart?.obligations).toEqual(
+      expect.arrayContaining([expect.stringMatching(/^resolve-conflict:/u)]),
+    )
+    expect(betaAfterRestart?.delivery.outstanding).toEqual(
+      expect.arrayContaining([expect.stringMatching(/^resolve-conflict:/u)]),
+    )
+    expect(await readMergeState(betaAssigned.assignment.canonicalWorkspace, 'beta')).toMatchObject({
+      ok: true,
+      state: {
+        version: 1,
+        baseRef: targetBase,
+        baseHead: advancedBase,
+        branchHead: betaCandidate.archivedHead,
+        state: 'review-required',
+        conflictAt: { baseHead: advancedBase, branchHead: betaCandidate.archivedHead },
+      },
+    })
+    expect(
+      await authorizeMerge({
+        workspace: betaAssigned.assignment.canonicalWorkspace,
+        change: 'beta',
+        branch: betaAssigned.assignment.branch,
+        base: targetBase,
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining(
+        'no current integration PASS covers the recorded conflict resolution',
+      ),
     })
   }, 120_000)
 })

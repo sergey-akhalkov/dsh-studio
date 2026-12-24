@@ -133,6 +133,7 @@ export const FINDING_CLASSES = [
   'plan-shape',
   'docs-drift',
   'security',
+  'spec-conformance',
   'other',
 ] as const
 

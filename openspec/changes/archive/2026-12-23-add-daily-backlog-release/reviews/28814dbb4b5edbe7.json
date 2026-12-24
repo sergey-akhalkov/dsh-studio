@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "add-daily-backlog-release",
+  "scope": "task",
+  "taskId": "28814dbb4b5edbe7",
+  "digest": "7101f6f1e47f6e93550a3dab60e3093e2483cbf3c8449637ac878b9a3f67d118",
+  "worktreeDigest": "029db5c30dd6a8236bc8d1e07c0e6586d32ae5705e8769a08e78540ca6ac25fa",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "deepseek-flash",
+    "reasoningEffort": "max"
+  },
+  "time": "2026-12-22T21:42:17.482Z"
+}

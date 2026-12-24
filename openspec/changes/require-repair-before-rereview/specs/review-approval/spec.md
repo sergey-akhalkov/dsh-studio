@@ -12,7 +12,10 @@ round, every partial approval SHALL be rolled back, the prior local blocking rec
 byte-identical and authoritative while its binding matches, the diagnostic SHALL stay on the run, and
 no new `PASS` SHALL exist. Before the first portable approval write of such an exceptional round, the
 durable rollback record SHALL be persisted; failure to persist it SHALL prevent every approval write
-and preserve the prior verdict. The approval SHALL keep the existing field set, so the audit commands,
+and preserve the prior verdict. Rollback MUST remain unfinished and the corresponding durable journal
+entry MUST be retained while the Git index contains an approval from that interrupted publication,
+even after recovery removes or restores the working file. Recovery MUST NOT modify the Git index
+automatically. The approval SHALL keep the existing field set, so the audit commands,
 the archive marker, and an archived change format are unchanged. The retired `reviews:export` command SHALL NOT
 produce an approval: a record that exists only in the local `.dsh/delegation/**` scratch SHALL NOT be
 copied, counted, or audited as an approval.
@@ -53,7 +56,9 @@ retired `reviews:export` command is not part of the audit surface. The archive w
 contributor documentation MUST point at the audit before an archive. The active-change audit
 (`--change <name>`) MUST consult durable pending exceptional-publication rollback data and exclude any
 portable approval created or replaced by that unfinished attempt until the new local verdict is
-committed or rollback completes; a missing rollback journal means no pending publication, while an
+committed or rollback completes. Rollback remains pending while the Git index contains that
+publication's approval, including when the working file is restored from the index and its bytes
+match the staged approval. A missing rollback journal means no pending publication, while an
 unreadable or malformed journal fails closed and withholds affected approvals. Archived-change audits
 and portable record formats stay unchanged.
 
@@ -74,8 +79,9 @@ and portable record formats stay unchanged.
 
 #### Scenario: Active audit excludes unfinished exceptional approvals
 
-- **WHEN** `pnpm reviews:check --change <name>` runs while an exceptional publication has written portable approvals but has not committed the new local verdict or completed rollback
-- **THEN** those approvals are reported as unavailable/missing, the audit is not archive-ready, and it becomes ready only after the new verdict commit or completed rollback
+- **WHEN** `pnpm reviews:check --change <name>` runs while an exceptional publication has written portable approvals but has not committed the new local verdict or completed rollback, including when recovery has restored or removed the working file but the Git index still contains the interrupted publication's approval
+- **THEN** those approvals are reported as unavailable/missing and the audit is not archive-ready, even if the working file is restored from the index
+- **AND** the affected approvals may be evaluated under the existing approval rules only after the new verdict commits or recovery completes rollback with no unfinished approval from that publication remaining in the index
 
 #### Scenario: Install the hook
 
@@ -89,7 +95,7 @@ and portable record formats stay unchanged.
 
 ### Requirement: Staged archive audit
 
-The repository SHALL provide `pnpm reviews:check --staged` and a tracked `.githooks/pre-commit` hook selected by `pnpm hooks:install` once per clone. The command SHALL audit every staged change under `openspec/changes/archive/` and fail closed when a checked task lacks a matching PASS. It SHALL also inspect staged portable approvals under an active change or a newly indexed archived change: a staged approval covered by a pending exceptional-publication rollback for its change MUST be refused before it can be committed and carried to another worktree, and an added or modified approval in the index MUST match the currently accepted approval bytes on disk. A missing or mismatched on-disk approval (including a staged blob left behind after rollback) is refused without changing the index. A missing rollback journal means no pending rollback; an unreadable or malformed journal fails closed. A commit with no staged archive or approval path passes; an unknown range or unreadable evidence fails closed and names `pnpm reviews:check --all`. The pre-push and CI audits remain authoritative.
+The repository SHALL provide `pnpm reviews:check --staged` and a tracked `.githooks/pre-commit` hook selected by `pnpm hooks:install` once per clone. The command SHALL audit every staged change under `openspec/changes/archive/` and fail closed when a checked task lacks a matching PASS. It SHALL also inspect staged portable approvals under an active change or a newly indexed archived change: a staged approval covered by a pending exceptional-publication rollback for its change MUST be refused before it can be committed and carried to another worktree, and an added or modified approval in the index MUST match the currently accepted approval bytes on disk. A missing or mismatched on-disk approval (including a staged blob left behind after rollback) is refused without changing the index. Rollback MUST remain pending and retain the corresponding journal entry while the Git index contains an approval from that interrupted publication, even after recovery removes or restores the working file. The staged audit MUST refuse that approval even when the working file is subsequently restored from the index and the bytes match. Neither recovery nor audit SHALL modify the Git index automatically. Once the index no longer contains that publication's unfinished approval and recovery completes rollback, the existing staged audit rules apply. A missing rollback journal means no pending rollback; an unreadable or malformed journal fails closed. A commit with no staged archive or approval path passes; an unknown range or unreadable evidence fails closed and names `pnpm reviews:check --all`. The pre-push and CI audits remain authoritative.
 
 #### Scenario: Staged unapproved archive
 
@@ -101,10 +107,22 @@ The repository SHALL provide `pnpm reviews:check --staged` and a tracked `.githo
 - **WHEN** a commit stages an active change's portable approval file while its exceptional publication is pending rollback and the local verdict is still the prior blocking record
 - **THEN** `reviews:check --staged` exits non-zero, names the affected approval and pending rollback, and the commit is refused before another worktree can accept it
 
-#### Scenario: Staged approval after rollback is still refused when the index is stale
+#### Scenario: Staged approval after working-file rollback is still refused when the index is stale
 
-- **WHEN** an approval was staged before rollback, the hook refused the first commit, recovery then removed or restored that on-disk approval, and the same staged blob is committed again without being unstaged or restaged
-- **THEN** the index content does not match the current accepted on-disk approval, `reviews:check --staged` exits non-zero, the commit is refused, and the index is not modified
+- **WHEN** an approval was staged before rollback, the hook refused the first commit, recovery then removed or restored that on-disk approval, and the same staged blob is submitted for commit again without being unstaged or restaged
+- **THEN** the index content does not match the currently accepted on-disk approval, the corresponding journal entry remains pending, `reviews:check --staged` exits non-zero, the commit is refused, and the index is not modified
+
+#### Scenario: Restoring an unfinished approval from the index does not authorize it
+
+- **WHEN** an exceptional publication's approval was staged before the local verdict commit, recovery removed or restored the working file, and the working file is then restored from the unchanged index
+- **THEN** the staged and working-file bytes match but the corresponding rollback journal entry remains pending, `reviews:check --change <name>` withholds the approval, and `reviews:check --staged` exits non-zero and names the pending rollback
+- **AND** the commit is refused, the index is unchanged, and archive, completion coverage, integration readiness, and managed merge remain blocked
+
+#### Scenario: Removing the unfinished approval from the index permits rollback completion
+
+- **WHEN** the index no longer contains the interrupted publication's approval and recovery can complete all remaining restoration work
+- **THEN** recovery clears the corresponding pending journal entry without modifying the index, and the active and staged audits re-evaluate the remaining evidence under the existing approval rules
+- **AND** completing rollback grants no approval by itself
 
 #### Scenario: Staged manual archive of an unfinished approval is refused
 

@@ -802,6 +802,9 @@ describe('bootstrap and sync', () => {
     expect(creates).toHaveLength(1)
     expect(creates[0]?.rrule).toBe('DTSTART:20260101T000000Z\nRRULE:FREQ=DAILY')
     expect(creates[0]?.prompt).toContain('"backlog-dependency-update" skill')
+    expect(creates[0]?.prompt).toContain('backlog_dependency')
+    expect(creates[0]?.prompt).toContain('let backlog_dependency acquire and release')
+    expect(creates[0]?.prompt).not.toContain('backlog_lock')
     expect(creates[0]?.prompt).toContain(backlogTaskMarker('dependency-update', checkout, REGISTRY))
     expect(creates[0]?.cwd).toBe(checkout)
     // The already scheduled jobs keep their tasks and are neither rewritten nor removed.
@@ -1563,6 +1566,59 @@ describe('persistent issue sessions', () => {
     })
     expect(replay.every((entry) => entry.result.repeated)).toBe(true)
     expect(prompts).toHaveLength(2)
+  })
+
+  it('delivers a shared outcome only to the other sessions and targets explicit covered issues', async () => {
+    const { schedule, checkout } = await issueSetup()
+    await ensureIssueTask({
+      root: checkout,
+      registryRoot: ROOT,
+      repository,
+      issue: 8,
+      schedule,
+    })
+    await recordIssueSession(checkout, 7, 'session-issue-7')
+    await recordIssueSession(checkout, 8, 'session-issue-8')
+    await assignSharedChange({
+      root: checkout,
+      change: 'shared-change',
+      issues: [7, 8],
+      coordinatorIssue: 7,
+    })
+    const prompts: Array<{ sessionId: string; text: string }> = []
+    const session: IssueSessionApi = {
+      prompt: (request) => {
+        prompts.push({ sessionId: request.sessionId, text: request.content[0]?.text ?? '' })
+        return Promise.resolve({ accepted: true })
+      },
+    }
+    const delivered = await deliverSharedDecision({
+      root: checkout,
+      repository,
+      change: 'other-change',
+      issues: [8],
+      stage: 'implementation-result',
+      event: 'implementation-pull-request:12@head',
+      excludeSessionId: 'session-issue-7',
+      session,
+      promptForIssue: (binding) => `Published result for issue #${String(binding.issue)}`,
+    })
+    expect(delivered.map((entry) => entry.issue)).toEqual([8])
+    expect(prompts).toEqual([
+      { sessionId: 'session-issue-8', text: 'Published result for issue #8' },
+    ])
+    const none = await deliverSharedDecision({
+      root: checkout,
+      repository,
+      change: 'other-change',
+      issues: [],
+      stage: 'implementation-result',
+      event: 'implementation-pull-request:13@head',
+      session,
+      promptForIssue: () => 'unused',
+    })
+    expect(none).toEqual([])
+    expect(prompts).toHaveLength(1)
   })
 })
 

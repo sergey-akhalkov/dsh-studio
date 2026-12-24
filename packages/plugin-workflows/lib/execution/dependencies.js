@@ -4,6 +4,8 @@
  * contract can release interface consumers before producer behavior is done.
  */
 import { execFileSync } from 'node:child_process';
+import { newCapabilityMatches, syncedSpec } from '../merge-authorization.js';
+import { normalizeBlock } from '../spec-conformance.js';
 /** Whether `checkoutRevision` is `requiredRevision` or one of its descendants. */
 export function revisionContains(commitParents, checkoutRevision, requiredRevision) {
     if (checkoutRevision === requiredRevision)
@@ -344,15 +346,14 @@ export function findWriteConflicts(claims) {
 }
 /** Translate an explicit change dependency into lane prerequisite facts. */
 export function changePrerequisitesFor(dependency) {
+    const requiredRevision = dependency.requiredRevision ?? dependency.appliedRevision;
     switch (dependency.kind) {
         case 'contract':
             return [
                 {
                     kind: 'contract_committed',
                     targetId: dependency.predecessor,
-                    ...(dependency.requiredRevision === undefined
-                        ? {}
-                        : { requiredRevision: dependency.requiredRevision }),
+                    ...(requiredRevision === undefined ? {} : { requiredRevision }),
                 },
             ];
         case 'implementation':
@@ -360,9 +361,7 @@ export function changePrerequisitesFor(dependency) {
                 {
                     kind: 'implementation_ready',
                     targetId: dependency.predecessor,
-                    ...(dependency.requiredRevision === undefined
-                        ? {}
-                        : { requiredRevision: dependency.requiredRevision }),
+                    ...(requiredRevision === undefined ? {} : { requiredRevision }),
                 },
             ];
         case 'completion':
@@ -370,16 +369,12 @@ export function changePrerequisitesFor(dependency) {
                 {
                     kind: 'change_archived',
                     targetId: dependency.predecessor,
-                    ...(dependency.requiredRevision === undefined
-                        ? {}
-                        : { requiredRevision: dependency.requiredRevision }),
+                    ...(requiredRevision === undefined ? {} : { requiredRevision }),
                 },
                 {
                     kind: 'main_spec_accepted',
                     targetId: dependency.predecessor,
-                    ...(dependency.requiredRevision === undefined
-                        ? {}
-                        : { requiredRevision: dependency.requiredRevision }),
+                    ...(requiredRevision === undefined ? {} : { requiredRevision }),
                 },
             ];
     }
@@ -626,6 +621,72 @@ function gitText(cwd, args) {
         return undefined;
     }
 }
+function gitOutput(cwd, args) {
+    try {
+        return execFileSync('git', [...args], {
+            cwd,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+            windowsHide: true,
+            timeout: 5_000,
+            maxBuffer: 16 * 1024 * 1024,
+        });
+    }
+    catch {
+        return undefined;
+    }
+}
+function gitIsAncestor(cwd, ancestor, descendant) {
+    if (ancestor === descendant)
+        return true;
+    if (cwd === '' || ancestor === '' || descendant === '')
+        return false;
+    try {
+        execFileSync('git', ['merge-base', '--is-ancestor', ancestor, descendant], {
+            cwd,
+            stdio: 'ignore',
+            windowsHide: true,
+            timeout: 5_000,
+        });
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+function parentFactRevision(kind, delivery) {
+    if (kind === 'contract')
+        return delivery.contractRevision;
+    if (kind === 'completion')
+        return delivery.archivedRevision;
+    return delivery.implementationRevision ?? delivery.mergedRevision;
+}
+/** Verified Git ancestry edges for dependency facts and observed checkouts. */
+export function verifiedDependencyCommitParents(state, checkouts) {
+    const parents = {};
+    const add = (child, parent) => {
+        if (child === parent)
+            return;
+        parents[child] = [...new Set([...(parents[child] ?? []), parent])];
+    };
+    for (const dependency of Object.values(state.changeDependencies ?? {})) {
+        const parent = state.changeLeads?.[dependency.predecessor];
+        if (parent === undefined)
+            continue;
+        const actual = parentFactRevision(dependency.kind, parent.delivery);
+        const pinned = dependency.requiredRevision ?? dependency.appliedRevision ?? actual;
+        if (actual === undefined || pinned === undefined)
+            continue;
+        const cwd = parent.canonicalWorkspace;
+        if (actual !== pinned && gitIsAncestor(cwd, pinned, actual))
+            add(actual, pinned);
+        const checkout = checkouts[dependency.change];
+        if (checkout !== undefined && checkout !== pinned && gitIsAncestor(cwd, pinned, checkout)) {
+            add(checkout, pinned);
+        }
+    }
+    return parents;
+}
 /**
  * The accepted main-spec revision of one parent change, derived from the
  * actual Git archive transition and synchronized main specs, never from a
@@ -656,23 +717,52 @@ export function acceptedMainSpecRevision(state, lead) {
     const reviewed = parts[1];
     if (reviewed === undefined || reviewed === '')
         return undefined;
-    const diff = gitText(workspace, ['diff', '--name-only', reviewed, revision]);
-    if (diff === undefined)
+    const diffRaw = gitOutput(workspace, [
+        'diff',
+        '--name-status',
+        '-z',
+        '--no-renames',
+        reviewed,
+        revision,
+    ]);
+    if (diffRaw === undefined)
         return undefined;
-    const active = `openspec/changes/${lead.change}/`;
-    const archivedPattern = new RegExp(`^(openspec/changes/archive/\\d{4}-\\d{2}-\\d{2}-${lead.change})/`, 'u');
-    let archiveRoot;
-    let hasSpec = false;
-    for (const path of diff.split(/\r?\n/u).filter((line) => line !== '')) {
-        if (path.startsWith(active))
+    const tokens = diffRaw.split('\0');
+    const changes = [];
+    for (let index = 0; index < tokens.length; index += 1) {
+        const status = tokens[index] ?? '';
+        if (status === '')
             continue;
-        const archived = path.match(archivedPattern);
-        if (archived !== null) {
-            archiveRoot = archived[1];
+        const path = tokens[index + 1] ?? '';
+        if (path === '')
+            return undefined;
+        changes.push({ status: status[0] ?? '', path });
+        index += 1;
+    }
+    const active = `openspec/changes/${lead.change}/`;
+    const archivedPattern = new RegExp(`^openspec/changes/archive/(\\d{4}-\\d{2}-\\d{2}-${lead.change})/`, 'u');
+    let archiveRoot;
+    const changedSpecs = new Set();
+    for (const change of changes) {
+        if (change.status === 'R' || change.status === 'C')
+            return undefined;
+        if (change.path.startsWith(active)) {
+            if (change.status !== 'D')
+                return undefined;
             continue;
         }
-        if (path.startsWith('openspec/specs/')) {
-            hasSpec = true;
+        const archived = change.path.match(archivedPattern);
+        if (archived !== null) {
+            const root = `openspec/changes/archive/${archived[1] ?? ''}`;
+            if (archiveRoot !== undefined && archiveRoot !== root)
+                return undefined;
+            archiveRoot = root;
+            if (change.status !== 'A')
+                return undefined;
+            continue;
+        }
+        if (change.path.startsWith('openspec/specs/')) {
+            changedSpecs.add(change.path);
             continue;
         }
         return undefined;
@@ -699,16 +789,97 @@ export function acceptedMainSpecRevision(state, lead) {
     ]);
     if (archivedDir === undefined || archivedDir === '')
         return undefined;
-    if (!hasSpec) {
-        const deltaSpecs = gitText(workspace, [
-            'ls-tree',
-            '-r',
-            '--name-only',
-            revision,
-            '--',
-            `${archiveRoot}/specs`,
-        ]);
-        if (deltaSpecs === undefined || deltaSpecs !== '')
+    // The archived tree must be the reviewed active change, path for path and
+    // blob for blob; an extra unsynchronized file makes the archive unverified.
+    const reviewedTree = gitOutput(workspace, [
+        'ls-tree',
+        '-r',
+        '-z',
+        '--format=%(objectname) %(path)',
+        reviewed,
+        '--',
+        active,
+    ]);
+    const archivedTree = gitOutput(workspace, [
+        'ls-tree',
+        '-r',
+        '-z',
+        '--format=%(objectname) %(path)',
+        revision,
+        '--',
+        archiveRoot,
+    ]);
+    if (reviewedTree === undefined || archivedTree === undefined)
+        return undefined;
+    const reviewedBlobs = new Map();
+    for (const entry of reviewedTree.split('\0').filter((line) => line !== '')) {
+        const separator = entry.indexOf(' ');
+        if (separator <= 0)
+            return undefined;
+        reviewedBlobs.set(entry.slice(separator + 1), entry.slice(0, separator));
+    }
+    const archivedBlobs = new Map();
+    for (const entry of archivedTree.split('\0').filter((line) => line !== '')) {
+        const separator = entry.indexOf(' ');
+        if (separator <= 0)
+            return undefined;
+        const path = entry.slice(separator + 1);
+        if (!path.startsWith(`${archiveRoot}/`))
+            return undefined;
+        const relative = path.slice(`${archiveRoot}/`.length);
+        if (archivedBlobs.has(relative))
+            return undefined;
+        archivedBlobs.set(relative, entry.slice(0, separator));
+    }
+    if (reviewedBlobs.size !== archivedBlobs.size)
+        return undefined;
+    for (const [path, blob] of reviewedBlobs) {
+        const relative = path.slice(active.length);
+        if (archivedBlobs.get(relative) !== blob)
+            return undefined;
+    }
+    const deltaRaw = gitOutput(workspace, [
+        'ls-tree',
+        '-r',
+        '-z',
+        '--name-only',
+        reviewed,
+        '--',
+        `${active}specs`,
+    ]);
+    if (deltaRaw === undefined)
+        return undefined;
+    const expectedSpecs = new Set();
+    for (const path of deltaRaw.split('\0').filter((entry) => entry !== '')) {
+        const match = /^specs\/([a-z0-9][a-z0-9-]*)\/spec\.md$/u.exec(path.slice(active.length));
+        if (match === null)
+            continue;
+        const capability = match[1] ?? '';
+        const delta = gitOutput(workspace, ['show', `${reviewed}:${path}`]);
+        if (delta === undefined)
+            return undefined;
+        const target = `openspec/specs/${capability}/spec.md`;
+        const before = gitOutput(workspace, ['show', `${reviewed}:${target}`]);
+        const after = gitOutput(workspace, ['show', `${revision}:${target}`]);
+        if (before !== undefined) {
+            const expected = syncedSpec(before, delta);
+            if (expected === undefined || after === undefined)
+                return undefined;
+            const expectedNormalized = normalizeBlock(expected);
+            const actualNormalized = normalizeBlock(after);
+            if (actualNormalized !== expectedNormalized)
+                return undefined;
+            if (actualNormalized !== normalizeBlock(before))
+                expectedSpecs.add(target);
+        }
+        else {
+            if (after === undefined || !newCapabilityMatches(delta, after))
+                return undefined;
+            expectedSpecs.add(target);
+        }
+    }
+    for (const path of changedSpecs) {
+        if (!expectedSpecs.has(path))
             return undefined;
     }
     return revision;
@@ -763,32 +934,23 @@ export function changeDependencyBlockers(state) {
         }
     }
     const checkouts = {};
-    for (const execution of Object.values(state.executions)) {
-        for (const lane of execution.lanes) {
-            const unit = execution.units.find((entry) => entry.id === lane.unitId);
-            const change = unit?.change;
-            if (change !== undefined &&
-                lane.baseRevision !== undefined &&
-                lane.baseRevision !== '' &&
-                checkouts[change] === undefined) {
-                checkouts[change] = lane.baseRevision;
-            }
-        }
-    }
     for (const lead of Object.values(state.changeLeads ?? {})) {
-        if (checkouts[lead.change] === undefined &&
-            lead.delivery.baseRevision !== undefined &&
-            lead.delivery.baseRevision !== '') {
-            checkouts[lead.change] = lead.delivery.baseRevision;
-        }
+        const observed = gitText(lead.canonicalWorkspace, ['rev-parse', 'HEAD']);
+        if (observed !== undefined && observed !== '')
+            checkouts[lead.change] = observed;
     }
     const names = [...new Set(dependencies.flatMap((entry) => [entry.change, entry.predecessor]))];
+    const commitParents = verifiedDependencyCommitParents(state, checkouts);
     const report = evaluateChangeDependencies({
         changes: names.map((change) => ({
             change,
             dependencies: dependencies.filter((entry) => entry.change === change),
         })),
-        world: { facts, checkouts },
+        world: {
+            facts,
+            checkouts,
+            ...(Object.keys(commitParents).length === 0 ? {} : { commitParents }),
+        },
     });
     const blockers = {};
     for (const entry of report.changes) {

@@ -62,8 +62,10 @@ checkout; a read-only task may use the current checkout.
 
 Rotating through ten changes four at a time can leave all ten unfinished.
 Choose the smallest set of authorized changes that can use available
-capacity productively. Respect owner priorities and verified dependencies.
-Keep the same set across checkpoints, handoffs and review rounds.
+capacity productively. A single change already able to use all available
+capacity is that set; do not add another just because another executor is
+free. Respect owner priorities and verified dependencies. Keep the same
+set across checkpoints, handoffs and review rounds.
 
 Carry each change through every required review, verification and
 integration gate. Release each independent result as soon as it is ready
@@ -89,7 +91,9 @@ already started. Keep the selected set unchanged.
 
 Choose work that can pause safely. As soon as the set can use that
 resource again, return it at the first safe handoff. Preserve progress,
-evidence and outstanding obligations on the temporary task.
+evidence and outstanding obligations on the temporary task. An active
+review or other running operation is not a safe handoff: do not interrupt
+it; wait for it to finish before returning the resource.
 
 When no compatible work is ready, observe the existing job or wait for
 the dependency to clear. Never invent work, repeat a check or poll

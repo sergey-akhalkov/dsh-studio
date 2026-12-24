@@ -65,6 +65,10 @@ export interface ReviewCloseInput {
     readonly uncovered: readonly string[];
     /** The live review run ids that cover a due unit. */
     readonly live: readonly string[];
+    /** Current FINDINGS units awaiting repair; they release the close without approval. */
+    readonly needsRepair?: readonly string[];
+    /** Retained diagnostic of a failed exceptional attempt; never refuses a repair handoff. */
+    readonly diagnostic?: string;
     /** A failed dispatch the refusal must name, when the host attempted one. */
     readonly failure?: string;
 }

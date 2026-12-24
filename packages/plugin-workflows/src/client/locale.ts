@@ -95,6 +95,16 @@ export const EN: Record<string, string> = {
   'phases.boundary.recorder': 'work inside the recorder, from its entry to its return',
   'phases.boundary.fingerprint':
     'the implementation fingerprint taken before the recorder, from entry to return',
+  'phases.boundary.turn-start-to-first-step':
+    'from turn/start until the turn’s first step/start, showing overall local preparation',
+  'phases.boundary.tool-permission': 'DSH resolving tool permissions for the step',
+  'phases.boundary.tools-resolve': 'DSH resolving the step’s tools with tools.resolve()',
+  'phases.boundary.prompt-assembly':
+    'DSH assembling the step’s system prompt with systemPrompt.assemble()',
+  'phases.boundary.after-recorder':
+    'from the Workflows recorder returning until DSH starts the step (step/start)',
+  'phases.boundary.request-to-first-chunk':
+    'from the model request until the first response chunk arrives; external model and transport time stays separate from local preparation',
   'phases.boundary.before': 'the listener’s own work before it delegates with next()',
   'phases.boundary.after': 'the listener’s own work after next() returned, until it exits',
   'phases.boundary.unknown': 'no documented boundary for this phase name',
@@ -277,9 +287,9 @@ export const EN: Record<string, string> = {
   'review.digest.whole': 'the live change-artifact digest',
   'review.digest.task': 'a frozen worktree snapshot taken when the review starts',
   'review.verdictSchema.text':
-    'One JSON verdict (a fenced block or one bare object): verdict PASS | FINDINGS, the prepared digest, and findings[] with severity P0 | P1, title, evidence, fix, and class. A failed or timed-out review writes an engine-generated ERROR record instead.',
+    'One JSON verdict (a fenced block or one bare object): verdict PASS | FINDINGS, the prepared digest, and findings[] with severity P0 | P1, title, evidence, fix, and class. An ordinary failed or timed-out review writes an engine-generated ERROR record instead; an exceptional owner-authorized unchanged round that fails or times out preserves the prior blocking FINDINGS or terminal ERROR record and keeps the failure diagnostic on the run.',
   'review.reuse.text':
-    'A matching current PASS or terminal ERROR record settles the step without a new run; a start or transport ERROR retries on the next close, and FINDINGS keeps it open.',
+    'A matching current PASS settles the step without a new run. A current FINDINGS or terminal ERROR suppresses an ordinary unchanged round; FINDINGS is a repair handoff (repair reproduced P0s and blocking conformance gaps, defer only non-blocking P1 observations in local records, and re-review only after the reviewed inputs change). A start or transport ERROR keeps its bounded retry, and only changed reviewed inputs or a direct one-use owner-authorized exception makes an unchanged round eligible.',
   'review.prompt.reviewSpec':
     'Reviews the whole change (proposal, design, delta specs, and tasks) against the change requirements.',
   'review.prompt.reviewTask':

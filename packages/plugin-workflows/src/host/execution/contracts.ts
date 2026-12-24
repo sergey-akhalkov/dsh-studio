@@ -18,6 +18,113 @@ export interface ContinuousExecutionConfig {
   readonly assessmentIntervalSeconds: number
 }
 
+/**
+ * Committed Stage 0 qualification decision. Enabling requires isolated
+ * running-Host proof of unattended execution; until then configuration is
+ * refused and the shipped setup stays disabled.
+ */
+export interface ContinuousExecutionQualification {
+  readonly unattendedExecution: boolean
+  readonly reasons: readonly string[]
+}
+
+export const HOST_EXECUTION_QUALIFICATION: ContinuousExecutionQualification = Object.freeze({
+  unattendedExecution: false,
+  reasons: Object.freeze([
+    'no running DSH Host process was launched or observed: the pinned SubagentRuntime cannot be imported in this workspace and the official agent-loop testkit is absent',
+    'real SubagentRuntime activation, cwd, successor lifecycle and authorized lead return remain unverified',
+    'unconfined shell, run_code and delegated write channels cannot claim pre-write enforcement',
+  ]),
+})
+
+export const SESSION_REVIEW_DEFAULTS = {
+  enabled: true,
+  activeIntervalMinutes: 30,
+} as const
+
+/** Positive integer minutes; one day keeps the boundary explicit and bounded. */
+export const SESSION_REVIEW_INTERVAL_LIMITS = { min: 1, max: 1440 } as const
+
+export interface SessionReviewConfig {
+  readonly enabled: boolean
+  readonly activeIntervalMinutes: number
+}
+
+export interface SessionReviewConfigIssue {
+  readonly field: string
+  readonly message: string
+}
+
+/** Validate and resolve the sessionReview config block; fail loud on bad values. */
+export function resolveSessionReviewConfig(
+  value: unknown,
+):
+  | { readonly ok: true; readonly config: SessionReviewConfig }
+  | { readonly ok: false; readonly issue: SessionReviewConfigIssue } {
+  if (value === undefined) {
+    return { ok: true, config: { ...SESSION_REVIEW_DEFAULTS } }
+  }
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return {
+      ok: false,
+      issue: {
+        field: 'sessionReview',
+        message: 'workflows sessionReview must be an object',
+      },
+    }
+  }
+  const record = value as Record<string, unknown>
+  for (const key of Object.keys(record)) {
+    if (key !== 'enabled' && key !== 'activeIntervalMinutes') {
+      return {
+        ok: false,
+        issue: {
+          field: `sessionReview.${key}`,
+          message: `workflows sessionReview has unknown field "${key}"`,
+        },
+      }
+    }
+  }
+  for (const field of ['enabled', 'activeIntervalMinutes'] as const) {
+    if (Object.hasOwn(record, field) && record[field] === null) {
+      return {
+        ok: false,
+        issue: {
+          field: `sessionReview.${field}`,
+          message: `workflows sessionReview.${field} must not be null`,
+        },
+      }
+    }
+  }
+  const enabled = record.enabled ?? SESSION_REVIEW_DEFAULTS.enabled
+  if (typeof enabled !== 'boolean') {
+    return {
+      ok: false,
+      issue: {
+        field: 'sessionReview.enabled',
+        message: 'workflows sessionReview.enabled must be a boolean',
+      },
+    }
+  }
+  const activeIntervalMinutes =
+    record.activeIntervalMinutes ?? SESSION_REVIEW_DEFAULTS.activeIntervalMinutes
+  if (
+    typeof activeIntervalMinutes !== 'number' ||
+    !Number.isSafeInteger(activeIntervalMinutes) ||
+    activeIntervalMinutes < SESSION_REVIEW_INTERVAL_LIMITS.min ||
+    activeIntervalMinutes > SESSION_REVIEW_INTERVAL_LIMITS.max
+  ) {
+    return {
+      ok: false,
+      issue: {
+        field: 'sessionReview.activeIntervalMinutes',
+        message: `workflows sessionReview.activeIntervalMinutes must be an integer from ${String(SESSION_REVIEW_INTERVAL_LIMITS.min)} through ${String(SESSION_REVIEW_INTERVAL_LIMITS.max)}`,
+      },
+    }
+  }
+  return { ok: true, config: { enabled, activeIntervalMinutes } }
+}
+
 export type CompletionBoundary = 'implement' | 'archive' | 'integrate'
 
 export type ExecutionState =
@@ -293,7 +400,12 @@ export interface ChangeDependency {
   readonly predecessor: string
   readonly kind: ChangeDependencyKind
   readonly prerequisite: string
+  /** Pinned input revision, updated to the applied revision after reconciliation. */
   readonly requiredRevision?: string
+  /** Last confirmed revision of this input adopted by the consumer. */
+  readonly appliedRevision?: string
+  /** Last revision explicitly declared by the consumer plan for change detection. */
+  readonly declaredRevision?: string
 }
 
 export interface ChangeDeliveryState {
@@ -332,6 +444,8 @@ export interface ChangeLeadAssignment {
   readonly updatedAt: number
   readonly sessionReleasedAt?: number
   readonly stoppedByExecutionId?: string
+  /** Physical session released by an owner stop, retained for resume reconciliation. */
+  readonly releasedLeadSessionId?: string
   readonly completedOperations: readonly string[]
   readonly obligations: readonly string[]
   readonly delivery: ChangeDeliveryState
@@ -373,6 +487,9 @@ export interface IntegrationBatchRecord {
   readonly gateRequests: number
   readonly verification?: IntegrationBatchVerification
   readonly failure?: IntegrationBatchFailure
+  /** Launch identity persisted immediately before the gate process starts. */
+  readonly gateRunId?: string
+  readonly gateStartedAt?: number
   readonly createdAt: number
   readonly updatedAt: number
 }
@@ -779,6 +896,8 @@ export interface ExecutionSummary {
   readonly bottleneckIds: readonly string[]
   readonly generation: number
   readonly cancellationGeneration: number
+  /** Execution mode frozen at admission so runtime capability changes cannot relax completion. */
+  readonly changeLeadMode?: 'managed' | 'manual'
 }
 
 export interface ExecutionRegistryState {
@@ -796,6 +915,7 @@ export interface ExecutionRegistryState {
   readonly changeLeads?: Readonly<Record<string, ChangeLeadAssignment>>
   readonly changeDependencies?: Readonly<Record<string, ChangeDependency>>
   readonly integrationBatches?: Readonly<Record<string, IntegrationBatchRecord>>
+  readonly sessionReviews?: SessionReviewRegistryState
 }
 
 export const EMPTY_EXECUTION_REGISTRY: ExecutionRegistryState = {
@@ -812,6 +932,364 @@ export const EMPTY_EXECUTION_REGISTRY: ExecutionRegistryState = {
   stopped: {},
 }
 
+export type SessionReviewRole = 'root' | 'subagent' | 'worker' | 'assessor' | 'reviewer'
+export type SessionReviewSessionStatus = 'active' | 'paused' | 'stopped' | 'completed'
+export type SessionReviewDelegationPolicy = 'allowed' | 'forbidden'
+export type SessionReviewDelegationSource =
+  | 'direct_owner_event'
+  | 'structured_owner_action'
+  | 'authenticated_clarification'
+  | 'session_policy'
+  | 'inherited'
+export type SessionReviewTriggerCause = 'timer' | 'event' | 'coalesced'
+export type SessionReviewStatus = 'pending' | 'validated' | 'invalid' | 'overdue' | 'stopped'
+export type SessionReviewSeverity = 'low' | 'medium' | 'high' | 'critical'
+export type SessionReviewOutcomeState = 'released' | 'persisted' | 'changed'
+
+export type SessionReviewRedFlagKind =
+  | 'repeated_review_without_fix'
+  | 'repeated_round_without_change'
+  | 'identical_failed_command'
+  | 'stalled_agent'
+  | 'idle_agent'
+  | 'unused_capacity'
+  | 'long_wait'
+  | 'blocked_gate_without_action'
+  | 'cyclic_workflow'
+  | 'recurrence_after_fix'
+  | 'effort_without_progress'
+  | 'stale_obligation'
+  | 'unresolved_owner_decision'
+
+export interface SessionReviewRedFlag {
+  readonly id: string
+  readonly kind: SessionReviewRedFlagKind
+  readonly severity: SessionReviewSeverity
+  readonly subject: string
+  readonly summary: string
+  readonly evidence: readonly string[]
+  readonly firstSeenAt: number
+  readonly lastSeenAt: number
+  readonly suggestedOwner?: string
+  readonly suggestedAction?: string
+  /** Deterministic identity so repeated detection preserves firstSeenAt and evidence. */
+  readonly fingerprint: string
+  readonly active: boolean
+  /** Root session tree that observed the evidence; reviews only include their own tree. */
+  readonly rootSessionId: string
+  /** Observed session that produced the evidence, when the check is session-scoped. */
+  readonly sessionId?: string
+}
+
+/** One authenticated owner request or clarification retained for a session. */
+export interface SessionReviewOwnerRequest {
+  readonly id: string
+  readonly text: string
+  readonly digest: string
+  readonly observedAt: number
+  readonly sourceEventId?: string
+  /** False when the stored text was bounded and cannot verify the full requirement. */
+  readonly complete: boolean
+}
+
+export interface SessionReviewObligation {
+  readonly id: string
+  readonly sessionId?: string
+  readonly description: string
+  readonly status: 'open' | 'completed'
+  readonly source: 'owner_request' | 'plan' | 'review' | 'observed'
+  readonly observedAt: number
+  readonly updatedAt: number
+  readonly completedAt?: number
+  readonly owner?: string
+  readonly nextAction?: string
+  readonly requiresOwnerDecision?: boolean
+  readonly evidence?: readonly string[]
+}
+
+export interface SessionReviewFinding {
+  readonly id: string
+  readonly severity: SessionReviewSeverity
+  readonly title: string
+  readonly description: string
+  readonly evidence: readonly string[]
+  readonly obligationId?: string
+  readonly bottleneckId?: string
+  readonly owner?: string
+  readonly suggestedAction?: string
+}
+
+export type SessionReviewActionKind =
+  | 'dispatch_lane'
+  | 'unblock_dependency'
+  | 'queue_worker'
+  | 'agent_steer'
+  | 'owner_clarification'
+  | 'flag_process_failure'
+  | 'no_action'
+
+export type SessionReviewDelivery =
+  | 'direct_mechanical'
+  | 'agent_steer'
+  | 'owner_clarification'
+  | 'no_action'
+
+export interface SessionReviewAction {
+  readonly id: string
+  readonly kind: SessionReviewActionKind
+  readonly delivery: SessionReviewDelivery
+  readonly description: string
+  readonly reason?: string
+  readonly owner: string
+  readonly status: 'pending' | 'executed' | 'refused' | 'blocked' | 'no_action'
+  readonly obligationId?: string
+  readonly bottleneckId?: string
+  readonly findingId?: string
+  readonly laneId?: string
+  readonly expectedEffect?: string
+  readonly verificationCriterion?: string
+  readonly blockedReason?: string
+  readonly createdAt: number
+  readonly executedAt?: number
+}
+
+export interface SessionReviewRemedyOutcome {
+  readonly bottleneckId: string
+  readonly actionId?: string
+  readonly outcome: SessionReviewOutcomeState
+  readonly observedAt: number
+  readonly evidence: string
+}
+
+export interface SessionReviewUsageBucket {
+  readonly runs: number
+  readonly inputTokens: number | null
+  readonly outputTokens: number | null
+  readonly unknown: boolean
+}
+
+export interface SessionReviewUsage {
+  readonly timer: SessionReviewUsageBucket
+  readonly events: SessionReviewUsageBucket
+  readonly retries: number
+}
+
+export interface SessionReviewBottleneck {
+  readonly id: string
+  readonly signature: string
+  readonly cause: string
+  readonly description: string
+  readonly subject: string
+  readonly owner: string
+  readonly firstSeenAt: number
+  readonly lastSeenAt: number
+  readonly status: 'open' | 'released' | 'changed'
+  readonly remedyActionId?: string
+  readonly remedyActionIds?: readonly string[]
+  readonly expectedEffect?: string
+  readonly verificationCriterion?: string
+  readonly lastOutcome?: SessionReviewRemedyOutcome
+  readonly rootSessionId?: string
+  readonly releaseObserved?: boolean
+  readonly changedObserved?: boolean
+  readonly evidence?: string
+}
+
+export interface SessionReviewObservedSession {
+  readonly sessionId: string
+  readonly rootSessionId: string
+  readonly parentSessionId?: string
+  readonly workspaceId: string
+  readonly repositoryId: string
+  readonly role: SessionReviewRole
+  readonly status: SessionReviewSessionStatus
+  readonly activeMs: number
+  readonly nextDueActiveMs: number
+  readonly lastAccountedAt: number
+  readonly ownerRequest?: string
+  readonly ownerRequestDigest?: string
+  readonly ownerRequestSourceEventId?: string
+  /** Every distinct owner request/clarification, never overwritten by a later one. */
+  readonly ownerRequests?: readonly SessionReviewOwnerRequest[]
+  /** Visible coverage gap when a request could not be stored completely. */
+  readonly ownerRequestGap?: string
+  readonly childDelegation: SessionReviewDelegationPolicy
+  readonly delegationSource: SessionReviewDelegationSource
+  readonly obligations: readonly SessionReviewObligation[]
+  readonly redFlagIds: readonly string[]
+  readonly bottleneckIds: readonly string[]
+  readonly due: boolean
+  readonly dueSince?: number
+  readonly pauseReason?: 'owner_decision' | 'external_wait' | 'completion' | 'stop' | 'disabled'
+  readonly firstSeenAt: number
+  readonly updatedAt: number
+  readonly stoppedAt?: number
+  readonly completedAt?: number
+  readonly lastProgressAt?: number
+  readonly lastMilestoneAt?: number
+  readonly lastReviewAt?: number
+  readonly nextReviewAt?: number | null
+  readonly tokens?: { readonly input: number; readonly output: number; readonly unknown: boolean }
+  readonly lastActivityKind?: string
+}
+
+export interface SessionReviewRecord {
+  readonly reviewId: string
+  readonly rootSessionId: string
+  readonly workspaceId: string
+  readonly treeSessionIds: readonly string[]
+  readonly triggerSessionIds: readonly string[]
+  readonly cause: SessionReviewTriggerCause
+  readonly status: SessionReviewStatus
+  readonly capturedAt: number
+  readonly inputDigest: string
+  readonly routeKind?: 'flash_subagent' | 'lead_read_only'
+  readonly provider?: string
+  readonly model?: string
+  readonly attempts: number
+  readonly retries: number
+  readonly validatedAt?: number
+  readonly nextReviewAt?: number | null
+  readonly overdueSince?: number
+  readonly overdueCause?: string
+  readonly coveredSessionIds: readonly string[]
+  readonly coveredObligations: readonly string[]
+  readonly uncoveredObligations: readonly string[]
+  readonly missingObligations: readonly SessionReviewObligation[]
+  readonly redFlagIds: readonly string[]
+  readonly findingIds: readonly string[]
+  readonly actionIds: readonly string[]
+  readonly remedyOutcomes: readonly SessionReviewRemedyOutcome[]
+  readonly usage: SessionReviewUsage
+  readonly summary?: string
+  readonly error?: string
+  readonly capabilityGap?: string
+  readonly inputPreview?: string
+}
+
+export interface SessionReviewRegistryState {
+  readonly sessions: Readonly<Record<string, SessionReviewObservedSession>>
+  readonly reviews: Readonly<Record<string, SessionReviewRecord>>
+  readonly history: Readonly<Record<string, readonly string[]>>
+  readonly redFlags: Readonly<Record<string, SessionReviewRedFlag>>
+  readonly findings: Readonly<Record<string, SessionReviewFinding>>
+  readonly actions: Readonly<Record<string, SessionReviewAction>>
+  readonly bottlenecks: Readonly<Record<string, SessionReviewBottleneck>>
+  readonly ownerDecisions: Readonly<
+    Record<
+      string,
+      {
+        readonly id: string
+        readonly sessionId: string
+        readonly question: string
+        readonly requestedAt: number
+        readonly status: 'open' | 'answered' | 'withdrawn'
+        readonly answer?: string
+        readonly releaseCondition?: string
+      }
+    >
+  >
+}
+
+export const EMPTY_SESSION_REVIEW_REGISTRY: SessionReviewRegistryState = {
+  sessions: {},
+  reviews: {},
+  history: {},
+  redFlags: {},
+  findings: {},
+  actions: {},
+  bottlenecks: {},
+  ownerDecisions: {},
+}
+
+export interface SessionReviewObservationInput {
+  readonly workspaceId: string
+  readonly repositoryId?: string
+  readonly sessionId: string
+  readonly rootSessionId?: string
+  readonly parentSessionId?: string
+  readonly role?: SessionReviewRole
+  readonly ownerRequest?: string
+  readonly requestEventId?: string
+  readonly childDelegation?: SessionReviewDelegationPolicy
+  readonly delegationSource?: SessionReviewDelegationSource
+  readonly obligations?: readonly {
+    readonly id?: string
+    readonly description: string
+    readonly requiresOwnerDecision?: boolean
+    readonly owner?: string
+    readonly nextAction?: string
+  }[]
+  readonly observedAt?: number
+}
+
+export interface SessionReviewActivityInput {
+  readonly workspaceId: string
+  readonly sessionId: string
+  readonly kind?: string
+  readonly observedAt?: number
+  readonly tokens?: { readonly input: number; readonly output: number; readonly unknown?: boolean }
+  readonly progress?: boolean
+  readonly waitingForOwner?: boolean
+  readonly active?: boolean
+}
+
+export interface SessionReviewSemanticObligation {
+  readonly id: string
+  readonly status: 'covered' | 'completed' | 'open' | 'missing' | 'unresolved'
+  readonly description?: string
+  readonly evidence?: readonly string[]
+  readonly owner?: string
+  readonly nextAction?: string
+  readonly requiresOwnerDecision?: boolean
+}
+
+export interface SessionReviewSemanticResult {
+  readonly reviewId: string
+  readonly inputDigest: string
+  readonly summary: string
+  readonly coveredSessionIds: readonly string[]
+  readonly obligations: readonly SessionReviewSemanticObligation[]
+  readonly findings?: readonly {
+    readonly id?: string
+    readonly severity?: SessionReviewSeverity
+    readonly title: string
+    readonly description: string
+    readonly evidence?: readonly string[]
+    readonly obligationId?: string
+    readonly bottleneckId?: string
+    readonly owner?: string
+    readonly suggestedAction?: string
+  }[]
+  readonly actions?: readonly {
+    readonly id?: string
+    readonly kind: SessionReviewActionKind
+    readonly description: string
+    readonly owner?: string
+    readonly obligationId?: string
+    readonly bottleneckId?: string
+    readonly findingId?: string
+    readonly laneId?: string
+    readonly expectedEffect?: string
+    readonly verificationCriterion?: string
+  }[]
+  readonly bottlenecks?: readonly {
+    readonly id?: string
+    readonly cause: string
+    readonly description?: string
+    readonly owner?: string
+    readonly subject?: string
+    readonly releaseObserved?: boolean
+    readonly changedObserved?: boolean
+    readonly evidence?: string
+  }[]
+  readonly usage?: {
+    readonly inputTokens?: number
+    readonly outputTokens?: number
+    readonly unknown?: boolean
+  }
+}
+
 export interface ContinuousExecutionConfigIssue {
   readonly field: string
   readonly message: string
@@ -820,6 +1298,7 @@ export interface ContinuousExecutionConfigIssue {
 /** Validate and resolve the continuousExecution config block; fail loud on bad values. */
 export function resolveContinuousExecutionConfig(
   value: unknown,
+  qualification: ContinuousExecutionQualification = HOST_EXECUTION_QUALIFICATION,
 ):
   | { readonly ok: true; readonly config: ContinuousExecutionConfig }
   | { readonly ok: false; readonly issue: ContinuousExecutionConfigIssue } {
@@ -888,6 +1367,16 @@ export function resolveContinuousExecutionConfig(
         field: 'continuousExecution.assessmentIntervalSeconds',
         message:
           'workflows continuousExecution.assessmentIntervalSeconds must be an integer from 1 through 900',
+      },
+    }
+  }
+  if (enabled && !qualification.unattendedExecution) {
+    return {
+      ok: false,
+      issue: {
+        field: 'continuousExecution.enabled',
+        message:
+          'workflows continuousExecution.enabled is forbidden until isolated Host qualification proves unattended execution capabilities',
       },
     }
   }

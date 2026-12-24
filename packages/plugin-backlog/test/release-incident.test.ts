@@ -52,6 +52,7 @@ function ghStub(state: {
   createFail?: boolean
   createActuallyPersists?: boolean
   editFail?: boolean
+  listDelayMs?: number
 }) {
   const calls: Array<{ readonly args: readonly string[]; readonly env?: NodeJS.ProcessEnv }> = []
   let creates = 0
@@ -59,6 +60,33 @@ function ghStub(state: {
   const gh: CommandRunner = {
     run(_command, args, options) {
       calls.push({ args: [...args], ...(options?.env === undefined ? {} : { env: options.env }) })
+      if (args[0] === 'api') {
+        if (state.listFail === true) return Promise.resolve(failed('list failed'))
+        const snapshot = [...state.issues]
+        const delay = state.listDelayMs ?? 0
+        return new Promise((resolve) => {
+          setTimeout(
+            () =>
+              resolve(
+                ok(
+                  JSON.stringify([
+                    snapshot.slice(0, 100).map((issue) => ({
+                      number: issue.number,
+                      body: issue.body,
+                      url: issue.url,
+                    })),
+                    snapshot.slice(100).map((issue) => ({
+                      number: issue.number,
+                      body: issue.body,
+                      url: issue.url,
+                    })),
+                  ]),
+                ),
+              ),
+            delay,
+          )
+        })
+      }
       if (args[0] === 'issue' && args[1] === 'list') {
         if (state.listFail === true) return Promise.resolve(failed('list failed'))
         return Promise.resolve(ok(JSON.stringify(state.issues)))
@@ -304,5 +332,154 @@ describe('release incident escalation', () => {
     expect(body).not.toContain(privatePath)
     expect(body).not.toContain('private')
     expect(body).toContain('Recovery: run `backlog_release status`')
+  })
+
+  it('checks the saved incident number directly even when 100 newer issues exist', async () => {
+    const root = await tempRoot()
+    const release = failedState()
+    const marker = incidentMarker('owner/repo', releaseIdentityOf(release))
+    const state = {
+      issues: [
+        {
+          number: 42,
+          body: `saved incident\n${marker}`,
+          url: 'https://github.com/owner/repo/issues/42',
+        },
+        ...Array.from({ length: 150 }, (_, index) => ({
+          number: index + 100,
+          body: `filler ${String(index)}`,
+          url: `https://github.com/owner/repo/issues/${String(index + 100)}`,
+        })),
+      ] as Issue[],
+    }
+    const stub = ghStub(state)
+    const result = await ensureReleaseIncident({
+      root,
+      repository: 'owner/repo',
+      state: {
+        ...release,
+        escalation: {
+          marker,
+          issue: 42,
+          lastSubstantive: releaseIncidentSignature(release),
+        },
+      },
+      now: NOW,
+      token: 'app-token',
+      gh: stub.gh,
+    })
+    expect(result).toMatchObject({ status: 'unchanged', issue: 42 })
+    expect(stub.counts().creates).toBe(0)
+  })
+
+  it('finds an existing marker on a later paginated page and serializes concurrent checks', async () => {
+    const root = await tempRoot()
+    const release = failedState()
+    const marker = incidentMarker('owner/repo', releaseIdentityOf(release))
+    const state = {
+      issues: [
+        ...Array.from({ length: 120 }, (_, index) => ({
+          number: index + 1,
+          body: `filler ${String(index)}`,
+          url: `https://github.com/owner/repo/issues/${String(index + 1)}`,
+        })),
+        {
+          number: 143,
+          body: `old body\n${marker}`,
+          url: 'https://github.com/owner/repo/issues/143',
+        },
+      ] as Issue[],
+      listDelayMs: 30,
+    }
+    const stub = ghStub(state)
+    const [first, second] = await Promise.all([
+      ensureReleaseIncident({
+        root,
+        repository: 'owner/repo',
+        state: release,
+        now: NOW,
+        token: 'app-token',
+        gh: stub.gh,
+      }),
+      ensureReleaseIncident({
+        root,
+        repository: 'owner/repo',
+        state: release,
+        now: NOW,
+        token: 'app-token',
+        gh: stub.gh,
+      }),
+    ])
+    expect([first, second].map((entry) => entry.issue)).toEqual([143, 143])
+    expect(stub.counts().creates).toBe(0)
+    const emptyRoot = await tempRoot()
+    const parallelState = { issues: [] as Issue[], listDelayMs: 30 }
+    const parallelStub = ghStub(parallelState)
+    const results = await Promise.all([
+      ensureReleaseIncident({
+        root: emptyRoot,
+        repository: 'owner/repo',
+        state: release,
+        now: NOW,
+        token: 'app-token',
+        gh: parallelStub.gh,
+      }),
+      ensureReleaseIncident({
+        root: emptyRoot,
+        repository: 'owner/repo',
+        state: release,
+        now: NOW,
+        token: 'app-token',
+        gh: parallelStub.gh,
+      }),
+    ])
+    expect(parallelStub.counts().creates).toBe(1)
+    expect(new Set(results.map((entry) => entry.issue)).size).toBe(1)
+  })
+
+  it('serializes concurrent incident checks across a slow GitHub response', async () => {
+    const root = await tempRoot()
+    const release = failedState()
+    const state = { issues: [] as Issue[], listDelayMs: 5500 }
+    const stub = ghStub(state)
+    const results = await Promise.all([
+      ensureReleaseIncident({
+        root,
+        repository: 'owner/repo',
+        state: release,
+        now: NOW,
+        token: 'app-token',
+        gh: stub.gh,
+      }),
+      ensureReleaseIncident({
+        root,
+        repository: 'owner/repo',
+        state: release,
+        now: NOW,
+        token: 'app-token',
+        gh: stub.gh,
+      }),
+    ])
+    expect(stub.counts().creates).toBe(1)
+    expect(new Set(results.map((entry) => entry.issue)).size).toBe(1)
+  })
+
+  it('keeps an escalation pending without publishing when the repository identity is empty', async () => {
+    const root = await tempRoot()
+    const release = failedState({ repository: '' })
+    const state = { issues: [] as Issue[] }
+    const stub = ghStub(state)
+    const result = await ensureReleaseIncident({
+      root,
+      repository: '',
+      state: release,
+      now: NOW,
+      token: 'app-token',
+      gh: stub.gh,
+    })
+    expect(result.status).toBe('pending')
+    expect(result.reason).toContain('repository identity')
+    expect(stub.calls).toEqual([])
+    expect(stub.counts()).toEqual({ creates: 0, edits: 0 })
   })
 })

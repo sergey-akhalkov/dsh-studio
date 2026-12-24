@@ -11572,6 +11572,12 @@ window.__ModuleLoader__.load({
       "phases.boundary.intent": "classifying the step\u2019s intent and preparing its runs",
       "phases.boundary.recorder": "work inside the recorder, from its entry to its return",
       "phases.boundary.fingerprint": "the implementation fingerprint taken before the recorder, from entry to return",
+      "phases.boundary.turn-start-to-first-step": "from turn/start until the turn\u2019s first step/start, showing overall local preparation",
+      "phases.boundary.tool-permission": "DSH resolving tool permissions for the step",
+      "phases.boundary.tools-resolve": "DSH resolving the step\u2019s tools with tools.resolve()",
+      "phases.boundary.prompt-assembly": "DSH assembling the step\u2019s system prompt with systemPrompt.assemble()",
+      "phases.boundary.after-recorder": "from the Workflows recorder returning until DSH starts the step (step/start)",
+      "phases.boundary.request-to-first-chunk": "from the model request until the first response chunk arrives; external model and transport time stays separate from local preparation",
       "phases.boundary.before": "the listener\u2019s own work before it delegates with next()",
       "phases.boundary.after": "the listener\u2019s own work after next() returned, until it exits",
       "phases.boundary.unknown": "no documented boundary for this phase name",
@@ -11752,8 +11758,8 @@ window.__ModuleLoader__.load({
       "review.record": "Record path",
       "review.digest.whole": "the live change-artifact digest",
       "review.digest.task": "a frozen worktree snapshot taken when the review starts",
-      "review.verdictSchema.text": "One JSON verdict (a fenced block or one bare object): verdict PASS | FINDINGS, the prepared digest, and findings[] with severity P0 | P1, title, evidence, fix, and class. A failed or timed-out review writes an engine-generated ERROR record instead.",
-      "review.reuse.text": "A matching current PASS or terminal ERROR record settles the step without a new run; a start or transport ERROR retries on the next close, and FINDINGS keeps it open.",
+      "review.verdictSchema.text": "One JSON verdict (a fenced block or one bare object): verdict PASS | FINDINGS, the prepared digest, and findings[] with severity P0 | P1, title, evidence, fix, and class. An ordinary failed or timed-out review writes an engine-generated ERROR record instead; an exceptional owner-authorized unchanged round that fails or times out preserves the prior blocking FINDINGS or terminal ERROR record and keeps the failure diagnostic on the run.",
+      "review.reuse.text": "A matching current PASS settles the step without a new run. A current FINDINGS or terminal ERROR suppresses an ordinary unchanged round; FINDINGS is a repair handoff (repair reproduced P0s and blocking conformance gaps, defer only non-blocking P1 observations in local records, and re-review only after the reviewed inputs change). A start or transport ERROR keeps its bounded retry, and only changed reviewed inputs or a direct one-use owner-authorized exception makes an unchanged round eligible.",
       "review.prompt.reviewSpec": "Reviews the whole change (proposal, design, delta specs, and tasks) against the change requirements.",
       "review.prompt.reviewTask": "Reviews one checked task, its diff, and its verification against the task text and the change artifacts.",
       "review.prompt.reviewIntegration": "Reviews the finished change as a whole (every task, the spec delta, the docs, and the verification evidence).",
@@ -16368,6 +16374,222 @@ window.__ModuleLoader__.load({
         ] }, `${activity.id}:${String(index2)}`)) })
       ] });
     }
+    function reviewUsageBucketText(bucket, t) {
+      return [
+        `${t("execution.usage.input")}: ${valueText(bucket.inputTokens, t)}`,
+        `${t("execution.usage.output")}: ${valueText(bucket.outputTokens, t)}`,
+        ...bucket.unknownUsage ? [t("execution.usage.unknown")] : []
+      ].join(" \xB7 ");
+    }
+    function SessionReviewsSection(props) {
+      const { reviews, t } = props;
+      const sessions = reviews.sessions.items;
+      const reviewItems = reviews.reviews.items;
+      if (sessions.length === 0 && reviewItems.length === 0) return null;
+      const flagRows = /* @__PURE__ */ new Map();
+      for (const session of sessions) {
+        for (const flag of session.redFlags.items) {
+          if (!flagRows.has(flag.id)) flagRows.set(flag.id, { flag, sessionId: session.sessionId });
+        }
+      }
+      for (const review of reviewItems) {
+        for (const flag of review.redFlags.items) {
+          if (!flagRows.has(flag.id)) flagRows.set(flag.id, { flag, sessionId: review.rootSessionId });
+        }
+      }
+      const flags = [...flagRows.values()];
+      const findings = reviewItems.flatMap(
+        (review) => review.findings.items.map((finding) => ({ reviewId: review.reviewId, finding }))
+      );
+      const actions = reviewItems.flatMap(
+        (review) => review.actions.items.map((action) => ({ reviewId: review.reviewId, action }))
+      );
+      const outcomes = reviewItems.flatMap(
+        (review) => review.remedyOutcomes.items.map((outcome) => ({ reviewId: review.reviewId, outcome }))
+      );
+      const obligations = sessions.flatMap(
+        (session) => session.obligations.items.map((obligation) => ({ sessionId: session.sessionId, obligation }))
+      );
+      return /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(
+        "section",
+        {
+          className: "dsh-wf-group",
+          "data-section": "session-reviews",
+          "aria-labelledby": "dsh-wf-session-reviews-heading",
+          children: [
+            /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("h4", { id: "dsh-wf-session-reviews-heading", className: "dsh-wf-group-title", children: "Session execution reviews" }),
+            sessions.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("p", { className: "dsh-wf-muted", children: "No session execution review state is recorded." }) : /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("table", { className: "dsh-wf-table", "aria-label": "Session execution review status", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("tr", { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Session" }),
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Role" }),
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "State" }),
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Review state" }),
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Active time" }),
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Next due" }),
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Red flags" })
+              ] }) }),
+              /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("tbody", { children: sessions.map((session) => {
+                const activeFlags = session.redFlags.items.filter((flag) => flag.active);
+                return /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("tr", { "data-session": session.sessionId, children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: session.sessionId }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: session.role }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: session.status }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: `${session.reviewState}${session.due ? ` (${t("execution.overdue")})` : ""}` }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: durationText(session.activeMs) }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: session.nextDueAt === null ? "not scheduled" : formatTime(session.nextDueAt ?? void 0, t) }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: activeFlags.length === 0 ? t("execution.none") : activeFlags.map((flag) => `${flag.severity}: ${flag.subject}`).join("; ") })
+                ] }, session.sessionId);
+              }) })
+            ] }),
+            flags.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("p", { className: "dsh-wf-muted", children: "No red flag is recorded." }) : /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(import_jsx_runtime14.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("h5", { className: "dsh-wf-group-title", children: "Red flags" }),
+              /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("table", { className: "dsh-wf-table", "aria-label": "Session execution red flags", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("tr", { children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Session" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Severity" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Flag" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Subject" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Summary" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Evidence" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "State" })
+                ] }) }),
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("tbody", { children: flags.map(({ flag, sessionId }) => /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("tr", { "data-red-flag": flag.id, children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: sessionId }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: flag.severity }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: flag.kind }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: flag.subject }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: flag.summary }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: flag.evidence.length === 0 ? t("execution.none") : flag.evidence.join(", ") }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: flag.active ? "active" : "resolved" })
+                ] }, flag.id)) })
+              ] })
+            ] }),
+            reviewItems.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(import_jsx_runtime14.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("h5", { className: "dsh-wf-group-title", children: "Review coverage" }),
+              /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("table", { className: "dsh-wf-table", "aria-label": "Session execution review coverage", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("tr", { children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Review" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Status" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Captured" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Covered obligations" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Uncovered obligations" })
+                ] }) }),
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("tbody", { children: reviewItems.map((review) => /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("tr", { "data-review": review.reviewId, children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: review.reviewId }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: review.status }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: formatTime(review.capturedAt, t) }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: review.coveredObligations.length === 0 ? t("execution.none") : review.coveredObligations.join(", ") }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: review.uncoveredObligations.length === 0 ? t("execution.none") : review.uncoveredObligations.join(", ") })
+                ] }, review.reviewId)) })
+              ] })
+            ] }),
+            obligations.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(import_jsx_runtime14.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("h5", { className: "dsh-wf-group-title", children: "Session obligations" }),
+              /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("table", { className: "dsh-wf-table", "aria-label": "Session execution review obligations", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("tr", { children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Session" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Obligation" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "State" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Description" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Next action" })
+                ] }) }),
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("tbody", { children: obligations.map(({ sessionId, obligation }) => /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("tr", { children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: sessionId }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: obligation.id }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: obligation.status }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: obligation.description }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: obligation.nextAction ?? obligation.owner ?? t("execution.none") })
+                ] }, `${sessionId}:${obligation.id}`)) })
+              ] })
+            ] }),
+            findings.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(import_jsx_runtime14.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("h5", { className: "dsh-wf-group-title", children: "Findings" }),
+              /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("table", { className: "dsh-wf-table", "aria-label": "Session execution review findings", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("tr", { children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Review" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Severity" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Finding" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Description" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Evidence" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Suggested action" })
+                ] }) }),
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("tbody", { children: findings.map(({ reviewId, finding }) => /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("tr", { "data-finding": finding.id, children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: reviewId }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: finding.severity }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: finding.title }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: finding.description }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: finding.evidence.length === 0 ? t("execution.none") : finding.evidence.join(", ") }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: finding.suggestedAction ?? t("execution.none") })
+                ] }, `${reviewId}:${finding.id}`)) })
+              ] })
+            ] }),
+            actions.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(import_jsx_runtime14.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("h5", { className: "dsh-wf-group-title", children: "Actions" }),
+              /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("table", { className: "dsh-wf-table", "aria-label": "Session execution review actions", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("tr", { children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Review" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Action" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Kind" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Delivery" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "State" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Description" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Expected effect" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Owner" })
+                ] }) }),
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("tbody", { children: actions.map(({ reviewId, action }) => /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("tr", { "data-action": action.id, children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: reviewId }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: action.id }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: action.kind }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: action.delivery }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: action.status }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: action.description }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: action.expectedEffect ?? action.blockedReason ?? t("execution.none") }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: action.owner })
+                ] }, `${reviewId}:${action.id}`)) })
+              ] })
+            ] }),
+            outcomes.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(import_jsx_runtime14.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("h5", { className: "dsh-wf-group-title", children: "Remedy outcomes" }),
+              /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("table", { className: "dsh-wf-table", "aria-label": "Session execution review remedy outcomes", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("tr", { children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Review" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Bottleneck" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Outcome" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Observed" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Evidence" })
+                ] }) }),
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("tbody", { children: outcomes.map(({ reviewId, outcome }) => /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("tr", { children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: reviewId }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: outcome.bottleneckId }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: outcome.outcome }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: formatTime(outcome.observedAt, t) }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: outcome.evidence })
+                ] }, `${reviewId}:${outcome.bottleneckId}:${String(outcome.observedAt)}`)) })
+              ] })
+            ] }),
+            reviewItems.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(import_jsx_runtime14.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("h5", { className: "dsh-wf-group-title", children: "Review usage" }),
+              /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("table", { className: "dsh-wf-table", "aria-label": "Session execution review usage", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("tr", { children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Review" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: t("execution.usage.timer") }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: t("execution.usage.event") }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Retries" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("th", { scope: "col", children: "Usage" })
+                ] }) }),
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("tbody", { children: reviewItems.map((review) => /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("tr", { "data-review-usage": review.reviewId, children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: review.reviewId }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: valueText(review.usage.timer.runs, t) }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: valueText(review.usage.events.runs, t) }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: valueText(review.usage.retries, t) }),
+                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("td", { children: `${t("execution.usage.timer")}: ${reviewUsageBucketText(review.usage.timer, t)} \xB7 ${t("execution.usage.event")}: ${reviewUsageBucketText(review.usage.events, t)}${review.usage.unknownUsage ? ` \xB7 ${t("execution.usage.unknown")}` : ""}` })
+                ] }, review.reviewId)) })
+              ] })
+            ] })
+          ]
+        }
+      );
+    }
     function ExecutionPanel(props) {
       const { execution, t } = props;
       if (execution === void 0) return null;
@@ -16436,6 +16658,7 @@ window.__ModuleLoader__.load({
               },
               `${view.executionId}:${String(index2)}`
             )),
+            execution.sessionReviews === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(SessionReviewsSection, { reviews: execution.sessionReviews, t }),
             workspaceHasItems && workspace !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("div", { className: "dsh-wf-group", "data-section": "execution-workspace", children: [
               /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("h4", { className: "dsh-wf-group-title", children: t("execution.workspaceObservations") }),
               /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
@@ -17153,9 +17376,10 @@ window.__ModuleLoader__.load({
     function phaseBoundary(phase, t) {
       const known = t(`phases.boundary.${phase}`);
       if (known !== `phases.boundary.${phase}`) return known;
-      const listener = /^listener:(.+):(before|after)$/u.exec(phase);
+      const listener = /^listener:([^:]+)(?::([^:]+))?:(before|after)$/u.exec(phase);
       if (listener === null) return t("phases.boundary.unknown");
-      return `${t(`phases.boundary.${listener[2]}`)} (${listener[1]})`;
+      const listenerId = listener[2];
+      return `${t(`phases.boundary.${listener[3]}`)} (${listener[1]}${listenerId === void 0 ? "" : ` \xB7 ${listenerId}`})`;
     }
     function phaseDuration(span) {
       return span.end === void 0 ? void 0 : Math.max(0, span.end - span.start);
@@ -17172,8 +17396,14 @@ window.__ModuleLoader__.load({
       "intent",
       "fingerprint",
       "recorder",
-      "listener:agent/pre-step:before",
-      "listener:agent/pre-step:after"
+      "listener:agent/pre-step:workflows:before",
+      "listener:agent/pre-step:workflows:after",
+      "turn-start-to-first-step",
+      "tool-permission",
+      "tools-resolve",
+      "prompt-assembly",
+      "after-recorder",
+      "request-to-first-chunk"
     ];
     function StepPreparation(props) {
       const { steps, t } = props;
@@ -17189,7 +17419,7 @@ window.__ModuleLoader__.load({
               /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("div", { className: "dsh-wf-event-head", children: [
                 /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-subject", children: `${t("phases.turn")} ${step.turn === void 0 ? "\u2014" : String(step.turn)} \xB7 ${t("phases.step")} ${step.step === void 0 ? "\u2014" : String(step.step)}` }),
                 /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "dsh-wf-time", children: formatTime(step.at, t) }),
-                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: step.interrupted ? "warning" : "quiet", children: step.interrupted ? t("phases.interrupted") : t("phases.measured") })
+                /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: step.interrupted ? "warning" : "quiet", children: step.interrupted ? t("phases.interrupted") : step.phases.some((span) => phaseDuration(span) !== void 0) ? t("phases.measured") : t("phases.notMeasured") })
               ] }),
               step.phases.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("p", { className: "dsh-wf-muted", "data-state": "unmeasured", children: t("phases.legacy") }) : null,
               (() => {

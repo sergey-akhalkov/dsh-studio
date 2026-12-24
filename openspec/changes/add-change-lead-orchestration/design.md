@@ -163,6 +163,12 @@ archive and merge readiness). Independent implementation and review work is admi
 contract and implementation inputs regardless of whether the execution's final target is
 `implement`, `archive` or `integrate`.
 
+Portfolio completion uses the authorized completion boundary of each execution: `implement`
+finishes after implementation and required verification without archive or merge, `archive`
+requires the archived candidate without merge, and only `integrate` requires the merged target.
+An execution never gains archive or merge authority merely because another execution in the
+portfolio has a wider goal.
+
 Automatic reconciliation runs before any stored evidence is used, on every path: the periodic timer,
 event-driven dependency release and explicit reconciliation. The shared entry point reconciles
 persisted assignments against current parent revisions and pending obligations before the scheduler
@@ -213,6 +219,11 @@ whole-spec and integration reviews stay in the canonical change workspace. Block
 task-review and whole-spec spec-review both route to the responsible lead; the existing non-blocking
 P1 policy is unchanged.
 
+A live review in a handed-off worker worktree can be interrupted by the same Host build as a
+canonical review. Pre-build exclusion therefore includes every active review this Host can affect,
+including task-review runs in handed-off worktrees of other changes, not only the target workspace
+and its own participating canonical worktrees.
+
 Exit and integration readiness read the saved lane handoffs and the exact ticked and verified
 revisions, not the current branch head. Every dispatched lane without a delivered head, every
 released handoff and every delivered revision not included in the assembled candidate blocks
@@ -259,6 +270,12 @@ to `verifying` before any gate process starts. A concurrent request for the same
 in-progress verification and returns without launching a second gate; only the completed run stores
 the passed or failed result and increments the request count.
 
+If a Host stops after persisting `verifying` but before a gate process is launched, recovery uses
+the existing operation reconciliation to establish whether a prior launch exists. A confirmed
+absence of prior launch permits a replacement verification without dropping coverage; confirmed
+results are recognized as completed, while an uncertain outcome keeps the batch reserved and
+blocks duplicate launches until reconciled.
+
 Administrative preservation is confirmed from Git history rather than declared by the caller. The
 integration queue compares the verified batch candidate with the current archived candidate using
 the existing archive-transition verifier and allowed administrative path classes, and recomputes
@@ -298,8 +315,10 @@ the accountable lead rather than only reported; unrelated candidates stay eligib
 Every root queue operation authenticates the caller's session against the active owning root
 execution and assignment ownership; a foreign or subordinate session is refused without
 authorizing, merging or mutating another portfolio's batches. Combined verification gathers live
-review facts from every participating canonical lead worktree and the target workspace before it
-starts a gate, so a build cannot interrupt a review recorded outside the caller's checkout.
+review facts from every active review the Host can interrupt, including every participating
+canonical lead worktree, handed-off worker worktrees of other changes, and the target workspace
+before it starts a gate, so a build cannot interrupt a review recorded outside the caller's
+checkout.
 
 Use the existing service immediately before every managed merge.
 
@@ -356,6 +375,21 @@ merge authorization checks; local readiness claims never replace them.
 
 **Alternative considered.** Reconstructing the portfolio from chat summaries after every interruption
 loses authoritative ownership and risks duplicate execution.
+
+## Risk posture
+
+The deployment model is one operator machine with one DSH Host (or a shared registry across
+Host processes) owning lead assignments, checks, Git worktrees and optional managed merges. Git
+history and authenticated registry state are trusted; model messages, worker reports and copied
+local records are untrusted claims. A gate process or external tool can receive the workspace
+path and declared inputs but no credentials beyond its configured provider identity.
+
+Exceeding this posture includes losing or overwriting unconfirmed handoffs, obligations or
+foreign Git state, exposing secrets or another portfolio's records, and granting write, archive
+or merge authority beyond an execution's authorized boundary. Any such loss or exposure inside the
+declared posture is a blocking defect; outside it, report a P1 with evidence and mitigation without
+expanding the review surface. The admissible P1 budget is zero unresolved P1 defects that can cause
+data loss or privilege escalation, with other P1 observations deferred to the archived issues list.
 
 ## Risks / Trade-offs
 

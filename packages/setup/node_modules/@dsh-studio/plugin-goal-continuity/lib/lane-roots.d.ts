@@ -18,6 +18,10 @@ export interface LaneRootReservation {
     readonly session: string;
     readonly change?: string;
     readonly lane?: string;
+    /** The actual call id admitted on a retry that reused an earlier reservation. */
+    readonly launchCallId?: string;
+    /** A newer confirmed launch owns the lane; this superseded worker cannot deliver it. */
+    readonly superseded?: boolean;
     readonly status: 'pending' | 'live';
     readonly child?: string;
     readonly at: number;
@@ -52,6 +56,12 @@ export declare function reserveLaneRoot(workspace: string, input: {
 }): Promise<LaneRootReservationResult>;
 /** Bind the reserved root to the live child handle once the start is observed. */
 export declare function markLaneRootLive(workspace: string, callId: string, child: string, session?: string, store?: string): Promise<void>;
+/**
+ * Release only a standalone goal-continuity reservation. Ownership is checked
+ * and the conditional removal runs in one storage transaction, so an unreadable
+ * store cannot prove standalone ownership and leaves the reservation in place.
+ */
+export declare function releaseStandaloneLaneRoot(workspace: string, callId: string, session?: string, store?: string): Promise<void>;
 /** Release one call's reservation on failure or exit. */
 export declare function releaseLaneRoot(workspace: string, callId: string, session?: string, store?: string): Promise<void>;
 /** Release the reservation a live child held when it exits. */
@@ -71,6 +81,8 @@ export declare function reserveLaneRootWhenFree(workspace: string, request: {
 export declare function laneRootStoreRoot(workspace: string): Promise<string>;
 /** The verified root a child holds in the durable store, if any. */
 /** The verified linked-worktree root a live child holds, if any. */ export declare function laneRootOfChild(workspace: string, child: string, session?: string): Promise<string | undefined>;
+/** All durable root reservations in this repository's shared store. */
+export declare function laneRootReservations(workspace: string): Promise<readonly LaneRootReservation[]>;
 export type WorktreeCheck = {
     readonly root: string;
 } | {

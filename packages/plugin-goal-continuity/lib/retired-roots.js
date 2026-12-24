@@ -99,12 +99,32 @@ export async function retiredRootOf(workspace, child, session) {
     }
 }
 /** Record that a child settled in a checkout; false means the record is missing. */
-export async function rememberRetiredRoot(workspace, child, root, session) {
+export async function rememberRetiredRoot(workspace, child, root, session, link = {}) {
+    let change = link.change;
+    let lane = link.lane;
+    if (change === undefined || lane === undefined) {
+        try {
+            const existing = JSON.parse(await readFile(entryPath(workspace, child, session), 'utf8'));
+            if (change === undefined && typeof existing.change === 'string')
+                change = existing.change;
+            if (lane === undefined && typeof existing.lane === 'string')
+                lane = existing.lane;
+        }
+        catch {
+            // A missing or unreadable record contributes no link.
+        }
+    }
     for (let attempt = 0; attempt < 3; attempt += 1) {
         try {
             const path = entryPath(workspace, child, session);
             await mkdir(join(workspace, DIR), { recursive: true });
-            await writeFile(path, `${JSON.stringify({ child, root, session })}\n`, 'utf8');
+            await writeFile(path, `${JSON.stringify({
+                child,
+                root,
+                session,
+                ...(change === undefined ? {} : { change }),
+                ...(lane === undefined ? {} : { lane }),
+            })}\n`, 'utf8');
             return true;
         }
         catch {

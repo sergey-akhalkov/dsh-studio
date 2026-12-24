@@ -1,10 +1,21 @@
 import { verifyAdoptionEvidence, verifySpecEligibility, verifyWholeSpecRecord } from './adoption.js';
+import { readWorkspaceFile } from './evidence.js';
 import { evaluateArchiveGate } from './gates.js';
+import { integrationConformanceStatus, integrationFreshReviewRemedy, } from './integration-conformance.js';
 import { taskReviewCoverage } from './parity.js';
+import { pendingRollbackBlocks } from './publication-journal.js';
 import { issueAdoptionReceipt, listReceipts } from './receipts.js';
 import { hasTamperedRuns, listAuthenticatedRunsReporting } from './runs.js';
+import { numberedTasks } from './tasks.js';
 /** The archive gate's decision with the evidence already read. */
 export async function decideArchiveAuthorization(workspace, change, deps) {
+    const pending = pendingRollbackBlocks(workspace, change);
+    if (!pending.ok) {
+        return {
+            kind: 'deny',
+            reason: `the archive of "${change}" is refused: ${pending.reason}; complete rollback recovery before archiving`,
+        };
+    }
     const specRecord = await verifyWholeSpecRecord(workspace, change);
     // A spec-less change is eligible only while its marker (or a delta spec)
     // exists; the marker removal after PASS names it in the refusal.
@@ -21,6 +32,27 @@ export async function decideArchiveAuthorization(workspace, change, deps) {
             };
         }
     }
+    // The required integration review once the plan is complete and non-empty:
+    // its PASS must carry an all-met conformance ledger for the current plan and
+    // worktree. This gate is independent of openspec/review-approval.json; the
+    // click archive below never reaches here.
+    let integrationReview;
+    try {
+        const plan = await readWorkspaceFile(workspace, `openspec/changes/${change}/tasks.md`);
+        const tasks = plan === undefined ? [] : numberedTasks(plan.text);
+        if (tasks.length > 0 && tasks.every((task) => task.checked)) {
+            const conformance = await integrationConformanceStatus({ workspace, change });
+            integrationReview = conformance.ok
+                ? { ok: true }
+                : {
+                    ok: false,
+                    text: `the task list is complete and ${conformance.detail}; ${integrationFreshReviewRemedy(change)}`,
+                };
+        }
+    }
+    catch {
+        // An unreadable plan keeps the existing gate behavior for incomplete plans.
+    }
     return evaluateArchiveGate({
         change,
         tamperedRuns: deps.auth === undefined ? false : await hasTamperedRuns(workspace, deps.auth),
@@ -36,6 +68,7 @@ export async function decideArchiveAuthorization(workspace, change, deps) {
                     ...(coverage.gaps.length === 0 ? {} : { text: coverage.gaps.join('; ') }),
                 },
             }),
+        ...(integrationReview === undefined ? {} : { integrationReview }),
     });
 }
 function bounded(error) {

@@ -12,6 +12,7 @@ interface FakePrompt {
 function fakeContext(
   defaultOnPending: boolean | undefined,
   assumptionPolicy?: 'operational' | 'reversible',
+  controller = false,
 ): {
   ctx: Context
   prompt: FakePrompt
@@ -30,13 +31,15 @@ function fakeContext(
       },
     },
     get: (name: string) =>
-      name === 'goalContinuityStatus' && defaultOnPending !== undefined
-        ? {
-            automation: true,
-            defaultOnPending,
-            ...(assumptionPolicy === undefined ? {} : { assumptionPolicy }),
-          }
-        : undefined,
+      name === 'goalController' && controller
+        ? { status: () => ({ state: 'absent', phase: 'absent' }) }
+        : name === 'goalContinuityStatus' && defaultOnPending !== undefined
+          ? {
+              automation: true,
+              defaultOnPending,
+              ...(assumptionPolicy === undefined ? {} : { assumptionPolicy }),
+            }
+          : undefined,
   } as unknown as Context
   return { ctx, prompt }
 }
@@ -60,36 +63,52 @@ function assemble(prompt: FakePrompt, value: string): string {
 }
 
 describe('effective defaultOnPending in the working contract', () => {
-  it('registers the variable instead of a literal section', () => {
-    const { ctx, prompt } = fakeContext(true)
+  it('registers the policy variable for compatibility and keeps the goal-controller policy', () => {
+    const { ctx, prompt } = fakeContext(false, undefined, true)
     apply(ctx)
     const section = prompt.sections[0] as PromptSection
-    expect(section.text).toContain(`{{${DEFAULT_ON_PENDING_VARIABLE}}}`)
     expect(section.interpolate).not.toBe(false)
     expect(prompt.variables.has(DEFAULT_ON_PENDING_VARIABLE)).toBe(true)
+    expect(prompt.variables.get(DEFAULT_ON_PENDING_VARIABLE)?.({})).toContain(
+      'controller: authorized reversible defaults proceed',
+    )
+    expect(section.text).toContain('Goal Controller sets `waiting-user`')
+    expect(section.text).toContain('goal_controller_propose_completion')
   })
 
-  it('renders the enabled policy with its assumption policy, or disabled', () => {
+  it('renders controller and standalone legacy policy configurations distinctly', () => {
+    const controller = fakeContext(false, undefined, true)
+    apply(controller.ctx)
+    const controllerPrompt = assemble(controller.prompt, 'controller').replace(/\s+/gu, ' ')
+    expect(controllerPrompt).toContain('controller: authorized reversible defaults proceed')
+    expect(controllerPrompt).toContain('no timeout or assumed answer')
+    expect(controllerPrompt).toContain('controller: forbidden')
+    expect(controllerPrompt).not.toContain('disabled: timeout')
+
     const operational = fakeContext(true, 'operational')
     apply(operational.ctx)
     const operationalPrompt = assemble(operational.prompt, 'enabled').replace(/\s+/gu, ' ')
-    expect(operationalPrompt).toContain('enabled (operational)')
+    expect(operationalPrompt).toContain('enabled/operational')
+    expect(operationalPrompt).toContain('Goal Controller sets `waiting-user`')
 
     const reversible = fakeContext(true, 'reversible')
     apply(reversible.ctx)
     const reversiblePrompt = assemble(reversible.prompt, 'enabled').replace(/\s+/gu, ' ')
-    expect(reversiblePrompt).toContain('enabled (reversible)')
+    expect(reversiblePrompt).toContain('enabled/reversible')
+    expect(reversiblePrompt).toContain('Goal Controller sets `waiting-user`')
 
     const disabled = fakeContext(false)
     apply(disabled.ctx)
     const disabledPrompt = assemble(disabled.prompt, 'disabled').replace(/\s+/gu, ' ')
-    expect(disabledPrompt).toContain('assumptionPolicy`: disabled')
-    expect(disabledPrompt).toContain('off `timeout: -1`')
+    expect(disabledPrompt).toContain('disabled: timeout: -1')
+    expect(disabledPrompt).toContain('withhold dependent work')
+    expect(disabledPrompt).toContain('Goal Controller sets `waiting-user`')
 
     const absent = fakeContext(undefined)
     apply(absent.ctx)
     const absentPrompt = assemble(absent.prompt, 'disabled').replace(/\s+/gu, ' ')
-    expect(absentPrompt).toContain('assumptionPolicy`: disabled')
+    expect(absentPrompt).toContain('disabled: timeout: -1')
+    expect(absentPrompt).toContain('Goal Controller sets `waiting-user`')
   })
 
   it('keeps the policy and adoption clauses inside the assembled prompt', () => {
@@ -97,21 +116,13 @@ describe('effective defaultOnPending in the working contract', () => {
     apply(reversible.ctx)
     const normalized = assemble(reversible.prompt, 'enabled (reversible)').replace(/\s+/gu, ' ')
     expect(normalized).toContain('Reversible defaults: `(Recommended)`')
-    expect(normalized).toContain('reversible, restore grants after use')
-    expect(normalized).toContain('Timed `pending`: host confirmation')
-    expect(normalized).toContain('reuse ask/outcome')
-    expect(normalized).toContain('late answer supersedes')
-    expect(normalized).toContain('never repeat pending/assumed decisions')
-    expect(normalized).toContain(
-      'Direct turn, no goal, failed write, multi-question ask: no confirmation',
-    )
-    expect(normalized).toContain('independent work continues, dependent waits')
-    expect(normalized).toContain('No reversible default (even enabled)')
+    expect(normalized).toContain('silence is not consent')
+    expect(normalized).toContain('why owner-only')
+    expect(normalized).toContain('resolution re-evaluates without resume')
     expect(normalized).toContain('`timeout: -1`, block')
     expect(normalized).toContain('`workspace` under either policy')
     expect(normalized).toContain('`granted` fixture only under `reversible`')
-    expect(normalized).toContain('restore grants after use')
-    expect(normalized).toContain('decisions never end a turn while independent work continues')
+    expect(normalized).toContain('Decisions never end a turn while independent work continues')
     expect(normalized).toContain('`continue` checkpoint adopts one')
     expect(normalized).toContain('`continue` checkpoint adopts one on eligible root turn')
     expect(normalized).toContain('substantial turn adopts only with configured tool-call minimum')
@@ -129,8 +140,8 @@ describe('effective defaultOnPending in the working contract', () => {
     expect(normalized).toContain('lifecycle/acceptance scenario')
     expect(normalized).toContain('Pick tests for agreed result')
     expect(normalized).toContain('Do not edit in plan mode')
-    expect(normalized).toContain('Named scoped grant: no new approval')
-    expect(normalized).toContain("execute reviewer's next action")
+    expect(normalized).toContain('legacy `.dsh/goal-continuity`')
+    expect(normalized).toContain('Completion and blockers are proposals')
     expect(normalized).toContain('with authorized route')
     expect(normalized).toContain('Verify tools, commands, inputs first')
     expect(normalized).toContain('tracked files/output')
@@ -156,11 +167,13 @@ describe('effective defaultOnPending in the working contract', () => {
     const assembled = assemble(prompt, 'enabled').replace(/\s+/gu, ' ')
     expect(prompt.sections).toHaveLength(1)
     expect(assembled).toContain(
-      'Laser focus: pick what capacity allows, finish same set, release if authorized',
+      'Laser focus: pick the minimal set using available capacity, finish same set, release if authorized',
     )
     expect(assembled).toContain(
-      'use all spare capacity on other ready authorized work until set needs it',
+      'use all spare capacity on other ready authorized work; return it at the first safe handoff, not while it is busy with an active review',
     )
+    expect(assembled).not.toContain('pick what capacity allows')
+    expect(assembled).not.toContain('until set needs it')
   })
 
   it('carries the no-heuristics and code-change worktree rules into the prompt', () => {
@@ -209,9 +222,9 @@ describe('effective defaultOnPending in the working contract', () => {
     const assembled = assemble(prompt, 'enabled (reversible)').replace(/\s+/gu, ' ')
     expect(prompt.sections).toHaveLength(1)
     expect(assembled).toContain(
-      'Managed: Host auto-intake, whole-scope reassessment (milestones, quiet deadline)',
+      'Managed: Host auto-intake, whole-scope reassessment (milestones, Session Execution Review per 30 active minutes)',
     )
-    expect(assembled).toContain('early/late standalone lanes, worker reuse, review requests')
+    expect(assembled).toContain('early/late lanes, worker reuse, review requests')
     expect(assembled).toContain('Host-confirmed assignments/verified waits')
     expect(assembled).toContain(
       'check coverage, split independent work, resolve gaps, decide semantics',
@@ -249,6 +262,22 @@ describe('effective defaultOnPending in the working contract', () => {
       expect(assembled).toContain(
         'manual name/description; managed authenticated assignment description/metadata, not DSH child name',
       )
+    }
+  })
+
+  it('keeps Team, sequential, and restricted work inside the always-on prompt budget', () => {
+    const modes = [
+      { name: 'Team', defaultOnPending: true, assumptionPolicy: 'reversible' as const },
+      { name: 'sequential', defaultOnPending: true, assumptionPolicy: 'operational' as const },
+      { name: 'restricted', defaultOnPending: false, assumptionPolicy: undefined },
+    ]
+    for (const mode of modes) {
+      const { ctx, prompt } = fakeContext(mode.defaultOnPending, mode.assumptionPolicy)
+      apply(ctx)
+      const assembled = assemble(prompt, mode.name)
+      expect(Buffer.byteLength(assembled, 'utf8'), mode.name).toBeLessThanOrEqual(6300)
+      expect(Buffer.byteLength(assembled, 'utf8') / 4, mode.name).toBeLessThanOrEqual(1575)
+      expect(assembled).toContain('Session Execution Review per 30 active minutes')
     }
   })
 })

@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Operating guide for coding agents in **dsh-studio**: a portable, installable DeepSeek Harness (DSH)
-setup. It is the source of truth for one setup bundle, the individual plugin bundles it contains, a
+setup. The source of truth for one setup bundle, the individual plugin bundles it contains, a
 static plugin-market index, and the one-command installer.
 
 This file is the fast path, not the manual: it is capped at 16,000 bytes and injected on every
@@ -84,19 +84,19 @@ change that touches a documented requirement updates its delta spec and design r
 change.
 
 When task review is owned, the unit is the lane: a `tasks.md` level-2 section with any checked task
-lacking a current `PASS` is one run over its checked tasks (a task outside a section is per-task),
-and every due lane starts at once. Only a current `PASS` ends a unit at the threshold; a spec review
-binds the plan, and `integration-review` is required for the agent archive. On a
-live worktree, restore snapshots or defer writes; a user stop wins over every gate
-and revokes its gate messages. Stop mid-task with a `workflows` `note`, not a tick; a code-changing
+lacking a current `PASS` runs over its checked tasks, and
+every due lane starts at once. Only a current `PASS` ends a unit; a spec review binds the plan, and
+`integration-review` is required to archive. On a live worktree, restore snapshots or
+defer writes; a user stop wins over every gate and revokes its messages. Stop mid-task with a
+`workflows` `note`, not a tick; a code-changing
 turn without the record is refused ([docs/workflows.md](docs/workflows.md)).
 
-**Review threshold.** Only a reproduced in-envelope P0 blocks, on every round and scope; P1
-observations never block a `PASS`. Each unit gets one initial review plus at most one repair and
-re-review: fix P0s in the shared repair order, defer P1s in local records without editing reviewed
-inputs, and send a surviving P0 back to design or park the change. Only a current `PASS` approves
-and engine eligibility stays uncapped. Move P1s to the
-archived change's `issues.md` only after archive and any dependent managed merge.
+**Review threshold.** A reproduced in-envelope P0 blocks every round and scope; a demonstrated
+mismatch with an approved requirement/scenario, proposal goal, or design decision is a blocking
+conformance gap, never a deferred P1; other P1s never block `PASS`. One initial review plus at most
+one repair/re-review: fix P0s/conformance gaps in repair order, defer non-blocking P1s, and send a
+surviving blocker to design/park. Only a current `PASS` approves; eligibility is uncapped.
+Deferred P1s move to the archived `issues.md` after archive.
 Rubric and repair order: [docs/workflows.md](docs/workflows.md#review-severity-rubric).
 
 **Review and gate ownership.** `workflows` owns every review and gate close; `goal-continuity` keeps
@@ -104,8 +104,9 @@ its row and checkpoint legacy source, and a legacy behavior moves to `own` only 
 parity report passes (`--check` in the release gate). Rollback is a version downgrade
 ([migration](docs/workflows.md#migration-and-rollback)).
 
-A checked task needs committed `openspec/changes/<change>/reviews/<taskId>.json` PASS; `archiveGate:
-true` also needs a current integration PASS covering conflicts. Each change has its
+A checked task needs committed `openspec/changes/<change>/reviews/<taskId>.json` PASS; agent archive
+needs a current integration PASS with an all-`met` conformance ledger for plan/worktree (no marker;
+click overrides). Each change has its
 branch/worktree: merge lanes, review tasks in lane worktrees, run `integration-review` once
 tasks, approvals, spec PASS, lanes and index settle. Reassign spare capacity until needed. Clean
 merge/base/archive keeps the PASS; a new conflict needs a fresh PASS.

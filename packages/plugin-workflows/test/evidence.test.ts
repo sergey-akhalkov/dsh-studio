@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { Evidence } from '../src/host/definitions.ts'
+import { type Evidence, loadShippedDefinitions } from '../src/host/definitions.ts'
 import {
   currentSpecDigest,
   describeEvidence,
@@ -18,10 +18,12 @@ import { taskReviewCoverage } from '../src/host/parity.ts'
 import {
   localReviewRecordPath,
   type ReviewRecord,
+  readSettledReviewRound,
   writeLocalReviewRecord,
   writePortableApproval,
 } from '../src/host/review.ts'
 import { reviewInputTree } from '../src/host/review-snapshot.ts'
+import { integrationReviewEvidence, reviewSummary } from '../src/host/review-status.ts'
 import { taskIdOf } from '../src/host/tasks.ts'
 
 const TEMP_DIRECTORIES: string[] = []
@@ -1326,8 +1328,10 @@ describe('reviewed revision evidence', () => {
         scope: 'whole',
         digest,
         scopeDigest: digest,
+        workspace: root,
         reviewedHead: reviewed,
         verdict: 'PASS',
+        conformance: [],
         findings: [
           {
             severity: 'P1',
@@ -1345,7 +1349,7 @@ describe('reviewed revision evidence', () => {
   }
 
   it('accepts unchanged coverage and an unrelated later commit', async () => {
-    const { root } = await fixture()
+    const { root, digest } = await fixture()
     expect(
       (
         await verifyEvidence(integrationEvidence, {
@@ -1367,6 +1371,87 @@ describe('reviewed revision evidence', () => {
         })
       ).ok,
     ).toBe(true)
+    const definitions = loadShippedDefinitions()
+    const integration = integrationReviewEvidence(definitions, {
+      installed: new Set(),
+      enabled: new Set(),
+    })
+    if (integration === undefined) throw new Error('the integration evidence is missing')
+    const summary = await reviewSummary(root, 'auth', undefined, {
+      integration,
+      runGit: defaultGit,
+    })
+    expect(summary?.integration).toMatchObject({ verdict: 'PASS', current: true })
+    const definition = definitions.find((entry) => entry.id === 'integration-review')
+    const step = definition?.steps.find((entry) => entry.executor === 'review')
+    if (definition === undefined || step === undefined) {
+      throw new Error('the integration definition is missing')
+    }
+    // The settled round suppresses a repeated start at the same scoped digest.
+    expect(
+      await readSettledReviewRound({
+        workspace: root,
+        definition,
+        step,
+        change: 'auth',
+        digests: [],
+        scopeDigests: [digest],
+      }),
+    ).toMatchObject({ verdict: 'PASS' })
+  })
+
+  it('refuses an integration PASS bound to a foreign, missing, or unresolvable workspace', async () => {
+    const { root, reviewed, digest } = await fixture()
+    const container = await tempWorkspace()
+    const other = join(container, 'other')
+    git(root, 'worktree', 'add', '--detach', other, reviewed)
+    const path = '.dsh/workflows/records/integration-review/auth/integration.json'
+    const record = JSON.parse(await readFile(join(root, ...path.split('/')), 'utf8')) as Record<
+      string,
+      unknown
+    >
+    const definitions = loadShippedDefinitions()
+    const integration = integrationReviewEvidence(definitions, {
+      installed: new Set(),
+      enabled: new Set(),
+    })
+    const definition = definitions.find((entry) => entry.id === 'integration-review')
+    const step = definition?.steps.find((entry) => entry.executor === 'review')
+    if (integration === undefined || definition === undefined || step === undefined) {
+      throw new Error('the integration definition is missing')
+    }
+    for (const workspace of [
+      other,
+      '',
+      'relative-workspace',
+      join(container, 'missing-workspace'),
+    ]) {
+      await writeArtifact(root, path, `${JSON.stringify({ ...record, workspace })}\n`)
+      expect(
+        (
+          await verifyEvidence(integrationEvidence, {
+            workspace: root,
+            values,
+            runGit: defaultGit,
+          })
+        ).ok,
+      ).toBe(false)
+      const summary = await reviewSummary(root, 'auth', undefined, {
+        integration,
+        runGit: defaultGit,
+      })
+      expect(summary?.integration).toMatchObject({ verdict: 'PASS', current: false })
+      expect(
+        await readSettledReviewRound({
+          workspace: root,
+          definition,
+          step,
+          change: 'auth',
+          digests: [],
+          scopeDigests: [digest],
+        }),
+      ).toBeUndefined()
+    }
   })
 
   it('refuses explicit recovery of an unbound PASS but reuses a confirmed PASS', async () => {
@@ -1388,6 +1473,73 @@ describe('reviewed revision evidence', () => {
       await verifyEvidence(integrationEvidence, { workspace: root, values, runGit: defaultGit }),
     ).toMatchObject({ ok: true })
     await writeArtifact(root, path, `${JSON.stringify({ ...record, reviewedHead: reviewed })}\n`)
+    expect(await verifyEvidence(integrationEvidence, explicit)).toMatchObject({ ok: true })
+  })
+
+  it('refuses explicit reuse of an integration PASS with a missing or incomplete ledger', async () => {
+    const root = await gitRepository()
+    await writeArtifact(
+      root,
+      'openspec/changes/auth/tasks.md',
+      '# Tasks\n\n- [x] 1.1 Add the engine\n',
+    )
+    await writeArtifact(
+      root,
+      'openspec/changes/auth/specs/workflows/spec.md',
+      '## ADDED Requirements\n\n### Requirement: Alpha\nText.\n\n#### Scenario: One\nText.\n',
+    )
+    await writeArtifact(root, 'src/app.ts', 'one\n')
+    const reviewed = await commit(root, 'reviewed')
+    const specDigest = await currentSpecDigest(root, 'auth')
+    if (specDigest === undefined) throw new Error('the spec digest is unavailable')
+    const tree = await reviewInputTree(
+      root,
+      { dir: join(root, 'openspec', 'changes', 'auth') },
+      defaultGit,
+      AbortSignal.timeout(10_000),
+    )
+    const digest = reviewDigest({ scope: 'whole', specDigest, tree })
+    const path = '.dsh/workflows/records/integration-review/auth/integration.json'
+    const base = {
+      rule: 'integration-review',
+      change: 'auth',
+      phase: 'integration',
+      scope: 'whole',
+      workspace: root,
+      digest,
+      reviewedHead: reviewed,
+      verdict: 'PASS',
+      findings: [],
+      target: { provider: 'spawn' },
+      time: '2026-01-01T00:00:00.000Z',
+    }
+    const explicit = {
+      workspace: root,
+      values: { ...values, explicitReview: true },
+      runGit: defaultGit,
+    }
+    await writeArtifact(root, path, `${JSON.stringify(base)}\n`)
+    expect(await verifyEvidence(integrationEvidence, explicit)).toMatchObject({ ok: false })
+    await writeArtifact(
+      root,
+      path,
+      `${JSON.stringify({
+        ...base,
+        conformance: [{ id: 'workflows::alpha', status: 'met', evidence: 'src/app.ts; test' }],
+      })}\n`,
+    )
+    expect(await verifyEvidence(integrationEvidence, explicit)).toMatchObject({ ok: false })
+    await writeArtifact(
+      root,
+      path,
+      `${JSON.stringify({
+        ...base,
+        conformance: [
+          { id: 'workflows::alpha', status: 'met', evidence: 'src/app.ts; test' },
+          { id: 'workflows::alpha::one', status: 'met', evidence: 'src/app.ts; test' },
+        ],
+      })}\n`,
+    )
     expect(await verifyEvidence(integrationEvidence, explicit)).toMatchObject({ ok: true })
   })
 

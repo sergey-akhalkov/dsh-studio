@@ -1,9 +1,10 @@
 import type { SessionCache } from './cache.js';
 import type { EpisodeOutcome } from './episodes.js';
-import type { ProjectUsageResult } from './evidence-types.js';
+import type { EvidenceDistribution, ProjectUsageResult } from './evidence-types.js';
 import type { UsageCoverage, Window } from './metrics.js';
 import { type SessionQueryService } from './reader.js';
 import { type ArgumentFieldMap } from './records.js';
+import type { Row } from './rows.js';
 export { activeIntervals, checkpointEvidence, outcomeOf } from './episodes.js';
 export * from './evidence-types.js';
 export { evaluateHypotheses, metricValue, parseHypotheses } from './hypotheses.js';
@@ -28,16 +29,8 @@ export interface EvidenceWindow {
 export declare function evidenceWindow(label: EvidenceWindowLabel, instant: number): EvidenceWindow;
 /** How many episode samples one response carries; aggregates stay whole-window. */
 export declare const EVIDENCE_EPISODE_LIMIT = 200;
-/**
- * A percentile set. An empty sample reports `n` only: a missing sample is
- * unknown, never a zero percentile.
- */
-export interface EvidenceDistribution {
-    readonly n: number;
-    readonly p50?: number;
-    readonly p90?: number;
-    readonly p95?: number;
-}
+/** Bounded scorecard comparisons carried per response. */
+export declare const EVIDENCE_COMPARISON_LIMIT = 20;
 /** The p50/p90/p95 of a value list, or unknown percentiles when it is empty. */
 export declare function evidenceDistribution(values: readonly number[]): EvidenceDistribution;
 /** One episode's work clipped to the observation window. */
@@ -144,6 +137,8 @@ export interface ProjectUsageOptions extends Omit<ProjectEvidenceOptions, 'exclu
     readonly include?: readonly string[];
     readonly exclude?: readonly string[];
     readonly kind?: 'workload' | 'research';
+    readonly rows?: readonly Row[];
+    readonly minEpisodes?: number;
 }
 /**
  * Collect presence-aware usage, route, attempt, episode, and coverage evidence

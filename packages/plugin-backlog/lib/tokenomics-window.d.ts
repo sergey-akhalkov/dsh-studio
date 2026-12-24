@@ -1,6 +1,6 @@
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import type { BacklogConfig } from './config.js';
-import { type TokenomicsFrozenIntent, type TokenomicsWindowRecord, type TokenomicsWindowResult, type WindowOutcome } from './tokenomics-contract.js';
+import { type TokenomicsFollowUpRecord, type TokenomicsFrozenIntent, type TokenomicsWindowRecord, type TokenomicsWindowResult, type WindowOutcome } from './tokenomics-contract.js';
 /** Default lease covering the 30-minute bounded investigation. */
 export declare const DEFAULT_TOKENOMICS_WINDOW_LEASE_MS: number;
 export declare function tokenomicsWindowDirectory(root: string): string;
@@ -56,6 +56,7 @@ type Request = {
     readonly outcome: WindowOutcome;
     readonly report?: string;
     readonly reason?: string;
+    readonly followUps?: readonly TokenomicsFollowUpRecord[];
 } | {
     readonly action: 'recover';
 } | {

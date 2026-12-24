@@ -1,6 +1,7 @@
 import { renameSync } from 'node:fs';
 import { rename } from 'node:fs/promises';
 import type { HostAuth } from './host-auth.js';
+import type { PolicyRefusalEvidence } from './review-policy.js';
 /**
  * Durable workflow obligation runs. A run is one JSON file under
  * `.dsh/workflows/runs/`; every transition replaces the file atomically so a
@@ -117,6 +118,8 @@ export interface RunStep {
     readonly phases?: ReviewPhases;
     /** The producer-owned failure class of a blocked or failed step. */
     readonly failureClass?: string;
+    /** Confirmed CYBER_POLICY refusal kept on a failed exceptional round. */
+    readonly policyRefusal?: PolicyRefusalEvidence;
     /** The structured review settlement this step was last written from. */
     readonly settlement?: StepSettlement;
     /** The per-run frozen review evidence, preserved when a later review replaces the record. */
@@ -306,7 +309,10 @@ export declare function verifiedSnapshotPath(workspace: string): string;
  * another workspace, another revision, another signing authority, or a record
  * that does not verify as this key's own.
  */
-export declare function readVerifiedSnapshot(workspace: string, auth: HostAuth, revision: string): Promise<{
+export declare function readVerifiedSnapshot(workspace: string, auth: HostAuth, revision: string, options?: {
+    readonly stopped?: () => boolean;
+    readonly signal?: AbortSignal;
+}): Promise<{
     readonly runs: readonly WorkflowRun[];
     readonly complete: boolean;
 } | undefined>;
@@ -319,6 +325,8 @@ export interface ListReportingOptions {
     readonly onFullVerification?: () => void | Promise<void>;
     /** Cancellation of the owning turn while the history is read. */
     readonly stopped?: () => boolean;
+    /** Abort signal for an in-flight snapshot read. */
+    readonly signal?: AbortSignal;
 }
 /**
  * Every run that authenticates against the host key. The returned revision is
@@ -341,6 +349,7 @@ export declare function settleStep(run: WorkflowRun, stepId: string, state: Step
     readonly failureClass?: string;
     readonly attempts?: number;
     readonly settlement?: StepSettlement;
+    readonly policyRefusal?: PolicyRefusalEvidence;
 }): WorkflowRun;
 /** Move a run to a terminal or blocked status and stamp it. Pure. */
 export declare function setRunStatus(run: WorkflowRun, status: RunStatus, now?: number, reason?: string): WorkflowRun;

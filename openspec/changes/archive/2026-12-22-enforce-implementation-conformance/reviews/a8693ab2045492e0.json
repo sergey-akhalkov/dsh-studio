@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "enforce-implementation-conformance",
+  "scope": "task",
+  "taskId": "a8693ab2045492e0",
+  "digest": "b3a535d8fc10118ec7f22ed3646defaa8a6a15552a07c7b3fa2bcc726de07bf2",
+  "worktreeDigest": "f50d597334e222fdace1d2813927627a5c841c3adfd0c9bea431736cd161ac15",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.3-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-21T07:26:37.144Z"
+}

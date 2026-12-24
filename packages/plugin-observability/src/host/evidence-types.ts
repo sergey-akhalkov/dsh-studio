@@ -4,6 +4,9 @@
  * responses, credentials, or commercial terms.
  */
 
+import type { Row } from './rows.js'
+import type { DetailedScorecard } from './scorecards.js'
+
 /** A value preserved as absent, invalid, or explicitly measured. */
 export type Observed<T> =
   | { readonly status: 'absent' }
@@ -117,12 +120,20 @@ export interface RecordedUsageTotals {
   readonly completeMessages: number
 }
 
+/** One assistant message's recorded usage at its own event time. */
+export interface RouteConsumption {
+  readonly time: number
+  readonly usage: RecordedUsage
+}
+
 export interface RouteUsage {
   readonly provider?: string
   readonly model?: string
   readonly resolved: boolean
   readonly usage: RecordedUsageTotals
   readonly attempts: number
+  /** Per-message consumption, so tariffs resolve at each message's own time. */
+  readonly consumption?: readonly RouteConsumption[]
 }
 
 export interface AttemptUsageSummary {
@@ -174,6 +185,42 @@ export interface UnlinkedChildEvidence {
   readonly attempts: readonly AttemptUsageObservation[]
 }
 
+/** A bounded percentile set; an empty sample reports only `n`. */
+export interface EvidenceDistribution {
+  readonly n: number
+  readonly p50?: number
+  readonly p90?: number
+  readonly p95?: number
+}
+
+/** Full-cohort outcome aggregates computed before the episode detail cap. */
+export interface EvidenceOutcomeSummary {
+  readonly completed: number
+  readonly verified: number
+  readonly verifiedResult: number
+  readonly unverifiedCompleted: number
+  readonly failed: number
+  readonly cut: number
+  readonly blocked: number
+  readonly other: number
+  readonly open: number
+  readonly total: number
+  /** Episodes contributing in-window work but starting outside the window. */
+  readonly outsideWindow: number
+  readonly activeMinutes: EvidenceDistribution
+  readonly durationMinutes: EvidenceDistribution
+  readonly tokensPerEpisode: EvidenceDistribution
+}
+
+/** Attributed in-window consumption of episodes whose start lies in the window. */
+export interface EvidenceCohortUsage {
+  readonly usage: RecordedUsageTotals
+  readonly routes: readonly RouteUsage[]
+  readonly attempts: AttemptUsageSummary
+  /** Complete component usage over start-time eligible assistant messages. */
+  readonly componentCoverage: number
+}
+
 /** The aggregate project-scoped usage evidence consumed by internal tools. */
 export interface ProjectUsageEvidence {
   readonly root: string
@@ -193,6 +240,13 @@ export interface ProjectUsageEvidence {
     readonly attempts: AttemptUsageSummary
   }
   readonly routes: readonly RouteUsage[]
+  /** Bounded matched scorecard comparisons computed over the full window cohort. */
+  readonly comparisons?: readonly DetailedScorecard[]
+  readonly omittedComparisons?: number
+  /** Full-cohort outcome aggregates independent of the bounded episode detail list. */
+  readonly outcomes?: EvidenceOutcomeSummary
+  /** Start-time eligible cohort consumption, separated from event-time window totals. */
+  readonly cohort?: EvidenceCohortUsage
   readonly attempts: readonly AttemptUsageObservation[]
   readonly unlinked: readonly UnlinkedChildEvidence[]
   readonly outsideEpisodes: readonly {
@@ -208,6 +262,9 @@ export interface ProjectUsageQuery extends ProjectPopulation {
   readonly idleGapMinutes?: number
   readonly cache?: unknown
   readonly concurrency?: number
+  /** Optional configured signal rows; the Host service supplies its own config. */
+  readonly rows?: readonly Row[]
+  readonly minEpisodes?: number
 }
 
 export type ProjectUsageResult =

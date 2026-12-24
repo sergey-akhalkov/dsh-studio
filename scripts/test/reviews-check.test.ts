@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
+import { ReviewScheduler } from '../../packages/plugin-workflows/src/host/review-scheduler.ts'
 import { taskIdOf } from '../../packages/plugin-workflows/src/shared/approval.ts'
 import { auditActive, auditAll, auditPush, auditStaged, readMarker } from '../reviews-check.ts'
 
@@ -439,7 +440,7 @@ describe('reviews:check --staged', () => {
     git(root, ['add', '-A'])
     const result = await auditStaged(root)
     expect(result.ok).toBe(true)
-    expect(result.lines.join('\n')).toContain('no archived change is staged')
+    expect(result.lines.join('\n')).toContain('no archived change or portable approval is staged')
   })
 
   it('audits a staged rename into the archive directory', async () => {
@@ -523,6 +524,322 @@ describe('reviews:check --staged', () => {
     })
     expect(run.status, run.stderr).toBe(1)
     expect(run.stdout).toContain('refusing the commit')
+  })
+})
+
+describe('pending exceptional publication audit guards', () => {
+  const approvalPath = (change: string, taskText: string): string =>
+    `openspec/changes/${change}/reviews/${taskIdOf(taskText)}.json`
+
+  async function writeJournal(root: string, change: string, path: string): Promise<string> {
+    const directory = join(root, '.dsh', 'workflows')
+    await mkdir(directory, { recursive: true })
+    const journal = join(directory, 'pending-publications.json')
+    await writeFile(
+      journal,
+      JSON.stringify({
+        v: 1,
+        publications: [{ change, runId: 'run-1', paths: [{ path, prior: '{"prior":true}' }] }],
+      }),
+      'utf8',
+    )
+    return journal
+  }
+
+  it('withholds an active approval covered by pending rollback and fails closed on a malformed journal', async () => {
+    const root = await initRepo()
+    await writeMarker(root)
+    const changeDir = join(root, 'openspec', 'changes', 'change-a')
+    await mkdir(changeDir, { recursive: true })
+    await writeFile(join(changeDir, 'tasks.md'), '# Tasks\n\n- [x] 1.1 Fresh one\n', 'utf8')
+    await writePass(changeDir, 'change-a', 'Fresh one')
+    const ready = await auditActive(root, 'change-a')
+    expect(ready.ok, ready.lines.join('\n')).toBe(true)
+    const journal = await writeJournal(root, 'change-a', approvalPath('change-a', 'Fresh one'))
+    const withheld = await auditActive(root, 'change-a')
+    expect(withheld.ok).toBe(false)
+    expect(withheld.lines.join('\n')).toContain('portable approval(s) withheld')
+    await writeFile(journal, '{not json', 'utf8')
+    const malformed = await auditActive(root, 'change-a')
+    expect(malformed.ok).toBe(false)
+    expect(malformed.lines.join('\n')).toContain('pending publication journal')
+    await rm(journal)
+    expect((await auditActive(root, 'change-a')).ok).toBe(true)
+  })
+
+  it('refuses a staged approval covered by pending rollback and accepts matching active approvals', async () => {
+    const root = await initRepo()
+    await writeMarker(root)
+    const changeDir = join(root, 'openspec', 'changes', 'change-a')
+    await mkdir(changeDir, { recursive: true })
+    await writeFile(join(changeDir, 'tasks.md'), '# Tasks\n\n- [x] 1.1 Fresh one\n', 'utf8')
+    await writePass(changeDir, 'change-a', 'Fresh one')
+    git(root, ['add', '-A'])
+    const matching = await auditStaged(root)
+    expect(matching.ok, matching.lines.join('\n')).toBe(true)
+    await writeJournal(root, 'change-a', approvalPath('change-a', 'Fresh one'))
+    const pending = await auditStaged(root)
+    expect(pending.ok).toBe(false)
+    expect(pending.lines.join('\n')).toContain('exceptional publication rollback is pending')
+  })
+
+  it('refuses a stale staged approval blob after rollback changes the on-disk approval', async () => {
+    const root = await initRepo()
+    await writeMarker(root)
+    const changeDir = join(root, 'openspec', 'changes', 'change-a')
+    await mkdir(changeDir, { recursive: true })
+    await writeFile(join(changeDir, 'tasks.md'), '# Tasks\n\n- [x] 1.1 Fresh one\n', 'utf8')
+    await writePass(changeDir, 'change-a', 'Fresh one')
+    git(root, ['add', '-A'])
+    const approval = join(changeDir, 'reviews', `${taskIdOf('Fresh one')}.json`)
+    const restored = JSON.stringify({
+      ...(JSON.parse(await readFile(approval, 'utf8')) as Record<string, unknown>),
+      time: '2026-10-29T08:55:43.317Z',
+    })
+    await rm(approval)
+    const stale = await auditStaged(root)
+    expect(stale.ok).toBe(false)
+    expect(stale.lines.join('\n')).toContain(
+      'does not match the currently accepted on-disk approval',
+    )
+    // Restoring different bytes still refuses the stale index without modifying it.
+    await mkdir(join(changeDir, 'reviews'), { recursive: true })
+    await writeFile(approval, `${restored}\n`, 'utf8')
+    expect((await auditStaged(root)).ok).toBe(false)
+  })
+
+  it('maps a staged archived approval to its change and refuses it while rollback is pending', async () => {
+    const root = await initRepo()
+    await writeMarker(root)
+    const changeDir = await writeArchive(root, '2026-10-10-change-a', [{ text: 'Fresh one' }])
+    await writePass(changeDir, 'change-a', 'Fresh one')
+    await writeJournal(root, 'change-a', approvalPath('change-a', 'Fresh one'))
+    git(root, ['add', '-A'])
+    const result = await auditStaged(root)
+    expect(result.ok).toBe(false)
+    expect(result.lines.join('\n')).toContain(
+      'openspec/changes/archive/2026-10-10-change-a/reviews',
+    )
+    expect(result.lines.join('\n')).toContain('exceptional publication rollback is pending')
+  })
+  it('recovers a manually archived unfinished approval so retrying the same index is refused', async () => {
+    const root = await initRepo()
+    await writeMarker(root)
+    const activeDir = join(root, 'openspec/changes/auth')
+    await mkdir(activeDir, { recursive: true })
+    const taskId = taskIdOf('Fresh one')
+    await writeFile(join(activeDir, 'tasks.md'), '# Tasks\n\n- [x] 1.1 Fresh one\n', 'utf8')
+    await commit(root, 'plan the change')
+    const time = '2026-12-19T00:00:00.000Z'
+    await mkdir(join(activeDir, 'reviews'), { recursive: true })
+    await writeFile(
+      join(activeDir, 'reviews', `${taskId}.json`),
+      JSON.stringify({
+        rule: 'task-review',
+        change: 'auth',
+        scope: 'task',
+        taskId,
+        digest: DIGEST_A,
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'codex-subagent' },
+        time,
+      }),
+      'utf8',
+    )
+    const priorRecord = join(
+      root,
+      '.dsh/workflows/records/task-review/auth/tasks',
+      `${taskId}.json`,
+    )
+    await mkdir(join(priorRecord, '..'), { recursive: true })
+    await writeFile(
+      priorRecord,
+      JSON.stringify({
+        definition: 'task-review',
+        rule: 'task-review',
+        change: 'auth',
+        phase: 'task',
+        scope: 'task',
+        taskId,
+        digest: DIGEST_A,
+        verdict: 'FINDINGS',
+        findings: [{ severity: 'P0', title: 'Open', evidence: 'x', fix: 'y' }],
+        target: { provider: 'codex-subagent' },
+        time: '2026-12-18T00:00:00.000Z',
+      }),
+      'utf8',
+    )
+    const journal = join(root, '.dsh/workflows/pending-publications.json')
+    await mkdir(join(journal, '..'), { recursive: true })
+    await writeFile(
+      journal,
+      JSON.stringify({
+        v: 1,
+        publications: [
+          {
+            change: 'auth',
+            runId: 'run-new',
+            recordPath: `.dsh/workflows/records/task-review/auth/tasks/${taskId}.json`,
+            approvalTime: time,
+            paths: [{ path: `openspec/changes/auth/reviews/${taskId}.json` }],
+          },
+        ],
+      }),
+      'utf8',
+    )
+    const archiveDir = join(root, 'openspec/changes/archive/2026-12-19-auth')
+    await mkdir(join(root, 'openspec/changes/archive'), { recursive: true })
+    await rename(activeDir, archiveDir)
+    git(root, ['add', '-A'])
+    const before = git(root, ['diff', '--cached', '--name-status'])
+    expect(before).toContain('2026-12-19-auth')
+    const first = await auditStaged(root)
+    expect(first.ok).toBe(false)
+    expect(first.lines.join('\n')).toContain('exceptional publication rollback is pending')
+    const scheduler = new ReviewScheduler(
+      {
+        enabled: true,
+        concurrency: 1,
+        maxQueued: 2,
+        maxAttempts: 1,
+        baseDelayMs: 0,
+        maxDelayMs: 0,
+        waitTimeoutMs: 10_000,
+      },
+      { persistRun: async (_workspace, run) => run, discardSnapshot: async () => undefined },
+    )
+    const archivedApproval = join(archiveDir, 'reviews', `${taskId}.json`)
+    const archivedRelative = `openspec/changes/archive/2026-12-19-auth/reviews/${taskId}.json`
+    const foreign = await mkdtemp(join(tmpdir(), 'dsh-reviews-foreign-'))
+    cleanups.push(async () => {
+      await rm(foreign, { recursive: true, force: true })
+    })
+    try {
+      // Rollback restores/removes disk bytes but stays unfinished while the
+      // interrupted approval remains staged in the Git index.
+      expect(await scheduler.settlePendingRollbacks(root)).toBe(false)
+      expect(existsSync(journal)).toBe(true)
+      expect(existsSync(archivedApproval)).toBe(false)
+      expect(git(root, ['diff', '--cached', '--name-status'])).toBe(before)
+      const retry = await auditStaged(root)
+      expect(retry.ok).toBe(false)
+      expect(retry.lines.join('\n')).toContain('exceptional publication rollback is pending')
+      // Restoring the exact staged bytes from the index still cannot commit:
+      // the retained journal records the unfinished rollback, not a disk diff.
+      git(root, ['checkout', '--', archivedRelative])
+      expect(await readFile(archivedApproval, 'utf8')).toContain('"verdict":"PASS"')
+      const restored = await auditStaged(root)
+      expect(restored.ok).toBe(false)
+      expect(restored.lines.join('\n')).toContain('exceptional publication rollback is pending')
+      expect(git(root, ['diff', '--cached', '--name-status'])).toBe(before)
+      // A foreign working copy cloned from HEAD never receives the refused approval.
+      git(root, ['clone', '-q', root, foreign])
+      const foreignAudit = await auditActive(foreign, 'auth')
+      expect(foreignAudit.ok).toBe(false)
+      expect(foreignAudit.lines.join('\n')).toContain('missing')
+      // Once the index releases the old approval, recovery finishes and clears it.
+      git(root, ['rm', '--cached', '--quiet', archivedRelative])
+      expect(await scheduler.settlePendingRollbacks(root)).toBe(true)
+      expect(existsSync(journal)).toBe(false)
+      expect(existsSync(archivedApproval)).toBe(false)
+    } finally {
+      scheduler.dispose()
+    }
+  })
+
+  it('keeps rollback pending while the index stages an interrupted active approval restored to disk', async () => {
+    const root = await initRepo()
+    await writeMarker(root)
+    const activeDir = join(root, 'openspec/changes/auth')
+    await mkdir(activeDir, { recursive: true })
+    const taskId = taskIdOf('Fresh one')
+    await writeFile(join(activeDir, 'tasks.md'), '# Tasks\n\n- [x] 1.1 Fresh one\n', 'utf8')
+    await commit(root, 'plan the active change')
+    const time = '2026-12-19T00:00:00.000Z'
+    const relative = `openspec/changes/auth/reviews/${taskId}.json`
+    const approval = join(activeDir, 'reviews', `${taskId}.json`)
+    await mkdir(join(activeDir, 'reviews'), { recursive: true })
+    await writeFile(
+      approval,
+      JSON.stringify({
+        rule: 'task-review',
+        change: 'auth',
+        scope: 'task',
+        taskId,
+        digest: DIGEST_A,
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'codex-subagent' },
+        time,
+      }),
+      'utf8',
+    )
+    const journal = join(root, '.dsh/workflows/pending-publications.json')
+    await mkdir(join(journal, '..'), { recursive: true })
+    await writeFile(
+      journal,
+      JSON.stringify({
+        v: 1,
+        publications: [
+          {
+            change: 'auth',
+            runId: 'run-new',
+            recordPath: `.dsh/workflows/records/task-review/auth/tasks/${taskId}.json`,
+            approvalTime: time,
+            paths: [{ path: relative }],
+          },
+        ],
+      }),
+      'utf8',
+    )
+    git(root, ['add', '--', relative])
+    const before = git(root, ['diff', '--cached', '--name-status'])
+    const first = await auditStaged(root)
+    expect(first.ok).toBe(false)
+    expect(first.lines.join('\n')).toContain('exceptional publication rollback is pending')
+    expect((await auditActive(root, 'auth')).ok).toBe(false)
+    const scheduler = new ReviewScheduler(
+      {
+        enabled: true,
+        concurrency: 1,
+        maxQueued: 2,
+        maxAttempts: 1,
+        baseDelayMs: 0,
+        maxDelayMs: 0,
+        waitTimeoutMs: 10_000,
+      },
+      { persistRun: async (_workspace, run) => run, discardSnapshot: async () => undefined },
+    )
+    const foreign = await mkdtemp(join(tmpdir(), 'dsh-reviews-foreign-active-'))
+    cleanups.push(async () => {
+      await rm(foreign, { recursive: true, force: true })
+    })
+    try {
+      expect(await scheduler.settlePendingRollbacks(root)).toBe(false)
+      expect(existsSync(journal)).toBe(true)
+      expect(existsSync(approval)).toBe(false)
+      expect(git(root, ['diff', '--cached', '--name-status'])).toBe(before)
+      git(root, ['checkout', '--', relative])
+      expect(await readFile(approval, 'utf8')).toContain('"verdict":"PASS"')
+      const restored = await auditStaged(root)
+      expect(restored.ok).toBe(false)
+      expect(restored.lines.join('\n')).toContain('exceptional publication rollback is pending')
+      const localAudit = await auditActive(root, 'auth')
+      expect(localAudit.ok).toBe(false)
+      expect(localAudit.lines.join('\n')).toContain('portable approval(s) withheld')
+      expect(git(root, ['diff', '--cached', '--name-status'])).toBe(before)
+      git(root, ['clone', '-q', root, foreign])
+      const foreignAudit = await auditActive(foreign, 'auth')
+      expect(foreignAudit.ok).toBe(false)
+      expect(foreignAudit.lines.join('\n')).toContain('missing')
+      git(root, ['rm', '--cached', '--quiet', relative])
+      expect(await scheduler.settlePendingRollbacks(root)).toBe(true)
+      expect(existsSync(journal)).toBe(false)
+      expect(existsSync(approval)).toBe(false)
+    } finally {
+      scheduler.dispose()
+    }
   })
 })
 

@@ -191,7 +191,7 @@ describe('working-principles plugin', () => {
     const text = sections[0]?.text ?? ''
     expect(text).toContain('`job_output(wait: true)`')
     expect(text).toContain('max_goal_rounds')
-    expect(text).toContain('three consecutive rounds')
+    expect(text).toContain('one checkable user-only obstacle')
   })
 
   it('skips only the always-on section when asked to via configuration', async () => {
@@ -269,6 +269,9 @@ describe('working-principles plugin', () => {
     const definition = await provider.get(candidate, {})
     const guidance = collapse(definition?.content ?? '')
     expect(guidance).toContain('Keep the same set across checkpoints, handoffs and review rounds.')
+    expect(guidance).toContain(
+      'A single change already able to use all available capacity is that set; do not add another just because another executor is free.',
+    )
     expect(guidance).toContain('An idle worker alone is no reason to open another change.')
     expect(guidance).toContain('Direct freed capacity to the remaining changes.')
     expect(guidance).toContain(
@@ -279,6 +282,9 @@ describe('working-principles plugin', () => {
     )
     expect(guidance).toContain(
       'As soon as the set can use that resource again, return it at the first safe handoff.',
+    )
+    expect(guidance).toContain(
+      'An active review or other running operation is not a safe handoff: do not interrupt it; wait for it to finish before returning the resource.',
     )
     expect(guidance).toContain('Avoidable idle time is an anti-pattern.')
     expect(guidance).toContain(

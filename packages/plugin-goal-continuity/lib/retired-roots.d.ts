@@ -24,6 +24,9 @@ export type RetiredRootLookup = {
 /** The root a settled child held, from the durable store. */
 export declare function retiredRootOf(workspace: string, child: string, session: string): Promise<RetiredRootLookup>;
 /** Record that a child settled in a checkout; false means the record is missing. */
-export declare function rememberRetiredRoot(workspace: string, child: string, root: string, session: string): Promise<boolean>;
+export declare function rememberRetiredRoot(workspace: string, child: string, root: string, session: string, link?: {
+    readonly change?: string;
+    readonly lane?: string;
+}): Promise<boolean>;
 /** A resumed child holds its root again: its settled entry is stale. */
 export declare function forgetRetiredRoot(workspace: string, child: string, session: string): Promise<void>;

@@ -4,10 +4,17 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Definition, Step } from '../src/host/definitions.ts'
+import { currentSpecDigest } from '../src/host/evidence.ts'
 import { HostAuth } from '../src/host/host-auth.ts'
 import { apply as applyHost, type WorkflowsObservers } from '../src/host/index.ts'
 import { involvementPath, readInvolvement } from '../src/host/involvement.ts'
-import { type ReviewRecord, reviewUnitKey } from '../src/host/review.ts'
+import {
+  localReviewRecordPath,
+  type ReviewRecord,
+  reviewUnitKey,
+  writeLocalReviewRecord,
+} from '../src/host/review.ts'
+import { cyberPolicyError } from '../src/host/review-policy.ts'
 import {
   publishedReviewRunId,
   resumeCandidateFor,
@@ -404,6 +411,31 @@ describe('resume matcher', () => {
 const KEY = 'a'.repeat(64)
 const ONLY_TASK = taskIdOf('Only task')
 
+async function writeCanonicalApprovalHook(workspace: string): Promise<void> {
+  const hooks = join(workspace, '.githooks')
+  await mkdir(hooks, { recursive: true })
+  await writeFile(
+    join(hooks, 'pre-commit'),
+    [
+      '#!/bin/sh',
+      '# Audit the archived changes this commit stages before the commit exists.',
+      '# The audit fails closed: an unreadable staged range or missing approval refuses',
+      '# the commit and points at `pnpm reviews:check --all`.',
+      'if ! command -v pnpm >/dev/null 2>&1; then',
+      '  echo "pre-commit: pnpm was not found; run \'pnpm reviews:check --all\' manually (fails closed)." >&2',
+      '  exit 1',
+      'fi',
+      'exec pnpm reviews:check --staged',
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+  execFileSync('git', ['config', 'core.hooksPath', '.githooks'], {
+    cwd: workspace,
+    stdio: 'ignore',
+  })
+}
+
 async function gitWorkspace(): Promise<string> {
   const workspace = await mkdtemp(join(tmpdir(), 'workflows-resume-host-'))
   roots.push(workspace)
@@ -442,6 +474,8 @@ interface ResumeHost {
   readonly activations: Array<{ prompt: string; digest: string }>
   readonly releases: Array<() => void>
   readonly toolDefinitions: Array<Record<string, unknown>>
+  readonly commands: Array<Record<string, unknown>>
+  dispose(): void
   /** Latest receipt for a tool mutation queued in this host. */
   mutationReceipt(requestId: string): MutationReceipt | undefined
 }
@@ -474,12 +508,16 @@ function resumeHost(
     liveCwd?: string
     verdict?: 'PASS' | 'FINDINGS'
     onActivation?: (cwd: string | undefined) => Promise<void> | void
+    outcome?: 'diagnostic-free' | 'CYBER_POLICY'
+    questions?: { ask(request: unknown): Promise<unknown> }
   } = {},
 ): ResumeHost {
   const provided = new Map<string, unknown>()
   const activations: Array<{ prompt: string; digest: string }> = []
   const releases: Array<() => void> = []
   const toolDefinitions: Array<Record<string, unknown>> = []
+  const commands: Array<Record<string, unknown>> = []
+  const effectCleanups: Array<() => void> = []
   const agent = {
     id: 'session-1',
     session: {
@@ -492,32 +530,49 @@ function resumeHost(
     inject: () => {},
     inbox: { remove: () => true },
   }
-  const payloadFor = (digest: string) => ({
-    output: [
-      {
-        type: 'text',
-        text: `\`\`\`json\n${JSON.stringify({
-          digest,
-          verdict: options.verdict ?? 'PASS',
-          findings:
-            options.verdict === 'FINDINGS'
-              ? [
-                  {
-                    severity: 'P0',
-                    class: 'state-persistence',
-                    title: 'a finding',
-                    evidence: 'the resumed round found it',
-                    fix: 'repair it',
-                  },
-                ]
-              : [],
-        })}\n\`\`\``,
-      },
-    ],
-    stopReason: 'completed',
-    ...(options.threadId === undefined ? {} : { threadId: options.threadId }),
-    ...(options.threadReuse === undefined ? {} : { threadReuse: options.threadReuse }),
-  })
+  const payloadFor = (digest: string) => {
+    if (options.outcome === 'diagnostic-free') {
+      return { output: [], stopReason: 'error' }
+    }
+    if (options.outcome === 'CYBER_POLICY') {
+      return {
+        output: [
+          {
+            type: 'text',
+            text: `\`\`\`json\n${JSON.stringify({ digest, verdict: 'PASS', findings: [] })}\n\`\`\``,
+          },
+        ],
+        stopReason: 'error',
+        diagnostic: 'Subagent failure (code: CYBER_POLICY)',
+      }
+    }
+    return {
+      output: [
+        {
+          type: 'text',
+          text: `\`\`\`json\n${JSON.stringify({
+            digest,
+            verdict: options.verdict ?? 'PASS',
+            findings:
+              options.verdict === 'FINDINGS'
+                ? [
+                    {
+                      severity: 'P0',
+                      class: 'state-persistence',
+                      title: 'a finding',
+                      evidence: 'the resumed round found it',
+                      fix: 'repair it',
+                    },
+                  ]
+                : [],
+          })}\n\`\`\``,
+        },
+      ],
+      stopReason: 'completed',
+      ...(options.threadId === undefined ? {} : { threadId: options.threadId }),
+      ...(options.threadReuse === undefined ? {} : { threadReuse: options.threadReuse }),
+    }
+  }
   const ctx = {
     get(name: string): unknown {
       if (name === 'agents') return { get: () => agent, list: () => [agent] }
@@ -565,6 +620,17 @@ function resumeHost(
           },
         }
       }
+      if (name === 'commands') {
+        return {
+          register: (definition: unknown) => {
+            commands.push(definition as Record<string, unknown>)
+            return () => {}
+          },
+        }
+      }
+      if (name === 'userQuestions' && options.questions !== undefined) {
+        return options.questions
+      }
       if (provided.has(name)) return provided.get(name)
       return undefined
     },
@@ -573,7 +639,8 @@ function resumeHost(
     },
     on: () => () => {},
     effect(callback: () => () => void): () => void {
-      callback()
+      const cleanup = callback()
+      if (typeof cleanup === 'function') effectCleanups.push(cleanup)
       return () => {}
     },
   }
@@ -584,6 +651,16 @@ function resumeHost(
     activations,
     releases,
     toolDefinitions,
+    commands,
+    dispose: () => {
+      for (const cleanup of effectCleanups.splice(0).reverse()) {
+        try {
+          cleanup()
+        } catch {
+          // Test disposal is best effort.
+        }
+      }
+    },
     mutationReceipt: (requestId: string) => {
       const service = provided.get('workflowsMutationReceipts') as
         | MutationReceiptsService
@@ -665,6 +742,103 @@ async function recordPathOf(workspace: string): Promise<string> {
     'tasks',
     `${sectionRecordId('1')}.json`,
   )
+}
+
+async function writeSpecPolicyRefusal(
+  workspace: string,
+  runId: string,
+): Promise<{ readonly digest: string; readonly recordPath: string; readonly recordError: string }> {
+  const digest = await currentSpecDigest(workspace, 'auth')
+  if (digest === undefined) throw new Error('the test change digest is unavailable')
+  const recordError = cyberPolicyError('Subagent failure (code: CYBER_POLICY)')
+  const written = await writeLocalReviewRecord(workspace, {
+    definition: 'spec-review',
+    rule: 'spec-review',
+    change: 'auth',
+    phase: 'spec',
+    scope: 'whole',
+    digest,
+    verdict: 'ERROR',
+    failureClass: 'permission',
+    error: recordError,
+    findings: [],
+    target: { provider: 'codex-subagent' },
+    reviewer: 'codex',
+    runId,
+    time: new Date().toISOString(),
+  })
+  expect(written.ok).toBe(true)
+  return {
+    digest,
+    recordPath: localReviewRecordPath({
+      definition: 'spec-review',
+      change: 'auth',
+      scope: 'whole',
+      phase: 'spec',
+    }),
+    recordError,
+  }
+}
+
+function interruptedExplicitSpec(workspace: string): WorkflowRun {
+  return setRunStatus(
+    createRun({
+      definition: { id: 'spec-review', name: 'Whole-spec review', version: 1 },
+      trigger: 'turn.stopping',
+      session: SESSION,
+      workspace,
+      context: { name: 'auth', explicitReview: true },
+      steps: ['review'],
+      now: 1_500,
+      reviewKey: reviewKeyOfContext(step('spec'), { name: 'auth' }),
+    }),
+    'interrupted',
+    2_500,
+    'the host restarted',
+  )
+}
+
+function publishingSpecRun(workspace: string): WorkflowRun {
+  return createRun({
+    definition: { id: 'spec-review', name: 'Whole-spec review', version: 1 },
+    trigger: 'turn.stopping',
+    session: SESSION,
+    workspace,
+    context: { name: 'auth' },
+    steps: ['review'],
+    now: 1_200,
+    reviewKey: reviewKeyOfContext(step('spec'), { name: 'auth' }),
+  })
+}
+
+async function runCommand(
+  host: ResumeHost,
+  rawInput: string,
+): Promise<{ readonly kind?: string; readonly text?: string }> {
+  const command = host.commands.find((entry) => entry.name === 'workflows') as
+    | { handler: (invocation: unknown) => Promise<{ kind?: string; text?: string }> }
+    | undefined
+  if (command === undefined) throw new Error('the workflows command was not registered')
+  return await command.handler({
+    agent: host.agent,
+    commandId: 'cmd-policy',
+    rawInput,
+    attachments: [],
+    signal: new AbortController().signal,
+  })
+}
+
+function yesToQuestions(): (request: unknown) => Promise<{ answers: unknown[] }> {
+  return async (request) => {
+    const questions =
+      (request as { readonly questions?: ReadonlyArray<{ readonly id?: unknown }> }).questions ?? []
+    return {
+      answers: questions.map((question) => ({
+        id: String(question.id ?? ''),
+        selected: ['yes'],
+      })),
+    }
+  }
 }
 
 describe('resume start paths', () => {
@@ -1346,6 +1520,456 @@ describe('resume start paths', () => {
       expect(runs.find((entry) => entry.id === foreignStore.id)?.status).toBe('interrupted')
       expect(host.activations).toHaveLength(1)
     } finally {
+      delete process.env.DSH_WORKFLOWS_HOST_KEY
+    }
+  }, 120_000)
+})
+
+describe('policy refusal admission and operator recovery', () => {
+  it('blocks repeated model starts and direct resume and retires a pending explicit retry', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await gitWorkspace()
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const host = resumeHost(workspace)
+    try {
+      const publisher = publishingSpecRun(workspace)
+      await writeRun(workspace, publisher, auth)
+      const { recordPath } = await writeSpecPolicyRefusal(workspace, publisher.id)
+      const before = await readFile(join(workspace, recordPath), 'utf8')
+      const pending = interruptedExplicitSpec(workspace)
+      await writeRun(workspace, pending, auth)
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+
+      const refused = await startWorkflows(host, {
+        action: 'start',
+        definitionId: 'spec-review',
+        change: 'auth',
+      })
+      expect(refused.status).toBe('failed')
+      expect(refused.reason).toContain('CYBER_POLICY')
+      expect(refused.reason).toContain('/workflows retry-policy')
+      expect(host.activations).toHaveLength(0)
+      const retired = await readAuthenticatedRun(workspace, pending.id, auth)
+      expect(retired?.status).toBe('interrupted')
+      expect(retired?.context.explicitReviewConsumed).toBe(true)
+      expect(await readFile(join(workspace, recordPath), 'utf8')).toBe(before)
+
+      const resumed = await runCommand(host, ` resume ${pending.id}`)
+      expect(resumed.kind).toBe('error')
+      expect(resumed.text).toContain('/workflows retry-policy')
+      expect(host.activations).toHaveLength(0)
+      expect(await readFile(join(workspace, recordPath), 'utf8')).toBe(before)
+
+      const toolResume = await startWorkflows(host, { action: 'resume', runId: pending.id })
+      expect(toolResume.status).toBe('failed')
+      expect(toolResume.reason).toContain('CYBER_POLICY')
+      expect(host.activations).toHaveLength(0)
+    } finally {
+      host.dispose()
+      delete process.env.DSH_WORKFLOWS_HOST_KEY
+    }
+  }, 120_000)
+
+  it('confirms one operator recovery, settles a transient attempt once, and requires fresh confirmation', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await gitWorkspace()
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const asked: unknown[] = []
+    const host = resumeHost(workspace, {
+      outcome: 'diagnostic-free',
+      questions: {
+        ask: async (request: unknown) => {
+          asked.push(request)
+          return await yesToQuestions()(request)
+        },
+      },
+    })
+    try {
+      const publisher = publishingSpecRun(workspace)
+      await writeRun(workspace, publisher, auth)
+      const { digest, recordPath } = await writeSpecPolicyRefusal(workspace, publisher.id)
+      const before = await readFile(join(workspace, recordPath), 'utf8')
+      apply(host.ctx as never, {
+        reviewers: {
+          codex: { provider: 'codex-subagent', fallback: 'flash' },
+          flash: { provider: 'codex-subagent' },
+        },
+      })
+
+      const result = await runCommand(host, ` retry-policy ${publisher.id}`)
+      expect(result.kind).toBe('success')
+      expect(result.text).toContain('policy recovery')
+      expect(asked).toHaveLength(1)
+      expect(JSON.stringify(asked[0])).toContain('CYBER_POLICY')
+      expect(JSON.stringify(asked[0])).toContain(digest)
+      await waitFor(async () => host.activations.length === 1)
+      await waitFor(async () => {
+        const runs = await listAuthenticatedRuns(workspace, auth)
+        return runs.some((run) => run.id !== publisher.id && run.status === 'failed')
+      })
+      const runs = await listAuthenticatedRuns(workspace, auth)
+      const recovery = runs.find((run) => run.id !== publisher.id)
+      expect(recovery?.status).toBe('failed')
+      expect(recovery?.steps[0]?.state).toBe('failed')
+      expect(recovery?.steps[0]?.failureClass).toBe('provider-not-started')
+      expect(recovery?.steps[0]?.attempts).toBe(1)
+      expect(recovery?.context.explicitReviewConsumed).toBe(true)
+      expect(host.activations).toHaveLength(1)
+      expect(await readFile(join(workspace, recordPath), 'utf8')).toBe(before)
+
+      const repeated = await startWorkflows(host, {
+        action: 'start',
+        definitionId: 'spec-review',
+        change: 'auth',
+      })
+      expect(repeated.status).toBe('failed')
+      expect(repeated.reason).toContain('CYBER_POLICY')
+      await new Promise((resolve) => setTimeout(resolve, 80))
+      expect(host.activations).toHaveLength(1)
+
+      // A further activation requires a new host confirmation.
+      const again = await runCommand(host, ` retry-policy ${publisher.id}`)
+      expect(again.kind).toBe('success')
+      await waitFor(async () => host.activations.length === 2)
+      await waitFor(async () => {
+        const listed = await listAuthenticatedRuns(workspace, auth)
+        return listed.filter((run) => run.status === 'failed').length >= 2
+      })
+      await new Promise((resolve) => setTimeout(resolve, 80))
+      expect(host.activations).toHaveLength(2)
+      expect(asked).toHaveLength(2)
+      expect(await readFile(join(workspace, recordPath), 'utf8')).toBe(before)
+    } finally {
+      host.dispose()
+      delete process.env.DSH_WORKFLOWS_HOST_KEY
+    }
+  }, 120_000)
+
+  it('rejects missing, negative, and stale confirmations without dispatch', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await gitWorkspace()
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const publisher = publishingSpecRun(workspace)
+    await writeRun(workspace, publisher, auth)
+    const { recordPath } = await writeSpecPolicyRefusal(workspace, publisher.id)
+    const before = await readFile(join(workspace, recordPath), 'utf8')
+
+    const missing = resumeHost(workspace)
+    apply(missing.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+    try {
+      const refused = await runCommand(missing, ` retry-policy ${publisher.id}`)
+      expect(refused.kind).toBe('error')
+      expect(refused.text).toContain('not confirmed')
+      expect(missing.activations).toHaveLength(0)
+      expect(await readFile(join(workspace, recordPath), 'utf8')).toBe(before)
+    } finally {
+      missing.dispose()
+    }
+
+    const negative = resumeHost(workspace, {
+      questions: {
+        ask: async (request: unknown) => {
+          const questions =
+            (request as { readonly questions?: ReadonlyArray<{ readonly id?: unknown }> })
+              .questions ?? []
+          return {
+            answers: questions.map((question) => ({
+              id: String(question.id ?? ''),
+              selected: ['no'],
+            })),
+          }
+        },
+      },
+    })
+    apply(negative.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+    try {
+      const refused = await runCommand(negative, ` retry-policy ${publisher.id}`)
+      expect(refused.kind).toBe('error')
+      expect(refused.text).toContain('not confirmed')
+      expect(negative.activations).toHaveLength(0)
+    } finally {
+      negative.dispose()
+    }
+
+    const stale = resumeHost(workspace, {
+      questions: {
+        ask: async (request: unknown) => {
+          await writeFile(
+            join(workspace, 'openspec', 'changes', 'auth', 'proposal.md'),
+            '# Proposal changed while answering\n',
+            'utf8',
+          )
+          return await yesToQuestions()(request)
+        },
+      },
+    })
+    apply(stale.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+    try {
+      const refused = await runCommand(stale, ` retry-policy ${publisher.id}`)
+      expect(refused.kind).toBe('error')
+      expect(refused.text).toContain('reviewed inputs changed')
+      expect(stale.activations).toHaveLength(0)
+      expect(await readFile(join(workspace, recordPath), 'utf8')).toBe(before)
+    } finally {
+      stale.dispose()
+      delete process.env.DSH_WORKFLOWS_HOST_KEY
+    }
+  }, 120_000)
+
+  it('invalidates an operator authorization on host restart and never replays it', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await gitWorkspace()
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const publisher = publishingSpecRun(workspace)
+    await writeRun(workspace, publisher, auth)
+    const { recordPath } = await writeSpecPolicyRefusal(workspace, publisher.id)
+    const before = await readFile(join(workspace, recordPath), 'utf8')
+    const questions = {
+      ask: yesToQuestions(),
+    }
+    const first = resumeHost(workspace, { delayed: true, questions })
+    apply(first.ctx as never, {
+      reviewers: {
+        codex: { provider: 'codex-subagent', fallback: 'flash' },
+        flash: { provider: 'codex-subagent' },
+      },
+    })
+    let confirmed: string
+    try {
+      const result = await runCommand(first, ` retry-policy ${publisher.id}`)
+      expect(result.kind).toBe('success')
+      await waitFor(async () => first.activations.length === 1)
+      const listed = await listAuthenticatedRuns(workspace, auth)
+      const recovery = listed.find((run) => run.id !== publisher.id)
+      if (recovery === undefined) throw new Error('the confirmed recovery run was not persisted')
+      confirmed = recovery.id
+    } finally {
+      first.dispose()
+    }
+
+    const second = resumeHost(workspace, { questions })
+    apply(second.ctx as never, {
+      reviewers: {
+        codex: { provider: 'codex-subagent', fallback: 'flash' },
+        flash: { provider: 'codex-subagent' },
+      },
+    })
+    try {
+      const refused = await startWorkflows(second, {
+        action: 'start',
+        definitionId: 'spec-review',
+        change: 'auth',
+      })
+      expect(refused.status).toBe('failed')
+      expect(refused.reason).toContain('CYBER_POLICY')
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(second.activations).toHaveLength(0)
+      const interrupted = await readAuthenticatedRun(workspace, confirmed, auth)
+      expect(interrupted?.status).toBe('interrupted')
+      expect(interrupted?.context.explicitReviewConsumed).toBe(true)
+      expect(await readFile(join(workspace, recordPath), 'utf8')).toBe(before)
+    } finally {
+      second.dispose()
+      delete process.env.DSH_WORKFLOWS_HOST_KEY
+    }
+  }, 120_000)
+
+  it('reconciles the refusal and retires explicit retries on recovery, and keeps B’s published PASS', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await gitWorkspace()
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const publisher = publishingSpecRun(workspace)
+    await writeRun(workspace, publisher, auth)
+    const { recordPath } = await writeSpecPolicyRefusal(workspace, publisher.id)
+    const before = await readFile(join(workspace, recordPath), 'utf8')
+    const pending = interruptedExplicitSpec(workspace)
+    await writeRun(workspace, pending, auth)
+    const host = resumeHost(workspace)
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      await runCommand(host, ' status')
+      await waitFor(async () => {
+        const run = await readAuthenticatedRun(workspace, publisher.id, auth)
+        return run?.status === 'blocked'
+      })
+      const reconciled = await readAuthenticatedRun(workspace, publisher.id, auth)
+      expect(reconciled?.steps[0]?.state).toBe('blocked')
+      expect(reconciled?.steps[0]?.failureClass).toBe('permission')
+      expect(reconciled?.steps[0]?.reason).toContain('CYBER_POLICY')
+      expect(reconciled?.steps[0]?.reason).toContain('/workflows retry-policy')
+      const retired = await readAuthenticatedRun(workspace, pending.id, auth)
+      expect(retired?.context.explicitReviewConsumed).toBe(true)
+      expect(await readFile(join(workspace, recordPath), 'utf8')).toBe(before)
+      expect(host.activations).toHaveLength(0)
+    } finally {
+      host.dispose()
+    }
+
+    const digest = await currentSpecDigest(workspace, 'auth')
+    if (digest === undefined) throw new Error('the test change digest is unavailable')
+    const published = publishingSpecRun(workspace)
+    await writeRun(workspace, published, auth)
+    const written = await writeLocalReviewRecord(workspace, {
+      definition: 'spec-review',
+      rule: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest,
+      verdict: 'PASS',
+      findings: [],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      runId: published.id,
+      time: new Date().toISOString(),
+    })
+    expect(written.ok).toBe(true)
+    const second = resumeHost(workspace)
+    try {
+      apply(second.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      await runCommand(second, ' status')
+      await waitFor(async () => {
+        const run = await readAuthenticatedRun(workspace, published.id, auth)
+        return run?.status === 'completed'
+      })
+      const completed = await readAuthenticatedRun(workspace, published.id, auth)
+      expect(completed?.steps[0]?.state).toBe('done')
+      const record = JSON.parse(await readFile(join(workspace, recordPath), 'utf8')) as ReviewRecord
+      expect(record.verdict).toBe('PASS')
+      expect(record.runId).toBe(published.id)
+      expect(second.activations).toHaveLength(0)
+    } finally {
+      second.dispose()
+      delete process.env.DSH_WORKFLOWS_HOST_KEY
+    }
+  }, 120_000)
+
+  it('preserves FINDINGS and verifies recovery after an exceptional first CYBER_POLICY refusal', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await gitWorkspace()
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    await writeCanonicalApprovalHook(workspace)
+    const digest = await currentSpecDigest(workspace, 'auth')
+    if (digest === undefined) throw new Error('the test change digest is unavailable')
+    const written = await writeLocalReviewRecord(workspace, {
+      definition: 'spec-review',
+      rule: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest,
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P0',
+          class: 'state-persistence',
+          title: 'Lost state',
+          evidence: 'the state is lost',
+          fix: 'repair the state',
+        },
+      ],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      time: new Date().toISOString(),
+    })
+    expect(written.ok).toBe(true)
+    const recordRelative = localReviewRecordPath({
+      definition: 'spec-review',
+      change: 'auth',
+      scope: 'whole',
+      phase: 'spec',
+    })
+    const recordFile = join(workspace, recordRelative)
+    const before = await readFile(recordFile, 'utf8')
+    const asked: unknown[] = []
+    const questions = {
+      ask: async (request: unknown) => {
+        asked.push(request)
+        return await yesToQuestions()(request)
+      },
+    }
+    const first = resumeHost(workspace, { outcome: 'CYBER_POLICY', questions })
+    let refusedRunId = ''
+    try {
+      apply(first.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      await startWorkflows(first, {
+        action: 'start',
+        definitionId: 'spec-review',
+        change: 'auth',
+        requestOwnerOverride: true,
+      })
+      await waitFor(async () => {
+        const runs = await listAuthenticatedRuns(workspace, auth)
+        return (
+          first.activations.length === 1 &&
+          runs.some((run) => run.steps.some((step) => step.policyRefusal !== undefined))
+        )
+      })
+      const runs = await listAuthenticatedRuns(workspace, auth)
+      const refusalRun = runs.find((run) =>
+        run.steps.some((step) => step.policyRefusal !== undefined),
+      )
+      if (refusalRun === undefined) throw new Error('the refusal run was not persisted')
+      refusedRunId = refusalRun.id
+      expect(refusalRun.status).toBe('failed')
+      const refusedStep = refusalRun.steps.find((step) => step.id === 'review')
+      expect(refusedStep?.state).toBe('failed')
+      expect(refusedStep?.failureClass).toBe('permission')
+      expect(refusedStep?.attempts).toBe(1)
+      expect(refusedStep?.policyRefusal).toMatchObject({
+        code: 'CYBER_POLICY',
+        reviewer: 'codex',
+        attempts: 1,
+        digest,
+        recordPath: recordRelative,
+        recordDigest: (JSON.parse(before) as ReviewRecord).digest,
+      })
+      expect(refusedStep?.policyRefusal?.error).toMatch(/^CYBER_POLICY: /u)
+      expect(asked.length).toBeGreaterThanOrEqual(1)
+      expect(await readFile(recordFile, 'utf8')).toBe(before)
+      expect((JSON.parse(await readFile(recordFile, 'utf8')) as ReviewRecord).verdict).toBe(
+        'FINDINGS',
+      )
+    } finally {
+      first.dispose()
+    }
+    const second = resumeHost(workspace, { questions })
+    try {
+      apply(second.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const ordinary = await startWorkflows(second, {
+        action: 'start',
+        definitionId: 'spec-review',
+        change: 'auth',
+      })
+      expect(ordinary.status).toBe('failed')
+      expect(ordinary.reason ?? '').toContain('CYBER_POLICY')
+      expect(ordinary.reason ?? '').toContain('/workflows retry-policy')
+      expect(second.activations).toHaveLength(0)
+      const exceptional = await startWorkflows(second, {
+        action: 'start',
+        definitionId: 'spec-review',
+        change: 'auth',
+        requestOwnerOverride: true,
+      })
+      expect(exceptional.status).toBe('failed')
+      expect(exceptional.reason ?? '').toContain('CYBER_POLICY')
+      expect(second.activations).toHaveLength(0)
+      expect(await readFile(recordFile, 'utf8')).toBe(before)
+      const questionCount = asked.length
+      const recovery = await runCommand(second, ` retry-policy ${refusedRunId}`)
+      expect(recovery.kind).toBe('success')
+      expect(asked.length).toBe(questionCount + 1)
+      expect(JSON.stringify(asked.at(-1))).toContain('CYBER_POLICY')
+      expect(JSON.stringify(asked.at(-1))).toContain(refusedRunId)
+      await waitFor(async () => second.activations.length === 1)
+      await waitFor(async () => {
+        const text = await readFile(recordFile, 'utf8').catch(() => undefined)
+        return text !== undefined && (JSON.parse(text) as ReviewRecord).verdict === 'PASS'
+      })
+      expect((JSON.parse(await readFile(recordFile, 'utf8')) as ReviewRecord).verdict).toBe('PASS')
+      expect(second.activations).toHaveLength(1)
+    } finally {
+      second.dispose()
       delete process.env.DSH_WORKFLOWS_HOST_KEY
     }
   }, 120_000)

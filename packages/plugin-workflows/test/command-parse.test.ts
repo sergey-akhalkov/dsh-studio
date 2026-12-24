@@ -599,6 +599,18 @@ describe('managed merge command parser', () => {
       kind: 'managed-merge',
       merge: 'base-update',
     })
+    expect(parseMergeCommand("git merge chg/auth # user's change", context)).toMatchObject({
+      kind: 'managed-merge',
+      merge: 'change-merge',
+      source: 'chg/auth',
+    })
+    expect(
+      parseMergeCommand('git merge --no-ff -m "chg/auth # literal" chg/auth', context),
+    ).toMatchObject({
+      kind: 'managed-merge',
+      merge: 'change-merge',
+      source: 'chg/auth',
+    })
   })
 
   it('recognizes the conflict recovery controls alone', () => {
@@ -630,7 +642,9 @@ describe('managed merge command parser', () => {
       'git merge main; echo done',
       'git merge $(whoami)',
       'git -C . merge main',
+      'git -C "" merge chg/auth',
       'git --git-dir .git merge main',
+      'git merge chg/auth "unterminated',
     ]) {
       expect(parseMergeCommand(command, context), command).toMatchObject({ kind: 'merge-unsafe' })
     }

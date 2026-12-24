@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { EMPTY_EXECUTION_REGISTRY, executionIdFor, resolveContinuousExecutionConfig, } from './contracts.js';
+import { EMPTY_EXECUTION_REGISTRY, executionIdFor, HOST_EXECUTION_QUALIFICATION, resolveContinuousExecutionConfig, } from './contracts.js';
 import { applyDurableStop } from './stop.js';
 /**
  * Scope intake, authorization reconciliation and the narrow execution facade
@@ -22,7 +22,7 @@ const COMPLETION_RANK = {
  * Resolve continuousExecution settings. The base contract treats an explicit
  * null field as omitted through `??`; Host validation must refuse it instead.
  */
-export function resolveContinuousExecutionSettings(value) {
+export function resolveContinuousExecutionSettings(value, qualification = HOST_EXECUTION_QUALIFICATION) {
     if (isRecord(value)) {
         for (const field of ['enabled', 'maxWriteLanes', 'assessmentIntervalSeconds']) {
             if (Object.hasOwn(value, field) && value[field] === null) {
@@ -36,7 +36,7 @@ export function resolveContinuousExecutionSettings(value) {
             }
         }
     }
-    return resolveContinuousExecutionConfig(value);
+    return resolveContinuousExecutionConfig(value, qualification);
 }
 function bounded(text, max) {
     const single = text.replace(/\s+/gu, ' ').trim();
@@ -134,6 +134,7 @@ function resolveChangesFacts(facts) {
     const outcomes = [];
     const units = [];
     const allowedPaths = {};
+    const dependencies = [];
     const digestChanges = [];
     for (const { change, fact } of [...facts].sort((left, right) => left.change.localeCompare(right.change))) {
         const tasks = fact.tasks
@@ -149,6 +150,45 @@ function resolveChangesFacts(facts) {
                 paths.push(path);
         }
         paths.sort();
+        const changeDependencies = [];
+        for (const dependency of fact.dependencies ?? []) {
+            if ((dependency.change !== undefined && dependency.change !== change) ||
+                typeof dependency.predecessor !== 'string' ||
+                !CHANGE_NAME.test(dependency.predecessor) ||
+                (dependency.kind !== 'contract' &&
+                    dependency.kind !== 'implementation' &&
+                    dependency.kind !== 'completion')) {
+                continue;
+            }
+            const id = typeof dependency.id === 'string' && dependency.id.trim() !== ''
+                ? dependency.id.trim()
+                : `${change}->${dependency.predecessor}:${dependency.kind}`;
+            const prerequisite = typeof dependency.prerequisite === 'string' && dependency.prerequisite.trim() !== ''
+                ? dependency.prerequisite.trim()
+                : `${dependency.kind} input`;
+            changeDependencies.push({
+                id,
+                change,
+                predecessor: dependency.predecessor,
+                kind: dependency.kind,
+                prerequisite,
+                ...(typeof dependency.requiredRevision === 'string'
+                    ? { requiredRevision: dependency.requiredRevision }
+                    : {}),
+            });
+        }
+        if (fact.dependenciesBlocked !== undefined) {
+            changeDependencies.length = 0;
+            changeDependencies.push({
+                id: `${change}:unreadable-dependencies`,
+                change,
+                predecessor: 'unreadable-dependencies',
+                kind: 'contract',
+                prerequisite: fact.dependenciesBlocked,
+            });
+        }
+        changeDependencies.sort((left, right) => left.id.localeCompare(right.id));
+        dependencies.push(...changeDependencies);
         outcomes.push({ id: change, description: `Implement change ${change}` });
         units.push({
             id: change,
@@ -157,13 +197,19 @@ function resolveChangesFacts(facts) {
             paths,
         });
         allowedPaths[change] = paths;
-        digestChanges.push({ change, tasks, paths });
+        digestChanges.push({
+            change,
+            tasks,
+            paths,
+            ...(changeDependencies.length === 0 ? {} : { dependencies: changeDependencies }),
+        });
     }
     return {
         scopeKind: 'changes',
         outcomes,
         units,
         allowedPaths,
+        dependencies,
         planDigest: hashOf({ changes: digestChanges }),
     };
 }
@@ -185,6 +231,7 @@ async function resolveScopeInput(resolver, workspace, raw) {
                 outcomes,
                 units,
                 allowedPaths,
+                dependencies: [],
                 planDigest: hashOf({ task: { description: scope.description, paths: scope.paths } }),
             },
         };
@@ -365,6 +412,7 @@ function buildExecutionSummary(authorization, units, config, now, triggers, prev
         bottleneckIds: previous?.bottleneckIds ?? [],
         generation: authorization.generation,
         cancellationGeneration: previous?.cancellationGeneration ?? 0,
+        ...(previous?.changeLeadMode === undefined ? {} : { changeLeadMode: previous.changeLeadMode }),
     };
 }
 function effectiveScope(authorization) {
@@ -674,6 +722,7 @@ export class InMemoryExecutionService {
                 ],
                 units: [...previousUnits, ...inventory.units.filter((unit) => !previousIds.has(unit.id))],
                 allowedPaths: { ...previous.allowedPaths, ...inventory.allowedPaths },
+                dependencies: inventory.dependencies,
                 planDigest: scopeInput.kind === 'task'
                     ? (previous.planDigest ?? inventory.planDigest)
                     : inventory.planDigest,
@@ -735,6 +784,75 @@ export class InMemoryExecutionService {
         for (const lane of summary.lanes) {
             laneEntries[`${executionId}\u0000${lane.id}`] = lane;
         }
+        const registeredDependencies = {
+            ...(this.registry.changeDependencies ?? {}),
+        };
+        const scopeChanges = new Set(inventory.units
+            .map((unit) => unit.change)
+            .filter((change) => change !== undefined));
+        // A consumer that is no longer declared no longer holds its old
+        // prerequisites; unchanged declared inputs keep their confirmed applied state.
+        for (const [key, existing] of Object.entries(registeredDependencies)) {
+            if (!scopeChanges.has(existing.change))
+                continue;
+            const stillDeclared = inventory.dependencies.some((dependency) => dependency.change === existing.change &&
+                dependency.predecessor === existing.predecessor &&
+                dependency.kind === existing.kind);
+            if (!stillDeclared)
+                delete registeredDependencies[key];
+        }
+        for (const dependency of inventory.dependencies) {
+            const priorEntry = Object.entries(registeredDependencies).find(([, existing]) => existing.change === dependency.change &&
+                existing.predecessor === dependency.predecessor &&
+                existing.kind === dependency.kind);
+            const prior = priorEntry?.[1];
+            const priorDeclared = prior?.declaredRevision ?? prior?.requiredRevision;
+            const declarationChanged = prior !== undefined && dependency.requiredRevision !== priorDeclared;
+            let merged;
+            if (prior === undefined) {
+                merged = {
+                    ...dependency,
+                    ...(dependency.requiredRevision === undefined
+                        ? {}
+                        : { declaredRevision: dependency.requiredRevision }),
+                };
+            }
+            else if (declarationChanged) {
+                merged = {
+                    ...dependency,
+                    ...(dependency.requiredRevision === undefined
+                        ? {}
+                        : { declaredRevision: dependency.requiredRevision }),
+                    ...(prior.appliedRevision === undefined
+                        ? {}
+                        : { appliedRevision: prior.appliedRevision }),
+                };
+            }
+            else {
+                merged = {
+                    ...dependency,
+                    ...(prior.requiredRevision === undefined
+                        ? {}
+                        : { requiredRevision: prior.requiredRevision }),
+                    ...(prior.appliedRevision === undefined
+                        ? {}
+                        : { appliedRevision: prior.appliedRevision }),
+                    ...(priorDeclared === undefined ? {} : { declaredRevision: priorDeclared }),
+                };
+            }
+            if (priorEntry !== undefined) {
+                const [priorKey, priorDependency] = priorEntry;
+                if (priorKey !== merged.id && priorDependency.id !== dependency.id) {
+                    delete registeredDependencies[priorKey];
+                }
+            }
+            let key = merged.id;
+            const colliding = registeredDependencies[key];
+            if (colliding !== undefined && colliding.change !== merged.change) {
+                key = `${merged.change}:${merged.id}`;
+            }
+            registeredDependencies[key] = merged;
+        }
         const nextRegistry = {
             ...this.registry,
             generation: this.registry.generation + 1,
@@ -746,6 +864,9 @@ export class InMemoryExecutionService {
             },
             lanes: { ...this.registry.lanes, ...laneEntries },
             triggers: { ...this.registry.triggers, [executionId]: triggers },
+            ...(Object.keys(registeredDependencies).length === 0
+                ? {}
+                : { changeDependencies: registeredDependencies }),
             processedOwnerEvents: {
                 ...processedEvents,
                 [eventKey]: {
@@ -1208,6 +1329,7 @@ export class InMemoryExecutionService {
             admissionEnabled: false,
             cancellationRequested: true,
             preservedWorktrees: transition.preservedWorktrees,
+            releasedLeadSessionIds: transition.releasedLeadSessionIds,
         };
         if (!transition.repeated) {
             await this.commit(transition.state);

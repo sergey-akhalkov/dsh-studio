@@ -16,6 +16,7 @@ import {
   updateReleaseState,
 } from '../src/host/release-state.ts'
 import { statusRelease } from '../src/host/release-status.ts'
+import { writeTaskBinding } from '../src/host/state.ts'
 
 const NOW = Date.parse('2026-12-14T06:15:00.000Z')
 const cleanups: Array<() => Promise<void>> = []
@@ -109,6 +110,10 @@ async function writePreparedState(
   fixture: RepoFixture,
   phase: 'prepared' | 'ci_pending' = 'prepared',
 ): Promise<void> {
+  await writeTaskBinding(fixture.automation, {
+    checkout: fixture.automation,
+    jobs: { release: 'task-release' },
+  })
   await updateReleaseState(fixture.automation, () => ({
     ...initialReleaseState({
       repository: 'owner/repo',
@@ -184,6 +189,38 @@ function ghStub(input: GhScenario) {
       const fail = (stderr: string): Promise<CommandResult> =>
         Promise.resolve({ exitCode: 1, stdout: '', stderr })
       if (command !== 'gh') return fail('unexpected')
+      if (args[0] === 'api') {
+        const endpoint = args.at(-1) ?? ''
+        if (endpoint.includes('/releases')) {
+          return ok(
+            JSON.stringify([
+              input.release === 'present'
+                ? [
+                    {
+                      tag_name: 'v1.2.4',
+                      draft: false,
+                      prerelease: false,
+                      published_at: '2026-12-14T06:15:00Z',
+                    },
+                  ]
+                : [
+                    {
+                      tag_name: 'v1.2.3',
+                      draft: false,
+                      prerelease: false,
+                      published_at: '2026-12-01T00:00:00Z',
+                    },
+                  ],
+            ]),
+          )
+        }
+        if (endpoint.includes('/pulls?')) return ok('[[]]')
+        if (endpoint.includes('/statuses?')) return ok('[]')
+        if ((args[1] ?? '').includes('/actions/workflows/release.yml/runs?')) {
+          return ok(JSON.stringify({ total_count: 0, workflow_runs: [] }))
+        }
+        return fail(`unexpected gh api ${endpoint}`)
+      }
       if (args[0] === 'release' && args[1] === 'view') {
         return input.release === 'present'
           ? ok(
@@ -206,8 +243,23 @@ function ghStub(input: GhScenario) {
               url: 'https://github.com/owner/repo/actions/runs/1',
               name: 'release',
               headSha: args[args.indexOf('--commit') + 1] ?? '',
+              event: 'push',
+              displayTitle: 'release',
             },
           ]),
+        )
+      }
+      if (args[0] === 'run' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            jobs: [
+              {
+                name: 'close-issues',
+                status: 'completed',
+                conclusion: input.runConclusion ?? 'success',
+              },
+            ],
+          }),
         )
       }
       if (args[0] === 'issue' && args[1] === 'view') {
@@ -259,8 +311,10 @@ describe('isolated release pipeline end to end', () => {
     const published = await publishPreparedRelease({
       root: fixture.automation,
       git: wrapper,
+      gh: ghStub({ release: 'missing' }).gh,
       token: 'app-token',
       config: enabledConfig(fixture.automation),
+      jobId: 'release',
       runId: 'run-e2e',
       now: NOW,
     })
@@ -321,8 +375,10 @@ describe('isolated release pipeline end to end', () => {
     const rejected = await publishPreparedRelease({
       root: fixture.automation,
       git: wrapper,
+      gh: ghStub({ release: 'missing' }).gh,
       token: 'app-token',
       config: enabledConfig(fixture.automation),
+      jobId: 'release',
       runId: 'run-e2e',
       now: NOW,
     })
@@ -349,8 +405,10 @@ describe('isolated release pipeline end to end', () => {
     const first = await publishPreparedRelease({
       root: fixture.automation,
       git: wrapper,
+      gh: ghStub({ release: 'missing' }).gh,
       token: 'app-token',
       config: enabledConfig(fixture.automation),
+      jobId: 'release',
       runId: 'run-e2e',
       now: NOW,
     })
@@ -362,8 +420,10 @@ describe('isolated release pipeline end to end', () => {
     const retried = await publishPreparedRelease({
       root: fixture.automation,
       git: wrapper,
+      gh: ghStub({ release: 'missing' }).gh,
       token: 'app-token',
       config: enabledConfig(fixture.automation),
+      jobId: 'release',
       runId: 'run-e2e',
       now: NOW + 30_000,
     })
@@ -393,18 +453,20 @@ describe('isolated release pipeline end to end', () => {
     expect(failed.incident?.status).toBe('created')
     expect(failedGh.creates()).toBe(1)
     // A confirmed tag without its GitHub Release is partial publication: resume the release stage.
-    git(fixture.automation, [
-      'push',
-      '-q',
-      'origin',
-      `${fixture.commit}:refs/heads/release-candidate`,
-    ])
+    git(fixture.automation, ['push', '-q', 'origin', `${fixture.commit}:refs/heads/main`])
     git(fixture.remote, ['tag', 'v1.2.4', fixture.commit])
     git(fixture.automation, ['fetch', '-q', '--tags', 'origin'])
     await updateReleaseState(fixture.automation, (current) =>
       current === undefined
         ? undefined
-        : { ...current, phase: 'ci_pending', escalation: undefined },
+        : {
+            ...current,
+            phase: 'ci_pending',
+            escalation: undefined,
+            workflowRun: undefined,
+            lastErrorStage: undefined,
+            lastError: undefined,
+          },
     )
     const partialGh = ghStub({ release: 'missing' })
     const partial = await statusRelease({
@@ -421,7 +483,14 @@ describe('isolated release pipeline end to end', () => {
     await updateReleaseState(fixture.automation, (current) =>
       current === undefined
         ? undefined
-        : { ...current, phase: 'ci_pending', escalation: undefined },
+        : {
+            ...current,
+            phase: 'ci_pending',
+            escalation: undefined,
+            workflowRun: undefined,
+            lastErrorStage: undefined,
+            lastError: undefined,
+          },
     )
     const openGh = ghStub({
       release: 'present',
@@ -438,6 +507,7 @@ describe('isolated release pipeline end to end', () => {
     expect(closing.phase).toBe('closing_issues')
     const closedGh = ghStub({
       release: 'present',
+      runConclusion: 'success',
       issues: { 7: { state: 'OPEN', labels: ['wontfix'] } },
     })
     const completed = await statusRelease({
@@ -462,8 +532,10 @@ describe('isolated release pipeline end to end', () => {
     const before = await publishPreparedRelease({
       root: fixture.automation,
       git: wrapper,
+      gh: ghStub({ release: 'missing' }).gh,
       token: 'app-token',
       config: parseBacklogConfig(undefined, fixture.automation),
+      jobId: 'release',
       runId: 'run-e2e',
       now: NOW,
     })
@@ -474,15 +546,21 @@ describe('isolated release pipeline end to end', () => {
     const pushed = await publishPreparedRelease({
       root: fixture.automation,
       git: wrapper,
+      gh: ghStub({ release: 'missing' }).gh,
       token: 'app-token',
       config: enabledConfig(fixture.automation),
+      jobId: 'release',
       runId: 'run-e2e',
       now: NOW,
     })
     expect(pushed.ok).toBe(true)
     // Disabling after an accepted push leaves the release observable and history intact.
     git(fixture.remote, ['tag', 'v1.2.4', fixture.commit])
-    const statusGh = ghStub({ release: 'present', issues: { 7: { state: 'CLOSED', labels: [] } } })
+    const statusGh = ghStub({
+      release: 'present',
+      runConclusion: 'success',
+      issues: { 7: { state: 'CLOSED', labels: [] } },
+    })
     const observed = await statusRelease({
       root: fixture.automation,
       git: defaultCommandRunner,

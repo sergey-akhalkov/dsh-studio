@@ -4,6 +4,10 @@ import {
   CONTINUOUS_EXECUTION_DEFAULTS,
   type ExecutionRegistryState,
   type ExecutionResponse,
+  resolveSessionReviewConfig,
+  SESSION_REVIEW_DEFAULTS,
+  SESSION_REVIEW_INTERVAL_LIMITS,
+  type SessionReviewRecord,
 } from '../../src/host/execution/contracts.ts'
 import {
   type ChangePlanFact,
@@ -15,6 +19,14 @@ import {
   resolveContinuousExecutionSettings as resolveContinuousExecutionConfig,
   type ScopeResolver,
 } from '../../src/host/execution/scope.ts'
+import {
+  advanceSessionReviewClocks,
+  applyValidatedSessionReview,
+  captureSessionReview,
+  emptySessionReviewState,
+  observeSessionReview,
+  validateSessionReviewResult,
+} from '../../src/host/execution/session-review.ts'
 import { apply, Config } from '../../src/host/index.ts'
 
 function plan(tasks: readonly string[], paths: readonly string[]): ChangePlanFact {
@@ -126,14 +138,27 @@ describe('continuous execution configuration', () => {
       config: { enabled: false, maxWriteLanes: 8, assessmentIntervalSeconds: 900 },
     })
     expect(
+      resolveContinuousExecutionConfig(
+        {
+          enabled: true,
+          maxWriteLanes: 6,
+          assessmentIntervalSeconds: 600,
+        },
+        { unattendedExecution: true, reasons: ['controlled qualification fixture'] },
+      ),
+    ).toEqual({
+      ok: true,
+      config: { enabled: true, maxWriteLanes: 6, assessmentIntervalSeconds: 600 },
+    })
+    expect(
       resolveContinuousExecutionConfig({
         enabled: true,
         maxWriteLanes: 6,
         assessmentIntervalSeconds: 600,
       }),
-    ).toEqual({
-      ok: true,
-      config: { enabled: true, maxWriteLanes: 6, assessmentIntervalSeconds: 600 },
+    ).toMatchObject({
+      ok: false,
+      issue: { field: 'continuousExecution.enabled' },
     })
     expect(resolveContinuousExecutionConfig({ assessmentIntervalSeconds: 1 })).toEqual({
       ok: true,
@@ -199,11 +224,16 @@ describe('continuous execution configuration', () => {
     }) as { issues?: readonly { path?: readonly string[]; message?: string }[] }
     expect(standard.issues?.[0]?.message).toContain('continuousExecution.assessmentIntervalSeconds')
     expect(standard.issues?.[0]?.path).toEqual(['continuousExecution', 'assessmentIntervalSeconds'])
+    expect(() =>
+      Config({
+        continuousExecution: { enabled: true, maxWriteLanes: 6, assessmentIntervalSeconds: 600 },
+      } as never),
+    ).toThrow(/continuousExecution\.enabled.*qualification/u)
     const parsed = Config({
-      continuousExecution: { enabled: true, maxWriteLanes: 6, assessmentIntervalSeconds: 600 },
+      continuousExecution: { enabled: false, maxWriteLanes: 6, assessmentIntervalSeconds: 600 },
     }) as unknown as { continuousExecution: Record<string, unknown> }
     expect(parsed.continuousExecution).toEqual({
-      enabled: true,
+      enabled: false,
       maxWriteLanes: 6,
       assessmentIntervalSeconds: 600,
     })
@@ -225,6 +255,382 @@ describe('continuous execution configuration', () => {
   })
 })
 
+describe('session execution review configuration', () => {
+  it('defaults to enabled at 30 active minutes and accepts valid bounded values', () => {
+    expect(SESSION_REVIEW_DEFAULTS).toEqual({ enabled: true, activeIntervalMinutes: 30 })
+    expect(SESSION_REVIEW_INTERVAL_LIMITS).toEqual({ min: 1, max: 1440 })
+    expect(resolveSessionReviewConfig(undefined)).toEqual({
+      ok: true,
+      config: { enabled: true, activeIntervalMinutes: 30 },
+    })
+    expect(resolveSessionReviewConfig({})).toEqual({
+      ok: true,
+      config: { enabled: true, activeIntervalMinutes: 30 },
+    })
+    expect(resolveSessionReviewConfig({ enabled: false, activeIntervalMinutes: 1 })).toEqual({
+      ok: true,
+      config: { enabled: false, activeIntervalMinutes: 1 },
+    })
+    expect(resolveSessionReviewConfig({ activeIntervalMinutes: 1440 })).toEqual({
+      ok: true,
+      config: { enabled: true, activeIntervalMinutes: 1440 },
+    })
+    const parsed = Config({ sessionReview: { activeIntervalMinutes: 45 } }) as unknown as {
+      sessionReview: Record<string, unknown>
+      continuousExecution: Record<string, unknown>
+    }
+    expect(parsed.sessionReview).toEqual({ enabled: true, activeIntervalMinutes: 45 })
+    expect(parsed.continuousExecution).toEqual({
+      enabled: false,
+      maxWriteLanes: 8,
+      assessmentIntervalSeconds: 900,
+    })
+    const defaults = Config({}) as unknown as { sessionReview: Record<string, unknown> }
+    expect(defaults.sessionReview).toEqual({ enabled: true, activeIntervalMinutes: 30 })
+  })
+
+  it('rejects invalid sessionReview fields by full name and keeps legacy continuousExecution compatible', () => {
+    for (const value of [0, -1, 1.5, 1441, Number.NaN, '30', null]) {
+      const resolved = resolveSessionReviewConfig({ activeIntervalMinutes: value })
+      expect(resolved.ok, String(value)).toBe(false)
+      if (resolved.ok) continue
+      expect(resolved.issue.field).toBe('sessionReview.activeIntervalMinutes')
+      expect(resolved.issue.message).toContain('sessionReview.activeIntervalMinutes')
+      if (value !== null) expect(resolved.issue.message).toContain('1 through 1440')
+    }
+    for (const value of ['yes', 1, null]) {
+      const resolved = resolveSessionReviewConfig({ enabled: value })
+      expect(resolved.ok, String(value)).toBe(false)
+      if (resolved.ok) continue
+      expect(resolved.issue.field).toBe('sessionReview.enabled')
+      expect(resolved.issue.message).toContain('sessionReview.enabled')
+    }
+    const unknown = resolveSessionReviewConfig({ nope: true })
+    expect(unknown.ok).toBe(false)
+    if (!unknown.ok) expect(unknown.issue.field).toBe('sessionReview.nope')
+    const notObject = resolveSessionReviewConfig(null)
+    expect(notObject.ok).toBe(false)
+    if (!notObject.ok) expect(notObject.issue.field).toBe('sessionReview')
+    expect(() => Config({ sessionReview: { activeIntervalMinutes: 0 } } as never)).toThrow(
+      /sessionReview\.activeIntervalMinutes/u,
+    )
+    expect(() => Config({ sessionReview: { enabled: 'yes' } } as never)).toThrow(
+      /sessionReview\.enabled/u,
+    )
+    const standard = Config['~standard'].validate({
+      sessionReview: { activeIntervalMinutes: 1441 },
+    }) as { issues?: readonly { path?: readonly string[]; message?: string }[] }
+    expect(standard.issues?.[0]?.message).toContain('sessionReview.activeIntervalMinutes')
+    expect(standard.issues?.[0]?.path).toEqual(['sessionReview', 'activeIntervalMinutes'])
+    expect(() =>
+      Config({
+        continuousExecution: { enabled: false, maxWriteLanes: 4, assessmentIntervalSeconds: 1 },
+        sessionReview: { enabled: true, activeIntervalMinutes: 30 },
+      } as never),
+    ).not.toThrow()
+    expect(() =>
+      Config({
+        continuousExecution: { enabled: false, maxWriteLanes: 4, assessmentIntervalSeconds: 900 },
+        sessionReview: { enabled: 'yes' },
+      } as never),
+    ).toThrow(/sessionReview\.enabled/u)
+  })
+})
+
+describe('session execution review records and observation', () => {
+  it('round-trips durable validated review records with bounded redacted snapshots', () => {
+    const interval = 30 * 60_000
+    const secret = 'secret-token-round-trip'
+    let state = emptySessionReviewState()
+    state = observeSessionReview(
+      state,
+      {
+        workspaceId: '/workspace',
+        sessionId: 'root-1',
+        ownerRequest:
+          'Authorization: Bearer ' +
+          secret +
+          ' Implement the release notes with tests ' +
+          'x'.repeat(4_000),
+        obligations: [{ id: 'ob-1', description: 'Do work' }],
+        childDelegation: 'forbidden',
+        delegationSource: 'direct_owner_event',
+      },
+      1_000,
+      interval,
+    ).state
+    const observed = state.sessions['root-1']
+    expect(observed?.childDelegation).toBe('forbidden')
+    expect(observed?.obligations.map((obligation) => obligation.id)).toContain('ob-1')
+    expect((observed?.ownerRequest ?? '').length).toBeLessThanOrEqual(2_000)
+    expect(observed?.ownerRequest ?? '').not.toContain(secret)
+    expect(observed?.ownerRequest ?? '').toContain('[REDACTED')
+    state = advanceSessionReviewClocks(state, 1_000 + interval, interval)
+    const captured = captureSessionReview(state, 'root-1', 1_000 + interval)
+    expect(captured.ok).toBe(true)
+    if (!captured.ok) return
+    expect(captured.capture.triggerSessionIds).toEqual(['root-1'])
+    expect(captured.capture.obligations.map((obligation) => obligation.id)).toEqual(['ob-1'])
+    expect(captured.capture.prompt).not.toContain(secret)
+    const result = {
+      reviewId: captured.capture.reviewId,
+      inputDigest: captured.capture.inputDigest,
+      summary: 'Reviewed the complete root request.',
+      coveredSessionIds: ['root-1'],
+      obligations: [{ id: 'ob-1', status: 'covered', evidence: ['verified evidence'] }],
+      findings: [],
+      actions: [],
+      bottlenecks: [],
+      usage: { inputTokens: 10, outputTokens: 5, unknown: false },
+    }
+    const validated = validateSessionReviewResult(captured.capture, result, 2_000)
+    expect(validated.ok).toBe(true)
+    if (!validated.ok) return
+    const missing = validateSessionReviewResult(
+      captured.capture,
+      { ...result, obligations: [] },
+      2_000,
+    )
+    expect(missing.ok).toBe(false)
+    if (!missing.ok) expect(missing.reason).toContain('omits captured obligation')
+    const record: SessionReviewRecord = {
+      reviewId: captured.capture.reviewId,
+      rootSessionId: 'root-1',
+      workspaceId: '/workspace',
+      treeSessionIds: ['root-1'],
+      triggerSessionIds: ['root-1'],
+      cause: 'timer',
+      status: 'validated',
+      capturedAt: captured.capture.capturedAt,
+      inputDigest: captured.capture.inputDigest,
+      attempts: 1,
+      retries: 0,
+      validatedAt: 2_000,
+      nextReviewAt: null,
+      coveredSessionIds: ['root-1'],
+      coveredObligations: ['ob-1'],
+      uncoveredObligations: [],
+      missingObligations: [],
+      redFlagIds: [],
+      findingIds: [],
+      actionIds: [],
+      remedyOutcomes: [],
+      usage: {
+        timer: { runs: 1, inputTokens: 10, outputTokens: 5, unknown: false },
+        events: { runs: 0, inputTokens: 0, outputTokens: 0, unknown: false },
+        retries: 0,
+      },
+      inputPreview: captured.capture.storedPreview,
+    }
+    const applied = applyValidatedSessionReview(
+      state,
+      captured.capture,
+      validated.value,
+      record,
+      2_000,
+    )
+    const roundTripped = JSON.parse(JSON.stringify({ state: applied })) as {
+      state: typeof applied
+    }
+    expect(roundTripped.state.history['root-1']).toEqual([record.reviewId])
+    expect(roundTripped.state.reviews[record.reviewId]?.status).toBe('validated')
+    expect(roundTripped.state.reviews[record.reviewId]?.coveredObligations).toEqual(['ob-1'])
+    expect(roundTripped.state.sessions['root-1']?.due).toBe(false)
+    expect(JSON.stringify(roundTripped.state)).not.toContain(secret)
+  })
+
+  it('rejects ambiguous duplicate finding and action ids at validation', () => {
+    const interval = 1_800_000
+    let state = observeSessionReview(
+      emptySessionReviewState(),
+      { workspaceId: '/workspace', sessionId: 'root-duplicate-ids' },
+      1_000,
+      interval,
+    ).state
+    state = advanceSessionReviewClocks(state, 1_000 + interval, interval)
+    const captured = captureSessionReview(state, 'root-duplicate-ids', 1_000 + interval)
+    expect(captured.ok).toBe(true)
+    if (!captured.ok) return
+    const base = {
+      reviewId: captured.capture.reviewId,
+      inputDigest: captured.capture.inputDigest,
+      summary: 'Checked duplicate ids.',
+      coveredSessionIds: ['root-duplicate-ids'],
+      obligations: [],
+      findings: [],
+      actions: [],
+      bottlenecks: [],
+    }
+    const duplicateFindings = validateSessionReviewResult(
+      captured.capture,
+      {
+        ...base,
+        findings: [
+          { id: 'f1', severity: 'high', title: 'First', description: 'First', evidence: [] },
+          { id: 'f1', severity: 'high', title: 'Second', description: 'Second', evidence: [] },
+        ],
+      },
+      2_000,
+    )
+    expect(duplicateFindings.ok).toBe(false)
+    if (!duplicateFindings.ok) expect(duplicateFindings.reason).toContain('duplicate finding id')
+    const duplicateActions = validateSessionReviewResult(
+      captured.capture,
+      {
+        ...base,
+        actions: [
+          { id: 'a1', kind: 'agent_steer', description: 'First action' },
+          { id: 'a1', kind: 'agent_steer', description: 'Second action' },
+        ],
+      },
+      2_000,
+    )
+    expect(duplicateActions.ok).toBe(false)
+    if (!duplicateActions.ok) expect(duplicateActions.reason).toContain('duplicate action id')
+  })
+
+  it('observes ordinary Russian and English prompts with unresolved scope and no write authority', () => {
+    const interval = 30 * 60_000
+    let state = emptySessionReviewState()
+    state = observeSessionReview(
+      state,
+      {
+        workspaceId: '/workspace',
+        sessionId: 'root-ru',
+        ownerRequest: 'Сделай обзор документации и исправь замечания',
+      },
+      10_000,
+      interval,
+    ).state
+    state = observeSessionReview(
+      state,
+      {
+        workspaceId: '/workspace',
+        sessionId: 'root-en',
+        ownerRequest: 'Implement release notes and tests',
+      },
+      10_000,
+      interval,
+    ).state
+    expect(state.sessions['root-ru']?.ownerRequest).toContain('Сделай обзор')
+    expect(state.sessions['root-en']?.ownerRequest).toContain('Implement release notes')
+    expect(state.sessions['root-ru']?.role).toBe('root')
+    expect(state.sessions['root-en']?.role).toBe('root')
+    expect(state.sessions['root-ru']?.obligations).toHaveLength(1)
+    expect(state.sessions['root-en']?.obligations).toHaveLength(1)
+    expect(state.sessions['root-ru']?.status).toBe('active')
+    expect(state.sessions['root-en']?.status).toBe('active')
+  })
+
+  it('retains original and clarification requirements for complete review coverage', () => {
+    const interval = 30 * 60_000
+    let state = emptySessionReviewState()
+    const prefix = 'Work through the release checklist. '
+    const original = `${prefix}${'x'.repeat(732 - prefix.length - 'REPORT_B'.length)}REPORT_B`
+    const clarification = 'Clarification: keep REPORT_B open until it is verified.'
+    state = observeSessionReview(
+      state,
+      {
+        workspaceId: '/workspace',
+        sessionId: 'root-requirements',
+        ownerRequest: original,
+        requestEventId: 'user:1',
+      },
+      1_000,
+      interval,
+    ).state
+    state = observeSessionReview(
+      state,
+      {
+        workspaceId: '/workspace',
+        sessionId: 'root-requirements',
+        ownerRequest: clarification,
+        requestEventId: 'clarification:2',
+      },
+      1_000 + 10 * 60_000,
+      interval,
+    ).state
+    const session = state.sessions['root-requirements']
+    expect(session?.ownerRequests?.map((request) => request.text)).toEqual([
+      original,
+      clarification,
+    ])
+    expect(session?.ownerRequests?.every((request) => request.complete)).toBe(true)
+    expect(session?.ownerRequestGap).toBeUndefined()
+    expect(session?.obligations.filter((entry) => entry.status === 'open')).toHaveLength(2)
+    state = advanceSessionReviewClocks(state, 1_000 + interval, interval)
+    const captured = captureSessionReview(state, 'root-requirements', 1_000 + interval)
+    expect(captured.ok).toBe(true)
+    if (!captured.ok) return
+    expect(captured.capture.ownerRequests.map((request) => request.text)).toEqual([
+      original,
+      clarification,
+    ])
+    expect(captured.capture.prompt).toContain('REPORT_B')
+    expect(captured.capture.prompt).toContain(clarification)
+    const base = {
+      reviewId: captured.capture.reviewId,
+      inputDigest: captured.capture.inputDigest,
+      summary: 'Reviewed both owner requirements.',
+      coveredSessionIds: ['root-requirements'],
+      findings: [],
+      actions: [],
+      bottlenecks: [],
+    }
+    const truncated = validateSessionReviewResult(
+      captured.capture,
+      {
+        ...base,
+        obligations: captured.capture.obligations.slice(1).map((obligation) => ({
+          id: obligation.id,
+          status: 'covered',
+          evidence: ['verified later requirement only'],
+        })),
+      },
+      2_000,
+    )
+    expect(truncated.ok).toBe(false)
+    if (!truncated.ok) expect(truncated.reason).toContain('omits captured obligation')
+    const complete = validateSessionReviewResult(
+      captured.capture,
+      {
+        ...base,
+        obligations: captured.capture.obligations.map((obligation) => ({
+          id: obligation.id,
+          status: 'covered',
+          evidence: ['verified original and clarification'],
+        })),
+      },
+      2_000,
+    )
+    expect(complete.ok).toBe(true)
+  })
+
+  it('exposes a visible coverage gap when owner requirement storage is incomplete', () => {
+    const interval = 30 * 60_000
+    let state = emptySessionReviewState()
+    state = observeSessionReview(
+      state,
+      {
+        workspaceId: '/workspace',
+        sessionId: 'root-oversized',
+        ownerRequest: `${'x'.repeat(16_500)}TAIL_REQUIREMENT`,
+        requestEventId: 'user:1',
+      },
+      1_000,
+      interval,
+    ).state
+    const session = state.sessions['root-oversized']
+    expect(session?.ownerRequests?.[0]?.complete).toBe(false)
+    expect(session?.ownerRequestGap).toContain('stored incomplete')
+    state = advanceSessionReviewClocks(state, 1_000 + interval, interval)
+    const captured = captureSessionReview(state, 'root-oversized', 1_000 + interval)
+    expect(captured.ok).toBe(false)
+    if (captured.ok) return
+    expect(captured.reason).toContain('incomplete')
+    expect(captured.reason).toContain('coverage gap')
+  })
+})
 describe('automatic owner intake and complete scope reconciliation', () => {
   it('registers the complete requested outcome from an authenticated owner message', async () => {
     const { service } = setup()

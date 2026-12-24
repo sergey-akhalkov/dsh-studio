@@ -52,6 +52,8 @@ export type MergeStateUpdate = {
 };
 /** The workspace-relative merge state path for one change. */
 export declare function mergeStatePath(change: string): string;
+/** The durable witness that a merge attempt was established for this change. */
+export declare function mergeAttemptPath(change: string): string;
 /** Read the merge state; a missing record is the valid initial condition. */
 export declare function readMergeState(workspace: string, change: string): Promise<MergeStateRead>;
 /** Write one merge state atomically: a temp file beside it, then a rename. */
@@ -128,6 +130,15 @@ export interface ChangeDirectory {
 }
 /** Resolve the change's active or archived directory in the workspace. */
 export declare function resolveChangeDirectory(workspace: string, change: string): Promise<ChangeDirectory>;
+/**
+ * Apply one capability delta to its main spec the way the standard archive
+ * synchronizes it: MODIFIED replaces the named requirement, REMOVED deletes it,
+ * ADDED appends it, and the rest of the file is untouched. Undefined when the
+ * main spec did not exist before the archive (a new capability).
+ */
+export declare function syncedSpec(main: string | undefined, delta: string): string | undefined;
+/** Compare a delta's requirements against a main spec created by the archive. */
+export declare function newCapabilityMatches(delta: string, main: string): boolean;
 export interface ArchiveTransitionInput {
     readonly workspace: string;
     readonly change: string;
@@ -244,12 +255,6 @@ export declare function mergeStateStatusOf(merge: MergeStateRead | undefined): {
     readonly detail?: string;
     readonly remedy?: string;
 };
-/**
- * Verify that an integration PASS still covers the current branch through
- * commits that are only exact automatic base merges. The reviewed commit and
- * its plan stay the evidence; a clean base update may legitimately change owned
- * paths, while any self implementation edit or plan edit refuses coverage.
- */
 export declare function verifyCleanIntegrationCoverage(input: {
     readonly workspace: string;
     readonly change: string;
@@ -275,9 +280,28 @@ export declare function verifyIntegrationCoverage(input: {
     readonly branchHead?: string;
     readonly baseHead?: string;
     readonly baseRef?: string;
+    /** Allow a matching scoped PASS across commits outside the owned surface. */
+    readonly allowScopedHeadAdvance?: boolean;
     readonly runGit?: GitRunner;
     readonly signal?: AbortSignal;
 }): Promise<IntegrationCoverageResult>;
+/**
+ * Whether a scoped integration PASS still covers the current reviewed inputs
+ * after HEAD moved only outside the change's owned surface. Status and start
+ * suppression use this narrower currency rule; final merge authorization keeps
+ * the strict clean-transition check.
+ */
+export declare function verifyScopedIntegrationCurrent(input: {
+    readonly workspace: string;
+    readonly change: string;
+    readonly record: Readonly<Record<string, unknown>>;
+    readonly branchHead?: string;
+    readonly runGit?: GitRunner;
+    readonly signal?: AbortSignal;
+}): Promise<{
+    readonly ok: boolean;
+    readonly detail?: string;
+}>;
 /**
  * The fail-closed decision an agent or automation obtains immediately before a
  * managed change merge. It re-reads the branch and base, the authoritative

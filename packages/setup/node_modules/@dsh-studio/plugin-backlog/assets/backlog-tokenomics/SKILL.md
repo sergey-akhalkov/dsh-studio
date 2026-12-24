@@ -85,12 +85,18 @@ private record lives in the automation checkout's git-ignored `.dsh/backlog/toke
   A confirmed charge takes precedence over an estimate for the same consumption and is never
   counted twice. Resource values stay beside supported monetary values. Never combine incompatible
   currencies, billing arrangements, or quota units into one ranking or fabricated monetary total.
+  When an unqualified confirmed charge and route-qualified detail charges reference the same expenses,
+  count the overlap once; when references and totals cannot prove whether charges duplicate or are
+  independent, leave monetary effectiveness unknown and fabricate no combined total.
 - Price all four recorded components independently:
   `EstimatedCost = (I * Pi + R * Pr + W * Pw + O * Po) / 1000000`, where `I` is uncached input,
   `R` cache reads, `W` cache writes, and `O` output. Never use `totalTokens` for pricing; a missing
   or inconsistent aggregate total does not affect the component calculation. Codex counts are
   already normalized: never subtract cache reads again or add reasoning to output again.
   Reasoning already included in output is not added twice.
+- Resolve the applicable tariff at each assistant message's own consumption time (or aggregate only
+  within explicit tariff interval boundaries). Consumption on each side of a rate change uses its
+  own interval, and redistributing volume between messages changes the complete estimate.
 - Read the execution route from `assistant/message.data.message.source.provider` and `.model`, never
   from a session title route. A configured sentinel such as `codex-default` is unresolved unless
   explicit evidence or an owner tariff covers that exact route; never guess a model or inherit a
@@ -128,18 +134,47 @@ private record lives in the automation checkout's git-ignored `.dsh/backlog/toke
 - Measure `CostPerVerifiedResult = Sum(AttributedCostOfAllAttemptsInCohort) / VerifiedResultsInCohort`.
   A verified result requires a completed episode and a verified `done` checkpoint with non-empty
   verification; a `continue` checkpoint or a completed episode without verification does not count.
-  Include unsuccessful attributable work in the numerator; numerator and denominator share cohort
-  eligibility, basis, observation horizon, and cutoff. Zero verified results, incompatible bases,
-  or insufficient observations leave effectiveness unknown. Compare seven- to thirty-day
-  comparable cohorts; later completions never leak into an earlier cutoff. Resource effectiveness
-  identifies its native unit per verified result. Reviews, merges, or archived changes alone never
-  establish a verified result or human acceptance.
+  Select episodes by start time and attribute consumption by event time; the eligible cohort
+  numerator uses only those episodes' in-window spend, while boundary-start episodes stay outside
+  cohort efficiency yet remain in event-time window spend totals. Include unsuccessful attributable
+  work in the numerator; numerator and denominator share cohort eligibility, basis, observation
+  horizon, and cutoff. Zero verified results, incompatible bases, or insufficient observations leave
+  effectiveness unknown. Compare seven- to thirty-day comparable cohorts; later completions never
+  leak into an earlier cutoff. Resource effectiveness identifies its native unit per verified
+  result. Reviews, merges, or archived changes alone never establish a verified result or human
+  acceptance.
+- Compute outcome counts, percentiles, verified-result denominators, and cost per verified result
+  over the complete start-time eligible cohort before any bounded episode detail cap; report the
+  omitted detail count without truncating those measurements.
+- When comparable attributable confirmed charges cover the measured cohort, use those charges as the
+  confirmed primary cost per verified result basis. An unqualified `default` charge covers the whole
+  measured cohort; route-qualified charges cover only their measured routes and `attempts` covers
+  only attributed independent attempts; unmatched populations establish no coverage. Charge
+  populations and measured groups must match in both directions, so an extra unmatched charge leaves
+  whole-cohort monetary effectiveness unknown even when measured routes are otherwise fully covered.
+  Keep native resource metrics separate beside supported monetary values, and refuse incompatible
+  currencies or partial or incomplete confirmed-charge bases rather than blending modes or
+  populations. Use component coverage over the same start-time eligible cohort as the effectiveness
+  numerator and denominator; incomplete component usage in boundary-crossing work remains a separate
+  window diagnostic.
 
 ## Ranking, baselines, and guardrails
 
 - Daily ranking uses the current window's actual exposure and occurrence frequency; historical
-  frequency is supporting context only and never transfers into today's count. Preserve the sign and
-  unit of `DailySaving = Sum(ObservedCost - AttainableBaselineCost)`; an increase is negative saving.
+  frequency is supporting context only and never transfers into today's count. Requested-window
+  observations keep observed exposure and sample counts as history, while confirmed current-day
+  exposure is collected only from the current `[T-24h, T)` window for every selector and counts
+  actual eligible current-window firings rather than the matched sample size; a single current firing
+  can confirm exposure without a current control pair, while comparative matched counts and
+  sufficiency stay with the requested window. Determine comparability by actual measured population
+  and basis, keeping each signal id separate, so different signals over one measured episode
+  population and resource basis rank together while truly different populations stay incompatible.
+  Historical-only candidates and measurement gaps with
+  zero current exposure stay private and unranked, and gaps rank by confirmed current exposure.
+  Preserve the sign and unit of `DailySaving = Sum(ObservedCost - AttainableBaselineCost)`; an
+  increase is negative saving. Sum comparative per-episode differences over confirmed current-window
+  affected executions, keep the median difference as the comparative metric, and leave daily saving
+  unknown when current exposure is unconfirmed.
   Prefer baselines in order: controlled cause removal, comparable successful execution, confirmed
   historical performance under comparable conditions, then a demonstrably attainable budget. A
   budget without demonstrated attainability is a private signal only. Never sum overlapping
@@ -164,6 +199,10 @@ private record lives in the automation checkout's git-ignored `.dsh/backlog/toke
   verification, increased owner intervention, unexplained process effort, or a higher
   cost-per-verified-result despite lower total expenditure block verified optimization.
   Unavailable material guardrails block the claim; scorecard associations never establish cause.
+  Use the matched scorecard comparisons and cohort statistics carried by the shared evidence source;
+  guardrail checks and comparative candidates derive from that collection, and a matched speed
+  regression blocks candidate qualification. Association alone never establishes a verified
+  optimization or its mechanism.
 - Investigate child attribution first. When unlinked child sessions carry recorded usage, establish
   current exposure and check whether existing parent links, delegation records, workflow evidence,
   and episode boundaries already resolve ownership. If they do, request no redundant
@@ -182,8 +221,12 @@ private record lives in the automation checkout's git-ignored `.dsh/backlog/toke
   improvement (stop routine recurrence comments), a missed target (remaining supported loss may
   enter normal ranking), a demonstrated regression (evaluate under ordinary selection), and
   insufficient follow-up evidence (stay pending, leave the issue unchanged). A merged or archived
-  change, lower token volume, or absent observations never proves success. Never close an issue or
-  grant approval automatically.
+  change, lower token volume, or absent observations never proves success. Record each private
+  verdict in the window completion's `followUps` and pass stored verdicts into existing-work
+  reconciliation. Use the latest confirmed verdict for the finding identity before merged, archived,
+  or implemented flags: an improved finding has no public action, a pending verdict leaves the
+  existing issue unchanged, and missed-target and regressed findings stay eligible even after a
+  merged implementing pull request. Never close an issue or grant approval automatically.
 
 ## Investigation budget and research isolation
 
@@ -242,9 +285,10 @@ covered app-authored open canonical issue receives one occurrence comment; a clo
 may be reopened with its occurrence comment; full coverage without an eligible issue, a foreign
 equivalent issue, or an uncertain association suppresses automatic duplication; a partly covered
 candidate admits only an independently supported uncovered remainder; implemented work keeps
-verification pending. If the rank leader has no eligible public action, select the next eligible
-candidate and preserve both its actual rank and the explanation. Never remove covered candidates
-from the ranking.
+verification pending. Apply reconciliation eligibility to optimization and measurement-request
+selection after original ranking: if the rank leader has no eligible public action, select the next
+eligible candidate or request, preserve both its actual rank and the explanation, and return quiet
+when none remains eligible. Never remove covered candidates from the ranking.
 
 ## Confidentiality and private report
 

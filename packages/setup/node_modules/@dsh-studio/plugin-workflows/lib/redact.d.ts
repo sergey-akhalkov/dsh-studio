@@ -5,6 +5,11 @@
  * Replacing the whole summary is deliberate: a parser miss can lose text, never
  * leak a credential.
  */
+/**
+ * Replace absolute private paths with a marker or their bounded basename.
+ * Quoted paths may contain spaces; unquoted paths end at the first delimiter.
+ */
+export declare function redactPrivatePaths(text: string, replacement?: 'basename' | 'marker'): string;
 /** The marker a key-based field or a whole untrusted payload becomes. */
 export declare const REDACTED = "[REDACTED]";
 /** The marker a summary carrying any credential shape becomes. */

@@ -23,6 +23,7 @@ export interface ReleaseNotesEvidence {
         readonly name: string;
         readonly directory: string;
         readonly issues: readonly number[];
+        readonly summary: string;
     }[];
     readonly pullRequests: readonly {
         readonly number: number;
@@ -51,6 +52,21 @@ export declare function listedCommits(evidence: ReleaseNotesEvidence): ReleaseNo
  * The function is deterministic: the same evidence and draft render the same bytes.
  */
 export declare function renderReleaseNotes(evidence: ReleaseNotesEvidence, draft: string): string;
+/** The planned release facts a canonical notes document is bound to. */
+export interface ReleaseNotesDocumentExpectations {
+    readonly version: string;
+    readonly baselineTag: string;
+    readonly head: string;
+    readonly repository?: string;
+    /** The exact eligible completed issue set the document must link. */
+    readonly issues?: readonly number[];
+}
+/**
+ * Validate the entire notes document against the canonical Host layout for the
+ * release facts. No content may precede the version heading, and every section
+ * and issue link must have its canonical shape.
+ */
+export declare function validateReleaseNotesDocument(text: string, expected: ReleaseNotesDocumentExpectations): string[];
 /**
  * Check one notes file against the planned release. It returns the problems, so
  * the caller refuses a tree it cannot bind to the plan; an empty list accepts it.

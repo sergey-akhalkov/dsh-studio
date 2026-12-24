@@ -4,11 +4,11 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkCheckout } from '@dsh-studio/plugin-dependencies';
 import { buildBoardTool } from './board.js';
-import { defaultCommandRunner } from './command.js';
+import { defaultCommandRunner, dependencyCommandRunner } from './command.js';
 import { readBacklogConfig, trackerBoundaryError } from './config.js';
 import { buildDependencyTool } from './dependency.js';
 import { fetchGithubApi, mintInstallationToken, readPrivateKey, } from './github.js';
-import { buildImplementationTool, } from './implementation.js';
+import { buildImplementationTool, integrationPassContractError, integrationStatusContractError, mergeAuthorizationContractError, mergeBaseUpdateContractError, } from './implementation.js';
 import { buildIssueTool } from './issue-delivery.js';
 import { buildMonitorTool } from './monitor.js';
 import { PERFORMANCE_JOB, PROJECT_EVIDENCE_SERVICE, } from './performance-contract.js';
@@ -162,18 +162,38 @@ export function reviewStatusService(service) {
     if (!isRecord(service) || typeof service.summaries !== 'function')
         return undefined;
     const summaries = service.summaries.bind(service);
+    const integrationPass = typeof service.integrationPass === 'function'
+        ? service.integrationPass.bind(service)
+        : undefined;
+    const integrationStatus = typeof service.integrationStatus === 'function'
+        ? service.integrationStatus.bind(service)
+        : undefined;
     return {
         summaries,
-        ...(typeof service.integrationPass === 'function'
-            ? {
-                integrationPass: service.integrationPass.bind(service),
-            }
-            : {}),
-        ...(typeof service.integrationStatus === 'function'
-            ? {
-                integrationStatus: service.integrationStatus.bind(service),
-            }
-            : {}),
+        ...(integrationPass === undefined
+            ? {}
+            : {
+                integrationPass: async (workspace, change) => {
+                    const result = await integrationPass(workspace, change);
+                    const problem = integrationPassContractError(result);
+                    if (problem !== undefined) {
+                        throw new Error(`the workflows integrationPass response is incompatible: ${problem}`);
+                    }
+                    return result;
+                },
+            }),
+        ...(integrationStatus === undefined
+            ? {}
+            : {
+                integrationStatus: async (workspace, change) => {
+                    const result = await integrationStatus(workspace, change);
+                    const problem = integrationStatusContractError(result);
+                    if (problem !== undefined) {
+                        throw new Error(`the workflows integrationStatus response is incompatible: ${problem}`);
+                    }
+                    return result;
+                },
+            }),
         ...(typeof service.sectionVerdicts === 'function'
             ? {
                 sectionVerdicts: service.sectionVerdicts.bind(service),
@@ -207,9 +227,25 @@ export function mergeGateService(service) {
         typeof service.baseUpdate !== 'function') {
         return undefined;
     }
+    const authorize = service.authorize.bind(service);
+    const baseUpdate = service.baseUpdate.bind(service);
     return {
-        authorize: service.authorize.bind(service),
-        baseUpdate: service.baseUpdate.bind(service),
+        authorize: async (input) => {
+            const result = await authorize(input);
+            const problem = mergeAuthorizationContractError(result);
+            if (problem !== undefined) {
+                throw new Error(`the workflows merge gate authorization response is incompatible: ${problem}`);
+            }
+            return result;
+        },
+        baseUpdate: async (input) => {
+            const result = await baseUpdate(input);
+            const problem = mergeBaseUpdateContractError(result);
+            if (problem !== undefined) {
+                throw new Error(`the workflows merge gate base-update response is incompatible: ${problem}`);
+            }
+            return result;
+        },
     };
 }
 /**
@@ -568,6 +604,9 @@ export function apply(ctx) {
             git: defaultCommandRunner,
             openspec: defaultCommandRunner,
             token,
+            sessions,
+            schedule: seams.schedule,
+            callerSessionId: callerSessionIdOf,
             reviews: () => {
                 try {
                     return ctx.get('workflowsReviewStatus');
@@ -587,6 +626,9 @@ export function apply(ctx) {
             reviews,
             mergeGate,
             receipts,
+            sessions,
+            schedule: seams.schedule,
+            callerSessionId: callerSessionIdOf,
             readConfig,
             now: () => Date.now(),
         }),
@@ -615,7 +657,7 @@ export function apply(ctx) {
             resolveRoot: workspaceOf,
             git: defaultCommandRunner,
             gh: defaultCommandRunner,
-            run: defaultCommandRunner,
+            run: dependencyCommandRunner,
             readConfig,
             token,
             check: (input) => checkCheckout(input),

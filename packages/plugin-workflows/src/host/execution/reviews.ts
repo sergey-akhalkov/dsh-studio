@@ -8,11 +8,14 @@ import { CHANGE_NAME } from '../command-parse.js'
 import { type Definition, reviewIdentityOf, type Step } from '../definitions.js'
 import {
   currentSpecDigest,
+  declaresSkipSpecs,
+  integrationWorkspaceError,
   MAX_REVIEW_RECORD_BYTES,
   readWorkspaceFile,
   reviewedDigestError,
 } from '../evidence.js'
 import {
+  commitIdentity,
   defaultGit,
   type GitRunner,
   ignoredForDigest,
@@ -20,8 +23,14 @@ import {
   repositoryRootStrict,
   resolveCommit,
 } from '../git.js'
+import { HostAuth } from '../host-auth.js'
+import { integrationConformanceStatus } from '../integration-conformance.js'
 import { archivedChangeReadiness, evaluateIntegrationReadiness } from '../integration-readiness.js'
-import { readLaneHandoff, recordLaneDelivery, recordLaneDispatch } from '../lane-handoff.js'
+import {
+  readLaneHandoffWithReservations,
+  recordLaneDelivery,
+  recordLaneDispatch,
+} from '../lane-handoff.js'
 import {
   laneRootReservations,
   laneRootStoreRoot,
@@ -30,10 +39,12 @@ import {
   reserveLaneRoot,
 } from '../lane-roots.js'
 import { laneFingerprint, PLAN_LANE_ID } from '../lanes.js'
-import { verifyArchiveTransition } from '../merge-authorization.js'
+import { verifyArchiveTransition, verifyCleanIntegrationCoverage } from '../merge-authorization.js'
+import { strictPortableApprovalError } from '../parity.js'
 import {
   type ReviewRecord,
   reviewDigest,
+  reviewPhase,
   type SectionReview,
   sectionReviewDigest,
 } from '../review.js'
@@ -48,6 +59,7 @@ import {
   reviewStartCommand,
   settledReviewCovers,
 } from '../review-status.js'
+import { integrationConformanceLedgerDetail, readExpectedConformance } from '../spec-conformance.js'
 import {
   findTaskOf,
   numberedTasks,
@@ -63,6 +75,7 @@ import {
   type ChangeLeadAssignment,
   type ExecutionChild,
 } from './contracts.js'
+import { executionCoordinationPaths } from './registry.js'
 
 /**
  * Managed review admission, findings routing, code-only corrections and the
@@ -125,6 +138,91 @@ export interface ChangeLeadBinding {
   readonly assignment: ChangeLeadAssignment
   /** Claimed generation; omitted uses the assignment's recorded generation. */
   readonly generation?: number
+  /** Set by an authenticated Host/manager read of the current registry state. */
+  readonly authoritative?: boolean
+}
+
+/**
+ * Re-read the authenticated registry before any delegated mutation so a
+ * confirmed replacement generation immediately revokes the previous physical
+ * session's handoff, tick, assembly and review rights.
+ */
+async function liveChangeLeadBinding(
+  workspace: string,
+  binding: ChangeLeadBinding,
+): Promise<
+  | { readonly ok: true; readonly binding: ChangeLeadBinding }
+  | { readonly ok: false; readonly code: string; readonly reason: string }
+> {
+  if (binding.authoritative === true) return { ok: true, binding }
+  let paths: Awaited<ReturnType<typeof executionCoordinationPaths>>
+  try {
+    paths = await executionCoordinationPaths(workspace)
+  } catch {
+    return { ok: true, binding }
+  }
+  let text: string
+  try {
+    text = await readFile(join(paths.directory, 'workflows-state.json'), 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { ok: true, binding }
+    return {
+      ok: false,
+      code: 'store_unreadable',
+      reason: 'the authenticated execution registry is unreadable',
+    }
+  }
+  let raw: unknown
+  try {
+    raw = JSON.parse(text)
+  } catch {
+    return {
+      ok: false,
+      code: 'store_unreadable',
+      reason: 'the authenticated execution registry is not valid JSON',
+    }
+  }
+  if (
+    !isRecord(raw) ||
+    raw.version !== 1 ||
+    !isRecord(raw.state) ||
+    typeof raw.signature !== 'string'
+  ) {
+    return {
+      ok: false,
+      code: 'store_unreadable',
+      reason: 'the authenticated execution registry is malformed',
+    }
+  }
+  const auth = await HostAuth.load().catch(() => undefined)
+  if (
+    auth === undefined ||
+    !auth.verify('workflows/execution-state/v1', raw.state, raw.signature)
+  ) {
+    return {
+      ok: false,
+      code: 'store_unreadable',
+      reason: 'the authenticated execution registry cannot be verified',
+    }
+  }
+  const state = raw.state as {
+    readonly changeLeads?: Readonly<Record<string, ChangeLeadAssignment>>
+  }
+  const live = state.changeLeads?.[binding.assignment.change]
+  if (live === undefined) {
+    return {
+      ok: false,
+      code: 'inactive_assignment',
+      reason: `change "${binding.assignment.change}" has no current authenticated Change Lead assignment`,
+    }
+  }
+  return {
+    ok: true,
+    binding: {
+      assignment: live,
+      ...(binding.generation === undefined ? {} : { generation: binding.generation }),
+    },
+  }
 }
 
 function changeLeadRefusal(
@@ -539,6 +637,18 @@ function manualStartCovers(
 export async function submitManagedReviewStarts(
   input: ManagedReviewStartInput,
 ): Promise<ManagedReviewSubmission[]> {
+  if (input.changeLead !== undefined) {
+    const liveBinding = await liveChangeLeadBinding(input.workspace, input.changeLead)
+    if (!liveBinding.ok) {
+      return input.targets.map((target) => ({
+        target,
+        status: 'refused' as const,
+        ...(target.handoffIds === undefined ? {} : { handoffIds: target.handoffIds }),
+        reason: `${liveBinding.code}: ${liveBinding.reason}`,
+      }))
+    }
+    input = { ...input, changeLead: liveBinding.binding }
+  }
   const live = input.live ?? []
   const settled = input.settled ?? []
   const manualStarts = input.manualStarts ?? []
@@ -574,54 +684,98 @@ export async function submitManagedReviewStarts(
         })
         continue
       }
+    }
+    const reviewSpec = target.definition.steps.find((entry) => entry.executor === 'review')?.review
+    const canonicalReviewWorkspace =
+      input.changeLead?.assignment.canonicalWorkspace ?? input.workspace
+    let forcedUnit: HandoffReviewUnit | undefined
+    let markdown: string | undefined
+    if (
+      input.changeLead !== undefined &&
+      reviewSpec?.scope === 'task' &&
+      target.handoffIds !== undefined &&
+      target.handoffIds.length > 0
+    ) {
+      const assignment = input.changeLead.assignment
+      if (assignment.leadSessionId === undefined) {
+        submissions.push({
+          kind: 'done',
+          result: {
+            target,
+            status: 'refused',
+            handoffIds: target.handoffIds,
+            reason: 'the Change Lead has no active physical session for this handoff review',
+          },
+        })
+        continue
+      }
+      const resolvedHandoff = await resolveHandoffReviewUnit({
+        workspace: input.workspace,
+        handoffIds: target.handoffIds,
+        leadSessionId: assignment.leadSessionId,
+        definition: target.definition,
+        change: target.change,
+        changeLead: input.changeLead,
+        ...(target.reviewWorkspace === undefined
+          ? {}
+          : { reviewWorkspace: target.reviewWorkspace }),
+      })
+      if (!resolvedHandoff.ok) {
+        submissions.push({
+          kind: 'done',
+          result: {
+            target,
+            status: 'refused',
+            handoffIds: target.handoffIds,
+            reason: resolvedHandoff.reason,
+          },
+        })
+        continue
+      }
+      const unit = resolvedHandoff.unit
+      const unitMarkdown = await readPlan(unit.reviewWorkspace, target.change)
+      const selectorResolved = resolveManagedTarget(input.workspace, target, unitMarkdown)
+      const matchesUnit =
+        selectorResolved.ok &&
+        selectorResolved.value.unitKey === unit.unitKey &&
+        sameIdSet(selectorResolved.value.covered, unit.covered) &&
+        (target.unitKey === undefined || target.unitKey === unit.unitKey) &&
+        (target.covered === undefined || sameIdSet([...target.covered], [...unit.covered]))
+      if (!matchesUnit) {
+        submissions.push({
+          kind: 'done',
+          result: {
+            target,
+            status: 'refused',
+            handoffIds: target.handoffIds,
+            reason:
+              'the requested review selector, unitKey or covered task set does not match the verified handoff unit',
+          },
+        })
+        continue
+      }
+      forcedUnit = unit
+      markdown = unitMarkdown
+    } else {
       if (
         target.reviewWorkspace !== undefined &&
-        foldPath(target.reviewWorkspace) !==
-          foldPath(input.changeLead.assignment.canonicalWorkspace)
+        foldPath(target.reviewWorkspace) !== foldPath(canonicalReviewWorkspace)
       ) {
-        const reviewSpec = target.definition.steps.find(
-          (entry) => entry.executor === 'review',
-        )?.review
-        const leadSessionId = input.changeLead.assignment.leadSessionId
-        let handoffVerified = false
-        if (
-          reviewSpec?.scope === 'task' &&
-          target.handoffIds !== undefined &&
-          target.handoffIds.length > 0 &&
-          leadSessionId !== undefined
-        ) {
-          const resolvedHandoff = await resolveHandoffReviewUnit({
-            workspace: input.workspace,
-            handoffIds: target.handoffIds,
-            leadSessionId,
-            definition: target.definition,
-            change: target.change,
-            changeLead: input.changeLead,
-            reviewWorkspace: target.reviewWorkspace,
-          })
-          handoffVerified =
-            resolvedHandoff.ok &&
-            foldPath(resolvedHandoff.unit.reviewWorkspace) === foldPath(target.reviewWorkspace)
-        }
-        if (!handoffVerified) {
-          submissions.push({
-            kind: 'done',
-            result: {
-              target,
-              status: 'refused',
-              ...(target.handoffIds === undefined ? {} : { handoffIds: target.handoffIds }),
-              reason:
-                'a Change Lead review start must read its canonical change workspace or a verified task handoff worktree',
-            },
-          })
-          continue
-        }
+        submissions.push({
+          kind: 'done',
+          result: {
+            target,
+            status: 'refused',
+            ...(target.handoffIds === undefined ? {} : { handoffIds: target.handoffIds }),
+            reason:
+              'a review start outside the canonical change workspace is allowed only for a task-review verified against the current handoff assignment; whole-spec and integration reviews stay canonical',
+          },
+        })
+        continue
       }
-    }
-    let markdown: string | undefined
-    const spec = target.definition.steps.find((entry) => entry.executor === 'review')?.review
-    if (spec?.scope === 'task') {
-      markdown = await readPlan(target.reviewWorkspace ?? input.workspace, target.change)
+      if (reviewSpec?.scope === 'task') {
+        markdown = await readPlan(target.reviewWorkspace ?? input.workspace, target.change)
+      }
     }
     const resolved = resolveManagedTarget(input.workspace, target, markdown)
     if (!resolved.ok) {
@@ -705,21 +859,37 @@ export async function submitManagedReviewStarts(
       })
       continue
     }
-    const request: ManagedReviewStartRequest = {
-      explicit: true,
-      action: 'start',
-      definitionId: target.definition.id,
-      change: target.change,
-      ...(value.selector?.section === undefined ? {} : { section: value.selector.section }),
-      ...(value.selector?.task === undefined ? {} : { task: value.selector.task }),
-      unitKey: value.unitKey,
-      command: value.command,
-      reviewWorkspace: value.reviewWorkspace,
-      ...(value.covered.length === 0 ? {} : { covered: value.covered }),
-      ...(target.digest === undefined ? {} : { digest: target.digest }),
-      ...(target.scopeDigest === undefined ? {} : { scopeDigest: target.scopeDigest }),
-      ...(target.handoffIds === undefined ? {} : { handoffIds: target.handoffIds }),
-    }
+    const request: ManagedReviewStartRequest =
+      forcedUnit === undefined
+        ? {
+            explicit: true,
+            action: 'start',
+            definitionId: target.definition.id,
+            change: target.change,
+            ...(value.selector?.section === undefined ? {} : { section: value.selector.section }),
+            ...(value.selector?.task === undefined ? {} : { task: value.selector.task }),
+            unitKey: value.unitKey,
+            command: value.command,
+            reviewWorkspace: value.reviewWorkspace,
+            ...(value.covered.length === 0 ? {} : { covered: value.covered }),
+            ...(target.digest === undefined ? {} : { digest: target.digest }),
+            ...(target.scopeDigest === undefined ? {} : { scopeDigest: target.scopeDigest }),
+            ...(target.handoffIds === undefined ? {} : { handoffIds: target.handoffIds }),
+          }
+        : {
+            explicit: true,
+            action: 'start',
+            definitionId: forcedUnit.definitionId,
+            change: forcedUnit.change,
+            section: forcedUnit.selector,
+            unitKey: forcedUnit.unitKey,
+            command: forcedUnit.command,
+            reviewWorkspace: forcedUnit.reviewWorkspace,
+            covered: forcedUnit.covered,
+            ...(target.digest === undefined ? {} : { digest: target.digest }),
+            ...(target.scopeDigest === undefined ? {} : { scopeDigest: target.scopeDigest }),
+            handoffIds: forcedUnit.handoffIds,
+          }
     // Attach the rejection handler when the request is created so one immediate
     // failure cannot become an unhandled rejection while later targets prepare.
     const promise = Promise.resolve()
@@ -1108,18 +1278,23 @@ export type ManagedFindingsRouteResult =
 export async function routeManagedFindings(
   input: ManagedFindingsInput,
 ): Promise<ManagedFindingsRouteResult> {
+  let effectiveInput = input
   const { workspace, change, definition, record } = input
   if (!CHANGE_NAME.test(change)) return { ok: false, reason: 'the change name is invalid' }
-  if (input.changeLead !== undefined) {
-    const refusal = changeLeadRefusal(input.changeLead, {
+  if (effectiveInput.changeLead !== undefined) {
+    const live = await liveChangeLeadBinding(workspace, effectiveInput.changeLead)
+    if (!live.ok) return { ok: false, reason: live.reason }
+    const binding = live.binding
+    effectiveInput = { ...effectiveInput, changeLead: binding }
+    const refusal = changeLeadRefusal(binding, {
       change,
       workspace,
       operation: 'findings_repair',
     })
     if (refusal !== undefined) return { ok: false, reason: refusal.reason }
     if (
-      input.changeLead.assignment.leadSessionId !== undefined &&
-      input.accountableOwner !== input.changeLead.assignment.leadSessionId
+      binding.assignment.leadSessionId !== undefined &&
+      effectiveInput.accountableOwner !== binding.assignment.leadSessionId
     ) {
       return {
         ok: false,
@@ -1135,8 +1310,13 @@ export async function routeManagedFindings(
   if (step === undefined || step.review === undefined) {
     return { ok: false, reason: `definition "${definition.id}" has no review step` }
   }
-  const taskReview = step.review.scope === 'task'
-  const wholeSpec = step.review.scope === 'whole' && record.phase === 'spec'
+  const definitionPhase = reviewPhase(step.review.scope, step.review.phase)
+  const taskReview = step.review.scope === 'task' && definitionPhase === 'task'
+  const wholeSpec =
+    step.review.scope === 'whole' &&
+    definitionPhase === 'spec' &&
+    record.scope === 'whole' &&
+    record.phase === 'spec'
   if (!taskReview && !wholeSpec) {
     return {
       ok: false,
@@ -1145,6 +1325,15 @@ export async function routeManagedFindings(
   }
   if (record.rule !== reviewIdentityOf(definition, step)) {
     return { ok: false, reason: 'the record rule does not match the review definition' }
+  }
+  if (record.phase !== definitionPhase) {
+    return {
+      ok: false,
+      reason: `the record phase "${record.phase}" does not match the review definition phase "${definitionPhase}"`,
+    }
+  }
+  if (taskReview && record.scope !== 'task') {
+    return { ok: false, reason: 'a task-review FINDINGS record must be task scoped' }
   }
   const unit = taskReview
     ? unitIdentityOfRecord(record)
@@ -1163,32 +1352,84 @@ export async function routeManagedFindings(
   if (runId === undefined || runId.trim() === '') {
     return { ok: false, reason: 'the FINDINGS record has no settled run identity' }
   }
+  if (wholeSpec && !record.findings.some((finding) => finding.severity === 'P0')) {
+    return {
+      ok: false,
+      reason:
+        'a whole-spec FINDINGS record must carry a reproduced P0 blocking finding; P1 observations do not block a PASS',
+    }
+  }
   if (input.accountableOwner.trim() === '') {
     return { ok: false, reason: 'a findings route needs its accountable owner' }
   }
   let planWorkspace = workspace
   if (taskReview) {
-    const candidateWorkspace =
-      input.reviewWorkspace ??
-      (record.reviewedWorktree !== undefined && record.reviewedWorktree !== ''
+    const recordWorkspace =
+      typeof record.workspace === 'string' && record.workspace !== '' ? record.workspace : undefined
+    const reviewedWorktree =
+      typeof record.reviewedWorktree === 'string' && record.reviewedWorktree !== ''
         ? record.reviewedWorktree
-        : undefined)
-    if (candidateWorkspace !== undefined && foldPath(candidateWorkspace) !== foldPath(workspace)) {
+        : undefined
+    const canonicalOrOwn =
+      recordWorkspace !== undefined && foldPath(recordWorkspace) === foldPath(workspace)
+    const isSnapshotUnder = (root: string, path: string | undefined): boolean => {
+      if (path === undefined) return false
+      const foldedRoot = foldPath(root)
+      const folded = foldPath(path)
+      return folded === foldedRoot || folded.startsWith(`${foldedRoot}/.dsh/workflows/snapshots/`)
+    }
+    const noProvenance =
+      recordWorkspace === undefined &&
+      reviewedWorktree === undefined &&
+      input.reviewWorkspace === undefined
+    if (!noProvenance && (!canonicalOrOwn || input.reviewWorkspace !== undefined)) {
       const handoffs = await readSiblingHandoffs(workspace, change)
       if (!handoffs.ok) return { ok: false, reason: handoffs.reason }
-      const verifiedHandoff = handoffs.handoffs.find(
-        (entry) =>
-          entry.change === change &&
-          entry.status === 'active' &&
-          foldPath(entry.worktree) === foldPath(candidateWorkspace),
+      const activeHandoffs = handoffs.handoffs.filter(
+        (entry) => entry.change === change && entry.status === 'active',
       )
-      if (verifiedHandoff === undefined) {
+      const verifiedHandoff =
+        (input.reviewWorkspace === undefined
+          ? undefined
+          : activeHandoffs.find(
+              (entry) => foldPath(entry.worktree) === foldPath(input.reviewWorkspace ?? ''),
+            )) ??
+        (reviewedWorktree === undefined
+          ? undefined
+          : activeHandoffs.find(
+              (entry) =>
+                foldPath(entry.worktree) === foldPath(reviewedWorktree) ||
+                (recordWorkspace !== undefined &&
+                  foldPath(recordWorkspace) === foldPath(entry.worktree) &&
+                  isSnapshotUnder(entry.worktree, reviewedWorktree)),
+            )) ??
+        (recordWorkspace !== undefined && !canonicalOrOwn
+          ? activeHandoffs.find((entry) => foldPath(entry.worktree) === foldPath(recordWorkspace))
+          : undefined) ??
+        (reviewedWorktree === undefined
+          ? activeHandoffs.find((entry) => foldPath(entry.worktree) === foldPath(workspace))
+          : undefined)
+      if (verifiedHandoff !== undefined) {
+        planWorkspace = verifiedHandoff.worktree
+      } else if (
+        canonicalOrOwn &&
+        (input.reviewWorkspace === undefined ||
+          (reviewedWorktree !== undefined && isSnapshotUnder(workspace, reviewedWorktree)))
+      ) {
+        planWorkspace = workspace
+      } else if (
+        recordWorkspace !== undefined &&
+        foldPath(recordWorkspace) === foldPath(workspace) &&
+        reviewedWorktree !== undefined &&
+        isSnapshotUnder(workspace, reviewedWorktree)
+      ) {
+        planWorkspace = workspace
+      } else {
         return {
           ok: false,
           reason: 'the task-review findings worktree is not a verified handoff for this change',
         }
       }
-      planWorkspace = verifiedHandoff.worktree
     }
   }
   const markdown = await readPlan(planWorkspace, change)
@@ -1252,7 +1493,20 @@ export async function routeManagedFindings(
     const read = await readCorrectionState(workspace)
     if (!read.ok) return { ok: false, reason: read.reason }
     const existing = read.state.routes[routeKey]
-    if (existing !== undefined) return { ok: true, route: existing }
+    if (existing !== undefined) {
+      if (existing.accountableOwner === input.accountableOwner) {
+        return { ok: true, route: existing }
+      }
+      const rebound: ManagedFindingsRoute = {
+        ...existing,
+        accountableOwner: input.accountableOwner,
+      }
+      await writeCorrectionState(workspace, {
+        ...read.state,
+        routes: { ...read.state.routes, [routeKey]: rebound },
+      })
+      return { ok: true, route: rebound }
+    }
     const route: ManagedFindingsRoute = {
       routeKey,
       change,
@@ -1827,7 +2081,8 @@ export async function submitCodeOnlyCorrection(
         correctionReviewMatches(entry, verdict.correctedDigest) &&
         (entry.verdict === 'PASS' ||
           entry.verdict === 'FINDINGS' ||
-          (entry.verdict === 'ERROR' && entry.failureClass === 'invalid-output')),
+          (entry.verdict === 'ERROR' &&
+            (entry.failureClass === 'invalid-output' || entry.policyRefusal === true))),
     )
     if (settledMatch !== undefined) {
       return adopt('published', settledMatch.runId, settledMatch.verdict, 'published')
@@ -2071,8 +2326,8 @@ export async function recordChildLaneDispatch(
   if (key === undefined) {
     return { ok: false, reason: 'the child handoff key is not valid for the lane handoff store' }
   }
-  await recordLaneDispatch(workspace, change, key)
-  return { ok: true, key }
+  const written = await recordLaneDispatch(workspace, change, key)
+  return written.ok ? { ok: true, key } : { ok: false, key, reason: written.reason }
 }
 
 /** Persist one execution child's delivered head under its stable key. */
@@ -2090,8 +2345,8 @@ export async function recordChildLaneDelivery(
   if (!TREE_OR_COMMIT.test(head)) {
     return { ok: false, key, reason: 'the delivered head is not a commit id' }
   }
-  await recordLaneDelivery(workspace, change, key, head)
-  return { ok: true, key }
+  const written = await recordLaneDelivery(workspace, change, key, head)
+  return written.ok ? { ok: true, key } : { ok: false, key, reason: written.reason }
 }
 
 /* ------------------------------------------------------------------ */
@@ -2104,6 +2359,8 @@ export interface HandoffCheck {
   readonly result?: string
   /** The handed-off revision the Host bound this check observation to. */
   readonly revision?: string
+  /** True only when the Host itself observed this command's result at the revision. */
+  readonly observedByHost?: boolean
 }
 
 export interface WorkerHandoffReport {
@@ -2166,6 +2423,7 @@ export interface SiblingHandoffRecord {
 interface HandoffStore {
   version: 1
   handoffs: Record<string, SiblingHandoffRecord>
+  assembled?: Record<string, { readonly head: string; readonly updatedAt: number }>
 }
 
 async function handoffStorePath(workspace: string): Promise<string> {
@@ -2211,6 +2469,127 @@ async function writeHandoffStore(workspace: string, store: HandoffStore): Promis
   await writeAtomic(path, `${JSON.stringify(store, null, 2)}\n`)
 }
 
+async function recordSiblingAssembly(
+  workspace: string,
+  change: string,
+  head: string,
+  now: number,
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+  try {
+    return await withHandoffStoreLock(workspace, async () => {
+      const read = await readHandoffStore(workspace)
+      if (!read.ok) return { ok: false as const, reason: read.reason }
+      await writeHandoffStore(workspace, {
+        ...read.store,
+        assembled: {
+          ...(read.store.assembled ?? {}),
+          [change]: { head, updatedAt: now },
+        },
+      })
+      return { ok: true as const }
+    })
+  } catch (error) {
+    return {
+      ok: false,
+      reason: error instanceof Error ? error.message : 'the sibling handoff store is unavailable',
+    }
+  }
+}
+
+async function readSiblingAssembly(workspace: string, change: string): Promise<string | undefined> {
+  try {
+    return await withHandoffStoreLock(workspace, async () => {
+      const read = await readHandoffStore(workspace)
+      if (!read.ok) return undefined
+      const entry = read.store.assembled?.[change]
+      return entry !== undefined &&
+        typeof entry.head === 'string' &&
+        TREE_OR_COMMIT.test(entry.head)
+        ? entry.head
+        : undefined
+    })
+  } catch {
+    return undefined
+  }
+}
+
+async function verifiedAdministrativeDescendant(input: {
+  readonly workspace: string
+  readonly change: string
+  readonly from: string
+  readonly to: string
+  readonly runGit: GitRunner
+  readonly signal?: AbortSignal
+}): Promise<boolean> {
+  if (input.from === input.to) return true
+  const ancestor = await isAncestor(
+    input.workspace,
+    input.from,
+    input.to,
+    input.runGit,
+    input.signal,
+  )
+  if (ancestor !== true) return false
+  let commits: string[]
+  try {
+    const raw = await input.runGit(
+      ['rev-list', '--reverse', '--first-parent', `${input.from}..${input.to}`],
+      input.workspace,
+      input.signal,
+    )
+    commits = raw
+      .toString('utf8')
+      .split(/\r?\n/u)
+      .map((line) => line.trim())
+      .filter((line) => line !== '')
+  } catch {
+    return false
+  }
+  const active = `openspec/changes/${input.change}/`
+  for (const commit of commits) {
+    let parent: string | undefined
+    try {
+      const raw = await input.runGit(
+        ['rev-list', '--parents', '-n', '1', commit],
+        input.workspace,
+        input.signal,
+      )
+      const parents = raw.toString('utf8').trim().split(/\s+/u).slice(1)
+      if (parents.length !== 1) return false
+      parent = parents[0]
+    } catch {
+      return false
+    }
+    if (parent === undefined) return false
+    let paths: string[]
+    try {
+      const raw = await input.runGit(
+        ['diff', '--name-only', parent, commit],
+        input.workspace,
+        input.signal,
+      )
+      paths = raw
+        .toString('utf8')
+        .split(/\r?\n/u)
+        .map((line) => line.trim())
+        .filter((line) => line !== '')
+    } catch {
+      return false
+    }
+    if (
+      paths.length === 0 ||
+      paths.some(
+        (path) =>
+          path !== `${active}tasks.md` &&
+          !(path.startsWith(`${active}reviews/`) && path.endsWith('.json')),
+      )
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
 /**
  * Adopt one accepted handoff under the current accountable lead generation.
  * The logical assignment owns the handoff; a confirmed replacement generation
@@ -2226,6 +2605,14 @@ async function adoptHandoffRecord(input: {
   | { readonly ok: false; readonly code: string; readonly reason: string }
 > {
   const { record, changeLead } = input
+  if (record.status !== 'active') {
+    return {
+      ok: false,
+      code: 'handoff_released',
+      reason: 'the sibling handoff has been released',
+    }
+  }
+  const assignment = changeLead?.assignment
   if (changeLead !== undefined && record.change !== changeLead.assignment.change) {
     return {
       ok: false,
@@ -2233,73 +2620,79 @@ async function adoptHandoffRecord(input: {
       reason: `handoff "${record.handoffId}" belongs to change "${record.change}", not the assigned change "${changeLead.assignment.change}"`,
     }
   }
-  if (record.leadSessionId === input.leadSessionId) {
-    if (changeLead !== undefined && record.leadGeneration !== undefined) {
-      if (record.leadGeneration > changeLead.assignment.generation) {
-        return {
-          ok: false,
-          code: 'not_lead',
-          reason: 'the handoff belongs to a newer Change Lead generation',
-        }
+  if (assignment !== undefined) {
+    if (assignment.leadSessionId !== input.leadSessionId) {
+      return {
+        ok: false,
+        code: 'not_change_lead',
+        reason: 'only the current accountable Change Lead session may use this handoff',
       }
     }
-    return { ok: true, record, changed: false }
-  }
-  if (changeLead === undefined) {
-    return { ok: false, code: 'not_lead', reason: 'only the accepting lead may use this handoff' }
-  }
-  const assignment = changeLead.assignment
-  if (assignment.leadSessionId !== input.leadSessionId) {
-    return {
-      ok: false,
-      code: 'not_change_lead',
-      reason: 'the replacement lead session is not the current accountable session',
+    if (
+      record.leadAssignmentId !== undefined &&
+      record.leadAssignmentId !== assignment.assignmentId
+    ) {
+      return {
+        ok: false,
+        code: 'not_lead',
+        reason: 'the handoff belongs to another Change Lead assignment',
+      }
     }
-  }
-  if (
-    record.leadAssignmentId !== undefined &&
-    record.leadAssignmentId !== assignment.assignmentId
-  ) {
-    return {
-      ok: false,
-      code: 'not_lead',
-      reason: 'the handoff belongs to another Change Lead assignment',
+    if (record.leadGeneration !== undefined && assignment.generation < record.leadGeneration) {
+      return {
+        ok: false,
+        code: 'not_lead',
+        reason: 'a stale Change Lead generation cannot finish the handoff',
+      }
     }
-  }
-  if (record.leadGeneration !== undefined && assignment.generation < record.leadGeneration) {
+  } else if (record.leadSessionId !== input.leadSessionId) {
     return {
       ok: false,
       code: 'not_lead',
-      reason: 'a stale Change Lead generation cannot finish the handoff',
+      reason: 'only the accepting lead may use this handoff',
     }
   }
-  const callId = `lead-handoff:${record.handoffId}`
-  await releaseLaneRoot(input.workspace, callId, record.leadSessionId).catch(() => undefined)
-  const reserved = await reserveLaneRoot(input.workspace, {
-    root: record.canonicalRoot,
-    callId,
-    laneKey: record.laneKey,
-    session: input.leadSessionId,
-  }).catch(() => ({ ok: false as const, reason: 'the lane reservation transfer failed' }))
-  if (!reserved.ok) {
-    await reserveLaneRoot(input.workspace, {
+  if (record.leadSessionId !== input.leadSessionId) {
+    const callId = `lead-handoff:${record.handoffId}`
+    await releaseLaneRoot(input.workspace, callId, record.leadSessionId).catch(() => undefined)
+    const reserved = await reserveLaneRoot(input.workspace, {
       root: record.canonicalRoot,
       callId,
       laneKey: record.laneKey,
-      session: record.leadSessionId,
-    }).catch(() => undefined)
-    return { ok: false, code: 'exclusive_root_conflict', reason: reserved.reason }
+      session: input.leadSessionId,
+    }).catch(() => ({ ok: false as const, reason: 'the lane reservation transfer failed' }))
+    if (!reserved.ok) {
+      await reserveLaneRoot(input.workspace, {
+        root: record.canonicalRoot,
+        callId,
+        laneKey: record.laneKey,
+        session: record.leadSessionId,
+      }).catch(() => undefined)
+      return { ok: false, code: 'exclusive_root_conflict', reason: reserved.reason }
+    }
+  }
+  if (
+    assignment !== undefined &&
+    (record.leadSessionId !== input.leadSessionId ||
+      record.leadAssignmentId !== assignment.assignmentId ||
+      record.leadGeneration !== assignment.generation)
+  ) {
+    return {
+      ok: true,
+      changed: true,
+      record: {
+        ...record,
+        leadSessionId: input.leadSessionId,
+        leadAssignmentId: assignment.assignmentId,
+        leadGeneration: assignment.generation,
+        updatedAt: Date.now(),
+      },
+    }
   }
   return {
     ok: true,
-    changed: true,
-    record: {
-      ...record,
-      leadSessionId: input.leadSessionId,
-      leadAssignmentId: assignment.assignmentId,
-      leadGeneration: assignment.generation,
-      updatedAt: Date.now(),
-    },
+    changed: false,
+    record,
   }
 }
 
@@ -2439,6 +2832,11 @@ export async function beginSiblingHandoff(
   input: BeginSiblingHandoffInput,
 ): Promise<SiblingHandoffResult> {
   const { workspace, report } = input
+  if (input.changeLead !== undefined) {
+    const liveBinding = await liveChangeLeadBinding(workspace, input.changeLead)
+    if (!liveBinding.ok) return { ok: false, code: liveBinding.code, reason: liveBinding.reason }
+    input = { ...input, changeLead: liveBinding.binding }
+  }
   const runGit = input.runGit ?? defaultGit
   const signal = input.signal
   if (input.changeLead !== undefined) {
@@ -2715,6 +3113,14 @@ export async function beginSiblingHandoff(
       }
     }
   }
+  if (report.checks.some((check) => check.observedByHost !== true)) {
+    return {
+      ok: false,
+      code: 'checks_unverified',
+      reason:
+        'the handoff verification checks are executor claims without a Host observation at the handed-off revision',
+    }
+  }
   if (!Array.isArray(report.completedTaskIds) || report.completedTaskIds.length === 0) {
     return { ok: false, code: 'no_completed_tasks', reason: 'the handoff names no completed tasks' }
   }
@@ -2820,13 +3226,14 @@ export async function beginSiblingHandoff(
           passed: check.passed,
           ...(check.result === undefined ? {} : { result: check.result }),
           revision: implementation,
+          observedByHost: true,
         })),
         status: 'active',
         createdAt: now,
         updatedAt: now,
       }
       await writeHandoffStore(workspace, {
-        version: 1,
+        ...read.store,
         handoffs: { ...read.store.handoffs, [handoffId]: record },
       })
       return { ok: true as const, handoff: record }
@@ -2872,6 +3279,11 @@ export type LeadTickResult =
  * may tick, and only the handoff's completed tasks.
  */
 export async function applyLeadTick(input: LeadTickInput): Promise<LeadTickResult> {
+  if (input.changeLead !== undefined) {
+    const liveBinding = await liveChangeLeadBinding(input.workspace, input.changeLead)
+    if (!liveBinding.ok) return { ok: false, code: liveBinding.code, reason: liveBinding.reason }
+    input = { ...input, changeLead: liveBinding.binding }
+  }
   const runGit = input.runGit ?? defaultGit
   const signal = input.signal
   if (input.changeLead !== undefined) {
@@ -2905,6 +3317,13 @@ export async function applyLeadTick(input: LeadTickInput): Promise<LeadTickResul
           reason: `handoff "${input.handoffId}" is not recorded`,
         }
       }
+      if (record.status !== 'active') {
+        return {
+          ok: false,
+          code: 'handoff_released',
+          reason: 'the sibling handoff has been released',
+        }
+      }
       const adopted = await adoptHandoffRecord({
         workspace: input.workspace,
         record,
@@ -2922,13 +3341,6 @@ export async function applyLeadTick(input: LeadTickInput): Promise<LeadTickResul
           ...latest.store,
           handoffs: { ...latest.store.handoffs, [record.handoffId]: record },
         })
-      }
-      if (record.status !== 'active') {
-        return {
-          ok: false,
-          code: 'handoff_released',
-          reason: 'the sibling handoff has been released',
-        }
       }
       const conflict = liveOwnerConflict(input.liveOwners ?? [], record)
       if (conflict !== undefined) return { ok: false, code: 'live_owner', reason: conflict }
@@ -3024,6 +3436,7 @@ export async function applyLeadTick(input: LeadTickInput): Promise<LeadTickResul
         record.checks.some(
           (check) =>
             check.passed !== true ||
+            check.observedByHost !== true ||
             typeof check.command !== 'string' ||
             check.command.trim() === '' ||
             check.revision !== record.implementationRevision,
@@ -3169,6 +3582,11 @@ export async function releaseSiblingHandoff(
   | { readonly ok: false; readonly code: string; readonly reason: string }
 > {
   if (input.changeLead !== undefined) {
+    const liveBinding = await liveChangeLeadBinding(input.workspace, input.changeLead)
+    if (!liveBinding.ok) return { ok: false, code: liveBinding.code, reason: liveBinding.reason }
+    input = { ...input, changeLead: liveBinding.binding }
+  }
+  if (input.changeLead !== undefined) {
     const refusal = changeLeadRefusal(input.changeLead, {
       change: input.changeLead.assignment.change,
       workspace: input.workspace,
@@ -3188,6 +3606,13 @@ export async function releaseSiblingHandoff(
         let record = read.store.handoffs[input.handoffId]
         if (record === undefined)
           return { ok: false, code: 'handoff_missing', reason: 'the handoff is not recorded' }
+        if (record.status === 'released' && record.leadSessionId !== input.leadSessionId) {
+          return {
+            ok: false,
+            code: 'not_lead',
+            reason: 'only the accepting lead may use this handoff',
+          }
+        }
         const adopted = await adoptHandoffRecord({
           workspace: input.workspace,
           record,
@@ -3273,6 +3698,11 @@ export type ResolveHandoffReviewResult =
 export async function resolveHandoffReviewUnit(
   input: ResolveHandoffReviewInput,
 ): Promise<ResolveHandoffReviewResult> {
+  if (input.changeLead !== undefined) {
+    const liveBinding = await liveChangeLeadBinding(input.workspace, input.changeLead)
+    if (!liveBinding.ok) return { ok: false, code: liveBinding.code, reason: liveBinding.reason }
+    input = { ...input, changeLead: liveBinding.binding }
+  }
   const runGit = input.runGit ?? defaultGit
   const signal = input.signal
   if (input.changeLead !== undefined) {
@@ -3338,6 +3768,33 @@ export async function resolveHandoffReviewUnit(
         ok: false,
         code: 'change_mismatch',
         reason: `handoff "${handoffId}" belongs to another change`,
+      }
+    }
+    if (input.changeLead !== undefined) {
+      const assignment = input.changeLead.assignment
+      if (assignment.leadSessionId !== input.leadSessionId) {
+        return {
+          ok: false,
+          code: 'not_change_lead',
+          reason: `handoff "${handoffId}" can be reviewed only by the current accountable lead session`,
+        }
+      }
+      if (
+        record.leadAssignmentId !== undefined &&
+        record.leadAssignmentId !== assignment.assignmentId
+      ) {
+        return {
+          ok: false,
+          code: 'not_lead',
+          reason: `handoff "${handoffId}" belongs to another Change Lead assignment`,
+        }
+      }
+      if (record.leadGeneration !== undefined && assignment.generation < record.leadGeneration) {
+        return {
+          ok: false,
+          code: 'not_lead',
+          reason: `handoff "${handoffId}" belongs to a newer Change Lead generation`,
+        }
       }
     }
     if (record.leadSessionId !== input.leadSessionId) {
@@ -3708,6 +4165,9 @@ export async function acceptChangeLeadHandoff(
     readonly changeLead: ChangeLeadBinding
   },
 ): Promise<SiblingHandoffResult> {
+  const liveBinding = await liveChangeLeadBinding(input.workspace, input.changeLead)
+  if (!liveBinding.ok) return { ok: false, code: liveBinding.code, reason: liveBinding.reason }
+  input = { ...input, changeLead: liveBinding.binding }
   const leadSessionId = input.changeLead.assignment.leadSessionId
   if (leadSessionId === undefined) {
     return {
@@ -3729,6 +4189,9 @@ export async function applyChangeLeadTick(
     readonly changeLead: ChangeLeadBinding
   },
 ): Promise<LeadTickResult> {
+  const liveBinding = await liveChangeLeadBinding(input.workspace, input.changeLead)
+  if (!liveBinding.ok) return { ok: false, code: liveBinding.code, reason: liveBinding.reason }
+  input = { ...input, changeLead: liveBinding.binding }
   const leadSessionId = input.changeLead.assignment.leadSessionId
   if (leadSessionId === undefined) {
     return {
@@ -3777,6 +4240,11 @@ export type AssembleChangeLeadLanesResult =
 export async function assembleChangeLeadLanes(
   input: AssembleChangeLeadLanesInput,
 ): Promise<AssembleChangeLeadLanesResult> {
+  {
+    const liveBinding = await liveChangeLeadBinding(input.workspace, input.changeLead)
+    if (!liveBinding.ok) return { ok: false, code: liveBinding.code, reason: liveBinding.reason }
+    input = { ...input, changeLead: liveBinding.binding }
+  }
   const runGit = input.runGit ?? defaultGit
   const signal = input.signal
   const refusal = changeLeadRefusal(input.changeLead, {
@@ -3785,9 +4253,11 @@ export async function assembleChangeLeadLanes(
     operation: 'handoff',
   })
   if (refusal !== undefined) return { ok: false, ...refusal }
+  const assignment = input.changeLead.assignment
   const read = await readSiblingHandoffs(input.workspace, input.change)
   if (!read.ok) return { ok: false, code: 'store_unreadable', reason: read.reason }
-  const delivered = await readLaneHandoff(input.workspace, input.change)
+  const handoffRecords = read.handoffs
+  const delivered = await readLaneHandoffWithReservations(input.workspace, input.change)
   const assignmentByLane = new Map<string, string | undefined>()
   if (delivered.ok) {
     for (const delivery of delivered.deliveries) {
@@ -3866,6 +4336,77 @@ export async function assembleChangeLeadLanes(
         paths.some((path) => !(path.startsWith(prefix) && path.endsWith('.json')))
       ) {
         return undefined
+      }
+      for (const path of paths) {
+        const taskId = path.slice(prefix.length, -'.json'.length)
+        let content: Buffer
+        try {
+          content = await input.runGit(['show', `${commit}:${path}`], input.workspace, input.signal)
+        } catch {
+          return undefined
+        }
+        let approval: unknown
+        try {
+          approval = JSON.parse(content.toString('utf8'))
+        } catch {
+          return undefined
+        }
+        if (
+          !isRecord(approval) ||
+          strictPortableApprovalError(approval) !== undefined ||
+          approval.change !== input.change ||
+          approval.scope !== 'task' ||
+          approval.taskId !== taskId ||
+          approval.verdict !== 'PASS'
+        ) {
+          return undefined
+        }
+        const recordRoots = [
+          input.workspace,
+          ...handoffRecords
+            .filter((entry) => entry.change === input.change)
+            .map((entry) => entry.worktree),
+        ]
+        let authoritative = false
+        for (const root of recordRoots) {
+          for (const rule of [...new Set([String(approval.rule), 'task-review'])]) {
+            try {
+              const local = JSON.parse(
+                await readFile(
+                  join(
+                    root,
+                    '.dsh',
+                    'workflows',
+                    'records',
+                    rule,
+                    input.change,
+                    'tasks',
+                    `${taskId}.json`,
+                  ),
+                  'utf8',
+                ),
+              ) as unknown
+              if (
+                isRecord(local) &&
+                local.verdict === 'PASS' &&
+                local.rule === approval.rule &&
+                local.change === approval.change &&
+                local.scope === 'task' &&
+                local.taskId === approval.taskId &&
+                local.digest === approval.digest &&
+                (approval.worktreeDigest === undefined ||
+                  local.worktreeDigest === approval.worktreeDigest)
+              ) {
+                authoritative = true
+                break
+              }
+            } catch {
+              // A missing or unreadable local record cannot authorize the commitment.
+            }
+          }
+          if (authoritative) break
+        }
+        if (!authoritative) return undefined
       }
     }
     return input.to
@@ -3946,17 +4487,57 @@ export async function assembleChangeLeadLanes(
         'the canonical checkout already has an unfinished merge; the pre-existing merge was left untouched',
     }
   }
+  const checkoutState = await runGit(
+    ['status', '--porcelain', '--untracked-files=no'],
+    input.workspace,
+    signal,
+  ).catch(() => undefined)
+  if (checkoutState === undefined) {
+    return {
+      ok: false,
+      code: 'worktree_unverifiable',
+      reason: 'the canonical checkout index state cannot be read',
+    }
+  }
+  if (checkoutState.toString('utf8').trim() !== '') {
+    return {
+      ok: false,
+      code: 'DIRTY_WORKTREE',
+      reason:
+        'the canonical checkout has uncommitted changes; assembly left the checkout untouched',
+    }
+  }
   const included: Array<{
     readonly handoffId: string
     readonly laneKey: string
     readonly revision: string
   }> = []
-  for (const handoff of read.handoffs
+  let mergedAny = false
+  for (const handoff of handoffRecords
     .filter((entry) => entry.status === 'active')
     .sort(
       (left, right) =>
         left.createdAt - right.createdAt || left.handoffId.localeCompare(right.handoffId),
     )) {
+    if (
+      handoff.leadAssignmentId !== undefined &&
+      handoff.leadAssignmentId !== assignment.assignmentId
+    ) {
+      return {
+        ok: false,
+        code: 'not_lead',
+        reason: `handoff "${handoff.handoffId}" belongs to another Change Lead assignment`,
+        handoffId: handoff.handoffId,
+      }
+    }
+    if (handoff.leadGeneration !== undefined && handoff.leadGeneration > assignment.generation) {
+      return {
+        ok: false,
+        code: 'not_lead',
+        reason: `handoff "${handoff.handoffId}" belongs to a newer Change Lead generation`,
+        handoffId: handoff.handoffId,
+      }
+    }
     if (handoff.tickRevision === undefined) {
       return {
         ok: false,
@@ -4025,6 +4606,7 @@ export async function assembleChangeLeadLanes(
     }
     try {
       await runGit(['merge', '--no-ff', '--no-edit', revision], input.workspace, signal)
+      mergedAny = true
     } catch {
       const pendingAfter = await readMergeHead()
       // Abort only a merge this assembly attempt started.
@@ -4048,13 +4630,21 @@ export async function assembleChangeLeadLanes(
       }
     }
     included.push({ handoffId: handoff.handoffId, laneKey: handoff.laneKey, revision })
-    await recordLaneDelivery(
+    const written = await recordLaneDelivery(
       input.workspace,
       input.change,
       handoff.laneKey,
       handoff.implementationRevision,
-      assignmentByLane.get(handoff.laneKey),
+      handoff.childId ?? handoff.owner,
     )
+    if (!written.ok) {
+      return {
+        ok: false,
+        code: 'store_unreadable',
+        reason: written.reason,
+        handoffId: handoff.handoffId,
+      }
+    }
   }
   const head = await resolveCommit(input.workspace, 'HEAD', runGit, signal)
   if (head === undefined) {
@@ -4063,6 +4653,48 @@ export async function assembleChangeLeadLanes(
       code: 'revision_unavailable',
       reason: 'the assembled head cannot be resolved',
     }
+  }
+  const previousAssembly = await readSiblingAssembly(input.workspace, input.change)
+  if (previousAssembly !== undefined && !mergedAny && head !== previousAssembly) {
+    const administrative = await verifiedAdministrativeDescendant({
+      workspace: input.workspace,
+      change: input.change,
+      from: previousAssembly,
+      to: head,
+      runGit,
+      ...(signal === undefined ? {} : { signal }),
+    })
+    if (!administrative) {
+      return {
+        ok: false,
+        code: 'REVISION_CHANGED',
+        reason:
+          'the canonical change branch moved past its recorded assembled candidate without a verified administrative transition',
+      }
+    }
+  }
+  for (const entry of included) {
+    const handoff = handoffRecords.find((candidate) => candidate.handoffId === entry.handoffId)
+    if (handoff === undefined) continue
+    const content = await verifyHandoffContentPreserved(
+      input.workspace,
+      handoff,
+      head,
+      runGit,
+      signal,
+    )
+    if (!content.ok) {
+      return {
+        ok: false,
+        code: 'REVISION_CHANGED',
+        reason: content.reason,
+        handoffId: entry.handoffId,
+      }
+    }
+  }
+  const recorded = await recordSiblingAssembly(input.workspace, input.change, head, Date.now())
+  if (!recorded.ok) {
+    return { ok: false, code: 'store_unreadable', reason: recorded.reason }
   }
   return { ok: true, head, included }
 }
@@ -4086,6 +4718,11 @@ export async function verifyChangeLeadExitReadiness(input: {
   readonly runGit?: GitRunner
   readonly signal?: AbortSignal
 }): Promise<ChangeLeadExitReadinessResult> {
+  {
+    const liveBinding = await liveChangeLeadBinding(input.workspace, input.changeLead)
+    if (!liveBinding.ok) return { ok: false, code: liveBinding.code, reason: liveBinding.reason }
+    input = { ...input, changeLead: liveBinding.binding }
+  }
   const runGit = input.runGit ?? defaultGit
   const signal = input.signal
   const refusal = changeLeadRefusal(input.changeLead, {
@@ -4095,21 +4732,48 @@ export async function verifyChangeLeadExitReadiness(input: {
   })
   if (refusal !== undefined) return { ok: false, ...refusal }
   const branch = input.branch ?? 'HEAD'
-  const head = await resolveCommit(input.workspace, branch, runGit, signal)
-  if (head === undefined) {
+  const currentHead = await resolveCommit(input.workspace, branch, runGit, signal)
+  if (currentHead === undefined) {
     return {
       ok: false,
       code: 'UNVERIFIABLE',
       reason: 'the assembled change branch cannot be resolved',
     }
   }
+  const assembled = await readSiblingAssembly(input.workspace, input.change)
+  const head = assembled ?? currentHead
+  if (assembled !== undefined && currentHead !== assembled) {
+    const administrative = await verifiedAdministrativeDescendant({
+      workspace: input.workspace,
+      change: input.change,
+      from: assembled,
+      to: currentHead,
+      runGit,
+      ...(signal === undefined ? {} : { signal }),
+    })
+    if (!administrative) {
+      return {
+        ok: false,
+        code: 'REVISION_CHANGED',
+        reason:
+          'the change branch moved past its recorded assembled candidate without a verified administrative transition',
+      }
+    }
+  }
   const read = await readSiblingHandoffs(input.workspace, input.change)
   if (!read.ok) return { ok: false, code: 'UNVERIFIABLE', reason: read.reason }
-  const delivered = await readLaneHandoff(input.workspace, input.change)
+  const delivered = await readLaneHandoffWithReservations(input.workspace, input.change)
   if (!delivered.ok) return { ok: false, code: 'UNVERIFIABLE', reason: delivered.reason }
   const laneHeads = new Map<string, string | undefined>()
   for (const delivery of delivered.deliveries) laneHeads.set(delivery.lane, delivery.head)
   for (const handoff of read.handoffs) {
+    if (handoff.status === 'released') {
+      return {
+        ok: false,
+        code: 'RELEASED_HANDOFF',
+        reason: `handoff "${handoff.handoffId}" has been released and blocks integration readiness`,
+      }
+    }
     if (handoff.tickRevision === undefined) {
       return {
         ok: false,
@@ -4138,6 +4802,33 @@ export async function verifyChangeLeadExitReadiness(input: {
         reason: `handoff "${handoff.handoffId}" verified implementation or tick revision is not included in the assembled change branch`,
       }
     }
+    const registeredDelivery = delivered.deliveries.find((entry) => entry.lane === handoff.laneKey)
+    if (registeredDelivery === undefined || registeredDelivery.head === undefined) {
+      return {
+        ok: false,
+        code: 'MISSING_LANE_HEAD',
+        reason: `lane "${handoff.laneKey}" has a registered dispatch without a delivered head`,
+      }
+    }
+    if (registeredDelivery.head !== handoff.implementationRevision) {
+      return {
+        ok: false,
+        code: 'REVISION_CHANGED',
+        reason: `lane "${handoff.laneKey}" delivered executor revision differs from the accepted implementation revision`,
+      }
+    }
+    if (
+      handoff.childId !== undefined &&
+      registeredDelivery.assignment !== undefined &&
+      registeredDelivery.assignment !== handoff.childId &&
+      registeredDelivery.assignment !== handoff.owner
+    ) {
+      return {
+        ok: false,
+        code: 'REVISION_CHANGED',
+        reason: `lane "${handoff.laneKey}" is owned by a different executor assignment than the accepted handoff`,
+      }
+    }
     const recorded = laneHeads.get(handoff.laneKey)
     if (recorded !== undefined && recorded !== handoff.implementationRevision) {
       return {
@@ -4162,10 +4853,11 @@ export async function verifyChangeLeadExitReadiness(input: {
     }
     lanes.push({ lane, ...(laneHead === undefined ? {} : { head: laneHead }) })
   }
+  const evaluationHead = currentHead
   const readiness = await evaluateIntegrationReadiness({
     workspace: input.workspace,
     change: input.change,
-    branch: head,
+    branch: evaluationHead,
     lanes,
     ...(input.live === undefined ? {} : { live: input.live }),
     ...(input.settled === undefined ? {} : { settled: input.settled }),
@@ -4187,7 +4879,7 @@ export async function verifyChangeLeadExitReadiness(input: {
       ...(readiness.remedy === '' ? {} : { remedy: readiness.remedy }),
     }
   }
-  return { ok: true, head }
+  return { ok: true, head: evaluationHead }
 }
 
 export type ArchivedChangeLeadCandidateResult =
@@ -4211,11 +4903,19 @@ export async function verifyArchivedChangeLeadCandidate(input: {
   readonly workspace: string
   readonly change: string
   readonly changeLead: ChangeLeadBinding
-  readonly reviewedHead: string
+  /** Expected actual reviewed revision; omitted to read it from the record. */
+  readonly reviewedHead?: string
   readonly archivedHead: string
+  readonly baseHead?: string
+  readonly baseRef?: string
   readonly runGit?: GitRunner
   readonly signal?: AbortSignal
 }): Promise<ArchivedChangeLeadCandidateResult> {
+  {
+    const liveBinding = await liveChangeLeadBinding(input.workspace, input.changeLead)
+    if (!liveBinding.ok) return { ok: false, code: liveBinding.code, reason: liveBinding.reason }
+    input = { ...input, changeLead: liveBinding.binding }
+  }
   const runGit = input.runGit ?? defaultGit
   const signal = input.signal
   const refusal = changeLeadRefusal(input.changeLead, {
@@ -4224,11 +4924,29 @@ export async function verifyArchivedChangeLeadCandidate(input: {
     operation: 'archive',
   })
   if (refusal !== undefined) return { ok: false, ...refusal }
+  const resolvedArchived = await resolveCommit(input.workspace, input.archivedHead, runGit, signal)
+  if (resolvedArchived === undefined) {
+    return {
+      ok: false,
+      code: 'ARCHIVE_TRANSITION_INVALID',
+      reason: 'the reviewed or archived commit cannot be resolved',
+    }
+  }
+  const archivedIdentity = await commitIdentity(input.workspace, resolvedArchived, runGit, signal)
+  const archiveParent =
+    archivedIdentity?.parents.length === 1 ? archivedIdentity.parents[0] : undefined
+  if (archiveParent === undefined) {
+    return {
+      ok: false,
+      code: 'ARCHIVE_TRANSITION_INVALID',
+      reason: 'the archived candidate is not a single-parent archive commit',
+    }
+  }
   const transition = await verifyArchiveTransition({
     workspace: input.workspace,
     change: input.change,
-    reviewedHead: input.reviewedHead,
-    archivedHead: input.archivedHead,
+    reviewedHead: archiveParent,
+    archivedHead: resolvedArchived,
     runGit,
     ...(signal === undefined ? {} : { signal }),
   })
@@ -4259,15 +4977,37 @@ export async function verifyArchivedChangeLeadCandidate(input: {
     !isRecord(parsed) ||
     parsed.change !== input.change ||
     parsed.rule !== 'integration-review' ||
+    parsed.phase !== 'integration' ||
+    parsed.scope !== 'whole' ||
     parsed.verdict !== 'PASS'
   ) {
     return {
       ok: false,
       code: 'MISSING_INTEGRATION_PASS',
-      reason: 'the canonical workspace does not hold a current integration-review PASS',
+      reason:
+        'the canonical workspace does not hold a current whole-scope integration-review PASS in the integration phase',
     }
   }
-  if (typeof parsed.reviewedHead !== 'string' || parsed.reviewedHead !== input.reviewedHead) {
+  const ownership = await integrationWorkspaceError(parsed, input.workspace)
+  if (ownership !== undefined) {
+    return { ok: false, code: 'MISSING_INTEGRATION_PASS', reason: ownership }
+  }
+  if (
+    Array.isArray(parsed.findings) &&
+    parsed.findings.some((finding) => isRecord(finding) && finding.severity === 'P0')
+  ) {
+    return {
+      ok: false,
+      code: 'MISSING_INTEGRATION_PASS',
+      reason: 'an integration-review PASS cannot carry an unresolved P0 finding',
+    }
+  }
+  const recordReviewedHead =
+    typeof parsed.reviewedHead === 'string' ? parsed.reviewedHead : undefined
+  if (
+    recordReviewedHead === undefined ||
+    (input.reviewedHead !== undefined && recordReviewedHead !== input.reviewedHead)
+  ) {
     return {
       ok: false,
       code: 'STALE_INTEGRATION_PASS',
@@ -4278,7 +5018,7 @@ export async function verifyArchivedChangeLeadCandidate(input: {
   const digestError = await reviewedDigestError({
     workspace: input.workspace,
     change: input.change,
-    reviewedHead: input.reviewedHead,
+    reviewedHead: recordReviewedHead,
     record: parsed,
     runGit,
     ...(signal === undefined ? {} : { signal }),
@@ -4290,10 +5030,47 @@ export async function verifyArchivedChangeLeadCandidate(input: {
       reason: `the current integration-review PASS is stale or invalid: ${digestError}`,
     }
   }
+  const activePlan = await readPlan(input.workspace, input.change)
+  if (activePlan !== undefined) {
+    const conformance = await integrationConformanceStatus({
+      workspace: input.workspace,
+      change: input.change,
+      runGit,
+    })
+    if (!conformance.ok) {
+      return {
+        ok: false,
+        code: 'ARCHIVE_BOUNDARY_UNVERIFIED',
+        reason: `the integration-review PASS does not satisfy the archive boundary: ${conformance.detail}`,
+      }
+    }
+  } else {
+    const archivedDir = join(
+      input.workspace,
+      ...transition.archivedPath.replaceAll('\\', '/').split('/'),
+    )
+    const skipSpecs = await declaresSkipSpecs(archivedDir).catch(() => false)
+    const derived = await readExpectedConformance(archivedDir, { skipSpecs })
+    if (!derived.ok) {
+      return {
+        ok: false,
+        code: 'ARCHIVE_BOUNDARY_UNVERIFIED',
+        reason: `the archived delta specs' conformance IDs cannot be derived: ${derived.error}`,
+      }
+    }
+    const ledgerError = integrationConformanceLedgerDetail(parsed, derived.expected)
+    if (ledgerError !== undefined) {
+      return {
+        ok: false,
+        code: 'ARCHIVE_BOUNDARY_UNVERIFIED',
+        reason: `the integration-review PASS does not satisfy the archive boundary: ${ledgerError}`,
+      }
+    }
+  }
   const prereq = await archivedChangeReadiness({
     workspace: input.workspace,
     change: input.change,
-    reviewedHead: input.reviewedHead,
+    reviewedHead: recordReviewedHead,
     runGit,
     ...(signal === undefined ? {} : { signal }),
   })
@@ -4304,10 +5081,32 @@ export async function verifyArchivedChangeLeadCandidate(input: {
       reason: `${prereq.detail}; ${prereq.remedy}`,
     }
   }
+  const baseHead =
+    input.baseHead ??
+    (input.baseRef === undefined && archiveParent === recordReviewedHead
+      ? recordReviewedHead
+      : undefined)
+  const clean = await verifyCleanIntegrationCoverage({
+    workspace: input.workspace,
+    change: input.change,
+    record: parsed,
+    branchHead: resolvedArchived,
+    ...(baseHead === undefined ? {} : { baseHead }),
+    ...(input.baseRef === undefined ? {} : { baseRef: input.baseRef }),
+    runGit,
+    ...(signal === undefined ? {} : { signal }),
+  })
+  if (!clean.ok) {
+    return {
+      ok: false,
+      code: 'ARCHIVE_TRANSITION_INVALID',
+      reason: `the archived candidate is not a verified clean transition from the reviewed revision: ${clean.detail ?? 'the clean transition cannot be verified'}`,
+    }
+  }
   return {
     ok: true,
     change: input.change,
-    archivedHead: input.archivedHead,
+    archivedHead: resolvedArchived,
     archivedPath: transition.archivedPath,
     canonicalWorkspace: input.changeLead.assignment.canonicalWorkspace,
     readyForMergeReport: true,

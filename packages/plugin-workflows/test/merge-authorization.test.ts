@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { currentSpecDigest, scopedCurrentWorktreeDigest } from '../src/host/evidence.ts'
 import { defaultGit, type GitRunner } from '../src/host/git.ts'
+import { integrationConformanceStatus } from '../src/host/integration-conformance.ts'
 import {
   authorizeMerge,
   conflictObligationStatus,
@@ -13,13 +14,16 @@ import {
   mergeStateStatusOf,
   readMergeState,
   reconcileConflictObligation,
+  resolveChangeDirectory,
   runManagedBaseUpdate,
   updateMergeState,
   verifyArchiveTransition,
+  verifyCleanIntegrationCoverage,
   verifyIntegrationCoverage,
   verifyMergeCommit,
   writeMergeState,
 } from '../src/host/merge-authorization.ts'
+import { readExpectedConformance } from '../src/host/spec-conformance.ts'
 import { taskIdOf } from '../src/host/tasks.ts'
 
 /**
@@ -134,11 +138,50 @@ async function integrationPass(
       reviewedHead,
       verdict: 'PASS',
       findings: [],
+      conformance: [],
       target: { provider: 'spawn' },
       time: '2026-01-01T00:00:00.000Z',
+      workspace: root,
       ...extra,
     }),
   )
+}
+
+/** 57 requirements with one scenario each plus one bare requirement: 115 expected IDs. */
+const CONFORMANCE_SPEC = [
+  '## ADDED Requirements',
+  '',
+  ...Array.from({ length: 57 }, (_, index) => {
+    const n = index + 1
+    return `### Requirement: Feature ${n}\nImplemented.\n\n#### Scenario: Case ${n}\nVerified.\n`
+  }),
+  '### Requirement: Tail requirement\nImplemented.\n',
+].join('\n')
+
+async function conformanceRows(
+  root: string,
+  expectedCount = 115,
+): Promise<Record<string, unknown>[]> {
+  const derived = await readExpectedConformance(join(root, 'openspec', 'changes', 'auth'))
+  if (!derived.ok) throw new Error(derived.error)
+  expect(derived.expected.ids).toHaveLength(expectedCount)
+  return derived.expected.ids.map((id) => ({
+    id,
+    status: 'met',
+    evidence: 'src/engine.ts; vitest',
+  }))
+}
+
+async function updateIntegrationRecord(
+  root: string,
+  patch: Record<string, unknown>,
+): Promise<void> {
+  const path = '.dsh/workflows/records/integration-review/auth/integration.json'
+  const record = JSON.parse(await readFile(join(root, ...path.split('/')), 'utf8')) as Record<
+    string,
+    unknown
+  >
+  await write(root, path, `${JSON.stringify({ ...record, ...patch })}\n`)
 }
 
 /** An active change with a committed plan and approval and a current spec PASS. */
@@ -579,6 +622,235 @@ describe('managed base update', () => {
     expect(retained).toMatchObject({ ok: true })
     if (retained.ok) expect(retained.state?.state).toBe('review-required')
   })
+
+  it('replaces a covered prior conflict identity with a confirmed new conflict', async () => {
+    const { root, head } = await approvedChange()
+    git(root, 'checkout', '-b', 'base-old', head)
+    await write(root, 'conflict.txt', 'old base\n')
+    const oldBase = await commit(root, 'old base conflict')
+    git(root, 'checkout', '-b', 'work', head)
+    await write(root, 'conflict.txt', 'old branch\n')
+    const oldBranch = await commit(root, 'old branch edit')
+    const oldConflict = { baseHead: oldBase, branchHead: oldBranch }
+    expect(
+      (
+        await writeMergeState(root, 'auth', {
+          version: 1,
+          baseRef: 'base-old',
+          baseHead: oldBase,
+          branchHead: oldBranch,
+          state: 'review-required',
+          conflictAt: oldConflict,
+        })
+      ).ok,
+    ).toBe(true)
+    expect(() => git(root, 'merge', '--no-ff', '--no-edit', oldBase)).toThrow()
+    await write(root, 'conflict.txt', 'resolved old\n')
+    const resolved = await commit(root, 'resolve old conflict')
+    // The covering PASS is published while the old marker is still present.
+    await integrationPass(root, resolved, {
+      resolutionRevision: { head: resolved, conflictAt: oldConflict },
+    })
+    git(root, 'checkout', '-b', 'base-new', oldBase)
+    await write(root, 'conflict.txt', 'new base\n')
+    const newBase = await commit(root, 'new base conflict')
+    git(root, 'checkout', 'work')
+    // Report the automatic check as clean so the real merge exercises the
+    // failed-attempt confirmation path rather than the pre-diagnosed one.
+    const forcing: GitRunner = async (args, cwd, signal, env, stdin) =>
+      args[0] === 'merge-tree'
+        ? Buffer.from(`${resolved}\n`)
+        : await defaultGit(args, cwd, signal, env, stdin)
+    const failed = await runManagedBaseUpdate({
+      workspace: root,
+      change: 'auth',
+      branch: 'work',
+      base: 'base-new',
+      runGit: forcing,
+    })
+    expect(failed).toMatchObject({
+      ok: false,
+      conflict: { baseHead: newBase, branchHead: resolved },
+    })
+    expect(git(root, 'rev-parse', 'HEAD')).toBe(resolved)
+    expect(() => git(root, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD')).toThrow()
+    expect(await readMergeState(root, 'auth')).toMatchObject({
+      ok: true,
+      state: {
+        state: 'review-required',
+        conflictAt: { baseHead: newBase, branchHead: resolved },
+      },
+    })
+    // The PASS covering the old conflict cannot clear the new one.
+    expect(await reconcileConflictObligation({ workspace: root, change: 'auth' })).toMatchObject({
+      cleared: false,
+    })
+    expect(await readMergeState(root, 'auth')).toMatchObject({
+      ok: true,
+      state: {
+        state: 'review-required',
+        conflictAt: { baseHead: newBase, branchHead: resolved },
+      },
+    })
+    expect(await conflictObligationStatus({ workspace: root, change: 'auth' })).toMatchObject({
+      conflict: true,
+      covered: false,
+    })
+  })
+
+  it('records a conflict and restores the branch when the caller aborts the failed merge', async () => {
+    const { root } = await approvedChange()
+    git(root, 'branch', 'work')
+    git(root, 'checkout', 'work')
+    await write(root, 'conflict.txt', 'branch\n')
+    const attempted = await commit(root, 'branch edit')
+    git(root, 'checkout', 'main')
+    await write(root, 'conflict.txt', 'main\n')
+    const baseHead = await commit(root, 'base edit')
+    git(root, 'checkout', 'work')
+    const controller = new AbortController()
+    // Report the automatic check as clean so the real merge exercises the
+    // failed-attempt path; abort the caller after that merge command errors.
+    const forcing: GitRunner = async (args, cwd, signal, env, stdin) => {
+      if (args[0] === 'merge-tree') return Buffer.from(`${attempted}\n`)
+      try {
+        return await defaultGit(args, cwd, signal, env, stdin)
+      } catch (error) {
+        if (args[0] === 'merge' && !args.includes('--abort')) controller.abort()
+        throw error
+      }
+    }
+    const failed = await runManagedBaseUpdate({
+      workspace: root,
+      change: 'auth',
+      branch: 'work',
+      base: 'main',
+      runGit: forcing,
+      signal: controller.signal,
+    })
+    expect(failed).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('conflicts'),
+      conflict: { baseHead, branchHead: attempted },
+    })
+    expect(git(root, 'rev-parse', 'HEAD')).toBe(attempted)
+    expect(git(root, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe('work')
+    expect(() => git(root, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD')).toThrow()
+    expect(await readMergeState(root, 'auth')).toMatchObject({
+      ok: true,
+      state: {
+        state: 'review-required',
+        conflictAt: { baseHead, branchHead: attempted },
+      },
+    })
+  })
+
+  it('leaves a foreign MERGE_HEAD untouched and refuses further updates', async () => {
+    const { root, head } = await approvedChange()
+    git(root, 'branch', 'work', head)
+    git(root, 'checkout', 'work')
+    git(root, 'branch', 'base', head)
+    await write(root, 'base.txt', 'base\n')
+    git(root, 'checkout', 'base')
+    const baseHead = await commit(root, 'base advance')
+    git(root, 'checkout', 'work')
+    let injected = false
+    let aborts = 0
+    const runner: GitRunner = async (args, cwd, signal, env, stdin) => {
+      if (args[0] === 'merge' && args.includes('--abort')) aborts += 1
+      const output = await defaultGit(args, cwd, signal, env, stdin)
+      if (args[0] === 'merge-tree' && !injected) {
+        injected = true
+        await writeFile(join(root, '.git', 'MERGE_HEAD'), `${head}\n`, 'utf8')
+      }
+      return output
+    }
+    const failed = await runManagedBaseUpdate({
+      workspace: root,
+      change: 'auth',
+      branch: 'work',
+      base: 'base',
+      runGit: runner,
+    })
+    expect(failed).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('foreign'),
+    })
+    expect(aborts).toBe(0)
+    expect(await readFile(join(root, '.git', 'MERGE_HEAD'), 'utf8')).toBe(`${head}\n`)
+    expect(git(root, 'rev-parse', 'HEAD')).toBe(head)
+    expect(await readMergeState(root, 'auth')).toMatchObject({
+      ok: true,
+      state: {
+        state: 'review-required',
+        conflictAt: { baseHead, branchHead: head },
+      },
+    })
+    const retry = await runManagedBaseUpdate({
+      workspace: root,
+      change: 'auth',
+      branch: 'work',
+      base: 'base',
+      runGit: runner,
+    })
+    expect(retry).toMatchObject({ ok: false })
+    expect(aborts).toBe(0)
+    expect(await readFile(join(root, '.git', 'MERGE_HEAD'), 'utf8')).toBe(`${head}\n`)
+  })
+
+  it('records a recovery obligation without aborting when MERGE_HEAD cannot be read', async () => {
+    const { root, head } = await approvedChange()
+    git(root, 'branch', 'work', head)
+    git(root, 'checkout', 'work')
+    await write(root, 'conflict.txt', 'work\n')
+    const branchHead = await commit(root, 'work conflict')
+    git(root, 'branch', 'base', head)
+    git(root, 'checkout', 'base')
+    await write(root, 'conflict.txt', 'base\n')
+    const baseHead = await commit(root, 'base conflict')
+    git(root, 'checkout', 'work')
+    let mergeFailed = false
+    let aborts = 0
+    const runner: GitRunner = async (args, cwd, signal, env, stdin) => {
+      if (args[0] === 'merge' && args.includes('--abort')) aborts += 1
+      if (args[0] === 'merge-tree') return Buffer.from(`${branchHead}\n`)
+      if (args[0] === 'merge') {
+        try {
+          return await defaultGit(args, cwd, signal, env, stdin)
+        } catch (error) {
+          mergeFailed = true
+          throw error
+        }
+      }
+      if (args[0] === 'rev-parse' && args.includes('MERGE_HEAD') && mergeFailed) {
+        throw new Error('MERGE_HEAD is unreadable')
+      }
+      return await defaultGit(args, cwd, signal, env, stdin)
+    }
+    const failed = await runManagedBaseUpdate({
+      workspace: root,
+      change: 'auth',
+      branch: 'work',
+      base: 'base',
+      runGit: runner,
+    })
+    expect(failed).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('left untouched'),
+      conflict: { baseHead, branchHead },
+    })
+    expect(aborts).toBe(0)
+    expect(git(root, 'rev-parse', 'HEAD')).toBe(branchHead)
+    expect(git(root, 'rev-parse', '--verify', 'MERGE_HEAD')).toBe(baseHead)
+    expect(git(root, 'ls-files', '-u')).not.toBe('')
+    expect(await readMergeState(root, 'auth')).toMatchObject({
+      ok: true,
+      state: {
+        state: 'review-required',
+        conflictAt: { baseHead, branchHead },
+      },
+    })
+  })
 })
 
 describe('archive transition', () => {
@@ -654,7 +926,15 @@ Added body.
     await write(root, 'openspec/changes/auth/specs/workflows/spec.md', DELTA)
     const reviewed = await commit(root, 'reviewed change')
     if (options.specPass !== false) await specPass(root)
-    await integrationPass(root, reviewed)
+    const derived = await readExpectedConformance(join(root, 'openspec', 'changes', 'auth'))
+    if (!derived.ok) throw new Error(derived.error)
+    await integrationPass(root, reviewed, {
+      conformance: derived.expected.ids.map((id) => ({
+        id,
+        status: 'met',
+        evidence: 'src/engine.ts; vitest',
+      })),
+    })
     await mkdir(join(root, 'openspec', 'changes', 'archive'), { recursive: true })
     git(root, 'mv', 'openspec/changes/auth', 'openspec/changes/archive/2026-01-01-auth')
     await write(root, 'openspec/specs/workflows/spec.md', EXPECTED)
@@ -771,6 +1051,139 @@ Added body.
     ).toMatchObject({ ok: false, reason: expect.stringContaining('archive') })
   })
 
+  it('requires the complete conformance ledger to authorize an archived candidate', async () => {
+    const { root, archivedHead } = await archivedAuthorized()
+    git(root, 'branch', 'work', archivedHead)
+    git(root, 'branch', 'target', archivedHead)
+    git(root, 'checkout', 'work')
+    const authorize = () =>
+      authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'target',
+        runGit: defaultGit,
+      })
+    expect(await authorize()).toEqual({ ok: true })
+    const derived = await readExpectedConformance(
+      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'),
+    )
+    if (!derived.ok) throw new Error(derived.error)
+    const rows = derived.expected.ids.map((id) => ({
+      id,
+      status: 'met',
+      evidence: 'src/engine.ts; vitest',
+    }))
+    await updateIntegrationRecord(root, { conformance: [] })
+    expect(await authorize()).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('does not match the current expected IDs'),
+    })
+    await updateIntegrationRecord(root, { conformance: rows.slice(0, 1) })
+    expect(await authorize()).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('does not match the current expected IDs'),
+    })
+    await updateIntegrationRecord(root, { conformance: undefined })
+    expect(await authorize()).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('predates the conformance ledger'),
+    })
+    await updateIntegrationRecord(root, { conformance: rows })
+    expect(await authorize()).toEqual({ ok: true })
+  })
+
+  it('keeps a conflict obligation when an archived PASS has an incomplete conformance ledger', async () => {
+    const root = await repository()
+    await write(root, 'openspec/specs/workflows/spec.md', MAIN_SPEC)
+    await plan(root)
+    await approval(root)
+    await write(root, 'openspec/changes/auth/specs/workflows/spec.md', DELTA)
+    const initial = await commit(root, 'reviewed change')
+    await specPass(root)
+    const derived = await readExpectedConformance(join(root, 'openspec', 'changes', 'auth'))
+    if (!derived.ok) throw new Error(derived.error)
+    const rows = derived.expected.ids.map((id) => ({
+      id,
+      status: 'met',
+      evidence: 'src/engine.ts; vitest',
+    }))
+    git(root, 'branch', 'work', initial)
+    git(root, 'checkout', '-b', 'base', initial)
+    await write(root, 'conflict.txt', 'base\n')
+    const baseHead = await commit(root, 'base conflict')
+    git(root, 'checkout', 'work')
+    await write(root, 'conflict.txt', 'work\n')
+    const branchHead = await commit(root, 'work edit')
+    await integrationPass(root, branchHead, { conformance: rows })
+    const conflictAt = { baseHead, branchHead }
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false, reason: expect.stringContaining('conflicts with the base') })
+    expect(await readMergeState(root, 'auth')).toMatchObject({
+      ok: true,
+      state: { state: 'review-required', conflictAt },
+    })
+    expect(() => git(root, 'merge', '--no-ff', '--no-edit', baseHead)).toThrow()
+    await write(root, 'conflict.txt', 'resolved\n')
+    const resolution = await commit(root, 'resolve conflict')
+    await integrationPass(root, resolution, {
+      conformance: rows,
+      resolutionRevision: { head: resolution, conflictAt },
+    })
+    await mkdir(join(root, 'openspec', 'changes', 'archive'), { recursive: true })
+    git(root, 'mv', 'openspec/changes/auth', 'openspec/changes/archive/2026-01-01-auth')
+    await write(root, 'openspec/specs/workflows/spec.md', EXPECTED)
+    const archivedHead = await commit(root, 'archive')
+    expect(git(root, 'rev-parse', 'HEAD')).toBe(archivedHead)
+    // The archived PASS lacks one expected conformance row.
+    await updateIntegrationRecord(root, { conformance: rows.slice(0, 1) })
+    const record = JSON.parse(
+      await readFile(
+        join(root, '.dsh/workflows/records/integration-review/auth/integration.json'),
+        'utf8',
+      ),
+    ) as Record<string, unknown>
+    expect(
+      await verifyCleanIntegrationCoverage({
+        workspace: root,
+        change: 'auth',
+        record,
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({
+      ok: false,
+      detail: expect.stringContaining('does not match the current expected IDs'),
+    })
+    const authorize = () =>
+      authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base',
+        runGit: defaultGit,
+      })
+    expect(await authorize()).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('does not match the current expected IDs'),
+    })
+    expect(await readMergeState(root, 'auth')).toMatchObject({
+      ok: true,
+      state: { state: 'review-required', conflictAt },
+    })
+    await updateIntegrationRecord(root, { conformance: rows })
+    expect(await authorize()).toEqual({ ok: true })
+    const cleared = await readMergeState(root, 'auth')
+    if (!cleared.ok) throw new Error(cleared.reason)
+    expect(cleared.state?.state).toBe('ready')
+  })
+
   it('rejects an archived candidate with missing approvals or a wrong digest', async () => {
     for (const [label, options] of [
       ['missing task approval', { committedApproval: false }],
@@ -827,7 +1240,8 @@ Added body.
     await write(root, 'openspec/changes/auth/specs/workflows/spec.md', DELTA)
     const reviewed = await commit(root, 'reviewed change')
     await specPass(root)
-    await integrationPass(root, reviewed)
+    const rows = await conformanceRows(root, 2)
+    await integrationPass(root, reviewed, { conformance: rows })
     git(root, 'branch', 'work', reviewed)
     await write(root, 'base.txt', 'base\n')
     const baseHead = await commit(root, 'base advance')
@@ -855,6 +1269,168 @@ Added body.
     ).toEqual({ ok: true })
     expect(baseHead).toBeTruthy()
     expect(archivedHead).toBeTruthy()
+  })
+
+  it('preserves a PASS across clean base update, archive, base update, unarchive, and re-archive to H5', async () => {
+    const root = await repository()
+    await write(root, 'openspec/specs/workflows/spec.md', MAIN_SPEC)
+    await plan(root)
+    await approval(root)
+    await write(root, 'openspec/changes/auth/specs/workflows/spec.md', DELTA)
+    const reviewed = await commit(root, 'reviewed change')
+    await specPass(root)
+    const rows = await conformanceRows(root, 2)
+    await integrationPass(root, reviewed, { conformance: rows })
+    git(root, 'branch', 'work', reviewed)
+    await write(root, 'base-1.txt', 'first base advance\n')
+    const firstBase = await commit(root, 'first base advance')
+    git(root, 'checkout', 'work')
+    expect(
+      await runManagedBaseUpdate({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'main',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: true, transition: 'updated' })
+    const cleanBase = git(root, 'rev-parse', 'HEAD')
+    await mkdir(join(root, 'openspec', 'changes', 'archive'), { recursive: true })
+    git(root, 'mv', 'openspec/changes/auth', 'openspec/changes/archive/2026-01-01-auth')
+    await write(root, 'openspec/specs/workflows/spec.md', EXPECTED)
+    const archived = await commit(root, 'standard archive')
+    git(root, 'checkout', 'main')
+    await write(root, 'base-2.txt', 'second base advance\n')
+    await commit(root, 'second base advance')
+    git(root, 'checkout', 'work')
+    expect(
+      await runManagedBaseUpdate({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'main',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: true, transition: 'updated' })
+    const combined = git(root, 'rev-parse', 'HEAD')
+    git(root, 'mv', 'openspec/changes/archive/2026-01-01-auth', 'openspec/changes/auth')
+    await write(root, 'openspec/specs/workflows/spec.md', MAIN_SPEC)
+    const restored = await commit(root, 'restore change')
+    expect(
+      await verifyIntegrationCoverage({
+        workspace: root,
+        change: 'auth',
+        baseRef: 'main',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: true, cleanTransition: true })
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'main',
+        runGit: defaultGit,
+      }),
+    ).toEqual({ ok: true })
+    await mkdir(join(root, 'openspec', 'changes', 'archive'), { recursive: true })
+    git(root, 'mv', 'openspec/changes/auth', 'openspec/changes/archive/2026-01-02-auth')
+    await write(root, 'openspec/specs/workflows/spec.md', EXPECTED)
+    const rearchived = await commit(root, 'standard re-archive after fresh owner approval')
+    expect(
+      await verifyIntegrationCoverage({
+        workspace: root,
+        change: 'auth',
+        baseRef: 'main',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: true, cleanTransition: true })
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'main',
+        runGit: defaultGit,
+      }),
+    ).toEqual({ ok: true })
+    expect(cleanBase).not.toBe(reviewed)
+    expect(archived).not.toBe(cleanBase)
+    expect(combined).not.toBe(archived)
+    expect(restored).not.toBe(combined)
+    expect(rearchived).not.toBe(restored)
+    expect(firstBase).toBeTruthy()
+    await write(root, 'base-2.txt', 'changed after re-archive\n')
+    await commit(root, 'unreviewed implementation edit')
+    expect(
+      await verifyIntegrationCoverage({
+        workspace: root,
+        change: 'auth',
+        baseRef: 'main',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false })
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'main',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false })
+  })
+
+  it('rejects restoration that reverses a sibling scenario instead of the archived change', async () => {
+    const header = '# workflows Specification\n\n## Purpose\nTest.\n\n## Requirements\n'
+    const gate = (alpha: string, beta: string): string =>
+      `### Requirement: Gate\n\nWhole body.\n\n#### Scenario: Alpha\n\n- **WHEN** alpha\n- **THEN** ${alpha}\n\n#### Scenario: Beta\n\n- **WHEN** beta\n- **THEN** ${beta}\n`
+    const original = `${header}\n${gate('denied', 'denied')}`
+    const delta = `## MODIFIED Requirements\n\n${gate('allowed', 'denied')}`
+    const archivedSpec = `${header}\n${gate('allowed', 'denied')}`
+    const parentSpec = `${header}\n${gate('allowed', 'allowed')}`
+    const correctSpec = `${header}\n${gate('denied', 'allowed')}`
+    const wrongSpec = archivedSpec
+    async function scenario(correct: boolean): Promise<{ ok: boolean }> {
+      const root = await repository()
+      await write(root, 'openspec/specs/workflows/spec.md', original)
+      await plan(root)
+      await approval(root)
+      await write(root, 'openspec/changes/auth/specs/workflows/spec.md', delta)
+      const reviewed = await commit(root, 'reviewed sibling scenarios')
+      await specPass(root)
+      const derived = await readExpectedConformance(join(root, 'openspec', 'changes', 'auth'))
+      if (!derived.ok) throw new Error(derived.error)
+      const rows = derived.expected.ids.map((id) => ({
+        id,
+        status: 'met',
+        evidence: 'src/engine.ts; vitest',
+      }))
+      await integrationPass(root, reviewed, { conformance: rows })
+      git(root, 'branch', 'work', reviewed)
+      git(root, 'checkout', 'work')
+      await mkdir(join(root, 'openspec', 'changes', 'archive'), { recursive: true })
+      git(root, 'mv', 'openspec/changes/auth', 'openspec/changes/archive/2026-01-01-auth')
+      await write(root, 'openspec/specs/workflows/spec.md', archivedSpec)
+      await commit(root, 'standard archive')
+      git(root, 'checkout', 'main')
+      await write(root, 'openspec/specs/workflows/spec.md', parentSpec)
+      await commit(root, 'base independently edits sibling')
+      git(root, 'checkout', 'work')
+      git(root, 'merge', '--no-ff', '--no-edit', 'main')
+      git(root, 'mv', 'openspec/changes/archive/2026-01-01-auth', 'openspec/changes/auth')
+      await write(root, 'openspec/specs/workflows/spec.md', correct ? correctSpec : wrongSpec)
+      await commit(root, correct ? 'correct restoration' : 'reversed sibling restoration')
+      return await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'main',
+        runGit: defaultGit,
+      })
+    }
+    expect(await scenario(true)).toEqual({ ok: true })
+    expect(await scenario(false)).toMatchObject({ ok: false })
   })
 })
 
@@ -922,6 +1498,104 @@ describe('managed merge authorization', () => {
     })
   })
 
+  it('refuses an integration PASS bound to another or unresolvable worktree on the same revision', async () => {
+    const { root, head } = await approvedChange()
+    git(root, 'branch', 'work', head)
+    git(root, 'branch', 'base', head)
+    git(root, 'checkout', 'work')
+    const container = await mkdtemp(join(tmpdir(), 'workflows-merge-alias-'))
+    roots.push(container)
+    const other = join(container, 'other')
+    git(root, 'worktree', 'add', '--detach', other, head)
+    const recordPath = '.dsh/workflows/records/integration-review/auth/integration.json'
+    const readRecord = async (): Promise<Record<string, unknown>> =>
+      JSON.parse(await readFile(join(root, ...recordPath.split('/')), 'utf8')) as Record<
+        string,
+        unknown
+      >
+    for (const workspace of [
+      other,
+      '',
+      'relative-workspace',
+      join(container, 'missing-workspace'),
+    ]) {
+      await integrationPass(root, head, { workspace })
+      const record = await readRecord()
+      expect(
+        await verifyCleanIntegrationCoverage({
+          workspace: root,
+          change: 'auth',
+          record,
+          runGit: defaultGit,
+        }),
+      ).toMatchObject({ ok: false, detail: expect.stringContaining('workspace') })
+      expect(
+        await authorizeMerge({
+          workspace: root,
+          change: 'auth',
+          branch: 'work',
+          base: 'base',
+          runGit: defaultGit,
+        }),
+      ).toMatchObject({ ok: false, reason: expect.stringContaining('workspace') })
+    }
+    // The record bound to its own canonical workspace is accepted.
+    await integrationPass(root, head)
+    const own = await readRecord()
+    expect(
+      await verifyCleanIntegrationCoverage({
+        workspace: root,
+        change: 'auth',
+        record: own,
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false, detail: expect.stringContaining('branch head equals') })
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base',
+        runGit: defaultGit,
+      }),
+    ).toEqual({ ok: true })
+  })
+
+  it('keeps a conflict obligation uncovered when the PASS belongs to another worktree', async () => {
+    const { root, head } = await approvedChange()
+    await write(root, 'notes/resolution.md', 'resolved\n')
+    const resolved = await commit(root, 'resolve conflict')
+    const conflict = { baseHead: head, branchHead: head }
+    await writeMergeState(root, 'auth', {
+      version: 1,
+      baseRef: 'main',
+      baseHead: head,
+      branchHead: head,
+      state: 'review-required',
+      conflictAt: conflict,
+    })
+    const container = await mkdtemp(join(tmpdir(), 'workflows-merge-alias-'))
+    roots.push(container)
+    const other = join(container, 'other')
+    git(root, 'worktree', 'add', '--detach', other, resolved)
+    await integrationPass(root, resolved, {
+      workspace: other,
+      resolutionRevision: { head: resolved, conflictAt: conflict },
+    })
+    expect(await conflictObligationStatus({ workspace: root, change: 'auth' })).toMatchObject({
+      conflict: true,
+      covered: false,
+      reason: expect.stringContaining('workspace'),
+    })
+    expect(await reconcileConflictObligation({ workspace: root, change: 'auth' })).toMatchObject({
+      cleared: false,
+    })
+    expect(await readMergeState(root, 'auth')).toMatchObject({
+      ok: true,
+      state: { state: 'review-required', conflictAt: conflict },
+    })
+  })
+
   it('authorizes the reviewed pair and refuses missing evidence', async () => {
     const { root, head } = await approvedChange()
     git(root, 'branch', 'work')
@@ -960,6 +1634,45 @@ describe('managed merge authorization', () => {
         runGit: defaultGit,
       }),
     ).toMatchObject({ ok: false, reason: expect.stringContaining('integration-review') })
+  })
+
+  it('names the fresh integration-review start remedy for non-PASS verdicts', async () => {
+    const { root, head } = await approvedChange()
+    git(root, 'branch', 'work')
+    git(root, 'checkout', 'work')
+    git(root, 'branch', 'base', head)
+    const remedy = 'workflows(action: "start", definitionId: "integration-review", change: "auth")'
+    await integrationPass(root, head, {
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P1',
+          class: 'correctness',
+          title: 'Fix the cover',
+          evidence: 'src/engine.ts',
+          fix: 'Add the check',
+        },
+      ],
+    })
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false, reason: expect.stringContaining(remedy) })
+    await integrationPass(root, head, { verdict: 'ERROR', failureClass: 'timeout' })
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false, reason: expect.stringContaining(remedy) })
   })
 
   it('records a final authorization conflict and keeps the obligation after a clean base advance', async () => {
@@ -1072,6 +1785,9 @@ describe('managed merge authorization', () => {
         runGit: defaultGit,
       }),
     ).toMatchObject({ ok: true, cleanTransition: true })
+    expect(
+      await integrationConformanceStatus({ workspace: root, change: 'auth', runGit: defaultGit }),
+    ).toEqual({ ok: true })
     const cleanAuthorized = await authorizeMerge({
       workspace: root,
       change: 'auth',
@@ -1082,7 +1798,13 @@ describe('managed merge authorization', () => {
     if (!cleanAuthorized.ok) throw new Error(cleanAuthorized.reason)
     // A normal commit after the reviewed revision is not a clean base merge.
     await write(root, 'src/engine.ts', 'export const engine = 3\n')
+    expect(
+      await integrationConformanceStatus({ workspace: root, change: 'auth', runGit: defaultGit }),
+    ).toMatchObject({ ok: false, detail: expect.stringContaining('stale') })
     await commit(root, 'unreviewed edit')
+    expect(
+      await integrationConformanceStatus({ workspace: root, change: 'auth', runGit: defaultGit }),
+    ).toMatchObject({ ok: false, detail: expect.stringContaining('stale') })
     expect(
       await authorizeMerge({
         workspace: root,
@@ -1353,5 +2075,305 @@ describe('managed merge authorization', () => {
         runGit: moving,
       }),
     ).toMatchObject({ ok: false, reason: expect.stringContaining('moved during authorization') })
+  })
+
+  it('records a conflict obligation when the index cannot be read after a failed merge', async () => {
+    const { root, head } = await approvedChange()
+    git(root, 'branch', 'work', head)
+    git(root, 'checkout', 'work')
+    await write(root, 'conflict.txt', 'work\n')
+    const branchHead = await commit(root, 'work edit')
+    git(root, 'branch', 'base', head)
+    git(root, 'checkout', 'base')
+    await write(root, 'conflict.txt', 'base\n')
+    const baseHead = await commit(root, 'base conflict')
+    git(root, 'checkout', 'work')
+    let lsFiles = 0
+    const runGit: GitRunner = async (args, cwd, signal, env, stdin) => {
+      if (args[0] === 'merge-tree') return Buffer.from(`${branchHead}\n`)
+      if (args[0] === 'ls-files' && args[1] === '-u') {
+        lsFiles += 1
+        if (lsFiles >= 2) throw new Error('the index cannot be read')
+      }
+      return await defaultGit(args, cwd, signal, env, stdin)
+    }
+    const result = await runManagedBaseUpdate({
+      workspace: root,
+      change: 'auth',
+      branch: 'work',
+      base: 'base',
+      runGit,
+    })
+    expect(result).toMatchObject({ ok: false, conflict: { baseHead, branchHead } })
+    expect(await readMergeState(root, 'auth')).toMatchObject({
+      ok: true,
+      state: { state: 'review-required', conflictAt: { baseHead, branchHead } },
+    })
+    expect(git(root, 'rev-parse', 'HEAD')).toBe(branchHead)
+    expect(() => git(root, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD')).toThrow()
+  })
+
+  it('refuses authorization when merge.json is lost after a real conflict', async () => {
+    const { root, head } = await approvedChange()
+    git(root, 'branch', 'work', head)
+    git(root, 'checkout', 'work')
+    await write(root, 'conflict.txt', 'work\n')
+    const branchHead = await commit(root, 'work edit')
+    await integrationPass(root, branchHead)
+    git(root, 'branch', 'base', head)
+    git(root, 'checkout', 'base')
+    await write(root, 'conflict.txt', 'base\n')
+    await commit(root, 'base conflict')
+    git(root, 'checkout', 'work')
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false })
+    await rm(join(root, ...mergeStatePath('auth').split('/')))
+    git(root, 'checkout', 'base')
+    await rm(join(root, 'conflict.txt'))
+    await commit(root, 'base compatible')
+    git(root, 'checkout', 'work')
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ok: false })
+  })
+
+  it('keeps a completed conflict resolution valid after a failed later update', async () => {
+    const { root, head } = await approvedChange()
+    git(root, 'branch', 'work', head)
+    git(root, 'checkout', '-b', 'base', head)
+    await write(root, 'conflict.txt', 'base\n')
+    const baseHead = await commit(root, 'base conflict')
+    git(root, 'checkout', 'work')
+    await write(root, 'conflict.txt', 'work\n')
+    const branchHead = await commit(root, 'work edit')
+    const conflictAt = { baseHead, branchHead }
+    expect(
+      (
+        await writeMergeState(root, 'auth', {
+          version: 1,
+          baseRef: 'base',
+          baseHead,
+          branchHead,
+          state: 'review-required',
+          conflictAt,
+        })
+      ).ok,
+    ).toBe(true)
+    expect(() => git(root, 'merge', '--no-ff', '--no-edit', baseHead)).toThrow()
+    await write(root, 'conflict.txt', 'resolved\n')
+    const resolution = await commit(root, 'resolve conflict')
+    await integrationPass(root, resolution, {
+      resolutionRevision: { head: resolution, conflictAt },
+    })
+    git(root, 'checkout', '-b', 'base2', baseHead)
+    await write(root, 'later.txt', 'next base\n')
+    await commit(root, 'next base')
+    git(root, 'checkout', 'work')
+    const failingMerge: GitRunner = async (args, cwd, signal, env, stdin) => {
+      if (args[0] === 'merge') throw new Error('merge failed without a conflict')
+      return await defaultGit(args, cwd, signal, env, stdin)
+    }
+    const failed = await runManagedBaseUpdate({
+      workspace: root,
+      change: 'auth',
+      branch: 'work',
+      base: 'base2',
+      runGit: failingMerge,
+    })
+    expect(failed).toMatchObject({ ok: false })
+    const state = await readMergeState(root, 'auth')
+    if (!state.ok || state.state === undefined) throw new Error('merge state unreadable')
+    expect(state.state.conflictAt).toEqual(conflictAt)
+    expect(
+      await mergeResolutionError(
+        { workspace: root, state: state.state, head: resolution },
+        defaultGit,
+      ),
+    ).toBeUndefined()
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base2',
+        runGit: defaultGit,
+      }),
+    ).toEqual({ ok: true })
+  })
+
+  it('requires the complete current conformance ledger to authorize an active change merge', async () => {
+    const { root } = await approvedChange()
+    await write(root, 'openspec/changes/auth/specs/workflows/spec.md', CONFORMANCE_SPEC)
+    const reviewed = await commit(root, 'delta spec')
+    await specPass(root)
+    const rows = await conformanceRows(root)
+    git(root, 'branch', 'work', reviewed)
+    git(root, 'checkout', 'work')
+    git(root, 'branch', 'base', reviewed)
+    const authorize = () =>
+      authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base',
+        runGit: defaultGit,
+      })
+    const status = () => integrationConformanceStatus({ workspace: root, change: 'auth' })
+    await integrationPass(root, reviewed, { conformance: rows })
+    expect(await authorize()).toEqual({ ok: true })
+    expect(await status()).toEqual({ ok: true })
+    // A ledger missing the last of 115 required rows must not authorize a merge.
+    await integrationPass(root, reviewed, { conformance: rows.slice(0, 114) })
+    expect(await authorize()).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('does not match the current expected IDs'),
+    })
+    expect(await status()).toMatchObject({
+      ok: false,
+      detail: expect.stringContaining('does not match the current expected IDs'),
+    })
+    // A record that predates the conformance ledger must not authorize a merge.
+    await integrationPass(root, reviewed, { conformance: undefined })
+    expect(await authorize()).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('predates the conformance ledger'),
+    })
+    expect(await status()).toMatchObject({
+      ok: false,
+      detail: expect.stringContaining('predates the conformance ledger'),
+    })
+    await integrationPass(root, reviewed, { conformance: rows })
+    expect(await authorize()).toEqual({ ok: true })
+    expect(await status()).toEqual({ ok: true })
+  })
+
+  it('requires the complete ledger on a clean base update and authorizes with the full ledger', async () => {
+    const { root } = await approvedChange()
+    await write(root, 'openspec/changes/auth/specs/workflows/spec.md', CONFORMANCE_SPEC)
+    const reviewed = await commit(root, 'delta spec')
+    await specPass(root)
+    const rows = await conformanceRows(root)
+    await integrationPass(root, reviewed, { conformance: rows })
+    git(root, 'branch', 'work', reviewed)
+    git(root, 'branch', 'base', reviewed)
+    git(root, 'checkout', 'base')
+    await write(root, 'src/engine.ts', 'export const engine = 2\n')
+    await commit(root, 'base advances an owned path')
+    git(root, 'checkout', 'work')
+    const updated = await runManagedBaseUpdate({
+      workspace: root,
+      change: 'auth',
+      branch: 'work',
+      base: 'base',
+      runGit: defaultGit,
+    })
+    expect(updated).toMatchObject({ ok: true, transition: 'updated' })
+    const authorize = () =>
+      authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base',
+        runGit: defaultGit,
+      })
+    const status = () => integrationConformanceStatus({ workspace: root, change: 'auth' })
+    const coverage = () =>
+      verifyIntegrationCoverage({ workspace: root, change: 'auth', runGit: defaultGit })
+    await updateIntegrationRecord(root, { conformance: rows.slice(0, 114) })
+    expect(await authorize()).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('does not match the current expected IDs'),
+    })
+    expect(await status()).toMatchObject({
+      ok: false,
+      detail: expect.stringContaining('does not match the current expected IDs'),
+    })
+    expect(await coverage()).toMatchObject({ ok: false })
+    await updateIntegrationRecord(root, { conformance: undefined })
+    expect(await authorize()).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('predates the conformance ledger'),
+    })
+    expect(await status()).toMatchObject({
+      ok: false,
+      detail: expect.stringContaining('predates the conformance ledger'),
+    })
+    await updateIntegrationRecord(root, { conformance: rows })
+    expect(await coverage()).toMatchObject({ ok: true, cleanTransition: true })
+    expect(await status()).toEqual({ ok: true })
+    expect(await authorize()).toEqual({ ok: true })
+  })
+
+  it('authorizes fast-forward and merge pairs with the complete ledger', async () => {
+    const { root, head } = await approvedChange()
+    await write(root, 'openspec/changes/auth/specs/workflows/spec.md', CONFORMANCE_SPEC)
+    const reviewed = await commit(root, 'delta spec')
+    await specPass(root)
+    const rows = await conformanceRows(root)
+    await integrationPass(root, reviewed, { conformance: rows })
+    git(root, 'branch', 'work', reviewed)
+    git(root, 'branch', 'base-ff', head)
+    git(root, 'checkout', '-b', 'base', reviewed)
+    await write(root, 'base.txt', 'base\n')
+    await commit(root, 'base advance')
+    git(root, 'checkout', 'work')
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base-ff',
+        runGit: defaultGit,
+      }),
+    ).toEqual({ ok: true })
+    expect(
+      await authorizeMerge({
+        workspace: root,
+        change: 'auth',
+        branch: 'work',
+        base: 'base',
+        runGit: defaultGit,
+      }),
+    ).toEqual({ ok: true })
+  })
+
+  it('rejects array conflict identities and matches archives only by exact change suffix', async () => {
+    const root = await repository()
+    const head = 'a'.repeat(40)
+    await write(
+      root,
+      '.dsh/workflows/records/integration-review/auth/merge.json',
+      JSON.stringify({
+        version: 1,
+        baseRef: 'main',
+        baseHead: [head],
+        branchHead: head,
+        state: 'review-required',
+        conflictAt: { baseHead: [head], branchHead: head },
+      }),
+    )
+    expect(await readMergeState(root, 'auth')).toMatchObject({ ok: false })
+    await write(root, 'openspec/changes/archive/2026-01-01-auth/tasks.md', '# archived\n')
+    await write(
+      root,
+      'openspec/changes/archive/2025-01-01-require-auth/tasks.md',
+      '# other archive\n',
+    )
+    expect(await resolveChangeDirectory(root, 'auth')).toEqual({
+      archived: 'openspec/changes/archive/2026-01-01-auth',
+    })
   })
 })

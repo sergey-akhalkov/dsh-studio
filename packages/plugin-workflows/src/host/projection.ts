@@ -1,10 +1,17 @@
 import { createHash } from 'node:crypto'
 import { readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { ExecutionProjection, ExecutionView } from './execution/projection.js'
+import type {
+  ExecutionProjection,
+  ExecutionView,
+  SessionReviewSessionView,
+  SessionReviewUsageView,
+  SessionReviewView,
+} from './execution/projection.js'
 import { isInside } from './fs-change.js'
 import { redactPayload, redactText } from './redact.js'
 import { type SnapshotFallbackCategory, snapshotFallbackCategoryOf } from './review-snapshot.js'
+import { MAX_FIELD_CHARS, reviewTextTooLong } from './review-text.js'
 import {
   definitionRefOf,
   type ReviewDurationsView,
@@ -12,6 +19,7 @@ import {
   reviewDurationsView,
   type WorkflowRun,
 } from './runs.js'
+import { conformanceLedgerError } from './spec-conformance.js'
 
 export * from './execution/projection.js'
 
@@ -427,7 +435,8 @@ function validFinding(value: unknown): boolean {
     (value.severity === 'P0' || value.severity === 'P1') &&
     nonEmpty(value.title) &&
     nonEmpty(value.evidence) &&
-    nonEmpty(value.fix)
+    nonEmpty(value.fix) &&
+    (value.conformanceId === undefined || nonEmpty(value.conformanceId))
   )
 }
 
@@ -485,6 +494,14 @@ export function localRecordError(record: Record<string, unknown>): string | unde
   if (!Array.isArray(record.findings) || !record.findings.every(validFinding)) {
     return 'field "findings" must be a list of P0/P1 findings'
   }
+  for (const [index, finding] of record.findings.entries()) {
+    const raw = finding as Record<string, unknown>
+    for (const field of ['title', 'evidence', 'fix'] as const) {
+      if (typeof raw[field] === 'string' && reviewTextTooLong(raw[field] as string)) {
+        return `finding #${String(index + 1)}.${field} is over the ${String(MAX_FIELD_CHARS)}-character review text bound`
+      }
+    }
+  }
   if (record.verdict === 'PASS' && record.findings.length > 0) {
     // A PASS may list the remaining P1 observations; a P0 finding invalidates it.
     if (!record.findings.every((finding) => finding.severity === 'P1')) {
@@ -493,6 +510,20 @@ export function localRecordError(record: Record<string, unknown>): string | unde
   }
   if (record.verdict === 'FINDINGS' && record.findings.length === 0) {
     return 'a FINDINGS record must have at least one finding'
+  }
+  if (
+    record.verdict === 'PASS' &&
+    record.findings.some((finding) => isRecord(finding) && finding.class === 'spec-conformance')
+  ) {
+    return 'a PASS record cannot carry a spec-conformance finding'
+  }
+  if (record.conformance !== undefined) {
+    const ledgerError = conformanceLedgerError(
+      record.conformance,
+      record.findings as readonly { readonly class?: unknown; readonly conformanceId?: unknown }[],
+      record.verdict,
+    )
+    if (ledgerError !== undefined) return ledgerError
   }
   if (!validTarget(record.target)) return 'field "target" must carry a provider'
   if (record.scope === 'task') {
@@ -1193,6 +1224,166 @@ export function executionRuns(
     })
 }
 
+function reviewDurationText(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) return 'unknown'
+  const seconds = Math.round(ms / 1000)
+  if (seconds < 60) return `${String(seconds)}s`
+  const minutes = Math.floor(seconds / 60)
+  if (minutes < 60) return `${String(minutes)}m ${String(seconds % 60)}s`
+  return `${String(Math.floor(minutes / 60))}h ${String(minutes % 60)}m`
+}
+
+function reviewUsageEvidence(usage: SessionReviewUsageView): string {
+  const cause = (label: string, bucket: SessionReviewUsageView['timer']): string =>
+    `${label} runs ${bucket.runs === null ? 'unknown' : String(bucket.runs)} (${bucket.inputTokens === null ? 'unknown' : String(bucket.inputTokens)} in / ${bucket.outputTokens === null ? 'unknown' : String(bucket.outputTokens)} out)`
+  return [
+    cause('timer', usage.timer),
+    cause('events', usage.events),
+    `retries ${usage.retries === null ? 'unknown' : String(usage.retries)}`,
+    ...(usage.unknownUsage ? ['unknown usage'] : []),
+  ].join(' · ')
+}
+
+function reviewRunStatus(status: SessionReviewView['status']): {
+  readonly status: RunStatus
+  readonly lifecycle: RunLifecycle
+} {
+  if (status === 'validated') return { status: 'done', lifecycle: 'completed' }
+  if (status === 'invalid') return { status: 'failed', lifecycle: 'failed' }
+  if (status === 'stopped') return { status: 'unknown', lifecycle: 'cancelled' }
+  if (status === 'overdue') return { status: 'running', lifecycle: 'blocked' }
+  return { status: 'running', lifecycle: 'running' }
+}
+
+/**
+ * Bounded timeline rows for durable Session Execution Reviews. Ordinary
+ * sessions without an execution id receive their own rows, isolated by root
+ * session and rendered only from the read-only projection.
+ */
+export function sessionReviewRuns(
+  projection: ExecutionProjection | undefined,
+  sessionId: string,
+): RunView[] {
+  const sessionReviews = projection?.sessionReviews
+  if (
+    projection === undefined ||
+    projection.availability !== 'available' ||
+    sessionReviews === undefined
+  ) {
+    return []
+  }
+  const sessionView: SessionReviewSessionView | undefined =
+    sessionReviews.sessions.items.find((session) => session.sessionId === sessionId) ??
+    sessionReviews.sessions.items.find((session) => session.rootSessionId === sessionId)
+  return sessionReviews.reviews.items
+    .filter((review) => review.rootSessionId === sessionId)
+    .map((review): RunView => {
+      const { status, lifecycle } = reviewRunStatus(review.status)
+      const steps: RunStep[] = [
+        {
+          id: 'session-review:state',
+          title: 'Review state',
+          state: review.status,
+          at: review.capturedAt,
+          ...(review.summary === undefined ? {} : { evidence: review.summary }),
+        },
+        {
+          id: 'session-review:active',
+          title: 'Active time',
+          state: sessionView?.status ?? 'unknown',
+          evidence: `${reviewDurationText(sessionView?.activeMs)} active · next due ${
+            sessionView?.nextDueAt === null || sessionView?.nextDueAt === undefined
+              ? 'unknown'
+              : new Date(sessionView.nextDueAt).toISOString()
+          }`,
+        },
+        {
+          id: 'session-review:coverage',
+          title: 'Coverage',
+          state:
+            review.uncoveredObligationCount === 0 && review.coveredObligationCount > 0
+              ? 'covered'
+              : 'partial',
+          evidence: `${String(review.coveredObligationCount)} covered · ${String(review.uncoveredObligationCount)} uncovered`,
+        },
+      ]
+      if (review.coveredObligations.length > 0) {
+        steps.push({
+          id: 'session-review:covered',
+          title: 'Covered obligations',
+          state: 'covered',
+          evidence: review.coveredObligations.join('; '),
+        })
+      }
+      if (review.uncoveredObligations.length > 0) {
+        steps.push({
+          id: 'session-review:uncovered',
+          title: 'Uncovered obligations',
+          state: 'open',
+          evidence: review.uncoveredObligations.join('; '),
+        })
+      }
+      for (const flag of review.redFlags.items) {
+        steps.push({
+          id: `session-review:red-flag:${flag.id}`,
+          title: `${flag.severity}: ${flag.subject}`,
+          state: flag.active ? 'active' : 'resolved',
+          evidence: flag.summary,
+        })
+      }
+      for (const finding of review.findings.items) {
+        steps.push({
+          id: `session-review:finding:${finding.id}`,
+          title: `${finding.severity}: ${finding.title}`,
+          state: 'finding',
+          evidence: finding.description,
+        })
+      }
+      for (const action of review.actions.items) {
+        steps.push({
+          id: `session-review:action:${action.id}`,
+          title: action.description,
+          state: action.status,
+          evidence: [
+            action.kind,
+            action.delivery,
+            action.owner,
+            action.expectedEffect,
+            action.blockedReason,
+          ]
+            .filter((entry): entry is string => entry !== undefined)
+            .join(' · '),
+        })
+      }
+      for (const outcome of review.remedyOutcomes.items) {
+        steps.push({
+          id: `session-review:remedy:${outcome.bottleneckId}:${String(outcome.observedAt)}`,
+          title: `Remedy ${outcome.bottleneckId}`,
+          state: outcome.outcome,
+          evidence: outcome.evidence,
+        })
+      }
+      steps.push({
+        id: 'session-review:usage',
+        title: 'Review usage',
+        state: review.usage.unknownUsage ? 'unknown' : 'observed',
+        evidence: reviewUsageEvidence(review.usage),
+      })
+      return {
+        id: `execution:session-review:${review.reviewId}`,
+        source: 'execution',
+        session: review.rootSessionId,
+        attribution: 'local',
+        title: `Session execution review ${review.reviewId}`,
+        startedAt: review.capturedAt,
+        status,
+        lifecycle,
+        steps: steps.slice(0, 300),
+        ...(review.validatedAt === undefined ? {} : { endedAt: review.validatedAt }),
+      }
+    })
+}
+
 export type ExecutionProjectionLookup =
   | ExecutionProjection
   | (() => Promise<ExecutionProjection | undefined> | ExecutionProjection | undefined)
@@ -1221,7 +1412,12 @@ export async function sessionRuns(
     workspaceRuns(workspace, authenticatedRun),
     resolveExecutionProjection(execution),
   ])
-  return [...checkpoints, ...workspaceRunsList, ...executionRuns(executionProjection, sessionId)]
+  return [
+    ...checkpoints,
+    ...workspaceRunsList,
+    ...executionRuns(executionProjection, sessionId),
+    ...sessionReviewRuns(executionProjection, sessionId),
+  ]
     .filter(
       (run) =>
         (run.attribution !== 'unattributed' && run.session === sessionId) ||

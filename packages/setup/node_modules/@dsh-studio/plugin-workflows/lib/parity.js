@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveOwnership, sourceOf, } from './definitions.js';
 import { adHocLaneFingerprint, LANE_ID, PLAN_LANE_ID, planHeadingFingerprint, startTagsOf, tagNamesLane, } from './lanes.js';
+import { pendingRollbackBlocks, readPendingPublications, stagedApprovalPending, } from './publication-journal.js';
 import { sectionSelectable, sectionSelector, taskLanes, taskSections, } from './tasks.js';
 /**
  * The release-bound retirement parity: the tracked report, its template
@@ -530,6 +531,11 @@ export function strictPortableApprovalError(record) {
     return undefined;
 }
 export function readPortableApproval(workspace, change, taskId, changeDirectory = join(workspace, 'openspec', 'changes', change)) {
+    const pending = readPendingPublications(workspace);
+    if (pending.kind === 'malformed' ||
+        stagedApprovalPending(pending, `openspec/changes/${change}/reviews/${taskId}.json`)) {
+        return undefined;
+    }
     try {
         const raw = JSON.parse(readFileSync(join(changeDirectory, 'reviews', `${taskId}.json`), 'utf8'));
         if (!isRecord(raw))
@@ -544,19 +550,8 @@ export function readPortableApproval(workspace, change, taskId, changeDirectory 
 export function bindingAcceptsProvider(binding, provider) {
     return binding?.providers === undefined || binding.providers.includes(String(provider));
 }
-/** The marker-pinned reviewer and archive-gate settings, or an error when the marker is invalid. */
-export function reviewerBinding(workspace) {
-    let raw;
-    try {
-        raw = JSON.parse(readFileSync(join(workspace, 'openspec', 'review-approval.json'), 'utf8'));
-    }
-    catch (error) {
-        // An absent marker means no binding; an unreadable or malformed marker is
-        // a configuration error that must not silently drop the binding.
-        return error.code === 'ENOENT'
-            ? undefined
-            : { invalid: 'openspec/review-approval.json is unreadable or not valid JSON' };
-    }
+/** Parse the marker's JSON value; an error identifies an invalid marker. */
+export function parseReviewerBinding(raw) {
     if (!isRecord(raw))
         return { invalid: 'openspec/review-approval.json is not a JSON object' };
     const markerKeys = new Set([
@@ -624,6 +619,21 @@ export function reviewerBinding(workspace) {
         archiveGate: raw.archiveGate,
         ...(raw.taskRule === undefined ? {} : { taskRule: raw.taskRule }),
     };
+}
+/** The marker-pinned reviewer and archive-gate settings, or an error when the marker is invalid. */
+export function reviewerBinding(workspace) {
+    let raw;
+    try {
+        raw = JSON.parse(readFileSync(join(workspace, 'openspec', 'review-approval.json'), 'utf8'));
+    }
+    catch (error) {
+        // An absent marker means no binding; an unreadable or malformed marker is
+        // a configuration error that must not silently drop the binding.
+        return error.code === 'ENOENT'
+            ? undefined
+            : { invalid: 'openspec/review-approval.json is unreadable or not valid JSON' };
+    }
+    return parseReviewerBinding(raw);
 }
 /** One task number list bounded so the steer's action never falls off the end. */
 const MAX_UNIT_NUMBERS = 20;
@@ -704,9 +714,20 @@ export function reviewUnitText(change, unit, options = {}) {
  * definition, so the row can never disagree with the gate.
  */
 export function portableTaskReview(workspace, change, task, rule, reviewer, changeDirectory) {
-    const record = readPortableApproval(workspace, change, task.id, changeDirectory);
+    const approvalPath = `openspec/changes/${change}/reviews/${task.id}.json`;
+    const pending = readPendingPublications(workspace);
+    const pendingProblem = pending.kind === 'malformed'
+        ? 'pending exceptional-publication rollback data is unreadable'
+        : stagedApprovalPending(pending, approvalPath)
+            ? 'pending exceptional-publication rollback'
+            : undefined;
+    const record = pendingProblem === undefined
+        ? readPortableApproval(workspace, change, task.id, changeDirectory)
+        : undefined;
     const mismatch = [];
-    if (record === undefined)
+    if (pendingProblem !== undefined)
+        mismatch.push(pendingProblem);
+    else if (record === undefined)
         mismatch.push('no portable PASS record');
     else {
         if (record.rule !== rule)
@@ -2776,6 +2797,9 @@ export function taskReviewCompletion(workspace, change, options = {}) {
     }
     if (/^\s*-\s*\[ \]\s+\d+(?:\.\d+)*\s+\S/mu.test(markdown))
         return undefined;
+    const pending = pendingRollbackBlocks(workspace, change);
+    if (!pending.ok)
+        return { ok: false, text: pending.reason };
     const rule = reviewerBinding(workspace)?.taskRule ?? 'task-review';
     const coverage = taskReviewCoverage(workspace, change, rule, options);
     return {

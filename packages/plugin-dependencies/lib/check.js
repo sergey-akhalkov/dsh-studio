@@ -212,6 +212,7 @@ async function evaluateRange(row, budget, runtimes, presence) {
     let information = '';
     let latest = null;
     let latestPrerelease = false;
+    let candidate = null;
     try {
         const releases = await releasesFor(row, new RowBudget(budget, 1));
         const normalized = normalizeRange(range);
@@ -237,6 +238,12 @@ async function evaluateRange(row, budget, runtimes, presence) {
             if (newest !== undefined && compareVersions(newest.version, inside.version) > 0) {
                 information += ` ${newest.release.version} is outside the window.`;
             }
+            const runningVersion = parseVersion(running);
+            if (position === 'inside' &&
+                runningVersion !== undefined &&
+                compareVersions(inside.version, runningVersion) > 0) {
+                candidate = inside.release.version;
+            }
         }
         else if (newest !== undefined) {
             information = ` The newest release ${newest.release.version} is outside the window.`;
@@ -258,6 +265,7 @@ async function evaluateRange(row, budget, runtimes, presence) {
             releaseAvailable,
             releaseUrl,
             presence,
+            candidate,
         };
     }
     return {
@@ -391,7 +399,9 @@ async function evaluatePresence(row, environment, deadline) {
             target: null,
             latest: null,
             latestPrerelease: false,
-            detail: `Installed at ${result.path ?? spec.command}.`,
+            // Local diagnostics stay in `presence`; the shared public detail never
+            // carries a private executable path into reports or pull requests.
+            detail: `Found ${spec.command} at a declared location.`,
             releaseAvailable: true,
             releaseUrl: sourceLink(row) ?? null,
             presence: result,

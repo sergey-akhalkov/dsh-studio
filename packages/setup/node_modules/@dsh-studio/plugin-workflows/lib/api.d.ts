@@ -61,6 +61,8 @@ export interface WorkflowApiServices {
     readonly healthFor: (workspace: string) => WorkflowHealth;
     /** The requesting session's own last observed event time, if any. */
     readonly lastEventAtFor?: (session: string) => number | undefined;
+    /** Read the compatible DSH host's session events for DSH-owned phase marks. */
+    readonly readDshSessionEvents?: (session: string) => Promise<readonly unknown[]>;
     readonly triggers: readonly Trigger[];
     /** The merged trigger catalog once the registry is available. */
     readonly triggersFor?: () => readonly InstalledTrigger[];
@@ -103,7 +105,7 @@ export interface WorkflowApiServices {
      * Read-only continuous execution projection for one workspace. The provider
      * only reads registry/observations; it never starts work or mutates state.
      */
-    readonly executionStatusFor?: (workspace: string) => Promise<ExecutionProjection | undefined> | ExecutionProjection | undefined;
+    readonly executionStatusFor?: (workspace: string, sessionId?: string) => Promise<ExecutionProjection | undefined> | ExecutionProjection | undefined;
 }
 /** One measured step as the phases route serves it: pairs only, never prompt text. */
 export interface PhaseStepEntry {

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -13,6 +13,8 @@ import {
   readLaneHandoff,
   recordLaneDelivery,
   recordLaneDispatch,
+  recordProvisionalLaneDispatch,
+  rollbackProvisionalLaneDispatch,
 } from '../src/host/lane-handoff.ts'
 import { writeMergeState } from '../src/host/merge-authorization.ts'
 import type { ReviewLiveEntry, ReviewSettledEntry } from '../src/host/review-status.ts'
@@ -191,8 +193,338 @@ describe('integration readiness', () => {
     // A malformed handoff fails closed and is not silently replaced.
     await write(root, '.dsh/workflows/lane-handoff/auth.json', '{ broken')
     expect((await readLaneHandoff(root, 'auth')).ok).toBe(false)
-    await recordLaneDispatch(root, 'auth', 'auth#2')
+    expect(await recordLaneDispatch(root, 'auth', 'auth#2')).toMatchObject({ ok: false })
     expect((await readLaneHandoff(root, 'auth')).ok).toBe(false)
+
+    // A provisional record cannot carry a delivered head or omit its reservation,
+    // and a delivery cannot confirm a provisional launch by itself.
+    const handoffPath = '.dsh/workflows/lane-handoff/auth.json'
+    await write(
+      root,
+      handoffPath,
+      JSON.stringify({
+        version: 1,
+        change: 'auth',
+        lanes: [
+          {
+            lane: 'auth#1',
+            head: approvalHead,
+            assignment: 'reservation-1',
+            provisional: { previous: { head: approvalHead, assignment: 'worker-old' } },
+          },
+        ],
+      }),
+    )
+    expect((await readLaneHandoff(root, 'auth')).ok).toBe(false)
+    await write(
+      root,
+      handoffPath,
+      JSON.stringify({
+        version: 1,
+        change: 'auth',
+        lanes: [
+          {
+            lane: 'auth#1',
+            provisional: { previous: { head: approvalHead, assignment: 'worker-old' } },
+          },
+        ],
+      }),
+    )
+    expect((await readLaneHandoff(root, 'auth')).ok).toBe(false)
+    await write(
+      root,
+      handoffPath,
+      JSON.stringify({
+        version: 1,
+        change: 'auth',
+        lanes: [
+          {
+            lane: 'auth#1',
+            assignment: 'reservation-1',
+            provisional: { previous: { head: approvalHead, assignment: 'worker-old' } },
+          },
+        ],
+      }),
+    )
+    expect(await readLaneHandoff(root, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', assignment: 'reservation-1' }],
+    })
+    await recordLaneDelivery(root, 'auth', 'auth#1', approvalHead, 'reservation-1')
+    expect(await readLaneHandoff(root, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', assignment: 'reservation-1' }],
+    })
+  })
+
+  it('rolls back only its provisional lane dispatch and restores the prior delivered head', async () => {
+    const { root, approvalHead } = await approvedChange()
+    // Initial launch failure removes only its own provisional entry.
+    expect(await recordProvisionalLaneDispatch(root, 'auth', 'auth#1', 'reservation-1')).toEqual({
+      ok: true,
+    })
+    expect(await readLaneHandoff(root, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', assignment: 'reservation-1' }],
+    })
+    const dispatched = await readLaneHandoff(root, 'auth')
+    if (!dispatched.ok) throw new Error('handoff unreadable')
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        lanes: dispatched.deliveries,
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ready: false, detail: expect.stringContaining('delivered no head') })
+    // A stale rollback for another reservation leaves the newer state intact.
+    await rollbackProvisionalLaneDispatch(root, 'auth', 'auth#1', 'reservation-other')
+    expect(await readLaneHandoff(root, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', assignment: 'reservation-1' }],
+    })
+    await rollbackProvisionalLaneDispatch(root, 'auth', 'auth#1', 'reservation-1')
+    expect(await readLaneHandoff(root, 'auth')).toEqual({ ok: true, deliveries: [] })
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ready: true })
+
+    // Repeat launch failure restores the previous delivered head and owner.
+    await recordLaneDispatch(root, 'auth', 'auth#1', 'worker-old')
+    await recordLaneDelivery(root, 'auth', 'auth#1', approvalHead, 'worker-old')
+    await recordProvisionalLaneDispatch(root, 'auth', 'auth#1', 'reservation-2')
+    await recordProvisionalLaneDispatch(root, 'auth', 'auth#1', 'reservation-2')
+    expect(await readLaneHandoff(root, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', assignment: 'reservation-2' }],
+    })
+    // An old worker's late delivery cannot overwrite a newer provisional state.
+    await recordLaneDelivery(root, 'auth', 'auth#1', approvalHead, 'worker-old')
+    expect(await readLaneHandoff(root, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', assignment: 'reservation-2' }],
+    })
+    // A newer provisional replaces the entry; the older rollback is stale.
+    await recordProvisionalLaneDispatch(root, 'auth', 'auth#1', 'reservation-3')
+    await rollbackProvisionalLaneDispatch(root, 'auth', 'auth#1', 'reservation-2')
+    expect(await readLaneHandoff(root, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', assignment: 'reservation-3' }],
+    })
+    await rollbackProvisionalLaneDispatch(root, 'auth', 'auth#1', 'reservation-3')
+    // A fresh read after restart sees the restored delivered head.
+    expect(await readLaneHandoff(root, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', head: approvalHead, assignment: 'worker-old' }],
+    })
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ready: true })
+
+    // A confirmed child binding cannot be undone by the provisional rollback.
+    await recordProvisionalLaneDispatch(root, 'auth', 'auth#1', 'reservation-4')
+    await recordLaneDispatch(root, 'auth', 'auth#1', 'child-new')
+    await rollbackProvisionalLaneDispatch(root, 'auth', 'auth#1', 'reservation-4')
+    expect(await readLaneHandoff(root, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', assignment: 'child-new' }],
+    })
+  })
+
+  it('binds launch confirmation to the current provisional reservation', async () => {
+    const { root, approvalHead } = await approvedChange()
+    git(root, 'checkout', '-b', 'lane-b')
+    await write(root, 'src/lane-b.ts', 'export const laneB = 1\n')
+    const headB = await commit(root, 'lane b')
+    git(root, 'checkout', 'main')
+    expect(headB).not.toBe(approvalHead)
+    // Two launches for the same lane: B is the current provisional launch.
+    await recordProvisionalLaneDispatch(root, 'auth', 'auth#1', 'call-A')
+    await recordProvisionalLaneDispatch(root, 'auth', 'auth#1', 'call-B')
+    // Confirming B first then receiving A's delayed confirmation must keep B.
+    expect(await recordLaneDispatch(root, 'auth', 'auth#1', 'worker-B', 'call-B')).toEqual({
+      ok: true,
+    })
+    expect(await recordLaneDispatch(root, 'auth', 'auth#1', 'worker-A', 'call-A')).toEqual({
+      ok: true,
+    })
+    expect(await readLaneHandoff(root, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', assignment: 'worker-B' }],
+    })
+    // A's stale delivery cannot publish its commit; B's delivered commit stays unmerged.
+    await recordLaneDelivery(root, 'auth', 'auth#1', approvalHead, 'worker-A')
+    expect(await readLaneHandoff(root, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', assignment: 'worker-B' }],
+    })
+    await recordLaneDelivery(root, 'auth', 'auth#1', headB, 'worker-B')
+    const delivered = await readLaneHandoff(root, 'auth')
+    expect(delivered).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', head: headB, assignment: 'worker-B' }],
+    })
+    if (!delivered.ok) throw new Error('handoff unreadable')
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        lanes: delivered.deliveries,
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ready: false, detail: expect.stringContaining('not included in branch') })
+
+    // Reversed confirmation order: A arrives while B is still the provisional
+    // launch, so A is stale and B later confirms normally.
+    const second = await approvedChange()
+    await recordProvisionalLaneDispatch(second.root, 'auth', 'auth#1', 'call-A')
+    await recordProvisionalLaneDispatch(second.root, 'auth', 'auth#1', 'call-B')
+    expect(await recordLaneDispatch(second.root, 'auth', 'auth#1', 'worker-A', 'call-A')).toEqual({
+      ok: true,
+    })
+    expect(await readLaneHandoff(second.root, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', assignment: 'call-B' }],
+    })
+    expect(await recordLaneDispatch(second.root, 'auth', 'auth#1', 'worker-B', 'call-B')).toEqual({
+      ok: true,
+    })
+    await recordLaneDelivery(second.root, 'auth', 'auth#1', second.approvalHead, 'worker-B')
+    // Repeated confirmation of the same launch keeps the delivered head.
+    expect(await recordLaneDispatch(second.root, 'auth', 'auth#1', 'worker-B', 'call-B')).toEqual({
+      ok: true,
+    })
+    expect(await readLaneHandoff(second.root, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', head: second.approvalHead, assignment: 'worker-B' }],
+    })
+  })
+
+  it('restores the previous reservation so a late launch cannot replace the confirmed owner', async () => {
+    const { root, approvalHead } = await approvedChange()
+    git(root, 'checkout', '-b', 'lane-b')
+    await write(root, 'src/lane-b.ts', 'export const laneB = 1\n')
+    const headB = await commit(root, 'lane b')
+    git(root, 'checkout', 'main')
+    // A confirms first; B's provisional launch displaces A and B confirms.
+    expect(await recordProvisionalLaneDispatch(root, 'auth', 'auth#1', 'call-A')).toEqual({
+      ok: true,
+    })
+    expect(await recordLaneDispatch(root, 'auth', 'auth#1', 'worker-A', 'call-A')).toEqual({
+      ok: true,
+    })
+    expect(await recordProvisionalLaneDispatch(root, 'auth', 'auth#1', 'call-B')).toEqual({
+      ok: true,
+    })
+    expect(await recordLaneDispatch(root, 'auth', 'auth#1', 'worker-B', 'call-B')).toEqual({
+      ok: true,
+    })
+    expect(await recordLaneDelivery(root, 'auth', 'auth#1', headB, 'worker-B', 'call-B')).toEqual({
+      ok: true,
+    })
+    // C displaces B and fails; rollback must restore B's reservation too.
+    expect(await recordProvisionalLaneDispatch(root, 'auth', 'auth#1', 'call-C')).toEqual({
+      ok: true,
+    })
+    expect(await rollbackProvisionalLaneDispatch(root, 'auth', 'auth#1', 'call-C')).toEqual({
+      ok: true,
+    })
+    expect(await readLaneHandoff(root, 'auth')).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', head: headB, assignment: 'worker-B' }],
+    })
+    const stored = JSON.parse(
+      await readFile(join(root, '.dsh', 'workflows', 'lane-handoff', 'auth.json'), 'utf8'),
+    ) as { readonly lanes: ReadonlyArray<Record<string, unknown>> }
+    expect(stored.lanes[0]).toMatchObject({
+      lane: 'auth#1',
+      head: headB,
+      assignment: 'worker-B',
+      reservation: 'call-B',
+    })
+    expect(stored.lanes[0]?.provisional).toBeUndefined()
+    // A's delayed confirmation and delivery cannot take B's place; A's commit
+    // is already included while B's unmerged head must keep readiness false.
+    expect(await recordLaneDispatch(root, 'auth', 'auth#1', 'worker-A', 'call-A')).toEqual({
+      ok: true,
+    })
+    expect(await recordLaneDelivery(root, 'auth', 'auth#1', approvalHead, 'worker-A')).toEqual({
+      ok: true,
+    })
+    const after = await readLaneHandoff(root, 'auth')
+    expect(after).toEqual({
+      ok: true,
+      deliveries: [{ lane: 'auth#1', head: headB, assignment: 'worker-B' }],
+    })
+    if (!after.ok) throw new Error('handoff unreadable')
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        lanes: after.deliveries,
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ready: false, detail: expect.stringContaining('not included in branch') })
+
+    // The previous rollback metadata rejects a malformed reservation identity.
+    const malformed = await approvedChange()
+    await write(
+      malformed.root,
+      '.dsh/workflows/lane-handoff/auth.json',
+      JSON.stringify({
+        version: 1,
+        change: 'auth',
+        lanes: [
+          {
+            lane: 'auth#1',
+            assignment: 'reservation-1',
+            provisional: { previous: { reservation: 'bad reservation id' } },
+          },
+        ],
+      }),
+    )
+    expect((await readLaneHandoff(malformed.root, 'auth')).ok).toBe(false)
+  })
+
+  it('preserves an existing empty lane assignment across a failed repeated launch', async () => {
+    const { root } = await approvedChange()
+    expect(await recordLaneDispatch(root, 'auth', 'auth#1')).toEqual({ ok: true })
+    const before = await readLaneHandoff(root, 'auth')
+    expect(before).toEqual({ ok: true, deliveries: [{ lane: 'auth#1' }] })
+    if (!before.ok) throw new Error('handoff unreadable')
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        lanes: before.deliveries,
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ready: false, detail: expect.stringContaining('delivered no head') })
+    expect(await recordProvisionalLaneDispatch(root, 'auth', 'auth#1', 'reservation-1')).toEqual({
+      ok: true,
+    })
+    expect(await rollbackProvisionalLaneDispatch(root, 'auth', 'auth#1', 'reservation-1')).toEqual({
+      ok: true,
+    })
+    const restored = await readLaneHandoff(root, 'auth')
+    expect(restored).toEqual({ ok: true, deliveries: [{ lane: 'auth#1' }] })
+    if (!restored.ok) throw new Error('handoff unreadable')
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        lanes: restored.deliveries,
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ready: false, detail: expect.stringContaining('delivered no head') })
   })
 
   it('accepts a fully approved assembled change', async () => {
@@ -380,6 +712,50 @@ describe('integration readiness', () => {
       state: 'unverifiable',
       detail: expect.stringContaining('not valid JSON'),
     })
+  })
+
+  it('reads the reviewer binding from the committed marker, not the dirty worktree', async () => {
+    const root = await repository()
+    await write(
+      root,
+      'openspec/review-approval.json',
+      JSON.stringify({ version: 1, archiveGate: false, reviewerModel: 'model-A' }),
+    )
+    await plan(root)
+    await commit(root, 'plan and marker')
+    const taskId = await approval(root, 'Add the engine', {
+      target: { provider: 'spawn', model: 'model-B' },
+    })
+    await commit(root, 'approval')
+    await specPass(root)
+    expect(
+      await evaluateIntegrationReadiness({ workspace: root, change: 'auth', runGit: defaultGit }),
+    ).toMatchObject({ ready: false, detail: expect.stringContaining('model') })
+    // A dirty marker matching the approval must not rebind this branch revision.
+    await write(
+      root,
+      'openspec/review-approval.json',
+      JSON.stringify({ version: 1, archiveGate: false, reviewerModel: 'model-B' }),
+    )
+    expect(
+      await evaluateIntegrationReadiness({ workspace: root, change: 'auth', runGit: defaultGit }),
+    ).toMatchObject({ ready: false, detail: expect.stringContaining('model') })
+    expect(taskId).toMatch(/^[0-9a-f]{16}$/u)
+  })
+
+  it('ignores a malformed stale approval but refuses a malformed current one', async () => {
+    const { root } = await approvedChange()
+    await write(root, 'openspec/changes/auth/reviews/0590f3bd6b2a129d.json', '{ broken')
+    await commit(root, 'stale malformed approval')
+    expect(
+      await evaluateIntegrationReadiness({ workspace: root, change: 'auth', runGit: defaultGit }),
+    ).toMatchObject({ ready: true })
+    const taskId = taskIdOf('Add the engine')
+    await write(root, `openspec/changes/auth/reviews/${taskId}.json`, '{ broken')
+    await commit(root, 'current approval corrupted')
+    expect(
+      await evaluateIntegrationReadiness({ workspace: root, change: 'auth', runGit: defaultGit }),
+    ).toMatchObject({ ready: false, state: 'unverifiable' })
   })
 
   it('refuses a stale or missing whole-spec PASS', async () => {
@@ -592,14 +968,34 @@ describe('integration readiness', () => {
       workspace: root,
       change: 'auth',
       runGit: defaultGit,
-      settled: [settledEntry()],
+      settled: [settledEntry({ runId: 'run-A', unitKey: 'task:e7ad7f91daa6b9d2' })],
     })
     expect(settled).toMatchObject({
       ready: false,
-      detail: expect.stringContaining('FINDINGS'),
-      remedy: expect.stringContaining(
-        'fix reproduced P0 blockers and defer P1 observations in local review records',
+      detail: expect.stringContaining(
+        'FINDINGS for change "auth" (run "run-A", unit "task:e7ad7f91daa6b9d2")',
       ),
+      remedy: expect.stringContaining(
+        'fix reproduced P0 blockers and blocking conformance gaps, defer only non-blocking P1 observations in local review records, and re-review after the reviewed inputs change',
+      ),
+    })
+    const policyRefused = await evaluateIntegrationReadiness({
+      workspace: root,
+      change: 'auth',
+      runGit: defaultGit,
+      settled: [
+        settledEntry({
+          verdict: 'ERROR',
+          failureClass: 'permission',
+          policyRefusal: true,
+          findings: 0,
+        }),
+      ],
+    })
+    expect(policyRefused).toMatchObject({
+      ready: false,
+      detail: expect.stringContaining('CYBER_POLICY'),
+      remedy: expect.stringContaining('/workflows retry-policy'),
     })
     // The same settlement for another change does not block this one.
     expect(
@@ -673,14 +1069,20 @@ describe('integration readiness', () => {
   })
 
   it('reports unreadable Git state as unverifiable', async () => {
-    const root = await repository()
-    await plan(root)
-    const broken = async (): Promise<Buffer> => {
-      throw new Error('git is unavailable')
+    const { root } = await approvedChange()
+    const broken: typeof defaultGit = async (args, cwd, signal) => {
+      if (args[0] === 'ls-files' && args[1] === '-u') {
+        throw new Error('the index cannot be read')
+      }
+      return await defaultGit(args, cwd, signal)
     }
     expect(
       await evaluateIntegrationReadiness({ workspace: root, change: 'auth', runGit: broken }),
-    ).toMatchObject({ ready: false, state: 'unverifiable' })
+    ).toMatchObject({
+      ready: false,
+      state: 'unverifiable',
+      detail: expect.stringContaining('Git index state'),
+    })
   })
 
   it('keeps a recorded conflict ineligible until a completed resolution', async () => {

@@ -413,6 +413,7 @@ describe('HostWorkerAdapter', () => {
       change: 'auth',
       phase: 'integration',
       scope: 'whole',
+      workspace: directory,
       digest: 'a'.repeat(64),
       reviewedHead: 'b'.repeat(40),
       verdict: 'PASS',

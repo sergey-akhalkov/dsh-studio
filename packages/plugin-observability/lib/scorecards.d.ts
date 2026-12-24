@@ -50,5 +50,27 @@ export interface Scorecard {
     readonly insufficient: boolean;
     readonly association: 'association, not proof';
 }
+/** Additional matched-cohort counts derived without changing the public scorecard shape. */
+export interface ScorecardCohortDetail {
+    readonly completed: number;
+    readonly verifiedResults: number;
+    readonly verifiedShare?: number;
+    readonly overallCompletion?: number;
+    readonly failureRate?: number;
+    readonly cutRate?: number;
+    readonly humanMessagesPerEpisode?: number;
+    readonly tokensTotal: number;
+    readonly tokensPerVerifiedResult?: number;
+}
+/** A scorecard with optional detailed cohort statistics for internal guardrail checks. */
+export interface DetailedScorecard extends Scorecard {
+    readonly cohorts?: {
+        readonly treated: ScorecardCohortDetail;
+        readonly control: ScorecardCohortDetail;
+    };
+}
 /** One scorecard per configured signal row. */
 export declare function scorecards(rows: readonly TestableRow[], work: readonly EpisodeWork[], minEpisodes: number): Scorecard[];
+export declare function scorecards(rows: readonly TestableRow[], work: readonly EpisodeWork[], minEpisodes: number, options: {
+    readonly cohorts: true;
+}): DetailedScorecard[];

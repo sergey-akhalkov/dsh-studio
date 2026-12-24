@@ -1,11 +1,13 @@
 import { spawnSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
+import { confirmedCloseoutCompletion } from './lib/release-closeout.ts'
 import {
+  inspectBaselineTag,
   isAutomatedSender,
   parseReleaseCommitMessage,
+  readCanonicalCompletedIssues,
   validateAutomatedReleaseCommit,
 } from './lib/release-commit.ts'
-import { parseFixes } from './lib/release-window.ts'
 
 /**
  * Verified recovery entry for a partially published release.
@@ -199,17 +201,29 @@ export function recoverRelease(options: RecoverOptions): RecoverResult {
       previousVersion = parseVersion(previous.stdout) ?? ''
     }
     const automatedSender = options.automatedSender
+    const versionChanged = previousVersion === '' || previousVersion !== version
     const asAutomated = parseReleaseCommitMessage(message.stdout, { automatedSender: true })
     const asManual = parseReleaseCommitMessage(message.stdout, { automatedSender: false })
     let confirmedSender = automatedSender
     if (
       confirmedSender === undefined &&
-      asAutomated.kind === 'malformed' &&
-      asManual.kind === 'manual'
+      asAutomated.kind !== 'automated' &&
+      asManual.kind === 'manual' &&
+      (versionChanged || asAutomated.kind === 'malformed')
     ) {
       const confirmed = confirmedPushSender(command, repository, sha)
       if (!confirmed.ok) return fail(confirmed.reason ?? 'the original push sender is unknown')
       confirmedSender = confirmed.automated
+    }
+    if (versionChanged && confirmedSender === true) {
+      const classifiedForSender = parseReleaseCommitMessage(message.stdout, {
+        automatedSender: true,
+      })
+      if (classifiedForSender.kind !== 'automated') {
+        return fail(
+          'an automated sender changed the release version without valid automated release metadata; the automated release commit is malformed or missing',
+        )
+      }
     }
     const classified = parseReleaseCommitMessage(message.stdout, {
       automatedSender: confirmedSender === true,
@@ -219,6 +233,7 @@ export function recoverRelease(options: RecoverOptions): RecoverResult {
     }
     let automated = false
     let baselineTag = ''
+    let releaseHead = ''
     if (classified.kind === 'automated') {
       automated = true
       const { trailers } = classified
@@ -227,29 +242,41 @@ export function recoverRelease(options: RecoverOptions): RecoverResult {
           `Backlog-Release ${trailers.version} does not match the repository version ${version}`,
         )
       }
-      const baseline = command('git', [
-        'rev-parse',
-        '--verify',
-        '--quiet',
-        `refs/tags/${trailers.baselineTag}^{commit}`,
-      ])
+      const baseline = inspectBaselineTag({
+        command,
+        baselineTag: trailers.baselineTag,
+        descendant: parent ?? sha,
+      })
+      const completed = readCanonicalCompletedIssues({
+        command,
+        baselineTag: trailers.baselineTag,
+        head: trailers.head,
+      })
+      if (!completed.ok) {
+        return fail(
+          `the completed issues of Release-Base..Release-Head could not be read: ${completed.reason}`,
+        )
+      }
       const notes = command('git', ['show', `${sha}:docs/release-notes/v${version}.md`])
       const problems = validateAutomatedReleaseCommit({
         trailers,
         message: message.stdout,
         version,
         parentVersion: previousVersion,
-        baselineTagExists: baseline.status === 0,
+        baselineTagExists: baseline.exists,
+        ...(baseline.ancestor === undefined ? {} : { baselineAncestor: baseline.ancestor }),
         soleParent,
         ...(parent === undefined ? {} : { parentCommit: parent }),
         notesContent: notes.status === 0 ? notes.stdout : undefined,
         ...(repository === '' ? {} : { repository }),
+        completedIssues: completed.issues,
       })
       if (problems.length > 0) {
         return fail(`the resume commit is not a valid automated release: ${problems.join('; ')}`)
       }
       baselineTag = trailers.baselineTag
-    } else if (previousVersion === version) {
+      releaseHead = trailers.head
+    } else if (!versionChanged) {
       return fail('the resume commit does not change the shared version')
     } else {
       const previousTag = command('git', ['describe', '--tags', '--abbrev=0', `${sha}^`])
@@ -298,6 +325,7 @@ export function recoverRelease(options: RecoverOptions): RecoverResult {
     }
     const outputs: Record<string, string> = {
       automated: automated ? 'true' : 'false',
+      ...(automated ? { baseline_tag: baselineTag, release_head: releaseHead } : {}),
       version,
       previous_version: previousVersion,
       release_sha: sha,
@@ -339,39 +367,33 @@ export function recoverRelease(options: RecoverOptions): RecoverResult {
           `the GitHub Release ${tagName} is missing${releaseDraft ? ' (an unpublished draft)' : ''}; closeout cannot run before publication completes`,
         )
       }
+      const completion = confirmedCloseoutCompletion({ command, repository, sha })
+      if (!completion.ok) {
+        return fail(
+          `the closeout completion for ${sha} could not be confirmed: ${completion.reason}`,
+        )
+      }
+      if (completion.completed) {
+        return {
+          code: 0,
+          outputs: { ...outputs, closeout_issues: '', closeout_completed: 'true' },
+          errors: [],
+          reason: `the release exists and its closeout already completed for ${sha}; recovery is a verified no-op`,
+        }
+      }
       const issues = new Set<number>()
       if (baselineTag !== '') {
-        const log = command('git', [
-          'log',
-          '--diff-filter=A',
-          '--name-only',
-          '--format=',
-          `${baselineTag}..${sha}`,
-          '--',
-          'openspec/changes/archive/',
-        ])
-        if (log.status !== 0) {
+        const completed = readCanonicalCompletedIssues({
+          command,
+          baselineTag,
+          head: automated && releaseHead !== '' ? releaseHead : sha,
+        })
+        if (!completed.ok) {
           return fail(
-            `the archived proposals of the release window could not be read: ${detailOf(log)}`,
+            `the archived proposals of the release window could not be read: ${completed.reason}`,
           )
         }
-        const directories = new Set<string>()
-        for (const line of log.stdout.split(/\r?\n/u)) {
-          const match = /^openspec\/changes\/archive\/([^/]+)\/proposal\.md$/u.exec(line.trim())
-          if (match?.[1] !== undefined) directories.add(match[1])
-        }
-        for (const directory of [...directories].sort()) {
-          const proposal = command('git', [
-            'show',
-            `${sha}:openspec/changes/archive/${directory}/proposal.md`,
-          ])
-          if (proposal.status !== 0) {
-            return fail(
-              `the archived proposal ${directory} could not be read: ${detailOf(proposal)}`,
-            )
-          }
-          for (const issue of parseFixes(proposal.stdout)) issues.add(issue)
-        }
+        for (const issue of completed.issues) issues.add(issue)
       }
       const outstanding: number[] = []
       for (const issue of [...issues].sort((left, right) => left - right)) {
@@ -418,7 +440,11 @@ export function recoverRelease(options: RecoverOptions): RecoverResult {
       }
       return {
         code: 0,
-        outputs: { ...outputs, closeout_issues: outstanding.join(',') },
+        outputs: {
+          ...outputs,
+          closeout_issues: outstanding.join(','),
+          closeout_completed: 'false',
+        },
         errors: [],
         reason:
           outstanding.length === 0

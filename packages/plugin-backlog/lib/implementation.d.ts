@@ -1,8 +1,10 @@
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { type CommandRunner } from './command.js';
 import { type BacklogConfig } from './config.js';
+import { type IssueSessionApi } from './issue-delivery.js';
 import { type IssueDiscussionComment } from './proposal.js';
-import { type ReleaseBump } from './release.js';
+import { type ReleaseBaseline, type ReleaseBump, type ReleaseClassification } from './release.js';
+import type { ScheduleApi } from './schedule.js';
 import { type ArchiveRecord, type MonitorRecord, type PresentationRecord } from './state.js';
 /**
  * The implementation job and the archive path it shares with the monitor. The
@@ -159,9 +161,19 @@ export interface AutomationReceiptApi {
 }
 /** The live time source every safe-point check reads; never a pinned number. */
 type Clock = () => number;
+/** The incompatible integrationPass response, or undefined when it is a boolean. */
+export declare function integrationPassContractError(value: unknown): string | undefined;
+/** The incompatible integrationStatus response shape, or undefined when it is coherent. */
+export declare function integrationStatusContractError(value: unknown): string | undefined;
+/** The incompatible merge-authorization response shape, or undefined when coherent. */
+export declare function mergeAuthorizationContractError(value: unknown): string | undefined;
+/** The incompatible merge-gate base-update response shape, or undefined when coherent. */
+export declare function mergeBaseUpdateContractError(value: unknown): string | undefined;
 /** One pull-request review as GitHub reports it: the CLI may report a string id. */
 export interface OwnerReview {
     readonly id: number | string;
+    /** The GraphQL review node id when GitHub reports the REST numeric id as `id`. */
+    readonly nodeId?: string;
     readonly login: string;
     readonly state: string;
     readonly commitId: string;
@@ -298,6 +310,19 @@ export declare function laneBranch(change: string, lane: number): string;
 export declare function implementationBranch(change: string): string;
 /** The workflows lane-handoff record stored in a change worktree. */
 export declare function laneHandoffFile(workspace: string, change: string): string;
+/**
+ * Carry the automation checkout's current whole-spec PASS into a dedicated
+ * change worktree, rebound to its canonical path. Integration records and merge
+ * state are never carried; a worktree-local record is never overwritten.
+ */
+export declare function seedChangeSpecPass(input: {
+    readonly root: string;
+    readonly workspace: string;
+    readonly change: string;
+    readonly commit: string;
+    readonly receipts: AutomationReceiptApi;
+    readonly signal?: AbortSignal;
+}): Promise<boolean>;
 export declare function resolveChangeWorkspace(input: {
     readonly root: string;
     readonly change: string;
@@ -550,6 +575,10 @@ export interface ReleasePlan {
     readonly reason: string;
     readonly merged: readonly number[];
     readonly head?: string;
+    readonly baseline?: ReleaseBaseline;
+    readonly classification?: ReleaseClassification;
+    readonly issues?: readonly number[];
+    readonly excludedIssues?: readonly number[];
     readonly bump?: ReleaseBump;
     readonly version?: string;
     readonly major?: string;
@@ -598,6 +627,12 @@ export interface ImplementationToolDeps {
     readonly reviews: () => ReviewStatusApi | undefined;
     readonly mergeGate?: () => MergeGateApi | undefined;
     readonly receipts: () => AutomationReceiptApi | undefined;
+    /** Delivers the published result to bound persistent issue sessions. */
+    readonly sessions?: () => IssueSessionApi | undefined;
+    /** Establishes missing persistent issue tasks for the published issues. */
+    readonly schedule?: () => ScheduleApi | undefined;
+    /** The calling Host session, so its own issue is not prompted twice. */
+    readonly callerSessionId?: (exec: ToolRunContext) => string | undefined;
     readonly readConfig?: (root: string) => BacklogConfig;
     readonly now?: () => number;
 }

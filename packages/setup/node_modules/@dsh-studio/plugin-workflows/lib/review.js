@@ -5,16 +5,20 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CHANGE_NAME } from './command-parse.js';
 import { retryReviewDefinitionId, reviewIdentityOf, reviewStoreOf, } from './definitions.js';
-import { currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, reviewDigest, verifyEvidence, } from './evidence.js';
+import { cleanTransitionWorktreeCurrent, currentSpecDigest, declaresSkipSpecs, integrationWorkspaceError, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, reviewDigest, verifyEvidence, } from './evidence.js';
 import { isInside } from './fs-change.js';
 import { defaultGit, repositoryRoot, resolveCommit, worktreeDigest } from './git.js';
-import { reconcileConflictObligation, verifyCleanIntegrationCoverage, } from './merge-authorization.js';
+import { verifyCleanIntegrationCoverage, verifyScopedIntegrationCurrent, } from './merge-authorization.js';
 import { localRecordError } from './projection.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
+import { CYBER_POLICY_CODE, cyberPolicyError, cyberPolicyFailureError, cyberPolicyGuidance, isCyberPolicyDiagnostic, isCyberPolicyErrorText, isCyberPolicyRecord, policyRecordFingerprint, } from './review-policy.js';
 import { classifyFailure } from './review-queue.js';
-import { reviewInputTree } from './review-snapshot.js';
-import { setRunStatus, settleStep } from './runs.js';
-import { sectionSelector } from './tasks.js';
+import { reviewInputTree, scopedReviewTree } from './review-snapshot.js';
+import { MAX_FIELD_CHARS, reviewTextTooLong, sanitizeReviewText } from './review-text.js';
+import { sameWorkspace, setRunStatus, settleStep, } from './runs.js';
+import { conformanceLedgerError, conformanceRowsError, integrationConformanceRecordError, isSafeConformanceId, readExpectedConformance, } from './spec-conformance.js';
+import { reviewOwnedPaths, sectionCoverage, sectionSelector } from './tasks.js';
+export { sanitizeReviewText } from './review-text.js';
 /**
  * The native review executor. It resolves a reviewer from the row's
  * `reviewers` map, renders a bundled instruction with the change, task and
@@ -72,6 +76,7 @@ export const FINDING_CLASSES = [
     'plan-shape',
     'docs-drift',
     'security',
+    'spec-conformance',
     'other',
 ];
 const FINDING_CLASS_SET = new Set(FINDING_CLASSES);
@@ -411,24 +416,6 @@ export function sectionReviewDigest(section, artifactDigest, tree) {
         tree ?? '',
     ]);
 }
-const MAX_FIELD_CHARS = 2_000;
-/** Redact machine paths and credentials, then bound the result. */
-export function sanitizeReviewText(text, maximum = MAX_FIELD_CHARS) {
-    const redacted = text
-        .replace(/\bauthorization(?:\\?["'])?\s*[=:][\s\S]*?(?=\r?\n|$)/gi, '[secret]')
-        .replace(/\b(?:cookie|set-cookie)(?:\\?["'])?\s*[=:][\s\S]*?(?=\r?\n|$)/gi, '[secret]')
-        .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1[secret]@')
-        .replace(/\bfile:\/\/[^\s"'`)]*/gi, '[path]')
-        .replace(/\b[A-Za-z]:[\\/][^\s"'`)]*/g, '[path]')
-        .replace(/\\\\[^\s"'`)]+/g, '[path]')
-        .replace(/~[/\\][^\s"'`)]*/g, '[path]')
-        .replace(/(^|[\s"'=([{<`])\/[^\s"'`)\]}<>]+/g, '$1[path]')
-        .replace(/\b[A-Za-z0-9_.-]*(?:token|password|passwd|secret|passphrase|api[_-]?key|apikey|private[_-]?key|cookie|session)[A-Za-z0-9_.-]*(?:\\?["'])?\s*[=:]\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\\"(?:[^"\\]|\\.)*?\\"|\\'(?:[^'\\]|\\.)*?\\'|[^\s"',;}]+)/gi, '[secret]')
-        .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[secret]')
-        .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{12,}|ghp_[A-Za-z0-9]{20,}|xox[bap]-[A-Za-z0-9-]{10,})\b/g, '[secret]')
-        .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[secret]');
-    return redacted.length <= maximum ? redacted : `${redacted.slice(0, maximum - 1)}…`;
-}
 /** A bare JSON object carrying the verdict shape, when the reply has exactly one. */
 function bareVerdictPayload(text) {
     const trimmed = text.trim();
@@ -496,7 +483,7 @@ function balancedObjectEnd(text, start) {
  * prior ids the verdict is a focused re-review: it confirms every prior finding
  * by id, and an open prior id is repeated by exactly one finding.
  */
-export function parseReviewVerdict(text, expectedDigest, prior) {
+export function parseReviewVerdict(text, expectedDigest, prior, expectedConformance) {
     const blocks = [];
     // Every fenced block counts, whatever its language: one verdict, no extras.
     const fence = /```[^\n]*\r?\n([\s\S]*?)```/g;
@@ -558,6 +545,24 @@ export function parseReviewVerdict(text, expectedDigest, prior) {
         if (typeof raw.fix !== 'string' || raw.fix.trim() === '') {
             return { ok: false, error: `${position}.fix must be a non-empty string` };
         }
+        for (const field of ['title', 'evidence', 'fix']) {
+            if (reviewTextTooLong(raw[field])) {
+                return {
+                    ok: false,
+                    error: `${position}.${field} is over the ${String(MAX_FIELD_CHARS)}-character review text bound`,
+                };
+            }
+        }
+        if (raw.conformanceId !== undefined &&
+            (typeof raw.conformanceId !== 'string' || raw.conformanceId.trim() === '')) {
+            return { ok: false, error: `${position}.conformanceId must be a non-empty string` };
+        }
+        if (expectedConformance === undefined && raw.conformanceId !== undefined) {
+            return {
+                ok: false,
+                error: `${position}.conformanceId is only valid with an integration conformance ledger`,
+            };
+        }
         findings.push({
             severity: raw.severity,
             class: normalizeFindingClass(raw.class),
@@ -565,6 +570,7 @@ export function parseReviewVerdict(text, expectedDigest, prior) {
             evidence: sanitizeReviewText(raw.evidence),
             fix: sanitizeReviewText(raw.fix),
             ...(typeof raw.previousId === 'string' ? { previousId: raw.previousId } : {}),
+            ...(typeof raw.conformanceId === 'string' ? { conformanceId: raw.conformanceId } : {}),
         });
     }
     let previous;
@@ -586,11 +592,16 @@ export function parseReviewVerdict(text, expectedDigest, prior) {
     }
     if (prior !== undefined) {
         const priorSeverities = new Map();
+        const priorEntries = new Map();
         for (const entry of prior) {
-            if (typeof entry === 'string')
+            if (typeof entry === 'string') {
                 priorSeverities.set(entry, undefined);
-            else
+                priorEntries.set(entry, undefined);
+            }
+            else {
                 priorSeverities.set(entry.id, entry.severity);
+                priorEntries.set(entry.id, entry);
+            }
         }
         const priorOrder = [...priorSeverities.keys()];
         const rawPrevious = value.previous;
@@ -682,6 +693,7 @@ export function parseReviewVerdict(text, expectedDigest, prior) {
             const confirmation = confirmed.find((entry) => entry.id === id);
             const finding = findings.find((entry) => entry.previousId === id);
             const original = priorSeverities.get(id);
+            const priorEntry = priorEntries.get(id);
             if (confirmation === undefined || finding === undefined) {
                 return { ok: false, error: `the open prior finding "${id}" has no linked confirmation` };
             }
@@ -706,6 +718,33 @@ export function parseReviewVerdict(text, expectedDigest, prior) {
                     error: `the open prior finding "${id}" confirmation and linked finding disagree on severity`,
                 };
             }
+            if (priorEntry !== undefined) {
+                if (priorEntry.conformanceId !== undefined) {
+                    if (finding.conformanceId !== priorEntry.conformanceId) {
+                        return {
+                            ok: false,
+                            error: `prior finding "${id}" repairs conformance gap "${priorEntry.conformanceId}", but its linked finding does not keep that conformanceId; preserve the blocking conformance link`,
+                        };
+                    }
+                }
+                else if (priorEntry.blockingConformance === true) {
+                    if (finding.class !== 'spec-conformance' && finding.conformanceId === undefined) {
+                        return {
+                            ok: false,
+                            error: `prior finding "${id}" is a blocking conformance finding; its linked finding must stay blocking`,
+                        };
+                    }
+                }
+                // A preserved conformanceId keeps the gap row linked and blocking regardless of normalized class.
+                if (priorEntry.conformanceId === undefined &&
+                    priorEntry.class === 'spec-conformance' &&
+                    finding.class !== 'spec-conformance') {
+                    return {
+                        ok: false,
+                        error: `prior finding "${id}" is a blocking spec-conformance finding, but its linked finding changed class; preserve the blocking conformance class`,
+                    };
+                }
+            }
             if (verdict === 'PASS' &&
                 ((original ?? confirmation.severity ?? finding.severity) !== 'P1' ||
                     confirmation.severity !== 'P1' ||
@@ -715,7 +754,84 @@ export function parseReviewVerdict(text, expectedDigest, prior) {
                     error: 'verdict PASS requires every open prior finding to be severity "P1"',
                 };
             }
+            const priorBlocking = priorEntry !== undefined &&
+                (priorEntry.class === 'spec-conformance' ||
+                    priorEntry.conformanceId !== undefined ||
+                    priorEntry.blockingConformance === true);
+            if (verdict === 'PASS' && priorBlocking) {
+                return {
+                    ok: false,
+                    error: 'verdict PASS cannot leave a prior blocking conformance gap open; report it as FINDINGS',
+                };
+            }
         }
+    }
+    let conformance;
+    if (expectedConformance !== undefined) {
+        const expectedSet = new Set(expectedConformance);
+        const rawConformance = value.conformance;
+        if (!Array.isArray(rawConformance)) {
+            return {
+                ok: false,
+                error: 'the verdict conformance must be a list with exactly one row for every expected conformance ID',
+            };
+        }
+        conformance = [];
+        const seen = new Set();
+        for (const [index, raw] of rawConformance.entries()) {
+            const position = `conformance row #${String(index + 1)}`;
+            if (!isRecord(raw))
+                return { ok: false, error: `${position} must be an object` };
+            if (typeof raw.id !== 'string' || raw.id.trim() === '') {
+                return { ok: false, error: `${position}.id must be a non-empty string` };
+            }
+            if (!isSafeConformanceId(raw.id)) {
+                return {
+                    ok: false,
+                    error: `${position}.id carries a sensitive value; use the expected IDs`,
+                };
+            }
+            if (!expectedSet.has(raw.id)) {
+                return {
+                    ok: false,
+                    error: `${position} names unknown conformance ID "${raw.id}"; use the expected IDs listed in the prompt`,
+                };
+            }
+            if (seen.has(raw.id)) {
+                return {
+                    ok: false,
+                    error: `${position} repeats conformance ID "${raw.id}"; exactly one row per expected ID is required`,
+                };
+            }
+            if (raw.status !== 'met' && raw.status !== 'gap') {
+                return { ok: false, error: `${position}.status must be "met" or "gap"` };
+            }
+            if (typeof raw.evidence !== 'string' || raw.evidence.trim() === '') {
+                return { ok: false, error: `${position}.evidence must be a non-empty string` };
+            }
+            if (reviewTextTooLong(raw.evidence)) {
+                return {
+                    ok: false,
+                    error: `${position}.evidence is over the ${String(MAX_FIELD_CHARS)}-character review text bound`,
+                };
+            }
+            seen.add(raw.id);
+            conformance.push({
+                id: raw.id,
+                status: raw.status,
+                evidence: sanitizeReviewText(raw.evidence),
+            });
+        }
+        const missing = expectedConformance.filter((id) => !seen.has(id));
+        if (missing.length > 0) {
+            return {
+                ok: false,
+                error: `the verdict omits expected conformance ID(s) ${missing.join(', ')}; every expected requirement and scenario needs exactly one row`,
+            };
+        }
+        const ledgerError = conformanceLedgerError(conformance, findings, verdict);
+        if (ledgerError !== undefined)
+            return { ok: false, error: ledgerError };
     }
     if (verdict === 'PASS' && findings.length > 0) {
         // A PASS may list the remaining P1 observations; a P0 finding is a failure
@@ -727,6 +843,12 @@ export function parseReviewVerdict(text, expectedDigest, prior) {
             };
         }
     }
+    if (verdict === 'PASS' && findings.some((finding) => finding.class === 'spec-conformance')) {
+        return {
+            ok: false,
+            error: 'verdict PASS cannot carry a spec-conformance finding; report the conformance gap as FINDINGS',
+        };
+    }
     if (verdict === 'FINDINGS' && findings.length === 0) {
         return { ok: false, error: 'verdict FINDINGS requires at least one P0/P1 finding' };
     }
@@ -735,6 +857,7 @@ export function parseReviewVerdict(text, expectedDigest, prior) {
         verdict,
         findings,
         ...(previous === undefined ? {} : { previous }),
+        ...(conformance === undefined ? {} : { conformance }),
     };
 }
 /** The shipped bundled review instructions live beside the definitions. */
@@ -812,7 +935,10 @@ function previousFindingsBlock(previous) {
         lines.push('(none)');
     for (const entry of previous) {
         const finding = entry.finding;
-        lines.push(`- ${entry.id} [${finding.severity}] (${finding.class}) ${finding.title}`, `  - Evidence: ${finding.evidence}`, `  - Fix: ${finding.fix}`);
+        const gap = finding.conformanceId === undefined
+            ? ''
+            : ` [conformance gap: ${sanitizeReviewText(finding.conformanceId)}]`;
+        lines.push(`- ${entry.id} [${finding.severity}] (${finding.class}) ${sanitizeReviewText(finding.title)}${gap}`, `  - Evidence: ${sanitizeReviewText(finding.evidence)}`, `  - Fix: ${sanitizeReviewText(finding.fix)}`);
     }
     return lines.join('\n');
 }
@@ -844,6 +970,16 @@ function changesSinceBlock(changes) {
 function unavailableDiffBlock(focused) {
     const cause = focused.diffUnavailable ?? 'the prior diff is unavailable';
     return `The diff since the prior reviewed tree is unavailable: ${cause}. Confirm the prior findings above from the current reviewed state, and report as new only a P0/P1 introduced since the prior review.`;
+}
+/** The prior conformance ledger replayed into a focused integration prompt. */
+function priorConformanceBlock(prior) {
+    const lines = ['## Prior conformance ledger', ''];
+    if (prior.length === 0)
+        lines.push('(none)');
+    for (const row of prior) {
+        lines.push(`- ${sanitizeReviewText(row.id)} [${row.status}] ${sanitizeReviewText(row.evidence)}`);
+    }
+    return lines.join('\n');
 }
 /** Render the bundled instruction with the review's digest-bound context. */
 export function renderReviewPrompt(input) {
@@ -906,9 +1042,22 @@ export function renderReviewPrompt(input) {
         // diff never carries the artifacts the digest also binds.
         lines.push('', 'The change artifacts (proposal, design, delta specs, and tasks) are outside this tree diff; read them in the current snapshot before confirming.');
     }
-    lines.push('', '- Severity rubric. Only a reproduced blocking failure inside the supported envelope is P0; other demonstrated in-envelope defects are P1. A P0 needs a concrete reproduction or evidence of lost or corrupted persisted state (run, approval, record), a gate or security bypass, reviewer activation contrary to a stop recorded in the same process, a main-path crash, or a concrete failure of an approved guarantee. P1 observations are scheduled work and do not block the unit on their own; unsupported or speculative concerns and theoretical interleavings without a reproduction are not findings (P2 hardening may be mentioned in prose only). Budget one initial review plus at most one repair and re-review per unit: repair only reproduced P0 blockers, defer P1 observations in local review records, and if a reproduced in-envelope P0 remains or newly appears after the repair round send the work back to design or park the change. The budget never grants approval and does not cap engine review eligibility: only a current PASS ends the obligation. If every finding is P1, return PASS and record those P1 observations; FINDINGS requires at least one reproduced P0. In the repair order, remove the unnecessary path, eliminate the state that permits the failure, simplify or tighten the contract, reuse or consolidate an existing mechanism, repair the shared root cause, and add a local guard only when the earlier options cannot satisfy the approved contract; keep required validation, error handling, and safety checks. Optional simplification advice belongs in prose outside the verdict and is non-blocking.', '', 'Return exactly one fenced JSON block whose `digest` is the value above, `verdict` is `PASS` or `FINDINGS`, and `findings` lists only P0/P1 items with `class`, `title`, `evidence`, and `fix`. Prose outside that block is ignored.');
+    if (input.conformance !== undefined) {
+        lines.push('', '## Conformance ledger', '', 'Return `conformance` with exactly one `{ "id", "status": "met" | "gap", "evidence" }` row for every expected ID listed below: no missing, duplicate, unknown, or evidence-free row. Each evidence names the concrete implementation (file or symbol) and a test or check. A `gap` row must be linked by exactly one finding carrying `conformanceId`; a proposal or design contradiction is a `spec-conformance` finding without a delta-spec ID. Every gap is a blocking conformance gap even at severity P1: return FINDINGS for any gap and never return PASS with a gap.', '', 'Expected conformance IDs:');
+        if (input.conformance.expected.length === 0)
+            lines.push('(none)');
+        for (const id of input.conformance.expected)
+            lines.push(`- ${sanitizeReviewText(id)}`);
+        if (input.conformance.prior !== undefined) {
+            lines.push('', priorConformanceBlock(input.conformance.prior), '', 'This focused re-review must return the complete current conformance ledger: re-verify rows affected by the diff against the current tree and retain the prior evidence for unaffected rows.');
+        }
+    }
+    lines.push('', '## Shared review rubric', '', 'The bundled phase instruction owns phase-specific evidence selection, required coverage, and examples; this shared rubric owns severity, repair budget, safety constraints, and verdict semantics.', '- Severity. Only a reproduced blocking failure inside the supported envelope is P0; other demonstrated in-envelope defects are P1. A P0 needs a concrete reproduction or evidence of lost or corrupted persisted state (run, approval, record), a gate or security bypass, reviewer activation contrary to a stop recorded in the same process, a main-path crash, or a concrete failure of an approved guarantee. A blocking conformance gap is a separate blocking condition: a conformance ledger `gap` row or a P1 finding of class `spec-conformance` (a demonstrated failure of an approved requirement, scenario, proposal goal, or design decision) forces FINDINGS even at severity P1 and is never deferred. P1 observations outside approved change commitments are scheduled work and do not block the unit on their own; unsupported or speculative concerns and theoretical interleavings without a reproduction are not findings (P2 hardening may be mentioned in prose only).', '- Budget. Budget one initial review plus at most one repair and re-review per unit: repair only reproduced P0 blockers and blocking conformance gaps, defer only non-blocking P1 observations in local review records, and if a reproduced in-envelope P0 or blocking conformance gap remains or newly appears after the repair round send the work back to design or park the change. The budget never grants approval and does not cap engine review eligibility: only a current PASS ends the obligation.', '- Review posture. Review for the simplest sufficient solution. Findings identify concrete defects and their observable consequences rather than style preferences. In the repair order, remove the unnecessary path, eliminate the state that permits the failure, simplify or tighten the contract, reuse or consolidate an existing mechanism, repair the shared root cause, and add a local guard only when the earlier options cannot satisfy the approved contract; never recommend removing required validation, error handling, or safety checks. Optional simplification advice belongs in prose outside the verdict and is non-blocking.', '- Evidence and safety. Ground each finding in the reviewed artifacts, relevant source contracts, and proportional read-only investigation; respect the supported deployment, read-only and trust boundaries, and never claim an unperformed check. Preserve the complete required scope, reviewer independence, and required security and data-loss criteria without concealing the objective, suppressing findings, or weakening safeguards.', '- Verdict. If every finding is a non-blocking P1 and conformance coverage is all `met`, return PASS and record those P1 observations; FINDINGS is required for at least one reproduced P0 or blocking conformance gap. Return exactly one fenced JSON block whose `digest` is the value above, `verdict` is `PASS` or `FINDINGS`, and `findings` lists only P0/P1 items with `severity`, `class`, `title`, `evidence`, and `fix`. Prose outside that block is ignored.');
     if (input.focused !== undefined) {
-        lines.push('', 'This is a focused re-review: also return `previous` with exactly one `{ "id": "f1", "status": "closed" | "open" }` entry for every prior id listed above (use `[]` when there are none). Each `open` prior id must be repeated by exactly one finding carrying `previousId` with that id; a `closed` prior id must not be named by a finding. Preserve the recorded prior severity in the linked finding and in any explicit confirmation severity on both PASS and FINDINGS. On PASS, every prior P0 must be closed, every open confirmation must explicitly carry `"severity": "P1"`, and only P1 findings are allowed; open prior P1 observations and new P1 observations are permitted and recorded. Any open prior P0 or new P0 requires FINDINGS.');
+        lines.push('', 'This is a focused re-review: also return `previous` with exactly one `{ "id": "f1", "status": "closed" | "open" }` entry for every prior id listed above (use `[]` when there are none). Each `open` prior id must be repeated by exactly one finding carrying `previousId` with that id; a `closed` prior id must not be named by a finding. Preserve the recorded prior severity in the linked finding and in any explicit confirmation severity on both PASS and FINDINGS. On PASS, every prior P0 must be closed, every open confirmation must explicitly carry `"severity": "P1"`, and only P1 findings are allowed; open prior P1 observations and new P1 observations are permitted and recorded. Any open prior P0, new P0, or open blocking conformance gap requires FINDINGS.');
+        if (input.conformance !== undefined) {
+            lines.push('', 'A focused integration verdict must also carry the complete current `conformance` ledger: re-verify affected rows against the current tree and retain prior evidence for unaffected rows. A dropped or unknown row is invalid output and writes no PASS.');
+        }
     }
     return lines.join('\n');
 }
@@ -1161,6 +1310,81 @@ export async function readReviewRecordFingerprint(workspace, input) {
         return undefined;
     }
 }
+/** Whether a prior record is a blocking verdict that may be preserved. */
+function isPreservedBlockingRecord(record) {
+    return (record.verdict === 'FINDINGS' || (record.verdict === 'ERROR' && isTerminalReviewRecord(record)));
+}
+function preservedRecordCoverage(record) {
+    return record.taskIds !== undefined
+        ? [...record.taskIds]
+        : record.taskId === undefined
+            ? []
+            : [record.taskId];
+}
+/**
+ * Confirmed run-level policy refusal evidence for an exceptional failure that
+ * preserves a prior blocking verdict. Other failures, including malformed
+ * prose, return undefined and keep their existing handling.
+ */
+export async function exceptionalPolicyRefusalEvidence(input) {
+    if (input.failureClass !== 'permission')
+        return undefined;
+    const error = cyberPolicyFailureError(input.error);
+    if (error === undefined)
+        return undefined;
+    let recordPath;
+    try {
+        recordPath = reviewRecordPathOf(input.request);
+    }
+    catch {
+        return undefined;
+    }
+    let text = input.priorRecordText;
+    if (text === undefined) {
+        const read = await readWorkspaceFile(input.request.context.workspace, recordPath, MAX_REVIEW_RECORD_BYTES).catch(() => undefined);
+        text = read?.text;
+    }
+    if (text === undefined)
+        return undefined;
+    let raw;
+    try {
+        raw = JSON.parse(text);
+    }
+    catch {
+        return undefined;
+    }
+    if (!isRecord(raw) || localRecordError(raw) !== undefined)
+        return undefined;
+    if (!isPreservedBlockingRecord(raw))
+        return undefined;
+    const record = raw;
+    const spec = input.request.step.review;
+    if (spec === undefined ||
+        record.change !== input.request.change ||
+        record.rule !== reviewIdentityOf(input.request.definition, input.request.step) ||
+        record.scope !== spec.scope ||
+        record.phase !== reviewPhase(spec.scope, spec.phase) ||
+        typeof record.digest !== 'string') {
+        return undefined;
+    }
+    const prepared = input.request.prepared;
+    const attempts = input.attempts ?? input.request.attempts;
+    return {
+        code: CYBER_POLICY_CODE,
+        error,
+        reviewer: input.request.reviewer.id,
+        attempts: typeof attempts === 'number' && Number.isInteger(attempts) && attempts > 0 ? attempts : 1,
+        digest: preparedReviewDigest(prepared, input.request.step),
+        ...(prepared.refusalInputDigest === undefined
+            ? {}
+            : { inputDigest: prepared.refusalInputDigest }),
+        ...(prepared.scopeDigest === undefined ? {} : { scopeDigest: prepared.scopeDigest }),
+        recordPath,
+        recordDigest: record.digest,
+        recordFingerprint: policyRecordFingerprint(record),
+        covered: preservedRecordCoverage(record),
+    };
+}
 /**
  * Discard a completion whose authoritative record changed after the start
  * baseline: a superseded or late attempt never writes over its successor.
@@ -1338,6 +1562,9 @@ function baseRecord(input, now) {
                 ]),
                 reviewedTree: input.prepared.tree,
             }),
+        ...(input.prepared.refusalInputDigest === undefined
+            ? {}
+            : { refusalInputDigest: input.prepared.refusalInputDigest }),
         ...(input.attempts === undefined ? {} : { attempts: input.attempts }),
         target: targetIdentity(input.reviewer),
         reviewer: input.reviewer.id,
@@ -1498,22 +1725,20 @@ async function settleFromRecord(input, record, recordPath, now) {
     // An ERROR that otherwise matches the step's record contract is provisional
     // turn-close evidence: only a PASS completes the step, so the close stays
     // allowed with the failure visible, approval and completion stay unavailable.
-    // A terminal ERROR has no automatic retry: it names the explicit fresh round.
-    // FINDINGS and a stale or foreign record stay blocked.
+    // A terminal ERROR has no automatic retry and no ordinary fresh-round
+    // remedy: only changed reviewed inputs or a direct owner-authorized exception
+    // makes another round eligible. FINDINGS and a stale or foreign record stay blocked.
     const errorContract = samePublication && record.verdict === 'ERROR' ? errorContractOf(declared) : undefined;
     const provisional = errorContract === undefined ? undefined : await verifyEvidence(errorContract, input.context);
     if (provisional?.ok === true) {
         const detail = record.error ?? (check.ok ? '' : check.failure.detail);
         const failureClass = typeof record.failureClass === 'string' ? ` (${record.failureClass})` : '';
-        const reason = isTerminalReviewError(record.failureClass)
-            ? `the review returned ERROR${failureClass}; the step stays incomplete without approval or completion, the close is allowed with the failure visible, and no automatic retry starts at this digest: ${detail.slice(0, 160)}; ${reviewFreshRoundCommand({
-                definition: input.definition,
-                run: input.run,
-                change: record.change,
-                ...(record.section === undefined ? {} : { section: record.section }),
-                ...(record.taskId === undefined ? {} : { taskId: record.taskId }),
-            })}`
-            : `the review returned ERROR${failureClass}; the step stays incomplete without approval or completion, the close is allowed with the failure visible, and the next close retries the review: ${detail.slice(0, 160)}`;
+        const policy = isCyberPolicyRecord(record);
+        const reason = policy
+            ? `the review returned ERROR${failureClass}; the step stays incomplete without approval or completion, and no automatic retry or unchanged redispatch starts: ${policyRefusalGuidance(record, recordPath)}`
+            : isTerminalReviewError(record.failureClass)
+                ? `the review returned ERROR${failureClass}; the step stays incomplete without approval or completion, the close is allowed with the failure visible, and no automatic retry starts at this digest: ${detail.slice(0, 160)}; an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception`
+                : `the review returned ERROR${failureClass}; the step stays incomplete without approval or completion, the close is allowed with the failure visible, and the next close retries the review: ${detail.slice(0, 160)}`;
         return {
             run: withFrozenReviewEvidence(settleStep(input.run, input.step.id, 'failed', {
                 at: now,
@@ -1532,7 +1757,7 @@ async function settleFromRecord(input, record, recordPath, now) {
         };
     }
     const reason = record.verdict === 'FINDINGS'
-        ? `the review returned FINDINGS (${String(record.findings.length)} P0/P1)${concentratedClassSuffix(record.findings)}; ${FINDINGS_REPAIR_GUIDANCE}, then re-run the review`
+        ? `the review returned FINDINGS (${String(record.findings.length)} P0/P1)${concentratedClassSuffix(record.findings)}; ${FINDINGS_REPAIR_GUIDANCE}`
         : !check.ok
             ? `the review record at ${recordPath} does not satisfy the step: ${check.failure.detail}`
             : `the verified evidence is not the record this review wrote at ${recordPath}; the step stays open`;
@@ -1560,9 +1785,357 @@ async function settleFromRecord(input, record, recordPath, now) {
  * carry no verdict, so they never settle a round and the next close retries it.
  */
 const TERMINAL_ERROR_CLASS = 'invalid-output';
-/** Whether an ERROR record carries the terminal failure class. */
+/** Whether an ERROR record carries the invalid-output failure class alone; use isTerminalReviewRecord for a full persisted record. */
 export function isTerminalReviewError(failureClass) {
     return failureClass === TERMINAL_ERROR_CLASS;
+}
+/** Whether a persisted ERROR record is a terminal settled review outcome. */
+export function isTerminalReviewRecord(record) {
+    return (record.verdict === 'ERROR' &&
+        (isTerminalReviewError(record.failureClass) || isCyberPolicyRecord(record)));
+}
+/** Whether a record is a canonical confirmed CYBER_POLICY refusal. */
+export function isPolicyRefusalRecord(record) {
+    return isRecord(record) && isCyberPolicyRecord(record);
+}
+/** The reviewed unit label a refusal explanation names. */
+export function reviewUnitLabel(record) {
+    if (typeof record.section === 'string' && record.section !== '') {
+        return `section ${record.section}`;
+    }
+    if (typeof record.taskId === 'string' && record.taskId !== '')
+        return `task ${record.taskId}`;
+    return `phase ${typeof record.phase === 'string' ? record.phase : 'review'}`;
+}
+/** The bounded operator recovery explanation for a confirmed refusal record. */
+export function policyRefusalGuidance(record, recordPath) {
+    return cyberPolicyGuidance({
+        change: record.change,
+        unit: reviewUnitLabel(record),
+        reviewer: record.reviewer,
+        digest: record.digest,
+        recordPath,
+        ...(record.runId === undefined ? {} : { runId: record.runId }),
+    });
+}
+/** The section review a persisted record names, re-resolved from the current plan. */
+function sectionFromRecord(plan, record) {
+    if (record.section === undefined)
+        return undefined;
+    const coverage = sectionCoverage(plan, record.section, record.taskIds ?? []);
+    if ('error' in coverage)
+        return undefined;
+    return {
+        key: coverage.section.key,
+        title: coverage.section.title,
+        headingOrdinal: coverage.section.headingOrdinal,
+        recordId: record.taskId ?? coverage.section.key,
+        covered: coverage.covered.map((task) => ({
+            id: task.id,
+            number: task.number,
+            text: task.text,
+        })),
+        unchecked: coverage.section.unchecked.map((task) => ({
+            id: task.id,
+            number: task.number,
+            text: task.text,
+        })),
+    };
+}
+async function findConfirmedRunPolicyRefusal(input) {
+    if (input.readRuns === undefined)
+        return undefined;
+    const runs = await input.readRuns().catch(() => []);
+    const rule = reviewIdentityOf(input.definition, input.step);
+    const store = reviewStoreOf(input.definition, input.step);
+    const fingerprint = policyRecordFingerprint(input.record);
+    const coverage = [...preservedRecordCoverage(input.record)].sort().join('\u0000');
+    const recordScope = typeof input.record.scopeDigest === 'string' ? input.record.scopeDigest : undefined;
+    const matches = [];
+    for (const run of runs) {
+        if (run.status !== 'failed' || !sameWorkspace(run.workspaceKey, input.workspace))
+            continue;
+        if (run.definition.id !== input.definition.id || run.context.name !== input.change)
+            continue;
+        if (run.reviewRule !== undefined && run.reviewRule !== rule)
+            continue;
+        if (run.reviewStore !== undefined && run.reviewStore !== store)
+            continue;
+        const step = run.steps.find((entry) => entry.id === input.step.id);
+        const evidence = step?.policyRefusal;
+        if (step?.state !== 'failed' || evidence === undefined)
+            continue;
+        if (evidence.code !== CYBER_POLICY_CODE || !isCyberPolicyErrorText(evidence.error))
+            continue;
+        if (typeof evidence.reviewer !== 'string' || evidence.reviewer.trim() === '')
+            continue;
+        if (!Number.isInteger(evidence.attempts) || evidence.attempts < 1)
+            continue;
+        if (typeof evidence.digest !== 'string' || evidence.digest === '')
+            continue;
+        if (evidence.recordPath !== input.recordPath)
+            continue;
+        if (evidence.recordDigest !== input.record.digest)
+            continue;
+        if (evidence.recordFingerprint !== fingerprint)
+            continue;
+        if (evidence.inputDigest !== undefined && typeof evidence.inputDigest !== 'string')
+            continue;
+        if (evidence.scopeDigest !== undefined && typeof evidence.scopeDigest !== 'string')
+            continue;
+        if (!Array.isArray(evidence.covered) || evidence.covered.some((id) => typeof id !== 'string')) {
+            continue;
+        }
+        if ([...evidence.covered].sort().join('\u0000') !== coverage)
+            continue;
+        const digestBound = (recordScope !== undefined && evidence.scopeDigest === recordScope) ||
+            evidence.digest === input.record.digest;
+        if (!digestBound)
+            continue;
+        matches.push({ run, evidence });
+    }
+    return matches.sort((left, right) => right.run.updatedAt - left.run.updatedAt || right.run.id.localeCompare(left.run.id))[0];
+}
+/**
+ * The current authoritative policy refusal for one review unit, compared with
+ * the reviewed inputs now. A missing baseline, unreadable tree, or unavailable
+ * artifact digest is inconclusive and retains the restriction.
+ */
+export async function policyRefusalFor(input) {
+    const spec = input.step.review;
+    if (spec === undefined)
+        return undefined;
+    let recordPath;
+    try {
+        recordPath = localReviewRecordPath({
+            definition: reviewStoreOf(input.definition, input.step),
+            change: input.change,
+            scope: spec.scope,
+            ...(spec.phase === undefined ? {} : { phase: spec.phase }),
+            ...(input.recordId === undefined ? {} : { taskId: input.recordId }),
+        });
+    }
+    catch {
+        return undefined;
+    }
+    const read = await readWorkspaceFile(input.workspace, recordPath, MAX_REVIEW_RECORD_BYTES);
+    if (read === undefined)
+        return undefined;
+    let raw;
+    try {
+        raw = JSON.parse(read.text);
+    }
+    catch {
+        return undefined;
+    }
+    if (!isRecord(raw) || localRecordError(raw) !== undefined)
+        return undefined;
+    const prior = raw;
+    if (prior.change !== input.change || prior.scope !== spec.scope)
+        return undefined;
+    if (prior.rule !== reviewIdentityOf(input.definition, input.step))
+        return undefined;
+    if (prior.phase !== reviewPhase(spec.scope, spec.phase))
+        return undefined;
+    if (spec.scope === 'task' && input.recordId !== undefined && prior.taskId !== input.recordId) {
+        return undefined;
+    }
+    if (spec.scope === 'task') {
+        if (prior.taskIds !== undefined && input.covered !== undefined) {
+            const recorded = [...prior.taskIds].sort().join('\u0000');
+            if (recorded !== [...input.covered].sort().join('\u0000'))
+                return undefined;
+        }
+        else if (prior.taskId !== undefined &&
+            input.recordId !== undefined &&
+            prior.taskId !== input.recordId) {
+            return undefined;
+        }
+    }
+    const basis = isCyberPolicyRecord(prior)
+        ? 'record'
+        : 'run-diagnostic';
+    let record;
+    let recordFingerprint;
+    if (basis === 'record') {
+        record = prior;
+    }
+    else {
+        if (!isPreservedBlockingRecord(raw))
+            return undefined;
+        const found = await findConfirmedRunPolicyRefusal({
+            workspace: input.workspace,
+            definition: input.definition,
+            step: input.step,
+            change: input.change,
+            record: prior,
+            recordPath,
+            ...(input.readRuns === undefined ? {} : { readRuns: input.readRuns }),
+        });
+        if (found === undefined)
+            return undefined;
+        recordFingerprint = found.evidence.recordFingerprint;
+        record = {
+            ...prior,
+            verdict: 'ERROR',
+            failureClass: 'permission',
+            error: found.evidence.error,
+            findings: [],
+            reviewer: found.evidence.reviewer,
+            attempts: found.evidence.attempts,
+            runId: found.run.id,
+            ...(found.evidence.inputDigest === undefined || prior.refusalInputDigest !== undefined
+                ? {}
+                : { refusalInputDigest: found.evidence.inputDigest }),
+        };
+    }
+    const outcome = (comparison, detail) => ({
+        record,
+        recordPath,
+        basis,
+        ...(recordFingerprint === undefined ? {} : { recordFingerprint }),
+        blocked: comparison !== 'changed',
+        comparison,
+        ...(detail === undefined ? {} : { detail }),
+    });
+    const runGit = input.runGit ?? defaultGit;
+    const signal = input.signal ?? AbortSignal.timeout(input.timeoutMs ?? 60_000);
+    const changeDir = join(input.workspace, 'openspec', 'changes', input.change);
+    const plan = await readFile(join(changeDir, 'tasks.md'), 'utf8').catch(() => undefined);
+    const specDigest = await currentSpecDigest(input.workspace, input.change).catch(() => undefined);
+    if (specDigest === undefined) {
+        return outcome('unavailable', 'the current change artifacts could not be read');
+    }
+    if (spec.scope === 'task') {
+        if (typeof record.scopeDigest === 'string') {
+            if (plan === undefined) {
+                return outcome('unavailable', 'the current tasks plan could not be read');
+            }
+            const owned = reviewOwnedPaths(plan, record.section !== undefined ? { sectionKey: record.section } : { taskId: record.taskId });
+            if (owned.length === 0) {
+                return outcome('changed', 'the plan no longer declares owned paths for this unit');
+            }
+            let section;
+            if (record.section !== undefined) {
+                const coverage = sectionCoverage(plan, record.section, record.taskIds ?? []);
+                if ('error' in coverage) {
+                    return /covered task set differs/u.test(coverage.error)
+                        ? outcome('changed', 'the section reviewed coverage changed')
+                        : outcome('unavailable', 'the refused section coverage could not be resolved');
+                }
+                section = sectionFromRecord(plan, record);
+                if (section === undefined) {
+                    return outcome('unavailable', 'the refused section coverage could not be resolved');
+                }
+            }
+            const scopeTree = await scopedReviewTree(input.workspace, changeDir, owned, runGit, signal).catch(() => undefined);
+            if (scopeTree === undefined) {
+                return outcome('unavailable', 'the current scoped reviewed tree could not be read');
+            }
+            const current = preparedReviewDigest({
+                specDigest,
+                tree: scopeTree,
+                artifactDigest: specDigest,
+                ...(section === undefined ? {} : { section }),
+            }, input.step);
+            return current === record.scopeDigest
+                ? outcome('unchanged')
+                : outcome('changed', 'the scoped reviewed inputs changed');
+        }
+        if (typeof record.refusalInputDigest !== 'string') {
+            return outcome('unavailable', 'the refusal record carries no reviewed content identity');
+        }
+        const tree = await reviewInputTree(input.workspace, { dir: changeDir }, runGit, signal).catch(() => undefined);
+        if (tree === undefined) {
+            return outcome('unavailable', 'the current reviewed content tree could not be read');
+        }
+        let section;
+        if (record.section !== undefined) {
+            if (plan === undefined) {
+                return outcome('unavailable', 'the current tasks plan could not be read');
+            }
+            section = sectionFromRecord(plan, record);
+            if (section === undefined) {
+                const coverage = sectionCoverage(plan, record.section, record.taskIds ?? []);
+                if ('error' in coverage && /covered task set differs/u.test(coverage.error)) {
+                    return outcome('changed', 'the section reviewed coverage changed');
+                }
+                return outcome('unavailable', 'the refused section coverage could not be resolved');
+            }
+        }
+        const current = preparedReviewDigest({
+            specDigest,
+            tree,
+            artifactDigest: specDigest,
+            ...(section === undefined ? {} : { section }),
+        }, input.step);
+        return current === record.refusalInputDigest
+            ? outcome('unchanged')
+            : outcome('changed', 'the reviewed implementation or artifacts changed');
+    }
+    if (spec.phase === 'integration') {
+        const recorded = record.resolutionRevision?.conflictAt;
+        const current = input.conflictAt;
+        if (current !== undefined &&
+            (recorded === undefined ||
+                recorded.baseHead !== current.baseHead ||
+                recorded.branchHead !== current.branchHead)) {
+            return outcome('changed', 'the applicable conflict resolution changed');
+        }
+    }
+    const bindsWorktree = input.step.evidence?.kind === 'record' && input.step.evidence.digest === 'current-worktree';
+    if (!bindsWorktree) {
+        return specDigest === record.digest
+            ? outcome('unchanged')
+            : outcome('changed', 'the change artifacts changed');
+    }
+    if (typeof record.scopeDigest === 'string') {
+        if (plan === undefined) {
+            return outcome('unavailable', 'the current tasks plan could not be read');
+        }
+        const owned = reviewOwnedPaths(plan, {});
+        if (owned.length === 0) {
+            return outcome('changed', 'the plan no longer declares owned paths for this change');
+        }
+        const scopeTree = await scopedReviewTree(input.workspace, changeDir, owned, runGit, signal).catch(() => undefined);
+        if (scopeTree === undefined) {
+            return outcome('unavailable', 'the current scoped reviewed tree could not be read');
+        }
+        const current = reviewDigest({ scope: 'whole', specDigest, tree: scopeTree });
+        return current === record.scopeDigest
+            ? outcome('unchanged')
+            : outcome('changed', 'the scoped reviewed inputs changed');
+    }
+    const tree = await reviewInputTree(input.workspace, { dir: changeDir }, runGit, signal).catch(() => undefined);
+    if (tree === undefined) {
+        return outcome('unavailable', 'the current reviewed content tree could not be read');
+    }
+    const current = reviewDigest({ scope: 'whole', specDigest, tree });
+    return current === record.digest
+        ? outcome('unchanged')
+        : outcome('changed', 'the reviewed implementation or artifacts changed');
+}
+/**
+ * The single disposition evaluation shared by starts, close, status, recovery,
+ * and readiness. `settled` is the authoritative record already matched to the
+ * unit's current binding and coverage; `approved: false` marks a stored PASS the
+ * evidence contract rejected (for example a missing portable approval), which
+ * stays due instead of suppressing an eligible round.
+ */
+export function reviewDisposition(input) {
+    if (input.live === true)
+        return 'live';
+    const settled = input.settled;
+    if (settled === undefined)
+        return 'due';
+    if (settled.verdict === 'PASS')
+        return input.approved === false ? 'due' : 'approved';
+    if (settled.verdict === 'FINDINGS')
+        return 'needs_repair';
+    if (settled.verdict === 'ERROR') {
+        return isTerminalReviewRecord({ ...settled.record, verdict: 'ERROR' }) ? 'review_error' : 'due';
+    }
+    return 'due';
 }
 /**
  * The explicit fresh-round command naming the settled unit, so following it
@@ -1660,9 +2233,14 @@ export async function readSettledReviewRound(input) {
     // never suppress this phase's trigger.
     if (record.phase !== reviewPhase(spec.scope, spec.phase))
         return undefined;
+    if (spec.phase === 'integration' || record.rule === 'integration-review') {
+        const ownership = await integrationWorkspaceError(record, input.workspace);
+        if (ownership !== undefined)
+            return undefined;
+    }
     if (spec.scope === 'task' && record.taskId !== input.recordId)
         return undefined;
-    if (record.verdict === 'ERROR' && !isTerminalReviewError(record.failureClass))
+    if (record.verdict === 'ERROR' && !isTerminalReviewRecord(record))
         return undefined;
     if (spec.scope === 'task') {
         // A task or section verdict is historical: the record at the unit's path is
@@ -1696,6 +2274,8 @@ export async function readSettledReviewRound(input) {
         if (input.conflictAt !== undefined) {
             const revision = record.resolutionRevision;
             if (revision === undefined ||
+                typeof revision.head !== 'string' ||
+                revision.head !== record.reviewedHead ||
                 revision.conflictAt.baseHead !== input.conflictAt.baseHead ||
                 revision.conflictAt.branchHead !== input.conflictAt.branchHead) {
                 return undefined;
@@ -1723,14 +2303,45 @@ export async function readSettledReviewRound(input) {
                     branchHead: head,
                     runGit: defaultGit,
                 });
-                if (!clean.ok)
+                if (clean.ok) {
+                    const currentDigest = await currentSpecDigest(input.workspace, input.change);
+                    const worktreeCurrent = await cleanTransitionWorktreeCurrent(input.workspace, input.change, currentDigest, record, defaultGit);
+                    if (!worktreeCurrent)
+                        return undefined;
+                    coveredByClean = true;
+                }
+                else if (scoped) {
+                    // A matching scoped PASS stays current across commits outside the
+                    // change's owned surface when no conflict obligation is uncovered.
+                    const currentScoped = await verifyScopedIntegrationCurrent({
+                        workspace: input.workspace,
+                        change: input.change,
+                        record: record,
+                        branchHead: head,
+                        runGit: defaultGit,
+                    }).catch(() => ({ ok: false, detail: undefined }));
+                    if (!currentScoped.ok)
+                        return undefined;
+                }
+                else {
                     return undefined;
-                coveredByClean = true;
+                }
             }
         }
         if (!coveredByClean && !digests.includes(record.digest) && !scoped) {
             return undefined;
         }
+    }
+    if (record.verdict === 'PASS' &&
+        spec.scope !== 'task' &&
+        reviewPhase(spec.scope, spec.phase) === 'integration') {
+        const ledgerError = await integrationConformanceRecordError({
+            workspace: input.workspace,
+            change: input.change,
+            record: record,
+        });
+        if (ledgerError !== undefined)
+            return undefined;
     }
     return {
         record,
@@ -1781,15 +2392,53 @@ export async function settleStoredReviewRound(input) {
                 runGit: context.runGit ?? defaultGit,
             });
             if (clean.ok) {
-                accepted = true;
-                acceptedEvidence = {
-                    kind: 'record',
-                    path: settled.recordPath,
-                    digest: settled.digest,
-                };
+                const currentDigest = await currentSpecDigest(context.workspace, settled.record.change);
+                const worktreeCurrent = await cleanTransitionWorktreeCurrent(context.workspace, settled.record.change, currentDigest, settled.record, context.runGit ?? defaultGit);
+                if (worktreeCurrent) {
+                    accepted = true;
+                    acceptedEvidence = {
+                        kind: 'record',
+                        path: settled.recordPath,
+                        digest: settled.digest,
+                    };
+                }
+                else {
+                    cleanDetail = 'the worktree has changes after the clean base update';
+                }
             }
             else {
-                cleanDetail = clean.detail;
+                const currentScoped = await verifyScopedIntegrationCurrent({
+                    workspace: context.workspace,
+                    change: settled.record.change,
+                    record: settled.record,
+                    runGit: context.runGit ?? defaultGit,
+                }).catch(() => ({ ok: false, detail: undefined }));
+                if (currentScoped.ok) {
+                    accepted = true;
+                    acceptedEvidence = {
+                        kind: 'record',
+                        path: settled.recordPath,
+                        digest: settled.digest,
+                    };
+                }
+                else {
+                    cleanDetail = currentScoped.detail ?? clean.detail;
+                }
+            }
+        }
+        if (accepted &&
+            settled.record.verdict === 'PASS' &&
+            step.review !== undefined &&
+            step.review.scope !== 'task' &&
+            reviewPhase(step.review.scope, step.review.phase) === 'integration') {
+            const ledgerError = await integrationConformanceRecordError({
+                workspace: context.workspace,
+                change: settled.record.change,
+                record: settled.record,
+            });
+            if (ledgerError !== undefined) {
+                accepted = false;
+                cleanDetail = ledgerError;
             }
         }
         if (accepted) {
@@ -1836,8 +2485,9 @@ export async function settleStoredReviewRound(input) {
             evidence,
         }), step.id, settled.record);
     }
-    // The remedy names the settled unit, so following it retries this section or
-    // task instead of the first unapproved unit a bare change start would pick.
+    // A settled FINDINGS or terminal ERROR never offers an ordinary fresh round:
+    // only changed reviewed inputs or a direct owner-authorized exception can
+    // start another round. A nonterminal transport ERROR keeps its retry remedy.
     const freshRound = reviewFreshRoundCommand({
         definition: input.definition,
         run: input.run,
@@ -1845,8 +2495,14 @@ export async function settleStoredReviewRound(input) {
         ...(settled.record.section === undefined ? {} : { section: settled.record.section }),
         ...(settled.record.taskId === undefined ? {} : { taskId: settled.record.taskId }),
     });
-    const remedy = `fix the findings so the reviewed digest moves, or ${freshRound}`;
-    const findingsRemedy = `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit, or ${freshRound}`;
+    const policy = isCyberPolicyRecord(settled.record);
+    const terminalError = settled.verdict === 'ERROR' && isTerminalReviewError(settled.record.failureClass);
+    const remedy = policy
+        ? `the provider refused this review under its cybersecurity policy; repeating the unchanged request is suspended. A revised eligible review or a deliberate operator-confirmed recovery (run /workflows retry-policy <runId> for the refused run ${settled.record.runId ?? '<runId>'}) after the external issue is resolved can start a new round`
+        : terminalError
+            ? 'an unchanged ordinary round is suppressed until the reviewed inputs change or the owner authorizes an exception'
+            : `fix the findings so the reviewed digest moves, or ${freshRound}`;
+    const findingsRemedy = `${FINDINGS_REPAIR_GUIDANCE}, then re-review the repaired unit`;
     if (settled.verdict === 'FINDINGS') {
         const classSummary = concentratedClassSuffix(settled.record.findings);
         // An unchanged record keeps its state, reason, and timestamp even when a
@@ -1872,7 +2528,9 @@ export async function settleStoredReviewRound(input) {
     }
     return withFrozenReviewEvidence(settleStep(run, step.id, 'failed', {
         at: input.now,
-        reason: `the review settled on ERROR${failureClass === undefined ? '' : ` (${failureClass})`} at digest ${settled.digest} (record ${settled.recordPath})${detail}${classSummary}; ${remedy}`,
+        reason: policy
+            ? `the review settled on ERROR${failureClass === undefined ? '' : ` (${failureClass})`} at digest ${settled.digest} (record ${settled.recordPath}); ${policyRefusalGuidance(settled.record, settled.recordPath)}; ${remedy}`
+            : `the review settled on ERROR${failureClass === undefined ? '' : ` (${failureClass})`} at digest ${settled.digest} (record ${settled.recordPath})${detail}${classSummary}; ${remedy}`,
         evidence,
         settlement: signature,
         ...(failureClass === undefined ? {} : { failureClass }),
@@ -1892,6 +2550,27 @@ async function writeErrorRecord(input, record, error, failureClass, now) {
     const superseded = await supersededOutcome(input, now);
     if (superseded !== undefined)
         return superseded;
+    if (typeof input.run.context.ownerOverrideGrant === 'string') {
+        // An exceptional owner-authorized round never replaces the prior blocking
+        // verdict with an ERROR record: the failure diagnostic stays on the run.
+        const reason = `the owner-authorized exceptional review attempt failed without a new verdict (${failureClass}): ${error}; the prior blocking verdict is preserved and the failure diagnostic stays on the run`;
+        const policyRefusal = await exceptionalPolicyRefusalEvidence({
+            request: input,
+            failureClass,
+            error,
+            attempts: input.attempts,
+        });
+        return {
+            run: setRunStatus(settleStep(input.run, input.step.id, 'failed', {
+                at: now,
+                reason,
+                failureClass,
+                ...(input.attempts === undefined ? {} : { attempts: input.attempts }),
+                ...(policyRefusal === undefined ? {} : { policyRefusal }),
+            }), 'failed', now, reason),
+            error,
+        };
+    }
     const failed = {
         ...record,
         settledAt: new Date(now).toISOString(),
@@ -1962,11 +2641,25 @@ function priorFindingsOf(value, acceptPass) {
             title: raw.title,
             evidence: raw.evidence,
             fix: raw.fix,
+            ...(typeof raw.conformanceId === 'string' ? { conformanceId: raw.conformanceId } : {}),
         });
+    }
+    let conformance;
+    if (value.conformance !== undefined && conformanceRowsError(value.conformance) === undefined) {
+        const rows = value.conformance.map((row) => ({
+            id: row.id,
+            status: row.status,
+            // Replayed evidence passes the same sanitizer and bound as stored evidence.
+            evidence: sanitizeReviewText(row.evidence),
+        }));
+        if (conformanceLedgerError(rows, findings, value.verdict) === undefined) {
+            conformance = rows;
+        }
     }
     return {
         digest: value.digest,
         findings,
+        ...(conformance === undefined ? {} : { conformance }),
         ...(typeof value.reviewedTree === 'string' ? { reviewedTree: value.reviewedTree } : {}),
         ...(() => {
             const revision = isRecord(value.resolutionRevision) ? value.resolutionRevision : undefined;
@@ -2103,7 +2796,7 @@ async function changesSince(input, priorTree) {
  * and the complete tree diff prove the comparison accounts for the current
  * inputs. Anything less is a full round.
  */
-async function focusedAttempt(input, record) {
+async function focusedAttempt(input, record, expectedConformance) {
     const spec = input.step.review;
     if (spec === undefined)
         return undefined;
@@ -2138,6 +2831,15 @@ async function focusedAttempt(input, record) {
         });
         if (reproduced !== prior.digest)
             return undefined;
+        // A pre-change record or a prior ledger for another expected set is not a
+        // valid conformance baseline: the round is full and recomputes the ledger.
+        if (prior.conformance === undefined || expectedConformance === undefined)
+            return undefined;
+        const priorIds = prior.conformance.map((row) => row.id);
+        if (priorIds.length !== expectedConformance.length ||
+            !expectedConformance.every((id) => priorIds.includes(id))) {
+            return undefined;
+        }
         const built = await changesSince(input, prior.reviewedTree);
         if (built.changes === undefined ||
             built.changes.pathsTruncated ||
@@ -2150,9 +2852,15 @@ async function focusedAttempt(input, record) {
             finding,
         }));
         return {
-            prior: previous.map(({ id, finding }) => ({ id, severity: finding.severity })),
+            prior: previous.map(({ id, finding }) => ({
+                id,
+                severity: finding.severity,
+                class: finding.class,
+                ...(finding.conformanceId === undefined ? {} : { conformanceId: finding.conformanceId }),
+            })),
             context: {
                 previous,
+                priorConformance: prior.conformance,
                 changes: built.changes,
                 ...(requiredConflict === undefined
                     ? {}
@@ -2190,7 +2898,12 @@ async function focusedAttempt(input, record) {
     }));
     const built = await changesSince(input, prior.reviewedTree);
     return {
-        prior: previous.map(({ id, finding }) => ({ id, severity: finding.severity })),
+        prior: previous.map(({ id, finding }) => ({
+            id,
+            severity: finding.severity,
+            class: finding.class,
+            ...(finding.conformanceId === undefined ? {} : { conformanceId: finding.conformanceId }),
+        })),
         context: {
             previous,
             ...(built.changes === undefined ? {} : { changes: built.changes }),
@@ -2220,7 +2933,23 @@ async function prepareAttempt(input, now) {
         return { kind: 'failed', outcome: failureOutcome(undefined, reason, 'config', false) };
     }
     const record = baseRecord(input, now);
-    const focused = await focusedAttempt(input, record);
+    const integration = spec.scope !== 'task' && reviewPhase(spec.scope, spec.phase) === 'integration';
+    let expectedConformance;
+    if (integration) {
+        const changeDir = input.prepared.reviewCwd !== undefined
+            ? join(input.prepared.reviewCwd, 'openspec', 'changes', input.change)
+            : join(input.context.workspace, 'openspec', 'changes', input.change);
+        const skipSpecs = await declaresSkipSpecs(changeDir);
+        const derived = await readExpectedConformance(changeDir, { skipSpecs });
+        if (!derived.ok) {
+            return {
+                kind: 'failed',
+                outcome: failureOutcome(record, `the change's delta specs cannot derive the required integration conformance ledger: ${derived.error}; make the requirement and scenario headings unique and readable, then start a fresh integration review`, 'config', false),
+            };
+        }
+        expectedConformance = derived.expected.ids;
+    }
+    const focused = await focusedAttempt(input, record, expectedConformance);
     if (focused !== undefined) {
         // The complete inventory is never truncated; if it cannot fit whole, the
         // attempt fails loud instead of dropping findings the reviewer must confirm.
@@ -2244,6 +2973,16 @@ async function prepareAttempt(input, now) {
         snapshot: input.prepared.reviewCwd !== undefined,
         ...(input.step.prompt === undefined ? {} : { extra: input.step.prompt }),
         ...(focused === undefined ? {} : { focused: focused.context }),
+        ...(expectedConformance === undefined
+            ? {}
+            : {
+                conformance: {
+                    expected: expectedConformance,
+                    ...(focused?.context.priorConformance === undefined
+                        ? {}
+                        : { prior: focused.context.priorConformance }),
+                },
+            }),
     };
     try {
         const prompt = (input.renderPrompt ?? renderReviewPrompt)(promptInput);
@@ -2254,6 +2993,7 @@ async function prepareAttempt(input, now) {
             prompt,
             preview,
             ...(focused === undefined ? {} : { prior: focused.prior }),
+            ...(expectedConformance === undefined ? {} : { expectedConformance }),
         };
     }
     catch (error) {
@@ -2274,7 +3014,7 @@ function resultFailure(error, fallback) {
         ...(failure.retryAfterMs === undefined ? {} : { retryAfterMs: failure.retryAfterMs }),
     };
 }
-async function executeAttempt(input, record, prompt, prior, controller, stopped) {
+async function executeAttempt(input, record, prompt, prior, expectedConformance, controller, stopped) {
     if (controller.signal.aborted) {
         return {
             record,
@@ -2349,13 +3089,19 @@ async function executeAttempt(input, record, prompt, prior, controller, stopped)
         : undefined;
     const withThread = (outcome) => thread === undefined ? outcome : { ...outcome, thread };
     if (!child.completed) {
+        // An explicit native policy refusal is a permanent permission failure with
+        // a canonical, bounded persisted diagnostic; partial output never counts.
+        if (child.error !== undefined && isCyberPolicyDiagnostic(child.error)) {
+            const refusal = new ProviderResultError(cyberPolicyError(child.error), child.error);
+            return withThread({ record, result: resultFailure(refusal, 'permission') });
+        }
         // The provider reported a terminal stop: classify its diagnostic rather
         // than assuming every non-completion is a transient start failure.
         const diagnostic = child.error === undefined ? '' : `: ${child.error.slice(0, 200)}`;
         const providerMessage = child.error === undefined
             ? 'the reviewer stopped without completing'
             : `the reviewer stopped without completing: ${child.error}`;
-        const failure = new ProviderResultError(`review target "${input.reviewer.id}" (provider "${input.reviewer.provider}") did not complete${diagnostic}; check the provider, then re-run the review`, providerMessage);
+        const failure = new ProviderResultError(`review target "${input.reviewer.id}" (provider "${input.reviewer.provider}") did not complete${diagnostic}; check the provider, then re-run the review`, child.error ?? providerMessage);
         // A stop with no diagnostic is a provider-side stop (quota, crash); keep it
         // transient so the scheduler hands the retry to the configured fallback
         // reviewer instead of settling a whole round as a generic failure.
@@ -2383,7 +3129,7 @@ async function executeAttempt(input, record, prompt, prior, controller, stopped)
             },
         });
     }
-    const parsed = parseReviewVerdict(child.text, record.digest, prior);
+    const parsed = parseReviewVerdict(child.text, record.digest, prior, expectedConformance);
     if (!parsed.ok) {
         return withThread({
             record,
@@ -2416,6 +3162,7 @@ async function executeAttempt(input, record, prompt, prior, controller, stopped)
             verdict: parsed.verdict,
             findings: parsed.findings,
             ...(parsed.previous === undefined ? {} : { previous: parsed.previous }),
+            ...(parsed.conformance === undefined ? {} : { conformance: parsed.conformance }),
         },
     });
 }
@@ -2464,7 +3211,7 @@ export async function beginReviewAttempt(input) {
             reject(new Error('the review timed out after the configured review timeout'));
         }, input.timeoutMs);
     });
-    const result = executeAttempt(input, prepared.record, prepared.prompt, prepared.prior, controller, stopped)
+    const result = executeAttempt(input, prepared.record, prepared.prompt, prepared.prior, prepared.expectedConformance, controller, stopped)
         .finally(() => {
         if (timer !== undefined)
             clearTimeout(timer);
@@ -2604,6 +3351,7 @@ export async function publishReviewOutcome(input, outcome, now = input.now ?? Da
         verdict: result.verdict,
         findings: result.findings,
         ...(result.previous === undefined ? {} : { previous: result.previous }),
+        ...(result.conformance === undefined ? {} : { conformance: result.conformance }),
     };
     // The verdict is checked against its own record bound before anything is
     // committed: a verdict too large to publish is unusable output, not a bare
@@ -2614,6 +3362,8 @@ export async function publishReviewOutcome(input, outcome, now = input.now ?? Da
     }
     if (published.scope === 'task' && published.verdict === 'PASS') {
         // The committed approval is written first; a failed publish publishes no PASS.
+        // In an owner-authorized exceptional round the scheduler rolls partial
+        // approvals back and preserves the prior blocking record instead of ERROR.
         const writePortable = input.writePortable ??
             ((workspace, record) => writePortableApproval(workspace, record, input.cancelled));
         // A section PASS approves every covered checked task: one per-task commit
@@ -2716,15 +3466,6 @@ export async function publishReviewOutcome(input, outcome, now = input.now ?? Da
     }
     const settled = await settleFromRecord(input, published, local.path, now);
     const run = consumeReviewRequest(settled.run);
-    const authoritative = settled.settled?.record ?? published;
-    if (authoritative.verdict === 'PASS' &&
-        authoritative.scope === 'whole' &&
-        authoritative.phase === 'integration') {
-        await reconcileConflictObligation({
-            workspace: input.context.workspace,
-            change: authoritative.change,
-        }).catch(() => undefined);
-    }
     // The verified publication the step settled from — candidate or replacement.
     // An unsettled attempt returns none, so completion and notifications never
     // read the original candidate.

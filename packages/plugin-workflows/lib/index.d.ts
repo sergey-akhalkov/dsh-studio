@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import { type Definition, type Step } from './definitions.js';
 import { type ObservedEvent } from './evaluate.js';
-import { type ContinuousExecutionConfig } from './execution/contracts.js';
+import { type ContinuousExecutionConfig, type ContinuousExecutionQualification, type SessionReviewConfig } from './execution/contracts.js';
 import { type JournalInput, type JournalRecord, type TriggerEvaluationRecord } from './journal.js';
 import { type WorkflowsMutationReceipt, type WorkflowsMutationScope } from './mutation-receipts.js';
 import { type SectionReview } from './review.js';
@@ -105,6 +105,8 @@ export interface WorkflowsConfig {
     readonly timeouts?: Readonly<Record<string, unknown>>;
     /** Continuous execution settings; omitted fields take the documented defaults. */
     readonly continuousExecution?: Readonly<Partial<ContinuousExecutionConfig>>;
+    /** Session Execution Review settings; omitted fields take the documented defaults. */
+    readonly sessionReview?: Readonly<Partial<SessionReviewConfig>>;
     /**
      * Internal cutover flag: handlers consume prepared decisions instead of the
      * legacy synchronous fallbacks. Disable only for rollback diagnostics.
@@ -122,12 +124,16 @@ export interface WorkflowsObservers {
     readonly journalAppended?: (workspace: string, record: JournalRecord, evaluations: readonly TriggerEvaluationRecord[]) => void;
     /** Called after the host's internal review settlement handling. */
     readonly reviewSettled?: (status: ReviewSettlementStatus) => void;
+    /** Called once after startup recovery settles a workspace. */
+    readonly recoverySettled?: (workspace: string) => void;
     /** Called once with each handler's own-work span; an isolated metrics sink. */
     readonly handlerSpan?: (span: HandlerSpan) => void;
     /** Called when a close preparation starts, settles, or its decision is consumed. */
     readonly turnClosePrepared?: (workspace: string, session: string, turn: number, state: 'started' | 'ready' | 'failed' | 'consumed' | 'superseded' | 'cancelled') => void;
     /** Test-only override for the compiled heavy worker entry; production uses the sibling file. */
     readonly workerEntry?: URL | string;
+    /** Test-only Stage 0 qualification fixture; production uses the committed Host decision. */
+    readonly executionQualification?: ContinuousExecutionQualification;
 }
 /** The host's live mutation receipts: latest by scoped request identity and a receipt feed. */
 export interface WorkflowsMutationReceiptsService {

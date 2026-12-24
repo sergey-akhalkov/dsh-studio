@@ -42,6 +42,7 @@ import {
   markLaneRootLive,
   releaseLaneRoot,
   releaseLaneRootByChild,
+  releaseStandaloneLaneRoot,
   reserveLaneRoot,
   reserveLaneRootWhenFree,
 } from './lane-roots.js'
@@ -229,6 +230,13 @@ export interface Config {
   /** Supervise goals at all (default true). */
   enabled?: boolean
   /**
+   * Run the legacy continuity supervisor (default true). When false, the
+   * supervisor, assumptions, and blocker review are retired while the
+   * work_checkpoint tool and checkpoint close gates remain available for the
+   * Goal Controller.
+   */
+  supervise?: boolean
+  /**
    * Resume an active goal observed after process start (default `unattended`):
    * `false` never resumes, `true` and `unattended` resume under the restart table.
    */
@@ -311,6 +319,7 @@ export interface ResolvedRecoveryConfig {
 /** Fully resolved configuration; the plugin never runs on partial values. */
 export interface ResolvedConfig {
   readonly enabled: boolean
+  readonly supervise: boolean
   readonly resumeAfterRestart: boolean | 'unattended'
   readonly resumeAfterUserStop: 'non-goal' | 'never'
   readonly autoGoal: 'checkpoint' | 'substantial' | 'off'
@@ -365,6 +374,7 @@ export const DEFAULT_CHECKPOINT_CONFIG: ResolvedCheckpointConfig = Object.freeze
 /** Documented defaults; the composition fragment repeats them for the generated patch. */
 export const DEFAULT_CONFIG: ResolvedConfig = Object.freeze({
   enabled: true,
+  supervise: true,
   resumeAfterRestart: 'unattended',
   resumeAfterUserStop: 'never',
   autoGoal: 'substantial',
@@ -623,7 +633,7 @@ export function resolveConfig(raw: unknown): ResolvedConfig {
     warnLegacySpeedReview()
   }
 
-  const boolean = (field: 'enabled' | 'defaultOnPending'): boolean => {
+  const boolean = (field: 'enabled' | 'supervise' | 'defaultOnPending'): boolean => {
     const value = current(record[field])
     if (value === undefined) return DEFAULT_CONFIG[field]
     if (typeof value !== 'boolean') throw fieldError(field, 'must be a boolean')
@@ -676,6 +686,7 @@ export function resolveConfig(raw: unknown): ResolvedConfig {
   boolean('defaultOnPending')
   return Object.freeze({
     enabled: boolean('enabled'),
+    supervise: boolean('supervise'),
     resumeAfterRestart,
     resumeAfterUserStop,
     autoGoal,
@@ -749,6 +760,7 @@ function boundedInteger(
 
 const configSchema: ReturnType<typeof z.object> = z.object({
   enabled: z.boolean().default(DEFAULT_CONFIG.enabled),
+  supervise: z.boolean().default(DEFAULT_CONFIG.supervise),
   resumeAfterRestart: z.any(),
   resumeAfterUserStop: z.any(),
   autoGoal: z.any(),
@@ -3255,9 +3267,14 @@ function installReviewerScope(ctx: Context, reviewerPreset: string): void {
 }
 
 /** Install the block-review pre-execute gate. */
-function installBlockReview(ctx: Context, config: ResolvedBlockReviewConfig): void {
+function installBlockReview(
+  ctx: Context,
+  config: ResolvedBlockReviewConfig,
+  enabled: () => boolean,
+): void {
   ctx.on('tools/pre-execute', async (exec, next) => {
     try {
+      if (!enabled()) return next()
       return await decide(exec, next)
     } catch {
       // An unexpected gate failure must not mask every tool call in the session.
@@ -5313,7 +5330,7 @@ function latestCheckpointPlan(
         : { bottleneckAction: input.bottleneck.action, bottleneckId: input.bottleneck.id }),
       ...(decisions.length === 0 ? {} : { decisions }),
       ...(decisionKeys.length === 0 ? {} : { decisionKeys }),
-      ...(receipt !== undefined && receipt.legacy ? { legacy: true } : {}),
+      ...(receipt?.legacy ? { legacy: true } : {}),
       recordedAt: last.time,
     }
   } catch {
@@ -11221,6 +11238,18 @@ function installLaneLifecycle(ctx: Context, stateFor: (agent: Agent) => AgentSta
 }
 
 function installLaneRootGuard(ctx: Context, stateFor: (agent: Agent) => AgentState): void {
+  // A Workflows launch owns both its provisional handoff rollback and its
+  // reservation release; only a standalone goal-continuity launch releases here.
+  const releaseFailed = async (
+    targetWorkspace: string,
+    callId: string,
+    session: string,
+    store: string | undefined,
+  ): Promise<void> => {
+    // Ownership is verified and the conditional release committed in one
+    // transaction; an unreadable store leaves the reservation held.
+    await releaseStandaloneLaneRoot(targetWorkspace, callId, session, store).catch(() => undefined)
+  }
   ctx.on('tools/pre-execute', async (exec, next) => {
     try {
       const agent = exec.agent
@@ -11425,12 +11454,12 @@ function installLaneRootGuard(ctx: Context, stateFor: (agent: Agent) => AgentSta
       // a child that a different session already bound.
       const started = [...state.laneRootChildren].some(([, reserved]) => reserved.callId === callId)
       if (pending !== undefined && !started) {
-        void releaseLaneRoot(
+        void releaseFailed(
           workspaceFor(ctx, exec.agent),
           callId,
           String(exec.agent.session.id),
-          pending?.store,
-        ).catch(() => undefined)
+          pending.store,
+        )
       }
       for (const [key, resumed] of [...pendingLaneResumes]) {
         // Only this sender's failed call releases its pending resume.
@@ -11438,12 +11467,7 @@ function installLaneRootGuard(ctx: Context, stateFor: (agent: Agent) => AgentSta
           continue
         pendingLaneResumes.delete(key)
         // Release under the recorded owner: a neighbour may have sent the message.
-        void releaseLaneRoot(
-          workspaceFor(ctx, exec.agent),
-          callId,
-          resumed.session,
-          resumed.store,
-        ).catch(() => undefined)
+        void releaseFailed(workspaceFor(ctx, exec.agent), callId, resumed.session, resumed.store)
       }
     } catch {
       // A failed call's cleanup never fails the call.
@@ -11863,12 +11887,15 @@ function provideStatus(ctx: Context, name: string, value: unknown): void {
  */
 export function apply(ctx: Context, config?: Config): void {
   const resolved = resolveConfig(config)
+  // A mounted Goal Controller owns goal execution; only standalone legacy installs supervise.
+  const supervisorActive = (): boolean =>
+    resolved.supervise && optionalService(ctx, 'goalController') === undefined
   const states = new WeakMap<Agent, AgentState>()
   let checkpointToolInstalled = false
   let reviewerPresetAvailable = true
   /** The assumption policy is effective only when a usable reviewer runtime exists. */
   function effectiveDefaultOnPending(): boolean {
-    if (!resolved.enabled || !resolved.defaultOnPending) return false
+    if (!resolved.enabled || !supervisorActive() || !resolved.defaultOnPending) return false
     if (!checkpointToolInstalled) return false
     if (!resolved.blockReview.enabled || !resolved.blockReview.reviewQuestions) return false
     return reviewRuntimeAvailable(ctx, resolved.blockReview, reviewerPresetAvailable)
@@ -12015,10 +12042,11 @@ export function apply(ctx: Context, config?: Config): void {
     },
   })
   if (!resolved.enabled) return
-  if (resolved.blockReview.enabled) {
-    installReviewerScope(ctx, resolved.blockReview.reviewerPreset)
-  }
-  installBlockReview(ctx, resolved.blockReview)
+  // The read-only reviewer preset remains mounted for Workflows evidence, so its
+  // child tool allowlist and hidden roster entry stay enforced even when the
+  // legacy supervisor runs in checkpoint-only mode.
+  installReviewerScope(ctx, resolved.blockReview.reviewerPreset)
+  if (supervisorActive()) installBlockReview(ctx, resolved.blockReview, supervisorActive)
   ctx.inject(['agentPresets'], (scope) => {
     const service = scope.get('agentPresets') as Partial<PresetRosterService> | undefined
     if (service === undefined || typeof service.remoteExportList !== 'function') return
@@ -12049,6 +12077,10 @@ export function apply(ctx: Context, config?: Config): void {
     installLaneLifecycle(ctx, stateFor)
     installLaneRootGuard(ctx, stateFor)
   }
+
+  // Checkpoint-only retirement for an external Goal Controller: no legacy
+  // continuation, recovery, assumption, or blocker-review policy is installed.
+  if (!supervisorActive()) return
 
   function stateFor(agent: Agent): AgentState {
     let state = states.get(agent)
@@ -12566,6 +12598,7 @@ export function apply(ctx: Context, config?: Config): void {
     objective: string,
     trigger: string,
   ): void {
+    if (!supervisorActive()) return
     if (state.turn !== turn || settledTurnOf(agent) !== turn) return
     if (readGoal(agent) !== undefined) return
     const workspace = stateWorkspaceFor(ctx, agent)
@@ -14225,6 +14258,7 @@ export function apply(ctx: Context, config?: Config): void {
 
   /** The idle watchdog: re-arm one known-clear, idle, active, disarmed goal. */
   function watchdogTick(): void {
+    if (!supervisorActive()) return
     for (const agent of ctx.agents.list()) {
       try {
         evaluateWatchdog(agent)
@@ -14889,6 +14923,7 @@ export function apply(ctx: Context, config?: Config): void {
 
   /** One deferred decision for one settled agent. */
   function reconcile(agent: Agent, state: AgentState, cause: StopCause | null): void {
+    if (!supervisorActive()) return
     if (!isRootAgent(agent) || state.recovering) return
     const restart = state.restartPending || state.restartPolicyPending
     state.restartPending = false
@@ -15128,6 +15163,7 @@ export function apply(ctx: Context, config?: Config): void {
 
   /** Track a root agent's first observation and defer its restart decision. */
   function observeAgent(agent: Agent, source?: string): void {
+    if (!supervisorActive()) return
     if (!isRootAgent(agent)) return
     const state = stateFor(agent)
     const createdAt = agent.session.header.createdAt
@@ -17039,6 +17075,7 @@ export function apply(ctx: Context, config?: Config): void {
   // The result hook writes the host assumption as soon as the timed ask settles.
   ctx.on('tools/result', (exec, result) => {
     try {
+      if (!supervisorActive()) return
       if (exec.name !== ASK_USER_QUESTION_TOOL || exec.agent === undefined) return
       if (!isRootAgent(exec.agent) || result.isError === true) return
       const goal = readGoal(exec.agent)
@@ -17067,6 +17104,7 @@ export function apply(ctx: Context, config?: Config): void {
   })
   ctx.on('session/event', (session, event) => {
     try {
+      if (!supervisorActive()) return
       handleSessionEvent(session, event)
     } catch {
       // Fail open: supervision must never fail a session.
@@ -17074,6 +17112,7 @@ export function apply(ctx: Context, config?: Config): void {
   })
   ctx.on('agent/status', ({ agent, status }) => {
     try {
+      if (!supervisorActive()) return
       if (status !== 'idle') return
       const state = states.get(agent)
       if (state?.recovering === true && state.recoveryPending) startRecovery(agent, state)
@@ -17083,6 +17122,7 @@ export function apply(ctx: Context, config?: Config): void {
   })
   ctx.on('goal/activation-changed', (payload) => {
     try {
+      if (!supervisorActive()) return
       if (payload.goal === undefined || payload.goal.activation !== 'disarmed') return
       const agent = ctx.agents.get(payload.sessionId)
       if (agent === undefined || agent.session.id !== payload.sessionId || !isRootAgent(agent)) {
@@ -17096,6 +17136,7 @@ export function apply(ctx: Context, config?: Config): void {
   })
   ctx.on('goal/changed', ({ agent, change }) => {
     try {
+      if (!supervisorActive()) return
       if (!isRootAgent(agent)) return
       // The epoch and the trust are process state: track them even before the
       // agent's first observed turn so an edit during a timed wait is seen.
@@ -17210,6 +17251,7 @@ export function apply(ctx: Context, config?: Config): void {
   })
   ctx.on('agent/error', ({ agent, turn }) => {
     try {
+      if (!supervisorActive()) return
       if (!isRootAgent(agent)) return
       const state = states.get(agent)
       if (state === undefined) return
@@ -17219,6 +17261,7 @@ export function apply(ctx: Context, config?: Config): void {
     }
   })
   ctx.on('agent/created', (event) => {
+    if (!supervisorActive()) return undefined
     observeAgent(event.agent, (event as { readonly source?: string }).source)
     return undefined
   })

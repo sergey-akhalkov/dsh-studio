@@ -333,6 +333,7 @@ describe('adapter start and teardown signals', () => {
 interface RoleRunResult {
   stopReason: string
   output: Array<{ type: string; text: string }>
+  diagnostic?: string
 }
 
 interface Deferred<T> {
@@ -365,6 +366,10 @@ function roleRuntime(
     holdSend?: boolean
     admitSend?: Promise<void>
     writeThread?: boolean
+    startMessageId?: string | ((round: number) => string)
+    sendMessageId?: string | ((count: number) => string)
+    onActivate?: (context: { childId: string; messageId: string }) => void
+    onSend?: (context: { childId: string; messageId: string }) => void
   } = {},
 ) {
   let next = 0
@@ -409,9 +414,15 @@ function roleRuntime(
         )
       }
       rounds.push({ spec, childId, result })
+      const messageId =
+        typeof options.startMessageId === 'function'
+          ? options.startMessageId(next)
+          : (options.startMessageId ?? `message-start-${String(next)}`)
+      options.onActivate?.({ childId, messageId })
       return {
         childId,
         name: `agent-${String(next)}`,
+        messageId,
         result: result.promise,
         dispose: async () => {
           disposed += 1
@@ -446,7 +457,12 @@ function roleRuntime(
           )
         })
       }
-      return 'message-1'
+      const messageId =
+        typeof options.sendMessageId === 'function'
+          ? options.sendMessageId(sent.length)
+          : (options.sendMessageId ?? `message-sent-${String(sent.length)}`)
+      options.onSend?.({ childId: String(target), messageId })
+      return messageId
     },
     interrupt: (target: unknown) => {
       interrupts.push(String(target))
@@ -463,21 +479,34 @@ function roleRuntime(
 }
 
 function roleAgent(id: string) {
-  const listeners = new Set<(info: unknown) => void>()
+  const listeners = new Map<string, Set<(...args: unknown[]) => void>>()
   const value = {
     id,
     session: { id },
     ctx: {
-      on: (_name: string, listener: (info: unknown) => void) => {
-        listeners.add(listener)
-        return () => listeners.delete(listener)
+      on: (name: string, listener: (...args: unknown[]) => void) => {
+        const set = listeners.get(name) ?? new Set()
+        set.add(listener)
+        listeners.set(name, set)
+        return () => {
+          set.delete(listener)
+          if (set.size === 0) listeners.delete(name)
+        }
       },
     },
   }
   return {
     agent: value as unknown as Agent,
     end: (info: unknown): void => {
-      for (const listener of [...listeners]) listener(info)
+      for (const listener of [...(listeners.get('subagent/end') ?? [])]) listener(info)
+    },
+    emit: (name: string, ...args: unknown[]): void => {
+      for (const listener of [...(listeners.get(name) ?? [])]) listener(...args)
+    },
+    listenerCount: (): number => {
+      let count = 0
+      for (const set of listeners.values()) count += set.size
+      return count
     },
   }
 }
@@ -1219,4 +1248,529 @@ describe('durable review roles', () => {
       }
     },
   )
+
+  it('projects a matching committed CYBER_POLICY ending for a new local child without a result diagnostic', async () => {
+    const fixture = await roleFixture()
+    const identity = roleAgent('session-1')
+    const fake = roleRuntime({
+      startMessageId: 'message-activation',
+      onActivate: ({ childId, messageId }) => {
+        identity.emit('subagent/start', { id: childId, runId: 'run-1' })
+        identity.emit('agent/inbox/claimed', {
+          agent: { id: childId },
+          message: { id: messageId },
+          turn: 3,
+        })
+        identity.emit(
+          'session/event',
+          { id: childId },
+          {
+            type: 'turn/end',
+            data: {
+              turn: 3,
+              reason: { kind: 'error', error: { code: 'CYBER_POLICY', status: 403 } },
+            },
+          },
+        )
+      },
+    })
+    const runner = hostSubagentRunner(fake.runtime, identity.agent)
+    const pending = runner.run(roleRequest(fixture))
+    await until(() => fake.rounds.length === 1)
+    fake.rounds[0]?.result.resolve({
+      stopReason: 'error',
+      output: [{ type: 'text', text: 'partial answer that resembles a verdict' }],
+    })
+    const result = await pending
+    expect(result).toMatchObject({
+      childId: 'child-1',
+      completed: false,
+      text: 'partial answer that resembles a verdict',
+      error: 'Subagent failure (code: CYBER_POLICY; HTTP status: 403)',
+    })
+    expect(identity.listenerCount()).toBe(0)
+  })
+
+  it('prefers a matching structured refusal over a trusted result diagnostic and keeps code-only diagnostics', async () => {
+    const fixture = await roleFixture()
+    const identity = roleAgent('session-1')
+    const fake = roleRuntime({
+      startMessageId: 'message-activation',
+      onActivate: ({ childId, messageId }) => {
+        identity.emit('subagent/start', { id: childId, runId: 'run-1' })
+        identity.emit('agent/inbox/claimed', {
+          agent: { id: childId },
+          message: { id: messageId },
+          turn: 1,
+        })
+        identity.emit(
+          'session/event',
+          { id: childId },
+          {
+            type: 'turn/end',
+            data: { turn: 1, reason: { kind: 'error', error: { code: 'CYBER_POLICY' } } },
+          },
+        )
+      },
+    })
+    const runner = hostSubagentRunner(fake.runtime, identity.agent)
+    const pending = runner.run(roleRequest(fixture))
+    await until(() => fake.rounds.length === 1)
+    fake.rounds[0]?.result.resolve({
+      stopReason: 'error',
+      output: [],
+      diagnostic: 'Subagent failure (code: UNKNOWN)',
+    })
+    expect((await pending).error).toBe('Subagent failure (code: CYBER_POLICY)')
+    expect(identity.listenerCount()).toBe(0)
+  })
+
+  it('continues the same child with a matching committed refusal before sendMessage resolves', async () => {
+    const fixture = await roleFixture()
+    const identity = roleAgent('session-1')
+    let refused = true
+    const fake = roleRuntime({
+      sendMessageId: 'message-continued',
+      onSend: ({ childId, messageId }) => {
+        if (!refused) return
+        identity.emit(
+          'session/event',
+          { id: 'child-other' },
+          {
+            type: 'turn/end',
+            data: { turn: 9, reason: { kind: 'error', error: { code: 'CYBER_POLICY' } } },
+          },
+        )
+        identity.emit('subagent/start', { id: childId, runId: 'run-2' })
+        identity.emit('agent/inbox/claimed', {
+          agent: { id: childId },
+          message: { id: 'stale-follow-up' },
+          turn: 8,
+        })
+        identity.emit('agent/inbox/claimed', {
+          agent: { id: childId },
+          message: { id: messageId },
+          turn: 9,
+        })
+        identity.emit(
+          'session/event',
+          { id: childId },
+          {
+            type: 'turn/end',
+            data: {
+              turn: 9,
+              reason: { kind: 'error', error: { code: 'CYBER_POLICY', status: 429 } },
+            },
+          },
+        )
+      },
+    })
+    const runner = hostSubagentRunner(fake.runtime, identity.agent)
+    const first = runner.run(roleRequest(fixture))
+    await until(() => fake.rounds.length === 1)
+    fake.rounds[0]?.result.resolve({
+      stopReason: 'completed',
+      output: [{ type: 'text', text: 'v1' }],
+    })
+    await first
+    await runner.waitForTeardown?.()
+    const second = runner.run(roleRequest(fixture, { prompt: 'round two' }))
+    await until(() => fake.sent.length === 1)
+    identity.end({
+      id: 'child-1',
+      stopReason: 'error',
+      lastAssistantMessage: [{ type: 'text', text: 'partial' }],
+    })
+    expect(await second).toMatchObject({
+      childId: 'child-1',
+      completed: false,
+      error: 'Subagent failure (code: CYBER_POLICY; HTTP status: 429)',
+    })
+    expect(identity.listenerCount()).toBe(0)
+
+    refused = false
+    const third = runner.run(roleRequest(fixture, { prompt: 'round three' }))
+    await until(() => fake.sent.length === 2)
+    identity.end({
+      id: 'child-1',
+      stopReason: 'completed',
+      lastAssistantMessage: [{ type: 'text', text: 'v3' }],
+    })
+    expect(await third).toEqual({ childId: 'child-1', completed: true, text: 'v3' })
+    expect(identity.listenerCount()).toBe(0)
+  })
+
+  it('ignores unrelated children and mismatched messages and keeps a trusted result diagnostic fallback', async () => {
+    const fixture = await roleFixture()
+    const identity = roleAgent('session-1')
+    const fake = roleRuntime({
+      startMessageId: 'message-activation',
+      onActivate: ({ childId }) => {
+        identity.emit('subagent/start', { id: childId, runId: 'run-1' })
+        identity.emit('agent/inbox/claimed', {
+          agent: { id: childId },
+          message: { id: 'other-message' },
+          turn: 1,
+        })
+        identity.emit(
+          'session/event',
+          { id: childId },
+          {
+            type: 'turn/end',
+            data: { turn: 1, reason: { kind: 'error', error: { code: 'CYBER_POLICY' } } },
+          },
+        )
+      },
+    })
+    const runner = hostSubagentRunner(fake.runtime, identity.agent)
+    const pending = runner.run(roleRequest(fixture))
+    await until(() => fake.rounds.length === 1)
+    fake.rounds[0]?.result.resolve({
+      stopReason: 'error',
+      output: [],
+      diagnostic: 'Subagent failure (code: UNKNOWN)',
+    })
+    expect((await pending).error).toBe('Subagent failure (code: UNKNOWN)')
+    expect(identity.listenerCount()).toBe(0)
+  })
+
+  it('keeps a new local child refusal after 256 unrelated-session claims', async () => {
+    const fixture = await roleFixture()
+    const identity = roleAgent('session-1')
+    let emitted = false
+    const fake = roleRuntime({
+      startMessageId: 'message-activation',
+      onActivate: ({ childId, messageId }) => {
+        setTimeout(() => {
+          identity.emit('subagent/start', { id: childId, runId: 'run-1' })
+          identity.emit('agent/inbox/claimed', {
+            agent: { id: childId },
+            message: { id: messageId },
+            turn: 3,
+          })
+          for (let index = 0; index < 256; index += 1) {
+            identity.emit('agent/inbox/claimed', {
+              agent: { id: `other-${String(index)}` },
+              message: { id: `foreign-${String(index)}` },
+              turn: index,
+            })
+          }
+          identity.emit(
+            'session/event',
+            { id: childId },
+            {
+              type: 'turn/end',
+              data: {
+                turn: 3,
+                reason: { kind: 'error', error: { code: 'CYBER_POLICY', status: 403 } },
+              },
+            },
+          )
+          emitted = true
+        }, 0)
+      },
+    })
+    const runner = hostSubagentRunner(fake.runtime, identity.agent)
+    const pending = runner.run(roleRequest(fixture))
+    await until(() => fake.rounds.length === 1 && emitted)
+    fake.rounds[0]?.result.resolve({
+      stopReason: 'error',
+      output: [{ type: 'text', text: 'partial answer that resembles a verdict' }],
+    })
+    expect(await pending).toMatchObject({
+      childId: 'child-1',
+      completed: false,
+      error: 'Subagent failure (code: CYBER_POLICY; HTTP status: 403)',
+    })
+    expect(identity.listenerCount()).toBe(0)
+  })
+
+  it('keeps a continued child refusal after 256 unrelated-session claims', async () => {
+    const fixture = await roleFixture()
+    const identity = roleAgent('session-1')
+    let emitted = false
+    const fake = roleRuntime({
+      sendMessageId: 'message-continued',
+      onSend: ({ childId, messageId }) => {
+        setTimeout(() => {
+          identity.emit('subagent/start', { id: childId, runId: 'run-2' })
+          identity.emit('agent/inbox/claimed', {
+            agent: { id: childId },
+            message: { id: messageId },
+            turn: 7,
+          })
+          for (let index = 0; index < 256; index += 1) {
+            identity.emit('agent/inbox/claimed', {
+              agent: { id: `other-${String(index)}` },
+              message: { id: `foreign-${String(index)}` },
+              turn: index,
+            })
+          }
+          identity.emit(
+            'session/event',
+            { id: childId },
+            {
+              type: 'turn/end',
+              data: {
+                turn: 7,
+                reason: { kind: 'error', error: { code: 'CYBER_POLICY', status: 403 } },
+              },
+            },
+          )
+          identity.end({
+            id: childId,
+            runId: 'run-2',
+            stopReason: 'error',
+            lastAssistantMessage: [{ type: 'text', text: 'partial' }],
+          })
+          emitted = true
+        }, 0)
+      },
+    })
+    const runner = hostSubagentRunner(fake.runtime, identity.agent)
+    const first = runner.run(roleRequest(fixture))
+    await until(() => fake.rounds.length === 1)
+    fake.rounds[0]?.result.resolve({
+      stopReason: 'completed',
+      output: [{ type: 'text', text: 'v1' }],
+    })
+    await first
+    await runner.waitForTeardown?.()
+    const second = runner.run(roleRequest(fixture, { prompt: 'round two' }))
+    await until(() => fake.sent.length === 1 && emitted)
+    expect(await second).toMatchObject({
+      childId: 'child-1',
+      completed: false,
+      error: 'Subagent failure (code: CYBER_POLICY; HTTP status: 403)',
+    })
+    await expect(runner.waitForTeardown?.()).resolves.toBeUndefined()
+    expect(identity.listenerCount()).toBe(0)
+  })
+
+  it('settles a continued round whose matching subagent/end precedes admission', async () => {
+    const fixture = await roleFixture()
+    const identity = roleAgent('session-1')
+    const fake = roleRuntime({
+      sendMessageId: 'message-early-end',
+      onSend: ({ childId, messageId }) => {
+        identity.end({
+          id: childId,
+          runId: 'run-old',
+          stopReason: 'completed',
+          lastAssistantMessage: [{ type: 'text', text: 'stale older request' }],
+        })
+        identity.emit('subagent/start', { id: childId, runId: 'run-2' })
+        identity.emit('agent/inbox/claimed', {
+          agent: { id: childId },
+          message: { id: messageId },
+          turn: 5,
+        })
+        identity.emit(
+          'session/event',
+          { id: childId },
+          {
+            type: 'turn/end',
+            data: {
+              turn: 5,
+              reason: { kind: 'error', error: { code: 'CYBER_POLICY', status: 403 } },
+            },
+          },
+        )
+        identity.end({
+          id: childId,
+          runId: 'run-2',
+          stopReason: 'error',
+          lastAssistantMessage: [{ type: 'text', text: 'partial' }],
+        })
+      },
+    })
+    const runner = hostSubagentRunner(fake.runtime, identity.agent)
+    const first = runner.run(roleRequest(fixture))
+    await until(() => fake.rounds.length === 1)
+    fake.rounds[0]?.result.resolve({
+      stopReason: 'completed',
+      output: [{ type: 'text', text: 'v1' }],
+    })
+    await first
+    await runner.waitForTeardown?.()
+    const second = runner.run(roleRequest(fixture, { prompt: 'round two' }))
+    expect(await second).toEqual({
+      childId: 'child-1',
+      completed: false,
+      text: 'partial',
+      error: 'Subagent failure (code: CYBER_POLICY; HTTP status: 403)',
+    })
+    await expect(runner.waitForTeardown?.()).resolves.toBeUndefined()
+    expect(identity.listenerCount()).toBe(0)
+  })
+})
+
+describe('bounded assessment launch enforcement', () => {
+  it('enforces read-only, no-review-authority, no-delegation and effective output bounds at start', async () => {
+    const captured: Captured = { spec: {}, disposed: 0 }
+    const startedChildren: string[] = []
+    const runtime = {
+      getProvider: () => ({ name: 'spawn', capabilities: { agentOptions: true } }),
+      startActivation: async (spec: Record<string, unknown>) => {
+        captured.spec = spec
+        return {
+          childId: 'assess-child-9',
+          name: 'assessment',
+          result: Promise.resolve({
+            stopReason: 'completed',
+            output: [{ type: 'text', text: '{}' }],
+          }),
+          dispose: async () => {
+            captured.disposed += 1
+          },
+        }
+      },
+    } as unknown as SubagentRuntime
+    const runner = hostSubagentRunner(runtime, agent)
+    const result = await runner.run({
+      provider: 'spawn',
+      prompt: 'bounded assessment',
+      label: 'workflows session review review-1',
+      delivery: 'caller',
+      model: 'deepseek-flash',
+      agentOptions: { provider: 'spawn', model: 'deepseek-flash', maxTokens: 8192 },
+      readOnly: true,
+      reviewAuthority: false,
+      delegation: 'none',
+      bounds: { maxOutputTokens: 4096 },
+      onChildStarted: (childId: string) => {
+        startedChildren.push(childId)
+      },
+    } as never)
+    expect(result).toMatchObject({ childId: 'assess-child-9', completed: true, text: '{}' })
+    expect(captured.spec).toMatchObject({
+      provider: 'spawn',
+      delivery: 'caller',
+      readOnly: true,
+      reviewAuthority: false,
+      delegation: 'none',
+      maxDepth: 0,
+      toolFilter: { allow: [] },
+    })
+    expect(captured.spec.agentOptions).toMatchObject({
+      provider: 'spawn',
+      model: 'deepseek-flash',
+      maxTokens: 4096,
+    })
+    expect(startedChildren).toEqual(['assess-child-9'])
+    expect(captured.spec).not.toHaveProperty('reviewer')
+    expect(captured.spec).not.toHaveProperty('role')
+  })
+
+  it('caps the effective output token limit to the assessment bound even when no agentOptions limit is requested', async () => {
+    const captured: Captured = { spec: {}, disposed: 0 }
+    const runner = hostSubagentRunner(
+      fakeRuntime(
+        captured,
+        Promise.resolve({
+          stopReason: 'completed',
+          output: [{ type: 'text', text: '{}' }],
+        }),
+      ),
+      agent,
+    )
+    await runner.run({
+      provider: 'codex-subagent',
+      prompt: 'bounded assessment',
+      delivery: 'caller',
+      readOnly: true,
+      reviewAuthority: false,
+      delegation: 'none',
+      bounds: { maxOutputTokens: 2048 },
+    } as never)
+    expect(captured.spec.agentOptions).toMatchObject({ maxTokens: 2048 })
+  })
+
+  it('refuses prompt-only or incomplete assessment restrictions and provider capability gaps without starting', async () => {
+    const captured: Captured = { spec: {}, disposed: 0 }
+    const runner = hostSubagentRunner(
+      fakeRuntime(
+        captured,
+        Promise.resolve({
+          stopReason: 'completed',
+          output: [{ type: 'text', text: '{}' }],
+        }),
+      ),
+      agent,
+    )
+    const base = {
+      provider: 'codex-subagent',
+      prompt: 'You are read-only and must not delegate or claim review authority.',
+      delivery: 'caller',
+    }
+    for (const request of [
+      { ...base, readOnly: true, reviewAuthority: false, delegation: 'none' },
+      { ...base, bounds: { maxOutputTokens: 4096 }, delegation: 'none' },
+      {
+        ...base,
+        readOnly: true,
+        reviewAuthority: true,
+        delegation: 'none',
+        bounds: { maxOutputTokens: 4096 },
+      },
+      {
+        ...base,
+        readOnly: true,
+        reviewAuthority: false,
+        delegation: 'allowed',
+        bounds: { maxOutputTokens: 4096 },
+      },
+      {
+        ...base,
+        readOnly: true,
+        reviewAuthority: false,
+        delegation: 'none',
+        bounds: { maxOutputTokens: 0 },
+      },
+    ]) {
+      await expect(runner.run(request as never)).rejects.toThrow(
+        /bounded assessment launch refused/u,
+      )
+    }
+    expect(captured.spec).toEqual({})
+
+    let weakStarts = 0
+    const weakRuntime = {
+      getProvider: () => ({ name: 'spawn', capabilities: { agentOptions: false } }),
+      startActivation: async () => {
+        weakStarts += 1
+        throw new Error('must not start')
+      },
+    } as unknown as SubagentRuntime
+    await expect(
+      hostSubagentRunner(weakRuntime, agent).run({
+        ...base,
+        provider: 'spawn',
+        readOnly: true,
+        reviewAuthority: false,
+        delegation: 'none',
+        bounds: { maxOutputTokens: 4096 },
+      } as never),
+    ).rejects.toThrow(/bounded assessment launch refused/u)
+    expect(weakStarts).toBe(0)
+
+    let opaqueStarts = 0
+    const opaqueRuntime = {
+      startActivation: async () => {
+        opaqueStarts += 1
+        throw new Error('must not start')
+      },
+    } as unknown as SubagentRuntime
+    await expect(
+      hostSubagentRunner(opaqueRuntime, agent).run({
+        ...base,
+        provider: 'spawn',
+        readOnly: true,
+        reviewAuthority: false,
+        delegation: 'none',
+        bounds: { maxOutputTokens: 4096 },
+      } as never),
+    ).rejects.toThrow(/bounded assessment launch refused/u)
+    expect(opaqueStarts).toBe(0)
+  })
 })

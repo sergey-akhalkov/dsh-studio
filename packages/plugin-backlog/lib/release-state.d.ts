@@ -27,6 +27,7 @@ export interface ReleaseWorkflowRun {
     readonly name?: string;
     readonly status?: string;
     readonly conclusion?: string | null;
+    readonly createdAt?: string;
 }
 export interface ReleaseEscalation {
     readonly marker: string;
@@ -66,6 +67,15 @@ export interface ReleaseState {
 }
 /** Bounded, sanitized snapshot of one run, written under the reports directory. */
 export type ReleaseReport = Readonly<Record<string, unknown>>;
+/** The longest run id whose derived state, lock, and report names stay bounded. */
+export declare const RELEASE_RUN_ID_MAX_LENGTH = 128;
+/**
+ * Validate a trimmed run id and the report name derived from it for one action.
+ * Returns the reason it is unusable, or undefined when both are valid.
+ */
+export declare function releaseRunIdProblem(runId: string, action: 'prepare' | 'publish' | 'status'): string | undefined;
+/** Remove authentication material from diagnostic strings before persisting them. */
+export declare function redactReleaseSecrets(text: string): string;
 export declare function releaseStateFile(root: string): string;
 export declare function releaseReportsDirectory(root: string): string;
 export declare function releaseReportFile(root: string, runId: string): string;

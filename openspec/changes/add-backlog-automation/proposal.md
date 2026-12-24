@@ -64,7 +64,8 @@ Fixes #55
   review and archive checks, then add a separate archive commit to the same pull request. Merge
   automatically when the archive commit passes the required checks, without a second owner approval for
   that commit. After confirming the merge, replace the apply request and readiness labels with
-  `openspec-apply-done` on every covered issue. Issue closure remains part of release closeout.
+  the configured completion label (`openspec-apply-done` by default) on every covered issue. Issue closure
+  remains part of release closeout.
 - Bind the single approval to the reviewed implementation and its subsequent archive-only commit.
   Recheck that approval before publishing the archive and before merging. A revoked approval or a changed
   implementation blocks further action. Restore the active change on a late remark and obtain fresh
@@ -87,7 +88,10 @@ Fixes #55
   read-only in the working tree and publish their findings through the issue publisher.
 - Modify `session-retro` to use the configured cadence, the checkout's repository, and the bundled checked
   publisher. Preserve the main checkout's existing progress and resume completed or pending windows when
-  migrating from the disabled weekly task.
+  migrating from the disabled weekly task. Exclude open issues awaiting backlog release closeout from
+  automatic quiet close, recognizing pending release from the configured completion label or a confirmed
+  implementation merge whose label update was interrupted, and ending the exclusion once release closeout
+  completes so a released issue reopened by a recurrence returns to quiet-window accounting.
 - Reuse the existing `plugin-worktrees` cleanup schedule and safe removal policy unchanged. Keep
   `add-autobatch` retired as history without syncing its deltas. Its implementation, archive, and release
   responsibilities belong to this capability.
@@ -104,7 +108,7 @@ Fixes #55
 ### Modified Capabilities
 
 - `session-retro`: configured scheduling cadence, checkout-derived publication target, bundled publisher,
-  and preserved main-checkout progress.
+  preserved main-checkout progress, and quiet-close exclusion for issues awaiting backlog release closeout.
 - `workflows`: host-authenticated automation approval receipts for proposal and direct implementation
   entry, read-only receipt verification, current section review evidence, and archive-gate receipt-digest
   comparison.

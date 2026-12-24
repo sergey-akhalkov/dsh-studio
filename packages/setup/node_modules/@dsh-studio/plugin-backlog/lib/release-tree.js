@@ -1,7 +1,11 @@
-import { existsSync } from 'node:fs';
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { commandInvocation, RELEASE_TIMEOUT_MS, withTimeout, } from './command.js';
 import { releaseNotesPath } from './release-notes.js';
+import { transformLockfileText, transformManifestText } from './release-version.js';
 /**
  * The prepared release tree: one checkout at the planned head, one shared
  * version across every package, the tracked release notes, and nothing else.
@@ -13,15 +17,20 @@ import { releaseNotesPath } from './release-notes.js';
  */
 const VERSION = /^\d+\.\d+\.\d+$/u;
 const SHA = /^[0-9a-f]{40}$/u;
-/** The files a version release may change: manifests, generated bundles, and the notes. */
-const APPROVED_OUTPUTS = [
-    /^package\.json$/u,
-    /^pnpm-lock\.yaml$/u,
-    /^packages\/[^/]+\/package\.json$/u,
-    /^packages\/[^/]+\/cordis\.patch\.yml$/u,
-    /^packages\/[^/]+\/lib\/.+$/u,
-    /^packages\/setup\/node_modules\/.+$/u,
-];
+/** Cleanup Git reads and restores stay bounded without inheriting a cancelled signal. */
+export const RELEASE_CLEANUP_TIMEOUT_MS = 30_000;
+const VENDOR_PREFIX = 'packages/setup/node_modules/';
+const HINDSIGHT_PACKAGE = '@vectorize-io/hindsight-coding-agents';
+const MANIFEST_PATH = /^(?:package\.json|packages\/[^/]+\/package\.json|packages\/setup\/node_modules\/@dsh-studio\/plugin-[^/]+\/package\.json)$/u;
+/** Hash one prepared content version; cleanup restores only content still matching its hash. */
+export function releaseContentDigest(content) {
+    const hash = createHash('sha256');
+    if (typeof content === 'string')
+        hash.update(content, 'utf8');
+    else
+        hash.update(content);
+    return hash.digest('hex');
+}
 function firstLine(text) {
     return text.trim().split('\n')[0]?.trim() ?? '';
 }
@@ -41,14 +50,310 @@ export function parseStatus(text) {
     }
     return entries;
 }
-/** Whether one changed path belongs to the approved release output set. */
-export function approvedReleaseOutputs(version) {
-    const notes = releaseNotesPath(version);
-    return (path) => path === notes || APPROVED_OUTPUTS.some((pattern) => pattern.test(path));
+function manifestOf(directory) {
+    try {
+        const parsed = JSON.parse(readFileSync(join(directory, 'package.json'), 'utf8'));
+        return isRecord(parsed) ? parsed : undefined;
+    }
+    catch {
+        return undefined;
+    }
 }
-/** Every path the prepared tree may not contain, with the change it would carry. */
-export function releaseOutputProblems(entries, version) {
-    const approved = approvedReleaseOutputs(version);
+function stringField(record, key) {
+    const value = record?.[key];
+    return typeof value === 'string' ? value : '';
+}
+function stringList(value) {
+    return Array.isArray(value)
+        ? value.filter((entry) => typeof entry === 'string')
+        : [];
+}
+function globToRegExp(pattern) {
+    const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*');
+    return new RegExp(`^${escaped}$`);
+}
+function walkFiles(directory, prefix = '') {
+    const found = [];
+    let entries;
+    try {
+        entries = readdirSync(directory, { withFileTypes: true });
+    }
+    catch {
+        return found;
+    }
+    for (const entry of entries) {
+        const relative = prefix === '' ? entry.name : `${prefix}/${entry.name}`;
+        if (entry.isDirectory())
+            found.push(...walkFiles(join(directory, entry.name), relative));
+        else if (entry.isFile())
+            found.push(relative);
+    }
+    return found;
+}
+/** Files of one installed dependency package, without descending into nested node_modules. */
+function packageFiles(directory, prefix = '') {
+    const found = [];
+    let entries;
+    try {
+        entries = readdirSync(directory, { withFileTypes: true });
+    }
+    catch {
+        return found;
+    }
+    for (const entry of entries) {
+        if (entry.name === 'node_modules')
+            continue;
+        const relative = prefix === '' ? entry.name : `${prefix}/${entry.name}`;
+        if (entry.isDirectory())
+            found.push(...packageFiles(join(directory, entry.name), relative));
+        else if (entry.isFile())
+            found.push(relative);
+    }
+    return found;
+}
+function registryInstalled(name) {
+    return (name.startsWith('@openai/') ||
+        name.startsWith('@modelcontextprotocol/') ||
+        name === HINDSIGHT_PACKAGE);
+}
+/** Plugin packages as the generator selects them, from the current working tree. */
+function workingRuntimePlugins(root) {
+    const packagesRoot = join(root, 'packages');
+    let entries = [];
+    try {
+        entries = readdirSync(packagesRoot, { withFileTypes: true });
+    }
+    catch {
+        entries = [];
+    }
+    const plugins = [];
+    for (const entry of entries
+        .filter((candidate) => candidate.isDirectory() && candidate.name !== 'setup')
+        .sort((left, right) => left.name.localeCompare(right.name))) {
+        const dir = join(packagesRoot, entry.name);
+        const manifest = manifestOf(dir);
+        if (manifest === undefined)
+            continue;
+        const dsh = manifest.dsh;
+        if (!isRecord(dsh) || dsh.bundle === undefined)
+            continue;
+        plugins.push({ dir, manifest });
+    }
+    return plugins;
+}
+/**
+ * Derive the vendored runtime dependency outputs from the same installed
+ * packages, plugin selection, and dependency traversal that
+ * `scripts/lib/generate.ts` composes. The setup manifest never adds dependencies:
+ * the generator hoists them from plugin packages only, so a foreign dependency
+ * in `packages/setup/package.json` cannot expand the owned file set.
+ */
+function runtimeDependencyOutputs(root, plugins = workingRuntimePlugins(root)) {
+    const resolved = new Map();
+    const store = join(root, 'node_modules', '.pnpm');
+    const storeCandidates = (name) => {
+        try {
+            if (!statSync(store).isDirectory())
+                return [];
+            const prefix = `${name.replace('/', '+')}@`;
+            return readdirSync(store)
+                .filter((entry) => entry.startsWith(prefix))
+                .map((entry) => join(store, entry, 'node_modules', name));
+        }
+        catch {
+            return [];
+        }
+    };
+    const add = (name, candidates) => {
+        if (resolved.has(name) || registryInstalled(name))
+            return;
+        let directory;
+        for (const candidate of [...candidates, ...storeCandidates(name)]) {
+            try {
+                if (statSync(candidate).isDirectory()) {
+                    directory = realpathSync(candidate);
+                    break;
+                }
+            }
+            catch {
+                // A missing candidate falls through to the next install location.
+            }
+        }
+        if (directory === undefined)
+            return;
+        resolved.set(name, directory);
+        const manifest = manifestOf(directory);
+        if (!isRecord(manifest?.dependencies))
+            return;
+        for (const child of Object.keys(manifest.dependencies)) {
+            if (registryInstalled(child))
+                continue;
+            add(child, [
+                join(dirname(directory), child),
+                join(directory, 'node_modules', child),
+                join(root, 'node_modules', child),
+            ]);
+        }
+    };
+    for (const pkg of plugins) {
+        if (!isRecord(pkg.manifest.dependencies))
+            continue;
+        for (const name of Object.keys(pkg.manifest.dependencies)) {
+            add(name, [join(pkg.dir, 'node_modules', name), join(root, 'node_modules', name)]);
+        }
+    }
+    const paths = new Set();
+    const digests = new Map();
+    for (const [name, directory] of [...resolved].sort(([left], [right]) => left.localeCompare(right))) {
+        for (const relative of packageFiles(directory)) {
+            const path = `${VENDOR_PREFIX}${name}/${relative}`;
+            try {
+                const digest = releaseContentDigest(readFileSync(join(directory, ...relative.split('/'))));
+                paths.add(path);
+                digests.set(path, digest);
+            }
+            catch {
+                // An unreadable dependency file is not approved for generation.
+            }
+        }
+    }
+    return { paths, digests };
+}
+function manifestLibEntries(manifest) {
+    const entries = new Set();
+    for (const key of ['main', 'types']) {
+        const value = stringField(manifest, key).replaceAll('\\', '/').replace(/^\.\//u, '');
+        if (value !== '')
+            entries.add(value);
+    }
+    for (const pattern of stringList(manifest?.files)) {
+        if (pattern.startsWith('lib/') && !pattern.includes('*')) {
+            entries.add(pattern.replace(/^\.\//u, ''));
+        }
+    }
+    return [...entries];
+}
+/** The actual TypeScript build outputs of one plugin package, from its sources or manifest. */
+function packageLibOutputs(packageDir, packageRelative, manifest) {
+    const outputs = new Set();
+    const sourceRoot = join(packageDir, 'src', 'host');
+    if (existsSync(sourceRoot) && statSync(sourceRoot).isDirectory()) {
+        for (const relative of walkFiles(sourceRoot)) {
+            // tsconfig compiles src/host/**/*.ts; declaration sources emit no JavaScript or declarations.
+            if (!relative.endsWith('.ts') || relative.endsWith('.d.ts'))
+                continue;
+            const base = relative.slice(0, -'.ts'.length);
+            outputs.add(`${packageRelative}/lib/${base}.js`);
+            outputs.add(`${packageRelative}/lib/${base}.d.ts`);
+        }
+    }
+    else {
+        for (const entry of manifestLibEntries(manifest)) {
+            outputs.add(`${packageRelative}/${entry}`);
+        }
+    }
+    const dsh = isRecord(manifest?.dsh) ? manifest.dsh : undefined;
+    if (dsh !== undefined && isRecord(dsh.client)) {
+        outputs.add(`${packageRelative}/lib/client.js`);
+    }
+    return outputs;
+}
+function approvedReleasePaths(root, version) {
+    const allowed = new Set([releaseNotesPath(version), 'package.json', 'pnpm-lock.yaml']);
+    const packagesRoot = join(root, 'packages');
+    let packageEntries = [];
+    try {
+        packageEntries = readdirSync(packagesRoot, { withFileTypes: true })
+            .filter((entry) => entry.isDirectory())
+            .map((entry) => ({ name: entry.name, dir: join(packagesRoot, entry.name) }));
+    }
+    catch {
+        packageEntries = [];
+    }
+    for (const pkg of packageEntries) {
+        allowed.add(`packages/${pkg.name}/package.json`);
+        allowed.add(`packages/${pkg.name}/cordis.patch.yml`);
+        if (!pkg.name.startsWith('plugin-') || pkg.name === 'plugin-codex-subagent')
+            continue;
+        const packageRelative = `packages/${pkg.name}`;
+        for (const output of packageLibOutputs(pkg.dir, packageRelative, manifestOf(pkg.dir))) {
+            allowed.add(output);
+        }
+    }
+    for (const pkg of packageEntries) {
+        if (!pkg.name.startsWith('plugin-'))
+            continue;
+        const manifest = manifestOf(pkg.dir);
+        const packageName = stringField(manifest, 'name');
+        if (packageName === '')
+            continue;
+        const vendorRoot = `${VENDOR_PREFIX}${packageName}`;
+        allowed.add(`${vendorRoot}/package.json`);
+        allowed.add(`${vendorRoot}/cordis.patch.yml`);
+        const packageRelative = `packages/${pkg.name}`;
+        const libEntries = new Map();
+        for (const output of packageLibOutputs(pkg.dir, packageRelative, manifest)) {
+            const relative = output.slice(packageRelative.length + 1);
+            if (relative.startsWith('lib/'))
+                libEntries.set(relative, output);
+        }
+        for (const pattern of stringList(manifest?.files)) {
+            if (pattern.includes('node_modules'))
+                continue;
+            if (pattern === 'package.json' || pattern === 'cordis.patch.yml')
+                continue;
+            if (pattern.startsWith('lib/')) {
+                if (!pattern.includes('*')) {
+                    if (libEntries.has(pattern))
+                        allowed.add(`${vendorRoot}/${pattern}`);
+                    continue;
+                }
+                const slash = pattern.lastIndexOf('/');
+                const directory = pattern.slice(0, slash);
+                const matcher = globToRegExp(pattern.slice(slash + 1));
+                for (const relative of libEntries.keys()) {
+                    const relSlash = relative.lastIndexOf('/');
+                    if (relative.slice(0, relSlash) === directory &&
+                        matcher.test(relative.slice(relSlash + 1))) {
+                        allowed.add(`${vendorRoot}/${relative}`);
+                    }
+                }
+                continue;
+            }
+            if (!pattern.includes('*')) {
+                allowed.add(`${vendorRoot}/${pattern.replace(/^\.\//u, '')}`);
+                continue;
+            }
+            const slash = pattern.lastIndexOf('/');
+            const directory = slash === -1 ? '.' : pattern.slice(0, slash);
+            const matcher = globToRegExp(pattern.slice(slash + 1));
+            let names = [];
+            try {
+                names = readdirSync(join(pkg.dir, directory));
+            }
+            catch {
+                names = [];
+            }
+            for (const name of names) {
+                if (!matcher.test(name))
+                    continue;
+                const relative = directory === '.' ? name : `${directory}/${name}`;
+                allowed.add(`${vendorRoot}/${relative}`);
+            }
+        }
+    }
+    return allowed;
+}
+/** Whether one changed path belongs to the approved release output set. */
+function approvedOutputsFor(allowed, runtime) {
+    return (path) => allowed.has(path) ||
+        /^packages\/[^/]+\/(?:package\.json|cordis\.patch\.yml)$/u.test(path) ||
+        runtime.paths.has(path);
+}
+export function approvedReleaseOutputs(version, root = process.cwd()) {
+    return approvedOutputsFor(approvedReleasePaths(root, version), runtimeDependencyOutputs(root));
+}
+function outputProblems(entries, approved) {
     const problems = [];
     for (const entry of entries) {
         const change = entry.status.trim();
@@ -61,6 +366,10 @@ export function releaseOutputProblems(entries, version) {
         }
     }
     return problems;
+}
+/** Every path the prepared tree may not contain, with the change it would carry. */
+export function releaseOutputProblems(entries, version, root = process.cwd()) {
+    return outputProblems(entries, approvedReleaseOutputs(version, root));
 }
 /** Every package manifest of the checkout, with the version it carries. */
 async function packageVersions(root) {
@@ -88,7 +397,209 @@ async function packageVersions(root) {
     }
     return versions;
 }
-function failed(input, notesPath, reason, unexpected = []) {
+function isRecord(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+/** Every tracked manifest at H, read before preparation can mutate the tree. */
+async function plannedManifests(input, options) {
+    const listed = await input.git.run('git', ['ls-tree', '-r', '-z', '--name-only', input.head, '--', 'package.json', 'packages'], options);
+    if (listed.exitCode !== 0) {
+        return {
+            ok: false,
+            problem: `the tracked manifests at ${input.head} could not be listed: ${firstLine(listed.stderr)}`,
+        };
+    }
+    const paths = listed.stdout
+        .split('\0')
+        .filter((path) => /^(?:package\.json|packages\/[^/]+\/package\.json)$/u.test(path));
+    const entries = [];
+    for (const path of paths) {
+        const shown = await input.git.run('git', ['show', `${input.head}:${path}`], options);
+        if (shown.exitCode !== 0) {
+            return {
+                ok: false,
+                problem: `the manifest ${path} at ${input.head} could not be read: ${firstLine(shown.stderr)}`,
+            };
+        }
+        let parsed;
+        try {
+            parsed = JSON.parse(shown.stdout);
+        }
+        catch {
+            return { ok: false, problem: `the manifest ${path} at ${input.head} is not valid JSON` };
+        }
+        if (!isRecord(parsed)) {
+            return { ok: false, problem: `the manifest ${path} at ${input.head} is not an object` };
+        }
+        if (path !== 'package.json' && (typeof parsed.name !== 'string' || parsed.name.length === 0)) {
+            return { ok: false, problem: `the manifest ${path} at ${input.head} has no package name` };
+        }
+        entries.push({ path, manifest: parsed });
+    }
+    return { ok: true, entries };
+}
+/** The confirmed workspace package names from H. */
+function plannedWorkspacePackageNames(manifests) {
+    const names = new Set();
+    for (const { path, manifest } of manifests) {
+        const match = /^packages\/([^/]+)\/package\.json$/u.exec(path);
+        if (match?.[1] === undefined || match[1] === 'setup')
+            continue;
+        if (typeof manifest.name === 'string')
+            names.add(manifest.name);
+    }
+    return names;
+}
+/** Plugin manifests of the planned head H, selected as the generator selects packages. */
+function plannedRuntimePlugins(root, manifests) {
+    const packagesRoot = join(root, 'packages');
+    const plugins = [];
+    for (const { path, manifest } of manifests) {
+        const match = /^packages\/([^/]+)\/package\.json$/u.exec(path);
+        if (match?.[1] === undefined || match[1] === 'setup')
+            continue;
+        const dsh = manifest.dsh;
+        if (!isRecord(dsh) || dsh.bundle === undefined)
+            continue;
+        plugins.push({ dir: join(packagesRoot, match[1]), manifest });
+    }
+    return plugins.sort((left, right) => left.dir.localeCompare(right.dir));
+}
+async function expectedManifestText(input, path, workspaceNames, options, version) {
+    const base = await input.git.run('git', ['show', `${input.head}:${path}`], options);
+    if (base.exitCode !== 0) {
+        return {
+            ok: false,
+            problem: `the manifest ${path} at ${input.head} could not be read: ${firstLine(base.stderr)}`,
+        };
+    }
+    let parsed;
+    try {
+        parsed = JSON.parse(base.stdout);
+    }
+    catch {
+        return { ok: false, problem: `the manifest ${path} at ${input.head} is not valid JSON` };
+    }
+    if (!isRecord(parsed)) {
+        return { ok: false, problem: `the manifest ${path} at ${input.head} is not an object` };
+    }
+    return { ok: true, text: transformManifestText(base.stdout, version, workspaceNames) };
+}
+async function expectedLockfileText(input, workspaceNames, options, version) {
+    const base = await input.git.run('git', ['show', `${input.head}:pnpm-lock.yaml`], options);
+    if (base.exitCode !== 0) {
+        return {
+            ok: false,
+            problem: `the lockfile pnpm-lock.yaml at ${input.head} could not be read: ${firstLine(base.stderr)}`,
+        };
+    }
+    try {
+        return { ok: true, text: transformLockfileText(base.stdout, version, workspaceNames) };
+    }
+    catch (error) {
+        return {
+            ok: false,
+            problem: `the lockfile pnpm-lock.yaml at ${input.head} could not be transformed: ${error instanceof Error ? error.message : String(error)}`,
+        };
+    }
+}
+/** Check every changed handwritten manifest differs from H only by version and exact workspace refs. */
+async function manifestChangeProblem(input, entries, workspaceNames, options, version) {
+    const changed = entries.map((entry) => entry.path).filter((path) => MANIFEST_PATH.test(path));
+    if (changed.length === 0)
+        return undefined;
+    for (const path of changed) {
+        const expected = await expectedManifestText(input, path, workspaceNames, options, version);
+        if (!expected.ok)
+            return expected.problem;
+        const current = await readFile(join(input.root, path), 'utf8');
+        if (current !== expected.text) {
+            return `the manifest ${path} carries changes beyond its version and workspace dependency references`;
+        }
+    }
+    return undefined;
+}
+/**
+ * Capture content this preparation can prove as its own from H and the selected
+ * version: notes must match what the Host wrote, and manifests and the lockfile
+ * must match their exact version transforms of H. Generated outputs without an
+ * independent expectation from H are never claimed from post-prepare bytes.
+ */
+async function captureOwnedContent(input) {
+    const { approved, runtime, workspaceNames } = input;
+    const owned = {};
+    for (const entry of input.entries) {
+        if (entry.status.includes('D') || entry.status.includes('R'))
+            continue;
+        const path = entry.path;
+        if (path !== input.notesPath && !approved(path))
+            continue;
+        let content;
+        try {
+            content = await readFile(join(input.root, ...path.split('/')));
+        }
+        catch {
+            continue;
+        }
+        if (path === input.notesPath) {
+            if (input.notesText !== undefined && content.toString('utf8') === input.notesText) {
+                owned[path] = releaseContentDigest(content);
+            }
+            continue;
+        }
+        if (MANIFEST_PATH.test(path)) {
+            const expected = await expectedManifestText(input, path, workspaceNames, input.options, input.version);
+            if (expected.ok && content.toString('utf8') === expected.text) {
+                owned[path] = releaseContentDigest(content);
+            }
+            continue;
+        }
+        if (path === 'pnpm-lock.yaml') {
+            const expected = await expectedLockfileText(input, workspaceNames, input.options, input.version);
+            if (expected.ok && content.toString('utf8') === expected.text) {
+                owned[path] = releaseContentDigest(content);
+            }
+            continue;
+        }
+        if (runtime.digests.has(path)) {
+            const expected = runtime.digests.get(path);
+            if (expected !== undefined && releaseContentDigest(content) === expected) {
+                owned[path] = releaseContentDigest(content);
+            }
+        }
+        // Generated patches and build outputs have no independent version expectation from H.
+    }
+    return owned;
+}
+/** Compute the exact tree of the prepared worktree against `head` without touching the real index. */
+export async function preparedTreeSha(input) {
+    const indexFile = join(tmpdir(), `dsh-release-index-${randomUUID()}`);
+    const env = { ...process.env, GIT_INDEX_FILE: indexFile };
+    const options = {
+        cwd: input.root,
+        env,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    };
+    try {
+        const readTree = await input.git.run('git', ['read-tree', input.head], options);
+        if (readTree.exitCode !== 0)
+            return undefined;
+        if (input.paths.length > 0) {
+            const added = await input.git.run('git', ['add', '--', ...input.paths], options);
+            if (added.exitCode !== 0)
+                return undefined;
+        }
+        const written = await input.git.run('git', ['write-tree'], options);
+        if (written.exitCode !== 0)
+            return undefined;
+        const tree = written.stdout.trim();
+        return SHA.test(tree) ? tree : undefined;
+    }
+    finally {
+        await rm(indexFile, { force: true }).catch(() => undefined);
+    }
+}
+function failed(input, notesPath, reason, unexpected = [], owned = {}) {
     return {
         ok: false,
         reason,
@@ -97,6 +608,7 @@ function failed(input, notesPath, reason, unexpected = []) {
         notesPath,
         notesFile: notesPath === '' ? '' : join(input.root, notesPath),
         unexpected,
+        owned,
     };
 }
 /**
@@ -107,10 +619,12 @@ function failed(input, notesPath, reason, unexpected = []) {
  */
 export async function prepareReleaseTree(input) {
     const version = input.version.trim();
+    const runner = withTimeout(input.runner, RELEASE_TIMEOUT_MS);
     const options = {
         cwd: input.root,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
     };
+    const cleanupOptions = { cwd: input.root, timeoutMs: RELEASE_CLEANUP_TIMEOUT_MS };
     if (!VERSION.test(version)) {
         return failed(input, '', `"${version}" is not a stable X.Y.Z version`);
     }
@@ -120,6 +634,9 @@ export async function prepareReleaseTree(input) {
     }
     if (!SHA.test(input.head)) {
         return failed(input, notesPath, `"${input.head}" is not a commit`);
+    }
+    if (input.baselineTag !== undefined && !/^v\d+\.\d+\.\d+$/u.test(input.baselineTag)) {
+        return failed(input, notesPath, `"${input.baselineTag}" is not a stable release tag`);
     }
     const head = await input.git.run('git', ['rev-parse', 'HEAD'], options);
     if (head.exitCode !== 0) {
@@ -135,39 +652,155 @@ export async function prepareReleaseTree(input) {
     if (clean.stdout.trim() !== '') {
         return failed(input, notesPath, 'the automation checkout has uncommitted changes; release preparation needs a clean checkout');
     }
-    const prepared = await input.runner.run(process.execPath, [join(input.root, 'scripts', 'release-prepare.ts'), '--version', version], options);
-    if (prepared.exitCode !== 0) {
-        return failed(input, notesPath, `release:prepare failed: ${firstLine(prepared.stderr)}`);
+    const manifests = await plannedManifests(input, options);
+    if (!manifests.ok)
+        return failed(input, notesPath, manifests.problem);
+    const workspaceNames = plannedWorkspacePackageNames(manifests.entries);
+    if (!existsSync(join(input.root, 'node_modules'))) {
+        const install = commandInvocation('pnpm', ['install', '--frozen-lockfile']);
+        const installed = await runner.run(install.command, install.args, options);
+        if (installed.exitCode !== 0) {
+            return failed(input, notesPath, `the fresh checkout dependencies could not be installed: ${firstLine(installed.stderr)}`);
+        }
     }
-    const notesFile = join(input.root, notesPath);
+    const plannedPlugins = plannedRuntimePlugins(input.root, manifests.entries);
+    const runtime = runtimeDependencyOutputs(input.root, plannedPlugins);
+    const approved = approvedOutputsFor(approvedReleasePaths(input.root, version), runtime);
+    const ownedAfterFailure = async (notesText) => {
+        const status = await input.git
+            .run('git', ['status', '--porcelain', '-z'], cleanupOptions)
+            .catch(() => undefined);
+        if (status === undefined || status.exitCode !== 0)
+            return {};
+        return captureOwnedContent({
+            root: input.root,
+            git: input.git,
+            head: input.head,
+            workspaceNames,
+            version,
+            notesPath,
+            notesText,
+            entries: parseStatus(status.stdout),
+            options: cleanupOptions,
+            approved,
+            runtime,
+        });
+    };
+    let prepared;
     try {
-        await mkdir(dirname(notesFile), { recursive: true });
-        await writeFile(notesFile, input.notes.endsWith('\n') ? input.notes : `${input.notes}\n`, 'utf8');
+        prepared = await runner.run(process.execPath, [
+            join(input.root, 'scripts', 'release-prepare.ts'),
+            '--version',
+            version,
+            ...(input.baselineTag === undefined ? [] : ['--from', input.baselineTag]),
+        ], options);
     }
     catch (error) {
-        return failed(input, notesPath, `the release notes could not be written: ${error instanceof Error ? error.message : String(error)}`);
+        return failed(input, notesPath, `release:prepare failed: ${error instanceof Error ? error.message : String(error)}`, [], await ownedAfterFailure(undefined));
+    }
+    if (prepared.exitCode !== 0) {
+        return failed(input, notesPath, `release:prepare failed: ${firstLine(prepared.stderr)}`, [], await ownedAfterFailure(undefined));
+    }
+    const notesFile = join(input.root, notesPath);
+    const notesText = input.notes.endsWith('\n') ? input.notes : `${input.notes}\n`;
+    try {
+        await mkdir(dirname(notesFile), { recursive: true });
+        await writeFile(notesFile, notesText, { encoding: 'utf8', flag: 'wx' });
+    }
+    catch (error) {
+        const code = error.code;
+        if (code === 'EEXIST') {
+            return failed(input, notesPath, `the release notes file ${notesPath} already exists; refusing to overwrite existing content`, [], await ownedAfterFailure(undefined));
+        }
+        return failed(input, notesPath, `the release notes could not be written: ${error instanceof Error ? error.message : String(error)}`, [], await ownedAfterFailure(undefined));
+    }
+    const status = await input.git.run('git', ['status', '--porcelain', '-z'], options);
+    if (status.exitCode !== 0) {
+        return failed(input, notesPath, `the prepared tree could not be inspected: ${firstLine(status.stderr)}`, [], await ownedAfterFailure(notesText));
+    }
+    const entries = parseStatus(status.stdout);
+    const owned = await captureOwnedContent({
+        root: input.root,
+        git: input.git,
+        head: input.head,
+        workspaceNames,
+        version,
+        notesPath,
+        notesText,
+        entries,
+        options: cleanupOptions,
+        approved,
+        runtime,
+    });
+    if (!entries.some((entry) => entry.path === notesPath)) {
+        return failed(input, notesPath, 'the prepared tree does not carry its release notes file', [], owned);
+    }
+    if (owned[notesPath] === undefined) {
+        return failed(input, notesPath, `the release notes file ${notesPath} does not match the canonical Host content`, [], owned);
+    }
+    for (const entry of entries) {
+        if (entry.status.includes('D') || entry.status.includes('R'))
+            continue;
+        if (runtime.paths.has(entry.path) && owned[entry.path] === undefined) {
+            return failed(input, notesPath, `the generated dependency output ${entry.path} does not match the installed dependency content`, [], owned);
+        }
     }
     const mismatched = (await packageVersions(input.root)).filter((entry) => entry.version !== version);
     if (mismatched.length > 0) {
         return failed(input, notesPath, `the release version is not consistent: ${mismatched
             .map((entry) => `${entry.path} is ${entry.version ?? 'unreadable'}`)
-            .join(', ')}`);
+            .join(', ')}`, [], owned);
     }
-    const status = await input.git.run('git', ['status', '--porcelain', '-z'], options);
-    if (status.exitCode !== 0) {
-        return failed(input, notesPath, `the prepared tree could not be inspected: ${firstLine(status.stderr)}`);
-    }
-    const entries = parseStatus(status.stdout);
-    const problems = releaseOutputProblems(entries, version);
+    const problems = outputProblems(entries, approved);
     if (problems.length > 0) {
-        const approved = approvedReleaseOutputs(version);
-        return failed(input, notesPath, `the prepared tree carries unexpected changes: ${problems.join('; ')}`, entries.filter((entry) => !approved(entry.path)).map((entry) => entry.path));
+        return failed(input, notesPath, `the prepared tree carries unexpected changes: ${problems.join('; ')}`, entries.filter((entry) => !approved(entry.path)).map((entry) => entry.path), owned);
     }
     if (!entries.some((entry) => entry.path === 'package.json')) {
-        return failed(input, notesPath, 'release:prepare changed no package version');
+        return failed(input, notesPath, 'release:prepare changed no package version', [], owned);
     }
-    if (!entries.some((entry) => entry.path === notesPath)) {
-        return failed(input, notesPath, 'the prepared tree does not carry its release notes file');
+    const manifestProblem = await manifestChangeProblem(input, entries, workspaceNames, options, version);
+    if (manifestProblem !== undefined) {
+        return failed(input, notesPath, manifestProblem, [], owned);
+    }
+    const unproven = entries.filter((entry) => !entry.status.includes('D') &&
+        !entry.status.includes('R') &&
+        (entry.path === notesPath || approved(entry.path)) &&
+        owned[entry.path] === undefined);
+    if (unproven.length > 0) {
+        return failed(input, notesPath, `the prepared tree carries content not confirmed as this preparation's own: ${unproven
+            .map((entry) => entry.path)
+            .join(', ')}`, [], owned);
+    }
+    for (const [path, digest] of Object.entries(owned)) {
+        let current;
+        try {
+            current = await readFile(join(input.root, ...path.split('/')));
+        }
+        catch {
+            return failed(input, notesPath, `the prepared path ${path} disappeared after its release content was confirmed`, [], owned);
+        }
+        if (releaseContentDigest(current) !== digest) {
+            return failed(input, notesPath, `the prepared path ${path} changed after its release content was confirmed`, [], owned);
+        }
+    }
+    const tree = await preparedTreeSha({
+        root: input.root,
+        git: input.git,
+        head: input.head,
+        paths: [...new Set(entries.map((entry) => entry.path))].sort(),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    if (tree === undefined) {
+        return failed(input, notesPath, 'the prepared release tree could not be bound to a tree SHA', [], owned);
+    }
+    for (const [path, digest] of Object.entries(owned)) {
+        const staged = await input.git.run('git', ['show', `${tree}:${path}`], options);
+        if (staged.exitCode !== 0) {
+            return failed(input, notesPath, `the prepared tree does not carry the confirmed content for ${path}`, [], owned);
+        }
+        if (releaseContentDigest(staged.stdout) !== digest) {
+            return failed(input, notesPath, `the prepared tree content for ${path} differs from the confirmed release content`, [], owned);
+        }
     }
     return {
         ok: true,
@@ -175,6 +808,8 @@ export async function prepareReleaseTree(input) {
         head: input.head,
         notesPath,
         notesFile,
+        tree,
         unexpected: [],
+        owned,
     };
 }

@@ -163,6 +163,47 @@ export async function retiredRootOf(
   }
 }
 
+/**
+ * Lanes whose settled workers were recorded for a change. A lost handoff file
+ * still cannot hide these completed assignments from readiness.
+ */
+export async function retiredLaneAssignments(
+  workspace: string,
+  change: string,
+): Promise<
+  | { readonly ok: true; readonly lanes: readonly string[] }
+  | { readonly ok: false; readonly reason: string }
+> {
+  let names: string[]
+  try {
+    names = await readdir(join(workspace, DIR))
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT'
+      ? { ok: true, lanes: [] }
+      : { ok: false, reason: `the retired lane roots could not be read: ${String(error)}` }
+  }
+  const lanes = new Set<string>()
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(await readFile(join(workspace, DIR, name), 'utf8'))
+    } catch {
+      return { ok: false, reason: `the retired lane root "${name}" is unreadable` }
+    }
+    if (typeof parsed !== 'object' || parsed === null) {
+      return { ok: false, reason: `the retired lane root "${name}" is malformed` }
+    }
+    const record = parsed as { readonly change?: unknown; readonly lane?: unknown }
+    if (record.change !== change) continue
+    if (typeof record.lane !== 'string' || record.lane === '') {
+      return { ok: false, reason: `the retired lane root "${name}" has no lane identity` }
+    }
+    lanes.add(record.lane)
+  }
+  return { ok: true, lanes: [...lanes] }
+}
+
 /** Record that a child settled in a checkout; false means the record is missing. */
 export async function rememberRetiredRoot(
   workspace: string,

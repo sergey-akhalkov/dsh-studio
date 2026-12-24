@@ -657,14 +657,20 @@ export function verifiedSnapshotPath(workspace) {
  * another workspace, another revision, another signing authority, or a record
  * that does not verify as this key's own.
  */
-export async function readVerifiedSnapshot(workspace, auth, revision) {
+export async function readVerifiedSnapshot(workspace, auth, revision, options = {}) {
+    abortIfStopped(options.stopped, options.signal);
     let raw;
     try {
-        raw = await readFile(verifiedSnapshotPath(workspace), 'utf8');
+        raw = await readFile(verifiedSnapshotPath(workspace), {
+            encoding: 'utf8',
+            ...(options.signal === undefined ? {} : { signal: options.signal }),
+        });
     }
     catch {
+        abortIfStopped(options.stopped, options.signal);
         return undefined;
     }
+    abortIfStopped(options.stopped, options.signal);
     let record;
     try {
         const parsed = JSON.parse(raw);
@@ -744,8 +750,8 @@ export async function listRuns(workspace) {
     }
     return runs.sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id));
 }
-function abortIfStopped(stopped) {
-    if (stopped?.() !== true)
+function abortIfStopped(stopped, signal) {
+    if (stopped?.() !== true && signal?.aborted !== true)
         return;
     const error = new Error('the run history read was stopped');
     error.name = 'AbortError';
@@ -781,26 +787,31 @@ async function readStoredVerified(workspace, entry) {
  * metadata proof moves.
  */
 export async function listAuthenticatedRunsReporting(workspace, auth, options = {}) {
-    abortIfStopped(options.stopped);
+    abortIfStopped(options.stopped, options.signal);
     const entries = await storedRuns(workspace);
-    abortIfStopped(options.stopped);
+    abortIfStopped(options.stopped, options.signal);
     // The revision is a freshness proof over each file's identity. It needs no
     // content read: an in-place replacement moves the change time, which
     // `utimes` cannot restore, and any addition, deletion, or rename moves the
     // listing itself.
     const contained = await runsDirectoryContained(workspace);
-    abortIfStopped(options.stopped);
+    abortIfStopped(options.stopped, options.signal);
     const revision = listingRevision(entries);
     // Reuse what another process verified at this exact revision: the snapshot is
     // signed by the current signing authority, so a forged or foreign one is a
     // miss and the history is read again.
-    const snapshot = contained ? await readVerifiedSnapshot(workspace, auth, revision) : undefined;
-    abortIfStopped(options.stopped);
+    const snapshot = contained
+        ? await readVerifiedSnapshot(workspace, auth, revision, {
+            ...(options.stopped === undefined ? {} : { stopped: options.stopped }),
+            ...(options.signal === undefined ? {} : { signal: options.signal }),
+        })
+        : undefined;
+    abortIfStopped(options.stopped, options.signal);
     if (snapshot?.complete === true) {
         return { runs: [...snapshot.runs], complete: true, revision };
     }
     await options.onFullVerification?.();
-    abortIfStopped(options.stopped);
+    abortIfStopped(options.stopped, options.signal);
     // Verification is file I/O plus parsing per run; on Windows a sequential
     // 2000-file store takes minutes. Keep bounded parallelism and collect in
     // listing order so the result stays deterministic.
@@ -813,14 +824,14 @@ export async function listAuthenticatedRunsReporting(workspace, auth, options = 
             const entry = entries[index];
             if (entry === undefined)
                 return;
-            abortIfStopped(options.stopped);
+            abortIfStopped(options.stopped, options.signal);
             verified[index] = await readStoredVerified(workspace, entry);
         }
     };
     await Promise.all(Array.from({ length: Math.min(16, entries.length) }, () => worker().catch((error) => {
         throw error;
     })));
-    abortIfStopped(options.stopped);
+    abortIfStopped(options.stopped, options.signal);
     const runs = [];
     let complete = true;
     let bound = contained;
@@ -849,7 +860,7 @@ export async function listAuthenticatedRunsReporting(workspace, auth, options = 
     // replacement or a deletion proves nothing, and its runs must not be pinned
     // under the listing revision it happened to start from.
     const proven = complete && bound;
-    abortIfStopped(options.stopped);
+    abortIfStopped(options.stopped, options.signal);
     if (proven) {
         await writeVerifiedSnapshot(workspace, auth, revision, sorted, true).catch(() => undefined);
     }
@@ -883,7 +894,7 @@ export function settleStep(run, stepId, state, patch = {}) {
         ...run,
         updatedAt: at,
         steps: run.steps.map((step) => step.id === stepId
-            ? (({ failureClass: _oldClass, reason: _oldReason, settlement: _oldSettlement, ...base }) => ({
+            ? (({ failureClass: _oldClass, reason: _oldReason, settlement: _oldSettlement, policyRefusal: _oldPolicyRefusal, ...base }) => ({
                 ...base,
                 state,
                 at,
@@ -892,6 +903,7 @@ export function settleStep(run, stepId, state, patch = {}) {
                 ...(reason === undefined ? {} : { reason }),
                 ...(patch.settlement === undefined ? {} : { settlement: patch.settlement }),
                 ...(failureClass === undefined ? {} : { failureClass }),
+                ...(patch.policyRefusal === undefined ? {} : { policyRefusal: patch.policyRefusal }),
             }))(step)
             : step),
     };

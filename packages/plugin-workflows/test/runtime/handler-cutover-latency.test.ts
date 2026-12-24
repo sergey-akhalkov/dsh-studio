@@ -422,7 +422,13 @@ describe('handler cutover latency', () => {
     applyHost(
       host.ctx as never,
       { continuousExecution: { enabled: true } },
-      { handlerSpan: (span) => spans.push(span) },
+      {
+        handlerSpan: (span) => spans.push(span),
+        executionQualification: {
+          unattendedExecution: true,
+          reasons: ['controlled pre-step Host fixture'],
+        },
+      },
     )
     cleanups.push(() => host.dispose())
     const execution = host.ctx.get('workflowsExecution') as {

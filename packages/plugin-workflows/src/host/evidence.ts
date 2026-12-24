@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { parseDocument } from 'yaml'
 import { CHANGE_NAME, parseOpenspecCommand } from './command-parse.js'
 import type {
   AllEvidence,
@@ -40,7 +39,14 @@ import {
   scopedReviewTree,
 } from './review-snapshot.js'
 import type { RunEvidence } from './runs.js'
+import {
+  declaresSkipSpecs,
+  declaresSkipSpecsText,
+  integrationConformanceRecordError,
+} from './spec-conformance.js'
 import { reviewOwnedPaths } from './tasks.js'
+
+export { declaresSkipSpecs, declaresSkipSpecsText } from './spec-conformance.js'
 
 /**
  * The evidence verifier. It is a pure-ish function over the workspace and the
@@ -570,45 +576,6 @@ function hashParts(parts: readonly string[]): string {
 }
 
 /**
- * Whether the metadata text declares the boolean `skip_specs: true`. The YAML
- * document is parsed and resolved the way OpenSpec parses it: duplicate keys
- * (including a quoted or escaped spelling of the same key) are invalid metadata
- * and fail closed, quoted keys and aliases decode to the same field, and a
- * string `"true"` is not the boolean.
- */
-export function declaresSkipSpecsText(text: string): boolean {
-  try {
-    const document = parseDocument(text)
-    if (document.errors.length > 0) return false
-    const value = document.toJS() as unknown
-    return (
-      typeof value === 'object' &&
-      value !== null &&
-      !Array.isArray(value) &&
-      (value as Record<string, unknown>).skip_specs === true
-    )
-  } catch {
-    return false
-  }
-}
-
-/**
- * Whether the change's `.openspec.yaml` declares `skip_specs: true`. The marker
- * only counts while the file resolves inside the change directory; a link out of
- * the workspace is not a declaration.
- */
-export async function declaresSkipSpecs(changeDir: string): Promise<boolean> {
-  try {
-    const root = await realpath(changeDir)
-    const target = await realpath(join(changeDir, '.openspec.yaml'))
-    if (!isInside(root, target)) return false
-    return declaresSkipSpecsText(await readFile(target, 'utf8'))
-  } catch {
-    return false
-  }
-}
-
-/**
  * The change artifact digest over an already-read file set, keyed by the
  * change-relative slash path. The caller excludes `reviews/` and harness state.
  * The commit-tree read hashes the exact same set without a checkout.
@@ -721,6 +688,40 @@ export async function scopedCurrentWorktreeDigest(
 }
 
 /**
+ * A clean base update may preserve a PASS, but only while the current reviewed
+ * worktree still matches the resulting branch head. A committed or uncommitted
+ * self edit to the reviewed scope is not part of that automatic merge.
+ */
+export async function cleanTransitionWorktreeCurrent(
+  workspace: string,
+  change: string,
+  currentDigest: string | undefined,
+  record: Readonly<Record<string, unknown>>,
+  runGit: GitRunner,
+): Promise<boolean> {
+  if (currentDigest === undefined) return false
+  const plan = await readWorkspaceFile(workspace, `openspec/changes/${change}/tasks.md`)
+  if (plan === undefined) return false
+  const scoped = typeof record.scopeDigest === 'string'
+  const owned = scoped ? reviewOwnedPaths(plan.text, {}) : undefined
+  if (scoped && (owned === undefined || owned.length === 0)) return false
+  const head = await resolveCommit(workspace, 'HEAD', runGit).catch(() => undefined)
+  if (head === undefined) return false
+  const committedDigest = await committedChangeSpecDigest(workspace, change, head, runGit).catch(
+    () => undefined,
+  )
+  if (committedDigest === undefined || committedDigest !== currentDigest) return false
+  const changeDir = join(workspace, 'openspec', 'changes', change)
+  const signal = AbortSignal.timeout(60_000)
+  const worktree =
+    owned === undefined
+      ? await reviewInputTree(workspace, { dir: changeDir }, runGit, signal).catch(() => undefined)
+      : await scopedReviewTree(workspace, changeDir, owned, runGit, signal)
+  const committed = await scopedCommitTree(workspace, changeDir, owned, head, runGit, signal)
+  return worktree !== undefined && committed !== undefined && worktree === committed
+}
+
+/**
  * Whether one repository-relative path is inside a reviewed owned surface.
  * Mirrors the digest scoping in review-snapshot.ts so the committed comparison
  * and the worktree digest cover the same files.
@@ -743,6 +744,36 @@ function ownedPathMatches(path: string, owned: readonly string[]): boolean {
       .join('/')
     return new RegExp(`^${regexText}(?:/.*)?$`, 'u').test(path)
   })
+}
+
+/** The canonical case-folded workspace path, or undefined when it cannot be resolved. */
+async function canonicalWorkspacePath(value: string): Promise<string | undefined> {
+  if (!isAbsolute(value)) return undefined
+  const real = await realpath(value).catch(() => undefined)
+  if (real === undefined) return undefined
+  const unified = real.replaceAll('\\', '/').replace(/\/+$/u, '')
+  return process.platform === 'win32' ? unified.toLowerCase() : unified
+}
+
+/** Why an integration record does not belong to this canonical worktree, if it does not. */
+export async function integrationWorkspaceError(
+  record: Readonly<Record<string, unknown>>,
+  workspace: string,
+): Promise<string | undefined> {
+  const recorded = record.workspace
+  if (typeof recorded !== 'string' || recorded.trim() === '') {
+    return 'the integration record names no workspace'
+  }
+  const [current, owning] = await Promise.all([
+    canonicalWorkspacePath(workspace),
+    canonicalWorkspacePath(recorded),
+  ])
+  if (current === undefined) return 'the current workspace cannot be resolved canonically'
+  if (owning === undefined) {
+    return 'the integration record workspace cannot be resolved canonically'
+  }
+  if (current !== owning) return 'the integration record belongs to another workspace'
+  return undefined
 }
 
 /**
@@ -1014,6 +1045,10 @@ async function recordCheck(
   if (task !== undefined && record.taskId !== task.text) {
     return mismatch(`the record task is not "${task.text}"`, path.text, item)
   }
+  if (record.rule === 'integration-review') {
+    const ownership = await integrationWorkspaceError(record, context.workspace)
+    if (ownership !== undefined) return mismatch(ownership, path.text, item)
+  }
   // A section record binds the submitted checked-task set: the section key
   // keeps the path stable, so a changed coverage must not reuse the old verdict.
   // The set is order-independent: a tasks.md reorder with the same tasks still
@@ -1151,6 +1186,27 @@ async function recordCheck(
         path.text,
         item,
       )
+    }
+  }
+  // Every active-change integration PASS, reused or checked as freshness
+  // evidence, must carry the complete all-met ledger for the current delta specs.
+  if (
+    record.verdict === 'PASS' &&
+    record.rule === 'integration-review' &&
+    record.phase === 'integration' &&
+    record.scope === 'whole'
+  ) {
+    const changeText =
+      change?.text ?? (typeof record.change === 'string' ? record.change : undefined)
+    if (changeText !== undefined) {
+      const conformanceError = await integrationConformanceRecordError({
+        workspace: context.workspace,
+        change: changeText,
+        record,
+      })
+      if (conformanceError !== undefined) {
+        return mismatch(conformanceError, path.text, item)
+      }
     }
   }
   // An explicit review start reopens an earlier ERROR so a retry can dispatch a

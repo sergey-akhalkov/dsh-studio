@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { exactStartTag } from './lanes.js';
 import { ConfigError, ProviderStartError } from './review.js';
 import { buildReviewNotice, deliverReviewNotice } from './review-notice.js';
+import { cyberPolicyDiagnostic } from './review-policy.js';
 import { preserveReviewRoleThread, readReviewRole, restoreReviewRoleThread, reviewRoleFingerprint, writeReviewRole, } from './review-roles.js';
 /**
  * The provider's trusted thread evidence. The runtime seam is schema-agnostic,
@@ -39,6 +40,264 @@ function textOf(blocks) {
         .join('\n')
         .trim();
 }
+const CANDIDATE_LIMIT = 256;
+/**
+ * Request-scoped observation of the child's committed turn endings. It keeps
+ * only correlation ids (child, message, turn, residency epoch) and the bounded
+ * policy diagnostic; no prompt, output, command, or transcript content is read.
+ * Before acceptance the candidates are bounded; after acceptance only the
+ * accepted child's message, turn, and activation epoch are retained.
+ */
+function observeTurnEvidence(ctx, endCtx, initialChildId) {
+    let resolveEnded = () => undefined;
+    const endedPromise = new Promise((resolve) => {
+        resolveEnded = resolve;
+    });
+    if ((ctx === undefined || typeof ctx.on !== 'function') &&
+        (endCtx === undefined || typeof endCtx.on !== 'function')) {
+        return {
+            evidence: () => undefined,
+            bind: () => undefined,
+            ended: () => endedPromise,
+            dispose: () => undefined,
+        };
+    }
+    let boundChild = initialChildId;
+    let boundMessage;
+    let bound = false;
+    const epochs = new Map();
+    const starts = [];
+    const claims = [];
+    const endings = [];
+    const ends = [];
+    let pinned;
+    let diagnostic;
+    let sequence = 0;
+    let endSettled = false;
+    const disposers = [];
+    const register = (hub, event, listener) => {
+        const off = hub.on(event, listener);
+        if (typeof off === 'function')
+            disposers.push(off);
+    };
+    const runIdOf = (value) => typeof value === 'string' && value !== '' ? value : undefined;
+    const runIdFor = (childId, epoch) => {
+        for (let index = starts.length - 1; index >= 0; index -= 1) {
+            const candidate = starts[index];
+            if (candidate !== undefined && candidate.childId === childId && candidate.epoch === epoch) {
+                return candidate.runId;
+            }
+        }
+        return undefined;
+    };
+    const endMatches = (candidate) => {
+        if (candidate.childId !== boundChild || boundMessage === undefined)
+            return false;
+        if (pinned !== undefined) {
+            if (candidate.epoch !== pinned.epoch || candidate.seq <= pinned.seq)
+                return false;
+            const expectedRunId = runIdFor(candidate.childId, pinned.epoch);
+            if (candidate.runId !== undefined &&
+                expectedRunId !== undefined &&
+                candidate.runId !== expectedRunId) {
+                return false;
+            }
+            return true;
+        }
+        // With no claim for the accepted message, a settlement is attributable only
+        // when the runtime emitted no native run start to distinguish activations.
+        if (!candidate.bound)
+            return false;
+        return !starts.some((start) => start.childId === candidate.childId);
+    };
+    const settleEnd = (candidate) => {
+        if (endSettled)
+            return;
+        endSettled = true;
+        resolveEnded(candidate.info);
+    };
+    const maybeSettleEnd = () => {
+        if (endSettled)
+            return;
+        for (const candidate of ends) {
+            if (endMatches(candidate)) {
+                settleEnd(candidate);
+                return;
+            }
+        }
+    };
+    const pinClaim = (childId, messageId) => {
+        if (pinned !== undefined || boundChild !== childId || boundMessage !== messageId)
+            return;
+        for (let index = claims.length - 1; index >= 0; index -= 1) {
+            const candidate = claims[index];
+            if (candidate === undefined ||
+                candidate.childId !== childId ||
+                candidate.messageId !== messageId) {
+                continue;
+            }
+            pinned = candidate;
+            for (let endingIndex = endings.length - 1; endingIndex >= 0; endingIndex -= 1) {
+                const ending = endings[endingIndex];
+                if (ending !== undefined &&
+                    ending.childId === candidate.childId &&
+                    ending.turn === candidate.turn &&
+                    ending.epoch === candidate.epoch) {
+                    diagnostic = ending.diagnostic;
+                    break;
+                }
+            }
+            maybeSettleEnd();
+            return;
+        }
+    };
+    const pruneToChild = (items, childId) => {
+        for (let index = items.length - 1; index >= 0; index -= 1) {
+            if (items[index]?.childId !== childId)
+                items.splice(index, 1);
+        }
+    };
+    if (ctx !== undefined && typeof ctx.on === 'function') {
+        register(ctx, 'subagent/start', (info) => {
+            const childId = String(info?.id ?? '');
+            if (childId === '' || (boundChild !== undefined && childId !== boundChild))
+                return;
+            if (!epochs.has(childId) && epochs.size >= CANDIDATE_LIMIT) {
+                const oldest = epochs.keys().next().value;
+                if (oldest !== undefined)
+                    epochs.delete(oldest);
+            }
+            const epoch = (epochs.get(childId) ?? 0) + 1;
+            epochs.set(childId, epoch);
+            sequence += 1;
+            const runId = runIdOf(info?.runId);
+            starts.push({
+                childId,
+                epoch,
+                ...(runId === undefined ? {} : { runId }),
+            });
+            if (starts.length > CANDIDATE_LIMIT)
+                starts.shift();
+            // Keep earlier epochs' bounded candidates: a new residency of the same
+            // durable child must not erase the matching evidence for our own request.
+        });
+        register(ctx, 'agent/inbox/claimed', (payload) => {
+            const childId = String(payload?.agent?.id ?? '');
+            const messageId = typeof payload?.message?.id === 'string' ? payload.message.id : undefined;
+            const turn = typeof payload?.turn === 'number' ? payload.turn : undefined;
+            if (childId === '' || messageId === undefined || turn === undefined)
+                return;
+            if (boundChild !== undefined && childId !== boundChild)
+                return;
+            if (pinned !== undefined)
+                return;
+            sequence += 1;
+            claims.push({
+                childId,
+                messageId,
+                turn,
+                epoch: epochs.get(childId) ?? 0,
+                seq: sequence,
+            });
+            if (claims.length > CANDIDATE_LIMIT)
+                claims.shift();
+            if (bound && childId === boundChild && messageId === boundMessage) {
+                pinClaim(childId, messageId);
+            }
+        });
+        register(ctx, 'session/event', (session, event) => {
+            if (event?.type !== 'turn/end' || event.data?.reason?.kind !== 'error')
+                return;
+            const code = event.data.reason.error?.code;
+            if (code !== 'CYBER_POLICY')
+                return;
+            const childId = String(session?.id ?? '');
+            const turn = typeof event.data.turn === 'number' ? event.data.turn : undefined;
+            if (childId === '' || turn === undefined)
+                return;
+            if (boundChild !== undefined && childId !== boundChild)
+                return;
+            const policyDiagnostic = cyberPolicyDiagnostic(code, event.data.reason.error?.status);
+            if (policyDiagnostic === undefined)
+                return;
+            sequence += 1;
+            const epoch = epochs.get(childId) ?? 0;
+            if (pinned !== undefined) {
+                if (childId === boundChild && turn === pinned.turn && epoch === pinned.epoch) {
+                    diagnostic = policyDiagnostic;
+                }
+                return;
+            }
+            endings.push({ childId, turn, epoch, diagnostic: policyDiagnostic });
+            if (endings.length > CANDIDATE_LIMIT)
+                endings.shift();
+        });
+    }
+    if (endCtx !== undefined && typeof endCtx.on === 'function') {
+        register(endCtx, 'subagent/end', (info) => {
+            const childId = String(info?.id ?? '');
+            if (childId === '' || (boundChild !== undefined && childId !== boundChild))
+                return;
+            const runId = runIdOf(info.runId);
+            sequence += 1;
+            ends.push({
+                childId,
+                epoch: epochs.get(childId) ?? 0,
+                ...(runId === undefined ? {} : { runId }),
+                seq: sequence,
+                info,
+                bound,
+            });
+            if (ends.length > CANDIDATE_LIMIT)
+                ends.shift();
+            if (bound)
+                maybeSettleEnd();
+        });
+    }
+    return {
+        bind(childId, messageId) {
+            boundChild = childId;
+            boundMessage = messageId;
+            bound = true;
+            pruneToChild(claims, childId);
+            pruneToChild(endings, childId);
+            pruneToChild(starts, childId);
+            pruneToChild(ends, childId);
+            for (const key of [...epochs.keys()]) {
+                if (key !== childId)
+                    epochs.delete(key);
+            }
+            if (messageId !== undefined)
+                pinClaim(childId, messageId);
+        },
+        evidence(childId, messageId) {
+            if (!bound || messageId === undefined)
+                return undefined;
+            if (childId !== boundChild || messageId !== boundMessage)
+                return undefined;
+            pinClaim(childId, messageId);
+            return pinned === undefined ? undefined : diagnostic;
+        },
+        ended() {
+            return endedPromise;
+        },
+        dispose() {
+            for (const off of disposers.splice(0)) {
+                try {
+                    off();
+                }
+                catch {
+                    // Disposal is best effort; correlation state is discarded below.
+                }
+            }
+            claims.length = 0;
+            endings.length = 0;
+            ends.length = 0;
+            starts.length = 0;
+            epochs.clear();
+        },
+    };
+}
 export function hostSubagentRunner(runtime, agent) {
     const pendingTeardowns = [];
     let startState = 'idle';
@@ -59,6 +318,8 @@ export function hostSubagentRunner(runtime, agent) {
         }
     })();
     const owner = String(rootAgent.id);
+    const agentCtx = rootAgent.ctx;
+    const eventRoot = (agentCtx?.root ?? agentCtx);
     const settleStart = (error) => {
         startState = error === undefined ? 'started' : 'failed';
         startError = error;
@@ -148,6 +409,33 @@ export function hostSubagentRunner(runtime, agent) {
             startState = 'idle';
             startError = undefined;
             startedAt = undefined;
+            const assessmentRequest = request;
+            const assessmentLaunch = assessmentRequest.readOnly !== undefined ||
+                assessmentRequest.reviewAuthority !== undefined ||
+                assessmentRequest.delegation !== undefined ||
+                assessmentRequest.bounds !== undefined;
+            if (assessmentLaunch) {
+                const bounds = assessmentRequest.bounds;
+                const maxTokens = bounds?.maxOutputTokens ?? assessmentRequest.maxOutputTokens;
+                const requestedMaxTokens = assessmentRequest.agentOptions?.maxTokens;
+                const validBound = typeof maxTokens === 'number' &&
+                    Number.isSafeInteger(maxTokens) &&
+                    maxTokens > 0 &&
+                    (requestedMaxTokens === undefined ||
+                        (typeof requestedMaxTokens === 'number' &&
+                            Number.isFinite(requestedMaxTokens) &&
+                            requestedMaxTokens > 0));
+                if (assessmentRequest.readOnly !== true ||
+                    assessmentRequest.reviewAuthority !== false ||
+                    assessmentRequest.delegation !== 'none' ||
+                    !validBound ||
+                    request.reviewer !== undefined ||
+                    request.role !== undefined) {
+                    const error = new ConfigError('bounded assessment launch refused: read-only, no review authority, no delegation, and a finite effective output token bound are required at the launch boundary');
+                    settleStart(error);
+                    throw error;
+                }
+            }
             const controller = signal ?? new AbortController().signal;
             const stopped = () => controller.aborted || request.cancelled?.() === true;
             // A missing provider is a run-time review failure with the target id and
@@ -165,6 +453,18 @@ export function hostSubagentRunner(runtime, agent) {
                     settleStart(error);
                     throw error;
                 }
+                if (assessmentLaunch &&
+                    provider
+                        ?.capabilities?.agentOptions !== true) {
+                    const error = new ConfigError(`bounded assessment launch refused: provider "${request.provider}" cannot enforce the effective output token limit, read-only and no-delegation restrictions`);
+                    settleStart(error);
+                    throw error;
+                }
+            }
+            else if (assessmentLaunch) {
+                const error = new ConfigError('bounded assessment launch refused: the runtime cannot verify provider capabilities for the effective output token limit, read-only and no-delegation restrictions');
+                settleStart(error);
+                throw error;
             }
             const role = roleTargetOf(request, provider);
             // A changed reviewer configuration or a moved checkout is a different
@@ -230,6 +530,13 @@ export function hostSubagentRunner(runtime, agent) {
                 ...(request.reasoningEffort === undefined
                     ? {}
                     : { reasoningEffort: request.reasoningEffort }),
+                ...(assessmentLaunch && assessmentRequest.bounds !== undefined
+                    ? {
+                        maxTokens: Math.min(typeof request.agentOptions?.maxTokens === 'number'
+                            ? request.agentOptions.maxTokens
+                            : assessmentRequest.bounds.maxOutputTokens, assessmentRequest.bounds.maxOutputTokens),
+                    }
+                    : {}),
             };
             // A review role child is a cataloged native subagent in every display
             // mode: its row is the execution surface the owner reads and stops, and
@@ -258,8 +565,11 @@ export function hostSubagentRunner(runtime, agent) {
             };
             pendingTeardowns.push(unresolved);
             void activationGate.catch(() => undefined);
+            // Request-scoped observation starts before activation so a fast failure
+            // committed before the activation receipt resolves is still correlated.
+            const evidence = observeTurnEvidence(eventRoot);
             try {
-                activation = await runtime.startActivation({
+                const activationSpec = {
                     provider: request.provider,
                     label: (request.label ?? `workflows ${request.provider}`).slice(0, 120),
                     // A role child is created under the owning root, not the invoking
@@ -272,11 +582,24 @@ export function hostSubagentRunner(runtime, agent) {
                     ...(request.cwd === undefined ? {} : { cwd: request.cwd }),
                     signal: controller,
                     delivery,
-                });
+                    ...(assessmentLaunch
+                        ? {
+                            readOnly: true,
+                            reviewAuthority: false,
+                            delegation: 'none',
+                            toolFilter: { allow: [] },
+                            maxDepth: 0,
+                        }
+                        : {}),
+                };
+                activation = await runtime.startActivation(activationSpec);
+                evidence.bind(String(activation.childId), activation.messageId === undefined ? undefined : String(activation.messageId));
                 resolveActivation(activation);
+                request.onChildStarted?.(String(activation.childId));
                 unresolved.dispose = () => activation.dispose();
             }
             catch (error) {
+                evidence.dispose();
                 rejectActivation(error);
                 // Keep the untruncated provider cause for classification and the
                 // public message bounded and actionable; the classifier honors a
@@ -359,12 +682,16 @@ export function hostSubagentRunner(runtime, agent) {
                     .map((block) => block.text)
                     .join('\n')
                     .trim();
+                const messageId = activation.messageId === undefined ? undefined : String(activation.messageId);
+                const diagnostic = result.stopReason === 'completed'
+                    ? undefined
+                    : (evidence.evidence(childId, messageId) ?? result.diagnostic);
                 if (noticeIdentity !== undefined) {
                     forward({
                         ...noticeIdentity,
                         stopReason: result.stopReason,
                         ...(text === '' ? {} : { text }),
-                        ...(result.diagnostic === undefined ? {} : { diagnostic: result.diagnostic }),
+                        ...(diagnostic === undefined ? {} : { diagnostic }),
                     });
                 }
                 return {
@@ -372,11 +699,12 @@ export function hostSubagentRunner(runtime, agent) {
                     completed: result.stopReason === 'completed',
                     ...(text === '' ? {} : { text }),
                     ...(result.structured === undefined ? {} : { result: result.structured }),
-                    ...(result.diagnostic === undefined ? {} : { error: result.diagnostic }),
+                    ...(diagnostic === undefined ? {} : { error: diagnostic }),
                     ...threadMetadataOf(result),
                 };
             }
             finally {
+                evidence.dispose();
                 controller.removeEventListener('abort', stop);
                 if (role !== undefined) {
                     // Keep the unit's provider thread before the disposable checkout is
@@ -395,28 +723,22 @@ export function hostSubagentRunner(runtime, agent) {
         // stored thread into it before the child resumes.
         if (before !== undefined)
             await restoreReviewRoleThread(role.cwd, before).catch(() => undefined);
+        // Register before sendMessage so claims, committed endings, and the
+        // activation's settlement emitted before admission resolves are retained
+        // for correlation with the accepted message. The target child is already
+        // known, so unrelated sessions' events are discarded from the start.
+        const evidence = observeTurnEvidence(eventRoot, rootAgent.ctx, childId);
         if (stopped()) {
+            evidence.dispose();
             const error = stoppedBeforeDispatch(role.key.reviewer, provider);
             settleStart(error);
             throw error;
         }
         let settled = false;
-        let off;
         // The settlement must belong to the activation that consumed the accepted
         // prompt. A closing manual follow-up can settle after this listener is
         // registered but before admission; that end is stale and is ignored.
         let accepted = false;
-        const end = new Promise((resolve) => {
-            off = rootAgent.ctx.on('subagent/end', (info) => {
-                if (String(info.id) !== childId)
-                    return;
-                if (!accepted)
-                    return;
-                off?.();
-                settled = true;
-                resolve(info);
-            });
-        });
         let interrupted = false;
         const stop = () => {
             if (interrupted)
@@ -441,7 +763,7 @@ export function hostSubagentRunner(runtime, agent) {
                 const outcome = await admission.then(() => 'accepted', () => 'rejected');
                 if (outcome === 'rejected')
                     return;
-                await end.catch(() => undefined);
+                await evidence.ended().catch(() => undefined);
             },
         };
         pendingTeardowns.push(item);
@@ -453,11 +775,16 @@ export function hostSubagentRunner(runtime, agent) {
             admission = runtime.sendMessage(agent, target, [{ type: 'text', text: prompt }], {
                 signal: controller,
             });
-            await admission;
+            const delivered = await admission;
             accepted = true;
+            evidence.bind(childId, String(delivered));
             settleStart();
-            const ended = await end;
+            const ended = await evidence.ended();
+            settled = true;
             const text = textOf(ended.lastAssistantMessage);
+            const endedDiagnostic = ended.diagnostic;
+            const diagnostic = evidence.evidence(childId, String(delivered)) ??
+                (typeof endedDiagnostic === 'string' ? endedDiagnostic : undefined);
             // The settled turn already wrote its provider thread into the checkout.
             await preserveReviewRoleThread(role.workspace, role.key, childId, role.cwd).catch(() => undefined);
             // A native continuation cannot prove which thread the adapter used for
@@ -470,6 +797,7 @@ export function hostSubagentRunner(runtime, agent) {
                 childId,
                 completed: ended.stopReason === 'completed',
                 ...(text === '' ? {} : { text }),
+                ...(diagnostic === undefined ? {} : { error: diagnostic }),
             };
         }
         catch (error) {
@@ -483,6 +811,7 @@ export function hostSubagentRunner(runtime, agent) {
             throw failure;
         }
         finally {
+            evidence.dispose();
             controller.removeEventListener('abort', stop);
             // A settled round needs no teardown wait; an accepted prompt that is
             // still running is held until its settlement confirms. Nothing else can
@@ -492,7 +821,6 @@ export function hostSubagentRunner(runtime, agent) {
                 const index = pendingTeardowns.indexOf(item);
                 if (index >= 0)
                     pendingTeardowns.splice(index, 1);
-                off?.();
             }
         }
     }
@@ -728,11 +1056,29 @@ export async function submitAssignment(request) {
         ...(submission.runId === undefined ? {} : { runId: submission.runId }),
     };
 }
+function isOccupancyMap(value) {
+    return (value instanceof Map ||
+        (typeof value === 'object' &&
+            value !== null &&
+            typeof value.get === 'function' &&
+            typeof value.entries === 'function'));
+}
+function isOccupancySet(value) {
+    return (value instanceof Set ||
+        (typeof value === 'object' &&
+            value !== null &&
+            typeof value.has === 'function' &&
+            typeof value[Symbol.iterator] === 'function'));
+}
 function runtimeManager(runtime) {
     const manager = runtime.manager;
-    return manager !== null && typeof manager === 'object' ? manager : undefined;
+    if (manager === null || typeof manager !== 'object')
+        return undefined;
+    if (!isOccupancyMap(manager.resident) || !isOccupancySet(manager.materializations))
+        return undefined;
+    return manager;
 }
-/** Whether the runtime's residency table is readable; an unreadable runtime must withhold admission. */
+/** Whether the runtime's residency tables are readable; an unreadable runtime must withhold admission. */
 export function subagentRuntimeObservable(runtime) {
     return runtimeManager(runtime) !== undefined;
 }

@@ -1,7 +1,9 @@
 import { publicationWindowKey } from './publication-window.js';
 import { fingerprintOf, sanitizePublicContent } from './publisher.js';
+import { readTaskBinding } from './state.js';
 import { TOKENOMICS_JOB, TOKENOMICS_LABEL, } from './tokenomics-contract.js';
 import { followUp } from './tokenomics-ranking.js';
+import { loadTokenomicsConfig } from './tokenomics-tariffs.js';
 import { publicationBodyDigest, publicationDigests, publicationMetadataDigest, readTokenomicsWindowRecords, recordTokenomicsRejection, tokenomicsDraftLabelsConflict, tokenomicsLabelConflict, } from './tokenomics-window.js';
 export const TOKENOMICS_OPTIMIZE_TITLE_PREFIX = '[Tokenomics][Optimize] ';
 export const TOKENOMICS_MEASURE_TITLE_PREFIX = '[Tokenomics][Measure] ';
@@ -163,6 +165,7 @@ export function reconcileExistingWork(candidate, existing) {
     const normalizedPart = normalizeIdentityPart(part);
     const candidateFingerprint = tokenomicsFingerprint(titleOfCandidate(candidate));
     const issues = existing.issues ?? [];
+    const issueFor = (number) => number === undefined ? undefined : issues.find((issue) => issue.number === number);
     const relatedMeasurement = candidate.type === 'optimization'
         ? issues.find((issue) => {
             const parsed = parseCanonicalTitle(issue.title);
@@ -177,6 +180,34 @@ export function reconcileExistingWork(candidate, existing) {
             relatedMeasurementIssue: relatedMeasurement.number,
             references: [`measurement:#${String(relatedMeasurement.number)}`],
         };
+    const stopsRecurrence = (verdict) => verdict?.status === 'improved' && verdict.stopRecurrence === true;
+    const improvedResult = (input) => ({
+        candidateId: candidate.id,
+        identity,
+        status: 'improved',
+        action: 'none',
+        coverage: 'full',
+        ...(input.issue === undefined ? {} : { canonicalIssue: input.issue }),
+        canonicalTitle: input.title ?? titleOfCandidate(candidate),
+        canonicalFingerprint: input.title === undefined ? candidateFingerprint : tokenomicsFingerprint(input.title),
+        reason: 'a supported follow-up improvement stops routine recurrence comments',
+        references: input.refs,
+        ...relatedFields,
+    });
+    const pendingResult = (input) => ({
+        candidateId: candidate.id,
+        identity,
+        status: 'implemented',
+        action: 'none',
+        coverage: 'full',
+        ...(input.issue === undefined ? {} : { canonicalIssue: input.issue }),
+        canonicalTitle: input.title ?? titleOfCandidate(candidate),
+        canonicalFingerprint: input.title === undefined ? candidateFingerprint : tokenomicsFingerprint(input.title),
+        reason: 'follow-up verification is pending on insufficient comparable observations; the existing issue stays unchanged',
+        references: input.refs,
+        ...relatedFields,
+    });
+    let recurrenceVerdict = false;
     const issueMatches = (issue) => {
         const parsed = parseCanonicalTitle(issue.title);
         if (parsed !== undefined) {
@@ -241,7 +272,10 @@ export function reconcileExistingWork(candidate, existing) {
                 ...relatedFields,
             };
         }
-        if (issue.implemented === true || issue.merged === true) {
+        if (stopsRecurrence(issue.followUp)) {
+            return improvedResult({ refs, issue: issue.number, title: canonicalTitle });
+        }
+        if (!recurrenceVerdict && (issue.implemented === true || issue.merged === true)) {
             return {
                 candidateId: candidate.id,
                 identity,
@@ -350,6 +384,80 @@ export function reconcileExistingWork(candidate, existing) {
             ...relatedFields,
         };
     }
+    const latestVerdict = (() => {
+        const followUps = existing.followUps ?? [];
+        for (let index = followUps.length - 1; index >= 0; index -= 1) {
+            const entry = followUps[index];
+            if (entry === undefined)
+                continue;
+            if (entry.type !== undefined && entry.type !== candidate.type)
+                continue;
+            if (normalizeIdentityPart(entry.component) !== component)
+                continue;
+            if (!mechanismsEquivalent(entry.mechanism, normalizedPart))
+                continue;
+            const linked = issueFor(entry.issue);
+            return {
+                verdict: entry.followUp,
+                ...(entry.issue === undefined ? {} : { issue: entry.issue }),
+                ...(linked === undefined ? {} : { title: linked.title }),
+                refs: entry.issue === undefined ? [] : [`issue:#${String(entry.issue)}`],
+            };
+        }
+        const issueEntries = issues.filter((issue) => issue.followUp !== undefined && issueMatches(issue));
+        for (let index = issueEntries.length - 1; index >= 0; index -= 1) {
+            const issue = issueEntries[index];
+            if (issue?.followUp === undefined)
+                continue;
+            return {
+                verdict: issue.followUp,
+                issue: issue.number,
+                title: issue.title,
+                refs: [`issue:#${String(issue.number)}`],
+            };
+        }
+        const recordEntries = (existing.privateRecords ?? []).filter((record) => record.association !== 'uncertain' &&
+            record.followUp !== undefined &&
+            (record.type === undefined || record.type === candidate.type) &&
+            normalizeIdentityPart(record.component) === component &&
+            normalizeIdentityPart(record.mechanism) === normalizedPart &&
+            criteriaMatch(record, candidate));
+        for (let index = recordEntries.length - 1; index >= 0; index -= 1) {
+            const record = recordEntries[index];
+            if (record?.followUp === undefined)
+                continue;
+            const linked = issueFor(record.issue);
+            return {
+                verdict: record.followUp,
+                ...(record.issue === undefined ? {} : { issue: record.issue }),
+                ...(linked === undefined ? {} : { title: linked.title }),
+                refs: [
+                    `private:${record.id}`,
+                    ...(record.issue === undefined ? [] : [`issue:#${String(record.issue)}`]),
+                ],
+            };
+        }
+        return undefined;
+    })();
+    if (latestVerdict !== undefined) {
+        if (latestVerdict.verdict.status === 'improved' && latestVerdict.verdict.stopRecurrence) {
+            return improvedResult({
+                refs: latestVerdict.refs,
+                ...(latestVerdict.issue === undefined ? {} : { issue: latestVerdict.issue }),
+                ...(latestVerdict.title === undefined ? {} : { title: latestVerdict.title }),
+            });
+        }
+        if (latestVerdict.verdict.status === 'pending' || latestVerdict.verdict.status === 'improved') {
+            return pendingResult({
+                refs: latestVerdict.refs,
+                ...(latestVerdict.issue === undefined ? {} : { issue: latestVerdict.issue }),
+                ...(latestVerdict.title === undefined ? {} : { title: latestVerdict.title }),
+            });
+        }
+    }
+    recurrenceVerdict =
+        latestVerdict?.verdict.status === 'missed-target' ||
+            latestVerdict?.verdict.status === 'regressed';
     // Implemented work in a pull request, active change, or private record wins over
     // commenting on or reopening an older canonical issue.
     const changeMatches = (entry) => (entry.type === undefined || entry.type === candidate.type) &&
@@ -357,7 +465,8 @@ export function reconcileExistingWork(candidate, existing) {
         (entry.mechanism === undefined || normalizeIdentityPart(entry.mechanism) === normalizedPart) &&
         criteriaMatch(entry, candidate);
     for (const change of existing.activeChanges ?? []) {
-        if (change.association !== 'uncertain' &&
+        if (!recurrenceVerdict &&
+            change.association !== 'uncertain' &&
             change.coverage === 'full' &&
             (change.implemented === true || change.archived === true) &&
             changeMatches(change)) {
@@ -374,7 +483,9 @@ export function reconcileExistingWork(candidate, existing) {
         }
     }
     for (const pull of existing.pullRequests ?? []) {
-        if (pull.association === 'uncertain' || (pull.merged !== true && pull.implemented !== true)) {
+        if (recurrenceVerdict ||
+            pull.association === 'uncertain' ||
+            (pull.merged !== true && pull.implemented !== true)) {
             continue;
         }
         const text = `${pull.title}\n${pull.body ?? ''}`;
@@ -407,7 +518,8 @@ export function reconcileExistingWork(candidate, existing) {
         }
     }
     for (const record of existing.privateRecords ?? []) {
-        if (record.association !== 'uncertain' &&
+        if (!recurrenceVerdict &&
+            record.association !== 'uncertain' &&
             record.implemented === true &&
             (record.type === undefined || record.type === candidate.type) &&
             normalizeIdentityPart(record.component) === component &&
@@ -436,6 +548,8 @@ export function reconcileExistingWork(candidate, existing) {
     const matchChange = changeMatches;
     for (const change of existing.activeChanges ?? []) {
         if (!matchChange(change))
+            continue;
+        if (recurrenceVerdict && (change.implemented === true || change.archived === true))
             continue;
         if (change.association === 'uncertain') {
             return {
@@ -517,6 +631,8 @@ export function reconcileExistingWork(candidate, existing) {
                 (candidate.type === 'optimization' ? /optimi[sz]/iu : /measur/iu).test(text));
         if (!matches)
             continue;
+        if (recurrenceVerdict && (pull.merged === true || pull.implemented === true))
+            continue;
         if (pull.association === 'uncertain') {
             return {
                 candidateId: candidate.id,
@@ -559,6 +675,8 @@ export function reconcileExistingWork(candidate, existing) {
                     ...relatedFields,
                 };
             }
+            if (recurrenceVerdict && record.implemented === true)
+                continue;
             if (record.implemented === true) {
                 return {
                     candidateId: candidate.id,
@@ -777,11 +895,44 @@ const MONETARY_CLAIM = /\b(?:tariff|subscription amount|allocated cost|allocated
 const COMMERCIAL_NUMBER = /\b(?:cost|saving|savings|expense|expenditure|charge|payment|price|rate|allocated)\b[^.\n]{0,40}(?:[$€£₽¥]|\b\d+(?:\.\d+)?\s*(?:currency|monetary|cash)\b)/iu;
 const MONETARY_CONTEXT = /\b(?:cost|costs|saving|savings|saved|saves|expense|expenditure|spend|spending|charge|charges|payment|payments|price|prices|discount|discounts|reduction|reductions)\b/iu;
 const RATE_CONTEXT = /\b(?:per\s+million|per\s+1[,\s]?000[,\s]?000|\/\s*(?:M|1e6)|per\s+token|per\s+1[,\s]?000\s+tokens?)\b/iu;
-const RELATIVE_OR_NATURAL_TOKEN = /\b\d[\d,._]*\s*(?:%|percent\b|tokens?\b|requests?\b|calls?\b|minutes?\b|hours?\b|days?\b|count\b)/giu;
-const RESOURCE_QUANTITY = /\b\d[\d,._]*\s*(?:[A-Za-z-]+\s+){0,3}tokens?\b|\btokens?\b[^.\n]{0,20}\b\d[\d,._]*\b/iu;
+const CURRENCY_NAME = /\b(?:dollars?|euros?|pounds?|sterling|rubles?|roubles?|yuan|renminbi|rupees?|yen|francs?|pesos?|reais|lira|dirhams?|riyals?|shekels?|zlotys?|koruna|forint|baht|ringgit|rupiah|hryvnias?|tenge|bitcoins?|cents?|bucks?|quid)\b/iu;
+const PER_UNIT_RATE = /\b(?:per|each|every)\s+(?:(?:million|thousand|billion|hundred|[KMB])\b|\d[\d,._]*\s*(?:million|thousand|billion|[KMB])?\b)[^.\n]{0,24}\btokens?\b|\b(?:per|each|every)\s+(?:[A-Za-z-]+\s+){0,2}tokens?\b|\/\s*(?:\d[\d,._]*\s*)?(?:[KMB]|million|thousand|1e[369])?\s*(?:[A-Za-z-]+\s+){0,2}tokens?\b/iu;
+const RELATIVE_IMPROVEMENT = /\b\d[\d,._]*\s*(?:%|percent\b)/giu;
+// Lowercase percentiles only, directly attached to a measured duration metric;
+// this covers prose lists and the same metric label in a table field.
+const MEASURED_PERCENTILE_PHRASE = /\b(?:[Aa]ctive[ \t-]*(?:[Tt]ime|[Mm]inutes?)|[Ee]xecution[ \t-]*[Tt]ime|[Dd]uration|[Ll]atency|[Pp]rocess[ \t-]*[Ee]ffort)(?:[ \t]+|-)(?:p(?:[1-9]\d?)(?:[ \t]*(?:,|\/|and)[ \t]*p(?:[1-9]\d?))*)\b/gu;
+const NATIVE_RESOURCE_UNITS = 'tokens?|requests?|calls?|minutes?|hours?|days?|count|results?|bytes?|megabytes?|gigabytes?|lines?|characters?|steps?|images?|quota-units?';
+const RESOURCE_DESCRIPTOR = '(?:uncached|cached|input|output|cache|read|write|total|native|measured|observed|repeated|verified|context|prompt|completion|reasoning|active|daily|estimated|reported|baseline|current|average|median)';
+const NATIVE_RESOURCE_QUANTITY = new RegExp(`\\b\\d[\\d,._]*\\s*(?:(?:thousand|million|billion|[KMB])\\b\\s*)?(?:${RESOURCE_DESCRIPTOR}\\s+){0,3}(?:${NATIVE_RESOURCE_UNITS})\\b`, 'giu');
+const RESOURCE_QUANTITY = new RegExp(NATIVE_RESOURCE_QUANTITY.source, 'iu');
 /** An absolute number not fully qualified as a relative or natural quantity. */
 function hasUnqualifiedAbsoluteNumber(value) {
-    return /\d/u.test(value.replace(RELATIVE_OR_NATURAL_TOKEN, ''));
+    return /\d/u.test(value
+        .replace(RELATIVE_IMPROVEMENT, '')
+        .replace(MEASURED_PERCENTILE_PHRASE, ' ')
+        .replace(NATIVE_RESOURCE_QUANTITY, ''));
+}
+/**
+ * Whether non-resource content contains a numeric amount or rate that is not
+ * an annotated relative/resource value or a non-commercial template number.
+ * Fail closed on anything else so arbitrary currency and rate wording is caught.
+ */
+function hasUnqualifiedNonResourceNumber(text) {
+    const cleaned = text
+        .replace(/\bhttps?:\/\/[^\s)>]+/giu, ' ')
+        .replace(/\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?\b/gu, ' ')
+        .replace(/^[ \t]*#{1,6}[ \t]+\d+(?:\.\d+)*\.?[ \t]*/gmu, ' ')
+        .replace(/^[ \t]*\d+[.)][ \t]+/gmu, ' ')
+        .replace(/#\d+\b/gu, ' ')
+        .replace(/^[ \t]*\|[ \t]*(?:Affected results|Occurrences|Independent samples|Rank)[ \t]*\|[ \t]*(?:\d+(?:[ \t]+of[ \t]+\d+)?|unknown)[ \t]*\|[ \t]*$/gmu, ' ')
+        .replace(/^[ \t]*\|[ \t]*(?:Affected results|Occurrences|Independent samples)[ \t]*\|[ \t]*(?:\d+(?:[ \t]+of[ \t]+\d+)?|unknown)[ \t]*\|[ \t]*(?:\d+(?:[ \t]+of[ \t]+\d+)?|unknown)[ \t]*\|[ \t]*(?:[+-]?\d+(?:[ \t]+of[ \t]+\d+)?|unknown)[ \t]*\|[ \t]*$/gmu, ' ')
+        .replace(/^[ \t]*-[ \t]*(?:Occurrences|Independent samples):[ \t]*\d+[ \t]*$/gmu, ' ')
+        .replace(/^[ \t]*-[ \t]*Affected results:[ \t]*Previous:[ \t]*(?:\d+|unknown)[ \t]*,[ \t]*current:[ \t]*(?:\d+|unknown)[ \t]*,[ \t]*delta:[ \t]*(?:[+-]?\d+|unknown)[ \t]*$/gmu, ' ')
+        .replace(/\bv\d+(?:\.\d+)+\b/giu, ' ')
+        .replace(RELATIVE_IMPROVEMENT, ' ')
+        .replace(MEASURED_PERCENTILE_PHRASE, ' ')
+        .replace(NATIVE_RESOURCE_QUANTITY, ' ');
+    return /\d/u.test(cleaned);
 }
 function tableHasAbsoluteMonetaryAmount(text) {
     let impactColumn = -1;
@@ -818,28 +969,43 @@ function tableHasAbsoluteMonetaryAmount(text) {
     }
     return false;
 }
+function inferFindingType(input) {
+    return (input.type ??
+        (input.title?.includes('[Tokenomics][Measure]') === true ? 'measurement-gap' : 'optimization'));
+}
+function canonicalPublicSectionHeadings(type) {
+    return [
+        '## 1. Expected daily impact',
+        '## 2. Selection rationale and anonymized comparison',
+        '## 3. Measurement evidence',
+        type === 'optimization'
+            ? '## 4. Root cause and reproduction'
+            : '## 4. Observed costly scenario and exact measurement gap',
+        type === 'optimization'
+            ? '## 5. Proposed optimization direction'
+            : '## 5. Smallest sufficient additional measurement',
+        '## 6. Checkable acceptance criteria and independent verification',
+        '## 7. Quality, speed, verification, autonomy, and privacy guardrails',
+        '## 8. Related issues, pull requests, and active OpenSpec changes',
+    ];
+}
+/** Only exact canonical heading lines are immutable template text; user content stays scannable. */
+function withoutCanonicalHeadings(input) {
+    const headings = new Set(canonicalPublicSectionHeadings(inferFindingType(input)));
+    const body = (input.body ?? '')
+        .split('\n')
+        .filter((line) => !headings.has(line.trim()))
+        .join('\n');
+    return [input.title ?? '', body, ...(input.labels ?? [])].join('\n');
+}
 export function validateTokenomicsPublicStructure(input) {
-    const inferred = input.type ??
-        (input.title?.includes('[Tokenomics][Measure]') === true ? 'measurement-gap' : 'optimization');
+    const inferred = inferFindingType(input);
     if (input.title !== undefined &&
         ((inferred === 'optimization' && !input.title.startsWith(TOKENOMICS_OPTIMIZE_TITLE_PREFIX)) ||
             (inferred === 'measurement-gap' && !input.title.startsWith(TOKENOMICS_MEASURE_TITLE_PREFIX)))) {
         return 'the title prefix does not match the frozen finding type';
     }
-    const expected = [
-        '1. Expected daily impact',
-        '2. Selection rationale and anonymized comparison',
-        '3. Measurement evidence',
-        inferred === 'optimization'
-            ? '4. Root cause and reproduction'
-            : '4. Observed costly scenario and exact measurement gap',
-        inferred === 'optimization'
-            ? '5. Proposed optimization direction'
-            : '5. Smallest sufficient additional measurement',
-        '6. Checkable acceptance criteria and independent verification',
-        '7. Quality, speed, verification, autonomy, and privacy guardrails',
-        '8. Related issues, pull requests, and active OpenSpec changes',
-    ];
+    const expected = canonicalPublicSectionHeadings(inferred).map((heading) => heading.slice(3));
     const headings = input.body
         .split('\n')
         .map((line) => /^##\s+(.+?)\s*$/u.exec(line)?.[1])
@@ -888,13 +1054,18 @@ export function checkTokenomicsDisclosure(input) {
     if (PRIVATE_IDENTIFIER.test(text) || UUID.test(text)) {
         return fail('private-identifier', ['session and run identifiers are private operational data']);
     }
-    if (CURRENCY.test(text) || PER_MILLION.test(text) || COMMERCIAL_NUMBER.test(text)) {
+    if (CURRENCY.test(text) ||
+        CURRENCY_NAME.test(text) ||
+        PER_MILLION.test(text) ||
+        PER_UNIT_RATE.test(text) ||
+        COMMERCIAL_NUMBER.test(text)) {
         return fail('commercial-terms', [
             'monetary values, currency amounts, and substituted rates are withheld from public tokenomics findings',
         ]);
     }
+    const userAuthoredText = withoutCanonicalHeadings(input);
     for (const value of input.privateValues ?? []) {
-        if (value.trim() !== '' && text.includes(value)) {
+        if (value.trim() !== '' && userAuthoredText.includes(value)) {
             return fail('private-value', [
                 'the outgoing draft repeats a private configuration or identifier value',
             ]);
@@ -912,14 +1083,20 @@ export function checkTokenomicsDisclosure(input) {
             ]);
         }
     }
-    if (input.mode !== undefined && input.mode !== 'resource') {
+    if (input.mode !== 'resource') {
         const lineAmount = text
             .split('\n')
             .some((line) => (MONETARY_CONTEXT.test(line) || RATE_CONTEXT.test(line)) &&
             hasUnqualifiedAbsoluteNumber(line));
-        const monetaryAmount = CURRENCY.test(text) || tableHasAbsoluteMonetaryAmount(text) || lineAmount;
+        const monetaryAmount = CURRENCY.test(text) ||
+            CURRENCY_NAME.test(text) ||
+            PER_MILLION.test(text) ||
+            PER_UNIT_RATE.test(text) ||
+            tableHasAbsoluteMonetaryAmount(text) ||
+            lineAmount ||
+            hasUnqualifiedNonResourceNumber(text);
         if (monetaryAmount) {
-            if (RESOURCE_QUANTITY.test(text)) {
+            if (RESOURCE_QUANTITY.test(text) || PER_UNIT_RATE.test(text)) {
                 return fail('reconstructible-disclosure', [
                     'an absolute monetary amount paired with a resource quantity could reveal a private commercial term',
                 ]);
@@ -1184,6 +1361,59 @@ function ownerRefusal(record, input) {
     }
     return undefined;
 }
+async function privateTariffDisclosure(root) {
+    const roots = [root];
+    try {
+        const binding = await readTaskBinding(root);
+        const mainRoot = binding?.mainRoot?.trim();
+        if (mainRoot !== undefined && mainRoot !== '' && mainRoot !== root)
+            roots.unshift(mainRoot);
+    }
+    catch {
+        // A missing or unreadable binding leaves the checkout root as the only tariff location.
+    }
+    for (const candidate of roots) {
+        try {
+            const parsed = await loadTokenomicsConfig(candidate);
+            if (!parsed.present || parsed.entries.length === 0)
+                continue;
+            const privateValues = new Set();
+            const substitutedRates = new Set();
+            for (const entry of parsed.entries) {
+                for (const value of [
+                    entry.provider,
+                    entry.model,
+                    entry.currency,
+                    entry.quotaUnit,
+                    entry.allocationBasis,
+                    entry.effectiveFrom,
+                    entry.effectiveTo,
+                    entry.billingPeriodFrom,
+                    entry.billingPeriodTo,
+                ]) {
+                    if (typeof value === 'string' && value.trim() !== '')
+                        privateValues.add(value.trim());
+                }
+                for (const value of [
+                    entry.inputPerMillion,
+                    entry.cacheReadPerMillion,
+                    entry.cacheWritePerMillion,
+                    entry.outputPerMillion,
+                    entry.subscriptionAmount,
+                    entry.billingPeriodQuotaUnits,
+                ]) {
+                    if (typeof value === 'number' && Number.isFinite(value))
+                        substitutedRates.add(value);
+                }
+            }
+            return { privateValues: [...privateValues], substitutedRates: [...substitutedRates] };
+        }
+        catch {
+            // An unreadable optional tariff file cannot supply private values.
+        }
+    }
+    return { privateValues: [], substitutedRates: [] };
+}
 /**
  * Refuse any tokenomics publication that does not match one pending frozen
  * intent, and apply the tokenomics disclosure boundary before the shared
@@ -1216,12 +1446,16 @@ export async function tokenomicsPublishGuard(input) {
     const owner = ownerRefusal(matches[0], input);
     if (owner !== undefined)
         return refuse(owner);
+    const tariffDisclosure = await privateTariffDisclosure(input.root);
     const disclosure = checkTokenomicsDisclosure({
         title: input.title,
         body: input.body,
         labels: input.labels ?? [],
         mode: selection.mode,
         type: selection.type,
+        privateValues: [...(input.privateValues ?? []), ...tariffDisclosure.privateValues],
+        substitutedRates: [...(input.substitutedRates ?? []), ...tariffDisclosure.substitutedRates],
+        resourceQuantities: input.resourceQuantities ?? [],
     });
     if (!disclosure.ok) {
         const recorded = await recordTokenomicsRejection({
