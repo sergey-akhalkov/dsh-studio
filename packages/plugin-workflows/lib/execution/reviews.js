@@ -6,7 +6,7 @@ import { acquireFileLock } from '../admission-lock.js';
 import { writeAtomic } from '../approval-store.js';
 import { CHANGE_NAME } from '../command-parse.js';
 import { reviewIdentityOf } from '../definitions.js';
-import { currentSpecDigest, declaresSkipSpecs, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, reviewedDigestError, } from '../evidence.js';
+import { currentSpecDigest, declaresSkipSpecs, integrationWorkspaceError, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, reviewedDigestError, } from '../evidence.js';
 import { commitIdentity, defaultGit, ignoredForDigest, isAncestor, repositoryRootStrict, resolveCommit, } from '../git.js';
 import { HostAuth } from '../host-auth.js';
 import { integrationConformanceStatus } from '../integration-conformance.js';
@@ -3908,6 +3908,10 @@ export async function verifyArchivedChangeLeadCandidate(input) {
             code: 'MISSING_INTEGRATION_PASS',
             reason: 'the canonical workspace does not hold a current whole-scope integration-review PASS in the integration phase',
         };
+    }
+    const ownership = await integrationWorkspaceError(parsed, input.workspace);
+    if (ownership !== undefined) {
+        return { ok: false, code: 'MISSING_INTEGRATION_PASS', reason: ownership };
     }
     if (Array.isArray(parsed.findings) &&
         parsed.findings.some((finding) => isRecord(finding) && finding.severity === 'P0')) {

@@ -1400,6 +1400,60 @@ describe('reviewed revision evidence', () => {
     ).toMatchObject({ verdict: 'PASS' })
   })
 
+  it('refuses an integration PASS bound to a foreign, missing, or unresolvable workspace', async () => {
+    const { root, reviewed, digest } = await fixture()
+    const container = await tempWorkspace()
+    const other = join(container, 'other')
+    git(root, 'worktree', 'add', '--detach', other, reviewed)
+    const path = '.dsh/workflows/records/integration-review/auth/integration.json'
+    const record = JSON.parse(await readFile(join(root, ...path.split('/')), 'utf8')) as Record<
+      string,
+      unknown
+    >
+    const definitions = loadShippedDefinitions()
+    const integration = integrationReviewEvidence(definitions, {
+      installed: new Set(),
+      enabled: new Set(),
+    })
+    const definition = definitions.find((entry) => entry.id === 'integration-review')
+    const step = definition?.steps.find((entry) => entry.executor === 'review')
+    if (integration === undefined || definition === undefined || step === undefined) {
+      throw new Error('the integration definition is missing')
+    }
+    for (const workspace of [
+      other,
+      '',
+      'relative-workspace',
+      join(container, 'missing-workspace'),
+    ]) {
+      await writeArtifact(root, path, `${JSON.stringify({ ...record, workspace })}\n`)
+      expect(
+        (
+          await verifyEvidence(integrationEvidence, {
+            workspace: root,
+            values,
+            runGit: defaultGit,
+          })
+        ).ok,
+      ).toBe(false)
+      const summary = await reviewSummary(root, 'auth', undefined, {
+        integration,
+        runGit: defaultGit,
+      })
+      expect(summary?.integration).toMatchObject({ verdict: 'PASS', current: false })
+      expect(
+        await readSettledReviewRound({
+          workspace: root,
+          definition,
+          step,
+          change: 'auth',
+          digests: [],
+          scopeDigests: [digest],
+        }),
+      ).toBeUndefined()
+    }
+  })
+
   it('refuses explicit recovery of an unbound PASS but reuses a confirmed PASS', async () => {
     const { root, reviewed } = await fixture()
     const path = '.dsh/workflows/records/integration-review/auth/integration.json'
@@ -1451,6 +1505,7 @@ describe('reviewed revision evidence', () => {
       change: 'auth',
       phase: 'integration',
       scope: 'whole',
+      workspace: root,
       digest,
       reviewedHead: reviewed,
       verdict: 'PASS',

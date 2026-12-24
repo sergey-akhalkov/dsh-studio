@@ -1437,6 +1437,25 @@ describe('integration review summary', () => {
     expect(summary?.tasks).toMatchObject({ checked: 1, passed: 0, missing: ['1.1'] })
   })
 
+  it('reports an integration PASS bound to another or unresolvable workspace as not current', async () => {
+    const workspace = await tempWorkspace()
+    const other = await tempWorkspace()
+    const specDigest = await completePlan(workspace)
+    gitRepo(workspace)
+    const scopeDigest = await scopedDigestOf(workspace, specDigest)
+    for (const recorded of [other, '', 'relative-workspace', join(other, 'missing-workspace')]) {
+      await writeJson(
+        workspace,
+        INTEGRATION_RECORD,
+        integrationValue(recorded, 'a'.repeat(64), { scopeDigest }),
+      )
+      const summary = await reviewSummary(workspace, CHANGE, undefined, {
+        integration: shippedIntegrationEvidence(),
+      })
+      expect(summary?.integration).toMatchObject({ verdict: 'PASS', current: false })
+    }
+  })
+
   it('reports a current legacy full-tree integration PASS', async () => {
     const workspace = await tempWorkspace()
     const specDigest = await completePlan(workspace)

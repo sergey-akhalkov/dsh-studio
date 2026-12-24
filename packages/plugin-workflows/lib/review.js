@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CHANGE_NAME } from './command-parse.js';
 import { retryReviewDefinitionId, reviewIdentityOf, reviewStoreOf, } from './definitions.js';
-import { cleanTransitionWorktreeCurrent, currentSpecDigest, declaresSkipSpecs, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, reviewDigest, verifyEvidence, } from './evidence.js';
+import { cleanTransitionWorktreeCurrent, currentSpecDigest, declaresSkipSpecs, integrationWorkspaceError, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, reviewDigest, verifyEvidence, } from './evidence.js';
 import { isInside } from './fs-change.js';
 import { defaultGit, repositoryRoot, resolveCommit, worktreeDigest } from './git.js';
 import { verifyCleanIntegrationCoverage, verifyScopedIntegrationCurrent, } from './merge-authorization.js';
@@ -2233,6 +2233,11 @@ export async function readSettledReviewRound(input) {
     // never suppress this phase's trigger.
     if (record.phase !== reviewPhase(spec.scope, spec.phase))
         return undefined;
+    if (spec.phase === 'integration' || record.rule === 'integration-review') {
+        const ownership = await integrationWorkspaceError(record, input.workspace);
+        if (ownership !== undefined)
+            return undefined;
+    }
     if (spec.scope === 'task' && record.taskId !== input.recordId)
         return undefined;
     if (record.verdict === 'ERROR' && !isTerminalReviewRecord(record))

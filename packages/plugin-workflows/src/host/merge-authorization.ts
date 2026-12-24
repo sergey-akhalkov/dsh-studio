@@ -1,20 +1,11 @@
-import {
-  mkdir,
-  mkdtemp,
-  readdir,
-  realpath,
-  rename,
-  rm,
-  stat,
-  unlink,
-  writeFile,
-} from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, isAbsolute, join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { CHANGE_NAME } from './command-parse.js'
 import {
   cleanTransitionWorktreeCurrent,
   currentSpecDigest,
+  integrationWorkspaceError,
   MAX_REVIEW_RECORD_BYTES,
   readWorkspaceFile,
   reviewedDigestError,
@@ -1392,6 +1383,8 @@ export async function verifyCleanIntegrationCoverage(input: {
   if (record.verdict !== 'PASS') {
     return { ok: false, detail: `the current integration verdict is ${String(record.verdict)}` }
   }
+  const ownership = await integrationWorkspaceError(record, workspace)
+  if (ownership !== undefined) return { ok: false, detail: ownership }
   const conformance = await integrationConformanceRecordError({ workspace, change, record })
   if (conformance !== undefined) return { ok: false, detail: conformance }
   const binding = integrationBindingError(record, workspace)
@@ -1874,36 +1867,6 @@ function denial(reason: string): MergeAuthorization {
 function bounded(text: string): string {
   const single = text.replace(/\s+/gu, ' ').trim()
   return single.length <= 320 ? single : `${single.slice(0, 319)}…`
-}
-
-/** The canonical case-folded workspace path, or undefined when it cannot be resolved. */
-async function canonicalWorkspacePath(value: string): Promise<string | undefined> {
-  if (!isAbsolute(value)) return undefined
-  const real = await realpath(value).catch(() => undefined)
-  if (real === undefined) return undefined
-  const unified = real.replaceAll('\\', '/').replace(/\/+$/u, '')
-  return process.platform === 'win32' ? unified.toLowerCase() : unified
-}
-
-/** Why an integration record does not belong to this canonical worktree, if it does not. */
-async function integrationWorkspaceError(
-  record: Readonly<Record<string, unknown>>,
-  workspace: string,
-): Promise<string | undefined> {
-  const recorded = record.workspace
-  if (typeof recorded !== 'string' || recorded.trim() === '') {
-    return 'the integration record names no workspace'
-  }
-  const [current, owning] = await Promise.all([
-    canonicalWorkspacePath(workspace),
-    canonicalWorkspacePath(recorded),
-  ])
-  if (current === undefined) return 'the current workspace cannot be resolved canonically'
-  if (owning === undefined) {
-    return 'the integration record workspace cannot be resolved canonically'
-  }
-  if (current !== owning) return 'the integration record belongs to another workspace'
-  return undefined
 }
 
 /** The integration review PASS record, or the reason it cannot authorize a merge. */

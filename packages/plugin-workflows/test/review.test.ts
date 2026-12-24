@@ -4006,6 +4006,31 @@ describe('integration review worktree binding', () => {
       expect(await readSettledReviewRound(input)).toBeDefined()
     })
 
+    it('does not settle an integration PASS bound to another workspace', async () => {
+      const root = await workspace()
+      roots.push(root)
+      const other = await mkdtemp(join(tmpdir(), 'workflows-review-other-'))
+      roots.push(other)
+      const definition = integrationDefinition()
+      const step = definition.steps[0]
+      if (step === undefined) throw new Error('integration step missing')
+      const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_BEFORE)
+      const input = {
+        workspace: root,
+        definition,
+        step,
+        change: 'auth',
+        digests: [digest],
+        scopeDigests: [],
+      }
+      for (const foreign of [other, '', 'relative-workspace', join(other, 'missing-workspace')]) {
+        await writeIntegrationPrior(root, { verdict: 'PASS', overrides: { workspace: foreign } })
+        expect(await readSettledReviewRound(input)).toBeUndefined()
+      }
+      await writeIntegrationPrior(root, { verdict: 'PASS' })
+      expect(await readSettledReviewRound(input)).toMatchObject({ verdict: 'PASS' })
+    })
+
     it('rejects focused rounds that drop a prior gap link or blocking class', async () => {
       const root = await workspace()
       roots.push(root)
