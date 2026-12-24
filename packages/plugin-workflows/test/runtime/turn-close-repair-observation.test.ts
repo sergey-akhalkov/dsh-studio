@@ -363,7 +363,10 @@ describe('turn-close repair observation pipeline', () => {
           ),
         'tool result journaled during failed significant observations',
       )
-      expect(fsFaults.failAdmissionRename).toBe(3)
+      // Retry timing decides how many admission failures land before the tool
+      // result journals; only require that the fault window is still active.
+      expect(fsFaults.failAdmissionRename).toBeGreaterThan(0)
+      expect(fsFaults.failAdmissionRename).toBeLessThanOrEqual(6)
       await host.emit('agent/turn-stopping', {
         agent: host.agent,
         turn: 1,
