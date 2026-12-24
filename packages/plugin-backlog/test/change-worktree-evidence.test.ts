@@ -57,7 +57,7 @@ const IDENTITY = {
 const AUTH = HostAuth.fromKey(Buffer.from('d'.repeat(64), 'hex'))
 const EXEC = {
   agent: { session: { id: 'session-1', header: { cwd: '' } } },
-} as never
+} as Record<string, unknown>
 
 const MAIN_SPEC = `# auth Specification
 
@@ -667,7 +667,7 @@ describe('dedicated change worktree evidence', () => {
     })
     const scanned = (await monitor.execute(
       { action: 'scan', runId: 'run-monitor' },
-      { ...EXEC, agent: { session: { id: 'session-1', header: { cwd: root } } } },
+      { ...EXEC, agent: { session: { id: 'session-1', header: { cwd: root } } } } as never,
     )) as {
       decisions?: Array<{ action: string; reasons?: string[] }>
     }
@@ -680,7 +680,7 @@ describe('dedicated change worktree evidence', () => {
     })
     const approved = (await monitor.execute(
       { action: 'approve', pullRequest: 5, runId: 'run-monitor' },
-      { ...EXEC, agent: { session: { id: 'session-1', header: { cwd: root } } } },
+      { ...EXEC, agent: { session: { id: 'session-1', header: { cwd: root } } } } as never,
     )) as { ok: boolean; reason?: string }
     expect(approved).toMatchObject({ ok: true })
     const receipt = await readReceipt(workspace, 'auth', AUTH)
@@ -688,7 +688,7 @@ describe('dedicated change worktree evidence', () => {
     expect(await verifyWholeSpecRecord(workspace, 'auth')).toMatchObject({ ok: true })
     const waiting = (await monitor.execute(
       { action: 'scan', runId: 'run-monitor-2' },
-      { ...EXEC, agent: { session: { id: 'session-1', header: { cwd: root } } } },
+      { ...EXEC, agent: { session: { id: 'session-1', header: { cwd: root } } } } as never,
     )) as { decisions?: Array<{ action: string; reasons?: string[] }> }
     expect(waiting.decisions?.[0]?.action).toBe('review')
     await write(
