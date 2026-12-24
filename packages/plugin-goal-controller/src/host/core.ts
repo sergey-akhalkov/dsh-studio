@@ -769,10 +769,11 @@ function applyPendingTechnicalWait(record: ExecutionRecord, now: number): Execut
     return record
   }
   const waitAction = `Wait for the external technical condition until ${new Date(wait).toISOString()}, then continue automatically.`
+  const nextAction = record.nextAction ?? waitAction
   if (record.state === 'RETRY_WAIT') {
     return withDefined(record, {
       nextDueAt: Math.max(record.nextDueAt ?? now, wait),
-      nextAction: waitAction,
+      nextAction,
       lastDecision: {
         at: now,
         code: 'technical-wait',
@@ -783,7 +784,7 @@ function applyPendingTechnicalWait(record: ExecutionRecord, now: number): Execut
   return withDefined(record, {
     state: 'RETRY_WAIT',
     nextDueAt: wait,
-    nextAction: waitAction,
+    nextAction,
     lastDecision: {
       at: now,
       code: 'technical-wait',
@@ -921,14 +922,21 @@ function applyCompletedOutcome(
   for (const item of evidence ?? []) progress = boundedPush(progress, item)
   if (failedApproach !== undefined && failedApproach.trim() !== '') {
     const approach = failedApproach.trim()
-    const detail = failureDetail?.trim() || 'tool reported an error'
+    const noEffect = approach.toLowerCase().includes('no-effect')
+    const detail =
+      failureDetail?.trim() ||
+      (noEffect ? 'no observable progress or concrete action' : 'tool reported an error')
     const signature = `${approach.toLowerCase()} \u2192 ${detail.toLowerCase()}`
     const repeated = record.lastFailureSignature === signature
     const repeatedFailureCount = repeated ? record.repeatedFailureCount + 1 : 1
     const nextAction =
       repeatedFailureCount >= 2
-        ? `Diagnose the repeated tool failure (${approach}; ${detail}): inspect the actual error, change the approach or decompose the objective, and do not repeat the same unsuccessful action.`
-        : `The round completed but this action failed (${approach}; ${detail}). Inspect the error and adjust the approach before continuing toward revision ${goal.revision}.`
+        ? noEffect
+          ? `Diagnose the repeated ineffective approach (${approach}; ${detail}): inspect the actual result, change the approach or decompose the objective, and do not repeat the same unsuccessful action.`
+          : `Diagnose the repeated tool failure (${approach}; ${detail}): inspect the actual error, change the approach or decompose the objective, and do not repeat the same unsuccessful action.`
+        : noEffect
+          ? `The round completed but made no confirmed progress (${approach}; ${detail}). Inspect the result and adjust the approach before continuing toward revision ${goal.revision}.`
+          : `The round completed but this action failed (${approach}; ${detail}). Inspect the error and adjust the approach before continuing toward revision ${goal.revision}.`
     return withDefined(record, {
       state: 'READY',
       nextDueAt: now,
@@ -946,8 +954,12 @@ function applyCompletedOutcome(
           repeatedFailureCount >= 2 ? 'ineffective-approach' : 'round-completed-with-tool-failure',
         reason:
           repeatedFailureCount >= 2
-            ? 'repeated identical tool failure without confirmed progress; strategy change required'
-            : 'round completed with a failed tool action; diagnostic follow-up required',
+            ? noEffect
+              ? 'repeated identical ineffective approach without confirmed progress; strategy change required'
+              : 'repeated identical tool failure without confirmed progress; strategy change required'
+            : noEffect
+              ? 'round completed without confirmed progress; diagnostic follow-up required'
+              : 'round completed with a failed tool action; diagnostic follow-up required',
         detail,
       },
     })
@@ -1287,6 +1299,27 @@ function reconcileBlockedGoal(
         nextAction: undefined,
       }),
       changed: revisionChanged || record.revision !== goal.revision,
+    }
+  }
+  if (!revisionChanged && record.state === 'RETRY_WAIT' && (record.nextDueAt ?? 0) > now) {
+    return { record, changed: false }
+  }
+  if (options.historyUnavailable === true) {
+    const due = now + (options.reconcileIntervalMs ?? DEFAULT_RECONCILE_INTERVAL_MS)
+    return {
+      record: withDefined(record, {
+        revision: goal.revision,
+        state: 'RETRY_WAIT',
+        nextDueAt: due,
+        nextAction:
+          'Session history is temporarily unavailable; defer the blocked-goal ceiling decision and resume until journal limits can be verified.',
+        lastDecision: {
+          at: now,
+          code: 'history-unavailable',
+          reason: 'blocked goal technical decision deferred until session history is readable',
+        },
+      }),
+      changed: true,
     }
   }
   // A legacy technical block, model self-report, or exhausted old counter has no
@@ -2655,7 +2688,9 @@ export function decide(input: {
       state: 'RETRY_WAIT',
       nextDueAt: technicalWait,
       technicalWaitUntil: technicalWait,
-      nextAction: `Wait for the external technical condition until ${new Date(technicalWait).toISOString()}, then continue automatically.`,
+      nextAction:
+        record.nextAction ??
+        `Wait for the external technical condition until ${new Date(technicalWait).toISOString()}, then continue automatically.`,
       lastDecision: {
         at: now,
         code: 'technical-wait',

@@ -1510,3 +1510,66 @@ describe('read-only status projection', () => {
     expect(JSON.stringify(initial)).toBe(frozen)
   })
 })
+
+describe('former internal budgets', () => {
+  it('continues past the former 5000-round technical ceiling while keeping an explicit owner limit binding', () => {
+    const atCeiling = goal({ maxGoalRounds: 5000, roundsStarted: 5000 })
+    const previous: ExecutionRecord = {
+      ...createRecord('session-1', atCeiling, T0),
+      state: 'READY',
+      nextDueAt: T0,
+    }
+    const raised = decide({
+      goal: atCeiling,
+      previous,
+      event: { kind: 'timer' },
+      options: options(T0),
+    })
+    expect(raised.goalAction).toEqual({ kind: 'edit-cap', maxGoalRounds: 6000 })
+    expect(raised.record?.state).toBe('READY')
+    const next = decide({
+      goal: goal({ maxGoalRounds: 6000, roundsStarted: 5000 }),
+      previous: raised.record as ExecutionRecord,
+      event: { kind: 'timer' },
+      options: options(T0 + 1),
+    })
+    expect(next.startAttempt).toBe(true)
+    expect(next.record?.state).toBe('RUNNING')
+
+    const explicitPrevious: ExecutionRecord = {
+      ...createRecord('session-1', atCeiling, T0, 5000),
+      state: 'READY',
+      nextDueAt: T0,
+    }
+    const limited = decide({
+      goal: atCeiling,
+      previous: explicitPrevious,
+      event: { kind: 'timer' },
+      options: options(T0),
+    })
+    expect(limited.startAttempt).toBe(false)
+    expect(limited.record?.state).toBe('WAITING_USER')
+    expect(limited.goalAction?.kind).toBe('block')
+  })
+
+  it('keeps scheduling after more retries and repeated failures than the former review and recovery counters', () => {
+    const previous: ExecutionRecord = {
+      ...createRecord('session-1', goal(), T0),
+      state: 'RETRY_WAIT',
+      retryCount: 100,
+      repeatedFailureCount: 12,
+      lastFailureSignature: 'provider-error:same',
+      nextDueAt: T0 + 10,
+      nextAction: 'Retry the accepted objective automatically.',
+    }
+    const result = decide({
+      goal: goal(),
+      previous,
+      event: { kind: 'timer' },
+      options: options(T0 + 10),
+    })
+    expect(result.startAttempt).toBe(true)
+    expect(result.record?.state).toBe('RUNNING')
+    expect(result.record?.attempt?.round).toBe(1)
+  })
+})

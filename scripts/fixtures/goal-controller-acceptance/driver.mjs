@@ -151,6 +151,7 @@ export function apply(ctx) {
     const crashMode = process.env.GC_CRASH_MODE ?? ''
     let crashed = false
     let resolvedSent = false
+    let ownerDataStage = 0
     let statusProbeSent = false
     let secondSentAt = 0
     let lastRecordLine = ''
@@ -207,11 +208,43 @@ export function apply(ctx) {
       if (workerRounds.has(round)) {
         log(`INJECT_WORKER_FAILURE round=${round}`)
         setTimeout(() => {
-          try {
-            void gc?.notify(agent.id, { kind: 'worker-event', detail: 'injected worker failure' })
-          } catch {
-            log('INJECT_WORKER_FAILURE_FAILED')
-          }
+          void (async () => {
+            try {
+              if (gc === undefined) throw new Error('goalController service unavailable')
+              const before = gc.record(agent.id)
+              const countGoals = () => {
+                const events =
+                  typeof agent.session.snapshotEvents === 'function'
+                    ? agent.session.snapshotEvents()
+                    : (agent.session.events ?? [])
+                return events.filter(
+                  (event) => event.type === 'user/message' && event.data?.source?.kind === 'goal',
+                ).length
+              }
+              const messagesBefore = countGoals()
+              await gc.notify(agent.id, { kind: 'worker-event', detail: 'injected worker failure' })
+              await sleep(40)
+              const after = gc.record(agent.id)
+              const messagesAfter = countGoals()
+              const sameAttempt =
+                before?.attempt?.id !== undefined && before.attempt.id === after?.attempt?.id
+              log(`WORKER_FAILURE_NOTIFY ok=true attempt=${String(after?.attempt?.id)}`)
+              log(
+                `WORKER_FAILURE_REACTION state=${String(after?.state)} sameAttempt=${String(sameAttempt)} messages=${messagesBefore}->${messagesAfter}`,
+              )
+              if (
+                sameAttempt !== true ||
+                after?.state !== 'RUNNING' ||
+                messagesBefore !== messagesAfter
+              ) {
+                log('WORKER_FAILURE_REACTION_INVALID')
+                process.exit(4)
+              }
+            } catch (error) {
+              log(`INJECT_WORKER_FAILURE_FAILED ${String(error?.message ?? error)}`)
+              process.exit(4)
+            }
+          })()
         }, 20)
       }
       if (editRound === round) {
@@ -430,6 +463,50 @@ export function apply(ctx) {
         })
       }
 
+      if (
+        process.env.GC_OWNER_DATA_TEST === '1' &&
+        ownerDataStage === 0 &&
+        agent.status === 'idle' &&
+        record?.state === 'WAITING_USER' &&
+        record.blocker?.category === 'owner-held-data' &&
+        gc
+      ) {
+        ownerDataStage = 1
+        log(`OWNER_DATA_BLOCKED action="${record.blocker.action ?? '-'}"`)
+        agent.followup({
+          id: randomUUID(),
+          role: 'user',
+          content: [{ type: 'text', text: 'I am still working on it.' }],
+          source: { kind: 'user' },
+        })
+        const deadline = Date.now() + 3000
+        let after = gc.record(agent.id)
+        while (Date.now() < deadline) {
+          await sleep(100)
+          after = gc.record(agent.id)
+          if (after?.lastDecision?.code !== record.lastDecision.code) break
+        }
+        await sleep(100)
+        after = gc.record(agent.id)
+        const stillWaiting =
+          after?.state === 'WAITING_USER' &&
+          ctx.goals.get(agent)?.roundsStarted === 1 &&
+          after.blocker?.category === 'owner-held-data'
+        log(`OWNER_DATA_INSUFFICIENT waiting=${String(stillWaiting)} state=${String(after?.state)}`)
+        if (!stillWaiting) {
+          log('OWNER_DATA_INSUFFICIENT_FAILED')
+          process.exit(4)
+        }
+        ownerDataStage = 2
+        log('OWNER_DATA_SUFFICIENT_SENT')
+        agent.followup({
+          id: randomUUID(),
+          role: 'user',
+          content: [{ type: 'text', text: 'The project registration number is PRJ-4242.' }],
+          source: { kind: 'user' },
+        })
+      }
+
       if (exitOn === 'paused_quiet' && goal?.phase === 'paused' && record?.state === 'PAUSED') {
         if (!secondSentAt) {
           secondSentAt = Date.now()
@@ -459,7 +536,7 @@ export function apply(ctx) {
           `DRIVER_DONE ${exitOn} goal=${snapshot ?? 'undefined'} recordState=${record?.state ?? '-'}`,
         )
         await flushSession(ctx, agent)
-        await sleep(50)
+        await sleep(300)
         process.exit(0)
       }
     }

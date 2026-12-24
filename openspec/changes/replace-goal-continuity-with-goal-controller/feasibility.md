@@ -49,7 +49,7 @@ blocker.
 
 | Task | Result | Evidence |
 | --- | --- | --- |
-| 1.1 | Pass (isolated composition only) | Dump-config proved the stock driver disabled while goal, command-goal, tool-goal, and agent-loop remained enabled. Real headless probe created a goal through `create_goal` and executed attributed goal rounds, and the added `goal_command_dispatcher` probe invokes `/goal` through the real DSH command dispatcher (`ctx.commands.execute`, `command/run`/`command/done` journaled, `Goal created`) with `goal-round-driver` disabled and the legacy supervisor absent; the controller executed one attributed round and completed with verified evidence. This proves exclusive startup in an isolated probe only. The shipped setup keeps `dsh-studio-goal-controller` disabled and preserves the previous stock-driver plus legacy-supervisor composition; target activation remains blocked by the open prerequisites below. |
+| 1.1 | Pass | Dump-config proved the stock driver disabled while goal, command-goal, tool-goal, and agent-loop remained enabled. Real headless probe created a goal through `create_goal` and executed attributed goal rounds, and the added `goal_command_dispatcher` probe invokes `/goal` through the real DSH command dispatcher (`ctx.commands.execute`, `command/run`/`command/done` journaled, `Goal created`) with `goal-round-driver` disabled and the legacy supervisor absent; the controller executed one attributed round and completed with verified evidence. This row records the isolated exclusive-startup probe; the shipped setup now activates the same target composition (see 6.1 and Closure status), while the earlier baseline composition is retained only for the downgrade rehearsal. |
 | 1.2 | Pass | Headless probe journaled `goal/change create`, then controller `user/message` with source `{kind:"goal", goalId, revision, round:1}`; DSH counted round 1. Model `update_goal complete` hit `tools/pre-execute` and was denied with "Completion is a proposal for Goal Controller verification"; it was not committed. In the isolated web host, round 2 failed default verification, round 3's structured login/MFA-style blocker was accepted, `goal/change block` advanced to phase `blocked` revision 2 with `blockedReason.code=owner-action-required`, and the persisted record ended `WAITING_USER` with the validated blocker at revision 2. |
 | 1.3 | Pass | After headless exit, an isolated `dsh web --no-open --port 0` Host started on the same temporary `DSH_HOME`; cold discovery found the unfinished persisted session, restored it through `sessionController.resolveAgent`, and ran round 2 and then round 3 with no owner message. Log excerpts: `user/message goal ... round:2`, `turn/end {"kind":"completed"}`, `user/message goal ... round:3`, then `event goal/change block phase=blocked rev=2`. |
 | 1.4 | Pass | Real isolated DSH 0.2.2-rc.2 runs via `scripts/goal-controller-acceptance.ts`: `crash_before_admission` persists a queued claim, kills the process before admission, and restart admits round 1 exactly once; `crash_after_admission_missing_ack` journals the admitted goal message, kills the process, strips the persisted `admitted` acknowledgement to simulate a crash before ack, and restart reconciles admission from session history without resubmitting round 1 (recovery continues at round 2); `durable_owner_stop_restart` persists PAUSED from UI Stop and keeps it across restart and an ordinary message with no new goal round. Deterministic runtime tests additionally cover queue/pre-step rejection, expired claims, and stale duplicate messages. |
@@ -69,12 +69,12 @@ blocker.
 ## Integration findings
 
 - The stock driver and legacy supervisor are separate Cordis rows; the setup
-  patch can disable `goal-round-driver` and run `dsh-studio-goal-continuity`
+  patch disables `goal-round-driver` and runs `dsh-studio-goal-continuity`
   with `supervise: false`, leaving its `work_checkpoint` tool and checkpoint
-  close gates mounted for Workflows. Until production activation, the shipped
-  setup instead leaves `dsh-studio-goal-controller` disabled and keeps the
-  previous stack enabled; the isolated probes explicitly disable the stock
-  driver and exclude the legacy supervisor row.
+  close gates mounted for Workflows. This is the current shipped target
+  composition (see 6.1); the isolated pre-activation probes explicitly disable
+  the stock driver and exclude the legacy supervisor row, and the downgrade
+  rehearsal restores the prior baseline release with the previous stack enabled.
 - A plugin in the installed setup bundle cannot value-import
   `@deepseek-ai/dsh-session` or `@deepseek-ai/dsh-llm` (those packages are not
   installed under the setup vendor tree, and a second copy would not share the
@@ -161,7 +161,7 @@ target mode.
 | --- | --- | --- |
 | `reachable_completion` | 4.4, 7.5 | Mock model called real `write` tool, then `goal_controller_propose_completion` at goal revision 1; controller mechanical verifier checked the workspace artifact and emitted `goal/change complete`; exactly one goal round admitted, zero manual continue/resume messages, no further rounds. |
 | `stress_100_and_50` | 1.5, 7.1 | 50 injected provider failures followed by 100 intermediate answers and a verified completion: 151 goal rounds, each admitted once; ceiling edits 5→55→105→155 in the same live Host; final record `COMPLETED`, `retryCount=0`. |
-| `fault_injection_real_loop` | 7.2 | Real loop: round 1 `max-tokens` (context restore retry); round 2 denied `update_goal complete` proposal (missing evidence corrective round); rounds 3–4 hook guard resets (repeated failure changed next action to diagnosis); round 5 worker-failure notification without competing wake; round 6 verification returned unavailable, then malformed, then verified on third automatic verification attempt. Six goal rounds each admitted once, final `COMPLETED`. Queue rejection/pre-step rejection are covered by deterministic runtime fault tests. |
+| `fault_injection_real_loop` | 7.2 | Real loop: round 1 `max-tokens` (context restore retry); round 2 denied `update_goal complete` proposal (missing evidence corrective round); rounds 3–4 hook guard resets (repeated failure changed next action to diagnosis); round 5 worker-failure notification was awaited and observed on the live attempt with no competing wake, then the simulated worker failure scheduled a provider-error retry; round 6 verification returned unavailable, then malformed, then verified on third automatic verification attempt. Six goal rounds each admitted once, final `COMPLETED`. Deterministic runtime tests also cover lost round-end reconciliation on the periodic timer, queue/pre-step rejection followed by admission and verified completion, and worker-event/queue failure reactions when delivery is absent or fails. |
 | `crash_before_admission` | 1.4, 7.3 | Process exited 137 with a persisted `RUNNING` claim `queued` and zero admitted goal messages; restart removed the stale queued message, claimed once, and completed with round 1 admitted exactly once. |
 | `crash_after_admission_missing_ack` | 1.4, 7.3 | Process exited 137 after the goal round was journaled and streamed; test rewrote persisted attempt status back to `queued` and removed `admittedAt`/`turn`; restart reconstructed admission from session history, did not duplicate round 1, reconciled the uncertain outcome with diagnosis, continued at round 2 and completed. |
 | `crash_after_side_effect` | 7.3 | Real `write` tool created `side-effect.txt`; process exited 137 before turn end; restart wake contained `diagnose=true inspect=true` and unknown-outcome next action; next round inspected the existing file, did not repeat the write, and verified completion using that artifact. File content remained one recorded effect; round 1 still admitted once. |
@@ -171,8 +171,9 @@ target mode.
 | `restart_during_verification` | 7.4 | Process exited 137 while the external semantic verifier call was pending after turn end; restart verified the pending proposal against the existing workspace artifact using the mechanical verifier, completed, and started no new model round (round 1 admitted once). |
 | `synthetic_local_owner_mfa` | 4.3, 4.4, 4.7 | Structured login/MFA-category blocker accepted by the production `goalControllerBlockerVerifier` through the fresh-context `goal-evaluator` subagent with the exact owner action, projected to blocked phase, record `WAITING_USER`, and no model rounds while unresolved. The local owner approval marker observed by the production probe resolver (`GC_NO_DEPENDENCY_NOTIFY=1`, no notification payload) resumes the controller automatically at round 2, which verifies completion. No external credential or MFA service is used. |
 | `installed_setup_owner_mfa` | 4.7, 6.1, 7.6 | Packs and installs `@dsh-studio/setup` into an isolated `ci` profile from the headless template, then runs the same synthetic/local MFA scenario with no test providers. The installed target composition rejects/accepts through production services, waits in `WAITING_USER`, observes the local owner approval through the owner-configured probe, resumes automatically, and reaches verified `COMPLETED`. |
+| `installed_setup_owner_held_data` | 6.1, 7.6 | Packs and installs `@dsh-studio/setup` with the shipped empty `ownerDependencyProbes` and runs `owner_held_data` with no test providers. An insufficient owner reply leaves the validated dependency `WAITING_USER` with no model round; the independent fresh-context `goal-evaluator` dependency observer recognizes the later concrete registration number, automatically resumes the blocked goal, and reaches verified `COMPLETED`. |
 | `independent_semantic_verification` | 4.4 | Production `goalControllerVerifier` confirms a non-mechanical `assessment` criterion through the fresh-context `goal-evaluator` subagent; a separate run injects one refusal, observes corrective work, and completes on the later independent confirmation. Mechanical missing evidence cannot be overridden. |
-| `downgrade_rehearsal` | 6.3 | New stack left unfinished active goal at `RETRY_WAIT`; prior composition (stock `goal-round-driver` enabled + legacy `goal-continuity` with `supervise: true`, no controller) started on same session/workspace: session id, history, goal objective and durable controller record bytes were unchanged; after explicit owner `/goal resume` (prior stock driver disarms on restart), prior driver ran round 2 and stock supervisor row mounted without rejecting the session. |
+| `downgrade_rehearsal` | 6.3 | New installed stack left an unfinished active goal at `RETRY_WAIT` with a persisted owner `/goal` create decision. The release setup was actually replaced in the profile with the packed `v10.0.0` setup; dump-config showed legacy `goal-continuity` with `supervise: true` and the new controller disabled. On the same session/workspace, all persisted prior session events (including the original goal objective and owner command) remained an identical prefix before round 2 was appended, and durable controller record bytes were frozen; the restored prior supervisor observed owner resume and ran round 2 without rejecting the session. |
 | `goal_command_dispatcher` | 1.1 | Isolated DSH profile with `goal-round-driver` disabled, legacy supervisor absent, and built controller inserted: driver dispatched `/goal Acceptance objective: ...` through `ctx.commands.execute`; `command/run`/`command/done` journaled, `Goal created`, `goal/change create` journaled, exactly one native attributed controller round, verified artifact and `COMPLETED`, no manual continuation. |
 | `goal_status_retry_wait` | 2.5 | Isolated DSH 0.2.2-rc.2 profile with retry wait durable and future; driver dispatched `/goal` with no arguments through `ctx.commands.execute`: native output includes `Status: active`, `Execution: RETRY_WAIT`, and `Next automatic attempt: <finite future ISO time matching nextDueAt>` without mutating the record. |
 
@@ -193,20 +194,37 @@ target mode.
   corrective/retry policy.
 - **Blocker confirmation and observation**: complete through
   `goalControllerBlockerVerifier` and `goalControllerBlockerResolver` OS probes
-  configured by the owner in `ownerDependencyProbes`. Unbound notifications
-  only trigger an authoritative re-check; bound payload proofs still require
-  the current goal id, revision, and dependency category/action.
+  configured by the owner in `ownerDependencyProbes`. When no probe matches
+  `owner-held-data` or `authority`, the production resolver independently judges
+  whether the latest owner message after the validated blocker actually supplies
+  the requested data or authority; insufficient replies remain unresolved. Unbound
+  notifications only trigger an authoritative re-check; bound payload proofs
+  still require the current goal id, revision, and dependency category/action.
 - **Synthetic/local owner-only acceptance**: complete for the owner-approved
   synthetic/local login/MFA scope. `installed_setup_owner_mfa` runs the packed
   installed setup with the production provider and probe, writes only the local
   owner approval fixture, and verifies automatic continuation and completion.
+- **Review repair regressions**: the first live Workflows review wave found
+  conformance gaps that are covered by deterministic tests and the refreshed
+  isolated acceptance run. Runtime tests cover blocked-goal history deferral, a
+  known quota reset recovered from a settled journal round with an empty record
+  store, blocked-goal edit backoff, max-tokens context recovery across an
+  external wait, repeated no-effect completed answers, lost round-end recovery
+  on the periodic timer, queue rejection followed by verified completion,
+  automatic legacy resume versus explicit owner `/goal resume` evidence, and
+  Stop/objective-edit races against pending verification plus restart. Core
+  tests cover continuation past the former 5000-round ceiling and former
+  recovery/review counters without overriding an explicit owner limit.
+  Services tests cover independent evaluation of owner-held-data replies with
+  no configured probes, including stale, insufficient, and malformed cases;
+  `installed_setup_owner_held_data` proves the packed setup path.
 - **Acceptance result**: full isolated suite on DSH 0.2.2-rc.2, 2026-12-25:
-  **16/16 scenarios passed**, including `reachable_completion`,
+  **17/17 scenarios passed**, including `reachable_completion`,
   `independent_semantic_verification`, `stress_100_and_50`,
   `fault_injection_real_loop`, crash/restart scenarios, `durable_owner_stop_restart`,
   `objective_edit_race`, `restart_during_verification`,
   `synthetic_local_owner_mfa`, `goal_command_dispatcher`,
-  `installed_setup_owner_mfa`, `goal_status_retry_wait`, and
+  `installed_setup_owner_mfa`, `installed_setup_owner_held_data`, `goal_status_retry_wait`, and
   `downgrade_rehearsal`. Reproduce with:
 
   ```powershell

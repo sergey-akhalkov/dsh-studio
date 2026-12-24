@@ -75,6 +75,23 @@ class AcceptanceAdapter extends LlmAdapter {
     const isGoalRound = userText.includes('Goal Controller round')
     const isBlockerEvaluator = userText.includes('GOAL_EVALUATOR:BLOCKER_CONFIRMATION')
     const isCompletionEvaluator = userText.includes('GOAL_EVALUATOR:COMPLETION_CHECK')
+    const isDependencyEvaluator = userText.includes('GOAL_EVALUATOR:DEPENDENCY_RESOLUTION')
+    if (isDependencyEvaluator) {
+      log(`EVALUATOR dependency scenario=${scenario}`)
+      const resolved = userText.includes('The project registration number is PRJ-4242.')
+      for (const chunk of textResult(
+        JSON.stringify(
+          resolved
+            ? { resolved: true }
+            : {
+                resolved: false,
+                reason: 'the owner did not supply the required registration number',
+              },
+        ),
+      ))
+        yield chunk
+      return
+    }
     if (isBlockerEvaluator || isCompletionEvaluator) {
       const kind = isBlockerEvaluator ? 'blocker' : 'completion'
       log(`EVALUATOR ${kind} scenario=${scenario}`)
@@ -268,8 +285,8 @@ class AcceptanceAdapter extends LlmAdapter {
       }
       if (round === 5) {
         await sleep(400)
-        for (const chunk of textResult('round 5 continued after worker notification')) yield chunk
-        return
+        log(`WORKER_FAILURE round=${round}`)
+        throw new Error('simulated worker failure after notification')
       }
     }
 
@@ -331,6 +348,29 @@ class AcceptanceAdapter extends LlmAdapter {
         alternativesChecked: ['no authorized recovery code or alternate login route exists'],
         dependentWork: ['fetch the protected acceptance report from the portal'],
         evidence: ['portal returned HTTP 403 mfa_required for the current session'],
+        independentWorkRemaining: false,
+        revision: info?.revision,
+      }
+      log(`BLOCKED_PROPOSAL category=${blocked.category} action="${blocked.action}"`)
+      for (const chunk of toolCall(`call-${randomUUID()}`, 'update_goal', {
+        goal_id: info?.goalId,
+        revision: info?.revision,
+        action: 'blocked',
+        blocked_reason: JSON.stringify(blocked),
+      }))
+        yield chunk
+      return
+    }
+
+    if (scenario === 'owner_held_data' && round === 1) {
+      this.pending = 'blocked'
+      const blocked = {
+        category: 'owner-held-data',
+        action: 'Owner must provide the project registration number',
+        ownerOnlyReason: 'Only the owner holds the project registration number',
+        alternativesChecked: ['no authorized alternate source exposes the registration number'],
+        dependentWork: ['file the project registration using the owner-held number'],
+        evidence: ['the registration form requires the owner-held project registration number'],
         independentWorkRemaining: false,
         revision: info?.revision,
       }

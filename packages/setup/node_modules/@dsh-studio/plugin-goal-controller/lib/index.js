@@ -461,13 +461,19 @@ function analyzeRound(agent, goalMessageIndex, knownEvents) {
             .join('; ')}`);
     }
     if (lastAssistant.length > 0)
-        progress.push(`last assistant summary: ${lastAssistant}`);
+        progress.push(`unverified model summary: ${lastAssistant}`);
     const lastFailed = failed.at(-1);
+    const noObservableProgress = toolCalls === 0 && confirmedEffects.length === 0 && verifiedResources.size === 0;
     return {
         progress,
         verifiedResources: [...verifiedResources],
         ...(lastFailed === undefined
-            ? {}
+            ? noObservableProgress && lastAssistant.length > 0
+                ? {
+                    failedApproach: 'no-effect completed round',
+                    failureDetail: lastAssistant,
+                }
+                : {}
             : { failedApproach: lastFailed.approach, failureDetail: lastFailed.detail }),
     };
 }
@@ -668,6 +674,61 @@ function reconstructUnfinishedAttempt(agent, goal, now, leaseMs) {
         },
     };
 }
+/** Recover a known provider quota reset from the latest settled round when the record is missing. */
+function reconstructSettledQuotaRetry(agent, goal, now) {
+    const events = trySessionEvents(agent);
+    if (events === undefined)
+        return undefined;
+    let messageIndex = -1;
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+        const event = events[index];
+        if (event?.type !== 'user/message')
+            continue;
+        const data = event.data;
+        if (data.source?.kind === 'goal' &&
+            data.source.goalId === goal.id &&
+            data.source.revision === goal.revision) {
+            messageIndex = index;
+            break;
+        }
+    }
+    if (messageIndex < 0)
+        return undefined;
+    let endEvent;
+    for (let index = messageIndex + 1; index < events.length; index += 1) {
+        if (events[index]?.type === 'turn/end') {
+            endEvent = events[index];
+            break;
+        }
+    }
+    if (endEvent === undefined)
+        return undefined;
+    const reason = endEvent.data.reason;
+    const classified = classifyTurnEnd(reason);
+    if (classified.retryAfterMs === undefined || classified.retryAfterMs <= 0)
+        return undefined;
+    const endedAt = typeof endEvent.time === 'number'
+        ? endEvent.time
+        : now;
+    const dueAt = endedAt + classified.retryAfterMs;
+    if (dueAt <= now)
+        return undefined;
+    const base = createRecord(agent.id, goal, now);
+    return {
+        ...base,
+        state: 'RETRY_WAIT',
+        nextDueAt: dueAt,
+        retryCount: 1,
+        lastFailureSignature: `${classified.outcome}:${(classified.detail ?? '').trim().toLowerCase()}`,
+        repeatedFailureCount: 1,
+        nextAction: `Provider quota or rate limit resets automatically at ${new Date(dueAt).toISOString()}; retry without requesting owner intervention.`,
+        lastDecision: {
+            at: now,
+            code: 'quota-reset-recovered',
+            reason: `last settled ${classified.outcome} round quota reset reconstructed from the session journal`,
+        },
+    };
+}
 function argsObject(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value)
         ? value
@@ -762,10 +823,14 @@ export function detectExplicitRoundLimit(events) {
 }
 /** Whether the latest goal round ended with an explicit owner Stop not lifted by resume. */
 export function detectOwnerStop(events) {
+    const explicitResumes = explicitOwnerResumeIndexes(events);
     let stopActive = false;
     let goalPresent = false;
     let turnHasGoalRound = false;
-    for (const event of events) {
+    for (let index = 0; index < events.length; index += 1) {
+        const event = events[index];
+        if (event === undefined)
+            continue;
         if (event.type === 'turn/start') {
             turnHasGoalRound = false;
         }
@@ -792,8 +857,9 @@ export function detectOwnerStop(events) {
             }
             else if (operation === 'create' || operation === 'edit' || operation === 'resume') {
                 goalPresent = data.goal?.phase !== 'complete';
-                if (operation === 'resume' || operation === 'create')
+                if (operation === 'create' || (operation === 'resume' && explicitResumes.has(index))) {
                     stopActive = false;
+                }
             }
             else if (operation === 'pause' || operation === 'block' || operation === 'change') {
                 goalPresent = data.goal?.phase !== 'complete';
@@ -801,6 +867,45 @@ export function detectOwnerStop(events) {
         }
     }
     return stopActive;
+}
+/** Goal resume events bracketed by a successful explicit owner `/goal resume` command. */
+function explicitOwnerResumeIndexes(events) {
+    const runs = new Map();
+    const resumes = new Set();
+    for (let index = 0; index < events.length; index += 1) {
+        const event = events[index];
+        if (event === undefined)
+            continue;
+        const type = event?.type;
+        if (type === 'command/run') {
+            const data = event.data;
+            if (typeof data.commandId === 'string' &&
+                data.name === 'goal' &&
+                data.source?.kind === 'user' &&
+                typeof data.args === 'string' &&
+                data.args.trim().split(/\s+/u)[0] === 'resume') {
+                runs.set(data.commandId, index);
+            }
+        }
+        else if (type === 'command/done') {
+            const data = event.data;
+            if (typeof data.commandId !== 'string' || data.kind !== 'success')
+                continue;
+            const start = runs.get(data.commandId);
+            if (start === undefined)
+                continue;
+            for (let cursor = start + 1; cursor < index; cursor += 1) {
+                const candidate = events[cursor];
+                if (candidate?.type !== 'goal/change')
+                    continue;
+                const operation = candidate.data.operation;
+                if (operation === 'resume')
+                    resumes.add(cursor);
+            }
+            runs.delete(data.commandId);
+        }
+    }
+    return resumes;
 }
 /** Whether a cold persisted session has a current unfinished goal. */
 export function coldSessionHasUnfinishedGoal(events) {
@@ -1349,6 +1454,13 @@ export class GoalControllerRuntime {
                     }
                     state.record = previousRecord;
                 }
+                if (previousRecord === undefined) {
+                    const quotaRetry = reconstructSettledQuotaRetry(agent, goalForEvents, now);
+                    if (quotaRetry !== undefined) {
+                        previousRecord = quotaRetry;
+                        state.record = quotaRetry;
+                    }
+                }
             }
         }
         const explicitRoundLimit = historyUnavailable ? undefined : detectExplicitRoundLimit(events);
@@ -1358,7 +1470,7 @@ export class GoalControllerRuntime {
                 : createRecord(agent.id, goalLike(goal), now, explicitRoundLimit));
         let event = trigger.event;
         // A confirmed owner Stop outranks legacy blocks, admission, and other events.
-        if (detectOwnerStop(events) && event.kind !== 'owner-resume' && event.kind !== 'owner-clear') {
+        if (detectOwnerStop(events) && event.kind !== 'owner-clear') {
             event = { kind: 'owner-stop' };
         }
         let blockerResolved;

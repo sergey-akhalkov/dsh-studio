@@ -12,6 +12,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { zstdDecompressSync } from 'node:zlib'
 import { rootDir } from './lib/workspace.ts'
 
 /**
@@ -70,10 +71,6 @@ const ownerProbeEntry = join(
   rootDir,
   'scripts/fixtures/goal-controller-acceptance/owner-probe.mjs',
 ).replaceAll('\\', '/')
-const continuityEntry = join(rootDir, 'packages/plugin-goal-continuity/lib/index.js').replaceAll(
-  '\\',
-  '/',
-)
 const tempRoot = mkdtempSync(join(tmpdir(), 'gc-acceptance-'))
 const only = process.argv
   .find((argument) => argument.startsWith('--only='))
@@ -192,6 +189,7 @@ function makeEnv(
 function makeInstalledEnv(
   name: string,
   options: {
+    retryDelaysMs?: number[]
     ownerDependencyProbes?: Array<{
       category: string
       command: string
@@ -266,7 +264,7 @@ function makeInstalledEnv(
       throw new Error(`installed setup dump-config lacks ${marker}`)
     }
   }
-  const probes = options.ownerDependencyProbes ?? []
+  const probes = options.ownerDependencyProbes
   const yaml = [
     '- id: agent-default-model',
     '  config:',
@@ -281,7 +279,7 @@ function makeInstalledEnv(
     '- id: dsh-studio-goal-controller',
     '  config:',
     '    enabled: true',
-    '    retryDelaysMs: [40, 80, 160, 320, 640]',
+    `    retryDelaysMs: [${(options.retryDelaysMs ?? [40, 80, 160, 320, 640]).join(', ')}]`,
     '    leaseMs: 120000',
     '    reconcileIntervalMs: 120',
     '    roundCeilingIncrement: 1000',
@@ -290,19 +288,21 @@ function makeInstalledEnv(
     '    evaluator:',
     '      provider: spawn',
     '      preset: goal-evaluator',
-    ...(probes.length === 0
-      ? ['    ownerDependencyProbes: []']
-      : [
-          '    ownerDependencyProbes:',
-          ...probes.flatMap((probe) => [
-            `      - category: ${probe.category}`,
-            `        command: ${yamlPath(probe.command)}`,
-            ...(probe.args === undefined
-              ? []
-              : ['        args:', ...probe.args.map((arg) => `          - ${yamlPath(arg)}`)]),
-            ...(probe.timeoutMs === undefined ? [] : [`        timeoutMs: ${probe.timeoutMs}`]),
+    ...(probes === undefined
+      ? []
+      : probes.length === 0
+        ? ['    ownerDependencyProbes: []']
+        : [
+            '    ownerDependencyProbes:',
+            ...probes.flatMap((probe) => [
+              `      - category: ${probe.category}`,
+              `        command: ${yamlPath(probe.command)}`,
+              ...(probe.args === undefined
+                ? []
+                : ['        args:', ...probe.args.map((arg) => `          - ${yamlPath(arg)}`)]),
+              ...(probe.timeoutMs === undefined ? [] : [`        timeoutMs: ${probe.timeoutMs}`]),
+            ]),
           ]),
-        ]),
     '- insert:',
     '    - id: agent-preset-registry',
     '      name: "@deepseek-ai/dsh-agent-preset-registry"',
@@ -379,7 +379,150 @@ function runScenario(
   return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '', log }
 }
 
-function withPriorComposition(env: ScenarioEnv): ScenarioEnv {
+function walkFiles(root: string): string[] {
+  if (!existsSync(root)) return []
+  const files: string[] = []
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    const path = join(root, entry.name)
+    if (entry.isDirectory()) files.push(...walkFiles(path))
+    else files.push(path)
+  }
+  return files
+}
+
+function readSessionJournal(home: string, sessionId: string): JsonObject[] {
+  const roots = [join(home, 'sessions'), join(home, 'session'), join(home, 'storage')].filter(
+    existsSync,
+  )
+  const files = roots.flatMap((root) => walkFiles(root)).filter((file) => file.includes(sessionId))
+  const candidates = files.filter((file) => /\.(?:jsonl|json|zst|zstd)$/u.test(file))
+  if (candidates.length === 0) {
+    throw new Error(
+      `no persisted session journal for ${sessionId}; candidates: ${files.join(', ') || 'none'}`,
+    )
+  }
+  const file = candidates.sort(
+    (left, right) => readFileSync(right).length - readFileSync(left).length,
+  )[0]
+  if (file === undefined) throw new Error('session journal disappeared')
+  const raw = readFileSync(file)
+  let text: string
+  if (raw.length >= 4 && raw[0] === 0x28 && raw[1] === 0xb5 && raw[2] === 0x2f && raw[3] === 0xfd) {
+    const starts: number[] = []
+    for (let index = 0; index + 3 < raw.length; index += 1) {
+      if (
+        raw[index] === 0x28 &&
+        raw[index + 1] === 0xb5 &&
+        raw[index + 2] === 0x2f &&
+        raw[index + 3] === 0xfd
+      ) {
+        starts.push(index)
+      }
+    }
+    const parts: string[] = []
+    for (let frame = 0; frame < starts.length; frame += 1) {
+      const start = starts[frame] as number
+      const end = frame + 1 < starts.length ? (starts[frame + 1] as number) : raw.length
+      parts.push(zstdDecompressSync(raw.subarray(start, end)).toString('utf8'))
+    }
+    text = parts.join('\n').trim()
+  } else {
+    text = raw.toString('utf8').trim()
+  }
+  if (text.length === 0) return []
+  if (text.startsWith('[')) {
+    const parsed = JSON.parse(text) as unknown
+    if (Array.isArray(parsed))
+      return parsed.filter(
+        (entry): entry is JsonObject => typeof entry === 'object' && entry !== null,
+      )
+  }
+  const events: JsonObject[] = []
+  for (const line of text.split(/\r?\n/u)) {
+    if (line.trim() === '') continue
+    const parsed = JSON.parse(line) as unknown
+    if (typeof parsed === 'object' && parsed !== null) {
+      const object = parsed as JsonObject
+      if (Array.isArray(object.events)) {
+        events.push(
+          ...object.events.filter(
+            (entry): entry is JsonObject => typeof entry === 'object' && entry !== null,
+          ),
+        )
+      } else {
+        events.push(object)
+      }
+    }
+  }
+  return events
+}
+
+function installPriorSetup(env: ScenarioEnv): { env: ScenarioEnv; dump: string } {
+  const ref = process.env.GC_PRIOR_RELEASE ?? 'v10.0.0'
+  const cleanEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    DSH_HOME: env.home,
+    DSH_TELEMETRY_DISABLED: '1',
+  }
+  for (const key of [
+    'DSH_PROFILE',
+    'DSH_PROFILE_DIR',
+    'DSH_SESSION_ID',
+    'DSH_SHELL',
+    'DSH_WEB_URL',
+  ]) {
+    delete cleanEnv[key]
+  }
+  const cliTrimmed = env.cli.replace(/^"|"$/g, '')
+  const cliPath =
+    /^[A-Za-z]:[\\/]/u.test(cliTrimmed) ||
+    cliTrimmed.includes('\\') ||
+    /^\.{0,2}[\\/]/u.test(cliTrimmed)
+  const executable = cliPath ? `"${cliTrimmed}"` : cliTrimmed
+  const quote = (value: string): string => `"${value.replaceAll('"', '\\"')}"`
+  const runChecked = (command: string, cwd: string): string => {
+    const result = spawnSync(command, {
+      shell: true,
+      cwd,
+      env: cleanEnv,
+      encoding: 'utf8',
+      timeout: 180000,
+    })
+    if (result.status !== 0) {
+      throw new Error(
+        `prior setup step failed (${String(result.status)}): ${command}\n${(result.stderr ?? '').slice(-800)}\n${(result.stdout ?? '').slice(-800)}`,
+      )
+    }
+    return result.stdout ?? ''
+  }
+  const priorSource = join(env.root, 'prior-setup-source')
+  const priorPack = join(env.root, 'prior-setup-pack')
+  mkdirSync(priorPack, { recursive: true })
+  try {
+    runChecked(
+      `git -C ${quote(rootDir)} worktree add --detach ${quote(priorSource)} ${quote(ref)}`,
+      env.root,
+    )
+    runChecked(
+      `pnpm pack --pack-destination ${quote(priorPack)}`,
+      join(priorSource, 'packages', 'setup'),
+    )
+    const tarballName = readdirSync(priorPack).find((entry) => entry.endsWith('.tgz'))
+    if (tarballName === undefined) throw new Error('prior setup pack produced no tarball')
+    runChecked(
+      `${executable} ${['plugin', '--profile', env.profile ?? 'ci', 'add', join(priorPack, tarballName)].map(quote).join(' ')}`,
+      env.root,
+    )
+  } finally {
+    spawnSync('git', ['-C', rootDir, 'worktree', 'remove', '--force', priorSource], {
+      encoding: 'utf8',
+      timeout: 60000,
+    })
+  }
+  const dump = runChecked(
+    `${executable} ${['--profile', env.profile ?? 'ci', '--dump-config'].map(quote).join(' ')}`,
+    env.workspace,
+  )
   const patch = join(env.root, 'profile.prior.patch.yml')
   const yaml = [
     '- id: agent-default-model',
@@ -393,18 +536,14 @@ function withPriorComposition(env: ScenarioEnv): ScenarioEnv {
     '- id: headless-runner',
     '  disabled: true',
     '- insert:',
-    '    - id: dsh-studio-goal-continuity',
-    `      name: ${yamlPath(continuityEntry)}`,
-    '      config:',
-    '        enabled: true',
-    '        supervise: true',
     '    - id: goal-acceptance-mock',
     `      name: ${yamlPath(mockEntry)}`,
     '    - id: goal-acceptance-driver',
     `      name: ${yamlPath(driverEntry)}`,
   ].join('\n')
   writeFileSync(patch, `${yaml}\n`, 'utf8')
-  return { ...env, patch }
+  writeFileSync(join(env.root, 'prior-setup-dump.yaml'), dump, 'utf8')
+  return { env: { ...env, patch }, dump }
 }
 
 function regexCount(text: string, pattern: RegExp): number {
@@ -663,8 +802,13 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
       )
       check(
         checks,
-        'worker failure notification injected without competing wake',
-        outcome.log.includes('INJECT_WORKER_FAILURE round=5'),
+        'worker failure notification was delivered, preserved the live attempt without a competing wake, and scheduled a retry',
+        outcome.log.includes('INJECT_WORKER_FAILURE round=5') &&
+          outcome.log.includes('WORKER_FAILURE_NOTIFY ok=true') &&
+          outcome.log.includes('WORKER_FAILURE_REACTION state=RUNNING') &&
+          !outcome.log.includes('INJECT_WORKER_FAILURE_FAILED') &&
+          !outcome.log.includes('WORKER_FAILURE_REACTION_INVALID') &&
+          /RETRY_ACTION Recover from provider-error/.test(outcome.log),
       )
       check(
         checks,
@@ -1276,6 +1420,52 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
     },
   },
   {
+    name: 'installed_setup_owner_held_data',
+    run: () => {
+      const env = makeInstalledEnv('installed_setup_owner_held_data')
+      const outcome = runScenario(
+        env,
+        base({
+          GC_SCENARIO: 'owner_held_data',
+          GC_OWNER_DATA_TEST: '1',
+          GC_EXIT_ON: 'completed',
+          GC_TIMEOUT_MS: '90000',
+        }),
+        75000,
+      )
+      const record = readRecord(env)
+      const checks: ScenarioResult['checks'] = []
+      check(
+        checks,
+        'installed setup evaluated the owner-held-data dependency with no configured probes',
+        outcome.status === 0 &&
+          outcome.log.includes('DRIVER_DONE completed') &&
+          outcome.log.includes('MOCK EVALUATOR dependency') &&
+          outcome.log.includes('GOAL_EVALUATOR:DEPENDENCY_RESOLUTION') === false &&
+          record?.state === 'COMPLETED',
+        `status=${String(outcome.status)}`,
+      )
+      check(
+        checks,
+        'exact blocker exposed, insufficient owner reply stayed waiting, and sufficient reply resumed automatically',
+        outcome.log.includes('MOCK BLOCKED_PROPOSAL category=owner-held-data') &&
+          outcome.log.includes(
+            'OWNER_DATA_BLOCKED action="Owner must provide the project registration number"',
+          ) &&
+          outcome.log.includes('OWNER_DATA_INSUFFICIENT waiting=true state=WAITING_USER') &&
+          outcome.log.includes('OWNER_DATA_SUFFICIENT_SENT') &&
+          outcome.log.indexOf('OWNER_DATA_INSUFFICIENT waiting=true') <
+            outcome.log.indexOf('OWNER_DATA_SUFFICIENT_SENT') &&
+          outcome.log.indexOf('OWNER_DATA_SUFFICIENT_SENT') <
+            outcome.log.indexOf('MOCK GOAL_MSG round=2 ') &&
+          regexCount(outcome.log, /MOCK GOAL_MSG round=1 /g) === 1 &&
+          regexCount(outcome.log, /MOCK GOAL_MSG round=2 /g) === 1 &&
+          !outcome.log.includes('DRIVER_RESOLVE_DEPENDENCY'),
+      )
+      return finish('installed_setup_owner_held_data', checks)
+    },
+  },
+  {
     name: 'goal_status_retry_wait',
     run: () => {
       const env = makeEnv('goal_status_retry_wait', {
@@ -1325,13 +1515,16 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
   {
     name: 'downgrade_rehearsal',
     run: () => {
-      const env = makeEnv('downgrade_rehearsal', {
-        retryDelaysMs: [1400, 2800, 5600, 10000, 20000],
+      const env = makeInstalledEnv('downgrade_rehearsal', {
+        retryDelaysMs: [5000, 15000, 60000, 300000, 900000],
       })
       const first = runScenario(
         env,
         base({
           GC_SCENARIO: 'retry_once',
+          GC_GOAL_COMMAND:
+            'Acceptance objective: complete the goal controller flow and write goal-artifact.txt',
+          GC_SEND_TASK: '0',
           GC_EXIT_ON: 'retry',
           GC_TIMEOUT_MS: '60000',
         }),
@@ -1339,19 +1532,41 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
       )
       const beforeRecord = recordFile(env)
       const beforeRecordBytes = beforeRecord === undefined ? '' : readFileSync(beforeRecord, 'utf8')
+      const state = JSON.parse(readFileSync(env.stateFile, 'utf8')) as { sessionId?: string }
+      if (typeof state.sessionId !== 'string') throw new Error('downgrade session id missing')
+      const beforeEvents = readSessionJournal(env.home, state.sessionId)
       const goalHistoryBefore = regexCount(first.log, /MOCK GOAL_MSG round=1 /g)
       const checks: ScenarioResult['checks'] = []
       check(
         checks,
-        'new stack left an unfinished active goal and durable record',
+        'new stack left an unfinished active goal, durable record, and persisted owner create decision',
         first.status === 0 &&
           beforeRecordBytes.includes('"state": "RETRY_WAIT"') &&
           first.log.includes('"phase":"active"') &&
-          goalHistoryBefore === 1,
+          goalHistoryBefore === 1 &&
+          beforeEvents.some(
+            (event) =>
+              event.type === 'goal/change' &&
+              (event.data as JsonObject | undefined)?.operation === 'create' &&
+              String(
+                ((event.data as JsonObject | undefined)?.goal as JsonObject | undefined)
+                  ?.objective ?? '',
+              ).includes('Acceptance objective: complete the goal controller flow'),
+          ) &&
+          beforeEvents.some((event) => event.type === 'command/run'),
       )
-      const prior = withPriorComposition(env)
+      const prior = installPriorSetup(env)
+      check(
+        checks,
+        'installed real prior release setup restored legacy supervisor and disabled the new controller',
+        /- id: dsh-studio-goal-continuity[\s\S]{0,300}?supervise: true/u.test(prior.dump) &&
+          /- id: dsh-studio-goal-controller[\s\S]{0,600}?disabled: true/u.test(prior.dump),
+        /- id: dsh-studio-goal-continuity[\s\S]{0,300}?supervise: true/u.test(prior.dump)
+          ? 'supervisor enabled; controller disabled'
+          : 'prior setup dump did not show the restored baseline composition',
+      )
       const second = runScenario(
-        prior,
+        prior.env,
         base({
           GC_SCENARIO: 'basic',
           GC_SEND_TASK: '0',
@@ -1364,9 +1579,15 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
       )
       const afterRecordBytes = beforeRecord === undefined ? '' : readFileSync(beforeRecord, 'utf8')
       const checksAfter = second.log.slice(first.log.length)
+      const afterEvents = readSessionJournal(env.home, state.sessionId)
+      const preservedPrefix =
+        afterEvents.length > beforeEvents.length &&
+        beforeEvents.every(
+          (event, index) => JSON.stringify(event) === JSON.stringify(afterEvents[index]),
+        )
       check(
         checks,
-        'prior driver and supervisor composition restored and ran the next round after owner resume',
+        'restored prior supervisor observed owner resume and ran the next round',
         second.status === 0 &&
           /PRIOR_OWNER_RESUME/.test(checksAfter) &&
           /MOCK GOAL_MSG round=2 /.test(checksAfter),
@@ -1374,10 +1595,21 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
       )
       check(
         checks,
-        'session history and owner objective remained intact',
-        /MOCK GOAL_MSG round=1 /.test(second.log) &&
-          /"objective":"Acceptance objective: complete the goal controller flow/.test(second.log) &&
-          regexCount(second.log, /MOCK GOAL_MSG round=1 /g) === 1,
+        'persisted session events, goal objective, and owner command decisions remained byte-identical before later events',
+        preservedPrefix &&
+          afterEvents.some(
+            (event) =>
+              event.type === 'goal/change' &&
+              String(
+                ((event.data as JsonObject | undefined)?.goal as JsonObject | undefined)
+                  ?.objective ?? '',
+              ).includes('Acceptance objective: complete the goal controller flow'),
+          ) &&
+          afterEvents.some(
+            (event) =>
+              event.type === 'command/run' &&
+              (event.data as JsonObject | undefined)?.name === 'goal',
+          ),
       )
       check(
         checks,
@@ -1386,7 +1618,7 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
       )
       check(
         checks,
-        'prior supervisor row mounted without rejecting the restored session',
+        'prior supervisor ran without rejecting the restored session',
         second.status === 0 && !/DRIVER_ERROR/.test(checksAfter),
       )
       return finish('downgrade_rehearsal', checks)

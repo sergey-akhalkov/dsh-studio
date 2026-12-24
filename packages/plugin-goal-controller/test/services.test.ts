@@ -955,3 +955,74 @@ describe('blocker resolver', () => {
     ).not.toThrow()
   })
 })
+
+describe('owner-supplied dependency observer without configured probes', () => {
+  const ownerAgent = (messages: readonly { readonly text: string; readonly time: number }[]) => ({
+    id: 'session-owner',
+    session: {
+      header: { cwd: '/fake/workspace' },
+      snapshotEvents: () =>
+        messages.map((message, index) => ({
+          type: 'user/message',
+          seq: index,
+          time: message.time,
+          data: {
+            id: `owner-${index}`,
+            role: 'user',
+            content: [{ type: 'text', text: message.text }],
+            source: { kind: 'user' },
+          },
+        })),
+    },
+  })
+  const heldData = blocker({
+    category: 'owner-held-data',
+    action: 'Owner must provide the project registration number',
+    ownerOnlyReason: 'The registration number is held only by the owner',
+    evidence: ['the form requires the registration number'],
+    revision: 3,
+    validatedAt: 100,
+  })
+
+  it('leaves an insufficient owner reply unresolved and resolves the concrete reply through the independent evaluator', async () => {
+    const { services, fake } = setup(
+      {
+        respond: (activation) =>
+          JSON.stringify({
+            resolved: activation.prompt.includes('PRJ-4242'),
+            ...(activation.prompt.includes('PRJ-4242')
+              ? {}
+              : { reason: 'The owner did not supply the registration number' }),
+          }),
+      },
+      { probes: [] },
+    )
+    const insufficient = ownerAgent([{ time: 110, text: 'I am still working on that.' }])
+    await expect(
+      services.blockerResolver.resolve({ agent: insufficient, blocker: heldData, event: {} }),
+    ).resolves.toBe('unresolved')
+    const sufficient = ownerAgent([
+      { time: 110, text: 'I am still working on that.' },
+      { time: 120, text: 'The project registration number is PRJ-4242.' },
+    ])
+    await expect(
+      services.blockerResolver.resolve({ agent: sufficient, blocker: heldData, event: {} }),
+    ).resolves.toBe('resolved')
+    expect(fake.activations).toHaveLength(2)
+    expect(fake.activations[0]?.prompt).toContain('GOAL_EVALUATOR:DEPENDENCY_RESOLUTION')
+    expect(fake.activations[1]?.prompt).toContain('PRJ-4242')
+  })
+
+  it('does not reuse an owner message from before the validated blocker or treat malformed evaluator output as resolution', async () => {
+    const stale = ownerAgent([{ time: 90, text: 'The registration is PRJ-4242' }])
+    const { services, fake } = setup({ respond: () => '{"resolved": "maybe"}' }, { probes: [] })
+    await expect(
+      services.blockerResolver.resolve({ agent: stale, blocker: heldData, event: {} }),
+    ).resolves.toBe('unresolved')
+    expect(fake.activations).toHaveLength(0)
+    const fresh = ownerAgent([{ time: 120, text: 'PRJ-4242' }])
+    await expect(
+      services.blockerResolver.resolve({ agent: fresh, blocker: heldData, event: {} }),
+    ).resolves.toBe('unknown')
+  })
+})
