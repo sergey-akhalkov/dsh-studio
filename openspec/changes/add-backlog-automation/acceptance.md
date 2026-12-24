@@ -35,13 +35,15 @@ Live GitHub App credentials, the Desktop profile, and the owner's `~/.dsh` are n
   problems; `pnpm validate:composition` — setup composes on DSH 0.2.2-rc.2;
   `pnpm validate:installer` — install.ps1 enables setup on DSH 0.2.2-rc.2.
 - `openspec validate add-backlog-automation --strict` — exit 0 with no errors or warnings after the R3
-  backlog-spec repair (45 long-requirement warnings before, 0 after).
+  backlog-spec repair (45 long-requirement warnings before, 0 after); reconfirmed on 2026-12-24 against
+  the artifact repair base `316f47db7aa3264f5e2609dca1704af0cb51c9e6`.
 
-## Pinned integrated-revision verification (earlier docs-lane revision f480152)
+## Pinned integrated-revision verification (earlier docs-lane revision f480152 — historical only)
 
 Revision: `f4801522e602d241b84812caeb5764828b7949e4` (branch `lead/fix-docs`, based on `main`
 `71df21b53`; clean tracked tree). This is historical evidence only; it does not bind the final
-integrated revision after the repair lanes. All commands were run on this one revision:
+integrated revision after the repair lanes, and final acceptance on the current integrated SHA has not
+been performed. All commands below were run on this historical revision:
 
 - `pnpm gen:check` — exit 0: `gen:check: 1066 generated files match (29 plugin(s))`.
 - `pnpm validate:repo` — exit 0: 2560 files scanned, 29 plugin packages, AGENTS.md 16000 bytes
@@ -114,16 +116,20 @@ lead.
 
 ## Remaining for lead before lifting the activation hold
 
-- One single isolated end-to-end acceptance round with a throwaway OpenSpec repository,
-  dedicated automation checkout, throwaway `DSH_HOME`, and a GitHub App test boundary
-  exercising the complete path in tasks 10.3 (idle installation, bootstrap, schedules,
-  parallel issue sessions, exploration/proposal/discussion/merge/apply/implementation/H1/
-  integration/H2/merge/labels/board/release-only closure, owner main tree untouched).
-- Run 10.5 concurrent monitor and nightly ticks in that environment (grouped issues,
-  direct apply, nightly-only eligibility, deferrals, > legacy caps, durable sessions,
-  recovery, second tick reporting existing PR without another worker).
-- Run 10.6 integrated #55 and migration regressions in that same environment and record
-  results plus deployment prerequisites before lifting the activation hold.
-- 10.1 full `pnpm check` on the final pinned integrated revision (with the configured worker pool)
-  and recording that revision SHA remain lead-owned; the change's strict validation now exits 0 without
-  warnings after the R3 repair.
+Final acceptance on the current integrated SHA has not been performed. The historical `f480152`
+verification and the isolated component/matrix runs above are not final acceptance.
+
+- 10.1 and 10.2: run the full `pnpm check` on the final pinned integrated revision (with the configured
+  worker pool), record that revision SHA, then run `pnpm gen:check`, `pnpm validate:repo`,
+  `pnpm validate:composition`, `pnpm validate:installer`, and `git diff --exit-code` on that exact SHA.
+  The change's strict validation currently exits 0 without warnings after the R3 repair.
+- 10.3: one single isolated end-to-end acceptance round with a throwaway OpenSpec repository,
+  dedicated automation checkout, throwaway `DSH_HOME`, and a GitHub App test boundary exercising the
+  complete path (idle installation, bootstrap, schedules, parallel issue sessions,
+  exploration/proposal/discussion/merge/apply/implementation/H1/integration/H2/merge/labels/board/
+  release-only closure, owner main tree untouched).
+- 10.5: concurrent monitor and nightly ticks in that environment (grouped issues, direct apply,
+  nightly-only eligibility, deferrals, > legacy caps, durable sessions, recovery, second tick
+  reporting existing PR without another worker).
+- 10.6: integrated #55 and migration regressions in that same environment and record results plus
+  deployment prerequisites before lifting the activation hold.

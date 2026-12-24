@@ -4,11 +4,11 @@
 
 The implementation of `add-backlog-automation` provides the job registry, GitHub App authentication,
 automation checkout, checkout lock, publisher, proposal and implementation jobs, monitor, owner board,
-and the `workflows` receipt integration. The 2026-12-18 audit reopened sections 5, 8, 11–13, 15, and 16
-because their latest task reviews are FINDINGS/ERROR without a current PASS and several checked tasks
-relied on tested helpers or old behavior rather than production wiring. See "Implementation status"
-below and the task preamble for the exact remaining scope; documentation and integrated acceptance
-also remain open.
+and the `workflows` receipt integration. The 2026-12-18 audit found gaps in sections 5, 8, 11–13, 15,
+and 16; those checked tasks currently lack a current portable task-review PASS, and task 4.4's wording
+was corrected in the artifact truth repair to the single-approval archive contract. See "Implementation
+status" below and the task preamble for the exact remaining scope; the section 10 integrated acceptance
+tasks remain open.
 
 This revision extends that implementation with an issue-driven OpenSpec lifecycle. The owner chooses when to
 explore, propose, and implement an issue through GitHub labels. The existing nightly jobs continue alongside
@@ -917,7 +917,7 @@ available for recovery.
 
 ## Migration Plan
 
-1. **Extend the existing change in place.** Preserve the 41 completed tasks and their review history. Add
+1. **Extend the existing change in place.** Preserve the 78 completed tasks and their review history. Add
    the revised requirements, implementation work, regression coverage, and acceptance criteria as follow-up
    work within `add-backlog-automation`. Update the remaining documentation and integration tasks to use the
    revised lifecycle.
@@ -959,7 +959,7 @@ available for recovery.
     in-progress archive against its recorded approval protocol before resuming an older version. The
     retired `add-autobatch` change remains historical throughout migration and rollback.
 
-## Implementation status (2026-12-18)
+## Implementation status (updated 2026-12-24)
 
 This status record scopes what is wired in production after the design→repair cycle; normative
 requirements above remain the target and are not weakened by an open task.
@@ -978,19 +978,24 @@ requirements above remain the target and are not weakened by an open task.
   `openspec-apply` request records its bound change, and a confirmed implementation merge records
   the completed apply stage without duplicating a retry. The shipped backlog, implementation, and
   monitor skills and the operator approval guide no longer ask for a second H2 approval.
-- **Helpers exist but production wiring is incomplete or deferred.** The optional public `sessionId`
-  marker writer (`writeIssueSessionMarker`) has tests but no production caller; the local binding
-  and existing marker verification remain the delivered path. `deliverSharedDecision` and
-  cross-session delivery of shared results have unit tests but no production caller, and an
-  approved-only shared proposal without bound issue sessions receives no coordinator. Nightly
-  proposal and implementation jobs do not deliver into persistent issue sessions; only the monitor
-  dispatches stage requests, remarks, and completion transitions.
-- **Review and acceptance status.** Sections 5, 8, 11–13, 15, and 16 are reopened in `tasks.md`
-  (latest task reviews: section 5 FINDINGS with P0 findings; the others ERROR; no current PASS).
-  Sections 1–4, 6–7, 9, 10.2, 10.4, and 14 keep their checked tasks and current portable approvals.
-  The integrated acceptance items 10.1, 10.3, 10.5, and 10.6 remain open. The plugin row stays
-  disabled until #55 closes, the reopened tasks obtain current PASS evidence, and isolated
-  acceptance is recorded.
+- **Wiring for persistent delivery is connected.** The optional public `sessionId` marker writer
+  (`writeIssueSessionMarker`) is invoked by the monitor after a bound issue delivery once its
+  session exists (`packages/plugin-backlog/src/host/monitor.ts`). `deliverSharedDecision` has
+  production callers for confirmed shared outcomes in the monitor and through
+  `deliverPublishedChange`, which the proposal and implementation publication paths use to deliver
+  published results into the original persistent issue sessions (`proposal.ts`, `implementation.ts`,
+  `issue-delivery.ts`). Coordinator assignment still requires every covered issue to have an
+  established session, so an approved-only shared proposal without bound issue sessions receives
+  no coordinator.
+- **Review and acceptance status.** The change has 84 tasks: 78 checked and 6 unchecked. Of the 78
+  checked tasks, 38 currently have a portable task-review `PASS` and 40 are missing one (all checked
+  tasks in sections 5, 8, 11–13, 15, and 16). Orphan approval records were removed. The wording
+  corrections to tasks 4.4 and 8.5 changed only continuation lines, so their taskIds are unchanged;
+  task 4.4 retains its current PASS and task 8.5 remains missing. The checked tasks in sections 1–4,
+  6–7, 9, 10.4, and 14 retain their current portable approvals. Integrated acceptance tasks 10.1,
+  10.2, 10.3, 10.5, and 10.6 remain open, and final acceptance on the current integrated SHA has not
+  been performed. The plugin row stays disabled until #55 closes, the missing task-review approvals
+  are recorded, and isolated acceptance is recorded.
 
 ## Open Questions
 
