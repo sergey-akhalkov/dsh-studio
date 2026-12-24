@@ -99,7 +99,8 @@ export async function writeReceipt(
   if (!DIGEST.test(input.digest)) {
     throw new Error('receipt refused: the verified spec digest must be 64 hex characters')
   }
-  const body = bodyOf(input.kind, input.change, input.digest, input.now ?? Date.now(), workspace)
+  const workspaceKey = await realpath(workspace).catch(() => workspace)
+  const body = bodyOf(input.kind, input.change, input.digest, input.now ?? Date.now(), workspaceKey)
   const receipt: WorkflowReceipt = {
     ...body,
     signature: input.auth.sign(RECEIPT_DOMAIN, body),
@@ -138,9 +139,10 @@ export async function readReceipt(
   change: string,
   auth: HostAuth,
 ): Promise<WorkflowReceipt | undefined> {
+  let root = workspace
   let raw: string
   try {
-    const root = await realpath(workspace)
+    root = await realpath(workspace)
     const target = await realpath(receiptPath(workspace, change))
     if (!isInside(root, target)) return undefined
     raw = await readFile(target, 'utf8')
@@ -156,7 +158,9 @@ export async function readReceipt(
   if (receipt === undefined || receipt.change !== change) return undefined
   const { signature, ...body } = receipt
   if (!auth.verify(RECEIPT_DOMAIN, body, signature)) return undefined
-  return sameWorkspace(receipt.workspaceKey, workspace) ? receipt : undefined
+  return sameWorkspace(receipt.workspaceKey, root) || sameWorkspace(receipt.workspaceKey, workspace)
+    ? receipt
+    : undefined
 }
 
 /** Every verified receipt in one workspace, newest first. */

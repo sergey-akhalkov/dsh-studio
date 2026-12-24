@@ -672,18 +672,20 @@ export function workspaceRelativePath(workspace, path) {
     // names the same directory, so only a leading drive designator may keep one.
     // A component ending in a dot or space is stripped by Win32 and aliases the
     // real name; an 8.3 short name (DSH~1) aliases it too, so both are refused.
-    if (process.platform === 'win32') {
-        const rest = normalized.replace(/^[A-Za-z]:\//u, '');
-        if (rest.includes(':') ||
+    // Check only the target path below the trusted workspace root: a CI temp
+    // directory may itself be reached through an 8.3 short name (RUNNER~1).
+    const hasWindowsAlias = (value) => {
+        if (process.platform !== 'win32')
+            return false;
+        const rest = value.replace(/^[A-Za-z]:\//u, '');
+        return (rest.includes(':') ||
             rest
                 .split('/')
                 .some((part) => part !== '' &&
                 part !== '.' &&
                 part !== '..' &&
-                (part.endsWith('.') || part.endsWith(' ') || /~\d/u.test(part)))) {
-            return undefined;
-        }
-    }
+                (part.endsWith('.') || part.endsWith(' ') || /~\d/u.test(part))));
+    };
     const absolute = isAbsolute(normalized) || normalized.startsWith('/') || /^[A-Za-z]:\//u.test(normalized);
     if (absolute) {
         // An absolute target inside the workspace is the same file as its relative
@@ -697,8 +699,12 @@ export function workspaceRelativePath(workspace, path) {
             /^[A-Za-z]:\//u.test(relativePath)) {
             return relativePath === '' ? '' : undefined;
         }
+        if (hasWindowsAlias(relativePath))
+            return undefined;
         return relativePath;
     }
+    if (hasWindowsAlias(normalized))
+        return undefined;
     const parts = [];
     for (const segment of normalized.split('/')) {
         if (segment === '' || segment === '.')

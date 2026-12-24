@@ -19436,11 +19436,16 @@ describe('lane root guard and liveness', { timeout: 120_000 }, () => {
         local: true,
         stopReason: 'completed',
       })
-      await waitFor(async () =>
-        (await laneRootReservations(workspace)).every(
-          (entry) => entry.callId !== 'call-eio-owner-a',
-        ),
-      )
+      await waitFor(async () => {
+        try {
+          return (await laneRootReservations(workspace)).every(
+            (entry) => entry.callId !== 'call-eio-owner-a',
+          )
+        } catch {
+          // The armed one-shot EIO may land on this poll instead of the host.
+          return false
+        }
+      })
       expect(reads).toBeGreaterThanOrEqual(2)
       expect(await readLaneHandoff(workspace, 'auth')).toEqual({ ok: true, deliveries: [] })
       expect(

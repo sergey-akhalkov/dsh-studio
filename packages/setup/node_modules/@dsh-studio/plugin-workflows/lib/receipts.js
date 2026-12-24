@@ -56,7 +56,8 @@ export async function writeReceipt(workspace, input) {
     if (!DIGEST.test(input.digest)) {
         throw new Error('receipt refused: the verified spec digest must be 64 hex characters');
     }
-    const body = bodyOf(input.kind, input.change, input.digest, input.now ?? Date.now(), workspace);
+    const workspaceKey = await realpath(workspace).catch(() => workspace);
+    const body = bodyOf(input.kind, input.change, input.digest, input.now ?? Date.now(), workspaceKey);
     const receipt = {
         ...body,
         signature: input.auth.sign(RECEIPT_DOMAIN, body),
@@ -84,9 +85,10 @@ function parseReceipt(value) {
  * reads as absent, so the archive gate stays refused.
  */
 export async function readReceipt(workspace, change, auth) {
+    let root = workspace;
     let raw;
     try {
-        const root = await realpath(workspace);
+        root = await realpath(workspace);
         const target = await realpath(receiptPath(workspace, change));
         if (!isInside(root, target))
             return undefined;
@@ -107,7 +109,9 @@ export async function readReceipt(workspace, change, auth) {
     const { signature, ...body } = receipt;
     if (!auth.verify(RECEIPT_DOMAIN, body, signature))
         return undefined;
-    return sameWorkspace(receipt.workspaceKey, workspace) ? receipt : undefined;
+    return sameWorkspace(receipt.workspaceKey, root) || sameWorkspace(receipt.workspaceKey, workspace)
+        ? receipt
+        : undefined;
 }
 /** Every verified receipt in one workspace, newest first. */
 export async function listReceipts(workspace, auth) {
