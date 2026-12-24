@@ -15,7 +15,7 @@ import {
 } from '../../plugin-workflows/src/host/merge-authorization.ts'
 import { readExpectedConformance } from '../../plugin-workflows/src/host/spec-conformance.ts'
 import { taskIdOf } from '../../plugin-workflows/src/host/tasks.ts'
-import { acceptedMonitorApproval, planMonitor, type MonitorEntry } from '../src/host/monitor.ts'
+import { acceptedMonitorApproval, type MonitorEntry, planMonitor } from '../src/host/monitor.ts'
 
 const roots: string[] = []
 afterEach(async () => {
@@ -201,6 +201,9 @@ describe('clean archive, base update, and unarchive acceptance', () => {
         scope: 'whole',
         digest: scopeDigest,
         scopeDigest,
+        workspace: root,
+        reviewedWorktree: root,
+        reviewedRevision: reviewed,
         reviewedHead: reviewed,
         verdict: 'PASS',
         findings: [],
