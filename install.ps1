@@ -396,22 +396,72 @@ function Get-DshCli {
   throw "Cannot find the DeepSeek Harness CLI. Install DeepSeek Harness Desktop or pass -DshCli <path to dsh>."
 }
 
-function Invoke-DshPlugin([string[]]$Arguments) {
+function Invoke-DshPlugin([string[]]$Arguments, [int]$TimeoutSeconds = 0) {
   # A .cmd shim re-parses its command line: an unquoted spec containing "&"
   # (git+...#<commit>&path:/packages/setup) would be split by cmd.exe.
   $cli = Get-Command $DshCli -ErrorAction SilentlyContinue
   $cliPath = if ($cli) { $cli.Source } else { $DshCli }
-  if ($cliPath -match '\.(cmd|bat)$') {
-    $Arguments = @($Arguments | ForEach-Object {
-      $value = [string]$_
-      if ($value -match '[&^]') { "`"$value`"" } else { $value }
-    })
+  if ($TimeoutSeconds -le 0) {
+    if ($cliPath -match '\.(cmd|bat)$') {
+      $Arguments = @($Arguments | ForEach-Object {
+        $value = [string]$_
+        if ($value -match '[&^]') { '"' + $value + '"' } else { $value }
+      })
+    }
+    # Stream the manager's own output: a slow or stalled package operation must
+    # show where it is, not disappear into a buffer until the call returns.
+    $output = & $cliPath plugin --profile $Profile @Arguments 2>&1 | Tee-Object -Variable output
+    $code = $LASTEXITCODE
+    if ($code -ne 0) { throw "dsh plugin --profile $Profile $($Arguments -join ' ') failed with exit code $code" }
+    return
   }
-  # Stream the manager's own output: a slow or stalled package operation must
-  # show where it is, not disappear into a buffer until the call returns.
-  $output = & $cliPath plugin --profile $Profile @Arguments 2>&1 | Tee-Object -Variable output
-  $code = $LASTEXITCODE
-  if ($code -ne 0) { throw "dsh plugin --profile $Profile $($Arguments -join ' ') failed with exit code $code" }
+
+  # Optional third-party bundles are fetched from remote Git hosts. Bound that
+  # wait so a slow or unreachable host falls back to the documented warning
+  # instead of holding the whole installation open forever.
+  $stdout = Join-Path ([System.IO.Path]::GetTempPath()) ("dsh-plugin-" + [guid]::NewGuid().ToString('N') + '.out')
+  $stderr = "$stdout.err"
+  try {
+    $parts = @('plugin', '--profile', $Profile) + @($Arguments | ForEach-Object { [string]$_ })
+    if ($cliPath -match '\.ps1$') {
+      $hostName = if (Test-Path -LiteralPath (Join-Path $PSHOME 'pwsh.exe')) { 'pwsh.exe' } else { 'powershell.exe' }
+      $fileName = Join-Path $PSHOME $hostName
+      $parts = @('-NoProfile', '-File', $cliPath) + $parts
+      $argString = @($parts | ForEach-Object {
+        if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+      }) -join ' '
+    } elseif ($cliPath -match '\.(cmd|bat)$') {
+      $quoted = @($parts | ForEach-Object {
+        if ($_ -match '[\s&^]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+      }) -join ' '
+      $fileName = $env:ComSpec
+      $argString = '/d /s /c ""' + $cliPath + '" ' + $quoted + '"'
+    } else {
+      $fileName = $cliPath
+      $argString = @($parts | ForEach-Object {
+        if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+      }) -join ' '
+    }
+    $process = Start-Process -FilePath $fileName -ArgumentList $argString -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr -WindowStyle Hidden
+    if (-not $process.WaitForExit([Math]::Max(1, $TimeoutSeconds) * 1000)) {
+      $null = & taskkill /PID $process.Id /T /F 2>&1
+      foreach ($capture in @($stdout, $stderr)) {
+        if (Test-Path -LiteralPath $capture) {
+          Get-Content -LiteralPath $capture -Tail 20 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+        }
+      }
+      throw "dsh plugin --profile $Profile $($Arguments -join ' ') timed out after $TimeoutSeconds seconds"
+    }
+    $process.WaitForExit()
+    foreach ($capture in @($stdout, $stderr)) {
+      if (Test-Path -LiteralPath $capture) {
+        Get-Content -LiteralPath $capture -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+      }
+    }
+    if ($process.ExitCode -ne 0) { throw "dsh plugin --profile $Profile $($Arguments -join ' ') failed with exit code $($process.ExitCode)" }
+  } finally {
+    Remove-Item -LiteralPath $stdout, $stderr -Force -ErrorAction SilentlyContinue
+  }
 }
 
 function Test-ShippedBundleAvailable([string]$Name, [string]$Version) {
@@ -626,7 +676,7 @@ function Resolve-PackedSetupArchive(
 
 # Resolve a Git source at its exact commit, stage it outside the profile, and
 # read the manifest from the staged checkout.
-function Resolve-GitSetupSource([string]$ReferenceSpec, [string]$SourceLabel, [string]$ExpectedVersion) {
+function Resolve-GitSetupSource([string]$ReferenceSpec, [string]$SourceLabel, [string]$ExpectedVersion, [string]$ProfileDirectory, [bool]$Retain) {
   $text = $ReferenceSpec
   if ($text.StartsWith('git+')) { $text = $text.Substring(4) }
   $hashIndex = $text.IndexOf('#')
@@ -644,8 +694,6 @@ function Resolve-GitSetupSource([string]$ReferenceSpec, [string]$SourceLabel, [s
       if (-not $part) { continue }
       $pathMatch = [regex]::Match([string]$part, '^path:(.+)$')
       if ($pathMatch.Success) {
-        # `path:` is a subdirectory option, never the Git ref: `#path:/packages/setup`
-        # alone resolves HEAD in the repository root.
         $path = $pathMatch.Groups[1].Value.TrimStart('/')
       } elseif (-not $referenceSet) {
         $reference = [string]$part
@@ -659,66 +707,129 @@ function Resolve-GitSetupSource([string]$ReferenceSpec, [string]$SourceLabel, [s
   elseif ($url -match '^gitlab:') { $url = 'https://gitlab.com/' + $url.Substring(7); $shorthand = $true }
   elseif ($url -match '^bitbucket:') { $url = 'https://bitbucket.org/' + $url.Substring(10); $shorthand = $true }
   elseif ($url -match '^git@([^:]+):(.+)$') { $url = "ssh://git@$($Matches[1])/$($Matches[2])" }
-  # An explicit HTTP(S) clone URL is used verbatim: some Git endpoints answer
-  # only at their suffixless path. Only a shorthand expansion gets the host's
-  # canonical `.git` suffix.
   if ($shorthand -and -not $url.EndsWith('.git')) { $url = "$url.git" }
 
   $staging = New-SetupStagingDirectory
   try {
     $clone = Join-Path $staging 'repository'
-    $output = @(& git clone --quiet --no-checkout $url $clone 2>&1)
-    if ($LASTEXITCODE -ne 0) {
-      throw "Refusing the setup Git source '$SourceLabel': cannot fetch ${url}: $($output -join ' ')"
-    }
-    $output = @(& git -C $clone rev-parse --verify --quiet "$reference^{commit}" 2>&1)
-    if ($LASTEXITCODE -ne 0) {
-      # A fresh clone has the default branch checked out, so a supplied branch
-      # name exists only as origin/<branch>; resolve it there and pin the SHA.
-      $output = @(& git -C $clone rev-parse --verify "origin/$reference^{commit}" 2>&1)
-    }
-    if ($LASTEXITCODE -ne 0) {
-      throw "Refusing the setup Git source '$SourceLabel': cannot resolve '$reference': $($output -join ' ')"
-    }
+    # Resolve and materialize only the setup directory. A full clone fetches
+    # every branch and tag and can take many minutes over a remote link. Local
+    # repositories are fast and reject the filter with a warning that Windows
+    # PowerShell turns into an error, so only fetch remote URLs this way.
+    $partial = $url -match '^(https?|ssh)://'
     $commit = $null
-    foreach ($line in $output) {
-      $text = ([string]$line).Trim()
-      if ($text -match '^[0-9a-f]{40}$') { $commit = $text }
-    }
-    if (-not $commit) {
-      throw "Refusing the setup Git source '$SourceLabel': '$reference' resolved no commit SHA."
-    }
-    $output = @(& git -C $clone checkout --quiet $commit 2>&1)
-    if ($LASTEXITCODE -ne 0) {
-      throw "Refusing the setup Git source '$SourceLabel': cannot check out ${commit}: $($output -join ' ')"
-    }
-    $candidates = @()
-    if ($path) {
-      $candidates += $path
-    } else {
-      $candidates += ''
-      $candidates += 'packages/setup'
-    }
-    $manifestPath = $null
-    foreach ($candidate in $candidates) {
-      $candidateDirectory = if ($candidate) { Join-Path $clone $candidate } else { $clone }
-      $candidateManifest = Join-Path $candidateDirectory 'package.json'
-      if (Test-Path -LiteralPath $candidateManifest) {
-        $manifestPath = $candidateManifest
-        $path = $candidate
-        break
+    if ($partial) {
+      $output = @(& git init --quiet $clone 2>&1)
+      if ($LASTEXITCODE -ne 0) { throw "Refusing the setup Git source '$SourceLabel': cannot initialize a staging repository: $($output -join ' ')" }
+      $output = @(& git -C $clone remote add origin $url 2>&1)
+      if ($LASTEXITCODE -ne 0) { throw "Refusing the setup Git source '$SourceLabel': cannot use $($url): $($output -join ' ')" }
+      $output = @(& git -C $clone fetch --quiet --filter=blob:none --depth 1 origin $reference 2>&1)
+      if ($LASTEXITCODE -eq 0) {
+        $resolved = @(& git -C $clone rev-parse --verify --quiet 'FETCH_HEAD^{commit}' 2>&1)
+        if ($LASTEXITCODE -eq 0) {
+          foreach ($line in $resolved) {
+            $value = ([string]$line).Trim()
+            if ($value -match '^[0-9a-f]{40}$') { $commit = $value }
+          }
+        }
       }
     }
-    if (-not $manifestPath) {
-      throw "Refusing the setup Git source '$SourceLabel': no package.json at '$path'."
+    if (-not $commit) {
+      # Older Git servers may not support filtered fetches; keep their fallback.
+      $partial = $false
+      if (Test-Path -LiteralPath $clone) { Remove-Item -LiteralPath $clone -Recurse -Force -ErrorAction SilentlyContinue }
+      $output = @(& git clone --quiet --no-checkout $url $clone 2>&1)
+      if ($LASTEXITCODE -ne 0) { throw "Refusing the setup Git source '$SourceLabel': cannot fetch $($url): $($output -join ' ')" }
+      $resolved = @(& git -C $clone rev-parse --verify --quiet "$reference^{commit}" 2>&1)
+      if ($LASTEXITCODE -ne 0) {
+        $resolved = @(& git -C $clone rev-parse --verify "origin/$reference^{commit}" 2>&1)
+      }
+      if ($LASTEXITCODE -ne 0) { throw "Refusing the setup Git source '$SourceLabel': cannot resolve '$reference': $($resolved -join ' ')" }
+      foreach ($line in $resolved) {
+        $value = ([string]$line).Trim()
+        if ($value -match '^[0-9a-f]{40}$') { $commit = $value }
+      }
+      if ($commit) {
+        $output = @(& git -C $clone checkout --quiet $commit 2>&1)
+        if ($LASTEXITCODE -ne 0) { throw "Refusing the setup Git source '$SourceLabel': cannot check out $($commit): $($output -join ' ')" }
+      }
     }
-    $version = Assert-SetupManifest (Read-JsonFile $manifestPath) $SourceLabel $ExpectedVersion
-    $pinned = "git+$url#$commit"
-    if ($path) { $pinned = "$pinned&path:/$($path.TrimStart('/'))" }
-    return @{
-      Spec = $pinned
-      Version = $version
+    if (-not $commit) { throw "Refusing the setup Git source '$SourceLabel': '$reference' resolved no commit SHA." }
+    $candidates = @()
+    if ($path) { $candidates += $path } else { $candidates += ''; $candidates += 'packages/setup' }
+    $selectedPath = $null
+    $manifestText = $null
+    foreach ($candidate in $candidates) {
+      $manifestRelative = if ($candidate) { "$candidate/package.json" } else { 'package.json' }
+      if ($partial) {
+        $output = @(& git -C $clone show ("{0}:{1}" -f $commit, $manifestRelative) 2>&1)
+        if ($LASTEXITCODE -eq 0) { $manifestText = ($output -join "`n"); $selectedPath = $candidate; break }
+      } else {
+        $candidateDirectory = if ($candidate) { Join-Path $clone $candidate } else { $clone }
+        if (Test-Path -LiteralPath (Join-Path $candidateDirectory 'package.json')) { $selectedPath = $candidate; break }
+      }
     }
+    if ($null -eq $selectedPath -and $partial) {
+      # Some dumb HTTP servers accept the filtered request but cannot serve
+      # the missing blobs lazily. Retry those with a full clone.
+      $partial = $false
+      if (Test-Path -LiteralPath $clone) { Remove-Item -LiteralPath $clone -Recurse -Force -ErrorAction SilentlyContinue }
+      $output = @(& git clone --quiet --no-checkout $url $clone 2>&1)
+      if ($LASTEXITCODE -ne 0) { throw "Refusing the setup Git source '$SourceLabel': cannot fetch $($url): $($output -join ' ')" }
+      $resolved = @(& git -C $clone rev-parse --verify --quiet "$reference^{commit}" 2>&1)
+      if ($LASTEXITCODE -ne 0) { $resolved = @(& git -C $clone rev-parse --verify "origin/$reference^{commit}" 2>&1) }
+      if ($LASTEXITCODE -ne 0) { throw "Refusing the setup Git source '$SourceLabel': cannot resolve '$reference': $($resolved -join ' ')" }
+      $commit = $null
+      foreach ($line in $resolved) {
+        $value = ([string]$line).Trim()
+        if ($value -match '^[0-9a-f]{40}$') { $commit = $value }
+      }
+      if (-not $commit) { throw "Refusing the setup Git source '$SourceLabel': '$reference' resolved no commit SHA." }
+      $output = @(& git -C $clone checkout --quiet $commit 2>&1)
+      if ($LASTEXITCODE -ne 0) { throw "Refusing the setup Git source '$SourceLabel': cannot check out $($commit): $($output -join ' ')" }
+      foreach ($candidate in $candidates) {
+        $candidateDirectory = if ($candidate) { Join-Path $clone $candidate } else { $clone }
+        if (Test-Path -LiteralPath (Join-Path $candidateDirectory 'package.json')) { $selectedPath = $candidate; break }
+      }
+    }
+    if ($null -eq $selectedPath) { throw "Refusing the setup Git source '$SourceLabel': no package.json at '$path'." }
+    $path = $selectedPath
+    if ($partial -and $path) {
+      $output = @(& git -C $clone sparse-checkout init --cone 2>&1)
+      if ($LASTEXITCODE -eq 0) { $output = @(& git -C $clone sparse-checkout set $path 2>&1) }
+      if ($LASTEXITCODE -eq 0) { $output = @(& git -C $clone checkout --quiet $commit 2>&1) }
+      if ($LASTEXITCODE -ne 0) { throw "Refusing the setup Git source '$SourceLabel': cannot check out '$path' at $($commit): $($output -join ' ')" }
+    } elseif ($partial) {
+      $output = @(& git -C $clone checkout --quiet $commit 2>&1)
+      if ($LASTEXITCODE -ne 0) { throw "Refusing the setup Git source '$SourceLabel': cannot check out $($commit): $($output -join ' ')" }
+    } else {
+      $output = @(& git -C $clone checkout --quiet $commit 2>&1)
+      if ($LASTEXITCODE -ne 0) { throw "Refusing the setup Git source '$SourceLabel': cannot check out $($commit): $($output -join ' ')" }
+    }
+    $setupDirectory = if ($path) { Join-Path $clone $path } else { $clone }
+    if ($null -ne $manifestText) {
+      $manifestFile = Join-Path $staging 'setup-package.json'
+      [System.IO.File]::WriteAllText($manifestFile, $manifestText)
+      $manifest = Read-JsonFile $manifestFile
+    } else {
+      $manifest = Read-JsonFile (Join-Path $setupDirectory 'package.json')
+    }
+    $null = Assert-SetupManifest $manifest $SourceLabel $ExpectedVersion
+    # Hand the CLI a local packed archive instead of asking pnpm to fetch the
+    # whole repository again; the vendored plugin files travel in this archive.
+    $packRoot = Join-Path $staging 'pack'
+    New-Item -ItemType Directory -Force -Path $packRoot | Out-Null
+    $packageDirectory = Join-Path $packRoot 'package'
+    if ($path) {
+      Move-Item -LiteralPath $setupDirectory -Destination $packageDirectory -Force
+    } else {
+      Copy-Item -LiteralPath $setupDirectory -Destination $packageDirectory -Recurse -Force
+    }
+    $archive = Join-Path $staging 'setup.tgz'
+    $output = @(& tar -czf $archive -C $packRoot package 2>&1)
+    if ($LASTEXITCODE -ne 0) { throw "Refusing the setup Git source '$SourceLabel': its package could not be packed: $($output -join ' ')" }
+    $bytes = [System.IO.File]::ReadAllBytes($archive)
+    return (Resolve-PackedSetupArchive -Location $archive -SourceLabel $SourceLabel -ExpectedVersion $ExpectedVersion -ProfileDirectory $ProfileDirectory -Retain $Retain -Bytes $bytes)
   } finally {
     Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
   }
@@ -813,10 +924,10 @@ function Resolve-ExplicitSetupSpec([string]$Spec, [string]$ProfileDirectory, [bo
     }
   }
   if ($Spec -match '^(git\+|github:|gitlab:|bitbucket:|git@|ssh://|file://)') {
-    return (Resolve-GitSetupSource $Spec "explicit spec '$Spec'" $SetupVersion)
+    return (Resolve-GitSetupSource $Spec "explicit spec '$Spec'" $SetupVersion $ProfileDirectory $Retain)
   }
   if ($Spec -match '^https?://') {
-    return (Resolve-GitSetupSource $Spec "explicit spec '$Spec'" $SetupVersion)
+    return (Resolve-GitSetupSource $Spec "explicit spec '$Spec'" $SetupVersion $ProfileDirectory $Retain)
   }
   return (Resolve-RegistrySetupSpec $Spec $ProfileDirectory $Retain)
 }
@@ -887,7 +998,7 @@ function Resolve-SetupSource([string]$ProfileDirectory, [bool]$Retain) {
         $subdirectory = [string]$source.path
         if (-not $subdirectory) { $subdirectory = 'packages/setup' }
         $spec = "git+$url#$commit&path:/$($subdirectory.TrimStart('/'))"
-        $resolved = Resolve-GitSetupSource $spec "index entry '$SetupPackage' $selectedVersion" $selectedVersion
+        $resolved = Resolve-GitSetupSource $spec "index entry '$SetupPackage' $selectedVersion" $selectedVersion $ProfileDirectory $Retain
         Write-Ok "index lists setup $selectedVersion at commit $($commit.Substring(0, 12))"
         return $resolved
       }
@@ -896,7 +1007,7 @@ function Resolve-SetupSource([string]$ProfileDirectory, [bool]$Retain) {
 
   if ($SetupVersion) {
     Write-Warn "falling back to the release tag v$SetupVersion instead of the index"
-    return (Resolve-GitSetupSource "git+$Repository#v$SetupVersion&path:/packages/setup" "release tag v$SetupVersion" $SetupVersion)
+    return (Resolve-GitSetupSource "git+$Repository#v$SetupVersion&path:/packages/setup" "release tag v$SetupVersion" $SetupVersion $ProfileDirectory $Retain)
   }
 
   $latest = $null
@@ -908,7 +1019,7 @@ function Resolve-SetupSource([string]$ProfileDirectory, [bool]$Retain) {
   if ($latest) {
     Assert-SetupVersionFloor ([string]$latest) "release tag v$latest"
     Write-Warn "using the latest release tag v$latest instead of the index"
-    return (Resolve-GitSetupSource "git+$Repository#v$latest&path:/packages/setup" "release tag v$latest" ([string]$latest))
+    return (Resolve-GitSetupSource "git+$Repository#v$latest&path:/packages/setup" "release tag v$latest" ([string]$latest) $ProfileDirectory $Retain)
   }
 
   throw "Cannot resolve the setup release: $IndexUrl is unreachable and no release tag could be read from $Repository; pass -SetupVersion or -SetupSpec."
@@ -2537,7 +2648,8 @@ try {
       continue
     }
     try {
-      Invoke-DshPlugin @('add', $spec)
+      Write-Host "    installing optional bundle $spec (waiting up to 120 seconds)"
+      Invoke-DshPlugin @('add', $spec) 120
     } catch {
       # A third-party bundle that cannot be fetched must not fail the setup
       # install: the profile is complete without it and a rerun retries it.

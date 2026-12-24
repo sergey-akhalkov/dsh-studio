@@ -77,7 +77,9 @@ The script:
    exactly the operation behind the **Plugins** toggles. A shipped bundle the installed DSH version no
    longer provides is dropped by the CLI's compose step; the installer warns and continues without it.
    The profile patch is not touched. It also installs the pinned third-party bundle described below.
-4. Installs the setup bundle from the pinned release commit.
+4. Resolves the setup from the pinned release commit with a filtered, sparse Git fetch of just that
+   package, then installs the locally packed archive. A slow link therefore never has to download the
+   full repository history; the fetched version and archive bytes are verified before anything changes.
 5. Creates the administrator desktop shortcut unless `-NoDesktopShortcut` is set; a missing Desktop
    app is a warning rather than a failed install.
 6. Verifies the selection, the installed setup version, that the setup bundle is last in
@@ -188,8 +190,9 @@ differs from it (or a scoped package) still selects correctly. [`dsh.json`](../d
 (`installBundles.git`) is the source; the standalone installer carries the same spec, and
 `validate:repo` fails when they disagree or when the spec is not commit-pinned.
 
-A failed fetch (offline, GitHub unavailable) warns and the installation continues without the
-bundle; rerunning the installer retries it. To remove it, close DeepSeek Harness and run
+A failed fetch (offline, GitHub unavailable, or still unfinished after 120 seconds) warns and the
+installation continues without the bundle; rerunning the installer retries it. To remove it, close
+DeepSeek Harness and run
 `dsh plugin --profile desktop remove huashu-design`, which drops both the dependency and the
 selection.
 

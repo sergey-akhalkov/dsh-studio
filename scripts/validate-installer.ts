@@ -394,6 +394,28 @@ function sha256(path: string): string {
   return createHash('sha256').update(readFileSync(path)).digest('hex')
 }
 
+/** The retained content-addressed archive a git-sourced setup was installed from. */
+function retainedSetupArchive(profileDir: string): string {
+  const manifest = readJson<ProfileManifest>(join(profileDir, 'package.json'))
+  const spec = manifest.dependencies?.['@dsh-studio/setup'] ?? ''
+  if (!spec.startsWith('file:.dsh-studio-archives/setup-')) {
+    throw new Error('the installed setup is not a retained packed archive: ' + spec)
+  }
+  const archive = join(profileDir, spec.slice('file:'.length))
+  if (!existsSync(archive)) throw new Error('the retained setup archive is missing: ' + archive)
+  return archive
+}
+
+function readRetainedSetupMarker(profileDir: string): string {
+  const result = spawnSync('tar', ['-xOf', retainedSetupArchive(profileDir), 'package/index.js'], {
+    encoding: 'utf8',
+  })
+  if (result.status !== 0) {
+    throw new Error('the retained setup archive could not be read: ' + String(result.stderr))
+  }
+  return result.stdout
+}
+
 /**
  * Reinstall a saved packed installation in a clean fixture profile outside the
  * repository workspace holding only the saved manifest, lockfile, and retained
@@ -757,7 +779,7 @@ function main(): number {
     // release from a fetchable index. The fixture repository backs the
     // advertised commit, so the source check runs against real bytes and never
     // the live GitHub URL.
-    step('a downloaded installer resolves and verifies a git release spec', () => {
+    step('a downloaded installer resolves a git release spec into a packed archive', () => {
       const repository = initFixtureRepo()
       try {
         const commit = commitSetupManifest(repository, {
@@ -803,8 +825,7 @@ function main(): number {
           const result = shell(pwsh, args, env, 180_000)
           if (result.status !== 0) throw fail(result)
           for (const fragment of [
-            `git+${repository.url}#${commit}`,
-            '&path:/packages/setup',
+            'setup:   file:.dsh-studio-archives/setup-2.0.0-',
             'version: 2.0.0',
             'index lists setup 2.0.0',
             'Dry run: no changes were made',
@@ -903,7 +924,7 @@ function main(): number {
           const result = shell(pwsh, args, env, 180_000)
           if (result.status !== 0) throw fail(result)
           for (const fragment of [
-            `git+${repository.url}#${commitExact}`,
+            'setup:   file:.dsh-studio-archives/setup-2.1.0-rc.1-',
             'version: 2.1.0-rc.1',
             'index lists setup 2.1.0-rc.1',
           ]) {
@@ -1182,6 +1203,7 @@ function main(): number {
               result,
               output: `${result.stdout}\n${result.stderr}`,
               installed: readJson<ProfileManifest>(join(profileDir, 'package.json')),
+              marker: readRetainedSetupMarker(profileDir),
             }
           } finally {
             cleanup(runHome)
@@ -1246,8 +1268,11 @@ function main(): number {
           throw new Error(`the update does not report 2.0.1\n${update.output.trim()}`)
         }
         const dependency = update.installed.dependencies?.['@dsh-studio/setup'] ?? ''
-        if (!dependency.includes(`#${commit201}`)) {
-          throw new Error(`the update did not install the resolved commit: ${dependency}`)
+        if (
+          !dependency.startsWith('file:.dsh-studio-archives/setup-2.0.1-') ||
+          !update.marker.includes('"2.0.1"')
+        ) {
+          throw new Error('the update did not install the resolved commit: ' + dependency)
         }
         const bundles = update.installed.dsh?.profile?.bundles ?? []
         if (bundles[bundles.length - 1] !== '@dsh-studio/setup') {
@@ -1927,11 +1952,13 @@ function main(): number {
             label: 'non-default branch',
             spec: `git+${repository.url}#feature-install`,
             commit: featureCommit,
+            marker: 'feature',
           },
           {
             label: 'path-only fragment at HEAD',
             spec: `git+${repository.url}#path:/packages/setup`,
             commit: mainCommit,
+            marker: 'main',
           },
         ]
         for (const runner of [
@@ -1968,19 +1995,24 @@ function main(): number {
               if (result.status !== 0) throw fail(result)
               const installed = readJson<ProfileManifest>(join(fixture.caseProfile, 'package.json'))
               const dependency = installed.dependencies?.['@dsh-studio/setup'] ?? ''
-              for (const fragment of [`#${specCase.commit}`, '&path:/packages/setup']) {
-                if (!dependency.includes(fragment)) {
-                  throw new Error(
-                    `${label}: the installed Git spec lacks "${fragment}": ${dependency}`,
-                  )
-                }
-              }
-              if (dependency.includes('#feature-install')) {
-                throw new Error(`${label}: the installed Git spec kept the branch: ${dependency}`)
-              }
-              if (!result.stdout.includes(`git+${repository.url}#${specCase.commit}`)) {
+              if (!dependency.startsWith('file:.dsh-studio-archives/setup-2.0.0-')) {
                 throw new Error(
-                  `${label}: the plan does not name the staged commit\n${result.stdout.trim()}`,
+                  `${label}: the installed setup is not the retained archive: ${dependency}`,
+                )
+              }
+              if (
+                !readRetainedSetupMarker(fixture.caseProfile).includes(
+                  JSON.stringify(specCase.marker),
+                )
+              ) {
+                throw new Error(`${label}: the retained archive came from the wrong commit`)
+              }
+              if (result.stdout.includes('#feature-install')) {
+                throw new Error(`${label}: the plan kept the branch: ${result.stdout.trim()}`)
+              }
+              if (!result.stdout.includes('setup:   file:.dsh-studio-archives/setup-2.0.0-')) {
+                throw new Error(
+                  `${label}: the plan does not name the packed setup\n${result.stdout.trim()}`,
                 )
               }
             } finally {
@@ -2004,7 +2036,7 @@ function main(): number {
           const directory = join(hostRoot, host, 'owner', 'repo.git')
           mkdirSync(directory, { recursive: true })
           runGit(directory, ['init', '-q', '-b', 'main'])
-          const commit = commitSetupManifest(
+          commitSetupManifest(
             { directory, url: pathToFileURL(directory).href },
             { name: '@dsh-studio/setup', version: '2.0.0' },
           )
@@ -2014,7 +2046,6 @@ function main(): number {
             `[url "${pathToFileURL(directory).href}"]\n\tinsteadOf = https://${host}/owner/repo.git\n`,
           )
           const shorthand = `${host === 'gitlab.com' ? 'gitlab' : 'bitbucket'}:owner/repo`
-          const canonical = `https://${host}/owner/repo.git`
           const fixture = makeCaseProfile('installer-shorthand-', 'ci', {
             dependencies: {},
             dsh: { profile: { bundles: [] } },
@@ -2031,13 +2062,13 @@ function main(): number {
               },
             )
             if (result.status !== 0) throw fail(result)
-            if (!result.stdout.includes(`git+${canonical}#${commit}&path:/packages/setup`)) {
+            if (!result.stdout.includes('setup:   file:.dsh-studio-archives/setup-2.0.0-')) {
               throw new Error(
-                `${shorthand}: the plan does not pin the canonical URL\n${result.stdout.trim()}`,
+                `${shorthand}: the plan does not name the packed setup\n${result.stdout.trim()}`,
               )
             }
-            if (result.stdout.includes(`git+${shorthand}`)) {
-              throw new Error(`${shorthand}: the plan kept the shorthand\n${result.stdout.trim()}`)
+            if (result.stdout.includes(shorthand) || result.stdout.includes('git+')) {
+              throw new Error(`${shorthand}: the plan kept a Git spec\n${result.stdout.trim()}`)
             }
           } finally {
             cleanup(fixture.caseHome)
@@ -2088,16 +2119,14 @@ function main(): number {
         if (result.status !== 0) throw fail(result)
         const installed = readJson<ProfileManifest>(join(fixture.caseProfile, 'package.json'))
         const spec = installed.dependencies?.['@dsh-studio/setup'] ?? ''
-        for (const fragment of [`git+${url}#${commit}`, '&path:/packages/setup']) {
-          if (!spec.includes(fragment)) {
-            throw new Error(`the installed spec lacks "${fragment}": ${spec}`)
-          }
+        if (!spec.startsWith('file:.dsh-studio-archives/setup-2.0.0-')) {
+          throw new Error(`the installed setup is not the retained archive: ${spec}`)
         }
-        if (spec.includes(`${url}.git`)) {
-          throw new Error(`the installed spec appended a .git suffix: ${spec}`)
+        if (!readRetainedSetupMarker(fixture.caseProfile).includes('"2.0.0"')) {
+          throw new Error('the retained archive came from the wrong commit')
         }
-        if (!result.stdout.includes(`git+${url}#${commit}`)) {
-          throw new Error(`the plan lacks the suffixless URL\n${result.stdout.trim()}`)
+        if (!result.stdout.includes('setup:   file:.dsh-studio-archives/setup-2.0.0-')) {
+          throw new Error(`the plan lacks the packed setup\n${result.stdout.trim()}`)
         }
       } finally {
         server.stop()
