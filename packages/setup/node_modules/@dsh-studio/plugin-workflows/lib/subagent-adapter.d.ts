@@ -9,6 +9,15 @@ import { type ReviewSubagentRunner } from './review.js';
  * `prepareContinuable()` method or DSH 0.3's `continuable = true` flag.
  */
 export declare function isContinuableProvider(provider: unknown): boolean;
+type EventHub = {
+    on(event: string, listener: (...args: any[]) => void): (() => boolean) | void;
+};
+/**
+ * Resolve the root event hub for an Agent across Cordis versions. Cordis 4.1
+ * exposes the root context as `ctx.root`; 4.2+ moved it to
+ * `Symbol.for("cordis.root")` and rejects the legacy property read.
+ */
+export declare function eventRootOf(agent: Agent): EventHub | undefined;
 export declare function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): ReviewSubagentRunner;
 /** A managed assignment submission failure with a stable classifier code. */
 export declare class SubagentAssignmentError extends Error {
@@ -65,3 +74,4 @@ export declare function observeSubagentRuntime(runtime: SubagentRuntime, treeId?
 }) => RuntimeOccupantRole): RuntimeOccupant[];
 /** Whether a continuable child is resident and available for a new assignment. */
 export declare function residentSubagent(runtime: SubagentRuntime, treeId: string, childId: string): boolean;
+export {};

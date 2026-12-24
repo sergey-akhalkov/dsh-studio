@@ -194,4 +194,16 @@ describe('affected module selection', () => {
       ),
     ).toBe(false)
   })
+
+  it('normalizes only the shared release version in the lockfile, not a node engine range', () => {
+    expect(
+      isVersionOnlyChange(
+        'pnpm-lock.yaml',
+        "    engines: {node: '>=10.0.0'}\n        specifier: 10.0.0\n",
+        "    engines: {node: '>=10.0.0'}\n        specifier: 10.0.1\n",
+        '10.0.0',
+        '10.0.1',
+      ),
+    ).toBe(true)
+  })
 })

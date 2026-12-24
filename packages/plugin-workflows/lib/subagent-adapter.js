@@ -40,6 +40,26 @@ function textOf(blocks) {
         .join('\n')
         .trim();
 }
+/**
+ * Resolve the root event hub for an Agent across Cordis versions. Cordis 4.1
+ * exposes the root context as `ctx.root`; 4.2+ moved it to
+ * `Symbol.for("cordis.root")` and rejects the legacy property read.
+ */
+export function eventRootOf(agent) {
+    const agentCtx = agent.ctx;
+    if (typeof agentCtx !== 'object' || agentCtx === null)
+        return undefined;
+    const context = agentCtx;
+    const symbolRoot = context[Symbol.for('cordis.root')];
+    if (symbolRoot !== undefined && symbolRoot !== null)
+        return symbolRoot;
+    try {
+        return (context.root ?? agentCtx);
+    }
+    catch {
+        return agentCtx;
+    }
+}
 const CANDIDATE_LIMIT = 256;
 /**
  * Request-scoped observation of the child's committed turn endings. It keeps
@@ -318,8 +338,7 @@ export function hostSubagentRunner(runtime, agent) {
         }
     })();
     const owner = String(rootAgent.id);
-    const agentCtx = rootAgent.ctx;
-    const eventRoot = (agentCtx?.root ?? agentCtx);
+    const eventRoot = eventRootOf(rootAgent);
     const settleStart = (error) => {
         startState = error === undefined ? 'started' : 'failed';
         startError = error;

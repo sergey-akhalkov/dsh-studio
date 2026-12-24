@@ -89,8 +89,13 @@ export function isVersionOnlyChange(
 ): boolean {
   if (oldText === undefined || newText === undefined) return false
   if (path === 'pnpm-lock.yaml') {
-    const oldNormalized = oldVersion === '' ? oldText : oldText.split(oldVersion).join('$VERSION')
-    const newNormalized = newVersion === '' ? newText : newText.split(newVersion).join('$VERSION')
+    const normalizeLockVersion = (text: string, version: string): string => {
+      if (version === '') return text
+      const escaped = version.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+      return text.replace(new RegExp(`(^|[\\s:])${escaped}(?=$|[\\s'"])`, 'gmu'), '$1$VERSION')
+    }
+    const oldNormalized = normalizeLockVersion(oldText, oldVersion)
+    const newNormalized = normalizeLockVersion(newText, newVersion)
     return oldNormalized === newNormalized
   }
   if (!path.endsWith('package.json')) return false
