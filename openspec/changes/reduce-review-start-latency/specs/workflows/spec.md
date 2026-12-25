@@ -301,11 +301,11 @@ The P95 elapsed time from successful publication of the last required current po
 
 ### Requirement: Main-agent obligation
 
-For a `main` step, the engine SHALL steer the root agent with the step prompt, the exact evidence contract, and the workspace-relative path the verifier checks, and SHALL repeat the steer while the step is open, bounded by `maxBlocks`. It MUST NOT mark the step done from the model's text and MUST NOT start a child instead. The owned task-review `complete-review` step SHALL also be eligible for deterministic settlement from its verified `task-review-coverage` evidence without requiring a steer or another model turn.
+For a `main` step, the engine SHALL steer the root agent with the step prompt, the exact evidence contract, and the workspace-relative path the verifier checks, and SHALL repeat the steer while the step is open, bounded by `maxBlocks`. The owned review and waiting close rules SHALL take precedence over these generic steering and `maxBlocks` violation rules. The engine MUST NOT mark the step done from the model's text and MUST NOT start a child instead. The owned task-review `complete-review` step SHALL also be eligible for deterministic settlement from its verified `task-review-coverage` evidence without requiring a steer or another model turn.
 
 #### Scenario: Step is steered
 
-- **WHEN** a run reaches a `main` step that remains open after any applicable deterministic coverage check
+- **WHEN** a run reaches a `main` step that remains open after any applicable deterministic coverage check and neither the owned review nor the waiting close rules govern the close
 - **THEN** the root agent receives the step prompt and the evidence contract
 
 #### Scenario: Steer shows the checked path
@@ -315,7 +315,7 @@ For a `main` step, the engine SHALL steer the root agent with the step prompt, t
 
 #### Scenario: Repetition is bounded
 
-- **WHEN** the step stays open across `maxBlocks` closes
+- **WHEN** the step stays open across `maxBlocks` closes and neither the owned review nor the waiting close rules govern those closes
 - **THEN** the gate allows the close with a visible violation and no further steer
 
 #### Scenario: Text claim is not evidence
@@ -327,6 +327,13 @@ For a `main` step, the engine SHALL steer the root agent with the step prompt, t
 
 - **WHEN** the owned `complete-review` step has its required current portable approval evidence
 - **THEN** the engine settles it from that evidence without waiting for a model response or starting a child
+
+#### Scenario: Completed review waits silently for the last live review
+
+- **WHEN** all tasks are checked, task A's review has an accepted current portable `PASS`, and task B is the only task still missing a current portable `PASS` and has a live review
+- **THEN** the deterministic coverage check leaves task A's owned `complete-review` step open, and the gate allows the silent waiting close with no steer and no `VIOLATION`, even at `maxBlocks`
+- **AND** completion and archive remain blocked while task B's approval is missing
+- **AND** once task B's accepted `PASS` is published as the last required current portable approval, the engine re-verifies `task-review-coverage` and automatically settles task A's `complete-review` step without another model turn or turn close
 
 #### Scenario: Unrelated main steps retain their contract
 
