@@ -71,6 +71,7 @@ async function setup(
     }[]
     lookup?: WorkflowApiServices['readAuthenticatedRun']
     dshEvents?: readonly unknown[] | ((session: string) => Promise<readonly unknown[]>)
+    executionStatusFor?: WorkflowApiServices['executionStatusFor']
   } = {},
 ): Promise<Setup> {
   const root = await mkdtemp(join(tmpdir(), 'workflows-api-'))
@@ -137,6 +138,9 @@ async function setup(
               ? options.dshEvents(session)
               : (options.dshEvents ?? []),
         }),
+    ...(options.executionStatusFor === undefined
+      ? {}
+      : { executionStatusFor: options.executionStatusFor }),
   }
   return {
     routes: createWorkflowRoutes(services),
@@ -1526,6 +1530,38 @@ describe('workflow statistics', () => {
     const clearedTwo = await request(value, HEALTH_ROUTE, { session: 's2' })
     expect(clearedTwo.body).not.toHaveProperty('closeWarning')
     expect((clearedTwo.body as { journalWritable: boolean }).journalWritable).toBe(true)
+  })
+
+  it('snapshots journal health after the execution projection settles', async () => {
+    let release!: () => void
+    let projectionStarted!: () => void
+    const started = new Promise<void>((resolve) => {
+      projectionStarted = resolve
+    })
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const value = await setup({
+      executionStatusFor: async () => {
+        projectionStarted()
+        await gate
+        return undefined
+      },
+    })
+    const pending = request(value, HEALTH_ROUTE, { session: 's1' })
+    await started
+    value.health.setJournalWritable(false)
+    value.health.recordError(new Error('append failed'))
+    release()
+    const response = await pending
+    const body = response.body as {
+      state: string
+      journalWritable: boolean
+      lastError?: string
+    }
+    expect(body.state).toBe('journal-readonly')
+    expect(body.journalWritable).toBe(false)
+    expect(body.lastError).toContain('append failed')
   })
 
   it('derives the lifecycle for checkpoint rows', async () => {

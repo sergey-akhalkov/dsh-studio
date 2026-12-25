@@ -888,17 +888,6 @@ export function createWorkflowRoutes(services: WorkflowApiServices): FetchRoute[
       if ('response' in resolved) return resolved.response
       const health = services.healthFor(resolved.workspace)
       const matched = await sessionHasMatched(services, resolved.workspace, resolved.session)
-      const lastEventAt = services.lastEventAtFor?.(resolved.session)
-      const {
-        lastEventAt: _workspaceLastEvent,
-        closeWarning,
-        closeWarnings: _workspaceCloseWarnings,
-        ...snapshot
-      } = health.snapshot(resolved.session)
-      const scopedWarning =
-        closeWarning !== undefined && closeWarning.session === resolved.session
-          ? sanitizeCloseWarning(closeWarning)
-          : undefined
       let execution: ExecutionProjection | undefined
       if (services.executionStatusFor !== undefined) {
         try {
@@ -912,6 +901,17 @@ export function createWorkflowRoutes(services: WorkflowApiServices): FetchRoute[
           execution = unavailableExecutionProjection(Date.now())
         }
       }
+      const lastEventAt = services.lastEventAtFor?.(resolved.session)
+      const {
+        lastEventAt: _workspaceLastEvent,
+        closeWarning,
+        closeWarnings: _workspaceCloseWarnings,
+        ...snapshot
+      } = health.snapshot(resolved.session)
+      const scopedWarning =
+        closeWarning !== undefined && closeWarning.session === resolved.session
+          ? sanitizeCloseWarning(closeWarning)
+          : undefined
       return json(200, {
         session: resolved.session,
         state: health.stateFor(matched, true),

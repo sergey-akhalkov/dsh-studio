@@ -445,6 +445,8 @@ export function capRecord(
       const withOriginalSummary = { ...value, summary: record.summary }
       if (fits(withOriginalSummary)) return withOriginalSummary
     }
+    const withShortSubject = { ...value, summary: '' }
+    if (fits(withShortSubject)) return withShortSubject
     return value
   }
   const accept = (value: JournalRecord): { record: JournalRecord; truncated: true } => ({

@@ -1665,6 +1665,93 @@ describe('bounded diagnostic records', () => {
     }
   })
 
+  it('keeps all run links at the 4096-byte boundary before dropping the summary', () => {
+    const runRows: TriggerEvaluationRecord[] = Array.from({ length: 32 }, (_, index) => ({
+      id: 'definition:task-check',
+      matched: true,
+      reason: 'run-created',
+      runId: `run-${String(index).padStart(8, '0')}-0000-4000-8000-000000000000`,
+    }))
+    const errorRows: TriggerEvaluationRecord[] = Array.from({ length: 10 }, (_, index) => ({
+      id: `definition:flow-${String(index)}`,
+      matched: false,
+      reason: 'error',
+    }))
+    const journal = new Journal()
+    const { record } = journal.record(
+      recordInput([...runRows, ...errorRows], {
+        at: 1_762_500_000_000,
+        session: '[secret]',
+        turn: 2,
+        kind: 'tools/result',
+        subject: 'mcp__workflows__review__check_session_state',
+        callId: 'call-1234567890123456',
+        ok: true,
+        bytes: 12,
+        summary: 'tool ok; output omitted',
+      }),
+    )
+    expect(recordBytes(record)).toBeLessThanOrEqual(MAX_RECORD_BYTES)
+    expect(
+      record.triggers?.filter((row) => row.runId !== undefined).map((row) => row.runId),
+    ).toEqual(runRows.map((row) => row.runId))
+    expect(record.omittedCount).toBe(10)
+    expect(record.omittedMatched).toBe(0)
+  })
+
+  it('keeps distinct run links separate when the evaluation identity matches', () => {
+    const sharedId = `definition:task-review-${'s'.repeat(30)}`
+    const runRows: TriggerEvaluationRecord[] = Array.from({ length: 2 }, (_, index) => ({
+      id: sharedId,
+      matched: true,
+      reason: 'run-created',
+      runId: `run-${'i'.repeat(34)}-${String(index)}`,
+    }))
+    const filler: TriggerEvaluationRecord[] = Array.from({ length: 48 }, (_, index) => ({
+      id: `definition:ordinary-${'o'.repeat(36)}-${String(index)}`,
+      matched: false,
+      reason: 'event-mismatch',
+    }))
+    const journal = new Journal()
+    const { record } = journal.record(recordInput([...runRows, ...filler]))
+    expect(recordBytes(record)).toBeLessThanOrEqual(MAX_RECORD_BYTES)
+    expect(record.omittedCount).toBeGreaterThan(0)
+    expect(record.triggers?.filter((row) => row.runId !== undefined)).toEqual(
+      runRows.map((row) => ({
+        id: row.id,
+        matched: row.matched,
+        reason: row.reason,
+        runId: row.runId,
+      })),
+    )
+  })
+
+  it('orders aggregated evaluations by their latest occurrence', () => {
+    const id = `definition:task-review-${'l'.repeat(40)}`
+    const firstRun = `run-${'a'.repeat(38)}`
+    const secondRun = `run-${'b'.repeat(38)}`
+    const special: TriggerEvaluationRecord[] = [
+      { id, matched: true, reason: 'run-created', runId: firstRun },
+      { id, matched: true, reason: 'run-created', runId: secondRun },
+      { id, matched: false, reason: 'error' },
+      { id, matched: true, reason: 'run-created', runId: firstRun },
+    ]
+    const filler: TriggerEvaluationRecord[] = Array.from({ length: 48 }, (_, index) => ({
+      id: `definition:ordinary-${'o'.repeat(50)}-${String(index)}`,
+      matched: false,
+      reason: 'event-mismatch',
+    }))
+    const journal = new Journal()
+    const { record } = journal.record(recordInput([...special, ...filler]))
+    expect(recordBytes(record)).toBeLessThanOrEqual(MAX_RECORD_BYTES)
+    expect(record.omittedCount).toBeGreaterThan(0)
+    expect(record.triggers?.slice(0, 3)).toEqual([
+      { id, matched: true, reason: 'run-created', runId: secondRun },
+      { id, matched: false, reason: 'error' },
+      { id, matched: true, reason: 'run-created', runId: firstRun, count: 2 },
+    ])
+  })
+
   it('keeps distinct run links exact and omits whole rows for 76 run-linked evaluations', () => {
     const triggers: TriggerEvaluationRecord[] = Array.from({ length: 76 }, (_, index) => ({
       id: `definition:run-${'r'.repeat(22)}-${String(index)}`,
@@ -1727,34 +1814,29 @@ describe('bounded diagnostic records', () => {
     expect(JSON.parse(JSON.stringify(record))).toEqual(record)
   })
 
-  it('trims phases before omitting evaluations and keeps the line valid', () => {
-    const phases = Array.from({ length: 120 }, (_, index) => ({
-      phase: `phase-${String(index)}-${'p'.repeat(40)}`,
+  it('trims valid phases before omitting evaluations and keeps the line valid', () => {
+    const phases = Array.from({ length: 32 }, (_, index) => ({
+      phase: `listener:turn-${String(index)}:${'l'.repeat(48)}:before`,
       start: index,
       end: index + 1,
     }))
-    const triggers = Array.from({ length: 9 }, (_, index) => ({
-      id: `trigger-${String(index)}-${'t'.repeat(40)}`,
+    const triggers: TriggerEvaluationRecord[] = Array.from({ length: 9 }, (_, index) => ({
+      id: `definition:phase-${String(index)}-${'t'.repeat(40)}`,
       matched: index === 0,
       reason: index === 0 ? 'run-created' : 'event-mismatch',
-      runId: index === 0 ? `run-${'r'.repeat(30)}` : undefined,
     }))
     const journal = new Journal()
-    const { record } = journal.record(
-      recordInput(triggers, {
-        summary: 's'.repeat(3000),
-        subject: 'subject-'.repeat(500),
-        phases,
-      }),
-    )
+    const { record } = journal.record(recordInput(triggers, { phases }))
     expect(recordBytes(record)).toBeLessThanOrEqual(MAX_RECORD_BYTES)
     expect(record.truncated).toBe(true)
+    expect(record.phases?.length ?? 0).toBeGreaterThan(0)
     expect(record.phases?.length ?? 0).toBeLessThan(phases.length)
-    expect(record.triggers?.length).toBeLessThanOrEqual(9)
-    expect(
-      (record.triggers ?? []).reduce((sum, evaluation) => sum + (evaluation.count ?? 1), 0) +
-        (record.omittedCount ?? 0),
-    ).toBe(9)
+    expect(phases.slice(0, record.phases?.length).map((entry) => entry.phase)).toEqual(
+      record.phases?.map((entry) => entry.phase),
+    )
+    expect(record.triggers?.map((entry) => entry.id)).toEqual(triggers.map((entry) => entry.id))
+    expect(record.omittedCount).toBeUndefined()
+    expect(weightedTotal(record)).toBe(9)
   })
 })
 
