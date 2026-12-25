@@ -57,6 +57,8 @@ export interface IntegrationReadiness {
   readonly detail: string
   /** The next applicable action; empty when ready. */
   readonly remedy: string
+  /** The current whole-spec digest proven by a ready readiness decision. */
+  readonly specDigest?: string
 }
 
 export interface IntegrationReadinessInput {
@@ -110,8 +112,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function ready(): IntegrationReadiness {
-  return { ready: true, state: 'ready', detail: '', remedy: '' }
+function ready(specDigest?: string): IntegrationReadiness {
+  return {
+    ready: true,
+    state: 'ready',
+    detail: '',
+    remedy: '',
+    ...(specDigest === undefined ? {} : { specDigest }),
+  }
 }
 
 function incomplete(detail: string, remedy: string): IntegrationReadiness {
@@ -696,5 +704,5 @@ export async function evaluateIntegrationReadiness(
       )
     }
   }
-  return ready()
+  return ready(currentDigest)
 }

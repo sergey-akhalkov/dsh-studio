@@ -1552,6 +1552,21 @@ function verifyCheck(context: EvidenceContext, item: string | undefined): Eviden
   }
 }
 
+/**
+ * The shared verify applicability/satisfaction condition: a configured
+ * verification command must have completed strictly after the last code write.
+ * An empty command list or a turn without a code write leaves verify inert.
+ */
+export function verifyObligationUnfulfilled(
+  commands: readonly string[] | undefined,
+  writeAt: number | undefined,
+  lastCheckAt: number | undefined,
+): boolean {
+  if ((commands ?? []).length === 0) return false
+  if (writeAt === undefined) return false
+  return lastCheckAt === undefined || lastCheckAt <= writeAt
+}
+
 function checkResult(
   evidence: CheckEvidence,
   context: EvidenceContext,
