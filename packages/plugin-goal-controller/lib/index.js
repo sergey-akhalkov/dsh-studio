@@ -1356,11 +1356,20 @@ function requiredWorkflowObligations(criterion) {
                 .filter((entry) => entry !== undefined && entry.length > 0)),
         ];
         if (demand && targets.length > 0) {
+            const matchedRules = new Set();
+            for (const match of matches) {
+                const rule = String(match[1]).toLowerCase();
+                const change = match[2]?.replace(/[.:;,]+$/u, '').toLowerCase();
+                if (change === undefined || change.length === 0)
+                    continue;
+                obligations.push({ rule, change });
+                matchedRules.add(rule);
+            }
             for (const match of clause.matchAll(/\b(task-review|spec-review|integration-review)\b/giu)) {
                 const rule = String(match[1]).toLowerCase();
-                const explicit = matches.find((entry) => String(entry[1]).toLowerCase() === rule)?.[2];
-                const ruleTargets = explicit === undefined ? targets : [explicit.replace(/[.:;,]+$/u, '').toLowerCase()];
-                for (const change of ruleTargets)
+                if (matchedRules.has(rule))
+                    continue;
+                for (const change of targets)
                     obligations.push({ rule, change });
             }
             continue;
@@ -2005,7 +2014,7 @@ export class GoalControllerRuntime {
         if (previousRecord?.pendingGoalAction?.kind === 'resume' &&
             previousRecord.pendingGoalAction.independent === true &&
             goal !== undefined &&
-            (previousRecord.revision !== goal.revision || previousRecord.objective !== goal.objective)) {
+            previousRecord.objective !== goal.objective) {
             previousRecord = {
                 ...previousRecord,
                 pendingGoalAction: undefined,
@@ -2016,10 +2025,27 @@ export class GoalControllerRuntime {
             state.record = previousRecord;
             state.persistPending = true;
         }
+        if (previousRecord?.pendingGoalAction?.kind === 'resume' &&
+            previousRecord.pendingGoalAction.independent === true &&
+            goal !== undefined &&
+            previousRecord.objective === goal.objective &&
+            previousRecord.revision !== goal.revision) {
+            previousRecord = {
+                ...previousRecord,
+                revision: goal.revision,
+                outstandingDependency: previousRecord.outstandingDependency === undefined
+                    ? undefined
+                    : { ...previousRecord.outstandingDependency, revision: goal.revision },
+            };
+            storedRecord = previousRecord;
+            state.record = previousRecord;
+            state.persistPending = true;
+        }
         if (previousRecord?.pendingGoalAction?.kind === 'pause' &&
             goal !== undefined &&
             goal.phase === 'active' &&
-            !pendingStopConfirmed) {
+            !pendingStopConfirmed &&
+            pendingEvents !== undefined) {
             const restore = previousRecord.restoreMaxGoalRounds;
             const needsRestore = restore !== undefined && goal.maxGoalRounds !== restore;
             previousRecord = {
@@ -2090,6 +2116,14 @@ export class GoalControllerRuntime {
             if (deferredAction.kind === 'edit-cap') {
                 const currentEvents = trySessionEvents(agent);
                 if (currentEvents === undefined) {
+                    const incomingWait = trigger.event.kind === 'worker-event' ? trigger.event.technicalWaitUntil : undefined;
+                    if (incomingWait !== undefined && incomingWait > now) {
+                        await persistDeferred({
+                            ...storedRecord,
+                            technicalWaitUntil: Math.max(storedRecord.technicalWaitUntil ?? 0, incomingWait),
+                            nextDueAt: now + this.config.reconcileIntervalMs,
+                        });
+                    }
                     this.scheduleTimer(state, now + this.config.reconcileIntervalMs);
                     return;
                 }

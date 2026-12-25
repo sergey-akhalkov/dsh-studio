@@ -327,18 +327,20 @@ function criteriaFor(objective) {
     const normalized = objective.trim().replace(/\s+/gu, ' ');
     if (normalized.length === 0)
         return [objective];
-    if (/\b(?:but|keep|keeps|keeping|kept|while|whilst|preserve|preserves|retain|retains|leave|leaves|except|without|not|unless|from|read-only|reading|by|into|onto)\b/iu.test(normalized)) {
-        return [normalized];
-    }
     const pieces = normalized
         .split(/\s+and\s+|;\s*|\r?\n+/iu)
         .map((entry) => entry.trim())
         .filter((entry) => entry.length > 0);
     const imperative = /^(?:add|append|build|create|delete|document|draft|edit|ensure|explain|fix|generate|implement|make|modify|produce|publish|refactor|remove|rename|replace|run|save|ship|test|update|verify|write)\b/iu;
     const standalonePiece = /^(?:(?:a|an|the)\s+(?:detailed\s+|complete\s+|full\s+)?)?[A-Za-z0-9_.-]+(?:\.[A-Za-z0-9]+|\/[^\s]+)(?:\s|$)/iu;
+    const qualifier = /\b(?:but|keep|keeps|keeping|kept|while|whilst|preserve|preserves|retain|retains|leave|leaves|except|without|not|unless|from|read-only|reading|following|by|using|into|onto|template|reference|source)\b/iu;
     const criteria = [];
     for (const piece of pieces) {
-        if (criteria.length === 0 || imperative.test(piece) || standalonePiece.test(piece)) {
+        const previous = criteria.at(-1);
+        const sourceQualified = previous !== undefined && qualifier.test(previous);
+        if (criteria.length === 0 ||
+            imperative.test(piece) ||
+            (standalonePiece.test(piece) && !sourceQualified)) {
             criteria.push(piece);
         }
         else {
@@ -666,6 +668,18 @@ function reconcileGoalState(previous, goal, event, options) {
                     at: now,
                     code: 'criteria-restored',
                     reason: 'stored criteria did not match the authoritative goal objective; verification invalidated',
+                },
+            });
+        }
+        if (previous.verification !== undefined &&
+            previous.verification.proposalRevision !== goal.revision &&
+            previous.state !== 'COMPLETED') {
+            previous = withDefined(previous, {
+                verification: undefined,
+                lastDecision: {
+                    at: now,
+                    code: 'verification-invalidated',
+                    reason: 'pending verification belonged to an older goal revision',
                 },
             });
         }
@@ -1018,6 +1032,7 @@ function reconcileGoalState(previous, goal, event, options) {
         return {
             record: withDefined(previous, {
                 state: 'READY',
+                verification: undefined,
                 nextDueAt: now,
                 completedAt: undefined,
                 nextAction: 'Re-evaluate the current objective after the contradictory completion state.',
@@ -2533,7 +2548,8 @@ export function decide(input) {
                         failures: 1,
                         retryAt: now + retryDelayMs(0, options.retryDelaysMs, options.random),
                     };
-                    if (!existingEvidence.some((entry) => JSON.stringify(entry) === JSON.stringify(candidate)))
+                    if (!existingEvidence.some((entry) => entry.detail === candidate.detail &&
+                        JSON.stringify(entry.evidence ?? []) === JSON.stringify(candidate.evidence ?? [])))
                         nextEvidence = [...existingEvidence, candidate];
                     if (nextEvidence.length === 0)
                         nextEvidence = undefined;
@@ -3083,6 +3099,16 @@ export function validatePersistedRecord(value) {
                     ['file', 'check', 'workflow', 'assessment', 'checkpoint'].includes(String(evidence.kind)));
             }))
             return false;
+        const result = verification.result;
+        if (result !== undefined) {
+            if (typeof result !== 'object' || result === null)
+                return false;
+            if (result.verified === true &&
+                ((Array.isArray(result.missing) && result.missing.length > 0) ||
+                    result.unavailable === true ||
+                    result.malformed === true))
+                return false;
+        }
     }
     if (record.pendingGoalAction !== undefined) {
         const action = record.pendingGoalAction;
