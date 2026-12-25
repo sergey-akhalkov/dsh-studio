@@ -1092,6 +1092,14 @@ archive completes pending rollback for the change before moving its directory an
 while the interrupted approval remains staged in the index;
 a downgrade must complete recovery under this version and verify no pending
 rollback remains before an older bundle reads portable approvals.
+
+An all-suppressed `workflows(action: "start", all: true)` report states that zero reviews
+started, keeps every suppressed unit's identity and stored disposition, and gives
+disposition-specific next guidance: repair current `FINDINGS`; for terminal `ERROR`, use
+operator-confirmed recovery for a confirmed `CYBER_POLICY` refusal or the separate
+host-mediated owner exception for `invalid-output`. It never recommends retrying close,
+repeating the batch start, or an ordinary unchanged review, and grants no approval,
+`VIOLATION` release, or protected-operation authority.
 ## Event-loop latency invariants and self-repair
 
 - **Zero-latency handler invariant.** A Workflows DSH event handler must never await file-system or network I/O, Git, run-history verification, recovery, due-state loading, workspace admission, reviewer/publication work, or another session. Its own work is limited to in-memory lookups, bounded counters, invalidation and enqueueing a compact event for a background worker, then calling `next()` or returning a decision prepared from in-memory state. The measured handler budget is microseconds to low single-digit milliseconds, with a hard ceiling of tens of milliseconds; seconds or minutes are a P0. `void asyncFunction()` does not satisfy this invariant when its synchronous prefix does heavy parsing, signing or full-directory work.

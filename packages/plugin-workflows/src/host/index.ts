@@ -27146,6 +27146,12 @@ export function apply(
                 selection: { change: row.change, ...selector },
                 disposition: settledEntry.verdict === 'FINDINGS' ? 'needs_repair' : 'review_error',
                 detail,
+                ...(settledEntry.verdict === 'ERROR'
+                  ? {
+                      recovery:
+                        settledEntry.policyRefusal === true ? 'operator_policy' : 'owner_exception',
+                    }
+                  : {}),
               })
             }
             continue

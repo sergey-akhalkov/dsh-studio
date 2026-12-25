@@ -113,6 +113,8 @@ export interface DueReviewStart {
     readonly disposition?: 'needs_repair' | 'review_error';
     /** Bounded stored-verdict detail (verdict, digest, finding count). */
     readonly detail?: string;
+    /** The applicable recovery path for a terminal review_error settlement. */
+    readonly recovery?: 'owner_exception' | 'operator_policy';
 }
 export interface WorkflowsToolHost {
     readonly workspace: string;
