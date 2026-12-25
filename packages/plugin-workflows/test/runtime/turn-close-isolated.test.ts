@@ -730,6 +730,20 @@ describe('isolated turn-close Host lifecycle', () => {
       },
       { isError: false, content: [{ type: 'text', text: 'ok' }] },
     )
+    // Warm the observation listener's JIT on a disjoint session so the cold
+    // timeout sample measures the close handler rather than first-call compile.
+    const warmupAgent = {
+      ...agent,
+      id: 'warmup',
+      session: { ...(agent.session as Record<string, unknown>), id: 'warmup' },
+    }
+    for (let warmupTurn = 0; warmupTurn < 5; warmupTurn += 1) {
+      await host.listeners.get('agent/turn-stopping')?.[0]?.({
+        agent: warmupAgent,
+        turn: warmupTurn,
+        signal: new AbortController().signal,
+      })
+    }
     const seedDeadline = Date.now() + 5_000
     while (!appended.some((record) => record.callId === 'call-code-write')) {
       if (Date.now() > seedDeadline) throw new Error('seeded tool-result records did not append')
