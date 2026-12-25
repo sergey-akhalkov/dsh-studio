@@ -8562,7 +8562,10 @@ export function apply(ctx, config = {}, observers) {
                 recoveredTurns.delete(sessionId);
                 turnSteps.set(sessionId, payload.step);
                 metricsFor(sessionId, payload.turn);
-                void refreshUserDecisionCheckpoint(activeWorkspace, sessionId, payload.turn).catch(() => undefined);
+                const checkpointTimer = setTimeout(() => {
+                    void refreshUserDecisionCheckpoint(activeWorkspace, sessionId, payload.turn).catch(() => undefined);
+                }, 0);
+                checkpointTimer.unref?.();
                 if (storedAuth !== undefined &&
                     definitionsReady(activeWorkspace) !== undefined &&
                     recoveriesSettled.has(activeWorkspace) &&
@@ -9750,16 +9753,19 @@ export function apply(ctx, config = {}, observers) {
             }
             if (exec.name === 'work_checkpoint' && observation.ok && timeoutTurn !== undefined) {
                 const checkpointTurn = timeoutTurn;
-                void refreshUserDecisionCheckpoint(activeWorkspace, sessionId, checkpointTurn)
-                    .then(() => {
-                    const timeoutKey = timeoutTurnKey(activeWorkspace, sessionId, checkpointTurn);
-                    if (expiredTimeoutObligations.has(timeoutKey) ||
-                        timeoutWarningsDelivered.has(timeoutKey)) {
-                        rememberCloseTurnFacts(activeWorkspace, sessionId, checkpointTurn);
-                        captureTimeoutObligations(activeWorkspace, sessionId, checkpointTurn, true);
-                    }
-                })
-                    .catch(() => undefined);
+                const checkpointTimer = setTimeout(() => {
+                    void refreshUserDecisionCheckpoint(activeWorkspace, sessionId, checkpointTurn)
+                        .then(() => {
+                        const timeoutKey = timeoutTurnKey(activeWorkspace, sessionId, checkpointTurn);
+                        if (expiredTimeoutObligations.has(timeoutKey) ||
+                            timeoutWarningsDelivered.has(timeoutKey)) {
+                            rememberCloseTurnFacts(activeWorkspace, sessionId, checkpointTurn);
+                            captureTimeoutObligations(activeWorkspace, sessionId, checkpointTurn, true);
+                        }
+                    })
+                        .catch(() => undefined);
+                }, 0);
+                checkpointTimer.unref?.();
             }
             if (timeoutTurn !== undefined) {
                 const timeoutKey = timeoutTurnKey(workspace, sessionId, timeoutTurn);
@@ -21974,26 +21980,30 @@ export function apply(ctx, config = {}, observers) {
             if (consumePreparedClose(closeRevision))
                 return;
             rememberCloseTurnFacts(workspace, sessionId, turn);
-            void refreshUserDecisionCheckpoint(workspace, sessionId, turn)
-                .then(() => {
-                if (pluginDisposed ||
-                    turnCancelled(sessionId, turn) ||
-                    turnEnded(sessionId, turn) ||
-                    sessionGeneration(sessionId) !== generation) {
-                    return;
-                }
-                const turnKey = timeoutTurnKey(workspace, sessionId, turn);
-                const current = closePreparations.get(baseKey);
-                if (expiredTimeoutObligations.has(turnKey) || timeoutWarningsDelivered.has(turnKey)) {
-                    rememberCloseTurnFacts(workspace, sessionId, turn);
-                    captureTimeoutObligations(workspace, sessionId, turn, true);
-                }
-                else if (current?.state === 'preparing' &&
-                    current.coreRevision === coreRevision) {
-                    captureTimeoutObligations(workspace, sessionId, turn);
-                }
-            })
-                .catch(() => undefined);
+            const refreshCheckpointFacts = () => {
+                void refreshUserDecisionCheckpoint(workspace, sessionId, turn)
+                    .then(() => {
+                    if (pluginDisposed ||
+                        turnCancelled(sessionId, turn) ||
+                        turnEnded(sessionId, turn) ||
+                        sessionGeneration(sessionId) !== generation) {
+                        return;
+                    }
+                    const turnKey = timeoutTurnKey(workspace, sessionId, turn);
+                    const current = closePreparations.get(baseKey);
+                    if (expiredTimeoutObligations.has(turnKey) || timeoutWarningsDelivered.has(turnKey)) {
+                        rememberCloseTurnFacts(workspace, sessionId, turn);
+                        captureTimeoutObligations(workspace, sessionId, turn, true);
+                    }
+                    else if (current?.state === 'preparing' &&
+                        current.coreRevision === coreRevision) {
+                        captureTimeoutObligations(workspace, sessionId, turn);
+                    }
+                })
+                    .catch(() => undefined);
+            };
+            const checkpointTimer = setTimeout(refreshCheckpointFacts, 0);
+            checkpointTimer.unref?.();
             captureTimeoutObligations(workspace, sessionId, turn);
             let retainedDeadline;
             let retainedStartedAt;
