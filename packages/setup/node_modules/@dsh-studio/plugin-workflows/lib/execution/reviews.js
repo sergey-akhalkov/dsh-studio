@@ -975,10 +975,13 @@ export async function routeManagedFindings(input) {
     if (runId === undefined || runId.trim() === '') {
         return { ok: false, reason: 'the FINDINGS record has no settled run identity' };
     }
-    if (wholeSpec && !record.findings.some((finding) => finding.severity === 'P0')) {
+    const blocking = record.findings.some((finding) => finding.severity === 'P0' ||
+        finding.class === 'spec-conformance' ||
+        finding.conformanceId !== undefined);
+    if ((wholeSpec || taskReview) && !blocking) {
         return {
             ok: false,
-            reason: 'a whole-spec FINDINGS record must carry a reproduced P0 blocking finding; P1 observations do not block a PASS',
+            reason: `${wholeSpec ? 'a whole-spec' : 'a task'} FINDINGS record must carry a reproduced P0 or blocking conformance gap; non-blocking P1 observations do not block a PASS`,
         };
     }
     if (input.accountableOwner.trim() === '') {

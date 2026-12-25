@@ -479,7 +479,8 @@ describe('agent archive conformance gate', () => {
     expect(gapCarrying.kind).toBe('deny')
     if (gapCarrying.kind === 'deny') {
       expect(gapCarrying.reason).toContain('FINDINGS')
-      expect(gapCarrying.reason).toContain('fresh integration review')
+      expect(gapCarrying.reason).toContain('re-review only after the reviewed inputs')
+      expect(gapCarrying.reason).not.toContain('definitionId: "integration-review"')
     }
   })
 
@@ -528,10 +529,10 @@ describe('agent archive conformance gate', () => {
         expect(historical.reason).toContain(FINDINGS_REPAIR_GUIDANCE)
         expect(historical.reason).not.toContain('unresolved conformance obligation')
         expect(historical.reason).not.toContain('repair the findings')
-        expect(historical.reason).toContain('fresh integration review')
-        expect(historical.reason).toContain(
-          'workflows(action: "start", definitionId: "integration-review"',
-        )
+        expect(historical.reason).toContain('needs_repair')
+        expect(historical.reason).toContain('no repair of non-blocking observations is demanded')
+        expect(historical.reason).not.toContain('fresh integration review')
+        expect(historical.reason).not.toContain('definitionId: "integration-review"')
       }
     }
     await writeIntegrationConformance(workspace, integrationDigest, {
@@ -555,7 +556,8 @@ describe('agent archive conformance gate', () => {
       expect(mixedP0.reason).toContain('reproduced P0 blockers')
       expect(mixedP0.reason).toContain(FINDINGS_REPAIR_GUIDANCE)
       expect(mixedP0.reason).not.toContain('with only non-blocking P1 observations')
-      expect(mixedP0.reason).toContain('fresh integration review')
+      expect(mixedP0.reason).toContain('re-review only after the reviewed inputs')
+      expect(mixedP0.reason).not.toContain('definitionId: "integration-review"')
     }
     await writeIntegrationConformance(workspace, integrationDigest, {
       verdict: 'FINDINGS',
@@ -587,7 +589,8 @@ describe('agent archive conformance gate', () => {
       expect(mixedGap.reason).toContain(FINDINGS_REPAIR_GUIDANCE)
       expect(mixedGap.reason).toContain('defer only non-blocking P1 observations')
       expect(mixedGap.reason).not.toContain('with only non-blocking P1 observations')
-      expect(mixedGap.reason).toContain('fresh integration review')
+      expect(mixedGap.reason).toContain('re-review only after the reviewed inputs')
+      expect(mixedGap.reason).not.toContain('definitionId: "integration-review"')
     }
   })
 

@@ -214,4 +214,40 @@ describe('pending publication journal', () => {
       }),
     ).toBe(false)
   })
+
+  it('retains rollback data when Git cannot verify the index and recovers after Git returns', async () => {
+    const root = await workspace()
+    const reviews = join(root, 'openspec', 'changes', 'auth', 'reviews')
+    await mkdir(reviews, { recursive: true })
+    await writeFile(join(root, activePath), '{"verdict":"PASS","time":"t1"}\n', 'utf8')
+    const git = (...args: string[]): string =>
+      execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
+    git('init')
+    git('config', 'user.name', 'test')
+    git('config', 'user.email', 'test@example.test')
+    git('add', '--', activePath)
+    const publication = {
+      change: 'auth',
+      runId: 'run-git-failure',
+      approvalTime: 't1',
+      paths: [{ path: activePath }],
+    }
+    await beginPendingPublication(root, publication)
+    await rename(join(root, '.git', 'HEAD'), join(root, '.git', 'HEAD.off'))
+    expect(await rollbackPendingPublication(root, publication)).toBe(false)
+    expect(readPendingPublications(root).kind).toBe('ok')
+    await expect(readFile(join(root, activePath), 'utf8')).rejects.toThrow()
+    await rename(join(root, '.git', 'HEAD.off'), join(root, '.git', 'HEAD'))
+    // Git is readable again, and the unchanged index still owns the approval.
+    expect(await rollbackPendingPublication(root, publication)).toBe(false)
+    expect(readPendingPublications(root).kind).toBe('ok')
+    git('rm', '--cached', '--quiet', '--', activePath)
+    expect(await rollbackPendingPublication(root, publication)).toBe(true)
+    await completePendingPublicationPath(root, activePath, {
+      change: 'auth',
+      runId: 'run-git-failure',
+    })
+    expect(readPendingPublications(root)).toEqual({ kind: 'none' })
+    await expect(readFile(join(root, activePath), 'utf8')).rejects.toThrow()
+  })
 })

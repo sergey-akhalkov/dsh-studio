@@ -976,7 +976,7 @@ describe('integration readiness', () => {
         'FINDINGS for change "auth" (run "run-A", unit "task:e7ad7f91daa6b9d2")',
       ),
       remedy: expect.stringContaining(
-        'fix reproduced P0 blockers and blocking conformance gaps, defer only non-blocking P1 observations in local review records, and re-review after the reviewed inputs change',
+        'fix reproduced P0 blockers and blocking conformance gaps at either severity, including P1 conformance gaps, defer only non-blocking P1 observations in local review records, and re-review after the reviewed inputs change',
       ),
     })
     const policyRefused = await evaluateIntegrationReadiness({

@@ -16,6 +16,7 @@ export type IntegrationConformanceStatus = {
 } | {
     readonly ok: false;
     readonly detail: string;
+    readonly freshReview?: boolean;
 };
 export declare function integrationRecordPath(change: string): string;
 export declare function integrationConformanceStatus(input: IntegrationConformanceInput): Promise<IntegrationConformanceStatus>;

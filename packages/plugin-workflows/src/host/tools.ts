@@ -13,6 +13,7 @@ import type {
   WorkflowsQueuedMutation,
 } from './mutation-receipts.js'
 import { type NoteInput, PROGRESS_STATUSES, type ProgressStatus } from './notes.js'
+import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js'
 import { snapshotFallbackCategoryOf } from './review-snapshot.js'
 import { liveSlotCount, reviewDurationsView, type WorkflowRun } from './runs.js'
 
@@ -136,6 +137,8 @@ export interface DueReviewStart {
   readonly disposition?: 'needs_repair' | 'review_error'
   /** Bounded stored-verdict detail (verdict, digest, finding count). */
   readonly detail?: string
+  /** The applicable recovery path for a terminal review_error settlement. */
+  readonly recovery?: 'owner_exception' | 'operator_policy'
 }
 
 export interface WorkflowsToolHost {
@@ -561,6 +564,7 @@ interface BatchOutcome {
   readonly unit: string
   readonly reason?: string
   readonly disposition?: 'needs_repair' | 'review_error'
+  readonly recovery?: 'owner_exception' | 'operator_policy'
 }
 
 /**
@@ -604,6 +608,7 @@ async function startDueReviews(host: WorkflowsToolHost, at: number): Promise<str
         ...fields(unit),
         outcome: 'suppressed',
         disposition: unit.disposition,
+        ...(unit.recovery === undefined ? {} : { recovery: unit.recovery }),
         ...(unit.detail === undefined ? {} : { reason: unit.detail }),
       }
     }
@@ -684,6 +689,26 @@ async function startDueReviews(host: WorkflowsToolHost, at: number): Promise<str
   }
   const hidden = outcomes.length - shown.length
   if (hidden > 0) lines.push(`- and ${String(hidden)} more due review units not shown`)
+  if (outcomes.length > 0 && suppressed === outcomes.length) {
+    lines.push(
+      '0 reviews started: every due review unit is suppressed at its current reviewed inputs.',
+    )
+  }
+  const suppressedOutcomes = outcomes.filter((entry) => entry.outcome === 'suppressed')
+  if (suppressedOutcomes.some((entry) => entry.disposition === 'needs_repair')) {
+    lines.push(`- needs_repair: ${FINDINGS_REPAIR_GUIDANCE}.`)
+  }
+  const reviewErrors = suppressedOutcomes.filter((entry) => entry.disposition === 'review_error')
+  if (reviewErrors.some((entry) => entry.recovery === 'operator_policy')) {
+    lines.push(
+      '- review_error (confirmed CYBER_POLICY refusal): use operator-confirmed /workflows retry-policy for the refused run after external resolution; no approval is granted.',
+    )
+  }
+  if (reviewErrors.some((entry) => entry.recovery !== 'operator_policy')) {
+    lines.push(
+      '- review_error (invalid-output): request the separate host-mediated owner exception for one unchanged round; it grants no approval and is not an ordinary retry.',
+    )
+  }
   return lines.join('\n')
 }
 

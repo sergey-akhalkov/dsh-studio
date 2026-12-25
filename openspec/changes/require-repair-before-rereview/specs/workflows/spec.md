@@ -573,10 +573,16 @@ While every due review unit has a live review run, the turn close SHALL be allow
 
 ### Requirement: Required integration review
 
-`integration-review` SHALL be a required review: it MUST NOT be `nonCritical`, MUST NOT settle
-`completed-soft`, and MUST iterate until a current `PASS` like the other reviews. The agent archive
-path SHALL refuse while its current `PASS` is missing or stale when the plan is complete and
-non-empty. The user-clicked archive remains the explicit human override.
+`integration-review` SHALL be a required review for one OpenSpec change assembled in its own
+branch and worktree. It MUST NOT be `nonCritical`, MUST NOT settle `completed-soft`, and MUST
+iterate until a current `PASS` like the other reviews. The first exit round SHALL review the
+complete assembled change. The agent archive path SHALL refuse while the current `PASS` is
+missing, stale, or superseded by an unresolved review obligation when the plan is complete and
+non-empty. The review and archive SHALL run in the change worktree. A current integration
+`FINDINGS` or terminal `ERROR` suppresses ordinary dispatch at unchanged reviewed inputs and
+conflict coverage; only changed inputs, a new conflict resolution, or a direct owner-authorized
+exceptional round makes another round eligible, subject to integration readiness. The user-clicked
+archive remains the explicit human archive override and MUST NOT grant managed merge authorization.
 
 #### Scenario: Integration FINDINGS loops
 
@@ -592,6 +598,31 @@ non-empty. The user-clicked archive remains the explicit human override.
 
 - **WHEN** the user clicks archive while the integration record is stale
 - **THEN** the click service still authorizes the archive as the explicit human override
+
+#### Scenario: One full exit round covers the assembled change
+
+- **WHEN** the change first becomes ready for integration review and no previous integration round covers it
+- **THEN** one full review examines the combined implementation, plan, and completed task coverage in the change worktree
+
+#### Scenario: A current exit PASS is reused
+
+- **WHEN** an already reviewed change remains current and has no outstanding conflict obligation
+- **THEN** another close, explicit start, or readiness evaluation reuses the `PASS` without starting another reviewer
+
+#### Scenario: Independent exit reviews overlap
+
+- **WHEN** two independent changes in separate worktrees become eligible for integration review at the same time
+- **THEN** both reviews can run concurrently without either waiting for the other change to merge or archive
+
+#### Scenario: Archive and merge have separate authorization
+
+- **WHEN** a human authorizes an archive without a current integration `PASS`
+- **THEN** the archive override grants no permission to perform a managed merge of that change
+
+#### Scenario: Pending conflict review blocks the agent archive
+
+- **WHEN** the task list is complete and a recorded conflict resolution has no covering integration `PASS`
+- **THEN** the agent archive is refused even if the previous integration digest matches the current content
 
 ### Requirement: Live review coverage for starts
 
@@ -635,12 +666,13 @@ MUST NOT refuse a start, and the start SHALL create a fresh run.
 
 ### Requirement: Review round settlement
 
-A review verdict SHALL settle its unit at the digest it reviewed: the publishing run records the
-verdict on its review step, and no ordinary start may activate another reviewer for that unit while
-its reviewed digest, covered checked-task set, and any required integration conflict resolution
-revision still match the verdict's. A matching digest `PASS` accepted by the current evidence
-contract, including portable approvals for every covered task, MUST NOT be re-reviewed. One
-exceptional unchanged round requires direct owner authorization. A settled verdict is not liveness.
+A review verdict SHALL settle its unit at the digest and coverage it reviewed. The publishing run
+records the verdict on its review step, and the engine MUST NOT start another reviewer for that
+unit while its reviewed digest, covered checked-task set, and any required integration conflict
+resolution revision still match the verdict's, except for one explicitly owner-authorized fresh
+round for a unit settled on `FINDINGS` or a terminal `ERROR`. A matching digest `PASS` accepted by
+the current evidence contract, including portable approvals for every covered task, MUST NOT be
+re-reviewed. A settled verdict is not liveness.
 
 #### Scenario: A lane verdict is historical
 
@@ -680,7 +712,17 @@ exceptional unchanged round requires direct owner authorization. A settled verdi
 #### Scenario: A later write keeps a task PASS historical
 
 - **WHEN** a later task changes the worktree after an earlier task's `PASS`
-- **THEN** the earlier `PASS` stays accepted as historical coverage, starts no round on its own, and the optional integration review covers the current worktree
+- **THEN** the earlier `PASS` stays accepted as historical coverage, starts no round on its own, and the required integration review covers the current worktree
+
+#### Scenario: An earlier PASS does not cover a later conflict
+
+- **WHEN** a merge needs conflict resolution after an integration `PASS` and the resolution reproduces the reviewed content
+- **THEN** the earlier `PASS` does not settle the new integration obligation and the resolved change requires a fresh verdict
+
+#### Scenario: A later resolution supersedes an in-flight round
+
+- **WHEN** another conflict requiring review is recorded after an integration reviewer captured its inputs
+- **THEN** that review cannot settle the later conflict obligation even if both snapshots have the same digest
 
 ### Requirement: Review round restart eligibility
 
@@ -699,9 +741,14 @@ resumed as verdict-less, even when the crash left the run file unstamped.
 
 When `reviewAutostart` is false, eligibility still follows the digest and coverage above, but the
 engine starts no round automatically: the due unit is reported with its explicit start command.
+
+An integration round MUST also satisfy integration readiness. After an integration `FINDINGS`,
+a change to the change artifacts moves the reviewed digest, but the integration unit waits for a
+new current whole-spec `PASS` and the remaining readiness conditions before it can start.
+
 #### Scenario: Changed whole-scope digest starts one round
 
-- **WHEN** a whole-scope unit's reviewed worktree or change artifacts change after a settled verdict and `reviewAutostart` is true
+- **WHEN** a whole-scope unit's reviewed worktree or change artifacts change after a settled verdict, the unit is eligible, and `reviewAutostart` is true
 - **THEN** the next close starts exactly one round for the unit at the new digest
 
 #### Scenario: Changed coverage starts one round
@@ -719,10 +766,15 @@ engine starts no round automatically: the due unit is reported with its explicit
 - **WHEN** an integration unit's applicable digest is unchanged but its required conflict resolution revision changes
 - **THEN** the unit becomes due and may start a new ordinary round
 
+#### Scenario: Changed artifacts after integration FINDINGS wait for a new whole-spec PASS
+
+- **WHEN** an integration unit settled on `FINDINGS` and its change artifacts change so the integration digest moves while the required whole-spec `PASS` is stale or missing
+- **THEN** the integration unit does not auto-start; after a new current whole-spec `PASS` restores integration readiness, the next eligible evaluation may start one integration round
+
 #### Scenario: Same source edit after PASS stays historical
 
 - **WHEN** a section with matching accepted portable approvals has one of its reviewed source files changed while the covered checked tasks and their texts stay unchanged
-- **THEN** the snapshot digest changes but the historical accepted `PASS` remains valid under existing task-approval rules and does not by itself make the section dispatch-due; an optional integration review covers the current worktree
+- **THEN** the snapshot digest changes but the historical accepted `PASS` remains valid under existing task-approval rules and does not by itself make the section dispatch-due; the required integration review covers the current worktree
 
 #### Scenario: Same conflict revision stays suppressed
 
@@ -731,10 +783,15 @@ engine starts no round automatically: the due unit is reported with its explicit
 
 #### Scenario: Explicit start begins a fresh round
 
-- **WHEN** the model calls `workflows start` for a unit settled on `FINDINGS` or a terminal `ERROR` at unchanged reviewed inputs and coverage
-- **THEN** a queued or asynchronous start returns only its immediate submission or admission receipt, and background admission or advance settles from the stored record with zero reviewer activations
-- **AND** `workflows status` exposes the stored verdict, diagnostic, and record path
-- **AND** another round requires changed applicable inputs or the exceptional authorization applicable to that settlement
+- **WHEN** a user or the model calls `workflows start` for a unit settled on `FINDINGS` or a terminal `ERROR`
+- **AND** its reviewed digest or coverage changed, a new conflict resolution is outside coverage, or an owner-authorized exception is recorded
+- **THEN** one eligible round starts for that unit and no automatic path is required
+- **AND** a unit settled on a matching `PASS` still reuses that record instead of re-reviewing it
+
+#### Scenario: Explicit start does not re-review unchanged findings
+
+- **WHEN** a user or the model calls `workflows start` for a unit settled on `FINDINGS` or a terminal `ERROR` with unchanged reviewed digest and coverage, no new conflict resolution, and no owner-authorized exception
+- **THEN** no new reviewer starts for that unit
 
 #### Scenario: Owner authorization begins an unchanged round
 
@@ -760,6 +817,21 @@ engine starts no round automatically: the due unit is reported with its explicit
 
 - **WHEN** an interrupted run's unit record names it as the publisher and its step still carries that verdict
 - **THEN** the candidate is not resumed; the recovery classes apply (a PASS approves its unit, a settling non-PASS holds it without approval, a retryable ERROR stays eligible), and a changed digest or an owner-authorized unchanged round starts a new round
+
+#### Scenario: Resolved conflict with unchanged content
+
+- **WHEN** an integration unit becomes ready after conflict resolution, its prior verdict does not cover that resolution, its digest is unchanged, and `reviewAutostart` is true
+- **THEN** the next evaluation starts exactly one fresh integration round for that resolution
+
+#### Scenario: Conflict review respects disabled autostart
+
+- **WHEN** a resolved conflict requires integration review and `reviewAutostart` is false
+- **THEN** the obligation stays due with the explicit integration start command and no automatic reviewer starts
+
+#### Scenario: Clean merge does not restart review
+
+- **WHEN** a clean automatic merge preserves the reviewed implementation and there is no outstanding conflict obligation
+- **THEN** the merge alone starts no integration round
 
 ### Requirement: Settled verdict surfacing
 
@@ -804,6 +876,11 @@ executor MUST NOT justify a waiting close.
 - **AND** the message does not require the non-blocking P1 observation to be fixed before re-review
 - **AND** the run remains blocked and no approval is published
 
+#### Scenario: A conformance gap is a repair obligation
+
+- **WHEN** an initial or repeated `FINDINGS` includes a blocking conformance gap whose general severity is P1
+- **THEN** the message directs the lead to repair that conformance gap and does not defer it as a scheduled observation
+
 #### Scenario: Repeated mixed findings preserve the same guidance
 
 - **WHEN** the same mixed verdict is presented through stored settlement, scheduler reconciliation, recovery, a turn-close refusal, or an integration-readiness refusal
@@ -816,6 +893,11 @@ executor MUST NOT justify a waiting close.
 - **WHEN** a previously recorded `FINDINGS` contains only non-blocking P1 observations
 - **THEN** the engine retains the recorded verdict and places the unit in `needs_repair` without approval
 - **AND** the guidance does not demand repair of those non-blocking observations, does not offer an ordinary fresh start as a remedy, and never silently converts the record into a `PASS`
+
+#### Scenario: A historical conformance gap remains blocking
+
+- **WHEN** a previously recorded `FINDINGS` contains a conformance gap whose general severity is P1
+- **THEN** the gap remains a repair obligation and deferral cannot convert the record into a `PASS`
 
 #### Scenario: The delivery bound grants no approval
 
@@ -912,6 +994,11 @@ eligibility. Only a current `PASS` ends the obligation.
 
 - **WHEN** the initial review identifies only non-blocking P1 observations, no qualifying P0 or blocking conformance gap exists, and all required conformance rows are `met`
 - **THEN** the reviewer returns `PASS`, the local record retains the observations, and no repair round is required
+
+#### Scenario: A conformance gap requires repair
+
+- **WHEN** the initial review identifies a blocking conformance gap whose general severity is P1
+- **THEN** the verdict is `FINDINGS`, the lead repairs the gap within the approved contract, and the gap is not deferred as a scheduled P1 observation
 
 #### Scenario: The lead selects the first sufficient repair
 
@@ -1074,7 +1161,7 @@ historical accepted `PASS` retains its existing validity and is not made due by 
 #### Scenario: Source change after PASS stays historical
 
 - **WHEN** a section with matching accepted portable approvals has a reviewed source file changed with unchanged covered task ids and texts
-- **THEN** the snapshot digest changes but the historical `PASS` stays accepted and does not by itself make the section dispatch-due; the optional integration review covers the current worktree
+- **THEN** the snapshot digest changes but the historical `PASS` stays accepted and does not by itself make the section dispatch-due; the required integration review covers the current worktree
 
 #### Scenario: Unrelated file change leaves unit suppressed
 
@@ -1810,3 +1897,14 @@ Initial and repeated `FINDINGS` presentations SHALL name the unit, verdict, dige
 - **WHEN** the OpenSpec panel renders a current `FINDINGS` or terminal `ERROR` unit
 - **THEN** it distinguishes repair of reproduced P0s and blocking conformance gaps, including P1 conformance gaps, from deferral of non-blocking P1 observations and does not offer an ordinary retry command for a terminal unchanged `ERROR`
 - **AND** transport-error retries remain available and a confirmed `CYBER_POLICY` refusal retains its existing operator-confirmed recovery guidance
+
+### Requirement: All-suppressed batch next action
+
+An all-suppressed batch `workflows start all:true` report SHALL state that zero reviews started and give the applicable next action for each disposition: repair current `FINDINGS`, or operator/owner-authorized recovery for terminal `ERROR`. It MUST NOT recommend retrying close, repeating the batch start or an ordinary unchanged review.
+
+#### Scenario: All-suppressed batch directs repair or operator recovery
+
+- **WHEN** a batch `workflows start all:true` selects four unchanged current `FINDINGS` units and one unchanged terminal published `ERROR` unit, and zero reviews start
+- **THEN** the bounded result states zero started units, retains all five unit identities and their stored dispositions, and does not say `no due review units`
+- **AND** it directs repair for the four `needs_repair` units and the applicable operator-confirmed or host-mediated owner recovery for the terminal `review_error` unit
+- **AND** it does not recommend retrying close, repeating the batch start or an ordinary unchanged review, and grants no `PASS`, `VIOLATION` release or protected-operation authority

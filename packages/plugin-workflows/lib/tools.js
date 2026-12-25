@@ -3,6 +3,7 @@ import { CHANGE_NAME } from './command-parse.js';
 import { collectEvidencePaths, verifyEvidence } from './evidence.js';
 import { executionFailure } from './execution/scope.js';
 import { PROGRESS_STATUSES } from './notes.js';
+import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
 import { snapshotFallbackCategoryOf } from './review-snapshot.js';
 import { liveSlotCount, reviewDurationsView } from './runs.js';
 /**
@@ -401,6 +402,7 @@ async function startDueReviews(host, at) {
                 ...fields(unit),
                 outcome: 'suppressed',
                 disposition: unit.disposition,
+                ...(unit.recovery === undefined ? {} : { recovery: unit.recovery }),
                 ...(unit.detail === undefined ? {} : { reason: unit.detail }),
             };
         }
@@ -478,6 +480,20 @@ async function startDueReviews(host, at) {
     const hidden = outcomes.length - shown.length;
     if (hidden > 0)
         lines.push(`- and ${String(hidden)} more due review units not shown`);
+    if (outcomes.length > 0 && suppressed === outcomes.length) {
+        lines.push('0 reviews started: every due review unit is suppressed at its current reviewed inputs.');
+    }
+    const suppressedOutcomes = outcomes.filter((entry) => entry.outcome === 'suppressed');
+    if (suppressedOutcomes.some((entry) => entry.disposition === 'needs_repair')) {
+        lines.push(`- needs_repair: ${FINDINGS_REPAIR_GUIDANCE}.`);
+    }
+    const reviewErrors = suppressedOutcomes.filter((entry) => entry.disposition === 'review_error');
+    if (reviewErrors.some((entry) => entry.recovery === 'operator_policy')) {
+        lines.push('- review_error (confirmed CYBER_POLICY refusal): use operator-confirmed /workflows retry-policy for the refused run after external resolution; no approval is granted.');
+    }
+    if (reviewErrors.some((entry) => entry.recovery !== 'operator_policy')) {
+        lines.push('- review_error (invalid-output): request the separate host-mediated owner exception for one unchanged round; it grants no approval and is not an ordinary retry.');
+    }
     return lines.join('\n');
 }
 async function confirmHighRisk(host, title) {

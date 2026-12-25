@@ -1492,6 +1492,433 @@ describe('owner-authorized exceptional unchanged round', () => {
     expect(await readFile(recordFile, 'utf8')).toBe(priorBytes)
     restarted.dispose()
   })
+
+  it('preserves prior FINDINGS after exhausted exceptional transport retries', async () => {
+    const { root, digest } = await reviewWorkspace()
+    const written = await writeLocalReviewRecord(root, {
+      definition: 'spec-review',
+      rule: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest,
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P0',
+          class: 'state-persistence',
+          title: 'Lost state',
+          evidence: 'the state is lost',
+          fix: 'repair the state',
+        },
+      ],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      time: new Date().toISOString(),
+    })
+    expect(written.ok).toBe(true)
+    const recordFile = join(
+      root,
+      localReviewRecordPath({
+        definition: 'spec-review',
+        change: 'auth',
+        phase: 'spec',
+        scope: 'whole',
+      }),
+    )
+    const priorBytes = await readFile(recordFile, 'utf8')
+    const persisted: WorkflowRun[] = []
+    let calls = 0
+    const until = async (condition: () => boolean): Promise<void> => {
+      for (let attempt = 0; attempt < 400; attempt += 1) {
+        if (condition()) return
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      throw new Error(
+        `condition not reached: persisted=${String(persisted.length)} calls=${String(calls)}`,
+      )
+    }
+    const scheduler = scheduledWithSignals(
+      limitsFor({ maxAttempts: 2, baseDelayMs: 0, maxDelayMs: 0 }),
+      {
+        persistRun: async (_workspace, run) => {
+          persisted.push(run)
+          return run
+        },
+        discardSnapshot: async () => undefined,
+        ownerOverrideApplies: (runId) => runId === 'granted-exhausted',
+      },
+    )
+    const runner: SubagentRunner = {
+      run: async () => {
+        calls += 1
+        throw new Error('active child limit reached')
+      },
+    }
+    const granted = requestFor(root, digest, {
+      runner,
+      run: {
+        ...requestFor(root, digest).run,
+        id: 'granted-exhausted',
+        context: { name: 'auth', ownerOverrideGrant: 'grant-1' },
+      },
+    })
+    try {
+      await scheduler.enqueue({
+        workspace: root,
+        run: granted.run,
+        request: granted,
+        rule: 'spec-review',
+        change: 'auth',
+        digest,
+      })
+      await until(() => calls === 2 && persisted.some((run) => run.status === 'failed'))
+      expect(persisted.some((run) => run.status === 'failed')).toBe(true)
+      expect(await readFile(recordFile, 'utf8')).toBe(priorBytes)
+      const ordinary = requestFor(root, digest, { runner })
+      await scheduler.enqueue({
+        workspace: root,
+        run: ordinary.run,
+        request: ordinary,
+        rule: 'spec-review',
+        change: 'auth',
+        digest,
+      })
+      await until(() => persisted.length >= 2)
+      expect(calls).toBe(2)
+      expect(await readFile(recordFile, 'utf8')).toBe(priorBytes)
+      expect((JSON.parse(await readFile(recordFile, 'utf8')) as ReviewRecord).verdict).toBe(
+        'FINDINGS',
+      )
+    } finally {
+      scheduler.dispose()
+    }
+  })
+
+  it('does not dispatch when a matching FINDINGS lands during final preparation', async () => {
+    const { root, digest } = await reviewWorkspace()
+    const persisted: WorkflowRun[] = []
+    let calls = 0
+    let published = false
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
+      persistRun: async (_workspace, run) => {
+        persisted.push(run)
+        return run
+      },
+      discardSnapshot: async () => undefined,
+      resetReviewActivation: async () => {
+        if (published) return
+        published = true
+        const written = await writeLocalReviewRecord(root, {
+          definition: 'spec-review',
+          rule: 'spec-review',
+          change: 'auth',
+          phase: 'spec',
+          scope: 'whole',
+          digest,
+          verdict: 'FINDINGS',
+          findings: [
+            {
+              severity: 'P0',
+              class: 'state-persistence',
+              title: 'Late publication',
+              evidence: 'a probe fails',
+              fix: 'repair the finding',
+            },
+          ],
+          target: { provider: 'codex-subagent' },
+          reviewer: 'codex',
+          time: new Date().toISOString(),
+        })
+        expect(written.ok).toBe(true)
+      },
+    })
+    const runner: SubagentRunner = {
+      run: async () => {
+        calls += 1
+        return { childId: 'child-1', completed: true, text: fencedPASS(digest) }
+      },
+    }
+    try {
+      const request = requestFor(root, digest, { runner })
+      await scheduler.enqueue({
+        workspace: root,
+        run: request.run,
+        request,
+        rule: 'spec-review',
+        change: 'auth',
+        digest,
+      })
+      await waitFor(
+        async () => persisted.some((run) => run.steps.some((step) => step.state === 'blocked')),
+        10_000,
+      )
+      expect(calls).toBe(0)
+      expect((JSON.parse(await readFile(recordPath(root), 'utf8')) as ReviewRecord).verdict).toBe(
+        'FINDINGS',
+      )
+    } finally {
+      scheduler.dispose()
+    }
+  })
+
+  it('starts nothing when a granted run prepares changed inputs', async () => {
+    const { root, digest } = await reviewWorkspace()
+    const written = await writeLocalReviewRecord(root, {
+      definition: 'spec-review',
+      rule: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest,
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P0',
+          class: 'state-persistence',
+          title: 'Prior finding',
+          evidence: 'a probe fails',
+          fix: 'repair the finding',
+        },
+      ],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      time: new Date().toISOString(),
+    })
+    expect(written.ok).toBe(true)
+    const priorBytes = await readFile(recordPath(root), 'utf8')
+    const changedDigest = 'f'.repeat(64)
+    const persisted: WorkflowRun[] = []
+    let calls = 0
+    let overrideChecks = 0
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
+      persistRun: async (_workspace, run) => {
+        persisted.push(run)
+        return run
+      },
+      discardSnapshot: async () => undefined,
+      ownerOverrideApplies: () => {
+        overrideChecks += 1
+        return true
+      },
+    })
+    const runner: SubagentRunner = {
+      run: async () => {
+        calls += 1
+        return { childId: 'child-1', completed: true, text: fencedPASS(changedDigest) }
+      },
+    }
+    try {
+      const base = requestFor(root, changedDigest, { runner })
+      const request: ReviewRunInput = {
+        ...base,
+        run: {
+          ...base.run,
+          id: 'granted-stale-binding',
+          context: { name: 'auth', ownerOverrideGrant: 'grant-1' },
+        },
+      }
+      await scheduler.enqueue({
+        workspace: root,
+        run: request.run,
+        request,
+        rule: 'spec-review',
+        change: 'auth',
+        digest: changedDigest,
+      })
+      await waitFor(async () => persisted.some((run) => run.status === 'failed'), 10_000)
+      expect(calls).toBe(0)
+      expect(overrideChecks).toBe(0)
+      expect(await readFile(recordPath(root), 'utf8')).toBe(priorBytes)
+      expect(persisted.at(-1)?.steps[0]?.reason).toContain(
+        'owner-authorized exceptional round no longer matches',
+      )
+    } finally {
+      scheduler.dispose()
+    }
+  })
+
+  it('rechecks the staged-approval guard before the first exceptional portable write', async () => {
+    const { root, digest: specDigest } = await reviewWorkspace()
+    const digest = reviewDigest({ scope: 'task', specDigest })
+    const written = await writeLocalReviewRecord(root, {
+      definition: 'task-review',
+      rule: 'task-review',
+      change: 'auth',
+      phase: 'task',
+      scope: 'task',
+      taskId: TASK_ID,
+      digest,
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P0',
+          class: 'state-persistence',
+          title: 'Prior finding',
+          evidence: 'a probe fails',
+          fix: 'repair the finding',
+        },
+      ],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      time: new Date().toISOString(),
+    })
+    expect(written.ok).toBe(true)
+    const priorBytes = await readFile(taskRecordPath(root), 'utf8')
+    const persisted: WorkflowRun[] = []
+    const runner: SubagentRunner = {
+      run: async () => ({
+        childId: 'child-1',
+        completed: true,
+        text: `\`\`\`json\n${JSON.stringify({
+          digest,
+          verdict: 'PASS',
+          findings: [],
+        })}\n\`\`\``,
+      }),
+    }
+    const base = taskRequestFor(root, specDigest, {
+      runner,
+      task: { id: TASK_ID, number: '1.1', text: 'Task' },
+    })
+    const request: ReviewRunInput = {
+      ...base,
+      run: {
+        ...base.run,
+        id: 'granted-guard-removed',
+        context: { name: 'auth', ownerOverrideGrant: 'grant-1' },
+      },
+    }
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
+      persistRun: async (_workspace, run) => {
+        persisted.push(run)
+        return run
+      },
+      discardSnapshot: async () => undefined,
+      ownerOverrideApplies: () => true,
+      stagedApprovalGuardAvailable: async () => false,
+    })
+    try {
+      await scheduler.enqueue({
+        workspace: root,
+        run: request.run,
+        request,
+        rule: 'task-review',
+        change: 'auth',
+        taskId: TASK_ID,
+        digest,
+      })
+      await waitFor(async () => persisted.some((run) => run.status === 'failed'), 10_000)
+      expect(await readFile(taskRecordPath(root), 'utf8')).toBe(priorBytes)
+      expect(readPendingPublications(root)).toEqual({ kind: 'none' })
+      expect(existsSync(join(root, portableApprovalPath('auth', TASK_ID)))).toBe(false)
+      expect(persisted.at(-1)?.steps[0]?.reason).toContain('pnpm hooks:install')
+    } finally {
+      scheduler.dispose()
+    }
+  })
+
+  it('passes the legacy task binding to owner confirmation for a single-task section', async () => {
+    const { root, digest: specDigest } = await reviewWorkspace()
+    const taskDigest = reviewDigest({ scope: 'task', specDigest })
+    const written = await writeLocalReviewRecord(root, {
+      definition: 'task-review',
+      rule: 'task-review',
+      change: 'auth',
+      phase: 'task',
+      scope: 'task',
+      taskId: TASK_ID,
+      digest: taskDigest,
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P0',
+          class: 'state-persistence',
+          title: 'Legacy task finding',
+          evidence: 'a probe fails',
+          fix: 'repair the finding',
+        },
+      ],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      time: new Date().toISOString(),
+    })
+    expect(written.ok).toBe(true)
+    const section: SectionReview = {
+      key: '1',
+      title: '1. Engine',
+      recordId: sectionRecordId('1'),
+      covered: [{ id: TASK_ID, number: '1.1', text: 'Task' }],
+      unchecked: [],
+    }
+    const sectionDigest = sectionReviewDigest(section, specDigest, undefined)
+    const persisted: WorkflowRun[] = []
+    let observed: { readonly digest: string; readonly matchedByDigest: boolean } | undefined
+    let calls = 0
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
+      persistRun: async (_workspace, run) => {
+        persisted.push(run)
+        return run
+      },
+      discardSnapshot: async () => undefined,
+      ownerOverrideApplies: (_runId, _request, _settled, binding) => {
+        observed = binding
+        return binding?.digest === taskDigest && binding.matchedByDigest === true
+      },
+    })
+    const runner: SubagentRunner = {
+      run: async () => {
+        calls += 1
+        return {
+          childId: 'child-1',
+          completed: true,
+          text: `\`\`\`json\n${JSON.stringify({
+            digest: sectionDigest,
+            verdict: 'PASS',
+            previous: [{ id: 'f1', status: 'closed' }],
+            findings: [],
+          })}\n\`\`\``,
+        }
+      },
+    }
+    const base = taskRequestFor(root, specDigest, {
+      runner,
+      prepared: { specDigest, section },
+      context: {
+        workspace: root,
+        values: { name: 'auth', taskId: section.recordId, section: '1', taskIds: [TASK_ID] },
+      },
+    })
+    const request: ReviewRunInput = {
+      ...base,
+      run: {
+        ...base.run,
+        id: 'granted-legacy-task',
+        context: {
+          name: 'auth',
+          taskId: section.recordId,
+          section: '1',
+          taskIds: [TASK_ID],
+          ownerOverrideGrant: 'grant-1',
+        },
+      },
+    }
+    try {
+      await scheduler.enqueue({
+        workspace: root,
+        run: request.run,
+        request,
+        rule: 'task-review',
+        change: 'auth',
+        taskId: section.recordId,
+        digest: sectionDigest,
+      })
+      await waitFor(async () => calls === 1, 10_000)
+      expect(observed).toMatchObject({ digest: taskDigest, matchedByDigest: true })
+    } finally {
+      scheduler.dispose()
+    }
+  })
 })
 
 describe('review scheduler cancellation and phase boundaries', () => {
@@ -2891,7 +3318,7 @@ describe('review scheduler retries and publication', () => {
     )
     expect(step?.reason).toContain('state-persistence (2)')
     expect(step?.reason).toContain(
-      'fix reproduced P0 blockers and blocking conformance gaps, defer only non-blocking P1 observations in local review records, and re-review after the reviewed inputs change',
+      'fix reproduced P0 blockers and blocking conformance gaps at either severity, including P1 conformance gaps, defer only non-blocking P1 observations in local review records, and re-review after the reviewed inputs change',
     )
     expect(step?.reason).toContain('then re-review the repaired unit')
     expect(step?.reason).not.toContain('fix the findings')

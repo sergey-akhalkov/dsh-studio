@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { mkdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
@@ -351,7 +351,9 @@ function stagedApprovalOwnedByPublication(
     encoding: 'utf8',
   })
   if (probe.error !== undefined || probe.status !== 0 || probe.stdout.trim() !== 'true') {
-    return false
+    // A workspace that carries Git metadata but cannot answer the probe is a
+    // temporary Git failure: fail closed and keep the pending rollback.
+    return existsSync(join(workspace, '.git'))
   }
   const listed = spawnSync('git', ['ls-files', '--stage', '-z', '--', 'openspec/changes'], {
     cwd: workspace,

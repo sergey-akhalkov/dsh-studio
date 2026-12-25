@@ -10,6 +10,7 @@ import { localRecordError } from './projection.js';
 import { pendingRollbackBlocks } from './publication-journal.js';
 import { concentratedClassSuffix, isTerminalReviewRecord } from './review.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
+import { isCyberPolicyRecord } from './review-policy.js';
 import { declaresSkipSpecsText, deriveExpectedConformance, integrationConformanceLedgerDetail, integrationConformanceRecordError, normalizeBlock, parseDelta, parseSpec, } from './spec-conformance.js';
 /**
  * The durable merge state and the managed change-merge decision. The state is a
@@ -1587,14 +1588,17 @@ export async function authorizeMerge(input) {
             : [];
         const digest = typeof record.digest === 'string' ? record.digest : 'unknown';
         if (record.verdict === 'FINDINGS') {
-            return denial(`the current integration review is settled on FINDINGS (${String(findings.length)} P0/P1) at digest ${digest} (record ${recordPath})${concentratedClassSuffix(findings)}; ${FINDINGS_REPAIR_GUIDANCE}; re-review only after the reviewed inputs or conflict coverage change; an unchanged ordinary round is suppressed and the owner exception is a separate host-mediated action; run workflows(action: "start", definitionId: "integration-review", change: "${change}") and wait for its PASS`);
+            return denial(`the current integration review is settled on FINDINGS (${String(findings.length)} P0/P1) at digest ${digest} (record ${recordPath})${concentratedClassSuffix(findings)}; ${FINDINGS_REPAIR_GUIDANCE}; re-review only after the reviewed inputs or conflict coverage change; an unchanged ordinary round is suppressed and the owner exception is a separate host-mediated action`);
         }
         if (record.verdict === 'ERROR') {
             const failureClass = typeof record.failureClass === 'string' ? ` (${record.failureClass})` : '';
             const detail = typeof record.error === 'string' ? `: ${record.error.slice(0, 160)}` : '';
-            return denial(`the current integration review is settled on ERROR${failureClass} at digest ${digest} (record ${recordPath})${detail}${concentratedClassSuffix(findings)}; ${isTerminalReviewRecord(record)
-                ? 'an unchanged ordinary round is suppressed until the reviewed inputs or conflict coverage change or the owner authorizes an exception'
-                : 'fix the start or transport failure and retry'}; run workflows(action: "start", definitionId: "integration-review", change: "${change}") and wait for its PASS`);
+            const next = isCyberPolicyRecord(record)
+                ? 'the provider refused this review under its cybersecurity policy; no approval was produced and repeating the unchanged request is suspended; after resolving the external issue use operator-confirmed recovery (/workflows retry-policy <runId>) for the refused run; the owner exception does not apply'
+                : isTerminalReviewRecord(record)
+                    ? 'an unchanged ordinary round is suppressed until the reviewed inputs or conflict coverage change; the separate host-mediated owner exception may authorize one exceptional round without granting approval'
+                    : `fix the start or transport failure and retry; run workflows(action: "start", definitionId: "integration-review", change: "${change}") and wait for its PASS`;
+            return denial(`the current integration review is settled on ERROR${failureClass} at digest ${digest} (record ${recordPath})${detail}${concentratedClassSuffix(findings)}; ${next}`);
         }
         return denial(`the current integration verdict is ${String(record.verdict)}; only a current PASS authorizes a managed merge; run workflows(action: "start", definitionId: "integration-review", change: "${change}") and wait for its PASS`);
     }

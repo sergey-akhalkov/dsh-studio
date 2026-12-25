@@ -108,7 +108,8 @@ interface ScriptedReviewer {
   start(spec: { prompt: { type: string; text: string }[] }): Promise<unknown>
 }
 
-function scriptedReviewer(): ScriptedReviewer {
+function scriptedReviewer(options: { readonly laneOneFindings?: boolean } = {}): ScriptedReviewer {
+  const laneOneFindings = options.laneOneFindings ?? true
   const activations: Activation[] = []
   const releases: Array<() => void> = []
   const counts = new Map<string, number>()
@@ -144,7 +145,8 @@ function scriptedReviewer(): ScriptedReviewer {
       return {
         childId: `child-${String(activations.length)}`,
         result: pending.then(() => {
-          const verdict = key.endsWith(':section:1') && round === 1 ? 'FINDINGS' : 'PASS'
+          const verdict =
+            laneOneFindings && key.endsWith(':section:1') && round === 1 ? 'FINDINGS' : 'PASS'
           const findings =
             verdict === 'FINDINGS'
               ? [
@@ -828,6 +830,190 @@ describe('local acceptance: the lane review loop', () => {
       injected: host.injected.length,
     })
   }, 600_000)
+
+  it('holds an integration round after artifact changes behind a new whole-spec PASS', async () => {
+    const workspace = await acceptanceWorkspace()
+    const change = join(workspace, 'openspec', 'changes', CHANGE)
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    for (const task of [LANE_ONE, LANE_TWO]) {
+      const taskId = taskIdOf(task)
+      await mkdir(join(change, 'reviews'), { recursive: true })
+      await writeFile(
+        join(change, 'reviews', `${taskId}.json`),
+        `${JSON.stringify({
+          rule: 'task-review',
+          change: CHANGE,
+          scope: 'task',
+          taskId,
+          digest: 'a'.repeat(64),
+          verdict: 'PASS',
+          findings: [],
+          target: { provider: 'spawn' },
+          time: '2026-01-01T00:00:00.000Z',
+        })}\n`,
+        'utf8',
+      )
+    }
+    const git = (...args: string[]): void => {
+      execFileSync('git', args, { cwd: workspace, stdio: 'ignore' })
+    }
+    git('add', '-A')
+    git('commit', '-m', 'task approvals')
+    const specRecord = join(
+      workspace,
+      '.dsh',
+      'workflows',
+      'records',
+      'spec-review',
+      CHANGE,
+      'spec.json',
+    )
+    const integrationRecord = join(
+      workspace,
+      '.dsh',
+      'workflows',
+      'records',
+      'integration-review',
+      CHANGE,
+      'integration.json',
+    )
+    const initialSpec = await currentSpecDigest(workspace, CHANGE)
+    if (initialSpec === undefined) throw new Error('missing initial spec digest')
+    await mkdir(dirname(specRecord), { recursive: true })
+    await writeFile(
+      specRecord,
+      `${JSON.stringify({
+        rule: 'spec-review',
+        change: CHANGE,
+        phase: 'spec',
+        scope: 'whole',
+        digest: initialSpec,
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'spawn' },
+        time: '2026-01-01T00:00:00.000Z',
+      })}\n`,
+      'utf8',
+    )
+    const initialTree = await reviewInputTree(
+      workspace,
+      { dir: change },
+      defaultGit,
+      AbortSignal.timeout(10_000),
+    )
+    const initialIntegrationDigest = reviewDigest({
+      scope: 'whole',
+      specDigest: initialSpec,
+      tree: initialTree,
+    })
+    await mkdir(dirname(integrationRecord), { recursive: true })
+    await writeFile(
+      integrationRecord,
+      `${JSON.stringify({
+        rule: 'integration-review',
+        change: CHANGE,
+        phase: 'integration',
+        scope: 'whole',
+        workspace,
+        digest: initialIntegrationDigest,
+        verdict: 'FINDINGS',
+        findings: [
+          {
+            severity: 'P0',
+            class: 'missing-test',
+            title: 'Integration finding',
+            evidence: 'The pre-edit integration round reported a blocker.',
+            fix: 'Repair the integration issue.',
+          },
+        ],
+        time: '2026-01-01T00:00:00.000Z',
+        target: { provider: 'spawn' },
+      })}\n`,
+      'utf8',
+    )
+    const reviewer = scriptedReviewer({ laneOneFindings: false })
+    const waitUntil = async (
+      label: string,
+      check: () => boolean | Promise<boolean>,
+    ): Promise<void> => {
+      const deadline = Date.now() + 60_000
+      while (Date.now() < deadline) {
+        if (await check()) return
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      const keys = reviewer.activations.map((entry) => entry.key).join(', ')
+      throw new Error(`timed out waiting for ${label}; activations: ${keys}`)
+    }
+    const host = fakeHost(workspace, reviewer)
+    apply(
+      host.ctx as never,
+      { reviewers: { codex: { provider: 'codex-subagent' } } },
+      host.observers,
+    )
+    await writeFile(
+      join(change, 'design.md'),
+      '# Design\n\nRevised artifacts after integration FINDINGS.\n',
+      'utf8',
+    )
+    await host.emit(
+      'tools/result',
+      {
+        agent: host.agent,
+        callId: 'artifact-change',
+        name: 'write',
+        arguments: { file_path: `openspec/changes/${CHANGE}/design.md` },
+      },
+      { isError: false, content: [{ type: 'text', text: 'ok' }] },
+    )
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+    await waitUntil('whole-spec review after artifact change', () =>
+      reviewer.activations.some((entry) => entry.key === `review:${CHANGE}:whole:spec`),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    expect(
+      reviewer.activations.some((entry) => entry.key === `review:${CHANGE}:whole:integration`),
+    ).toBe(false)
+    for (const activation of reviewer.activations) activation.release()
+    const newSpec = await currentSpecDigest(workspace, CHANGE)
+    if (newSpec === undefined) throw new Error('missing revised spec digest')
+    await waitUntil('new whole-spec PASS', async () => {
+      const record = JSON.parse(await readFile(specRecord, 'utf8').catch(() => '{}')) as {
+        verdict?: string
+        digest?: string
+      }
+      return record.verdict === 'PASS' && record.digest === newSpec
+    })
+    await waitUntil('settled spec and task review runs', async () => {
+      const runs = (await listAuthenticatedRuns(workspace, auth)).filter(
+        (run) => run.definition.id !== 'integration-review',
+      )
+      for (const activation of reviewer.activations) activation.release()
+      return (
+        runs.length > 0 &&
+        runs.every(
+          (run) =>
+            !run.steps.some(
+              (step) => step.id === 'review' && step.state !== 'done' && step.state !== 'cancelled',
+            ),
+        )
+      )
+    })
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
+    await waitUntil('integration review after the new whole-spec PASS', () =>
+      reviewer.activations.some((entry) => entry.key === `review:${CHANGE}:whole:integration`),
+    )
+    expect(
+      reviewer.activations.filter((entry) => entry.key === `review:${CHANGE}:whole:integration`),
+    ).toHaveLength(1)
+    for (const activation of reviewer.activations) activation.release()
+    report.scenarios.push({
+      scenario: 'integration review awaits a new whole-spec PASS after artifact changes',
+      change: CHANGE,
+      initialSpec,
+      newSpec,
+      integrationActivations: 1,
+    })
+  }, 300_000)
 })
 
 describe('local acceptance: restart conflict re-review', () => {

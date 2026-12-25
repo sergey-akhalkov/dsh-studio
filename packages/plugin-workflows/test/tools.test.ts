@@ -19,6 +19,7 @@ import { createInMemoryExecutionService, type ScopeResolver } from '../src/host/
 import { HostAuth } from '../src/host/host-auth.ts'
 import { Config } from '../src/host/index.ts'
 import { registerActiveRunsContext, renderActiveRunsContext } from '../src/host/prompt.ts'
+import { FINDINGS_REPAIR_GUIDANCE } from '../src/host/review-guidance.ts'
 import { createRun, type WorkflowRun } from '../src/host/runs.ts'
 import {
   type DueReviewStart,
@@ -887,6 +888,7 @@ describe('batch review start', () => {
         unit: '1.5 Error',
         selection: { change: 'change-error', section: '1' },
         disposition: 'review_error' as const,
+        recovery: 'owner_exception' as const,
         detail: `ERROR (invalid-output) at digest ${'b'.repeat(12)}…; findings 0`,
       },
     ]
@@ -908,6 +910,16 @@ describe('batch review start', () => {
       'change-error task-review 1.5 Error: suppressed (review_error: ERROR (invalid-output) at digest bbbbbbbbbbbb…; findings 0)',
     )
     expect(text).toContain('FINDINGS at digest aaaaaaaaaaaa')
+    expect(text).toContain(
+      '0 reviews started: every due review unit is suppressed at its current reviewed inputs.',
+    )
+    expect(text).toContain(`- needs_repair: ${FINDINGS_REPAIR_GUIDANCE}.`)
+    expect(text).toContain(
+      '- review_error (invalid-output): request the separate host-mediated owner exception for one unchanged round; it grants no approval and is not an ordinary retry.',
+    )
+    expect(text).not.toContain('no due review units')
+    expect(text).not.toMatch(/\bPASS\b|\bVIOLATION\b/u)
+    expect(text).not.toContain('requestOwnerOverride: true')
     expect(starts).toBe(0)
     expect(calls.starts).toBe(0)
   })
@@ -932,15 +944,86 @@ describe('batch review start', () => {
     expect(lines[0]).toBe(
       '15 due review units: 0 started, 15 suppressed, 0 refused, 0 already live',
     )
-    expect(lines).toHaveLength(16)
+    const unitLines = lines.filter((line) => line.startsWith('- change-'))
+    expect(unitLines).toHaveLength(15)
     for (const [index] of due.entries()) {
-      expect(lines[index + 1]).toContain(`change-${String(index)} task-review`)
-      expect(lines[index + 1]).toContain(
+      expect(unitLines[index]).toContain(`change-${String(index)} task-review`)
+      expect(unitLines[index]).toContain(
         index % 2 === 0 ? 'suppressed (needs_repair:' : 'suppressed (review_error:',
       )
     }
+    expect(text).toContain('0 reviews started: every due review unit is suppressed')
     expect(text).not.toContain('more due review units not shown')
     expect(calls.starts).toBe(0)
+  })
+
+  it('directs a confirmed CYBER_POLICY refusal to operator-confirmed recovery, not owner override', async () => {
+    const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
+    const entry = definition('task-review', { settings: settings() })
+    const target: WorkflowsToolHost = {
+      ...host([entry], [], calls),
+      dueReviewStarts: async () => [
+        {
+          definition: 'task-review',
+          change: 'change-policy',
+          unit: '1.1 Policy',
+          selection: { change: 'change-policy', section: '1' },
+          disposition: 'review_error',
+          recovery: 'operator_policy',
+          detail: 'ERROR (permission) at digest bbbbbbbbbbbb…; findings 0',
+        },
+      ],
+    }
+    const text = await executeWorkflowsTool({ action: 'start', all: true }, target)
+    expect(text).toContain('0 reviews started')
+    expect(text).toContain(
+      '- review_error (confirmed CYBER_POLICY refusal): use operator-confirmed /workflows retry-policy for the refused run after external resolution; no approval is granted.',
+    )
+    expect(text).not.toContain('owner exception')
+    expect(text).not.toContain('requestOwnerOverride')
+    expect(calls.starts).toBe(0)
+  })
+
+  it('keeps suppressed disposition guidance alongside started units in a mixed batch', async () => {
+    const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
+    const entry = definition('task-review', { settings: settings() })
+    const due: DueReviewStart[] = [
+      {
+        definition: 'task-review',
+        change: 'change-start',
+        unit: '1.1 Start',
+        selection: { change: 'change-start', section: '1' },
+      },
+      {
+        definition: 'task-review',
+        change: 'change-repair',
+        unit: '1.2 Repair',
+        selection: { change: 'change-repair', section: '1' },
+        disposition: 'needs_repair',
+        detail: 'FINDINGS at digest aaaaaaaaaaaa…; findings 1',
+      },
+      {
+        definition: 'task-review',
+        change: 'change-error',
+        unit: '1.3 Error',
+        selection: { change: 'change-error', section: '1' },
+        disposition: 'review_error',
+        recovery: 'owner_exception',
+        detail: 'ERROR (invalid-output) at digest bbbbbbbbbbbb…; findings 0',
+      },
+    ]
+    const target: WorkflowsToolHost = {
+      ...host([entry], [], calls),
+      dueReviewStarts: async () => due,
+    }
+    const text = await executeWorkflowsTool({ action: 'start', all: true }, target)
+    expect(text.split('\n')[0]).toBe(
+      '3 due review units: 1 started, 2 suppressed, 0 refused, 0 already live',
+    )
+    expect(text).not.toContain('0 reviews started: every due review unit')
+    expect(text).toContain(`- needs_repair: ${FINDINGS_REPAIR_GUIDANCE}.`)
+    expect(text).toContain('- review_error (invalid-output):')
+    expect(calls.starts).toBe(1)
   })
 
   it('bounds the report and turns one failed start into its own refusal line', async () => {

@@ -1636,7 +1636,7 @@ describe('managed merge authorization', () => {
     ).toMatchObject({ ok: false, reason: expect.stringContaining('integration-review') })
   })
 
-  it('names the fresh integration-review start remedy for non-PASS verdicts', async () => {
+  it('gives repair and terminal-error guidance without an ordinary fresh start for current non-PASS integration verdicts', async () => {
     const { root, head } = await approvedChange()
     git(root, 'branch', 'work')
     git(root, 'checkout', 'work')
@@ -1654,15 +1654,33 @@ describe('managed merge authorization', () => {
         },
       ],
     })
-    expect(
-      await authorizeMerge({
-        workspace: root,
-        change: 'auth',
-        branch: 'work',
-        base: 'base',
-        runGit: defaultGit,
-      }),
-    ).toMatchObject({ ok: false, reason: expect.stringContaining(remedy) })
+    const findings = await authorizeMerge({
+      workspace: root,
+      change: 'auth',
+      branch: 'work',
+      base: 'base',
+      runGit: defaultGit,
+    })
+    expect(findings).toMatchObject({ ok: false })
+    if (!findings.ok) {
+      expect(findings.reason).toContain(
+        'fix reproduced P0 blockers and blocking conformance gaps at either severity',
+      )
+      expect(findings.reason).not.toContain(remedy)
+    }
+    await integrationPass(root, head, { verdict: 'ERROR', failureClass: 'invalid-output' })
+    const terminal = await authorizeMerge({
+      workspace: root,
+      change: 'auth',
+      branch: 'work',
+      base: 'base',
+      runGit: defaultGit,
+    })
+    expect(terminal).toMatchObject({ ok: false })
+    if (!terminal.ok) {
+      expect(terminal.reason).toContain('host-mediated owner exception')
+      expect(terminal.reason).not.toContain(remedy)
+    }
     await integrationPass(root, head, { verdict: 'ERROR', failureClass: 'timeout' })
     expect(
       await authorizeMerge({

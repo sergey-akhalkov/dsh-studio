@@ -13,6 +13,7 @@ A settled `FINDINGS` or `ERROR` verdict at unchanged reviewed inputs can still t
 - Add an optional `requestOwnerOverride` flag to `workflows start` for one explicitly selected review unit. The host asks the owner directly and binds the one-use confirmation to the exact workspace, unit, coverage, digest, and settlement publication.
 - Preserve the prior blocking `FINDINGS` or terminal `ERROR` when an owner-authorized exceptional round ends without a new verdict; a failed attempt never clears findings or opens another ordinary round.
 - Make repair guidance consistent across settlement, status, recovery, close, and readiness surfaces: repair reproduced P0s and blocking conformance gaps, including P1 conformance gaps, defer only non-blocking P1 observations locally, and re-review after reviewed inputs change. Remove ordinary fresh-round commands as an alternative to repair.
+- Make an all-suppressed batch `workflows start` result actionable: state that zero reviews started, direct repair of current `FINDINGS` and the applicable operator or owner-authorized recovery for terminal `ERROR`, and never recommend retrying close or an ordinary unchanged re-review. A terminal `ERROR` keeps its approval boundary; guidance does not convert it into `PASS` or a routinized retry.
 
 Review severity, P0 acceptance, reviewer eligibility, engine round eligibility, approval records, archive rules, integration readiness, and managed merge authorization remain unchanged.
 
