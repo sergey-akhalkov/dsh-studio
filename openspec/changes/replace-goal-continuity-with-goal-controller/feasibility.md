@@ -278,7 +278,7 @@ mode.
   downgrade rehearsal where the restored prior supervisor acts automatically.
   Full `pnpm check` passed on the prior repair commit (`de5688ed2`): 483 test
   files, 10,448 tests passed, 17 skipped. On the final repair tree
-  `pnpm verify:changed` passed: 236 test files, 4,740 tests passed, 6 skipped;
+  `pnpm verify:changed` passed: 236 test files, 4,758 tests passed, 6 skipped;
   `pnpm gen:check`, `pnpm validate:repo`, and the strict OpenSpec validation
   also passed.
 - **Acceptance result**: full isolated suite on DSH 0.2.2-rc.2, 2026-12-25:
