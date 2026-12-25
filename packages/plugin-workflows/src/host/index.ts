@@ -149,6 +149,11 @@ import {
   worktreeDigest,
 } from './git.js'
 import {
+  CLOSE_PREPARATION_TIMEOUT_MS,
+  closePreparationTimeoutShortText,
+  closePreparationTimeoutText,
+} from './close-preparation.js'
+import {
   type PreparedClose,
   preparedCloseSteers,
   turnCloseRevision,
@@ -269,6 +274,7 @@ import { readLocalReviewRecords } from './projection.js'
 import { registerActiveRunsContext, renderActiveRunsContext } from './prompt.js'
 import { readPendingPublications } from './publication-journal.js'
 import { issueCompletionReceipt, listReceipts } from './receipts.js'
+import { redactText } from './redact.js'
 import { definitionsRegistry, type WorkflowsDefinitionsService } from './registry.js'
 import {
   cancelRun,
@@ -4161,7 +4167,8 @@ export function apply(
     }
     ownPendingRefusalCalls.add(ownPendingRefusalKey(sessionId, callId))
   }
-  const PENDING_CLOSE_STEER = 'workflows state is being prepared; retry close'
+  const PENDING_CLOSE_STEER =
+    'workflows state is being prepared automatically; close preparation is automatic and no action is needed. Continue any already-authorized repair work or finish your response. Concrete repair or operator guidance comes from the settled review disposition.'
   const bumpWorkspaceExternalActivity = (workspace: string): void => {
     const workspaceKey = workspaceStoreKey(workspace)
     workspaceExternalActivityEpochs.set(
@@ -4172,7 +4179,16 @@ export function apply(
   const bumpExternalActivity = (workspace: string, sessionId: string): void => {
     externalActivityEpochs.set(sessionId, (externalActivityEpochs.get(sessionId) ?? 0) + 1)
     bumpWorkspaceExternalActivity(workspace)
+    healthFor(workspace).clearCloseWarning(sessionId)
   }
+  const hasGenuineUserInput = (messages: unknown): boolean =>
+    Array.isArray(messages) &&
+    messages.some(
+      (message) =>
+        isRecord(message) &&
+        message.role === 'user' &&
+        !(isRecord(message.source) && message.source.kind === 'workflows-gate'),
+    )
   const recordedTurnStopPayloads = new WeakSet<object>()
   /** Synthetic close observations recorded through the normal event queue. */
   const syntheticStopEvents = new WeakSet<object>()
@@ -9465,10 +9481,20 @@ export function apply(
   const pendingStopJournalAppends = new Map<string, Set<Promise<void>>>()
   /** Ordered processing boundary of observed records, per session. */
   type RecordTicketOutcome = 'pending' | 'applied' | 'skipped' | 'failed'
-  const recordTicketStates = new Map<
-    string,
-    { issued: number; completed: number; tickets: RecordTicketOutcome[] }
-  >()
+  interface RecordTicketDetails {
+    at: number
+    kind: string
+    significant: boolean
+    subject?: string
+    callId?: string
+  }
+  interface RecordTicketState {
+    issued: number
+    completed: number
+    tickets: RecordTicketOutcome[]
+    details: Array<RecordTicketDetails | undefined>
+  }
+  const recordTicketStates = new Map<string, RecordTicketState>()
   const recordBoundaryWaiters = new Map<string, Set<() => void>>()
   interface FailedRecordApplication {
     readonly ticket: number
@@ -9480,13 +9506,39 @@ export function apply(
   const failedRecordApplications = new Map<string, Map<number, FailedRecordApplication>>()
   const recordTicketStateFor = (
     session: string,
-  ): { issued: number; completed: number; tickets: RecordTicketOutcome[] } => {
+  ): RecordTicketState => {
     let state = recordTicketStates.get(session)
     if (state === undefined) {
-      state = { issued: 0, completed: 0, tickets: [] }
+      state = { issued: 0, completed: 0, tickets: [], details: [] }
       recordTicketStates.set(session, state)
     }
     return state
+  }
+  const boundedRecordTicketIdentity = (value: string): string | undefined => {
+    const identity = redactText(value).replace(/\s+/gu, ' ').trim().slice(0, 120)
+    return identity === '' ? undefined : identity
+  }
+  const oldestPendingSignificantRecord = (
+    session: string,
+    at: number,
+  ): { ticket: number; kind: string; ageMs: number; identity?: string } | undefined => {
+    const state = recordTicketStates.get(session)
+    if (state === undefined) return undefined
+    for (let ticket = state.completed; ticket < state.issued; ticket += 1) {
+      if (state.tickets[ticket] !== 'pending') continue
+      const details = state.details[ticket]
+      if (details?.significant !== true) continue
+      const rawIdentity = details.callId ?? details.subject
+      const identity =
+        rawIdentity === undefined ? undefined : boundedRecordTicketIdentity(rawIdentity)
+      return {
+        ticket,
+        kind: details.kind,
+        ageMs: Math.max(0, at - details.at),
+        ...(identity === undefined ? {} : { identity }),
+      }
+    }
+    return undefined
   }
   const notifyRecordBoundary = (session: string): void => {
     const waiters = recordBoundaryWaiters.get(session)
@@ -9503,6 +9555,7 @@ export function apply(
     if (current === undefined) return
     if (current !== 'pending') return
     state.tickets[ticket] = outcome
+    state.details[ticket] = undefined
     let advanced = false
     while (
       state.tickets[state.completed] === 'applied' ||
@@ -9864,6 +9917,15 @@ export function apply(
     ticketState.issued += 1
     ticketState.tickets[ticket] = 'pending'
     const deferredStop = event.kind === 'agent.turn-stop' && !syntheticStopEvents.has(event)
+    const directInput = 'prepare' in input ? undefined : input
+    const syntheticStop = event.kind === 'agent.turn-stop' && syntheticStopEvents.has(event)
+    ticketState.details[ticket] = {
+      at: arrivalAt,
+      kind: directInput?.kind ?? event.kind,
+      significant: deferredStop || (event.kind !== 'tool.result' && !syntheticStop),
+      ...(directInput === undefined ? {} : { subject: directInput.subject }),
+      ...(directInput?.callId === undefined ? {} : { callId: directInput.callId }),
+    }
     const pendingStops = pendingStopJournalAppends.get(inputSession)
     const earlierStops = pendingStops === undefined ? [] : [...pendingStops]
     const bypassStopOrder =
@@ -9968,6 +10030,12 @@ export function apply(
             return
           }
           const resolvedInput = 'prepare' in input ? await input.prepare() : input
+          const ticketDetails = ticketState.details[ticket]
+          if (ticketDetails !== undefined) {
+            ticketDetails.kind = resolvedInput.kind
+            ticketDetails.subject = resolvedInput.subject
+            if (resolvedInput.callId !== undefined) ticketDetails.callId = resolvedInput.callId
+          }
           if (isCancelled()) {
             releaseOrder()
             settleTicket('skipped')
@@ -9975,6 +10043,7 @@ export function apply(
           }
           const needsApplication =
             deferredStop || (await eventNeedsApplicationQueue(workspace, resolvedInput, event))
+          if (ticketDetails !== undefined) ticketDetails.significant = needsApplication
           if (isCancelled()) {
             releaseOrder()
             settleTicket('skipped')
@@ -10102,6 +10171,7 @@ export function apply(
         if (approvalChange !== undefined) void advanceEligibleCompletion(workspace, approvalChange)
         const session = activeSession.get(workspace)
         if (session === undefined) return
+        if (!workflowStatePath) healthFor(workspace).clearCloseWarning(session)
         // A reload clears the in-memory turn map while a turn may still be
         // open: recover its boundary from the durable journal for attribution
         // only. With neither a live map entry nor a durable open boundary the
@@ -10268,9 +10338,9 @@ export function apply(
             activePreparation !== undefined &&
             activePreparation.attempt === continuation.attempt &&
             activePreparation.generation === pendingGeneration
+          const genuineUserInput = hasGenuineUserInput(payload.messages)
           // An own protected-call retry keeps its prepared confirmation stable
           // without being mistaken for a workflows-gate synthetic close.
-          const suppressOwnPendingActivity = syntheticPendingStep || retryingOwnPendingRefusal
           if (retryingOwnPendingRefusal) ownPendingRetryTurns.delete(pendingRetryKey)
           if (syntheticPendingStep) {
             syntheticCloseTurns.add(closeStepEpochKey(activeWorkspace, sessionId, payload.turn))
@@ -10281,11 +10351,11 @@ export function apply(
           const closeWarning = warningHealth.closeWarningFor(sessionId)
           if (
             closeWarning !== undefined &&
-            (closeWarning.turn !== payload.turn || !suppressOwnPendingActivity)
+            (closeWarning.turn !== payload.turn || genuineUserInput)
           ) {
             warningHealth.clearCloseWarning(sessionId)
           }
-          if (!suppressOwnPendingActivity) bumpExternalActivity(activeWorkspace, sessionId)
+          if (genuineUserInput) bumpExternalActivity(activeWorkspace, sessionId)
           recoveredTurns.delete(sessionId)
           turnSteps.set(sessionId, payload.step)
           metricsFor(sessionId, payload.turn)
@@ -11234,9 +11304,9 @@ export function apply(
           invalidatePreparedReviewInputs(workspace)
           invalidateHostReviewPreparation(workspace)
           mutationEpochs.set(workspace, (mutationEpochs.get(workspace) ?? 0) + 1)
-        }
-        if (!ownedCalls.has(String(exec.callId))) {
-          bumpExternalActivity(workspace, String(session.id))
+          if (!ownedCalls.has(String(exec.callId))) {
+            bumpExternalActivity(workspace, String(session.id))
+          }
         }
         const resultBaseline = implementationBaseline.get(String(session.id))
         if (resultBaseline?.pending !== undefined) {
@@ -26100,10 +26170,19 @@ export function apply(
     cancelReviewFactWork()
   }
   let closeAttempts = 0
-  const TURN_CLOSE_PREPARATION_TIMEOUT_MS = 120_000
   const closeRequestGenerations = new Map<string, number>()
   const closeExternalRevision = (workspace: string, sessionId: string, turn: number): string => {
     const workspaceKey = workspaceStoreKey(workspace)
+    const metrics = turnMetrics.get(sessionId)
+    const checkpointApplicable = checkpointRequired({
+      toolCalls: metrics?.toolCalls ?? 0,
+      ...(metrics?.lastTool === undefined ? {} : { lastTool: metrics.lastTool }),
+      ...(metrics?.lastAskOutcome === undefined
+        ? {}
+        : { lastAskOutcome: metrics.lastAskOutcome }),
+      written: metrics?.written ?? 0,
+      workers: metrics?.workers ?? 0,
+    })
     return [
       turnCloseRevision({
         sessionGeneration: sessionGeneration(sessionId),
@@ -26115,6 +26194,7 @@ export function apply(
         definitionsFailed: definitionLoadFailed.get(workspace) === true,
       }),
       String(reviewStateEpochs.get(workspaceKey) ?? 0),
+      checkpointApplicable ? '1' : '0',
     ].join('|')
   }
   const deliverTurnCloseSteers = (
@@ -26339,10 +26419,11 @@ export function apply(
           }
         }
         if (preparation === undefined || preparation.state !== 'preparing') {
+          healthFor(workspace).clearCloseWarning(sessionId)
           closeAttempts += 1
           const attempt = closeAttempts
           const startedAt = Date.now()
-          const deadline = retainedDeadline ?? startedAt + TURN_CLOSE_PREPARATION_TIMEOUT_MS
+          const deadline = retainedDeadline ?? startedAt + CLOSE_PREPARATION_TIMEOUT_MS
           const boundaryState = recordTicketStateFor(sessionId)
           const requiredBoundary = boundaryState.issued
           const token = preparedTurnCloses.supersede(baseKey, closeRevision)
@@ -26448,8 +26529,13 @@ export function apply(
             prepared.timedOut = true
             retireClosePreparation(prepared, 'failed')
             const elapsedMs = Date.now() - startedAt
-            const reason = `close preparation timed out after ${String(TURN_CLOSE_PREPARATION_TIMEOUT_MS / 1000)} seconds (${prepared.phase})`
-            const warning = `workflows close preparation timeout: turn ${String(turn)} still unresolved after 30s at phase ${prepared.phase}; processed ${String(prepared.processedChanges)}/${String(prepared.totalChanges)} involved changes; queue wait ${String(prepared.queueWaitMs)}ms; ${reason}. Unresolved obligations remain open; review and checkpoint work is not approved.`
+            const blockingTicket = oldestPendingSignificantRecord(sessionId, Date.now())
+            const ticketDetail =
+              blockingTicket === undefined
+                ? 'no incomplete significant record ticket is attributable'
+                : `oldest incomplete significant record ticket ${String(blockingTicket.ticket)} (${blockingTicket.kind}) age ${String(blockingTicket.ageMs)}ms${blockingTicket.identity === undefined ? '' : ` identity ${blockingTicket.identity}`}`
+            const reason = `close preparation timed out after ${closePreparationTimeoutText()} (${prepared.phase})`
+            const warning = `workflows close preparation timeout: turn ${String(turn)} still unresolved after ${closePreparationTimeoutShortText()} at phase ${prepared.phase}; processed ${String(prepared.processedChanges)}/${String(prepared.totalChanges)} involved changes; queue wait ${String(prepared.queueWaitMs)}ms; ${ticketDetail}; ${reason}. The turn may finish; unresolved obligations remain open and review and checkpoint work is not approved.`
             healthFor(workspace).setCloseWarning({
               session: sessionId,
               turn,
@@ -26458,6 +26544,8 @@ export function apply(
               processedChanges: prepared.processedChanges,
               totalChanges: prepared.totalChanges,
               queueWaitMs: prepared.queueWaitMs,
+              timeoutMs: CLOSE_PREPARATION_TIMEOUT_MS,
+              blockingTicket: blockingTicket ?? null,
               reason,
             })
             const { record: warningRecord } = journal.record({

@@ -201,7 +201,7 @@ function createHost(
     return result
   }
   const isPendingCloseSteer = (message: unknown): boolean =>
-    JSON.stringify(message).includes('workflows state is being prepared')
+    JSON.stringify(message).includes('close preparation is automatic')
   const transientDecision = (outcome: unknown): boolean => {
     const text =
       typeof outcome === 'string'
@@ -211,6 +211,7 @@ function createHost(
           : ''
     return (
       text.includes('workflows state is being prepared') ||
+      text.includes('close preparation is automatic') ||
       text.includes('run history could not be read completely')
     )
   }

@@ -7,6 +7,7 @@ import {
   Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ReactNode } from 'react'
+import { CLOSE_PREPARATION_TIMEOUT_MS } from '../host/close-preparation.ts'
 import {
   type CloseWarning,
   formatTime,
@@ -90,8 +91,17 @@ export function statusDetails(health: HealthView, t: Translate): string {
   if (health.lastError !== undefined) parts.push(`${t('health.lastError')}: ${health.lastError}`)
   const warning = closeWarningOf(health)
   if (warning !== undefined) {
+    const deadline = warning.timeoutMs ?? CLOSE_PREPARATION_TIMEOUT_MS
+    const ticket =
+      warning.blockingTicket === undefined || warning.blockingTicket === null
+        ? t('health.closeWarning.noneAttributable')
+        : `${warning.blockingTicket.kind} · ${waitText(warning.blockingTicket.ageMs)}${
+            warning.blockingTicket.identity === undefined
+              ? ''
+              : ` · ${warning.blockingTicket.identity}`
+          }`
     parts.push(
-      `${t('health.closeWarning')}: ${t('health.closeWarning.turn')} ${String(warning.turn)} · ${t('health.closeWarning.phase')} ${warning.phase} · ${t('health.closeWarning.elapsed')} ${waitText(warning.elapsedMs)} · ${t('health.closeWarning.changes')} ${String(warning.processedChanges)} / ${String(warning.totalChanges)} · ${t('health.closeWarning.queueWait')} ${waitText(warning.queueWaitMs)} · ${t('health.closeWarning.reason')} ${warning.reason} · ${t('health.closeWarning.outstanding')}`,
+      `${t('health.closeWarning')}: ${t('health.closeWarning.turn')} ${String(warning.turn)} · ${t('health.closeWarning.phase')} ${warning.phase} · ${t('health.closeWarning.elapsed')} ${waitText(warning.elapsedMs)} · ${t('health.closeWarning.timeout')} ${waitText(deadline)} · ${t('health.closeWarning.changes')} ${String(warning.processedChanges)} / ${String(warning.totalChanges)} · ${t('health.closeWarning.queueWait')} ${waitText(warning.queueWaitMs)} · ${t('health.closeWarning.blockingTicket')} ${ticket} · ${t('health.closeWarning.reason')} ${warning.reason} · ${t('health.closeWarning.outstanding')}`,
     )
   }
   return parts.join(' · ')

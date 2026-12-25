@@ -9,6 +9,13 @@ export declare const SELF_CHECK_MS = 60000;
 export declare const HEALTH_STALE_MS: number;
 /** The main event observers plus the per-workspace change source. */
 export declare const REQUIRED_LISTENERS = 5;
+/** The oldest incomplete significant record ticket holding a pending close. */
+export interface CloseBlockingTicket {
+    readonly ticket: number;
+    readonly kind: string;
+    readonly ageMs: number;
+    readonly identity?: string;
+}
 /** The bounded close-preparation warning for one session's unresolved close. */
 export interface ClosePreparationWarning {
     readonly session: string;
@@ -18,6 +25,8 @@ export interface ClosePreparationWarning {
     readonly processedChanges: number;
     readonly totalChanges: number;
     readonly queueWaitMs: number;
+    readonly timeoutMs: number;
+    readonly blockingTicket?: CloseBlockingTicket | null;
     readonly reason: string;
 }
 /** The bounded health file shape. */

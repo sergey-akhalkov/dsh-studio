@@ -200,7 +200,9 @@ describe('handler zero-latency cutover', () => {
         signal: new AbortController().signal,
       })
       expect(returned).toBeUndefined()
-      expect(steerTexts(host.steers)).toContain('workflows state is being prepared; retry close')
+      expect(steerTexts(host.steers)).toContain(
+        'workflows state is being prepared automatically; close preparation is automatic and no action is needed. Continue any already-authorized repair work or finish your response. Concrete repair or operator guidance comes from the settled review disposition.',
+      )
     } finally {
       host.dispose()
     }
@@ -547,7 +549,7 @@ describe('handler zero-latency cutover', () => {
         const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
         turnStopping?.({ agent: host.agent, turn: 1, signal: stop.signal })
         const pending = host.steers.at(-1) as { id?: string; content?: Array<{ text?: string }> }
-        expect(pending.content?.[0]?.text).toContain('being prepared')
+        expect(pending.content?.[0]?.text).toContain('close preparation is automatic')
         expect(pending.id).toBeTypeOf('string')
         stop.abort()
         expect(host.removedMessages).toContain(pending.id)
@@ -611,15 +613,17 @@ describe('handler zero-latency cutover', () => {
       const stop = new AbortController()
       const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
       turnStopping?.({ agent: host.agent, turn: 1, signal: stop.signal })
-      expect(steerTexts(host.steers)).toEqual(['workflows state is being prepared; retry close'])
+      expect(steerTexts(host.steers)).toEqual([
+        'workflows state is being prepared automatically; close preparation is automatic and no action is needed. Continue any already-authorized repair work or finish your response. Concrete repair or operator guidance comes from the settled review disposition.',
+      ])
       await new Promise((resolve) => realSetTimeout(resolve, 100))
       await host.emit(
         'tools/result',
         {
           agent: host.agent,
-          callId: 'genuine-read',
-          name: 'read',
-          arguments: { file_path: 'notes.md' },
+          callId: 'genuine-write',
+          name: 'write',
+          arguments: { file_path: 'notes.md', content: 'changed\n' },
         },
         { isError: false, content: [{ type: 'text', text: 'ok' }] },
       )

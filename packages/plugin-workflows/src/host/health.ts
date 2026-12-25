@@ -1,5 +1,6 @@
 import { mkdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { CLOSE_PREPARATION_TIMEOUT_MS } from './close-preparation.js'
 import { redactText } from './redact.js'
 
 /**
@@ -17,6 +18,14 @@ export const HEALTH_STALE_MS = 10 * 60_000
 /** The main event observers plus the per-workspace change source. */
 export const REQUIRED_LISTENERS = 5
 
+/** The oldest incomplete significant record ticket holding a pending close. */
+export interface CloseBlockingTicket {
+  readonly ticket: number
+  readonly kind: string
+  readonly ageMs: number
+  readonly identity?: string
+}
+
 /** The bounded close-preparation warning for one session's unresolved close. */
 export interface ClosePreparationWarning {
   readonly session: string
@@ -26,6 +35,8 @@ export interface ClosePreparationWarning {
   readonly processedChanges: number
   readonly totalChanges: number
   readonly queueWaitMs: number
+  readonly timeoutMs: number
+  readonly blockingTicket?: CloseBlockingTicket | null
   readonly reason: string
 }
 
@@ -95,6 +106,10 @@ function boundedWarningText(value: unknown): string {
   return redactText(String(value)).slice(0, 300)
 }
 
+function boundedWarningIdentity(value: unknown): string {
+  return redactText(String(value)).replace(/\s+/gu, ' ').trim().slice(0, 120)
+}
+
 function boundedWarningNumber(value: number, integer = false): number {
   if (!Number.isFinite(value)) return 0
   const nonNegative = Math.max(0, value)
@@ -103,6 +118,18 @@ function boundedWarningNumber(value: number, integer = false): number {
 
 /** Bound and redact the warning fields before they reach disk or the API. */
 export function sanitizeCloseWarning(warning: ClosePreparationWarning): ClosePreparationWarning {
+  const ticket = warning.blockingTicket
+  const blockingTicket =
+    ticket === undefined || ticket === null
+      ? null
+      : {
+          ticket: boundedWarningNumber(ticket.ticket, true),
+          kind: boundedWarningText(ticket.kind),
+          ageMs: boundedWarningNumber(ticket.ageMs),
+          ...(ticket.identity === undefined
+            ? {}
+            : { identity: boundedWarningIdentity(ticket.identity) }),
+        }
   return {
     session: boundedWarningText(warning.session),
     turn: boundedWarningNumber(warning.turn, true),
@@ -111,6 +138,8 @@ export function sanitizeCloseWarning(warning: ClosePreparationWarning): ClosePre
     processedChanges: boundedWarningNumber(warning.processedChanges, true),
     totalChanges: boundedWarningNumber(warning.totalChanges, true),
     queueWaitMs: boundedWarningNumber(warning.queueWaitMs),
+    timeoutMs: boundedWarningNumber(warning.timeoutMs ?? CLOSE_PREPARATION_TIMEOUT_MS, true),
+    blockingTicket,
     reason: boundedWarningText(warning.reason),
   }
 }

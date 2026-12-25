@@ -470,10 +470,12 @@ async function startDueReviews(host, at) {
         ? `${String(outcomes.length)} due review unit${outcomes.length === 1 ? '' : 's'}: ${String(started)} started, ${String(refused)} refused, ${String(live)} already live`
         : `${String(outcomes.length)} due review unit${outcomes.length === 1 ? '' : 's'}: ${String(started)} started, ${String(suppressed)} suppressed, ${String(refused)} refused, ${String(live)} already live`;
     const lines = [summary];
-    for (const entry of outcomes.slice(0, MAX_BATCH_UNIT_LINES)) {
+    const allSuppressed = outcomes.length > 0 && suppressed === outcomes.length;
+    const shown = allSuppressed ? outcomes : outcomes.slice(0, MAX_BATCH_UNIT_LINES);
+    for (const entry of shown) {
         lines.push(batchUnitLine(entry));
     }
-    const hidden = outcomes.length - MAX_BATCH_UNIT_LINES;
+    const hidden = outcomes.length - shown.length;
     if (hidden > 0)
         lines.push(`- and ${String(hidden)} more due review units not shown`);
     return lines.join('\n');

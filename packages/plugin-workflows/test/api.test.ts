@@ -1410,6 +1410,13 @@ describe('workflow statistics', () => {
       processedChanges: 7,
       totalChanges: 18,
       queueWaitMs: 1_250,
+      timeoutMs: 30_000,
+      blockingTicket: {
+        ticket: 2,
+        kind: 'tools/result',
+        ageMs: 29_000,
+        identity: 'call-1 token=synthetic-close-secret',
+      },
       reason: `preparation deadline reached token=synthetic-close-secret ${'r'.repeat(800)}`,
     })
     value.health.setCloseWarning({
@@ -1420,6 +1427,8 @@ describe('workflow statistics', () => {
       processedChanges: 2,
       totalChanges: 5,
       queueWaitMs: 40,
+      timeoutMs: 30_000,
+      blockingTicket: null,
       reason: 'second simultaneous timeout',
     })
     value.health.setJournalWritable(false)
@@ -1442,11 +1451,20 @@ describe('workflow statistics', () => {
         processedChanges: 7,
         totalChanges: 18,
         queueWaitMs: 1_250,
+        timeoutMs: 30_000,
+        blockingTicket: {
+          ticket: 2,
+          kind: 'tools/result',
+          ageMs: 29_000,
+        },
       },
     })
     expect(typeof oneBody.closeWarning?.reason).toBe('string')
     expect(String(oneBody.closeWarning?.reason).length).toBeLessThanOrEqual(300)
     expect(String(oneBody.closeWarning?.reason)).not.toContain('synthetic-close-secret')
+    expect(String(JSON.stringify(oneBody.closeWarning?.blockingTicket))).not.toContain(
+      'synthetic-close-secret',
+    )
     expect(oneBody.lastError?.length).toBeLessThanOrEqual(300)
     expect((one.body as { state: string }).state).toBe('journal-readonly')
 
@@ -1462,6 +1480,8 @@ describe('workflow statistics', () => {
         processedChanges: 2,
         totalChanges: 5,
         queueWaitMs: 40,
+        timeoutMs: 30_000,
+        blockingTicket: null,
         reason: 'second simultaneous timeout',
       },
     })
@@ -1478,6 +1498,8 @@ describe('workflow statistics', () => {
       processedChanges: 2,
       totalChanges: 5,
       queueWaitMs: 40,
+      timeoutMs: 30_000,
+      blockingTicket: null,
       reason: 'second workspace timeout',
     })
     const three = await request(value, HEALTH_ROUTE, { session: 's3' })

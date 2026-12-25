@@ -318,6 +318,7 @@ describe('obligation engine live proxy', () => {
         (candidate) =>
           typeof candidate === 'string' &&
           (candidate.includes('workflows state is being prepared') ||
+            candidate.includes('close preparation is automatic') ||
             candidate.includes('run history could not be read completely')),
       )
     }
@@ -338,7 +339,7 @@ describe('obligation engine live proxy', () => {
       return outcome
     }
     const isPendingSteer = (text: string): boolean =>
-      text.includes('workflows state is being prepared')
+      text.includes('close preparation is automatic')
     const add = (name: string, listener: Listener): void => {
       const list = listeners.get(name) ?? []
       list.push(listener)

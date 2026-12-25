@@ -466,7 +466,7 @@ Read-only/status steps and an all-suppressed `workflows start all:true` batch SH
 #### Scenario: All-suppressed batch does not renew close preparation
 
 - **WHEN** a pending root turn calls `workflows start all:true` and every due review unit is suppressed by a current `needs_repair` or terminal `review_error` disposition, so no run starts
-- **THEN** the result reports zero started units and retains each suppressed unit and disposition
+- **THEN** the result reports zero started units and retains each suppressed unit and disposition, including every unit beyond the ordinary twelve-line mixed-outcome report cap
 - **AND** the no-op batch does not advance external activity, invalidate the current close preparation or restart its 30-second deadline
 - **AND** no reviewer activates and no `PASS`, `VIOLATION` or protected-operation authority is created
 
@@ -475,6 +475,23 @@ Read-only/status steps and an all-suppressed `workflows start all:true` batch SH
 - **WHEN** the model answers a pending readiness diagnostic only with read-only or status tool calls
 - **THEN** Workflows keeps the same preparation attempt and original deadline
 - **AND** a later real workspace mutation still invalidates the stale preparation and starts fresh preparation for the new inputs
+
+#### Scenario: Read-only step makes checkpoint verification applicable inside one logical close
+
+- **WHEN** close preparation starts after three tool calls including a code write and a fourth read-only call makes the checkpoint-required obligation newly applicable while the preparation is pending
+- **THEN** the same logical close and its original 30-second deadline remain in force
+- **AND** the preparation re-checks current applicability and reuses shared heavy facts without creating a fresh logical close or extending the deadline
+- **AND** a ready decision for the earlier inputs cannot allow the close to bypass the newly applicable `retro` obligation
+
+### Requirement: Single timeout warning per open turn
+
+Workflows SHALL deliver at most one timeout warning steer per turn. A later expiry in the same open turn SHALL update retained journal, health and API diagnostics with the latest phase and blocking ticket without a second warning message; a new turn has its own warning allowance.
+
+#### Scenario: A second expiry in the same turn updates diagnostics without a second warning
+
+- **WHEN** a timed-out turn receives a genuine workspace mutation and its fresh close preparation also reaches 30 seconds before that turn ends
+- **THEN** the retained warning and journal, health and API details reflect the latest phase and blocking ticket
+- **AND** no second timeout warning steer is delivered in that turn, while a new turn has a fresh warning allowance
 
 ### Requirement: Close-timeout blocking ticket diagnostic
 

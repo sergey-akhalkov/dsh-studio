@@ -11510,8 +11510,11 @@ window.__ModuleLoader__.load({
       "health.closeWarning.turn": "turn",
       "health.closeWarning.phase": "phase",
       "health.closeWarning.elapsed": "elapsed",
+      "health.closeWarning.timeout": "deadline",
       "health.closeWarning.changes": "changes",
       "health.closeWarning.queueWait": "queue wait",
+      "health.closeWarning.blockingTicket": "blocking record",
+      "health.closeWarning.noneAttributable": "no incomplete significant record ticket is attributable",
       "health.closeWarning.reason": "termination reason",
       "health.closeWarning.outstanding": "mandatory reviews and turn-bound obligations remain outstanding; no verdict, approval or completion is implied",
       "segment.label": "Workflows view",
@@ -16832,6 +16835,12 @@ window.__ModuleLoader__.load({
 
     // packages/plugin-workflows/src/client/run-history.tsx
     var import_dsh_client_ui_primitives12 = require("@deepseek-ai/dsh-client-ui-primitives");
+
+    // packages/plugin-workflows/src/host/close-preparation.ts
+    var CLOSE_PREPARATION_TIMEOUT_MS = 3e4;
+    var CLOSE_PREPARATION_TIMEOUT_SECONDS = CLOSE_PREPARATION_TIMEOUT_MS / 1e3;
+
+    // packages/plugin-workflows/src/client/run-history.tsx
     var import_jsx_runtime17 = require("react/jsx-runtime");
     function runDot(status) {
       if (status === "running") return "ongoing";
@@ -16883,8 +16892,10 @@ window.__ModuleLoader__.load({
       if (health.lastError !== void 0) parts.push(`${t("health.lastError")}: ${health.lastError}`);
       const warning = closeWarningOf(health);
       if (warning !== void 0) {
+        const deadline = warning.timeoutMs ?? CLOSE_PREPARATION_TIMEOUT_MS;
+        const ticket = warning.blockingTicket === void 0 || warning.blockingTicket === null ? t("health.closeWarning.noneAttributable") : `${warning.blockingTicket.kind} \xB7 ${waitText(warning.blockingTicket.ageMs)}${warning.blockingTicket.identity === void 0 ? "" : ` \xB7 ${warning.blockingTicket.identity}`}`;
         parts.push(
-          `${t("health.closeWarning")}: ${t("health.closeWarning.turn")} ${String(warning.turn)} \xB7 ${t("health.closeWarning.phase")} ${warning.phase} \xB7 ${t("health.closeWarning.elapsed")} ${waitText(warning.elapsedMs)} \xB7 ${t("health.closeWarning.changes")} ${String(warning.processedChanges)} / ${String(warning.totalChanges)} \xB7 ${t("health.closeWarning.queueWait")} ${waitText(warning.queueWaitMs)} \xB7 ${t("health.closeWarning.reason")} ${warning.reason} \xB7 ${t("health.closeWarning.outstanding")}`
+          `${t("health.closeWarning")}: ${t("health.closeWarning.turn")} ${String(warning.turn)} \xB7 ${t("health.closeWarning.phase")} ${warning.phase} \xB7 ${t("health.closeWarning.elapsed")} ${waitText(warning.elapsedMs)} \xB7 ${t("health.closeWarning.timeout")} ${waitText(deadline)} \xB7 ${t("health.closeWarning.changes")} ${String(warning.processedChanges)} / ${String(warning.totalChanges)} \xB7 ${t("health.closeWarning.queueWait")} ${waitText(warning.queueWaitMs)} \xB7 ${t("health.closeWarning.blockingTicket")} ${ticket} \xB7 ${t("health.closeWarning.reason")} ${warning.reason} \xB7 ${t("health.closeWarning.outstanding")}`
         );
       }
       return parts.join(" \xB7 ");

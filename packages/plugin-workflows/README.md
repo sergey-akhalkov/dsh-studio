@@ -72,12 +72,28 @@ definition or double counted. A matched evaluation recorded only in the omitted
 summary still makes the session healthy without creating a definition counter.
 Historical version-one records without these fields remain readable unchanged.
 
-A close preparation that reaches its 30-second deadline publishes a bounded,
-session-scoped `closeWarning` with the affected turn, phase, elapsed duration,
-processed and total changes, queue wait and termination reason. The status line
-shows a warning badge and its details name the outstanding mandatory reviews and
-turn-bound obligations; the warning is diagnostic only and cannot represent a
-review verdict, approval or completed obligation. It leaves the listener state
+A close preparation that reaches its single-source 30-second deadline publishes
+a bounded, session-scoped `closeWarning` with the affected turn, phase, elapsed
+duration, `timeoutMs`, processed and total changes, queue wait, termination
+reason and `blockingTicket`: the oldest incomplete significant record ticket
+holding `record-wait`, with its kind, age and bounded redacted identity when
+available, or `null` when none is attributable. The status line shows a warning
+badge and its details name the deadline, blocking ticket, outstanding mandatory
+reviews and turn-bound obligations; the warning is diagnostic only and cannot
+represent a review verdict, approval or completed obligation. Pending readiness
+is a passive notification that close preparation is automatic and no action is
+needed; it never says `retry close`, names `workflows start` as a close remedy
+or requires a tool call. Read-only/status tool calls, steps without new user
+input and all-suppressed `workflows start all:true` batches (`0 started`, only
+stored dispositions) do not advance external activity, invalidate the current
+preparation or restart its 30-second deadline; only user input, a workspace
+mutation or an actual run creation/transition does. A read-only call that crosses the
+checkpoint-required applicability threshold keeps the original deadline: the same logical
+close re-checks applicability and reuses shared heavy facts so a ready decision cannot
+bypass the newly applicable `retro` obligation. At most one timeout warning message is
+delivered per turn; a later expiry in the same open turn updates the retained journal,
+health and API details without a second warning message, and a new turn has a fresh
+allowance. It leaves the listener state
 `healthy` or `waiting` rather than `listener-down`, and `journal-readonly` is
 reported only from actual journal append or probe failures. The warning survives
 synthetic close retries while the host retains it, clears when the host clears

@@ -206,6 +206,13 @@ describe('workflow health', () => {
       processedChanges: 7,
       totalChanges: 18,
       queueWaitMs: 1_250,
+      timeoutMs: 30_000,
+      blockingTicket: {
+        ticket: 3,
+        kind: 'fs.change',
+        ageMs: 29_500,
+        identity: 'token=synthetic-secret path/to/source.ts',
+      },
       reason: `deadline reached token=synthetic-secret ${'r'.repeat(800)}`,
     }
     test.health.setCloseWarning(warning)
@@ -218,11 +225,19 @@ describe('workflow health', () => {
       processedChanges: 7,
       totalChanges: 18,
       queueWaitMs: 1_250,
+      timeoutMs: 30_000,
     })
     expect(saved?.phase.length).toBeLessThanOrEqual(300)
     expect(saved?.reason.length).toBeLessThanOrEqual(300)
     expect(saved?.phase).not.toContain('synthetic-secret')
     expect(saved?.reason).not.toContain('synthetic-secret')
+    expect(saved?.blockingTicket).toMatchObject({
+      ticket: 3,
+      kind: 'fs.change',
+      ageMs: 29_500,
+    })
+    expect(saved?.blockingTicket?.identity).not.toContain('synthetic-secret')
+    expect(saved?.blockingTicket?.identity?.length).toBeLessThanOrEqual(120)
     expect(test.health.snapshot().closeWarning).toEqual(saved)
     expect(test.health.snapshot().closeWarning).not.toBe(saved)
     expect(test.health.snapshot().journalWritable).toBe(true)
@@ -263,6 +278,8 @@ describe('workflow health', () => {
       processedChanges: 1,
       totalChanges: 2,
       queueWaitMs: 10,
+      timeoutMs: 30_000,
+      blockingTicket: null,
       reason: 'first timeout',
     })
     test.health.setCloseWarning({
@@ -273,6 +290,8 @@ describe('workflow health', () => {
       processedChanges: 3,
       totalChanges: 4,
       queueWaitMs: 20,
+      timeoutMs: 30_000,
+      blockingTicket: null,
       reason: 'second timeout',
     })
     await test.health.flush()

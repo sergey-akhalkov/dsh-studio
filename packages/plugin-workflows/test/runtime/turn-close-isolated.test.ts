@@ -219,7 +219,7 @@ function takePendingCloseSteer(
     (steer) =>
       steer.session === session &&
       !consumed.has(steer.id) &&
-      steer.text.includes('workflows state is being prepared; retry close'),
+      steer.text.includes('close preparation is automatic'),
   )
   if (entry !== undefined) consumed.add(entry.id)
   return entry
@@ -527,7 +527,7 @@ describe('isolated turn-close Host lifecycle', () => {
             .filter((entry) => entry.session === session)
             .map((entry) => entry.text)
             .join('\n'),
-        ).toContain('workflows state is being prepared; retry close')
+        ).toContain('close preparation is automatic')
         // Unchanged retries join the one in-flight attempt without starting another.
         for (let retry = 0; retry < 3; retry += 1) {
           const gate = takePendingCloseSteer(host, session, consumedGateIds)
@@ -754,7 +754,7 @@ describe('isolated turn-close Host lifecycle', () => {
       expect(
         host.steers
           .slice(steersBefore)
-          .some((entry) => entry.text.includes('workflows state is being prepared')),
+          .some((entry) => entry.text.includes('close preparation is automatic')),
       ).toBe(true)
       const consumedGateIds = new Set<string>()
       const gate = takePendingCloseSteer(host, session, consumedGateIds)

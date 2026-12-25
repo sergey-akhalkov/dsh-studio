@@ -24,8 +24,11 @@ export const EN: Record<string, string> = {
   'health.closeWarning.turn': 'turn',
   'health.closeWarning.phase': 'phase',
   'health.closeWarning.elapsed': 'elapsed',
+  'health.closeWarning.timeout': 'deadline',
   'health.closeWarning.changes': 'changes',
   'health.closeWarning.queueWait': 'queue wait',
+  'health.closeWarning.blockingTicket': 'blocking record',
+  'health.closeWarning.noneAttributable': 'no incomplete significant record ticket is attributable',
   'health.closeWarning.reason': 'termination reason',
   'health.closeWarning.outstanding':
     'mandatory reviews and turn-bound obligations remain outstanding; no verdict, approval or completion is implied',

@@ -94,6 +94,13 @@ export interface TriggerView {
 }
 
 /** The bounded session-scoped warning of a close preparation that timed out. */
+export interface CloseBlockingTicket {
+  readonly ticket: number
+  readonly kind: string
+  readonly ageMs: number
+  readonly identity?: string
+}
+
 export interface CloseWarning {
   readonly session: string
   readonly turn: number
@@ -102,6 +109,8 @@ export interface CloseWarning {
   readonly processedChanges: number
   readonly totalChanges: number
   readonly queueWaitMs: number
+  readonly timeoutMs?: number
+  readonly blockingTicket?: CloseBlockingTicket | null
   readonly reason: string
 }
 

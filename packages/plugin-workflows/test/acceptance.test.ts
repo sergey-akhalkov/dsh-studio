@@ -293,6 +293,7 @@ function fakeHost(workspace: string, reviewer: ScriptedReviewer, withReviewer = 
       (candidate) =>
         typeof candidate === 'string' &&
         (candidate.includes('workflows state is being prepared') ||
+          candidate.includes('close preparation is automatic') ||
           candidate.includes('run history could not be read completely')),
     )
   }
@@ -313,7 +314,7 @@ function fakeHost(workspace: string, reviewer: ScriptedReviewer, withReviewer = 
     return outcome
   }
   const isPendingSteer = (message: unknown): boolean =>
-    JSON.stringify(message).includes('workflows state is being prepared')
+    JSON.stringify(message).includes('close preparation is automatic')
   // A real pending inbox: a steer queues its message id, a claim starts a turn,
   // and a removal deletes exactly that queued message.
   const queued = new Map<string, unknown>()
@@ -791,7 +792,7 @@ describe('local acceptance: the lane review loop', () => {
       host.steers.some(
         (message) =>
           !(message.content ?? []).some((block) =>
-            (block.text ?? '').includes('workflows state is being prepared'),
+            (block.text ?? '').includes('close preparation is automatic'),
           ),
       ),
     )

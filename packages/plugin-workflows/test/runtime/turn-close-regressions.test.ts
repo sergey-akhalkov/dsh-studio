@@ -360,7 +360,7 @@ describe('turn-close regressions', () => {
       const readyBeforeTurnTwo = observer.count('session-1', 2, 'ready')
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
       expect(steerTexts(host.steers).slice(turnTwoStart)).toEqual([
-        'workflows state is being prepared; retry close',
+        'workflows state is being prepared automatically; close preparation is automatic and no action is needed. Continue any already-authorized repair work or finish your response. Concrete repair or operator guidance comes from the settled review disposition.',
       ])
       await waitForCloseReady(observer, 2, readyBeforeTurnTwo)
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
@@ -448,9 +448,11 @@ describe('turn-close regressions', () => {
         toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
       })
       try {
-        const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
-        expect(turnStopping).toBeDefined()
-        turnStopping?.({ agent: host.agent, turn: 1, signal: stop.signal })
+        await host.emit('agent/turn-stopping', {
+          agent: host.agent,
+          turn: 1,
+          signal: stop.signal,
+        })
         expect(pendingSteers(steerTexts(host.steers))).toHaveLength(1)
         await vi.advanceTimersByTimeAsync(120_500)
         await new Promise((resolve) => realSetTimeout(resolve, 100))
@@ -679,4 +681,230 @@ describe('turn-close regressions', () => {
       }
     }
   }, 20_000)
+
+  it('keeps one deadline for read-only steps and names the blocking ticket at expiry', async () => {
+    const workspace = await tempWorkspace()
+    const observer = closeObserver()
+    const host = fakeHost(workspace)
+    apply(
+      host.ctx as never,
+      { verify: { commands: ['pnpm check'] }, reviewAutostart: false },
+      observer.observers,
+    )
+    const realSetTimeout = globalThis.setTimeout
+    const stop = new AbortController()
+    let release: (() => Promise<void>) | undefined
+    try {
+      await emitPreStep(host, 1, 1, 'work')
+      await emitToolResult(host, 'write', 'seed-write', {
+        file_path: 'src/app.ts',
+        content: 'export const app = 1\n',
+      })
+      for (let index = 0; index < 3; index += 1) {
+        await emitToolResult(host, 'read', `seed-read-${String(index)}`, {
+          file_path: 'notes.md',
+        })
+      }
+      const journalPath = join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl')
+      await waitUntil(async () => {
+        const text = await readFile(journalPath, 'utf8').catch(() => '')
+        return text.split('\n').filter((line) => line.includes('"kind":"tools/result"')).length >= 4
+      }, 'seeded tool observations')
+      release = await acquireFileLock(workspace, 'admission', { timeoutMs: 5_000, pollMs: 5 })
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+      })
+      try {
+        const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
+        expect(turnStopping).toBeDefined()
+        await host.emit('agent/turn-stopping', {
+          agent: host.agent,
+          turn: 1,
+          signal: stop.signal,
+        })
+        const pending = pendingSteers(steerTexts(host.steers))
+        expect(pending).toHaveLength(1)
+        expect(pending[0]).toContain('close preparation is automatic')
+        expect(pending[0]).toContain('no action is needed')
+        expect(pending[0]).not.toContain('retry close')
+        expect(pending[0]).not.toContain('workflows start')
+        expect(pending[0]).not.toContain('tool call')
+        await vi.advanceTimersByTimeAsync(20_000)
+        await emitToolResult(host, 'read', 'read-only-call', { file_path: 'notes.md' })
+        await host.emit(
+          'agent/pre-step',
+          {
+            agent: host.agent,
+            turn: 1,
+            step: 2,
+            messages: [],
+            signal: stop.signal,
+          },
+          async () => ({ kind: 'continue' }),
+        )
+        turnStopping?.({ agent: host.agent, turn: 1, signal: stop.signal })
+        expect(observer.count('session-1', 1, 'started')).toBe(1)
+        expect(observer.count('session-1', 1, 'superseded')).toBe(0)
+        expect(observer.count('session-1', 1, 'ready')).toBe(0)
+        expect(observer.count('session-1', 1, 'failed')).toBe(0)
+        expect(pendingSteers(steerTexts(host.steers))).toHaveLength(2)
+        await vi.advanceTimersByTimeAsync(9_000)
+        expect(
+          steerTexts(host.steers).filter((text) =>
+            text.includes('workflows close preparation timeout'),
+          ),
+        ).toHaveLength(0)
+        await vi.advanceTimersByTimeAsync(2_000)
+        await new Promise((resolve) => realSetTimeout(resolve, 100))
+        const warnings = steerTexts(host.steers).filter((text) =>
+          text.includes('workflows close preparation timeout'),
+        )
+        expect(warnings).toHaveLength(1)
+        expect(warnings[0]).toContain('after 30s')
+        expect(warnings[0]).toContain('30 seconds')
+        expect(warnings[0]).not.toContain('120 seconds')
+        expect(warnings[0]).toContain('oldest incomplete significant record ticket')
+        expect(warnings[0]).not.toContain('retry close')
+        expect(warnings[0]).not.toContain('workflows start')
+        expect(observer.count('session-1', 1, 'started')).toBe(1)
+        expect(observer.count('session-1', 1, 'failed')).toBe(1)
+      } finally {
+        await release().catch(() => undefined)
+        release = undefined
+        vi.useRealTimers()
+      }
+      await new Promise((resolve) => realSetTimeout(resolve, 100))
+      const health = JSON.parse(
+        await readFile(join(workspace, '.dsh', 'workflows', 'health.json'), 'utf8'),
+      ) as {
+        closeWarning?: {
+          timeoutMs?: number
+          reason?: string
+          blockingTicket?: { ticket?: number; kind?: string; ageMs?: number } | null
+        }
+      }
+      expect(health.closeWarning?.timeoutMs).toBe(30_000)
+      expect(health.closeWarning?.reason).toContain('30 seconds')
+      expect(health.closeWarning?.reason).not.toContain('120 seconds')
+      expect(String(health.closeWarning?.reason).length).toBeLessThanOrEqual(300)
+      expect(health.closeWarning?.blockingTicket).toMatchObject({
+        kind: expect.any(String),
+        ageMs: expect.any(Number),
+      })
+      expect(health.closeWarning?.blockingTicket?.ticket).toBeGreaterThanOrEqual(0)
+    } finally {
+      if (release !== undefined) await release().catch(() => undefined)
+      vi.useRealTimers()
+      host.dispose()
+    }
+  }, 30_000)
+
+  it('starts fresh preparation after a genuine source repair during a pending close', async () => {
+    const workspace = await tempWorkspace()
+    const observer = closeObserver()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never, { reviewAutostart: false }, observer.observers)
+    let release: (() => Promise<void>) | undefined
+    try {
+      await emitPreStep(host, 1, 1, 'work')
+      release = await acquireFileLock(workspace, 'admission', { timeoutMs: 5_000, pollMs: 5 })
+      await host.emit('agent/turn-stopping', {
+        agent: host.agent,
+        turn: 1,
+        signal: new AbortController().signal,
+      })
+      expect(pendingSteers(steerTexts(host.steers))).toHaveLength(1)
+      expect(observer.count('session-1', 1, 'started')).toBe(1)
+      const decision = await host.emit(
+        'tools/pre-execute',
+        {
+          agent: host.agent,
+          callId: 'repair-write',
+          name: 'write',
+          arguments: { file_path: 'src/app.ts', content: 'export const fixed = true\n' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      expect(decision).toEqual({ kind: 'continue' })
+      await emitToolResult(host, 'write', 'repair-write', {
+        file_path: 'src/app.ts',
+        content: 'export const fixed = true\n',
+      })
+      await host.emit('agent/turn-stopping', {
+        agent: host.agent,
+        turn: 1,
+        signal: new AbortController().signal,
+      })
+      expect(pendingSteers(steerTexts(host.steers))).toHaveLength(2)
+      expect(observer.count('session-1', 1, 'started')).toBe(2)
+      expect(observer.count('session-1', 1, 'superseded')).toBeGreaterThanOrEqual(1)
+      await release()
+      release = undefined
+      await waitForCloseReady(observer, 1, 0)
+    } finally {
+      if (release !== undefined) await release().catch(() => undefined)
+      host.dispose()
+    }
+  }, 20_000)
+
+  it('re-checks checkpoint applicability inside the original close deadline', async () => {
+    const workspace = await tempWorkspace()
+    const observer = closeObserver()
+    const host = fakeHost(workspace)
+    apply(
+      host.ctx as never,
+      { verify: { commands: ['pnpm check'] }, reviewAutostart: false },
+      observer.observers,
+    )
+    const realSetTimeout = globalThis.setTimeout
+    const stop = new AbortController()
+    let release: (() => Promise<void>) | undefined
+    try {
+      await emitPreStep(host, 1, 1, 'work')
+      await emitToolResult(host, 'write', 'seed-write', {
+        file_path: 'src/app.ts',
+        content: 'export const app = 1\n',
+      })
+      await emitToolResult(host, 'read', 'seed-read-1', { file_path: 'notes.md' })
+      await emitToolResult(host, 'read', 'seed-read-2', { file_path: 'notes.md' })
+      const journalPath = join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl')
+      await waitUntil(async () => {
+        const text = await readFile(journalPath, 'utf8').catch(() => '')
+        return text.split('\n').filter((line) => line.includes('"kind":"tools/result"')).length >= 3
+      }, 'three tool observations')
+      release = await acquireFileLock(workspace, 'admission', { timeoutMs: 5_000, pollMs: 5 })
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+      })
+      try {
+        await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1, signal: stop.signal })
+        expect(pendingSteers(steerTexts(host.steers))).toHaveLength(1)
+        await vi.advanceTimersByTimeAsync(10_000)
+        // The fourth read crosses the checkpoint-required threshold without renewing the close.
+        await emitToolResult(host, 'read', 'threshold-read', { file_path: 'notes.md' })
+        await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1, signal: stop.signal })
+        await vi.advanceTimersByTimeAsync(19_000)
+        expect(
+          steerTexts(host.steers).filter((text) =>
+            text.includes('workflows close preparation timeout'),
+          ),
+        ).toHaveLength(0)
+        await vi.advanceTimersByTimeAsync(2_000)
+        await new Promise((resolve) => realSetTimeout(resolve, 100))
+        expect(
+          steerTexts(host.steers).filter((text) =>
+            text.includes('workflows close preparation timeout'),
+          ),
+        ).toHaveLength(1)
+      } finally {
+        await release().catch(() => undefined)
+        release = undefined
+        vi.useRealTimers()
+      }
+    } finally {
+      if (release !== undefined) await release().catch(() => undefined)
+      vi.useRealTimers()
+      host.dispose()
+    }
+  }, 30_000)
 })

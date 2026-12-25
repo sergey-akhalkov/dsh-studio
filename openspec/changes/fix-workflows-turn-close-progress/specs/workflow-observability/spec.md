@@ -4,7 +4,7 @@
 
 ### Requirement: Trigger evaluation reason
 
-For every observed event the plugin SHALL evaluate each trigger and record a matched flag and reason subject to bounded diagnostic compaction. Shadow matches MUST use `would-fire` and execute no action. Shadow non-matches MUST use `event-mismatch`, `filter-mismatch`, `dedupe`, `disabled`, `not-ready` or `error`. Active evaluations MAY additionally use `run-created`, `run-suppressed` and `not-applicable`.
+For every observed event the plugin SHALL evaluate each trigger and record a matched flag and reason subject to bounded diagnostic compaction. Shadow matches MUST use `would-fire` and execute no action. Shadow non-matches MUST use `event-mismatch`, `filter-mismatch`, `dedupe`, `disabled`, `not-ready`, `not-applicable`, `condition-false` or `error`. Active evaluations MAY additionally use `run-created` and `run-suppressed`.
 
 #### Scenario: Matched shadow trigger records would-fire
 

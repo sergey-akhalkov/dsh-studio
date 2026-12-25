@@ -677,6 +677,13 @@ describe('Workflows Client half', () => {
       processedChanges: 15,
       totalChanges: 18,
       queueWaitMs: 1_500,
+      timeoutMs: 30_000,
+      blockingTicket: {
+        ticket: 4,
+        kind: 'fs.change',
+        ageMs: 29_500,
+        identity: 'src/app.ts',
+      },
       reason: 'timeout',
     }
     const warned = health({ state: 'healthy', closeWarning: warning })
@@ -685,6 +692,8 @@ describe('Workflows Client half', () => {
     expect(details).toContain('health.closeWarning.turn 3')
     expect(details).toContain('health.closeWarning.phase evaluating')
     expect(details).toContain('health.closeWarning.elapsed 30.00 s')
+    expect(details).toContain('health.closeWarning.timeout 30.00 s')
+    expect(details).toContain('health.closeWarning.blockingTicket fs.change · 29.50 s · src/app.ts')
     expect(details).toContain('health.closeWarning.changes 15 / 18')
     expect(details).toContain('health.closeWarning.queueWait 1.50 s')
     expect(details).toContain('health.closeWarning.reason timeout')
@@ -1605,6 +1614,8 @@ describe('Workflows loaded view', () => {
           processedChanges: 15,
           totalChanges: 18,
           queueWaitMs: 1_500,
+          timeoutMs: 30_000,
+          blockingTicket: null,
           reason: 'timeout',
         },
       }),

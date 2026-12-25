@@ -912,6 +912,37 @@ describe('batch review start', () => {
     expect(calls.starts).toBe(0)
   })
 
+  it('retains every suppressed unit and disposition beyond the ordinary report cap', async () => {
+    const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
+    const entry = definition('task-review', { settings: settings() })
+    const due: DueReviewStart[] = Array.from({ length: 15 }, (_, index) => ({
+      definition: 'task-review',
+      change: `change-${String(index)}`,
+      unit: `1.${String(index + 1)} Unit ${String(index)}`,
+      selection: { change: `change-${String(index)}`, section: '1' },
+      disposition: index % 2 === 0 ? ('needs_repair' as const) : ('review_error' as const),
+      detail: index % 2 === 0 ? 'FINDINGS at digest aaaaaaaaaaaa…' : 'ERROR (invalid-output)',
+    }))
+    const target: WorkflowsToolHost = {
+      ...host([entry], [], calls),
+      dueReviewStarts: async () => due,
+    }
+    const text = await executeWorkflowsTool({ action: 'start', all: true }, target)
+    const lines = text.split('\n')
+    expect(lines[0]).toBe(
+      '15 due review units: 0 started, 15 suppressed, 0 refused, 0 already live',
+    )
+    expect(lines).toHaveLength(16)
+    for (const [index] of due.entries()) {
+      expect(lines[index + 1]).toContain(`change-${String(index)} task-review`)
+      expect(lines[index + 1]).toContain(
+        index % 2 === 0 ? 'suppressed (needs_repair:' : 'suppressed (review_error:',
+      )
+    }
+    expect(text).not.toContain('more due review units not shown')
+    expect(calls.starts).toBe(0)
+  })
+
   it('bounds the report and turns one failed start into its own refusal line', async () => {
     const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
     const entry = definition('task-review', { settings: settings() })

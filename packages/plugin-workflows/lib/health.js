@@ -1,5 +1,6 @@
 import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { CLOSE_PREPARATION_TIMEOUT_MS } from './close-preparation.js';
 import { redactText } from './redact.js';
 /**
  * Workspace listener health, written beside the journal. The view needs three
@@ -43,6 +44,9 @@ function boundedError(error) {
 function boundedWarningText(value) {
     return redactText(String(value)).slice(0, 300);
 }
+function boundedWarningIdentity(value) {
+    return redactText(String(value)).replace(/\s+/gu, ' ').trim().slice(0, 120);
+}
 function boundedWarningNumber(value, integer = false) {
     if (!Number.isFinite(value))
         return 0;
@@ -51,6 +55,17 @@ function boundedWarningNumber(value, integer = false) {
 }
 /** Bound and redact the warning fields before they reach disk or the API. */
 export function sanitizeCloseWarning(warning) {
+    const ticket = warning.blockingTicket;
+    const blockingTicket = ticket === undefined || ticket === null
+        ? null
+        : {
+            ticket: boundedWarningNumber(ticket.ticket, true),
+            kind: boundedWarningText(ticket.kind),
+            ageMs: boundedWarningNumber(ticket.ageMs),
+            ...(ticket.identity === undefined
+                ? {}
+                : { identity: boundedWarningIdentity(ticket.identity) }),
+        };
     return {
         session: boundedWarningText(warning.session),
         turn: boundedWarningNumber(warning.turn, true),
@@ -59,6 +74,8 @@ export function sanitizeCloseWarning(warning) {
         processedChanges: boundedWarningNumber(warning.processedChanges, true),
         totalChanges: boundedWarningNumber(warning.totalChanges, true),
         queueWaitMs: boundedWarningNumber(warning.queueWaitMs),
+        timeoutMs: boundedWarningNumber(warning.timeoutMs ?? CLOSE_PREPARATION_TIMEOUT_MS, true),
+        blockingTicket,
         reason: boundedWarningText(warning.reason),
     };
 }

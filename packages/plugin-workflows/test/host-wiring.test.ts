@@ -2008,11 +2008,18 @@ function fakeHost(
               : ''
         const addedPendingSteer = steers
           .slice(steerStart)
-          .some((message) => JSON.stringify(message).includes('workflows state is being prepared'))
+          .some(
+            (message) =>
+              JSON.stringify(message).includes('workflows state is being prepared') ||
+              JSON.stringify(message).includes('close preparation is automatic'),
+          )
         const transient = reason.includes('workflows state is being prepared')
         if (options.loopPrepared === false) return outcome
         for (let index = steers.length - 1; index >= steerStart; index -= 1) {
-          if (JSON.stringify(steers[index]).includes('workflows state is being prepared')) {
+          if (
+            JSON.stringify(steers[index]).includes('workflows state is being prepared') ||
+            JSON.stringify(steers[index]).includes('close preparation is automatic')
+          ) {
             steers.splice(index, 1)
           }
         }
@@ -11083,7 +11090,7 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
     // Pending readiness diagnostics do not spend the review refusal bound; the
     // verification obligation still applies its own rule after that bound.
     const pending = delivered.filter((text) =>
-      text.includes('workflows state is being prepared'),
+      text.includes('close preparation is automatic'),
     ).length
     expect(pending).toBeGreaterThan(0)
     expect(reviewRefusals(texts).length).toBe(bound)
@@ -11186,7 +11193,7 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
       'the checkpoint is older than the configured step interval',
     )
     const pending = delivered.filter((text) =>
-      text.includes('workflows state is being prepared'),
+      text.includes('close preparation is automatic'),
     ).length
     expect(pending).toBeGreaterThan(0)
     expect(reviewRefusals(gateTexts(host)).length).toBe(bound)
@@ -11198,7 +11205,7 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
     const texts = (host: ReturnType<typeof fakeHost>): string[] => gateTexts(host)
     const progressRefusals = (host: ReturnType<typeof fakeHost>): string[] =>
       texts(host).filter((text) => text.includes('rule "task-progress"'))
-    const pendingText = 'workflows state is being prepared; retry close'
+    const pendingText = 'close preparation is automatic'
     const pendingDeliveries = (delivered: readonly string[]): string[] =>
       delivered.filter((text) => text.includes(pendingText))
     // Record every submitted steer before fakeHost drops the pending close probes.
@@ -17628,7 +17635,7 @@ describe('engine-owned gates', () => {
         deliver(message)
       }
       const pendingDeliveries = (): number =>
-        delivered.filter((text) => text.includes('workflows state is being prepared')).length
+        delivered.filter((text) => text.includes('close preparation is automatic')).length
       for (let close = 0; close < bound; close += 1) {
         await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
       }
@@ -23012,6 +23019,249 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     expect(added.every((instruction) => instruction.includes('review:auth:section:1'))).toBe(true)
     expect(added.some((instruction) => instruction.includes('review:auth:section:2'))).toBe(false)
     delete process.env.DSH_WORKFLOWS_HOST_KEY
+  }, 120_000)
+
+  it('keeps one close deadline when a scripted model answers pending readiness with suppressed batch starts', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { dir } = await reviewWorkspace()
+    await writeFile(
+      join(dir, 'openspec', 'changes', 'auth', 'tasks.md'),
+      '# Tasks\n\n## 1. Engine (owns `src/**`)\n\n- [x] 1.1 Engine task\n- [ ] 1.2 Later task\n',
+      'utf8',
+    )
+    await mkdir(join(dir, '.dsh', 'workflows', 'involvement'), { recursive: true })
+    await writeFile(
+      join(dir, '.dsh', 'workflows', 'involvement', 'session-1.json'),
+      `${JSON.stringify({ changes: ['auth'], at: 1 })}\n`,
+      'utf8',
+    )
+    const activations: string[] = []
+    const runtime = {
+      getProvider: (provider: string) => (provider === 'codex-subagent' ? {} : undefined),
+      startActivation: async (spec: { prompt: Array<{ text: string }> }) => {
+        const instruction = spec.prompt.map((block) => block.text).join('\n')
+        activations.push(instruction)
+        const reviewKey = /- Review key: (\S+)/u.exec(instruction)?.[1] ?? ''
+        if (reviewKey.includes(':whole:')) {
+          return {
+            childId: `child-${String(activations.length)}`,
+            result: Promise.resolve({
+              output: [{ type: 'text', text: 'prose only, not a review verdict' }],
+              stopReason: 'completed',
+            }),
+            dispose: async () => {},
+          }
+        }
+        const digest = /- Digest: ([a-f0-9]{64})/u.exec(instruction)?.[1] ?? ''
+        return {
+          childId: `child-${String(activations.length)}`,
+          result: Promise.resolve({
+            output: [
+              {
+                type: 'text',
+                text: `\`\`\`json\n${JSON.stringify({
+                  digest,
+                  verdict: 'FINDINGS',
+                  findings: [
+                    {
+                      severity: 'P0',
+                      class: 'state-persistence',
+                      title: 'Needs repair',
+                      evidence: 'a probe fails',
+                      fix: 'repair it',
+                    },
+                  ],
+                  conformance: [],
+                })}\n\`\`\``,
+              },
+            ],
+            stopReason: 'completed',
+          }),
+          dispose: async () => {},
+        }
+      },
+    }
+    const host = fakeHost(dir, { subagents: runtime, loopPrepared: false })
+    apply(host.ctx as never, {
+      reviewers: { codex: { provider: 'codex-subagent' } },
+      reviewAutostart: false,
+    })
+    const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
+      | {
+          execute: (args: unknown, exec: { agent: unknown }) => Promise<{ text: string }>
+        }
+      | undefined
+    if (tool === undefined) throw new Error('the workflows tool is missing')
+    try {
+      const first = await tool.execute({ action: 'start', all: true }, { agent: host.agent })
+      expect(first.text).toContain('2 started')
+      expect(first.text).toContain('auth spec-review')
+      expect(first.text).toContain('auth task-review')
+      const { HostAuth } = await import('../src/host/host-auth.ts')
+      const { listAuthenticatedRuns } = await import('../src/host/runs.ts')
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      let suppressed = ''
+      for (let attempt = 0; attempt < 300; attempt += 1) {
+        suppressed = (await tool.execute({ action: 'start', all: true }, { agent: host.agent }))
+          .text
+        if (
+          suppressed.includes('0 started') &&
+          suppressed.includes('suppressed (needs_repair:') &&
+          suppressed.includes('suppressed (review_error:')
+        ) {
+          break
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+      expect(suppressed.split('\n')[0]).toContain('0 started')
+      const activationsBefore = activations.length
+      expect(activationsBefore).toBeGreaterThanOrEqual(2)
+      const before = await listAuthenticatedRuns(dir, auth)
+      const beforeIds = before
+        .filter(
+          (entry) => entry.definition.id === 'spec-review' || entry.definition.id === 'task-review',
+        )
+        .map((entry) => entry.id)
+        .sort()
+
+      const { acquireFileLock } = await import('../src/host/admission-lock.ts')
+      const realSetTimeout = globalThis.setTimeout
+      const stop = new AbortController()
+      let release: (() => Promise<void>) | undefined
+      let warnings: string[] = []
+      let pendingCount = 0
+      try {
+        release = await acquireFileLock(dir, 'admission', { timeoutMs: 5_000, pollMs: 5 })
+        vi.useFakeTimers({
+          toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+        })
+        try {
+          await host.emit(
+            'agent/pre-step',
+            {
+              agent: host.agent,
+              turn: 1,
+              step: 1,
+              messages: [
+                { role: 'user', content: [{ type: 'text', text: 'repair the findings' }] },
+              ],
+              signal: stop.signal,
+            },
+            async () => ({ kind: 'continue' }),
+          )
+          await host.emit('agent/turn-stopping', {
+            agent: host.agent,
+            turn: 1,
+            signal: stop.signal,
+          })
+          const texts = (): string[] =>
+            host.steers.map((message) =>
+              ((message as { content?: Array<{ text?: string }> }).content ?? [])
+                .map((block) => block.text ?? '')
+                .join(''),
+            )
+          const pending = texts().filter((text) => text.includes('close preparation is automatic'))
+          expect(pending).toHaveLength(1)
+          expect(pending[0]).toContain('no action is needed')
+          expect(pending[0]).not.toContain('retry close')
+          expect(pending[0]).not.toContain('workflows start')
+          const pendingMessage = host.steers.at(-1) as {
+            id?: string
+            content?: Array<{ text?: string }>
+          }
+          await host.emit(
+            'agent/pre-step',
+            {
+              agent: host.agent,
+              turn: 1,
+              step: 2,
+              messages: [
+                {
+                  id: pendingMessage.id,
+                  role: 'user',
+                  content: pendingMessage.content,
+                  source: { kind: 'workflows-gate' },
+                },
+              ],
+              signal: stop.signal,
+            },
+            async () => ({ kind: 'continue' }),
+          )
+          const batchArgs = { action: 'start', all: true }
+          // The scripted model repeats the same all-suppressed batch call.
+          const batch = { text: suppressed }
+          expect(batch.text).toContain('0 started')
+          expect(batch.text).toContain('suppressed (needs_repair:')
+          expect(batch.text).toContain('suppressed (review_error:')
+          await host.emit(
+            'tools/result',
+            { agent: host.agent, callId: 'batch-loop-1', name: 'workflows', arguments: batchArgs },
+            { isError: false, content: [{ type: 'text', text: batch.text }] },
+          )
+          await host.emit(
+            'agent/pre-step',
+            {
+              agent: host.agent,
+              turn: 1,
+              step: 3,
+              messages: [],
+              signal: stop.signal,
+            },
+            async () => ({ kind: 'continue' }),
+          )
+          await host.emit('agent/turn-stopping', {
+            agent: host.agent,
+            turn: 1,
+            signal: stop.signal,
+          })
+          expect(
+            texts().filter((text) => text.includes('close preparation is automatic')),
+          ).toHaveLength(2)
+          await vi.advanceTimersByTimeAsync(20_000)
+          await host.emit('agent/turn-stopping', {
+            agent: host.agent,
+            turn: 1,
+            signal: stop.signal,
+          })
+          await vi.advanceTimersByTimeAsync(9_000)
+          expect(
+            texts().filter((text) => text.includes('workflows close preparation timeout')),
+          ).toHaveLength(0)
+          await vi.advanceTimersByTimeAsync(2_000)
+          await new Promise((resolve) => realSetTimeout(resolve, 100))
+          warnings = texts().filter((text) => text.includes('workflows close preparation timeout'))
+          pendingCount = texts().filter((text) =>
+            text.includes('close preparation is automatic'),
+          ).length
+        } finally {
+          await release().catch(() => undefined)
+          release = undefined
+          vi.useRealTimers()
+        }
+      } finally {
+        if (release !== undefined) await release().catch(() => undefined)
+        vi.useRealTimers()
+      }
+      expect(warnings).toHaveLength(1)
+      expect(warnings[0]).toContain('after 30s')
+      expect(warnings[0]).toContain('30 seconds')
+      expect(warnings[0]).not.toContain('120 seconds')
+      expect(warnings[0]).toContain('oldest incomplete significant record ticket')
+      expect(warnings[0]).not.toContain('retry close')
+      expect(warnings[0]).not.toContain('workflows start')
+      expect(pendingCount).toBeGreaterThanOrEqual(2)
+      await new Promise((resolve) => realSetTimeout(resolve, 200))
+      const after = await listAuthenticatedRuns(dir, auth)
+      const afterReviews = after.filter(
+        (entry) => entry.definition.id === 'spec-review' || entry.definition.id === 'task-review',
+      )
+      expect(afterReviews.map((entry) => entry.id).sort()).toEqual(beforeIds)
+      expect(activations).toHaveLength(activationsBefore)
+    } finally {
+      host.dispose()
+      delete process.env.DSH_WORKFLOWS_HOST_KEY
+    }
   }, 120_000)
 
   it('refuses an exceptional round until the canonical commit guard is selected', async () => {

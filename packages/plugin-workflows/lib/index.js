@@ -29,6 +29,7 @@ import { adaptUserQuestions, OwnedCalls, requestMainStep, } from './executors.js
 import { isInside, startFsChangeWatcher, } from './fs-change.js';
 import { authorizationWriteDecision, evaluateIntakeGate, evaluateTurnClose, isSoftSettled, recognizeFileWrite, reviewDeliveryFor, runReplaceable, workspaceRelativePath, } from './gates.js';
 import { defaultGit, implementationFingerprint, resolveCommit, unmergedPaths, worktreeDigest, } from './git.js';
+import { CLOSE_PREPARATION_TIMEOUT_MS, closePreparationTimeoutShortText, closePreparationTimeoutText, } from './close-preparation.js';
 import { preparedCloseSteers, turnCloseRevision, } from './handlers/close-state.js';
 import { canonicalLaneRoot, preExecuteOperationKeyOf, protectedExecFingerprintOf, workerLaneGuardIdentityKey, } from './handlers/guard-keys.js';
 import { PreparedDecisionCache } from './handlers/prepared-decisions.js';
@@ -53,6 +54,7 @@ import { readLocalReviewRecords } from './projection.js';
 import { registerActiveRunsContext, renderActiveRunsContext } from './prompt.js';
 import { readPendingPublications } from './publication-journal.js';
 import { issueCompletionReceipt, listReceipts } from './receipts.js';
+import { redactText } from './redact.js';
 import { definitionsRegistry } from './registry.js';
 import { cancelRun, INTERRUPTED_REASON, pendingStep, recoverRuns, resumableStep, resumeRun, } from './resume.js';
 import { forgetRetiredRoot, rememberRetiredRoot, retiredRootOf, retiredRootOfChild, } from './retired-roots.js';
@@ -3041,7 +3043,7 @@ export function apply(ctx, config = {}, observers) {
         }
         ownPendingRefusalCalls.add(ownPendingRefusalKey(sessionId, callId));
     };
-    const PENDING_CLOSE_STEER = 'workflows state is being prepared; retry close';
+    const PENDING_CLOSE_STEER = 'workflows state is being prepared automatically; close preparation is automatic and no action is needed. Continue any already-authorized repair work or finish your response. Concrete repair or operator guidance comes from the settled review disposition.';
     const bumpWorkspaceExternalActivity = (workspace) => {
         const workspaceKey = workspaceStoreKey(workspace);
         workspaceExternalActivityEpochs.set(workspaceKey, (workspaceExternalActivityEpochs.get(workspaceKey) ?? 0) + 1);
@@ -3049,7 +3051,12 @@ export function apply(ctx, config = {}, observers) {
     const bumpExternalActivity = (workspace, sessionId) => {
         externalActivityEpochs.set(sessionId, (externalActivityEpochs.get(sessionId) ?? 0) + 1);
         bumpWorkspaceExternalActivity(workspace);
+        healthFor(workspace).clearCloseWarning(sessionId);
     };
+    const hasGenuineUserInput = (messages) => Array.isArray(messages) &&
+        messages.some((message) => isRecord(message) &&
+            message.role === 'user' &&
+            !(isRecord(message.source) && message.source.kind === 'workflows-gate'));
     const recordedTurnStopPayloads = new WeakSet();
     /** Synthetic close observations recorded through the normal event queue. */
     const syntheticStopEvents = new WeakSet();
@@ -7552,10 +7559,35 @@ export function apply(ctx, config = {}, observers) {
     const recordTicketStateFor = (session) => {
         let state = recordTicketStates.get(session);
         if (state === undefined) {
-            state = { issued: 0, completed: 0, tickets: [] };
+            state = { issued: 0, completed: 0, tickets: [], details: [] };
             recordTicketStates.set(session, state);
         }
         return state;
+    };
+    const boundedRecordTicketIdentity = (value) => {
+        const identity = redactText(value).replace(/\s+/gu, ' ').trim().slice(0, 120);
+        return identity === '' ? undefined : identity;
+    };
+    const oldestPendingSignificantRecord = (session, at) => {
+        const state = recordTicketStates.get(session);
+        if (state === undefined)
+            return undefined;
+        for (let ticket = state.completed; ticket < state.issued; ticket += 1) {
+            if (state.tickets[ticket] !== 'pending')
+                continue;
+            const details = state.details[ticket];
+            if (details?.significant !== true)
+                continue;
+            const rawIdentity = details.callId ?? details.subject;
+            const identity = rawIdentity === undefined ? undefined : boundedRecordTicketIdentity(rawIdentity);
+            return {
+                ticket,
+                kind: details.kind,
+                ageMs: Math.max(0, at - details.at),
+                ...(identity === undefined ? {} : { identity }),
+            };
+        }
+        return undefined;
     };
     const notifyRecordBoundary = (session) => {
         const waiters = recordBoundaryWaiters.get(session);
@@ -7572,6 +7604,7 @@ export function apply(ctx, config = {}, observers) {
         if (current !== 'pending')
             return;
         state.tickets[ticket] = outcome;
+        state.details[ticket] = undefined;
         let advanced = false;
         while (state.tickets[state.completed] === 'applied' ||
             state.tickets[state.completed] === 'skipped' ||
@@ -7901,6 +7934,15 @@ export function apply(ctx, config = {}, observers) {
         ticketState.issued += 1;
         ticketState.tickets[ticket] = 'pending';
         const deferredStop = event.kind === 'agent.turn-stop' && !syntheticStopEvents.has(event);
+        const directInput = 'prepare' in input ? undefined : input;
+        const syntheticStop = event.kind === 'agent.turn-stop' && syntheticStopEvents.has(event);
+        ticketState.details[ticket] = {
+            at: arrivalAt,
+            kind: directInput?.kind ?? event.kind,
+            significant: deferredStop || (event.kind !== 'tool.result' && !syntheticStop),
+            ...(directInput === undefined ? {} : { subject: directInput.subject }),
+            ...(directInput?.callId === undefined ? {} : { callId: directInput.callId }),
+        };
         const pendingStops = pendingStopJournalAppends.get(inputSession);
         const earlierStops = pendingStops === undefined ? [] : [...pendingStops];
         const bypassStopOrder = event.kind === 'tool.result' ||
@@ -7993,12 +8035,21 @@ export function apply(ctx, config = {}, observers) {
                     return;
                 }
                 const resolvedInput = 'prepare' in input ? await input.prepare() : input;
+                const ticketDetails = ticketState.details[ticket];
+                if (ticketDetails !== undefined) {
+                    ticketDetails.kind = resolvedInput.kind;
+                    ticketDetails.subject = resolvedInput.subject;
+                    if (resolvedInput.callId !== undefined)
+                        ticketDetails.callId = resolvedInput.callId;
+                }
                 if (isCancelled()) {
                     releaseOrder();
                     settleTicket('skipped');
                     return;
                 }
                 const needsApplication = deferredStop || (await eventNeedsApplicationQueue(workspace, resolvedInput, event));
+                if (ticketDetails !== undefined)
+                    ticketDetails.significant = needsApplication;
                 if (isCancelled()) {
                     releaseOrder();
                     settleTicket('skipped');
@@ -8124,6 +8175,8 @@ export function apply(ctx, config = {}, observers) {
                 const session = activeSession.get(workspace);
                 if (session === undefined)
                     return;
+                if (!workflowStatePath)
+                    healthFor(workspace).clearCloseWarning(session);
                 // A reload clears the in-memory turn map while a turn may still be
                 // open: recover its boundary from the durable journal for attribution
                 // only. With neither a live map entry nor a durable open boundary the
@@ -8273,9 +8326,9 @@ export function apply(ctx, config = {}, observers) {
                     activePreparation !== undefined &&
                     activePreparation.attempt === continuation.attempt &&
                     activePreparation.generation === pendingGeneration;
+                const genuineUserInput = hasGenuineUserInput(payload.messages);
                 // An own protected-call retry keeps its prepared confirmation stable
                 // without being mistaken for a workflows-gate synthetic close.
-                const suppressOwnPendingActivity = syntheticPendingStep || retryingOwnPendingRefusal;
                 if (retryingOwnPendingRefusal)
                     ownPendingRetryTurns.delete(pendingRetryKey);
                 if (syntheticPendingStep) {
@@ -8287,10 +8340,10 @@ export function apply(ctx, config = {}, observers) {
                 const warningHealth = healthFor(activeWorkspace);
                 const closeWarning = warningHealth.closeWarningFor(sessionId);
                 if (closeWarning !== undefined &&
-                    (closeWarning.turn !== payload.turn || !suppressOwnPendingActivity)) {
+                    (closeWarning.turn !== payload.turn || genuineUserInput)) {
                     warningHealth.clearCloseWarning(sessionId);
                 }
-                if (!suppressOwnPendingActivity)
+                if (genuineUserInput)
                     bumpExternalActivity(activeWorkspace, sessionId);
                 recoveredTurns.delete(sessionId);
                 turnSteps.set(sessionId, payload.step);
@@ -9120,9 +9173,9 @@ export function apply(ctx, config = {}, observers) {
                 invalidatePreparedReviewInputs(workspace);
                 invalidateHostReviewPreparation(workspace);
                 mutationEpochs.set(workspace, (mutationEpochs.get(workspace) ?? 0) + 1);
-            }
-            if (!ownedCalls.has(String(exec.callId))) {
-                bumpExternalActivity(workspace, String(session.id));
+                if (!ownedCalls.has(String(exec.callId))) {
+                    bumpExternalActivity(workspace, String(session.id));
+                }
             }
             const resultBaseline = implementationBaseline.get(String(session.id));
             if (resultBaseline?.pending !== undefined) {
@@ -21383,10 +21436,19 @@ export function apply(ctx, config = {}, observers) {
         cancelReviewFactWork();
     }
     let closeAttempts = 0;
-    const TURN_CLOSE_PREPARATION_TIMEOUT_MS = 120_000;
     const closeRequestGenerations = new Map();
     const closeExternalRevision = (workspace, sessionId, turn) => {
         const workspaceKey = workspaceStoreKey(workspace);
+        const metrics = turnMetrics.get(sessionId);
+        const checkpointApplicable = checkpointRequired({
+            toolCalls: metrics?.toolCalls ?? 0,
+            ...(metrics?.lastTool === undefined ? {} : { lastTool: metrics.lastTool }),
+            ...(metrics?.lastAskOutcome === undefined
+                ? {}
+                : { lastAskOutcome: metrics.lastAskOutcome }),
+            written: metrics?.written ?? 0,
+            workers: metrics?.workers ?? 0,
+        });
         return [
             turnCloseRevision({
                 sessionGeneration: sessionGeneration(sessionId),
@@ -21398,6 +21460,7 @@ export function apply(ctx, config = {}, observers) {
                 definitionsFailed: definitionLoadFailed.get(workspace) === true,
             }),
             String(reviewStateEpochs.get(workspaceKey) ?? 0),
+            checkpointApplicable ? '1' : '0',
         ].join('|');
     };
     const deliverTurnCloseSteers = (agent, stopSignal, texts, continuation, onDelivered) => {
@@ -21609,10 +21672,11 @@ export function apply(ctx, config = {}, observers) {
                 }
             }
             if (preparation === undefined || preparation.state !== 'preparing') {
+                healthFor(workspace).clearCloseWarning(sessionId);
                 closeAttempts += 1;
                 const attempt = closeAttempts;
                 const startedAt = Date.now();
-                const deadline = retainedDeadline ?? startedAt + TURN_CLOSE_PREPARATION_TIMEOUT_MS;
+                const deadline = retainedDeadline ?? startedAt + CLOSE_PREPARATION_TIMEOUT_MS;
                 const boundaryState = recordTicketStateFor(sessionId);
                 const requiredBoundary = boundaryState.issued;
                 const token = preparedTurnCloses.supersede(baseKey, closeRevision);
@@ -21719,8 +21783,12 @@ export function apply(ctx, config = {}, observers) {
                     prepared.timedOut = true;
                     retireClosePreparation(prepared, 'failed');
                     const elapsedMs = Date.now() - startedAt;
-                    const reason = `close preparation timed out after ${String(TURN_CLOSE_PREPARATION_TIMEOUT_MS / 1000)} seconds (${prepared.phase})`;
-                    const warning = `workflows close preparation timeout: turn ${String(turn)} still unresolved after 30s at phase ${prepared.phase}; processed ${String(prepared.processedChanges)}/${String(prepared.totalChanges)} involved changes; queue wait ${String(prepared.queueWaitMs)}ms; ${reason}. Unresolved obligations remain open; review and checkpoint work is not approved.`;
+                    const blockingTicket = oldestPendingSignificantRecord(sessionId, Date.now());
+                    const ticketDetail = blockingTicket === undefined
+                        ? 'no incomplete significant record ticket is attributable'
+                        : `oldest incomplete significant record ticket ${String(blockingTicket.ticket)} (${blockingTicket.kind}) age ${String(blockingTicket.ageMs)}ms${blockingTicket.identity === undefined ? '' : ` identity ${blockingTicket.identity}`}`;
+                    const reason = `close preparation timed out after ${closePreparationTimeoutText()} (${prepared.phase})`;
+                    const warning = `workflows close preparation timeout: turn ${String(turn)} still unresolved after ${closePreparationTimeoutShortText()} at phase ${prepared.phase}; processed ${String(prepared.processedChanges)}/${String(prepared.totalChanges)} involved changes; queue wait ${String(prepared.queueWaitMs)}ms; ${ticketDetail}; ${reason}. The turn may finish; unresolved obligations remain open and review and checkpoint work is not approved.`;
                     healthFor(workspace).setCloseWarning({
                         session: sessionId,
                         turn,
@@ -21729,6 +21797,8 @@ export function apply(ctx, config = {}, observers) {
                         processedChanges: prepared.processedChanges,
                         totalChanges: prepared.totalChanges,
                         queueWaitMs: prepared.queueWaitMs,
+                        timeoutMs: CLOSE_PREPARATION_TIMEOUT_MS,
+                        blockingTicket: blockingTicket ?? null,
                         reason,
                     });
                     const { record: warningRecord } = journal.record({

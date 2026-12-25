@@ -430,7 +430,7 @@ describe('turn-close repair observation pipeline', () => {
         const stop = new AbortController()
         await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1, signal: stop.signal })
         expect(
-          steerTexts(host).some((text) => text.includes('workflows state is being prepared')),
+          steerTexts(host).some((text) => text.includes('close preparation is automatic')),
         ).toBe(true)
         await vi.advanceTimersByTimeAsync(120_500)
         await sleep(100)

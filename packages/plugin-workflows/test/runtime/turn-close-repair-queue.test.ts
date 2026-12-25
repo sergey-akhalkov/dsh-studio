@@ -285,7 +285,7 @@ async function emitPreStep(
 function pendingSteer(host: ReturnType<typeof fakeHost>): Record<string, unknown> {
   const message = [...host.steers]
     .reverse()
-    .find((entry) => JSON.stringify(entry).includes('workflows state is being prepared'))
+    .find((entry) => JSON.stringify(entry).includes('close preparation is automatic'))
   if (message === undefined) throw new Error('no pending close steer was delivered')
   return message
 }
