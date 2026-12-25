@@ -483,6 +483,51 @@ describe('turn-close repair queue', () => {
     }
   }, 20_000)
 
+  it('retries a transient failed observation replay until the boundary is confirmed', async () => {
+    const workspace = await tempWorkspace()
+    const definitionId = 'replay-retry-close'
+    const unregister = definitionsRegistry.register({
+      source: 'repair-queue',
+      definitions: [
+        activeDefinition(definitionId, {
+          kind: 'turn.stopping',
+          match: {},
+          mode: 'active',
+          dedupe: 'turn',
+        }),
+      ],
+    })
+    DEFINITION_CLEANUPS.push(unregister)
+    const observer = closeObserver()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never, {}, observer.observers)
+    try {
+      await host.emit('agent/created', { agent: host.agent, source: 'fresh' })
+      await emitPreStep(host, 1, 1, [
+        { role: 'user', content: [{ type: 'text', text: 'implement' }] },
+      ])
+      // Three failed admission attempts fail the original significant
+      // observation; the first replay also fails transiently, the next succeeds.
+      fsFaults.failAdmissionRename = 7
+      await host.emit('agent/turn-stopping', {
+        agent: host.agent,
+        turn: 1,
+        signal: new AbortController().signal,
+      })
+      await waitUntil(
+        () => observer.count('session-1', 1, 'ready') > 0,
+        'close preparation ready after transient replay failure',
+        8_000,
+      )
+      expect(fsFaults.failAdmissionRename).toBe(0)
+      const runs = await listAuthenticatedRuns(workspace, auth())
+      expect(runs.filter((run) => run.definition.id === definitionId)).toHaveLength(1)
+    } finally {
+      fsFaults.failAdmissionRename = 0
+      host.dispose()
+    }
+  }, 20_000)
+
   it('keeps a genuine user message after a pending gate continuation out of the synthetic guard', async () => {
     const workspace = await tempWorkspace()
     const definitionId = 'genuine-after-pending'
