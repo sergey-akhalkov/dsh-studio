@@ -110,6 +110,7 @@ function fakeHost(workspace: string) {
   const steers: Array<Record<string, unknown>> = []
   const fsWatchers: Array<(error?: Error) => void> = []
   const tools = new Map<string, unknown>()
+  tools.set('work_checkpoint', { name: 'work_checkpoint' })
   const add = (name: string, listener: Listener): (() => void) => {
     const list = listeners.get(name) ?? []
     list.push(listener)

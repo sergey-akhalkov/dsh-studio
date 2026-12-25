@@ -87,6 +87,7 @@ function fakeHost(workspace: string) {
   const steers: unknown[] = []
   const removedMessages: unknown[] = []
   const tools = new Map<string, unknown>()
+  tools.set('work_checkpoint', { name: 'work_checkpoint' })
   const add = (name: string, listener: Listener): (() => void) => {
     const list = listeners.get(name) ?? []
     list.push(listener)

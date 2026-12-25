@@ -75,6 +75,7 @@ function fakeHost(
   const steers: Array<Record<string, unknown>> = []
   const removedMessages: unknown[] = []
   const tools = new Map<string, unknown>()
+  tools.set('work_checkpoint', { name: 'work_checkpoint' })
   const reviewActivations: Array<() => void> = []
   const add = (name: string, listener: Listener): (() => void) => {
     const list = listeners.get(name) ?? []

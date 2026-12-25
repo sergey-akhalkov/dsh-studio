@@ -131,6 +131,7 @@ function fakeHost(ws: string, sessionIds: readonly string[]): FakeHost {
   const disposers: Array<() => void> = []
   const provided = new Map<string, unknown>()
   const tools = new Map<string, unknown>()
+  tools.set('work_checkpoint', { name: 'work_checkpoint' })
   const steers: Array<{ session: string; id: string; text: string }> = []
   const add = (name: string, listener: Listener): (() => void) => {
     const list = listeners.get(name) ?? []
