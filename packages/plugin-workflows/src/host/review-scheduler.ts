@@ -227,9 +227,16 @@ export interface ReviewSchedulerHost {
     runId: string,
     request: ReviewRunInput,
     settled: SettledReviewRound,
+    binding?: {
+      readonly digest: string
+      readonly scopeDigest?: string
+      readonly matchedByDigest: boolean
+    },
   ) => boolean
   /** Drop a consumed authorization when its attempt ends without a new verdict. */
   releaseOwnerOverride?: (runId: string) => void
+  /** Whether the repository pre-commit staged-approval guard is still active. */
+  stagedApprovalGuardAvailable?: (workspace: string) => Promise<boolean>
   /** Current scope digest of one legacy task-scoped record, when it has one. */
   legacyTaskScopeDigest?: (request: ReviewRunInput, taskId: string) => Promise<string | undefined>
 }
@@ -1667,6 +1674,10 @@ export class ReviewScheduler {
       policyChanged,
       refusal,
     )
+    if (stored === 'stale-override') {
+      await this.settleStaleOverride(entry)
+      return
+    }
     if (stored !== undefined && (await this.settleStoredVerdict(entry, stored))) return
     // The stored-verdict read may have awaited; disposal or a successor can
     // land while it is pending, so ownership is checked again before start.
@@ -1716,11 +1727,44 @@ export class ReviewScheduler {
       attemptRequest.signal === undefined
         ? entry.cancel.signal
         : AbortSignal.any([attemptRequest.signal, entry.cancel.signal])
-    const attempt = await beginReviewAttempt({
-      ...attemptRequest,
-      signal: attemptSignal,
-      cancelled: () => entry.cancel.signal.aborted || attemptRequest.cancelled?.() === true,
+    let attempt: Awaited<ReturnType<typeof beginReviewAttempt>>
+    // The final publication check and the provider dispatch share the approval
+    // lock: no settlement can land between recognizing unchanged inputs and
+    // handing the attempt to the provider. A stored PASS rejected by the step
+    // contract is evaluated here and then dispatches without re-reading itself.
+    const gate = await this.withApprovalLock(entry.workspace, async () => {
+      if (this.disposed || !this.queue.owns(entry.file.id)) return { kind: 'stopped' as const }
+      const latest = await this.storedVerdictFor(
+        entry,
+        entry.policyRecovery !== undefined,
+        policyChanged,
+        refusal,
+      )
+      if (latest === 'stale-override') return { kind: 'stale' as const }
+      if (latest?.verdict === 'PASS') {
+        if (await this.settleStoredVerdict(entry, latest)) return { kind: 'settled' as const }
+      } else if (latest !== undefined) {
+        return { kind: 'stored' as const, stored: latest }
+      }
+      return {
+        kind: 'attempt' as const,
+        attempt: await beginReviewAttempt({
+          ...attemptRequest,
+          signal: attemptSignal,
+          cancelled: () => entry.cancel.signal.aborted || attemptRequest.cancelled?.() === true,
+        }),
+      }
     })
+    if (gate.kind === 'stopped' || gate.kind === 'settled') return
+    if (gate.kind === 'stale') {
+      await this.settleStaleOverride(entry)
+      return
+    }
+    if (gate.kind === 'stored') {
+      await this.settleStoredVerdict(entry, gate.stored)
+      return
+    }
+    attempt = gate.attempt
     // Disposal can land while the asynchronous preparation reads its inputs.
     if (this.disposed || !this.queue.owns(entry.file.id)) {
       void attempt.result.catch(() => undefined)
@@ -1880,9 +1924,10 @@ export class ReviewScheduler {
     policyAuthorized = false,
     policyChanged = false,
     policyRefusal?: PolicyRefusalAdmission,
-  ): Promise<SettledReviewRound | undefined> {
+  ): Promise<SettledReviewRound | 'stale-override' | undefined> {
     const request = entry.request
     if (request.step.review === undefined) return undefined
+    const ownerGranted = typeof request.run.context.ownerOverrideGrant === 'string'
     const recordId = request.prepared.section?.recordId ?? entry.taskId
     const digest = preparedReviewDigest(request.prepared, request.step)
     const settled = await readSettledReviewRound({
@@ -1956,7 +2001,7 @@ export class ReviewScheduler {
         }
       }
     }
-    if (effective === undefined) return undefined
+    if (effective === undefined) return ownerGranted ? 'stale-override' : undefined
     // An accepted PASS is historical coverage even after a later source write:
     // the evidence contract validates its portable approvals, not a new digest.
     if (effective.verdict === 'PASS') return effective
@@ -1971,7 +2016,7 @@ export class ReviewScheduler {
       effective.digest === bindingDigest
         ? effective
         : undefined
-    if (matched === undefined) return undefined
+    if (matched === undefined) return ownerGranted ? 'stale-override' : undefined
     const disposition = reviewDisposition({ settled: matched })
     if (disposition === 'due') return undefined
     if (isCyberPolicyRecord(matched.record)) {
@@ -1992,11 +2037,40 @@ export class ReviewScheduler {
     // scheduler's admission synchronization and immediately before activation.
     if (
       (disposition === 'needs_repair' || disposition === 'review_error') &&
-      this.host.ownerOverrideApplies?.(request.run.id, request, matched) === true
+      this.host.ownerOverrideApplies?.(request.run.id, request, matched, {
+        digest: bindingDigest,
+        ...(bindingScope === undefined
+          ? request.prepared.scopeDigest === undefined
+            ? {}
+            : { scopeDigest: request.prepared.scopeDigest }
+          : { scopeDigest: bindingScope }),
+        matchedByDigest: effective.digest === bindingDigest,
+      }) === true
     ) {
       return undefined
     }
     return matched
+  }
+
+  private async settleStaleOverride(entry: ScheduledEntry): Promise<void> {
+    const now = Date.now()
+    const reason =
+      'the owner-authorized exceptional round no longer matches the settled verdict and reviewed inputs; no reviewer started; start a separate ordinary round for the changed inputs'
+    const failedRun = setRunStatus(
+      settleStep(entry.run, entry.request.step.id, 'failed', { at: now, reason }),
+      'failed',
+      now,
+      reason,
+    )
+    await this.host.persistRun(entry.workspace, failedRun).catch(() => undefined)
+    this.host.releaseOwnerOverride?.(entry.run.id)
+    this.lastSettled.set(entry.run.id, {
+      state: 'failed',
+      settledAt: new Date(now).toISOString(),
+      findings: 0,
+      classes: [],
+    })
+    await this.queue.complete(entry, 'failed')
   }
 
   /**
@@ -2645,33 +2719,61 @@ export class ReviewScheduler {
       finalOutcome.record?.scope === 'task'
     let journaled = false
     let journalPaths: string[] = []
-    if (exceptional && finalOutcome.record !== undefined) {
-      const record = finalOutcome.record
-      const taskIds =
-        record.section === undefined
-          ? record.taskId === undefined
-            ? []
-            : [record.taskId]
-          : (record.taskIds ?? [])
-      journalPaths = taskIds.map((taskId) => portableApprovalPath(entry.change, taskId))
-      const paths = journalPaths.map((path) => {
-        const prior = priorApprovalBytes(entry.workspace, path)
-        return prior === undefined ? { path } : { path, prior }
+    let publicationRefusal:
+      | { readonly kind: 'guard' }
+      | { readonly kind: 'journal'; readonly message: string }
+      | undefined
+    const endPublication = this.beginPublication(entry.workspace)
+    let result: ReviewRunResult
+    try {
+      result = await this.withApprovalLock(entry.workspace, async () => {
+        if (exceptional && finalOutcome.record !== undefined) {
+          if (
+            this.host.stagedApprovalGuardAvailable !== undefined &&
+            !(await this.host.stagedApprovalGuardAvailable(entry.workspace))
+          ) {
+            publicationRefusal = { kind: 'guard' }
+            return { run: entry.run }
+          }
+          const record = finalOutcome.record
+          const taskIds =
+            record.section === undefined
+              ? record.taskId === undefined
+                ? []
+                : [record.taskId]
+              : (record.taskIds ?? [])
+          journalPaths = taskIds.map((taskId) => portableApprovalPath(entry.change, taskId))
+          const paths = journalPaths.map((path) => {
+            const prior = priorApprovalBytes(entry.workspace, path)
+            return prior === undefined ? { path } : { path, prior }
+          })
+          try {
+            await beginPendingPublication(entry.workspace, {
+              change: entry.change,
+              runId: entry.run.id,
+              ...(priorRecordRelative === undefined ? {} : { recordPath: priorRecordRelative }),
+              ...(finalOutcome.record.time === undefined
+                ? {}
+                : { approvalTime: finalOutcome.record.time }),
+              paths,
+            })
+            journaled = true
+          } catch (error) {
+            publicationRefusal = {
+              kind: 'journal',
+              message: error instanceof Error ? error.message : String(error),
+            }
+            return { run: entry.run }
+          }
+        }
+        return await this.publish(entry, finalOutcome, Date.now())
       })
-      try {
-        await beginPendingPublication(entry.workspace, {
-          change: entry.change,
-          runId: entry.run.id,
-          ...(priorRecordRelative === undefined ? {} : { recordPath: priorRecordRelative }),
-          ...(finalOutcome.record.time === undefined
-            ? {}
-            : { approvalTime: finalOutcome.record.time }),
-          paths,
-        })
-        journaled = true
-      } catch (error) {
+      if (publicationRefusal !== undefined) {
         const now = Date.now()
-        const reason = `the exceptional publication rollback data could not be persisted; no portable approval was written and the prior blocking verdict is preserved: ${error instanceof Error ? error.message : String(error)}`
+        const reason =
+          publicationRefusal.kind === 'guard'
+            ? 'the owner-authorized exceptional review could not publish because the pre-commit staged-approval guard is not selected and verifiable; no portable approval was written and the prior blocking verdict is preserved; run `pnpm hooks:install` in the repository and retry'
+            : `the exceptional publication rollback data could not be persisted; no portable approval was written and the prior blocking verdict is preserved: ${publicationRefusal.message}`
         const failedRun = setRunStatus(
           settleStep(entry.run, entry.request.step.id, 'failed', { at: now, reason }),
           'failed',
@@ -2679,17 +2781,12 @@ export class ReviewScheduler {
           reason,
         )
         await this.host.persistRun(entry.workspace, failedRun).catch(() => undefined)
+        this.host.releaseOwnerOverride?.(entry.run.id)
         this.rememberSettled(entry, 'failed', undefined, new Date(now).toISOString())
         await this.queue.complete(entry, 'failed')
+        endPublication()
         return
       }
-    }
-    const endPublication = this.beginPublication(entry.workspace)
-    let result: ReviewRunResult
-    try {
-      result = await this.withApprovalLock(entry.workspace, () =>
-        this.publish(entry, finalOutcome, Date.now()),
-      )
       // A failed publication wrote no local record, or settled ERROR despite
       // writing an approval: roll back the approvals it wrote so a failed review
       // never satisfies the archive gate.

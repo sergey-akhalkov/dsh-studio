@@ -23221,6 +23221,7 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
       defaultGit,
       AbortSignal.timeout(30_000),
     )
+    const recordRefs: string[] = []
     for (const [index, parsed] of taskSections(tasksPath).entries()) {
       if (parsed.key === '' || parsed.covered.length === 0) continue
       const section = resolveSectionReview(
@@ -23234,6 +23235,7 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
         false,
       )
       const recordId = sectionRecordId(parsed.key)
+      recordRefs.push(`tasks/${recordId}.json`)
       const recordPath = join(
         dir,
         '.dsh',
@@ -23310,15 +23312,158 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
         `auth task-review ${String(index)}. Unit ${String(index)}: suppressed (needs_repair:`,
       )
     }
-    expect(text).toContain(
-      'auth task-review 5. Unit 5: suppressed (review_error: ERROR (invalid-output)',
-    )
+    expect(text).toContain('auth task-review 5. Unit 5: suppressed (review_error: record tasks/')
+    expect(text).toContain('ERROR (invalid-output) at digest')
     expect(text).toContain('0 reviews started: every due review unit is suppressed')
     expect(text).toContain('- needs_repair:')
     expect(text).toContain('- review_error (invalid-output):')
+    for (const recordRef of recordRefs) {
+      expect(text).toContain(`record ${recordRef};`)
+    }
     expect(text).not.toContain('no due review units')
     expect(text).not.toMatch(/\bPASS\b|\bVIOLATION\b/u)
     expect(activations).toHaveLength(0)
+    delete process.env.DSH_WORKFLOWS_HOST_KEY
+  }, 120_000)
+
+  it('refuses an ambiguous task selector and keeps a stale section verdict from absorbing a task', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const ambiguous = await reviewWorkspace()
+    await writeFile(
+      join(ambiguous.dir, 'openspec', 'changes', 'auth', 'tasks.md'),
+      '# Tasks\n\n## 1. Engine\n\n- [x] 1.1 Compatibility check\n- [x] 1.2 1.1 Compatibility check\n',
+      'utf8',
+    )
+    const ambiguousHost = fakeHost(ambiguous.dir, { subagents: reviewerStub().runtime })
+    apply(ambiguousHost.ctx as never, {
+      reviewers: { codex: { provider: 'codex-subagent' } },
+      reviewAutostart: false,
+    })
+    await expect(
+      runStart(ambiguousHost, {
+        action: 'start',
+        definitionId: 'task-review',
+        change: 'auth',
+        task: '1.1 Compatibility check',
+        requestOwnerOverride: true,
+      }),
+    ).rejects.toThrow(/matches more than one task/u)
+
+    const { dir } = await reviewWorkspace()
+    const changeDir = join(dir, 'openspec', 'changes', 'auth')
+    const plan =
+      '# Tasks\n\n## 1. Engine (owns `src/**`)\n\n- [x] 1.1 First task\n- [x] 1.2 Second task\n'
+    await mkdir(join(dir, 'src'), { recursive: true })
+    await writeFile(join(dir, 'src', 'engine.ts'), 'export const value = 1\n', 'utf8')
+    await writeFile(join(changeDir, 'tasks.md'), plan, 'utf8')
+    const { currentSpecDigest } = await import('../src/host/evidence.ts')
+    const { defaultGit } = await import('../src/host/git.ts')
+    const { reviewInputTree, scopedReviewTree } = await import('../src/host/review-snapshot.ts')
+    const { reviewOwnedPaths, sectionRecordId, taskSections, taskIdOf } = await import(
+      '../src/host/tasks.ts'
+    )
+    const { sectionReviewDigest } = await import('../src/host/review.ts')
+    const { resolveSectionReview } = await import('../src/host/index.ts')
+    const specDigest = await currentSpecDigest(dir, 'auth')
+    if (specDigest === undefined) throw new Error('the fixture spec digest is missing')
+    const raw = taskSections(plan).find((entry) => entry.key === '1')
+    if (raw === undefined) throw new Error('the fixture section is missing')
+    const section = resolveSectionReview(
+      plan,
+      {
+        key: '1',
+        taskIds: raw.covered.map((task) => task.id),
+        recordId: sectionRecordId('1'),
+      },
+      'auth',
+      false,
+    )
+    const tree = await reviewInputTree(
+      dir,
+      { dir: changeDir },
+      defaultGit,
+      AbortSignal.timeout(30_000),
+    )
+    const owned = reviewOwnedPaths(plan, { sectionKey: '1' })
+    const scopeTree = await scopedReviewTree(
+      dir,
+      changeDir,
+      owned,
+      defaultGit,
+      AbortSignal.timeout(30_000),
+    )
+    if (scopeTree === undefined) throw new Error('the fixture scope tree is missing')
+    const recordId = sectionRecordId('1')
+    const recordPath = join(
+      dir,
+      '.dsh',
+      'workflows',
+      'records',
+      'task-review',
+      'auth',
+      'tasks',
+      `${recordId}.json`,
+    )
+    await mkdir(join(recordPath, '..'), { recursive: true })
+    await writeFile(
+      recordPath,
+      `${JSON.stringify({
+        definition: 'task-review',
+        rule: 'task-review',
+        change: 'auth',
+        phase: 'task',
+        scope: 'task',
+        taskId: recordId,
+        section: '1',
+        sectionTitle: section.title,
+        taskIds: section.covered.map((task) => task.id),
+        digest: sectionReviewDigest(section, specDigest, tree),
+        scopeDigest: sectionReviewDigest(section, specDigest, scopeTree),
+        verdict: 'FINDINGS',
+        findings: [
+          {
+            severity: 'P0',
+            class: 'state-persistence',
+            title: 'Old section finding',
+            evidence: 'the old tree failed',
+            fix: 'repair it',
+          },
+        ],
+        target: { provider: 'spawn' },
+        reviewer: 'codex',
+        time: '2026-01-01T00:00:00.000Z',
+      })}\n`,
+      'utf8',
+    )
+    await writeFile(join(dir, 'src', 'engine.ts'), 'export const value = 2\n', 'utf8')
+    const staleHost = fakeHost(dir, { subagents: reviewerStub().runtime })
+    apply(staleHost.ctx as never, {
+      reviewers: { codex: { provider: 'codex-subagent' } },
+      reviewAutostart: false,
+    })
+    const started = await runStart(staleHost, {
+      action: 'start',
+      definitionId: 'task-review',
+      change: 'auth',
+      task: 'First task',
+    })
+    expect(JSON.parse(started)).toMatchObject({ ok: true, status: 'accepted' })
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const { listAuthenticatedRuns } = await import('../src/host/runs.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const selectedTask = taskIdOf('First task')
+    await waitFor(
+      async () =>
+        (await listAuthenticatedRuns(dir, auth)).some(
+          (run) => run.definition.id === 'task-review' && run.context.taskId === selectedTask,
+        ),
+      30_000,
+    )
+    const selected = (await listAuthenticatedRuns(dir, auth)).find(
+      (run) => run.definition.id === 'task-review' && run.context.taskId === selectedTask,
+    )
+    expect(selected?.context.section).toBeUndefined()
+    expect(selected?.context.taskIds).toBeUndefined()
     delete process.env.DSH_WORKFLOWS_HOST_KEY
   }, 120_000)
 
@@ -23341,6 +23486,10 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
       join(import.meta.dirname, '..', '..', '..', '.githooks', 'pre-commit'),
       'utf8',
     )
+    // Keep the guard file inside the first reviewed tree: only `.git/config`
+    // changes before the authorized round, so its owner confirmation stays bound.
+    await mkdir(join(dir, '.githooks'), { recursive: true })
+    await writeFile(join(dir, '.githooks', 'pre-commit'), canonicalHook, 'utf8')
     const git = (...args: string[]): void => {
       execFileSync('git', args, { cwd: dir, stdio: 'ignore' })
     }

@@ -84,6 +84,7 @@ import {
 import { evaluateEvent, type ObservedEvent } from './evaluate.js'
 import {
   commandMatches,
+  currentSpecDigest,
   ignoredWrite,
   lastCodeWriteAt,
   readWorkspaceFile,
@@ -13739,17 +13740,19 @@ export function apply(
     releaseOwnerOverride: (runId) => {
       ownerOverrideRuns.delete(runId)
     },
-    ownerOverrideApplies: (runId, request, settled) => {
+    stagedApprovalGuardAvailable: async (workspace) =>
+      await stagedApprovalGuardAvailable(workspace),
+    ownerOverrideApplies: (runId, request, settled, binding) => {
       const grant = ownerOverrideRuns.get(runId)
       if (grant === undefined) return false
       const covered = settled.covered
       const recordScope =
         typeof settled.record.scopeDigest === 'string' ? settled.record.scopeDigest : undefined
-      const currentDigest = preparedReviewDigest(request.prepared, request.step)
+      const currentDigest = binding?.digest ?? preparedReviewDigest(request.prepared, request.step)
+      const currentScope = binding?.scopeDigest ?? request.prepared.scopeDigest
       const bound =
-        recordScope !== undefined
-          ? request.prepared.scopeDigest === recordScope
-          : settled.digest === currentDigest
+        binding?.matchedByDigest === true ||
+        (recordScope !== undefined ? currentScope === recordScope : settled.digest === currentDigest)
       return (
         bound &&
         sameWorkspace(grant.workspace, request.context.workspace) &&
@@ -26747,7 +26750,71 @@ export function apply(
             recordId: sectionRecordId(section.key),
             covered: section.covered.map((entry) => entry.id),
           }).catch(() => undefined)
-          hasSectionRecord = settled !== undefined
+          if (settled !== undefined) {
+            if (settled.verdict === 'PASS') {
+              hasSectionRecord = true
+            } else {
+              const specDigest = await currentSpecDigest(workspace, change).catch(() => undefined)
+              const recordScope =
+                typeof settled.record.scopeDigest === 'string'
+                  ? settled.record.scopeDigest
+                  : undefined
+              if (specDigest !== undefined) {
+                const changeDir = join(workspace, 'openspec', 'changes', change)
+                const sectionReview = resolveSectionReview(
+                  plan,
+                  {
+                    key: section.key,
+                    taskIds: section.covered.map((entry) => entry.id),
+                    recordId: sectionRecordId(section.key),
+                  },
+                  change,
+                  false,
+                )
+                if (recordScope !== undefined) {
+                  const owned = reviewOwnedPaths(plan, { sectionKey: section.key })
+                  const scopeTree = await scopedReviewTree(
+                    workspace,
+                    changeDir,
+                    owned,
+                    defaultGit,
+                    AbortSignal.timeout(30_000),
+                  ).catch(() => undefined)
+                  if (scopeTree !== undefined) {
+                    hasSectionRecord =
+                      preparedReviewDigest(
+                        {
+                          specDigest,
+                          tree: scopeTree,
+                          artifactDigest: specDigest,
+                          section: sectionReview,
+                        },
+                        step,
+                      ) === recordScope
+                  }
+                } else {
+                  const tree = await reviewInputTree(
+                    workspace,
+                    { dir: changeDir },
+                    defaultGit,
+                    AbortSignal.timeout(30_000),
+                  ).catch(() => undefined)
+                  const live = await worktreeDigest(
+                    workspace,
+                    defaultGit,
+                    AbortSignal.timeout(30_000),
+                  ).catch(() => undefined)
+                  hasSectionRecord = reviewUnitDigests({
+                    step,
+                    section: sectionReview,
+                    specDigest,
+                    ...(tree === undefined ? {} : { tree }),
+                    ...(live === undefined ? {} : { live }),
+                  }).includes(settled.digest)
+                }
+              }
+            }
+          }
         }
         if (soleChecked || hasSectionRecord) {
           const identity = {
@@ -26796,12 +26863,18 @@ export function apply(
         )
       }
       const needle = normalizedTaskText(selection.task)
-      const task = tasks.find(
+      const matches = tasks.filter(
         (entry) =>
           entry.id === selection.task ||
           normalizedTaskText(entry.text) === needle ||
           normalizedTaskText(`${entry.number} ${entry.text}`) === needle,
       )
+      if (matches.length > 1) {
+        throw new Error(
+          `task "${selection.task}" matches more than one task in change "${change}"; pass its task id: ${matches.map((entry) => `${entry.number} ${entry.text} (${entry.id})`).join('; ')}`,
+        )
+      }
+      const task = matches[0]
       if (task === undefined) {
         throw new Error(
           `task "${selection.task}" was not found in change "${change}"; allowed checked tasks: ${checked.map((entry) => `${entry.number} ${entry.text}`).join('; ')}`,
@@ -27144,7 +27217,18 @@ export function apply(
           if (settledEntry !== undefined && !live) {
             if (settledEntry.verdict === 'FINDINGS' || settledEntry.verdict === 'ERROR') {
               const digest = settledEntry.digest ?? settledEntry.scopeDigest ?? row.digest ?? ''
-              const detail = `${settledEntry.verdict}${settledEntry.failureClass === undefined ? '' : ` (${settledEntry.failureClass})`} at digest ${digest.slice(0, 12)}…; findings ${String(settledEntry.findings)}`
+              const unitSuffix = row.unitKey?.includes(':')
+                ? row.unitKey.slice(row.unitKey.indexOf(':') + 1)
+                : undefined
+              const recordRef =
+                row.unit === 'tasks'
+                  ? unitSuffix === undefined
+                    ? 'task record'
+                    : `tasks/${unitSuffix}.json`
+                  : row.unit === 'spec'
+                    ? 'spec.json'
+                    : 'integration.json'
+              const detail = `record ${recordRef}; ${settledEntry.verdict}${settledEntry.failureClass === undefined ? '' : ` (${settledEntry.failureClass})`} at digest ${digest.slice(0, 12)}…; findings ${String(settledEntry.findings)}`
               starts.push({
                 definition: row.definition,
                 change: row.change,

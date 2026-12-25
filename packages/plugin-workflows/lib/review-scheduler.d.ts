@@ -85,9 +85,15 @@ export interface ReviewSchedulerHost {
      * Whether this admitted run still carries the host-revalidated one-use owner
      * authorization for the exact settled verdict it would otherwise suppress.
      */
-    ownerOverrideApplies?: (runId: string, request: ReviewRunInput, settled: SettledReviewRound) => boolean;
+    ownerOverrideApplies?: (runId: string, request: ReviewRunInput, settled: SettledReviewRound, binding?: {
+        readonly digest: string;
+        readonly scopeDigest?: string;
+        readonly matchedByDigest: boolean;
+    }) => boolean;
     /** Drop a consumed authorization when its attempt ends without a new verdict. */
     releaseOwnerOverride?: (runId: string) => void;
+    /** Whether the repository pre-commit staged-approval guard is still active. */
+    stagedApprovalGuardAvailable?: (workspace: string) => Promise<boolean>;
     /** Current scope digest of one legacy task-scoped record, when it has one. */
     legacyTaskScopeDigest?: (request: ReviewRunInput, taskId: string) => Promise<string | undefined>;
 }
@@ -290,6 +296,7 @@ export declare class ReviewScheduler {
     private currentPolicyRefusal;
     private policyBindingFor;
     private storedVerdictFor;
+    private settleStaleOverride;
     /**
      * Settle the queued attempt from the stored record without a new reviewer.
      * Returns false when a stored PASS was rejected by the step contract with no
