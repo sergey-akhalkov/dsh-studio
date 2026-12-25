@@ -12,6 +12,12 @@ export declare const name = "@dsh-studio/plugin-working-principles";
 export declare const inject: string[];
 /** Prompt variable carrying the effective assumption policy. */
 export declare const DEFAULT_ON_PENDING_VARIABLE = "goal_default_on_pending";
+/** Prompt variable carrying the effective goal creation policy. */
+export declare const GOAL_CREATION_VARIABLE = "goal_creation_policy";
+/** Prompt variable carrying the pending-question and blocker policy for the mounted stack. */
+export declare const GOAL_PENDING_POLICY_VARIABLE = "goal_pending_policy";
+/** Prompt variable carrying the completion and block-review policy for the mounted stack. */
+export declare const GOAL_COMPLETION_POLICY_VARIABLE = "goal_completion_policy";
 /** Row configuration; only an explicit false disables the always-on contract. */
 interface BundleConfig {
     alwaysOn?: boolean;

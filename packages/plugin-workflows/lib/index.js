@@ -47,7 +47,7 @@ import { bindLaneRootLaunchCall, LaneRootStoreError, laneRootOfChild, laneRootRe
 import { authorizeMerge, commitConflictObligation, conflictObligationStatus, mergeStatePath, mergeStateStatusOf, prepareConflictObligation, reconcileConflictObligation, readMergeState, runManagedBaseUpdate, verifyCleanIntegrationCoverage, verifyIntegrationCoverage, verifyScopedIntegrationCurrent, writeMergeState, } from './merge-authorization.js';
 import { WorkflowMutationQueue, } from './mutation-receipts.js';
 import { writeProgressNote } from './notes.js';
-import { bindingAcceptsProvider, checkpointGateIssue, checkpointRecordDigest, parityLoadIssues, portableTaskReview, readCheckpointRecord, readParityReport, readPortableApproval, resolveVerifySettings, retiredGateIssue, reviewerBinding, shippedFallbackForRefusedOverrides, shippedParityReportPath, taskReviewCompletion, withVerifySettings, } from './parity.js';
+import { bindingAcceptsProvider, checkpointGateIssue, checkpointRecordDigest, checkpointUserDecisionPending, parityLoadIssues, portableTaskReview, readCheckpointRecord, readParityReport, readPortableApproval, resolveVerifySettings, retiredGateIssue, reviewerBinding, shippedFallbackForRefusedOverrides, shippedParityReportPath, taskReviewCompletion, withVerifySettings, } from './parity.js';
 import { listenerAfterPhase, listenerBeforePhase, PhaseTrace } from './phases.js';
 import { readLocalReviewRecords } from './projection.js';
 import { registerActiveRunsContext, renderActiveRunsContext } from './prompt.js';
@@ -235,6 +235,14 @@ function throwIfAbortedSignal(signal) {
 function timeoutWithSignal(timeoutMs, signal) {
     const timeout = AbortSignal.timeout(timeoutMs);
     return signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
+}
+/** Whether this turn's checkpoint still owes its user_decision outcome. */
+function pendingUserDecisionCheckpoint(workspace, session, turn) {
+    if (turn === undefined)
+        return false;
+    const sessionKey = createHash('sha256').update(session).digest('hex').slice(0, 16);
+    const record = readCheckpointRecord(workspace, `.dsh/work-checkpoints/${sessionKey}/${String(turn)}.json`);
+    return record !== undefined && checkpointUserDecisionPending(record);
 }
 /** Normalize one observed plugin event into definition trigger events. */
 export function definitionEventsOf(input, event, workspace) {
@@ -2342,7 +2350,10 @@ export function apply(ctx, config = {}, observers) {
                     return { suppress: true };
                 return controller?.notify === undefined
                     ? undefined
-                    : { notify: controller.notify.bind(controller) };
+                    : {
+                        notify: controller.notify.bind(controller),
+                        ...(status.attemptId === undefined ? {} : { attemptId: status.attemptId }),
+                    };
             }
             catch {
                 return undefined;
@@ -2598,49 +2609,14 @@ export function apply(ctx, config = {}, observers) {
                     return 'goal completion refused: the session workspace is unavailable; the goal stays active.';
                 }
                 const sessionId = String(input.agent.session.id);
-                if (typeof awaitObservations === 'function') {
-                    await awaitObservations(workspace, sessionId);
-                }
                 const definitions = await definitionsFor(workspace);
                 const turn = turns.get(sessionId) ?? recoveredTurns.get(sessionId) ?? 0;
-                let goalEpoch;
-                try {
-                    const continuity = optionalService('goalContinuityStatus');
-                    const rawEpoch = continuity?.epochFor?.(input.agent);
-                    if (isRecord(rawEpoch) &&
-                        typeof rawEpoch.goalId === 'string' &&
-                        typeof rawEpoch.objectiveDigest === 'string' &&
-                        typeof rawEpoch.materialCounter === 'number') {
-                        goalEpoch = `${rawEpoch.goalId}:${String(rawEpoch.materialCounter)}:${rawEpoch.objectiveDigest}`;
-                    }
-                }
-                catch {
-                    // Absence of a goal epoch leaves the session-linked execution guard active.
-                }
-                return goalCompletionRefusal({
-                    workspace,
-                    definitions,
-                    involved: async () => {
-                        const snapshot = await involvedChangesOf(workspace, sessionId, turns.get(sessionId));
-                        return snapshot.complete ? snapshot.changes : undefined;
-                    },
-                    managedCompletion: async () => executionService.completionRefusal({
-                        workspace,
-                        sessionId,
-                        turn,
-                        checkpointId: checkpointIdFor(sessionId, turn),
-                        callId: '',
-                        outcome: 'done',
-                        arguments: {},
-                        legacyAutomation: config.checkpoint
-                            ?.automation === true,
-                        ...(goalEpoch === undefined ? {} : { goalEpoch }),
-                    }),
-                    exec: {
-                        name: 'update_goal',
-                        arguments: { action: 'complete' },
-                    },
-                });
+                return goalCompletionGateRefusal(workspace, sessionId, turn, {
+                    agent: input.agent,
+                    callId: '',
+                    name: 'update_goal',
+                    arguments: { action: 'complete' },
+                }, definitions);
             },
         };
         ctx.provide('workflowsGoalGuard', goalGuardService);
@@ -3185,6 +3161,10 @@ export function apply(ctx, config = {}, observers) {
                 workers: current?.workers ?? 0,
                 minToolCalls: checkpointApplicability.minToolCalls,
                 requireWrite: checkpointApplicability.requireWrite,
+                toolAvailable: workCheckpointAvailable(),
+                ...(pendingUserDecisionCheckpoint(workspace, sessionId, turn)
+                    ? { unresolvedUserDecision: true }
+                    : {}),
             });
             const checkpointCalls = calls.filter((call) => call.name === 'work_checkpoint' && call.ok && call.turn === turn);
             const lastCheckpoint = checkpointCalls.at(-1);
@@ -3864,6 +3844,8 @@ export function apply(ctx, config = {}, observers) {
         }
         return { installed, enabled };
     };
+    /** Whether the work_checkpoint tool is registered in this profile. */
+    const workCheckpointAvailable = () => legacySignalState().installed.has('goal-continuity');
     /** Load the installed registry set plus the approved local overrides. */
     const definitionLoads = new WorkspaceKeyedMap();
     /** The registry revision each cached workspace load was built from. */
@@ -6493,6 +6475,10 @@ export function apply(ctx, config = {}, observers) {
                             workers: current?.workers ?? 0,
                             minToolCalls: checkpointApplicability.minToolCalls,
                             requireWrite: checkpointApplicability.requireWrite,
+                            toolAvailable: workCheckpointAvailable(),
+                            ...(pendingUserDecisionCheckpoint(workspace, input.session, input.turn)
+                                ? { unresolvedUserDecision: true }
+                                : {}),
                         });
                     },
                     isDuplicate: (key) => sessionSeen.has(key),
@@ -6571,6 +6557,10 @@ export function apply(ctx, config = {}, observers) {
                             workers: current?.workers ?? 0,
                             minToolCalls: checkpointApplicability.minToolCalls,
                             requireWrite: checkpointApplicability.requireWrite,
+                            toolAvailable: workCheckpointAvailable(),
+                            ...(pendingUserDecisionCheckpoint(workspace, input.session, input.turn)
+                                ? { unresolvedUserDecision: true }
+                                : {}),
                         });
                     },
                     isDuplicate: (key) => sessionSeen.has(key),
@@ -7451,6 +7441,10 @@ export function apply(ctx, config = {}, observers) {
                                 workers: current?.workers ?? 0,
                                 minToolCalls: checkpointApplicability.minToolCalls,
                                 requireWrite: checkpointApplicability.requireWrite,
+                                toolAvailable: workCheckpointAvailable(),
+                                ...(pendingUserDecisionCheckpoint(workspace, input.session, input.turn)
+                                    ? { unresolvedUserDecision: true }
+                                    : {}),
                             });
                         },
                     });
@@ -12149,6 +12143,10 @@ export function apply(ctx, config = {}, observers) {
                 workers: current?.workers ?? 0,
                 minToolCalls: checkpointApplicability.minToolCalls,
                 requireWrite: checkpointApplicability.requireWrite,
+                toolAvailable: workCheckpointAvailable(),
+                ...(pendingUserDecisionCheckpoint(workspace, String(agent.session.id), turn)
+                    ? { unresolvedUserDecision: true }
+                    : {}),
             });
             if (!applicable) {
                 return await persistRun(workspace, completeNotApplicable(run, journal.time()), auth, generation, sessionGenerationAtStart, run.updatedAt, aborted);
@@ -15788,6 +15786,7 @@ export function apply(ctx, config = {}, observers) {
                             : { lastAskOutcome: previewMetrics.lastAskOutcome }),
                         written: previewMetrics?.written ?? 0,
                         workers: previewMetrics?.workers ?? 0,
+                        toolAvailable: workCheckpointAvailable(),
                     })
                     : undefined;
                 return {
@@ -16007,6 +16006,7 @@ export function apply(ctx, config = {}, observers) {
                                     : { lastAskOutcome: currentMetrics.lastAskOutcome }),
                                 written: currentMetrics?.written ?? 0,
                                 workers: currentMetrics?.workers ?? 0,
+                                toolAvailable: workCheckpointAvailable(),
                             })
                             : undefined;
                         const evaluation = await workerTriggerEvaluationFor(heavyTasks, workspace, definition, observed, {
@@ -19373,7 +19373,8 @@ export function apply(ctx, config = {}, observers) {
                 mainStepOwners.delete(sessionId);
             const ordered = owner === undefined ? eligible : [owner, ...eligible.filter((run) => run.id !== owner.id)];
             const legacy = legacySignalState();
-            const workflowOwnsCheckpoint = !legacy.enabled.has('goal-continuity/work_checkpoint');
+            const workflowOwnsCheckpoint = legacy.installed.has('goal-continuity') &&
+                !legacy.enabled.has('goal-continuity/work_checkpoint');
             const checkpointObservations = (session) => (sessionToolCalls.get(session) ?? []).map((call) => ({
                 toolName: call.name,
                 arguments: call.arguments,
@@ -20957,7 +20958,9 @@ export function apply(ctx, config = {}, observers) {
                             }),
                     }).then((text) => text === undefined ? undefined : { ok: false, text: `rule "task-review": ${text}` })
                     : undefined;
-                const checkpointIssue = definition.id === 'retro' && typeof current.context.checkpoint === 'string'
+                const checkpointIssue = workflowOwnsCheckpoint &&
+                    definition.id === 'retro' &&
+                    typeof current.context.checkpoint === 'string'
                     ? checkpointGateIssue(workspace, current.context.checkpoint, observations, checkpointApplicability.bottleneckAge, await checkpointOptions(payload.turn))
                     : undefined;
                 const closeContext = {

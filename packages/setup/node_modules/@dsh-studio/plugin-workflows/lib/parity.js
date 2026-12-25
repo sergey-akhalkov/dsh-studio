@@ -2832,6 +2832,16 @@ export function checkpointReceiptUnreadable(workspace, checkpointPath) {
         return error.code !== 'ENOENT';
     }
 }
+/** True when the record is a continue plan whose user_decision bottleneck still lacks a decision. */
+export function checkpointUserDecisionPending(record) {
+    if (record.outcome !== 'continue' || record.bottleneck?.action !== 'user_decision')
+        return false;
+    const id = typeof record.bottleneck.id === 'string' ? record.bottleneck.id.trim() : '';
+    if (id === '')
+        return true;
+    const decisions = persistedDecisions(record);
+    return !decisions.some((entry) => namesQuestion(entry, id) || namesAsk(entry, id));
+}
 /** The owned checkpoint remedy/age issue for a close, when a record exists. */
 export function checkpointGateIssue(workspace, checkpointPath, observations, bottleneckAge, options = {}) {
     const record = readCheckpointRecord(workspace, checkpointPath);

@@ -459,6 +459,8 @@ interface PendingReset {
 /** Per-agent in-memory state; the WeakMap lets disposal bound memory. */
 interface AgentState {
   turn: number | null
+  observedTurn: number | null
+  goalAttributedTurn: number | null
   interventions: number
   resets: number
   detectedThisTurn: boolean
@@ -520,6 +522,8 @@ export function apply(ctx: Context, config?: Config): void {
     if (state === undefined) {
       state = {
         turn: null,
+        observedTurn: null,
+        goalAttributedTurn: null,
         interventions: 0,
         resets: 0,
         detectedThisTurn: false,
@@ -578,6 +582,40 @@ export function apply(ctx: Context, config?: Config): void {
     if (resolved.maxResetsPerSession > 0) state.resets = 0
   }
 
+  function isGoalAttributedTurn(agent: Agent, turn: number, state: AgentState): boolean {
+    try {
+      const snapshot = (
+        agent.session as unknown as {
+          snapshotEvents?: () => readonly {
+            type?: string
+            data?: { turn?: unknown; source?: { kind?: unknown } }
+          }[]
+        }
+      ).snapshotEvents
+      if (typeof snapshot !== 'function') return state.goalAttributedTurn === turn
+      const attributed = new Map<number, boolean>()
+      let current: number | undefined
+      for (const event of snapshot.call(agent.session)) {
+        if (event.type === 'turn/start') {
+          const value = event.data?.turn
+          current = typeof value === 'number' ? value : undefined
+          if (current !== undefined) attributed.set(current, false)
+        } else if (event.type === 'user/message') {
+          const ownerTurn =
+            current ??
+            (typeof event.data?.turn === 'number' ? (event.data.turn as number) : undefined)
+          if (ownerTurn !== undefined && event.data?.source?.kind === 'goal')
+            attributed.set(ownerTurn, true)
+        } else if (event.type === 'turn/end') {
+          if (current !== undefined && event.data?.turn === current) current = undefined
+        }
+      }
+      return attributed.get(turn) === true
+    } catch {
+      return state.goalAttributedTurn === turn
+    }
+  }
+
   /** The one deferred action after the step-end publication unwinds. */
   function finishReset(
     agent: Agent,
@@ -598,22 +636,21 @@ export function apply(ctx: Context, config?: Config): void {
     try {
       const controller = ctx.get('goalController') as
         | {
-            status?: (sessionId: string) => { state?: string }
+            status?: (sessionId: string) => { state?: string; attemptId?: string }
             notify?: (sessionId: string, event: Record<string, unknown>) => Promise<void>
           }
         | undefined
       const status = controller?.status?.(agent.id)
       if (
         status !== undefined &&
-        status.state !== undefined &&
-        status.state !== 'absent' &&
-        status.state !== 'COMPLETED' &&
-        status.state !== 'PAUSED' &&
+        status.state === 'RUNNING' &&
+        isGoalAttributedTurn(agent, pending.turn, state) &&
         typeof controller?.notify === 'function'
       ) {
         void controller.notify(agent.id, {
           kind: 'guard-reset',
           detail: `loop-guard reset: repeated ${pending.detection.kind} line`,
+          ...(status.attemptId === undefined ? {} : { attemptId: status.attemptId }),
         })
         return
       }
@@ -695,7 +732,6 @@ export function apply(ctx: Context, config?: Config): void {
   }
 
   ctx.on('session/event', (session: Session, event) => {
-    if (event.type !== 'step/end' && event.type !== 'tool/result') return
     let agent: Agent | undefined
     try {
       agent = ctx.agents.get(session.id)
@@ -706,6 +742,20 @@ export function apply(ctx: Context, config?: Config): void {
     if (agent.session !== session) return
     const state = states.get(agent)
     if (state === undefined) return
+    if (event.type === 'turn/start') {
+      const turn = (event.data as unknown as { turn?: unknown }).turn
+      state.observedTurn = typeof turn === 'number' ? turn : null
+      state.goalAttributedTurn = null
+      return
+    }
+    if (event.type === 'user/message') {
+      const source = (event.data as unknown as { source?: { kind?: unknown } }).source
+      if (source?.kind === 'goal') {
+        state.goalAttributedTurn = state.observedTurn ?? state.turn
+      }
+      return
+    }
+    if (event.type !== 'step/end' && event.type !== 'tool/result') return
     if (event.type === 'tool/result') {
       markProgress(state)
       return

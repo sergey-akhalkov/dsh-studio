@@ -179,6 +179,13 @@ describe('degraded worker protected-action guard', () => {
     expect(denialReason(goal)).toContain('WORKER_DEGRADED')
     expect(denialReason(goal)).toContain('goal completion')
 
+    const goalGuard = host.provided.get('workflowsGoalGuard') as {
+      check(input: { agent: unknown; goal: { id: string } }): Promise<string | undefined>
+    }
+    const guardRefusal = await goalGuard.check({ agent: host.agent, goal: { id: 'goal-1' } })
+    expect(guardRefusal).toContain('WORKER_DEGRADED')
+    expect(guardRefusal).toContain('goal completion')
+
     const archive = await host.emit(
       'tools/pre-execute',
       {

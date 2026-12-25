@@ -268,6 +268,8 @@ describe('retro applicability', () => {
       workers?: number
       minToolCalls?: number
       requireWrite?: boolean
+      unresolvedUserDecision?: boolean
+      toolAvailable?: boolean
     }): Promise<{ runs: number; reason: string | undefined }> => {
       let runs = 0
       const rows = await evaluateDefinitions([retro], event, {
@@ -281,6 +283,10 @@ describe('retro applicability', () => {
             workers: input.workers ?? 0,
             ...(input.minToolCalls === undefined ? {} : { minToolCalls: input.minToolCalls }),
             ...(input.requireWrite === undefined ? {} : { requireWrite: input.requireWrite }),
+            ...(input.unresolvedUserDecision === undefined
+              ? {}
+              : { unresolvedUserDecision: input.unresolvedUserDecision }),
+            ...(input.toolAvailable === undefined ? {} : { toolAvailable: input.toolAvailable }),
           }),
         startRun: () => {
           runs += 1
@@ -307,6 +313,30 @@ describe('retro applicability', () => {
         written: 1,
       }),
     ).toEqual({ runs: 0, reason: 'not-applicable' })
+    // An earlier continue checkpoint whose user_decision is unresolved keeps the close gate.
+    expect(
+      await evaluate({
+        toolCalls: 5,
+        lastTool: 'ask_user_question',
+        lastAskOutcome: 'pending',
+        written: 1,
+        unresolvedUserDecision: true,
+      }),
+    ).toEqual({ runs: 1, reason: 'run-created' })
+    expect(
+      await evaluate({
+        toolCalls: 3,
+        lastTool: 'ask_user_question',
+        lastAskOutcome: 'pending',
+        written: 0,
+        unresolvedUserDecision: true,
+      }),
+    ).toEqual({ runs: 1, reason: 'run-created' })
+    // Without the work_checkpoint tool the owned checkpoint obligation cannot apply.
+    expect(await evaluate({ toolCalls: 5, written: 1, toolAvailable: false })).toEqual({
+      runs: 0,
+      reason: 'not-applicable',
+    })
     expect(
       await evaluate({
         toolCalls: 5,

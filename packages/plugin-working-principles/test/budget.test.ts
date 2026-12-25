@@ -5,7 +5,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { PromptSection } from '@deepseek-ai/dsh-system-prompt'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { describe, expect, it } from 'vitest'
-import { apply, DEFAULT_ON_PENDING_VARIABLE } from '../lib/index.js'
+import {
+  apply,
+  DEFAULT_ON_PENDING_VARIABLE,
+  GOAL_COMPLETION_POLICY_VARIABLE,
+  GOAL_CREATION_VARIABLE,
+  GOAL_PENDING_POLICY_VARIABLE,
+} from '../lib/index.js'
 
 /**
  * The always-on contract is paid on every model step of every session, so its
@@ -43,7 +49,7 @@ function fakeContext(
     },
     get: (name: string) =>
       name === 'goalController' && controller
-        ? {}
+        ? { status: () => ({ state: 'READY' }) }
         : name === 'goalContinuityStatus'
           ? {
               automation: true,
@@ -64,7 +70,11 @@ function registeredSection(
   const { ctx, prompt } = fakeContext(defaultOnPending, assumptionPolicy, controller)
   apply(ctx)
   const section = prompt.sections[0] as PromptSection
-  const provider = prompt.variables.get(DEFAULT_ON_PENDING_VARIABLE)
+  const pending = prompt.variables.get(DEFAULT_ON_PENDING_VARIABLE)
+  const creation = prompt.variables.get(GOAL_CREATION_VARIABLE)
+  const pendingPolicy = prompt.variables.get(GOAL_PENDING_POLICY_VARIABLE)
+  const completionPolicy = prompt.variables.get(GOAL_COMPLETION_POLICY_VARIABLE)
+  const context = { agent: { id: 'session-1' } }
   return renderPrompt({
     sections: [
       {
@@ -74,7 +84,12 @@ function registeredSection(
       },
     ],
     contexts: [],
-    variables: { [DEFAULT_ON_PENDING_VARIABLE]: provider?.(undefined) ?? 'disabled' },
+    variables: {
+      [DEFAULT_ON_PENDING_VARIABLE]: pending?.(context) ?? 'disabled',
+      [GOAL_CREATION_VARIABLE]: creation?.(context) ?? 'legacy',
+      [GOAL_PENDING_POLICY_VARIABLE]: pendingPolicy?.(context) ?? '',
+      [GOAL_COMPLETION_POLICY_VARIABLE]: completionPolicy?.(context) ?? '',
+    },
     tools: [],
   } as never)
 }
@@ -100,13 +115,13 @@ const registered = POLICY_CONFIGS.map((config) => ({
 const sectionBytes = Math.max(...registered.map((entry) => entry.bytes))
 const estimatedTokens = sectionBytes / 4
 
-const BUDGET_TOKENS = 1575
+const BUDGET_TOKENS = 1500
 const MINIMUM_BYTES = 3200
 // The documented ceiling is the registered section, footer included.
-const MAX_SECTION_BYTES = 6300
+const MAX_SECTION_BYTES = 6000
 
 describe('always-on contract budget', () => {
-  it('stays inside the 6,300-byte section budget for each actual policy rendering', () => {
+  it('stays inside the 6,000-byte section budget for each actual policy rendering', () => {
     for (const entry of registered) {
       expect(
         entry.bytes,
@@ -164,37 +179,50 @@ describe('always-on contract budget', () => {
   })
 
   it('states the goal-controller execution policy in the existing section', () => {
-    const section = contract.split('## Recover instead of repeating')[1] ?? ''
-    expect(section).toContain('`job_output(wait: true)`')
-    expect(section).toContain('one checkable user-only obstacle')
-    expect(section).toContain('user-only')
-    expect(section).toContain('not menu')
-    expect(section).toContain('Runtime permission never blocks')
-    expect(section).toContain('evidence for every requirement')
-    expect(section).toContain('max_goal_rounds')
-    expect(section).toContain('Goal Controller sets `waiting-user`')
-    expect(section).toContain('why owner-only')
-    expect(section).toContain('goal_controller_propose_completion')
-    expect(section).toContain('legacy `.dsh/goal-continuity`')
+    const controller = registeredSection(false, undefined, true).replace(/\s+/gu, ' ')
+    const legacy = registeredSection(false, undefined, false).replace(/\s+/gu, ' ')
+    expect(controller).toContain('`job_output(wait: true)`')
+    expect(controller).toContain('one checkable user-only obstacle')
+    expect(controller).toContain('user-only')
+    expect(controller).toContain('not menu')
+    expect(controller).toContain('Runtime permission never blocks')
+    expect(controller).toContain('evidence for every requirement')
+    expect(controller).toContain('max_goal_rounds')
+    expect(controller).toContain('`waiting-user` only for proven owner-only')
+    expect(controller).toContain('why owner-only')
+    expect(controller).toContain('goal_controller_propose_completion')
+    expect(controller).toContain('legacy `.dsh/goal-continuity`')
+    expect(controller).toContain('Late: accept')
+    expect(controller).toContain('use another reversible default')
+    expect(legacy).not.toContain('Goal Controller')
+    expect(legacy).not.toContain('goal_controller_propose_completion')
   })
 
   it('states goal question continuation and forbids a continue question', () => {
-    const section = (contract.split('## Recover instead of repeating')[1] ?? '').replace(
-      /\s+/gu,
-      ' ',
+    const controller = registeredSection(false, undefined, true).replace(/\s+/gu, ' ')
+    expect(controller).toContain('Reversible defaults: `(Recommended)`')
+    expect(controller).toContain('silence is not consent')
+    expect(controller).toContain('payment/top-up, login/MFA, physical access')
+    expect(controller).toContain('owner-held data, or authority beyond a grant')
+    expect(controller).toContain('Not blockers:')
+    expect(controller).toContain('Propose action, why owner-only, alternatives checked')
+    expect(controller).toContain('resolution re-evaluates without resume')
+    expect(controller).toContain('`workspace` under either policy')
+    expect(controller).toContain('`granted` fixture only under `reversible`')
+    expect(controller).toContain(
+      'scope/product/publication/credential/destructive/physical choices',
     )
-    expect(section).toContain('Reversible defaults: `(Recommended)`')
-    expect(section).toContain('silence is not consent')
-    expect(section).toContain('payment/top-up, login/MFA, physical access')
-    expect(section).toContain('owner-held data, or authority beyond a grant')
-    expect(section).toContain('are not blockers')
-    expect(section).toContain('Propose action, why owner-only, alternatives checked')
-    expect(section).toContain('resolution re-evaluates without resume')
-    expect(section).toContain('`workspace` under either policy')
-    expect(section).toContain('`granted` fixture only under `reversible`')
-    expect(section).toContain('scope/product/publication/credential/destructive/physical choices')
-    expect(section).toContain('`timeout: -1`, block')
-    expect(section).toContain('Decisions never end a turn while independent work continues')
+    expect(controller).toContain('`timeout: -1`, block')
+    expect(controller).toContain('Decisions never end a turn while independent work continues')
+    const legacy = registeredSection(true, 'reversible', false).replace(/\s+/gu, ' ')
+    expect(legacy).toContain('silence is not consent')
+    expect(legacy).toContain(
+      'difficulty, uncertainty, checks, context loss, provider/internal limits',
+    )
+    expect(legacy).toContain('payment/top-up, login/MFA, physical access')
+    expect(legacy).toContain('name action, why owner-only, alternatives checked')
+    expect(legacy).not.toContain('Goal Controller')
+    expect(legacy).not.toContain('goal_controller_propose_completion')
   })
 
   it('states the configuration-over-constants rule', () => {
@@ -216,25 +244,47 @@ describe('always-on contract budget', () => {
     expect(scope).toContain('lifecycle/acceptance scenario')
     expect(scope).toContain('Pick tests for agreed result')
     expect(contract).toContain('legacy `.dsh/goal-continuity`')
-    expect(contract).toContain('Completion and blockers are proposals')
     expect(contract).toContain('Verify tools, commands, inputs first')
     expect(contract).toContain('tracked files/output')
     expect(contract).toContain('with authorized route')
     expect(contract).toContain('escalate with cause and remedy')
-    expect(contract).toContain('goal_controller_propose_completion')
+    const controller = registeredSection(false, undefined, true).replace(/\s+/gu, ' ')
+    expect(controller).toContain('Completion and blockers are proposals')
+    expect(controller).toContain('goal_controller_propose_completion')
+    expect(controller).toContain('update_goal blocked')
+    expect(controller).toContain('blocked_reason')
+    const legacy = registeredSection(false, undefined, false).replace(/\s+/gu, ' ')
+    expect(legacy).not.toContain('Completion and blockers are proposals')
+    expect(legacy).not.toContain('goal_controller_propose_completion')
+    expect(legacy).toContain('An independent block review gates a proposed goal block')
+    expect(legacy).toContain("denied block continues with the review's next action")
+    expect(legacy).toContain('Report `complete` only from current evidence')
   })
 
   it('makes a multi-step task a goal and exempts single-turn requests', () => {
-    const normalized = contract.replace(/\s+/gu, ' ')
-    expect(normalized).toContain('Multi-step task: goal before first step')
-    expect(normalized).toContain('`continue` checkpoint adopts one')
-    expect(normalized).toContain('`continue` checkpoint adopts one on eligible root turn')
-    expect(normalized).toContain(
-      'substantial turn adopts only with configured tool-call minimum, two written path groups, open todo',
+    const legacy = registeredSection(false, undefined, false).replace(/\s+/gu, ' ')
+    expect(legacy).toContain('goal before first step')
+    expect(legacy).toContain('`continue` checkpoint adopts one on eligible root turn')
+    expect(legacy).toContain(
+      'substantial turn only with tool-call minimum, two written path groups, open todo',
     )
-    expect(normalized).toContain('two written path groups')
-    expect(normalized).toContain('worker start alone insufficient')
-    expect(normalized).toContain('Stopped/done/one-line/single-turn requests adopt nothing')
+    expect(legacy).toContain('two written path groups')
+    expect(legacy).toContain('worker start alone insufficient')
+    expect(legacy).toContain('Stopped/done/one-line/single-turn adopt nothing')
+    expect(legacy).not.toContain('create the goal yourself')
+    expect(legacy).not.toContain('Goal Controller')
+    expect(legacy).not.toContain('goal_controller_propose_completion')
+
+    const controller = registeredSection(false, undefined, true).replace(/\s+/gu, ' ')
+    expect(controller).toContain('Controller: create goal before first step; pause is a round.')
+    expect(controller).toContain(
+      'No adoption from substantial turn/`continue` checkpoint; omitted stays absent.',
+    )
+    expect(controller).toContain('Single-turn/one-line/informational: none.')
+    expect(controller).not.toContain('`continue` checkpoint adopts one')
+    expect(controller).not.toContain('substantial turn only')
+    expect(controller).toContain('`waiting-user` only for proven owner-only')
+    expect(controller).toContain('goal_controller_propose_completion')
   })
 
   it('names the workflow as the review owner while the tools and records remain', () => {
@@ -350,7 +400,7 @@ describe('always-on contract budget', () => {
   it('exempts a one-line fix from the plan and worker rule', () => {
     expect(contract).toContain('one-line fix needs none')
     expect(contract).toContain('Do not edit in plan mode')
-    expect(contract).toContain('Stopped/done/one-line/single-turn requests adopt nothing')
+    expect(contract).toContain('{{goal_creation_policy}}')
   })
 
   it('forbids heuristic authority and requires harness worktree switching for code changes', () => {

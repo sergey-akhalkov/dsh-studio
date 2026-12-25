@@ -33,21 +33,28 @@ Before enabling the replacement, demonstrate the following in an isolated suppor
 5. The Host can discover and restore unloaded unfinished sessions without an owner message.
 6. Technical DSH round ceilings can be managed without overriding explicit owner limits,
    invalidating the objective, or introducing a terminal extension budget.
-7. Native `/goal` status exposes the execution state and next automatic attempt time for
-   `RETRY_WAIT`, plus the required owner action for `WAITING_USER`, through a supported DSH
-   status extension. A separate controller status service or duplicate command registration does
-   not satisfy this item.
+7. The native `/goal` result exposes the execution state and next automatic attempt time for
+   `RETRY_WAIT`, plus the required owner action for `WAITING_USER`, without duplicate command
+   registration or a separate status command. The shipped extension decorates the existing
+   command result through the public command runtime until DSH provides a native command-status
+   hook; a side `goalController.status()` service alone does not satisfy this item.
 8. The target composition mounts an independent source that confirms owner-only blockers and an
-   independent observer that resolves the specific dependency. Test-only providers and local
-   approval markers are not production authority.
+   independent observer that resolves the specific dependency. Confirmation runs in a fresh
+   read-only subagent context on the mounted `goal-evaluator` preset; observation runs
+   owner-configured OS probe commands without a shell. Test-only providers are not production
+   authority; local fixture markers are only inputs read by the configured probe.
 9. The target composition mounts a bounded independent evaluator for non-mechanical acceptance
    criteria, with concrete refusal and automatic retry on unavailability or malformed output.
-   Mechanical file and Workflows evidence alone does not satisfy non-mechanical criteria.
+   The shipped controller provides `goalControllerVerifier` on the same fresh read-only
+   `goal-evaluator` preset, bounded by `verificationTimeoutMs`; mechanical file and Workflows
+   evidence remains the fast path but cannot satisfy non-mechanical criteria alone.
 
 Record the tested versions, integration points, effective rows, and failure traces. These are
-required capabilities, not assumed DSH APIs. If any is unavailable, keep the previous composition
-enabled, document the minimum required DSH extension and activation prerequisites, and leave the
-activation task open.
+required capabilities, not assumed DSH APIs. The target composition on DSH 0.2.2-rc.2 mounts the
+controller-provided verifier, blocker verifier/resolver services, the read-only
+`preset-goal-evaluator` row, and owner-configured dependency probes; its `/goal` extension and
+installed-setup acceptance are recorded in the change feasibility evidence. Unsupported
+shortcuts still keep the previous composition enabled and leave activation open.
 
 ## Execution states
 
@@ -94,6 +101,21 @@ Workflows, Loop Guard, workers, and checkpoints may report events or interrupt c
 They request controller evaluation for goal continuation. Their non-goal behavior stays unchanged.
 The model cannot grant authority, clear owner controls, or commit a terminal goal transition.
 
+Loop Guard may cancel or interrupt a managed repeating round and preserves settled tool results and
+pending user input, but it MUST NOT start its own follow-up turn; it reports the interruption or
+reset to the controller as failure evidence for diagnosis or a changed approach. Non-goal turns
+keep the existing Loop Guard follow-up behavior.
+
+Workflows keeps its checkpoint, evidence, and review gates. In controller mode no supervisor is
+mounted for goal execution: a last pending timed ask without an outcome checkpoint or trusted
+assumption MUST NOT invoke supervisor withholding or fabricate consent; the turn closes normally
+only when no checkpoint records an unresolved `user_decision`. Such a checkpoint remains binding
+and takes precedence, refusing the close until the answer, authenticated assumption, or amended
+checkpoint is recorded, while the controller evaluates continuation and owner dependencies
+independently and preserves independent work. Explicit owner or checkpoint evidence and Workflows
+close checks remain binding; standalone legacy mode keeps the existing supervisor behavior where
+applicable.
+
 ## Blocker validation
 
 A proposal must identify the required action, why only the owner can perform it, alternatives
@@ -104,11 +126,16 @@ exclusively user-held data, and explicit authority beyond a standing grant. Pres
 cost and permission boundaries. A quota with an automatic reset is a technical wait.
 
 Continue independent work and use reversible in-scope defaults for ordinary technical questions.
-A model assertion, reviewer verdict, or unavailable reviewer cannot independently establish a
-blocker. Rejected proposals return a concrete alternative or diagnostic step. Independent
-confirmation and resolution observation must come from deployed sources. A resolution proof binds
+A proposal's own assertion, an unavailable verifier, or an unbound notification cannot
+independently establish or clear a blocker. Rejected proposals return a concrete alternative or
+diagnostic step. Independent confirmation and resolution observation come from the deployed
+`goalControllerBlockerVerifier` and `goalControllerBlockerResolver` sources. A resolution proof binds
 the current goal, revision, and specific dependency; an unbound notification may only trigger an
 authoritative re-check and cannot clear another goal or blocker.
+
+An interrupted external shell command remains uncertain until an authoritative result or proven
+idempotence resolves it. Reading a source script or other file named in the command is not proof
+that the external effect happened and cannot clear that uncertainty by resource-name match.
 
 Expose the required action through the existing goal surface. Re-evaluate on relevant owner input
 or observable resolution. Resume automatically once the dependency clears, unless explicitly paused.
@@ -117,9 +144,10 @@ or observable resolution. Resume automatically once the dependency clears, unles
 
 Bind acceptance criteria to the owner-approved objective and revision. Use current artifacts,
 test results, and applicable Workflows evidence, including required approvals. For non-mechanical
-outcomes, use a bounded independent assessment against the original request. If no independent
-evaluator is deployed for the target composition, activation remains forbidden and non-mechanical
-criteria stay open rather than falling back to a self-assessment.
+outcomes, send current `assessment`/`check` criteria to the deployed bounded independent
+`goalControllerVerifier` against the original request; mechanical missing evidence is never
+overridden. If the evaluator is unavailable or returns malformed output, schedule retry rather
+than falling back to self-assessment.
 
 Model `done`, checkpoint `done`, and proposed goal completion request verification. Missing or
 failed criteria become concrete follow-up work. An unavailable or malformed verification result

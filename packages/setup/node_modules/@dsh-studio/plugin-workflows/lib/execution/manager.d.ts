@@ -211,6 +211,7 @@ export interface ContinuousExecutionManagerOptions {
     readonly continuationAllowed?: (workspace: string, rootSessionId: string) => Promise<boolean> | boolean;
     readonly goalController?: (sessionId: string) => {
         suppress?: boolean;
+        attemptId?: string;
         notify?: (sessionId: string, event: Record<string, unknown>) => Promise<void>;
     } | undefined;
 }

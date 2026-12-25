@@ -1476,6 +1476,8 @@ function fakeHost(
     readonly amendmentJournalState?: 'ok' | 'missing' | 'unreadable'
     /** Omit the goal-continuity supervisor service from the host. */
     readonly noGoalContinuity?: boolean
+    /** Default true: the work_checkpoint tool is installed; false models checkpoint or row disabled. */
+    readonly workCheckpointTool?: boolean
     /** Default true: probe again while a prepared decision is still pending. */
     readonly loopPrepared?: boolean
   } = {},
@@ -1601,7 +1603,8 @@ function fakeHost(
   }> = []
   const tools: Record<string, unknown> = {
     get: (name: string) =>
-      ['delegate', 'task_progress', 'delegation_status', 'work_checkpoint'].includes(name)
+      ['delegate', 'task_progress', 'delegation_status', 'work_checkpoint'].includes(name) &&
+      (name !== 'work_checkpoint' || options.workCheckpointTool !== false)
         ? { name }
         : undefined,
     register: (definition: unknown) => {
@@ -2391,6 +2394,168 @@ describe('retro applicability through the journal path', () => {
     })
     const terminal = await runs.readAuthenticatedRun(workspace, runId, auth)
     expect(terminal?.reason).toBe('not-applicable')
+  })
+
+  it('keeps refusing the close when a pending ask follows an unresolved user_decision checkpoint', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    await host.emit(
+      'agent/pre-step',
+      {
+        agent: host.agent,
+        turn: 1,
+        step: 1,
+        messages: [],
+        signal: new AbortController().signal,
+        modelSelection: { provider: 'p', model: 'm' },
+      },
+      async () => ({ kind: 'continue' }),
+    )
+    for (const name of ['read', 'read', 'read', 'read', 'write']) {
+      await host.emit(
+        'tools/result',
+        {
+          agent: host.agent,
+          callId: `call-${name}`,
+          name,
+          arguments: name === 'write' ? { file_path: 'src/app.ts' } : {},
+        },
+        { isError: false, content: [{ type: 'text', text: 'ok' }] },
+      )
+    }
+    await host.emit(
+      'tools/result',
+      {
+        agent: host.agent,
+        callId: 'checkpoint-call',
+        name: 'work_checkpoint',
+        arguments: {},
+      },
+      { isError: false, content: [{ type: 'text', text: 'checkpoint recorded' }] },
+    )
+    const sessionKey = createHash('sha256').update('session-1').digest('hex').slice(0, 16)
+    const checkpoint = join(workspace, '.dsh', 'work-checkpoints', sessionKey, '1.json')
+    await mkdir(dirname(checkpoint), { recursive: true })
+    await writeFile(
+      checkpoint,
+      `${JSON.stringify({
+        version: 2,
+        checkpoint: 'checkpoint-1-aaaaaaaa',
+        callId: 'checkpoint-call',
+        revision: 1,
+        turn: 1,
+        outcome: 'continue',
+        lanes: [],
+        decisions: [],
+        bottleneck: {
+          id: 'guard',
+          owner: 'lead',
+          action: 'user_decision',
+          blockingLanes: [],
+        },
+        next: 'wait for the answer',
+      })}\n`,
+      'utf8',
+    )
+    const runs = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const retroRun = async (): Promise<{ id: string; status: string } | undefined> =>
+      (await runs.listAuthenticatedRuns(workspace, auth)).find(
+        (entry) => entry.definition.id === 'retro',
+      ) as { id: string; status: string } | undefined
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+    await waitFor(() => steered(host).includes('needs the authenticated answer or assumption'))
+    expect((await retroRun())?.status).toBe('running')
+    const firstSteers = host.steers.length
+    await host.emit(
+      'tools/result',
+      { agent: host.agent, callId: 'ask-pending', name: 'ask_user_question', arguments: {} },
+      {
+        isError: false,
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({ pending: true, callId: 'ask-pending' }),
+          },
+        ],
+      },
+    )
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+    await waitFor(() => host.steers.length > firstSteers)
+    expect((await retroRun())?.status).toBe('running')
+    expect(steered(host)).toContain('needs the authenticated answer or assumption')
+  })
+
+  it('disables the owned checkpoint gate when the checkpoint tool is unavailable', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    for (const disabled of ['checkpoint', 'row'] as const) {
+      const workspace = await tempWorkspace()
+      const host = fakeHost(workspace, {
+        workCheckpointTool: false,
+        ...(disabled === 'row' ? { noGoalContinuity: true } : { automation: false }),
+      })
+      ;(host.ctx as unknown as { provide: (name: string, value: unknown) => void }).provide(
+        'goalController',
+        { status: () => ({ state: 'absent', phase: 'absent' }) },
+      )
+      apply(host.ctx as never)
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      const journalFile = join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl')
+      const retroRows = async (): Promise<Array<Record<string, unknown>>> =>
+        (await readFile(journalFile, 'utf8').catch(() => ''))
+          .trim()
+          .split('\n')
+          .filter((line) => line !== '')
+          .flatMap((line) => {
+            try {
+              const entry = JSON.parse(line) as { triggers?: Array<Record<string, unknown>> }
+              return entry.triggers ?? []
+            } catch {
+              return []
+            }
+          })
+          .filter((row) => row.id === 'definition:retro')
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 1,
+          step: 1,
+          messages: [],
+          signal: new AbortController().signal,
+          modelSelection: { provider: 'p', model: 'm' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      for (const name of ['read', 'read', 'read', 'read', 'write']) {
+        await host.emit(
+          'tools/result',
+          {
+            agent: host.agent,
+            callId: `call-${disabled}-${name}`,
+            name,
+            arguments: name === 'write' ? { file_path: 'src/app.ts' } : {},
+          },
+          { isError: false, content: [{ type: 'text', text: 'ok' }] },
+        )
+      }
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+      await waitFor(async () => (await retroRows()).some((row) => row.reason === 'not-applicable'))
+      expect((await retroRows()).some((row) => row.reason === 'run-created')).toBe(false)
+      const runs = await import('../src/host/runs.ts')
+      const { HostAuth } = await import('../src/host/host-auth.ts')
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      expect(
+        (await runs.listAuthenticatedRuns(workspace, auth)).filter(
+          (entry) => entry.definition.id === 'retro',
+        ),
+      ).toHaveLength(0)
+      expect(steered(host)).not.toContain('work_checkpoint')
+    }
   })
 })
 

@@ -130,11 +130,14 @@ settings, a personal model list — stay in the profile's own patch and are neve
 
 ### Shipped autonomy defaults
 
-The setup ships one `dsh-studio-goal-continuity` row. Its effective defaults are `resumeAfterRestart:
+The setup ships one `dsh-studio-goal-continuity` row in checkpoint-only mode
+(`supervise: false`) beside the enabled `dsh-studio-goal-controller` row and its
+`preset-goal-evaluator` preset; the stock `goal-round-driver` row is disabled.
+The legacy row's effective defaults are `resumeAfterRestart:
 unattended`, `resumeAfterUserStop: never`, `autoGoal: substantial`, `autoGoalMinToolCalls: 20`,
 `watchdogSeconds: 30`, `watchdogGraceSeconds: 60`, `defaultOnPending: true`,
-`assumptionPolicy: reversible`, `recovery.enabled: true`, `recovery.maxContinuityStops: 0`
-(the immediate `continuity-stopped` block), `maxSessionResumes: 20`, `roundExtension: 1000`,
+`assumptionPolicy: reversible`, `recovery.enabled: true`, `recovery.maxContinuityStops: 3`,
+`maxSessionResumes: 20`, `roundExtension: 1000`,
 `maxRoundExtensions: 2`, `hardMaxGoalRounds: 5000`,
 `blockReview.enabled: true`, `blockReview.reviewQuestions: true`, `checkpoint.enabled: true`,
 `checkpoint.minToolCalls: 4`, `checkpoint.requireWrite: true`, `checkpoint.maxBlocks: 3`, and

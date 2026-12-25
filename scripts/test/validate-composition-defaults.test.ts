@@ -72,6 +72,25 @@ describe('goal execution composition validation modes', () => {
     '    leaseMs: 120000',
     '    reconcileIntervalMs: 30000',
     '    roundCeilingIncrement: 1000',
+    '    verificationTimeoutMs: 60000',
+    '    mountProviders: true',
+    '    evaluator:',
+    '      provider: spawn',
+    '      preset: goal-evaluator',
+    '    ownerDependencyProbes: []',
+  ].join('\n')
+  const evaluatorRow = [
+    '- id: preset-goal-evaluator',
+    '  name: "@deepseek-ai/dsh-agent-preset"',
+    '  config:',
+    '    id: goal-evaluator',
+    '    plugins:',
+    '      - id: tool-fs',
+    '        name: "@deepseek-ai/dsh-tool-fs"',
+    '        config:',
+    '          read: true',
+    '          write: false',
+    '          edit: false',
   ].join('\n')
   const workflowsRow = [
     '- id: dsh-studio-workflows',
@@ -84,24 +103,29 @@ describe('goal execution composition validation modes', () => {
     '    reviewAutostart: false',
   ].join('\n')
   const baselineDump = [
-    row,
+    row.replace('supervise: false', 'supervise: true'),
     controllerRow.replace('  config:', '  disabled: true\n  config:'),
     '- id: goal-round-driver',
     workflowsRow,
   ].join('\n')
   const targetDump = [
-    row.replace('supervise: true', 'supervise: false'),
+    row,
     controllerRow,
     '- id: goal-round-driver\n  disabled: true',
+    evaluatorRow,
     workflowsRow,
   ].join('\n')
 
-  it('keeps the previous stack as the shipped baseline while the target switch is pending', () => {
-    expect(EXPECTED_GOAL_COMPOSITION).toBe('baseline')
+  it('ships the target Goal Controller composition by default', () => {
+    expect(EXPECTED_GOAL_COMPOSITION).toBe('target')
+    expect(() => assertGoalComposition(targetDump, 'target', 'fixture')).not.toThrow()
     expect(() => assertGoalComposition(baselineDump, 'baseline', 'fixture')).not.toThrow()
     expect(() => assertBaselineGoalComposition(baselineDump, 'fixture')).not.toThrow()
-    expect(() => assertTargetGoalComposition(baselineDump, 'fixture')).toThrow(
+    expect(() => assertGoalComposition(baselineDump, 'target', 'fixture')).toThrow(
       /goal-controller row is disabled/u,
+    )
+    expect(() => assertGoalComposition(targetDump, 'baseline', 'fixture')).toThrow(
+      /goal-controller row is enabled|goal-continuity row lacks "supervise: true"/u,
     )
   })
 
@@ -129,6 +153,10 @@ describe('goal execution composition validation modes', () => {
     const legacySupervisor = targetDump.replace('supervise: false', 'supervise: true')
     expect(() => assertTargetGoalComposition(legacySupervisor, 'fixture')).toThrow(
       /must set supervise: false/u,
+    )
+    const noEvaluator = targetDump.replace(evaluatorRow, '')
+    expect(() => assertTargetGoalComposition(noEvaluator, 'fixture')).toThrow(
+      /goal-evaluator preset row is missing/u,
     )
   })
 })

@@ -33,7 +33,9 @@ indefinitely.
 - Persist execution intent, attempt identity, retry decisions, and owner controls. Reconcile
   interrupted attempts against authoritative evidence before repeating work.
 - Route automatic goal continuation through the controller. Workflows, Loop Guard, workers,
-  and checkpoints retain their execution, interruption, and evidence responsibilities.
+  and checkpoints retain their execution, interruption, and evidence responsibilities; in
+  controller mode Loop Guard and Workflows do not start a competing goal follow-up or invoke
+  supervisor withholding.
 - Preserve existing goals and confirmed owner decisions during migration. Support rollback
   through a version downgrade without deleting goal history or user data.
 
@@ -55,6 +57,15 @@ indefinitely.
 - `session-guidance` directs agents to continue authorized work, substantiate owner-only
   dependencies, and supply completion evidence. Remove guidance tied to retired thresholds
   and supervisory decisions.
+- `loop-guard` keeps repetition detection, interruption, and preservation of settled tool results
+  and pending user input. A goal-controller-managed round reports the interruption or reset to
+  the Goal Controller as failure evidence instead of starting its own follow-up; non-goal
+  behavior is unchanged.
+- `workflows` keeps its checkpoint, evidence, and review gates. In controller mode it does not
+  rely on the retired supervisor to withhold a last pending timed ask or fabricate consent; the
+  turn closes normally while the Goal Controller evaluates continuation, dependencies, and
+  independent work. Standalone legacy mode retains the existing supervisor behavior where
+  applicable.
 
 ## Impact
 
@@ -64,6 +75,8 @@ indefinitely.
   setup must exclude both previous execution owners whenever the controller is enabled.
 - Adapt goal-tool handling and cross-plugin wake paths where required by the proven DSH
   integration. Preserve existing non-goal execution behavior.
+- Align Loop Guard and Workflows with the controller's exclusive goal continuation in controller
+  mode without changing their non-goal or standalone legacy behavior.
 - Validate the replacement through fault injection and an isolated real-DSH acceptance run.
   A reachable goal with available infrastructure and sufficient authority must finish with
   zero manual continuation or round-extension messages.
