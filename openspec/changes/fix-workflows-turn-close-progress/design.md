@@ -16,6 +16,7 @@ The released `fix-workflows-prepared-guards` change remains unarchived. Its delt
 
 - Return a current decision or immediate pending diagnostic within the documented handler budget of p95 ≤ 5 ms and maximum ≤ 15 ms.
 - Bound background close preparation to 30 seconds, preserve meaningful event order and keep ordinary tool results moving across sessions.
+- Make pending close readiness non-actionable for the model and prevent read-only or all-suppressed no-op steps from renewing the logical close.
 - Prevent synthetic retries from duplicating active triggers, review work or checkpoint obligations.
 - Allow a turn to finish with a visible preparation timeout warning while preserving outstanding obligations and protected-operation authority.
 - Bound every session journal record to 4,096 UTF-8 bytes and expose diagnostic aggregation and loss accurately.
@@ -25,6 +26,7 @@ The released `fix-workflows-prepared-guards` change remains unarchived. Its delt
 
 - Change review eligibility, verdicts, checkpoint evidence, verification rules, review autostart defaults or protected-operation authorization.
 - Rework Change Lead, patch or lane guards, replace the background runtime, or change DSH APIs.
+- Add a model-facing `close` action or redefine `workflows start` as closing; closing remains the end of the model's reply.
 - Increase timeouts, alter lock reclamation policy, introduce dependencies or configuration, or migrate persisted runs.
 - Backport the change to 7.10.0.
 
@@ -66,11 +68,15 @@ Keep both `agent/turn-stopping` listeners limited to bounded in-memory registrat
 
 At an actual close, validate the current projection and processed boundary. Deliver a ready allow, waiting close or refusal immediately. Otherwise request the single background preparation and return the pending readiness diagnostic immediately until that preparation settles, is cancelled or reaches its deadline; each unresolved close while it remains pending returns that diagnostic so the turn stays open, and unchanged synthetic retries join the same attempt without restarting heavy preparation. No pending diagnostic is delivered after the deadline or another terminal outcome. Pending readiness is not a refusal and does not consume any refusal budget. Preserve the existing subagent exemption and Stop precedence.
 
+The pending diagnostic is a passive notification, not a task. It MUST state that close preparation is automatic and must NOT say `retry close`, name `workflows start` as a remedy for closing, or imply that a tool call is required. It may tell the model to continue already-permitted repair work or to finish the response without another report. When findings await repair, their existing settlement guidance supplies the concrete repair action. Without a non-model turn-hold API, one short synthetic step is the only way Workflows keeps the turn open; the progress guard in D5 and D8 bounds that cost so it cannot become an endless tool loop.
+
 Shortening the synchronous wait would still violate the handler budget. Moving expensive work into an unawaited function with a heavy synchronous prefix would have the same effect.
 
 ### D4. Limit fail-open to unresolved turn-close preparation
 
 At the 30-second deadline, terminate unresolved preparation and retain its outcome independently of the abandoned operation. Capture the phase, elapsed duration, processed and total changes, queue wait and termination reason. Publish a bounded warning to the session journal and health surface.
+
+The deadline MUST have one source of truth: the code constant, warning text, health details and API values render the same 30 seconds, never a `30s` label beside a `120 seconds` reason. Capture the oldest incomplete significant record ticket that holds a pending `record-wait`, including its event kind and age (and a bounded redacted identity when available), or record explicitly that no incomplete ticket is attributable. Expose the same bounded facts through the timeout health warning and API. The warning remains diagnostic: it does not tell the model to call tools or retry closing.
 
 For a live root turn, deliver the warning once as a terminal diagnostic steer. The next unchanged synthetic close consumes the terminal outcome without another pending readiness diagnostic or another preparation. The warning explains that the turn may finish, outstanding reviews remain due and unresolved turn-bound work will remain visible. A timer must never start a new turn after Stop or after the turn has ended.
 
@@ -108,7 +114,7 @@ An unconditional close on a cold projection would bypass obligations. Repeated p
 
 Associate each pending or timeout steer with its `workflows-gate` message source, message ID and stored preparation identity. Recognize its continuation in `agent/pre-step` only for the matching workspace, session, turn and generation. Consume that association once. Replace the text-only and absent-text shortcuts and remove unused retry epoch bookkeeping.
 
-A synthetic step preserves the external revision and the logical close's active-trigger identities. Record `dedupe` for repeated active `turn.stopping` evaluations without invoking their run starters. Preserve the `retro` obligation identity through cancellation within that logical close. Genuine work can invalidate checkpoint freshness and cause a new evaluation.
+A synthetic step preserves the external revision and the logical close's active-trigger identities. Record `dedupe` for repeated active `turn.stopping` evaluations without invoking their run starters. Preserve the `retro` obligation identity through cancellation within that logical close. Only activity that changes close inputs counts as genuine for renewal: user input, a workspace mutation or an actual run creation/transition. Read-only tool calls, status reads and an all-suppressed `workflows start all:true` batch (`0 started`, only stored dispositions reported) MUST NOT advance external activity, invalidate the current preparation or open a new 30-second logical close. A real mutation in that work can invalidate checkpoint freshness and starts fresh preparation; repeated no-op calls cannot keep a stuck close alive.
 
 Keep `forgetSettledTriggerKey()` in `triggers.ts` effective for cancelled and failed runs, including explicit review retries. The synthetic close guard is scoped separately from general trigger-key retention. Keep failed `task-review` runs eligible for completion coverage in `evaluateTurnCloseRules()`.
 
@@ -149,6 +155,20 @@ Measure queue wait and actual lock hold separately for every acquisition, includ
 
 The operation responsible for the reported multi-minute hold remains unconfirmed. Separate measurements and injected delays must identify whether contention or work inside admission accounts for the time.
 
+### D8. Make pending close non-actionable and bounded against no-progress loops
+
+The observed incident combined a stalled `record-wait` preparation with a model-visible command that had no matching tool action. The model answered `retry close` with `workflows start all:true`, received only suppressed `needs_repair`/`review_error` dispositions and repeated the call. The review verdicts and unchanged-input suppression were correct; the close interface was not.
+
+Keep the existing DSH constraint from D3: a `turn-stopping` listener cannot wait and cannot park a turn without a steer. Therefore pending readiness remains a short synthetic diagnostic, but its contract changes:
+
+1. The text is passive and non-actionable. It never instructs a close retry, never names `workflows start` as a closing remedy, and never implies a tool call is required. It states that preparation is automatic, that findings/diagnostics retain their own repair or operator guidance, and that permitted work may continue.
+2. The pending diagnostic is not a new user task. It does not reset the deadline, start another preparation, or create a new review obligation. The existing `workflows-gate` identity and Stop/disposal revocation still apply.
+3. A no-progress step (read-only/status tool calls, or an all-suppressed `workflows start` with no created run) preserves the external revision and the original close deadline. Only real user input, a workspace mutation or an actual run transition supersedes the preparation. A genuine edit while findings await repair therefore proceeds normally and starts fresh close preparation for the changed inputs.
+4. An all-suppressed batch result directs repair for current `FINDINGS` and operator/owner recovery for terminal `ERROR` under `require-repair-before-rereview`; it does not tell the model to retry closing. The close gate never grants `PASS`, a `VIOLATION` release or protected-operation authority through the pending path.
+5. Timeout diagnostics identify the oldest incomplete significant record ticket when the preparation is in `record-wait`, using one 30-second source of truth. This makes the next reproduction diagnosable instead of showing only `0/1`.
+
+The cost of one extra model step on a cold pending close remains. It is acceptable only while bounded by the single 30-second preparation and unable to renew itself through no-op calls. If DSH later exposes a host-only turn hold, delivering pending readiness without a model step is the simpler follow-up; this change does not require a DSH API change.
+
 ### Design return after the second task review
 
 The second independent task review reproduced nine P0 findings in the Host close and admission paths. The contract in D1–D7 is sound; the implementation mixed four concerns that must stay separate, so the repair returns to the design invariants rather than adding local patches:
@@ -168,6 +188,15 @@ The follow-up rework after independent review adds these binding invariants:
 - **Recovery and historical failures.** Startup recovery publishes every authoritative transition, including interruption when no reconciled record was prepared, under both admission and the run lock after re-reading the authenticated run; a terminal or cancelled run is never overwritten. Completion reconciliation requires a positive fresh coverage proof and never finalizes from a negative preparation. A persisted historical close-preparation timeout failure is terminal for resume and is not reopened by explicit or recovered resume.
 - **Plan ownership and order.** Task 5.6 owns every source and test whose content defines its result, including `AGENTS.md`, the working-principles contract/skill and budget regression; generated copies are owned by the final integration group. The integration checks remain the last serial group in the task plan.
 
+### Design return after the close-retry investigation
+
+The follow-up session investigation confirmed that review `FINDINGS`/`ERROR` suppression and repair handoff were working, while close preparation stayed in `record-wait` (`0/1` processed) and pending steers repeatedly re-entered the model. The binding additions are:
+
+- **Passive pending text.** Pending readiness is a notification about automatic host work, not a command to close or start reviews. It must not name `workflows start` as a close remedy. Repair guidance comes from the settled review disposition.
+- **No-progress does not renew close.** Read-only/status steps and an all-suppressed `workflows start` batch do not advance external activity or create a fresh deadline. Real edits, commits, user input and actual run transitions still do.
+- **Diagnosable deadline.** Use one 30-second value and name the oldest incomplete significant record ticket (kind and age) in the timeout warning and health/API details.
+- **Cross-change guidance.** The all-suppressed batch response and every repair presentation follow `require-repair-before-rereview`; `FINDINGS` directs repair and terminal `ERROR` directs the applicable operator/owner recovery. Neither grants approval or asks for repeated close/start calls.
+
 ## Risk posture
 
 Deployment is a local single-user desktop Host with concurrent sessions and workspace operations. This change introduces no external services or credentials. Existing reviewer providers remain the external trust boundary. Activation requires current authorization, ownership and cancellation checks under the existing provider contract, including after admission is released.
@@ -180,7 +209,7 @@ Any reproduced in-envelope freeze, hang, unauthorized side effect, durable data 
 
 ## Risks / Trade-offs
 
-- Immediate pending delivery can cause an additional model step on cold state. Early preparation, shared delivery accounting and a retained terminal outcome bound this cost.
+- Immediate pending delivery can cause an additional model step on cold state. Early preparation, passive wording, no-progress non-renewal, shared delivery accounting and a retained terminal outcome bound this cost.
 - Cancellation can race with a late worker result. Attempt ownership checks and commit-time freshness checks prevent stale publication and replacement cleanup.
 - Shorter lock holds introduce more opportunities for inputs to move. Re-prepare outside the lock and refuse unproven starts when the deadline expires.
 - Diagnostic compaction can lose individual reasons in extreme records. Preserve actionable links first, report exact omitted multiplicity and expose incomplete attribution.
@@ -203,6 +232,7 @@ Use an isolated Host with live Workflows disabled. Reproduce the incident on the
 - Time out a substantial code-writing turn with outstanding `retro`, `verify` and review work. End the turn, then close a turn with no tools or writes. Verify the two original turn-bound outcomes remain visibly unfulfilled, the review remains due, and later genuine work creates fresh obligations without changing the historical outcomes.
 - Hold admission through the first close deadline and actual turn end after four tool calls including a code write, with no checkpoint or verification. Confirm neither run exists at expiry, one warning is delivered and close finishes while admission remains held. Release admission without submitting another event and verify one authenticated historical failure per applicable obligation with its original identity, context, evidence and timeout reason. Process the next queue event and retry persistence. Verify no duplicate, reactivation, run-starter invocation, `PASS`, `VIOLATION`, cancellation, `completed` or `not-applicable` outcome for the expired work. Confirm later genuine work creates fresh obligations.
 - Submit cold pending readiness diagnostics at the default cap of 3, then discover a current shared-budget obligation with `maxBlocks` of 1. Verify pending diagnostics spend none of that refusal budget and freeze no timeout obligations; verify no second actual refusal once the budget is spent, no expansion by a later larger limit, independent obligation budgets and a fresh budget on the next turn.
+- Replay the incident with a scripted model that calls `workflows start all:true` on every pending readiness diagnostic: verify the diagnostic names no close/start action, the all-suppressed result does not renew the 30-second deadline or create a run, and the turn reaches one terminal outcome without a repeated tool loop. Replay a second scripted model that responds with a source repair: verify the edit proceeds and starts fresh preparation. Verify the timeout warning names the oldest incomplete significant record ticket (kind, age) or states none, renders the actual 30-second value consistently, and never pairs `30s` with `120 seconds`.
 - Exercise explicit and automatic review starts with delayed readiness, changing selection, history and conflict heads, competing coverage and cancelled starts. Verify an unrelated eligible operation can acquire admission during preparation. Record each acquisition's wait and hold separately.
 - Exercise 42 and 76 trigger evaluations, distinct run IDs, errors, repeated rows, multibyte metadata and real append failures. Verify serialized record size, deterministic omission counts, correct API and overview counters, retained links and writability recovery.
 

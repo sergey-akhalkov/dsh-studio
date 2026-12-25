@@ -92,6 +92,7 @@ Gate decisions SHALL be prepared in memory with explicit evaluatedThrough, defin
 
 - **WHEN** the close projection is behind the latest significant observation and its preparation deadline has not expired
 - **THEN** the handler returns an immediate pending readiness diagnostic without spending refusal budget and the runtime catches up in the background
+- **AND** the diagnostic is passive: it does not tell the model to retry closing, call a tool or start reviews
 
 #### Scenario: Preparation timeout cannot authorize a protected command
 
@@ -241,7 +242,7 @@ Workflows SHALL maintain at most one current close preparation per workspace, se
 
 ### Requirement: Limited turn-close preparation timeout
 
-Workflows SHALL limit close preparation to 30 seconds including queue and admission waits. Expiry SHALL retain a terminal warning and lift only the preparation hold. Independent gates and budgets still apply. Reviews stay due across turns. Workflows SHALL capture applicability in memory at expiry and retain one visible failure per unmet `retro` or `verify` obligation at turn end even if no run exists. Pending readiness diagnostics are not refusals: each unresolved close while the preparation remains pending returns the diagnostic, none is delivered after its terminal outcome or deadline, and pending delivery spends none of the shared refusal budget. Only actual shared-budget refusal submissions consume it, and the effective turn cap can only decrease.
+Workflows SHALL limit close preparation to 30 seconds including queue and admission waits. Expiry SHALL retain a terminal warning and lift only the preparation hold. It SHALL capture turn-bound applicability and retain one visible unfulfilled failure per unmet `retro` or `verify` obligation at turn end, even without a run. Pending diagnostics are not refusals and spend none of the shared refusal budget; the effective turn cap can only decrease.
 
 #### Scenario: Unresolved preparation reaches its deadline
 
@@ -382,7 +383,7 @@ Workflows SHALL identify its synthetic pending-close and timeout continuations b
 
 #### Scenario: Genuine work follows a pending steer
 
-- **WHEN** a real user message, tool result or workspace mutation changes close inputs, even if its text resembles the pending diagnostic
+- **WHEN** a real user message, workspace mutation or actual run transition changes close inputs, even if its text resembles the pending diagnostic
 - **THEN** Workflows invalidates obsolete facts and evaluates the changed obligations
 - **AND** new work can make a previously fresh checkpoint stale again
 
@@ -441,3 +442,47 @@ Explicit and automatic review starts SHALL prepare authenticated history, readin
 - **WHEN** an operation waits for admission, releases it for preparation and acquires it again
 - **THEN** each acquisition reports its queue wait and actual hold separately
 - **AND** preparation performed between acquisitions contributes to neither hold duration
+
+### Requirement: Passive pending close diagnostic
+
+The pending readiness diagnostic SHALL be a passive notification, not a task. It MUST state that close preparation is automatic and MUST NOT say `retry close`, name `workflows start` as a closing remedy or require a tool call. It MAY tell the model to continue already-permitted repair work or finish its response. The diagnostic spends no refusal budget and creates no approval.
+
+#### Scenario: Pending text offers no close action
+
+- **WHEN** a live root turn stops while its single preparation attempt remains pending
+- **THEN** the diagnostic does not instruct retry close, a review start or any tool call
+- **AND** it states that preparation is automatic and leaves repair or operator guidance to the settled review disposition
+
+#### Scenario: Model continues permitted repair after pending
+
+- **WHEN** the model responds to a passive pending diagnostic with a real workspace mutation
+- **THEN** the mutation proceeds, invalidates stale close facts and starts fresh preparation for the changed inputs
+- **AND** the pending path grants no `PASS`, `VIOLATION` release or protected-operation authority
+
+### Requirement: No-progress close activity
+
+Read-only/status steps and an all-suppressed `workflows start all:true` batch SHALL NOT count as genuine close activity. They MUST NOT advance external activity, invalidate the current preparation or open a new 30-second logical close. Only real user input, a workspace mutation or an actual run creation/transition starts fresh preparation.
+
+#### Scenario: All-suppressed batch does not renew close preparation
+
+- **WHEN** a pending root turn calls `workflows start all:true` and every due review unit is suppressed by a current `needs_repair` or terminal `review_error` disposition, so no run starts
+- **THEN** the result reports zero started units and retains each suppressed unit and disposition
+- **AND** the no-op batch does not advance external activity, invalidate the current close preparation or restart its 30-second deadline
+- **AND** no reviewer activates and no `PASS`, `VIOLATION` or protected-operation authority is created
+
+#### Scenario: Read-only step does not renew an unresolved close
+
+- **WHEN** the model answers a pending readiness diagnostic only with read-only or status tool calls
+- **THEN** Workflows keeps the same preparation attempt and original deadline
+- **AND** a later real workspace mutation still invalidates the stale preparation and starts fresh preparation for the new inputs
+
+### Requirement: Close-timeout blocking ticket diagnostic
+
+The timeout warning, health details and API SHALL render one actual 30-second deadline and SHALL identify the oldest incomplete significant record ticket holding `record-wait`, with its event kind and age and a bounded redacted identity when available, or state explicitly that none is attributable. The warning MUST NOT tell the model to call tools or retry closing.
+
+#### Scenario: Timeout warning names the blocking ticket and actual deadline
+
+- **WHEN** close preparation reaches the 30-second deadline in `record-wait` because an incomplete significant record ticket has not been applied
+- **THEN** the warning and health/API details name the oldest incomplete significant ticket's event kind and age, with its identity only when bounded and redacted, or state explicitly that none is attributable
+- **AND** every warning/health/API field and message reports the actual 30-second deadline consistently and never pairs `30s` with `120 seconds`
+- **AND** the timeout message does not tell the model to call tools or retry closing

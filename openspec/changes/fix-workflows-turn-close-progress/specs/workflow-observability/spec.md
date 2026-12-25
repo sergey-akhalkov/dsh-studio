@@ -217,3 +217,19 @@ The plugin SHALL expose a bounded, session-scoped warning when unresolved close 
 - **WHEN** the timeout diagnostic cannot be appended because of a storage failure
 - **THEN** the Host exposes the warning and the actual writability failure through the available health and view surfaces
 - **AND** the missing journal write cannot suppress the timeout outcome or be reported as a successful append
+
+### Requirement: Blocking-ticket close-timeout diagnostics
+
+The timeout warning, health details, API and view SHALL render one actual 30-second deadline. They SHALL identify the oldest incomplete significant record ticket holding `record-wait`, with its event kind and age and a bounded redacted identity when available, or state explicitly that none is attributable. The warning MUST NOT tell the model to call tools or retry closing.
+
+#### Scenario: Timeout names the blocking record ticket
+
+- **WHEN** close preparation reaches the deadline in `record-wait` while a significant record ticket remains incomplete
+- **THEN** the timeout warning, health details, API and view name the oldest incomplete ticket's event kind and age, with only a bounded redacted identity when available
+- **AND** when no incomplete ticket can be attributed, the warning states that explicitly rather than inventing an identifier
+
+#### Scenario: Timeout wording matches the actual deadline
+
+- **WHEN** the configured 30-second close-preparation deadline is rendered in the warning, health details and API
+- **THEN** every surface reports the same 30-second value and never pairs `30s` with `120 seconds`
+- **AND** the timeout text remains diagnostic and does not instruct a model tool call or close retry
