@@ -734,6 +734,43 @@ function pendingUserDecisionCheckpoint(
   return record !== undefined && checkpointUserDecisionPending(record)
 }
 
+async function readPendingUserDecisionCheckpoint(
+  workspace: string,
+  session: string,
+  turn: number | undefined,
+): Promise<boolean> {
+  if (turn === undefined) return false
+  const sessionKey = createHash('sha256').update(session).digest('hex').slice(0, 16)
+  try {
+    const raw = await readFile(
+      join(workspace, `.dsh/work-checkpoints/${sessionKey}/${String(turn)}.json`),
+      'utf8',
+    )
+    const parsed = JSON.parse(raw) as unknown
+    return (
+      isRecord(parsed) &&
+      checkpointUserDecisionPending(parsed as Parameters<typeof checkpointUserDecisionPending>[0])
+    )
+  } catch {
+    return false
+  }
+}
+
+/** Whether a write/edit tool result confirms a real file change, including a partial one. */
+function confirmedFileWriteResult(result: unknown): boolean {
+  if (!isRecord(result)) return true
+  if (result.isError !== true) return true
+  const value = isRecord(result.value) ? result.value : undefined
+  if (value === undefined) return false
+  const before = value.before
+  const after = value.after
+  return (
+    typeof after === 'string' &&
+    (typeof before === 'string' || before === null) &&
+    after !== before
+  )
+}
+
 /** Normalize one observed plugin event into definition trigger events. */
 export function definitionEventsOf(
   input: JournalInput,
@@ -4113,6 +4150,8 @@ export function apply(
   }
   /** Monotonic significant external activity; synthetic pending-close steps do not bump it. */
   const externalActivityEpochs = new Map<string, number>()
+  /** Session generation each live agent instance belongs to. */
+  const agentCloseGenerations = new WeakMap<object, number>()
   const workspaceExternalActivityEpochs = new Map<string, number>()
   const workspaceFsChangeEpochs = new Map<string, number>()
   /** Review run/settlement changes that invalidate a prepared close decision. */
@@ -4132,10 +4171,21 @@ export function apply(
       }
     })
   }
+  /** Turns whose active step is a Workflows-owned close continuation. */
+  const syntheticCloseTurns = new Set<string>()
+  const closeStepEpochKey = (workspace: string, sessionId: string, turn: number): string =>
+    `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}`
+  const clearSyntheticCloseTurnsForWorkspace = (workspace: string): void => {
+    const prefix = `${workspaceStoreKey(workspace)}\u0000`
+    for (const key of [...syntheticCloseTurns]) {
+      if (key.startsWith(prefix)) syntheticCloseTurns.delete(key)
+    }
+  }
   const bumpReviewState = (workspace: string): void => {
     if (inOwnClosePreparation()) return
     const workspaceKey = workspaceStoreKey(workspace)
     reviewStateEpochs.set(workspaceKey, (reviewStateEpochs.get(workspaceKey) ?? 0) + 1)
+    clearSyntheticCloseTurnsForWorkspace(workspace)
   }
   const bumpReviewFactChange = (workspace: string): void => {
     const workspaceKey = workspaceStoreKey(workspace)
@@ -4186,8 +4236,6 @@ export function apply(
   const syntheticStopEvents = new WeakSet<object>()
   /** Attempt controllers for genuine stop observations waiting on a close preparation. */
   const stopObservationControllers = new Map<string, AbortController>()
-  /** Turns whose active step is a Workflows-owned close continuation. */
-  const syntheticCloseTurns = new Set<string>()
   /** Delivered pending/timeout continuations bound to their exact message identity. */
   const gateContinuations = new Map<
     string,
@@ -4232,8 +4280,6 @@ export function apply(
       if (predicate(entry)) revokeGateMessage(id)
     }
   }
-  const closeStepEpochKey = (workspace: string, sessionId: string, turn: number): string =>
-    `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}`
   const takeGateContinuation = (
     messages: readonly unknown[],
     workspace: string,
@@ -4283,6 +4329,34 @@ export function apply(
   }
   /** Applicability observed during a close attempt, before any deadline. */
   const capturedTimeoutObligations = new Map<string, TimeoutObligation[]>()
+  /** Turn-bound pending user_decision flag, refreshed asynchronously off handlers. */
+  const userDecisionCheckpointFacts = new Map<string, boolean>()
+  const userDecisionCheckpointKey = (workspace: string, session: string, turn: number): string =>
+    `${workspaceStoreKey(workspace)}\u0000${session}\u0000${String(turn)}`
+  const cachedPendingUserDecisionCheckpoint = (
+    workspace: string,
+    session: string,
+    turn: number | undefined,
+  ): boolean =>
+    turn !== undefined &&
+    userDecisionCheckpointFacts.get(userDecisionCheckpointKey(workspace, session, turn)) === true
+  const refreshUserDecisionCheckpoint = async (
+    workspace: string,
+    session: string,
+    turn: number | undefined,
+  ): Promise<boolean> => {
+    const pending = await readPendingUserDecisionCheckpoint(workspace, session, turn)
+    if (turn !== undefined) {
+      const key = userDecisionCheckpointKey(workspace, session, turn)
+      userDecisionCheckpointFacts.delete(key)
+      userDecisionCheckpointFacts.set(key, pending)
+      if (userDecisionCheckpointFacts.size > 1024) {
+        const oldest = userDecisionCheckpointFacts.keys().next().value
+        if (oldest !== undefined) userDecisionCheckpointFacts.delete(oldest)
+      }
+    }
+    return pending
+  }
   /** Obligations frozen by an actually expired close preparation. */
   const expiredTimeoutObligations = new Map<string, TimeoutObligation[]>()
   /** Turns that already received their one terminal timeout diagnostic. */
@@ -4377,7 +4451,7 @@ export function apply(
       minToolCalls: checkpointApplicability.minToolCalls,
       requireWrite: checkpointApplicability.requireWrite,
       toolAvailable: workCheckpointAvailable(),
-      ...(pendingUserDecisionCheckpoint(workspace, sessionId, turn)
+      ...(cachedPendingUserDecisionCheckpoint(workspace, sessionId, turn)
         ? { unresolvedUserDecision: true }
         : {}),
     })
@@ -9716,10 +9790,12 @@ export function apply(
   const oldestPendingSignificantRecord = (
     session: string,
     at: number,
+    beforeTicket: number,
   ): { ticket: number; kind: string; ageMs: number; identity?: string } | undefined => {
     const state = recordTicketStates.get(session)
     if (state === undefined) return undefined
-    for (let ticket = state.completed; ticket < state.issued; ticket += 1) {
+    const limit = Math.min(state.issued, beforeTicket)
+    for (let ticket = state.completed; ticket < limit; ticket += 1) {
       if (state.tickets[ticket] !== 'pending') continue
       const details = state.details[ticket]
       if (details?.significant !== true) continue
@@ -10563,10 +10639,12 @@ export function apply(
           // An own protected-call retry keeps its prepared confirmation stable
           // without being mistaken for a workflows-gate synthetic close.
           if (retryingOwnPendingRefusal) ownPendingRetryTurns.delete(pendingRetryKey)
+          const syntheticKey = closeStepEpochKey(activeWorkspace, sessionId, payload.turn)
           if (syntheticPendingStep) {
-            syntheticCloseTurns.add(closeStepEpochKey(activeWorkspace, sessionId, payload.turn))
-          } else {
-            syntheticCloseTurns.delete(closeStepEpochKey(activeWorkspace, sessionId, payload.turn))
+            syntheticCloseTurns.add(syntheticKey)
+          } else if (genuineUserInput || continuation !== undefined) {
+            // A real user step or a stale/unmatched gate continuation ends the synthetic turn.
+            syntheticCloseTurns.delete(syntheticKey)
           }
           const warningHealth = healthFor(activeWorkspace)
           const closeWarning = warningHealth.closeWarningFor(sessionId)
@@ -10580,6 +10658,9 @@ export function apply(
           recoveredTurns.delete(sessionId)
           turnSteps.set(sessionId, payload.step)
           metricsFor(sessionId, payload.turn)
+          void refreshUserDecisionCheckpoint(activeWorkspace, sessionId, payload.turn).catch(
+            () => undefined,
+          )
           if (
             storedAuth !== undefined &&
             definitionsReady(activeWorkspace) !== undefined &&
@@ -11516,17 +11597,25 @@ export function apply(
         }
         const activeResultTurn =
           turns.get(String(session.id)) ?? recoveredTurns.get(String(session.id))
-        if (activeResultTurn !== undefined) {
-          syntheticCloseTurns.delete(
-            closeStepEpochKey(workspace, String(session.id), activeResultTurn),
-          )
-        }
-        if (recognizeFileWrite({ name: exec.name, arguments: exec.arguments }) !== undefined) {
+        const shellOutcome = shellOutcomeOf(result)
+        const writeIntent = recognizeFileWrite({ name: exec.name, arguments: exec.arguments })
+        const shellIntent = shellWritePaths(workspace, {
+          name: exec.name,
+          arguments: exec.arguments,
+        })
+        const confirmedWrite = writeIntent !== undefined && confirmedFileWriteResult(result)
+        const confirmedShellWrite = shellIntent.paths.length > 0 && shellOutcome.ok
+        if (confirmedWrite || confirmedShellWrite) {
           invalidatePreparedReviewInputs(workspace)
           invalidateHostReviewPreparation(workspace)
           mutationEpochs.set(workspace, (mutationEpochs.get(workspace) ?? 0) + 1)
           if (!ownedCalls.has(String(exec.callId))) {
             bumpExternalActivity(workspace, String(session.id))
+          }
+          if (activeResultTurn !== undefined) {
+            syntheticCloseTurns.delete(
+              closeStepEpochKey(workspace, String(session.id), activeResultTurn),
+            )
           }
         }
         const resultBaseline = implementationBaseline.get(String(session.id))
@@ -11874,7 +11963,6 @@ export function apply(
         const metadata = boundedToolResultMetadata(result, { maxRecordBytes: MAX_RECORD_BYTES })
         const bytes = metadata.bytes
         const sessionId = String(session.id)
-        const shellOutcome = shellOutcomeOf(result)
         const isShellTool = exec.name === 'pwsh' || exec.name === 'bash'
         const observed = sessionToolCalls.get(sessionId) ?? []
         const writeResult =
@@ -11946,6 +12034,24 @@ export function apply(
         if (observed.length > 100) observed.shift()
         sessionToolCalls.set(sessionId, observed)
         const timeoutTurn = turns.get(sessionId) ?? recoveredTurns.get(sessionId)
+        if (timeoutTurn !== undefined) {
+          rememberCloseTurnFacts(workspace, sessionId, timeoutTurn)
+        }
+        if (exec.name === 'work_checkpoint' && observation.ok && timeoutTurn !== undefined) {
+          const checkpointTurn = timeoutTurn
+          void refreshUserDecisionCheckpoint(activeWorkspace, sessionId, checkpointTurn)
+            .then(() => {
+              const timeoutKey = timeoutTurnKey(activeWorkspace, sessionId, checkpointTurn)
+              if (
+                expiredTimeoutObligations.has(timeoutKey) ||
+                timeoutWarningsDelivered.has(timeoutKey)
+              ) {
+                rememberCloseTurnFacts(activeWorkspace, sessionId, checkpointTurn)
+                captureTimeoutObligations(activeWorkspace, sessionId, checkpointTurn, true)
+              }
+            })
+            .catch(() => undefined)
+        }
         if (timeoutTurn !== undefined) {
           const timeoutKey = timeoutTurnKey(workspace, sessionId, timeoutTurn)
           if (expiredTimeoutObligations.has(timeoutKey) || timeoutWarningsDelivered.has(timeoutKey)) {
@@ -12559,6 +12665,7 @@ export function apply(
       try {
         // A new agent generation makes the session live again.
         endedSessionIds.delete(String(agent.session.id))
+        agentCloseGenerations.set(agent, sessionGeneration(String(agent.session.id)))
         // A recreated agent may resume the session's interrupted runs: drop the
         // disposal's run-level fences with the session fence.
         for (const [runId, ownerSession] of knownRunsById) {
@@ -12706,6 +12813,7 @@ export function apply(
   // quiet workspace still gets its health file and self-check at boot.
   try {
     for (const agent of services.agents.list()) {
+      agentCloseGenerations.set(agent, sessionGeneration(String(agent.session.id)))
       bindLifecycle(agent)
       observeSession(agent.session)
     }
@@ -12749,7 +12857,18 @@ export function apply(
       stop !== undefined &&
       (turnCancelled(stop.session, stop.turn) || stop.signal?.aborted === true)
     const noop = async (): Promise<void> => undefined
-    if (stopped()) return noop
+    const trace = stop?.session === undefined ? undefined : phaseTrace(stop.session)
+    const waitSpan = trace?.begin('shared-wait')
+    let waitEnded = false
+    const endWait = (): void => {
+      if (waitEnded) return
+      waitEnded = true
+      if (waitSpan !== undefined) trace?.end(waitSpan)
+    }
+    if (stopped()) {
+      endWait()
+      return noop
+    }
     let releaseLock: (() => Promise<void>) | undefined
     try {
       releaseLock = await acquireFileLock(workspace, 'admission', {
@@ -12759,18 +12878,28 @@ export function apply(
         stopped,
       })
     } catch (error) {
+      endWait()
       if (stopped() && error instanceof AdmissionLockError) return noop
       throw error
     }
+    endWait()
+    const holdSpan = trace?.begin('shared-hold')
+    const releaseHeld = async (): Promise<void> => {
+      try {
+        await releaseLock()
+      } finally {
+        if (holdSpan !== undefined) trace?.end(holdSpan)
+      }
+    }
     if (stopped()) {
-      await releaseLock()
+      await releaseHeld()
       return noop
     }
     let released = false
     return async (): Promise<void> => {
       if (released) return
       released = true
-      await releaseLock()
+      await releaseHeld()
     }
   }
   /** Dedupe keys whose triggering call has not finished starting its run yet. */
@@ -26391,7 +26520,8 @@ export function apply(
     readonly attempt: number
     readonly startedAt: number
     readonly deadline: number
-    readonly revision: string
+    readonly requiredBoundary: number
+    revision: string
     readonly coreRevision: string
     readonly controller: AbortController
     readonly observationController?: AbortController
@@ -26471,7 +26601,6 @@ export function apply(
     cancelReviewFactWork()
   }
   let closeAttempts = 0
-  const closeRequestGenerations = new Map<string, number>()
   const closeCoreRevision = (workspace: string, sessionId: string, turn: number): string => {
     const workspaceKey = workspaceStoreKey(workspace)
     return [
@@ -26499,6 +26628,9 @@ export function apply(
       workers: metrics?.workers ?? 0,
       minToolCalls: checkpointApplicability.minToolCalls,
       requireWrite: checkpointApplicability.requireWrite,
+      ...(cachedPendingUserDecisionCheckpoint(workspace, sessionId, turn)
+        ? { unresolvedUserDecision: true }
+        : {}),
     })
     return `${closeCoreRevision(workspace, sessionId, turn)}|${checkpointApplicable ? '1' : '0'}`
   }
@@ -26593,17 +26725,9 @@ export function apply(
           warningHealth.clearCloseWarning(sessionId)
         }
         const generation = sessionGeneration(sessionId)
-        const requestKey = `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}`
-        const requestGeneration = closeRequestGenerations.get(requestKey)
-        if (requestGeneration !== undefined && requestGeneration !== generation) {
-          closeRequestGenerations.delete(requestKey)
-          return
-        }
-        closeRequestGenerations.set(requestKey, generation)
-        if (closeRequestGenerations.size > 1024) {
-          const oldest = closeRequestGenerations.keys().next().value
-          if (oldest !== undefined) closeRequestGenerations.delete(oldest)
-        }
+        const agentGeneration = agentCloseGenerations.get(payload.agent)
+        if (agentGeneration !== undefined && agentGeneration !== generation) return
+        agentCloseGenerations.set(payload.agent, generation)
         const baseKey = `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}\u0000${String(generation)}`
         const observationController = stopObservationControllers.get(baseKey)
         stopObservationControllers.delete(baseKey)
@@ -26689,16 +26813,41 @@ export function apply(
         }
         if (consumePreparedClose(closeRevision)) return
         rememberCloseTurnFacts(workspace, sessionId, turn)
+        void refreshUserDecisionCheckpoint(workspace, sessionId, turn)
+          .then(() => {
+            if (
+              pluginDisposed ||
+              turnCancelled(sessionId, turn) ||
+              turnEnded(sessionId, turn) ||
+              sessionGeneration(sessionId) !== generation
+            ) {
+              return
+            }
+            const turnKey = timeoutTurnKey(workspace, sessionId, turn)
+            const current = closePreparations.get(baseKey)
+            if (expiredTimeoutObligations.has(turnKey) || timeoutWarningsDelivered.has(turnKey)) {
+              rememberCloseTurnFacts(workspace, sessionId, turn)
+              captureTimeoutObligations(workspace, sessionId, turn, true)
+            } else if (
+              current?.state === 'preparing' &&
+              current.coreRevision === coreRevision
+            ) {
+              captureTimeoutObligations(workspace, sessionId, turn)
+            }
+          })
+          .catch(() => undefined)
         captureTimeoutObligations(workspace, sessionId, turn)
         let retainedDeadline: number | undefined
+        let retainedStartedAt: number | undefined
         let preparation = closePreparations.get(baseKey)
         if (preparation !== undefined) {
           if (
             preparation.generation === generation &&
-            preparation.revision === externalRevision &&
+            preparation.coreRevision === coreRevision &&
             preparation.state === 'preparing'
           ) {
-            // An unchanged retry joins the one current attempt and its deadline.
+            // Unchanged inputs and applicability-only changes join the same
+            // attempt; the background re-checks current applicability in time.
             if (
               observationController !== undefined &&
               observationController !== preparation.controller
@@ -26711,11 +26860,10 @@ export function apply(
           } else {
             if (
               preparation.generation === generation &&
-              (preparation.state === 'preparing' ||
-                preparation.state === 'ready' ||
-                preparation.state === 'superseded')
+              preparation.coreRevision === coreRevision
             ) {
               retainedDeadline = preparation.deadline
+              retainedStartedAt = preparation.startedAt
             }
             retireClosePreparation(
               preparation,
@@ -26728,7 +26876,7 @@ export function apply(
           healthFor(workspace).clearCloseWarning(sessionId)
           closeAttempts += 1
           const attempt = closeAttempts
-          const startedAt = Date.now()
+          const startedAt = retainedStartedAt ?? Date.now()
           const deadline = retainedDeadline ?? startedAt + CLOSE_PREPARATION_TIMEOUT_MS
           const boundaryState = recordTicketStateFor(sessionId)
           const requiredBoundary = boundaryState.issued
@@ -26750,6 +26898,7 @@ export function apply(
             startedAt,
             attempt,
             deadline,
+            requiredBoundary,
             phase: boundaryState.completed >= requiredBoundary ? 'gate-evaluation' : 'record-wait',
             processedChanges: 0,
             totalChanges:
@@ -26828,7 +26977,7 @@ export function apply(
               retireClosePreparation(prepared, 'cancelled')
               return
             }
-            if (closeExternalRevision(workspace, sessionId, turn) !== externalRevision) {
+            if (closeCoreRevision(workspace, sessionId, turn) !== coreRevision) {
               retireClosePreparation(prepared, 'superseded')
               return
             }
@@ -26839,7 +26988,14 @@ export function apply(
             if (prepared.phase === 'record-wait' && prepared.queueWaitMs <= 0) {
               prepared.queueWaitMs = elapsedMs
             }
-            const blockingTicket = oldestPendingSignificantRecord(sessionId, Date.now())
+            const blockingTicket =
+              prepared.phase === 'record-wait'
+                ? oldestPendingSignificantRecord(
+                    sessionId,
+                    Date.now(),
+                    prepared.requiredBoundary,
+                  )
+                : undefined
             const ticketDetail =
               blockingTicket === undefined
                 ? 'no incomplete significant record ticket is attributable'
@@ -26955,74 +27111,121 @@ export function apply(
                 return
               }
               prepared.phase = 'gate-evaluation'
-              const closeDelivery = await evaluateTurnCloseRules(
-                payload,
-                (text) => {
-                  if (!stopped()) collected.push(text)
-                },
-                generation,
-                () => stopped() || Date.now() >= deadline,
-                (update) => {
-                  if (stopped()) return
-                  if (update.phase !== undefined) prepared.phase = update.phase
-                  if (update.processedChanges !== undefined) {
-                    prepared.processedChanges = update.processedChanges
+              for (;;) {
+                if (stopped()) {
+                  // A refusal already computed and persisted before expiry is
+                  // delivered separately; unfinished preparation is discarded.
+                  if (
+                    prepared.timedOut &&
+                    !turnStopped() &&
+                    closePreparations.get(baseKey) === prepared
+                  ) {
+                    submitEstablished()
                   }
-                  if (update.totalChanges !== undefined) {
-                    prepared.totalChanges = update.totalChanges
+                  return
+                }
+                if (Date.now() >= deadline) {
+                  expire()
+                  return
+                }
+                if (closeCoreRevision(workspace, sessionId, turn) !== coreRevision) {
+                  if (
+                    closePreparations.get(baseKey) === prepared &&
+                    prepared.state === 'preparing'
+                  ) {
+                    retireClosePreparation(prepared, 'superseded')
                   }
-                },
-                prepared.controller.signal,
-                (proposal) => {
-                  if (sealedSteers !== undefined) return
-                  sealedSteers = [...collected]
-                  sealedProposal = proposal
-                },
-              )
-              if (sealedSteers === undefined) {
-                sealedSteers = [...collected]
-                if (sealedProposal === undefined) sealedProposal = closeDelivery
-              }
-              if (stopped()) {
-                // A refusal already computed and persisted before expiry is
-                // delivered separately; unfinished preparation is discarded.
-                if (
-                  prepared.timedOut &&
-                  !turnStopped() &&
-                  closePreparations.get(baseKey) === prepared
-                ) {
-                  submitEstablished()
+                  return
                 }
-                return
-              }
-              const finalExternal = closeExternalRevision(workspace, sessionId, turn)
-              if (finalExternal !== externalRevision) {
-                if (closePreparations.get(baseKey) === prepared && prepared.state === 'preparing') {
-                  retireClosePreparation(prepared, 'superseded')
-                }
-                return
-              }
-              const published = preparedTurnCloses.publish(
-                baseKey,
-                { generation, revision: finalExternal },
-                {
-                  steers: collected,
-                  ...(closeDelivery === undefined ? {} : { shared: closeDelivery }),
-                },
-                token,
-              )
-              if (published && closePreparations.get(baseKey) === prepared) {
-                if (prepared.state === 'preparing') prepared.state = 'ready'
-                // A resolved close owns its obligations through normal triggers.
-                const turnKey = timeoutTurnKey(workspace, sessionId, turn)
-                // Only preliminary facts belong to this attempt; obligations frozen by an actual expiry stay until turn end.
-                capturedTimeoutObligations.delete(turnKey)
-                const observer = observers?.turnClosePrepared
-                notifyObserver(
-                  observer === undefined
-                    ? undefined
-                    : () => observer(workspace, sessionId, turn, 'ready'),
+                const revisionAtStart = closeExternalRevision(workspace, sessionId, turn)
+                prepared.revision = revisionAtStart
+                collected.length = 0
+                sealedSteers = undefined
+                sealedProposal = undefined
+                const closeDelivery = await evaluateTurnCloseRules(
+                  payload,
+                  (text) => {
+                    if (!stopped()) collected.push(text)
+                  },
+                  generation,
+                  () => stopped() || Date.now() >= deadline,
+                  (update) => {
+                    if (stopped()) return
+                    if (update.phase !== undefined) prepared.phase = update.phase
+                    if (update.processedChanges !== undefined) {
+                      prepared.processedChanges = update.processedChanges
+                    }
+                    if (update.totalChanges !== undefined) {
+                      prepared.totalChanges = update.totalChanges
+                    }
+                  },
+                  prepared.controller.signal,
+                  (proposal) => {
+                    if (sealedSteers !== undefined) return
+                    sealedSteers = [...collected]
+                    sealedProposal = proposal
+                  },
                 )
+                if (sealedSteers === undefined) {
+                  sealedSteers = [...collected]
+                  if (sealedProposal === undefined) sealedProposal = closeDelivery
+                }
+                if (stopped()) {
+                  if (
+                    prepared.timedOut &&
+                    !turnStopped() &&
+                    closePreparations.get(baseKey) === prepared
+                  ) {
+                    submitEstablished()
+                  }
+                  return
+                }
+                if (closeCoreRevision(workspace, sessionId, turn) !== coreRevision) {
+                  if (
+                    closePreparations.get(baseKey) === prepared &&
+                    prepared.state === 'preparing'
+                  ) {
+                    retireClosePreparation(prepared, 'superseded')
+                  }
+                  return
+                }
+                const finalExternal = closeExternalRevision(workspace, sessionId, turn)
+                if (finalExternal !== revisionAtStart) {
+                  // Checkpoint applicability moved during evaluation: re-check
+                  // current obligations inside the original deadline.
+                  if (Date.now() >= deadline) {
+                    expire()
+                    return
+                  }
+                  continue
+                }
+                if (Date.now() >= deadline) {
+                  expire()
+                  return
+                }
+                const published = preparedTurnCloses.publish(
+                  baseKey,
+                  { generation, revision: finalExternal },
+                  {
+                    steers: collected,
+                    ...(closeDelivery === undefined ? {} : { shared: closeDelivery }),
+                  },
+                  token,
+                )
+                if (published && closePreparations.get(baseKey) === prepared) {
+                  if (prepared.state === 'preparing') prepared.state = 'ready'
+                  // A resolved close owns its obligations through normal triggers.
+                  const turnKey = timeoutTurnKey(workspace, sessionId, turn)
+                  // Only preliminary facts belong to this attempt; obligations frozen by an actual expiry stay until turn end.
+                  capturedTimeoutObligations.delete(turnKey)
+                  const observer = observers?.turnClosePrepared
+                  notifyObserver(
+                    observer === undefined
+                      ? undefined
+                      : () => observer(workspace, sessionId, turn, 'ready'),
+                  )
+                }
+                return
               }
             } finally {
               if (prepared.watchdog !== undefined) {
@@ -27042,6 +27245,7 @@ export function apply(
         const activePreparation = closePreparations.get(baseKey)
         if (
           activePreparation?.state === 'preparing' &&
+          Date.now() < activePreparation.deadline &&
           !isAborted(stopSignal) &&
           !pluginDisposed
         ) {
