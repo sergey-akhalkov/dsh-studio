@@ -91,6 +91,7 @@ import {
   type ShellResultObservation,
   sameCheckDirectory,
   type ToolCallObservation,
+  verifyObligationUnfulfilled,
   verifyEvidence,
   type WorkspacePathPresence,
   workspaceFilePresence,
@@ -482,6 +483,7 @@ import {
 } from './subagent-adapter.js'
 import {
   checkedTaskIds,
+  checkedTaskIdsOf,
   findTaskOf,
   isTaskChecked,
   type NumberedTaskLine,
@@ -4349,6 +4351,68 @@ export function apply(
       { kind: 'turn.stopping', subject: 'stop-attempt', session, turn },
       undefined,
     ) ?? `${definitionId}\u0000turn\u0000${session}\u0000${String(turn)}`
+  /** The shared checkpoint applicability/satisfaction decision for a timed-out turn. */
+  const timeoutRetroState = (
+    workspace: string,
+    sessionId: string,
+    turn: number,
+    facts:
+      | {
+          readonly toolCalls: number
+          readonly lastTool?: string
+          readonly lastAskOutcome?: 'pending' | 'answered'
+          readonly written: number
+          readonly workers: number
+        }
+      | undefined,
+    calls: readonly ToolCallObservation[],
+    steps: number,
+  ): { readonly applicable: boolean; readonly unfulfilled: boolean } => {
+    const applicable = checkpointRequired({
+      toolCalls: facts?.toolCalls ?? calls.length,
+      ...(facts?.lastTool === undefined ? {} : { lastTool: facts.lastTool }),
+      ...(facts?.lastAskOutcome === undefined ? {} : { lastAskOutcome: facts.lastAskOutcome }),
+      written: facts?.written ?? 0,
+      workers: facts?.workers ?? 0,
+      minToolCalls: checkpointApplicability.minToolCalls,
+      requireWrite: checkpointApplicability.requireWrite,
+      toolAvailable: workCheckpointAvailable(),
+      ...(pendingUserDecisionCheckpoint(workspace, sessionId, turn)
+        ? { unresolvedUserDecision: true }
+        : {}),
+    })
+    if (!applicable) return { applicable: false, unfulfilled: false }
+    const checkpointCalls = calls.filter(
+      (call) => call.name === 'work_checkpoint' && call.ok && call.turn === turn,
+    )
+    const lastCheckpoint = checkpointCalls.at(-1)
+    const fresh =
+      lastCheckpoint !== undefined &&
+      steps - (lastCheckpoint.step ?? 0) < checkpointApplicability.stepInterval
+    if (!fresh) return { applicable: true, unfulfilled: true }
+    const checkpoint = `.dsh/work-checkpoints/${sessionHash(sessionId)}/${String(turn)}.json`
+    const observations: CheckpointObservation[] = calls.map((call) => ({
+      toolName: call.name,
+      arguments: call.arguments,
+      ok: call.ok,
+      ...(call.at === undefined ? {} : { at: call.at }),
+      ...(call.detail === undefined ? {} : { detail: call.detail }),
+      ...(call.seq === undefined ? {} : { seq: call.seq }),
+      ...(call.callId === undefined ? {} : { callId: call.callId }),
+    }))
+    const issue = checkpointGateIssue(
+      workspace,
+      checkpoint,
+      observations,
+      checkpointApplicability.bottleneckAge,
+      {
+        fresh,
+        ...(lastCheckpoint?.at === undefined ? {} : { checkpointAt: lastCheckpoint.at }),
+        enforceParallel: checkpointApplicability.enforceParallel,
+      },
+    )
+    return { applicable: true, unfulfilled: issue !== undefined }
+  }
   const captureTimeoutObligations = (
     workspace: string,
     sessionId: string,
@@ -4378,29 +4442,12 @@ export function apply(
     const obligations: TimeoutObligation[] = []
     const retro = definitionOf('retro')
     if (retro !== undefined) {
-      const applicable = checkpointRequired({
-        toolCalls: current?.toolCalls ?? calls.length,
-        ...(current?.lastTool === undefined ? {} : { lastTool: current.lastTool }),
-        ...(current?.lastAskOutcome === undefined
-          ? {}
-          : { lastAskOutcome: current.lastAskOutcome }),
-        written: current?.written ?? 0,
-        workers: current?.workers ?? 0,
-        minToolCalls: checkpointApplicability.minToolCalls,
-        requireWrite: checkpointApplicability.requireWrite,
-        toolAvailable: workCheckpointAvailable(),
-        ...(pendingUserDecisionCheckpoint(workspace, sessionId, turn)
-          ? { unresolvedUserDecision: true }
-          : {}),
-      })
+      const retroState = timeoutRetroState(workspace, sessionId, turn, current, calls, steps)
       const checkpointCalls = calls.filter(
         (call) => call.name === 'work_checkpoint' && call.ok && call.turn === turn,
       )
       const lastCheckpoint = checkpointCalls.at(-1)
-      const fresh =
-        lastCheckpoint !== undefined &&
-        steps - (lastCheckpoint.step ?? 0) < checkpointApplicability.stepInterval
-      if (applicable && !fresh) {
+      if (retroState.applicable && retroState.unfulfilled) {
         const checkpoint = `.dsh/work-checkpoints/${sessionHash(sessionId)}/${String(turn)}.json`
         obligations.push({
           workspace,
@@ -4436,10 +4483,9 @@ export function apply(
       const codeWrite = lastCodeWriteAt(calls, workspace)
       const lastWriteAt = current?.turn === turn ? current?.lastWriteAt : undefined
       const writeAt = lastWriteAt ?? codeWrite
-      if (writeAt !== undefined) {
-        const lastCheckAt = current?.lastCheckAt
-        const fulfilled = lastCheckAt !== undefined && lastCheckAt >= writeAt
-        if (!fulfilled) {
+      const lastCheckAt = current?.lastCheckAt
+      if (verifyObligationUnfulfilled(verifySettings.commands, writeAt, lastCheckAt)) {
+        if (writeAt !== undefined) {
           obligations.push({
             workspace,
             session: sessionId,
@@ -4499,33 +4545,45 @@ export function apply(
       if (key.endsWith(suffix)) closeTurnFacts.delete(key)
     }
   }
-  const timeoutObligationStillUnfulfilled = (obligation: TimeoutObligation): boolean => {
+  const timeoutObligationStillUnfulfilled = (
+    obligation: TimeoutObligation,
+    facts: CloseTurnFacts | undefined,
+  ): boolean => {
     const metrics = turnMetrics.get(obligation.session)
-    const current = metrics !== undefined && metrics.turn === obligation.turn ? metrics : undefined
+    const liveSameTurn = metrics !== undefined && metrics.turn === obligation.turn
+    const current = liveSameTurn ? metrics : facts
     // The originating turn's facts are frozen at its last close attempt; once
     // a later turn replaces the metrics, only those captured facts describe it.
-    if (current === undefined) return true
+    const calls = (sessionToolCalls.get(obligation.session) ?? []).filter(
+      (call) => call.turn === undefined || call.turn === obligation.turn,
+    )
+    const steps = liveSameTurn
+      ? (turnSteps.get(obligation.session) ?? facts?.steps ?? 0)
+      : (facts?.steps ?? 0)
     if (obligation.definition.id === 'retro') {
-      const checkpointCalls = (sessionToolCalls.get(obligation.session) ?? []).filter(
-        (call) =>
-          call.name === 'work_checkpoint' &&
-          call.ok &&
-          call.turn === obligation.turn &&
-          (call.turn === undefined || call.turn === obligation.turn),
+      if (current === undefined) return true
+      const state = timeoutRetroState(
+        obligation.workspace,
+        obligation.session,
+        obligation.turn,
+        current,
+        calls,
+        steps,
       )
-      const lastCheckpoint = checkpointCalls.at(-1)
-      if (lastCheckpoint === undefined) return true
-      return (
-        (turnSteps.get(obligation.session) ?? 0) - (lastCheckpoint.step ?? 0) >=
-        checkpointApplicability.stepInterval
-      )
+      return state.applicable && state.unfulfilled
     }
     if (obligation.definition.id === 'verify') {
       const writeAt =
-        current?.lastWriteAt ??
+        (liveSameTurn ? metrics?.lastWriteAt : undefined) ??
+        lastCodeWriteAt(calls, obligation.workspace) ??
         (obligation.context.applicability as { lastWriteAt?: number } | undefined)?.lastWriteAt
-      const lastCheckAt = current?.lastCheckAt
-      return writeAt === undefined || lastCheckAt === undefined || lastCheckAt < writeAt
+      const evidence = obligation.context.evidence as { lastCheckAt?: unknown } | undefined
+      const lastCheckAt = liveSameTurn
+        ? metrics?.lastCheckAt
+        : typeof evidence?.lastCheckAt === 'number'
+          ? evidence.lastCheckAt
+          : undefined
+      return verifyObligationUnfulfilled(verifySettings.commands, writeAt, lastCheckAt)
     }
     return false
   }
@@ -4681,6 +4739,7 @@ export function apply(
   ): void => {
     const turnKey = timeoutTurnKey(workspace, sessionId, endedTurn)
     const expired = expiredTimeoutObligations.get(turnKey)
+    const facts = closeTurnFacts.get(turnKey)
     // Preliminary facts belong to an attempt that has not expired: a turn end,
     // idle, retry or later turn only clears them. Only obligations frozen by a
     // real deadline expiry may become historical failures.
@@ -4691,7 +4750,7 @@ export function apply(
     const obligations = new Map<string, TimeoutObligation>()
     for (const obligation of expired) obligations.set(obligation.dedupeKey, obligation)
     for (const obligation of obligations.values()) {
-      if (!timeoutObligationStillUnfulfilled(obligation)) continue
+      if (!timeoutObligationStillUnfulfilled(obligation, facts)) continue
       const outcomeKey = timeoutOutcomeKey(workspace, obligation.dedupeKey)
       if (closedTimeoutOutcomes.has(outcomeKey)) continue
       closedTimeoutOutcomes.set(outcomeKey, obligation)
@@ -5746,6 +5805,7 @@ export function apply(
       if (!CHANGE_NAME.test(change)) return
       prove(`openspec/changes/${change}/tasks.md`)
       prove('openspec/review-approval.json')
+      prove('.dsh/workflows/pending-publications.json')
       const ids: string[] = []
       if (Array.isArray(context.taskIds)) {
         for (const id of context.taskIds) {
@@ -5760,6 +5820,11 @@ export function apply(
         ids.push(context.taskId)
       }
       for (const id of new Set(ids)) {
+        prove(`openspec/changes/${change}/reviews/${id}.json`)
+      }
+      // Completion coverage judges every checked task's portable approval, not
+      // only the reviewed unit's own records.
+      for (const id of checkedTaskIdsOf(workspace, change) ?? []) {
         prove(`openspec/changes/${change}/reviews/${id}.json`)
       }
     }
@@ -6187,6 +6252,48 @@ export function apply(
       if (pendingIndex !== -1 && pendingIndex < reviewIndex) return undefined
       const runChange = typeof run.context.name === 'string' ? run.context.name : undefined
       if (runChange !== undefined) proveSelection(runChange, run.context)
+      if (runChange !== undefined && CHANGE_NAME.test(runChange)) {
+        const storedReview = run.steps.find((entry) => entry.id === reviewStep.id)
+        if (storedReview?.state === 'done') {
+          const completedRecordId =
+            typeof run.context.taskId === 'string' ? run.context.taskId : undefined
+          let completedRecordPath: string | undefined
+          try {
+            completedRecordPath = localReviewRecordPath({
+              definition: reviewStoreOf(definition, reviewStep),
+              change: runChange,
+              scope: reviewStep.review?.scope ?? 'whole',
+              ...(reviewStep.review?.phase === undefined ? {} : { phase: reviewStep.review.phase }),
+              ...(completedRecordId === undefined ? {} : { taskId: completedRecordId }),
+            })
+          } catch {
+            completedRecordPath = undefined
+          }
+          if (completedRecordPath !== undefined) {
+            const completedRecord = await readUnitReviewRecord(
+              workspace,
+              definition,
+              reviewStep,
+              runChange,
+              completedRecordId,
+            ).catch(() => undefined)
+            if (aborted()) return undefined
+            if (
+              completedRecord !== undefined &&
+              (completedRecord.runId === run.id || completedRecord.runId === undefined)
+            ) {
+              recordProof = {
+                definition,
+                reviewStep,
+                change: runChange,
+                ...(completedRecordId === undefined ? {} : { recordId: completedRecordId }),
+                path: completedRecordPath,
+                digest: recoveredRecordDigest(completedRecord),
+              }
+            }
+          }
+        }
+      }
       if (!(await reviewPassEvidenceCurrent(workspace, run, reviewStep))) return undefined
       if (aborted()) return undefined
       const recordedCoverage = ((): Step | undefined => {
@@ -6347,6 +6454,7 @@ export function apply(
     runs: readonly WorkflowRun[],
     stopped: () => boolean,
     signal?: AbortSignal,
+    turn?: number,
   ): Promise<Map<string, WorkflowRun>> => {
     const settledById = new Map<string, WorkflowRun>()
     const candidates = runs.filter((run) => {
@@ -6370,61 +6478,90 @@ export function apply(
     for (const candidate of candidates) {
       try {
         if (pluginDisposed || stopped() || ownerTurnStopped(candidate.session)) continue
-        // Heavy record/conflict/worker/Git checks run before admission and the
-        // run lock; publication revalidates their freshness under both.
-        const prepared = await prepareRecoveredRun(workspace, candidate, signal)
-        if (prepared === undefined) continue
-        if (!prepared.changed && prepared.conflictPlan === undefined) continue
-        if (pluginDisposed || stopped() || ownerTurnStopped(candidate.session)) continue
-        const release = await acquireAdmission(workspace).catch(() => undefined)
-        if (release === undefined) continue
-        try {
-          await withRunLock(workspace, candidate.id, async () => {
-            const guard = (): boolean =>
-              pluginDisposed ||
-              stopped() ||
-              ownerTurnStopped(candidate.session) ||
-              endedRunIds.has(candidate.id) ||
-              disposalFenced.has(candidate.id) ||
-              endedSessionIds.has(candidate.session) ||
-              runGeneration(candidate.id) !== prepared.expectedGeneration ||
-              reviewLive(candidate)
-            if (guard()) return
-            const settled = await publishPreparedRecoveredRun(workspace, prepared, auth, guard)
-            if (settled === undefined || !prepared.changed) return
-            settledById.set(settled.id, settled)
-            const reclaimDefinition = definitions.find(
-              (entry) => entry.id === settled.definition.id,
-            )
-            const reclaimChange =
-              typeof settled.context.name === 'string' ? settled.context.name : undefined
-            if (
-              reclaimDefinition !== undefined &&
-              coverageStepOf(reclaimDefinition) !== undefined
-            ) {
-              const finalized = await finalizeCoverageSettlement(
-                workspace,
-                settled,
-                reclaimDefinition,
-                auth,
-                {
-                  expectedUpdatedAt: settled.updatedAt,
-                  guard: () =>
-                    guard() ||
-                    reviewScheduler.publicationsBusy(workspace) ||
-                    reviewScheduler.hasPendingRollback(workspace),
-                  checkActive: async () => {
-                    if (reclaimChange === undefined) return false
-                    const names = await activeChangeNames(workspace).catch(() => undefined)
-                    return names?.has(reclaimChange) === true
+        let source = candidate
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          if (pluginDisposed || stopped() || ownerTurnStopped(source.session)) break
+          // Heavy record/conflict/worker/Git checks run before admission and
+          // the run lock; publication revalidates their freshness under both.
+          const prepared = await prepareRecoveredRun(workspace, source, signal)
+          if (prepared === undefined) break
+          if (!prepared.changed && prepared.conflictPlan === undefined) break
+          if (pluginDisposed || stopped() || ownerTurnStopped(source.session)) break
+          const release = await acquireAdmission(workspace, {
+            session,
+            ...(turn === undefined ? {} : { turn }),
+            ...(signal === undefined ? {} : { signal }),
+          }).catch(() => undefined)
+          if (release === undefined) break
+          let publishedSomething = false
+          let retry = false
+          try {
+            if (pluginDisposed || stopped() || ownerTurnStopped(source.session)) break
+            await withRunLock(workspace, source.id, async () => {
+              const guard = (): boolean =>
+                pluginDisposed ||
+                stopped() ||
+                ownerTurnStopped(source.session) ||
+                endedRunIds.has(source.id) ||
+                disposalFenced.has(source.id) ||
+                endedSessionIds.has(source.session) ||
+                runGeneration(source.id) !== prepared.expectedGeneration ||
+                reviewLive(source)
+              if (guard()) return
+              const settled = await publishPreparedRecoveredRun(workspace, prepared, auth, guard)
+              if (settled === undefined) {
+                if (!guard()) retry = true
+                return
+              }
+              if (!prepared.changed) return
+              publishedSomething = true
+              settledById.set(settled.id, settled)
+              const reclaimDefinition = definitions.find(
+                (entry) => entry.id === settled.definition.id,
+              )
+              const reclaimChange =
+                typeof settled.context.name === 'string' ? settled.context.name : undefined
+              if (
+                reclaimDefinition !== undefined &&
+                coverageStepOf(reclaimDefinition) !== undefined
+              ) {
+                const finalized = await finalizeCoverageSettlement(
+                  workspace,
+                  settled,
+                  reclaimDefinition,
+                  auth,
+                  {
+                    expectedUpdatedAt: settled.updatedAt,
+                    guard: () =>
+                      guard() ||
+                      reviewScheduler.publicationsBusy(workspace) ||
+                      reviewScheduler.hasPendingRollback(workspace),
+                    checkActive: async () => {
+                      if (reclaimChange === undefined) return false
+                      const names = await activeChangeNames(workspace).catch(() => undefined)
+                      return names?.has(reclaimChange) === true
+                    },
                   },
-                },
-              ).catch(() => undefined)
-              if (finalized !== undefined) settledById.set(settled.id, finalized)
-            }
-          })
-        } finally {
-          await release()
+                ).catch(() => undefined)
+                if (finalized !== undefined) settledById.set(settled.id, finalized)
+              }
+            })
+          } finally {
+            await release()
+          }
+          if (publishedSomething || !retry) break
+          const fresh = await readAuthenticatedRun(workspace, candidate.id, auth).catch(
+            () => undefined,
+          )
+          if (
+            fresh === undefined ||
+            (fresh.status !== 'running' &&
+              fresh.status !== 'blocked' &&
+              fresh.status !== 'interrupted')
+          ) {
+            break
+          }
+          source = fresh
         }
       } catch {
         // A reclaim failure never blocks the close; the next close retries it.
@@ -6793,7 +6930,16 @@ export function apply(
                         // never overwritten with a synthetic interrupt. A PASS
                         // proof publishes interrupted state so an explicit start
                         // can reconcile it from the authoritative record.
-                        if (record !== undefined && record.verdict === 'FINDINGS') return true
+                        if (
+                          record !== undefined &&
+                          record.verdict === 'FINDINGS' &&
+                          record.runId === run.id
+                        ) {
+                          // A new publication for this own attempt must be
+                          // reconciled on a later pass, never reported as done
+                          // without a confirmed write.
+                          return false
+                        }
                       }
                       const replacement = setRunStatus(
                         current,
@@ -7730,28 +7876,38 @@ export function apply(
   const checkedTasksSeen = new Map<string, ReadonlySet<string>>()
   /** Every newly-checked task id for a tasks.md change, newest last. */
   const checkedSeedBySession = new Map<string, Promise<void>>()
-  const checkedTaskDelta = async (
+  const prepareTaskSelection = async (
     workspace: string,
     session: string,
     change: string,
     path: string,
     created: boolean,
-  ): Promise<string[]> => {
+  ): Promise<{
+    readonly fingerprint: string
+    readonly delta: readonly string[]
+    readonly apply: () => void
+  }> => {
     await checkedSeedBySession.get(session)?.catch(() => undefined)
+    const key = `${session}\u0000${change}`
     try {
       const markdown = readFileSync(join(workspace, path), 'utf8')
       const ids = checkedTaskIds(markdown)
-      const key = `${session}\u0000${change}`
+      const fingerprint = recoveredFileFingerprint(workspace, path)
       // A created plan has no baseline: every checked task in it is new work.
       const previous = created ? new Set<string>() : checkedTasksSeen.get(key)
-      checkedTasksSeen.set(key, new Set(ids))
-      if (previous === undefined) return []
-      return ids.filter((id) => !previous.has(id))
+      return {
+        fingerprint,
+        delta: previous === undefined ? [] : ids.filter((id) => !previous.has(id)),
+        apply: () => checkedTasksSeen.set(key, new Set(ids)),
+      }
     } catch {
       // A vanished or unreadable tasks.md resets the baseline: restoring the
       // file must count every checked task as newly checked again.
-      checkedTasksSeen.set(`${session}\u0000${change}`, new Set())
-      return []
+      return {
+        fingerprint: 'absent',
+        delta: [],
+        apply: () => checkedTasksSeen.set(key, new Set()),
+      }
     }
   }
   /** The goal-continuity session key: a SHA-256 prefix of the session id. */
@@ -8140,6 +8296,7 @@ export function apply(
     requestedAt?: number,
     appendGate?: { readonly wait: readonly Promise<void>[]; readonly done?: () => void },
     attemptSignal?: AbortSignal,
+    definitionEvents?: readonly DefinitionEvent[],
   ): Promise<boolean> =>
     withReviewFacts(
       reviewFactsRevision,
@@ -8154,6 +8311,7 @@ export function apply(
           requestedAt,
           appendGate,
           attemptSignal,
+          definitionEvents,
         ),
       (workspace) =>
         `${persistentReviewFactsRevision(workspace)}\u0000${input.session}\u0000${String(input.turn ?? -1)}`,
@@ -8169,6 +8327,7 @@ export function apply(
     requestedAt?: number,
     appendGate?: { readonly wait: readonly Promise<void>[]; readonly done?: () => void },
     attemptSignal?: AbortSignal,
+    precomputedDefinitionEvents?: readonly DefinitionEvent[],
   ): Promise<boolean> => {
     // A stopped turn starts no review: every asynchronous step below re-checks
     // the caller's signal before a trigger may create or persist a run.
@@ -8210,7 +8369,7 @@ export function apply(
         if (stopped()) return false
         workspaceDefinitions = definitionsByWorkspace.get(workspace) ?? []
       }
-      const definitionEvents = definitionEventsOf(input, event, workspace)
+      const definitionEvents = precomputedDefinitionEvents ?? definitionEventsOf(input, event, workspace)
       const sessionSeen = seen.get(input.session) ?? new Map<string, number>()
       seen.set(input.session, sessionSeen)
       const records = evaluateEvent(installedTriggers(), event, sessionSeen, true, input.at)
@@ -8288,7 +8447,7 @@ export function apply(
     const entrySessionGeneration = sessionGeneration(input.session)
     await loadDefinitions(workspace)
     const workspaceDefinitions = definitionsByWorkspace.get(workspace) ?? []
-    const definitionEvents = definitionEventsOf(input, event, workspace)
+    const definitionEvents = precomputedDefinitionEvents ?? definitionEventsOf(input, event, workspace)
     const activeTriggerKinds = new Set(
       workspaceDefinitions
         .filter((definition) => definition.trigger.mode === 'active')
@@ -8439,6 +8598,30 @@ export function apply(
     }
     let preparedKnown = await prepareKnown()
     if (stopped()) return false
+    // Task selection reads the plan and every approval; prepare it outside
+    // workspace admission and revalidate its fingerprint under the hold.
+    const changedName =
+      event.kind === 'fs.change'
+        ? /^openspec\/changes\/([^/]+)\//u.exec(event.subject)?.[1]
+        : undefined
+    const taskPlanPath =
+      changedName !== undefined && /(?:^|\/)tasks\.md$/u.test(event.subject) ? event.subject : undefined
+    const taskPlanCreated = event.kind === 'fs.change' && event.change === 'created'
+    let preparedTaskSelection =
+      taskPlanPath !== undefined && changedName !== undefined
+        ? await prepareTaskSelection(
+            workspace,
+            input.session,
+            changedName,
+            taskPlanPath,
+            taskPlanCreated,
+          )
+        : undefined
+    let taskReviewUnits =
+      preparedTaskSelection !== undefined && changedName !== undefined
+        ? await reviewUnits(workspace, changedName).catch(() => undefined)
+        : undefined
+    if (stopped()) return false
     let releaseAdmission = async (): Promise<void> => undefined
     let acquiredHold = false
     const acquireRecordAdmission = async (): Promise<() => Promise<void>> => {
@@ -8486,11 +8669,30 @@ export function apply(
         (await readRunStoreProof(workspace, stopped)
           .then((proof) => proof.complete && proof.revision === expected)
           .catch(() => false))
-      if (fresh) break
+      const planCurrent =
+        taskPlanPath === undefined ||
+        recoveredFileFingerprint(workspace, taskPlanPath) === preparedTaskSelection?.fingerprint
+      if (fresh && planCurrent) break
       await releaseAdmission()
       acquiredHold = false
       if (stopped()) return false
-      preparedKnown = await prepareKnown()
+      if (!fresh) preparedKnown = await prepareKnown()
+      if (
+        !planCurrent &&
+        taskPlanPath !== undefined &&
+        changedName !== undefined
+      ) {
+        preparedTaskSelection = await prepareTaskSelection(
+          workspace,
+          input.session,
+          changedName,
+          taskPlanPath,
+          taskPlanCreated,
+        )
+        taskReviewUnits =
+          await reviewUnits(workspace, changedName).catch(() => undefined)
+        if (stopped()) return false
+      }
     }
     if (!acquiredHold) return false
     try {
@@ -8540,33 +8742,13 @@ export function apply(
       let startedThisEvent = 0
       const records = evaluateEvent(installedTriggers(), event, sessionSeen, true, input.at)
       const metrics = input.turn === undefined ? undefined : turnMetrics.get(input.session)
-      // The checked-task delta names the task a task-review run reads. It is
-      // computed here, not added to the observed fs.change event.
-      const changedName =
-        event.kind === 'fs.change'
-          ? /^openspec\/changes\/([^/]+)\//u.exec(event.subject)?.[1]
-          : undefined
       // A watcher notification is attributed to whichever session is active at
       // delivery time; it is content, not proof this session made the edit.
-      const taskReviewTaskIds =
-        changedName !== undefined && /(?:^|\/)tasks\.md$/u.test(event.subject)
-          ? await checkedTaskDelta(
-              workspace,
-              input.session,
-              changedName,
-              event.subject,
-              event.change === 'created',
-            )
-          : []
-      if (stopped()) return false
+      preparedTaskSelection?.apply()
+      const taskReviewTaskIds: readonly string[] = preparedTaskSelection?.delta ?? []
       // Lane-first selection over every checked task of the change: every
       // checked task of a resolvable section without a current PASS is one unit
       // covering the section's checked tasks.
-      const taskReviewUnits =
-        taskReviewTaskIds.length > 0 && changedName !== undefined
-          ? await reviewUnits(workspace, changedName)
-          : undefined
-      if (stopped()) return false
       // A plan edit removes work as well as adds it: reconcile the change's task
       // rows from the evaluated plan even when no task was newly checked.
       if (
@@ -8574,8 +8756,7 @@ export function apply(
         /(?:^|\/)tasks\.md$/u.test(event.subject) &&
         storedAuth !== undefined
       ) {
-        const reconciledUnits =
-          taskReviewUnits ?? (await reviewUnits(workspace, changedName).catch(() => undefined))
+        const reconciledUnits = taskReviewUnits
         if (stopped()) return false
         if (reconciledUnits !== undefined) {
           const title =
@@ -8656,7 +8837,7 @@ export function apply(
         specWrites.turn === input.turn &&
         specWrites.changes.has(change)
       let eventWorktreePromise: Promise<string | undefined> | undefined
-      const readinessByChange = new Map<string, boolean>()
+      const readinessByChange = new Map<string, { readonly ready: boolean; readonly specDigest?: string }>()
       const conditionsFor = async (
         definitionEvent: DefinitionEvent,
         change: string | undefined,
@@ -8693,24 +8874,29 @@ export function apply(
           needsIntegration &&
           !readinessByChange.has(conditionChange)
         ) {
-          readinessByChange.set(
+          const readiness = await integrationReadinessOf(
+            workspace,
             conditionChange,
-            await integrationReadinessOf(workspace, conditionChange, undefined, attemptSignal).then(
-              (readiness) => readiness.ready,
-              () => false,
-            ),
-          )
+            undefined,
+            attemptSignal,
+          ).catch(() => undefined)
+          readinessByChange.set(conditionChange, {
+            ready: readiness?.ready === true,
+            ...(readiness?.specDigest === undefined ? {} : { specDigest: readiness.specDigest }),
+          })
         }
-        const integrationReady =
+        const readiness =
           conditionChange !== undefined && needsIntegration
             ? readinessByChange.get(conditionChange)
             : undefined
+        const integrationReady = readiness?.ready
         let conditionContext: Awaited<ReturnType<typeof buildConditionContext>>
         try {
           conditionContext = await buildConditionContext({
             workspace,
             ...(conditionChange === undefined ? {} : { change: conditionChange }),
             ...(integrationReady === undefined ? {} : { integrationReady }),
+            ...(readiness?.specDigest === undefined ? {} : { specDigest: readiness.specDigest }),
             event: {
               kind: definitionEvent.kind,
               ...(definitionEvent.tool === undefined ? {} : { tool: definitionEvent.tool }),
@@ -9822,8 +10008,8 @@ export function apply(
    */
   const eventNeedsApplicationQueue = async (
     workspace: string,
-    input: JournalInput,
     event: ObservedEvent,
+    definitionEvents: readonly DefinitionEvent[],
   ): Promise<boolean> => {
     if (event.kind === 'agent.turn-stop' && syntheticStopEvents.has(event)) return false
     if (event.kind !== 'tool.result') return true
@@ -9834,7 +10020,6 @@ export function apply(
           .filter((definition) => definition.trigger.mode === 'active')
           .map((definition) => definition.trigger.kind),
       )
-      const definitionEvents = definitionEventsOf(input, event, workspace)
       return definitionEvents.some((definitionEvent) =>
         activeTriggerKinds.has(definitionEvent.kind),
       )
@@ -9856,44 +10041,67 @@ export function apply(
     stopped: () => boolean,
     turn: number,
   ): Promise<boolean> => {
-    const entries = failedRecordApplications.get(session)
-    if (entries === undefined) return true
-    const pending = [...entries.values()]
-      .filter((entry) => entry.ticket < boundary && entry.workspace === workspace)
-      .sort((left, right) => left.ticket - right.ticket)
-    for (const entry of pending) {
-      if (stopped() || pluginDisposed || turnCancelled(session, turn) || turnEnded(session, turn)) {
-        return false
-      }
-      if (Date.now() >= deadline) return false
-      const remaining = Math.max(1, deadline - Date.now())
-      const timeoutController = new AbortController()
-      const timer = setTimeout(() => timeoutController.abort(), remaining)
-      timer.unref?.()
-      const replaySignal =
-        signal === undefined
-          ? timeoutController.signal
-          : AbortSignal.any([signal, timeoutController.signal])
-      try {
-        const outcome = await entry.replay(replaySignal)
-        if (outcome === 'applied') {
-          forgetFailedRecordApplication(session, entry.ticket)
-        } else if (outcome === 'skipped') {
-          if (signal?.aborted === true || stopped() || timeoutController.signal.aborted) {
-            return false
-          }
-          forgetFailedRecordApplication(session, entry.ticket)
-        } else {
-          return false
+    const cancelledNow = (): boolean =>
+      stopped() || pluginDisposed || turnCancelled(session, turn) || turnEnded(session, turn)
+    const pause = (milliseconds: number): Promise<void> =>
+      new Promise((resolve) => {
+        let settled = false
+        const finish = (): void => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          signal?.removeEventListener('abort', finish)
+          resolve()
         }
-      } catch (error) {
-        publishListenerError(workspace, error)
-        return false
-      } finally {
-        clearTimeout(timer)
+        const timer = setTimeout(finish, milliseconds)
+        timer.unref?.()
+        signal?.addEventListener('abort', finish, { once: true })
+      })
+    for (;;) {
+      if (cancelledNow() || Date.now() >= deadline) return false
+      const pending = [
+        ...(failedRecordApplications.get(session)?.values() ?? []),
+      ]
+        .filter((entry) => entry.ticket < boundary && entry.workspace === workspace)
+        .sort((left, right) => left.ticket - right.ticket)
+      if (pending.length === 0) return true
+      let retryLater = false
+      for (const entry of pending) {
+        if (cancelledNow() || Date.now() >= deadline) return false
+        const remaining = Math.max(1, deadline - Date.now())
+        const timeoutController = new AbortController()
+        const timer = setTimeout(() => timeoutController.abort(), remaining)
+        timer.unref?.()
+        const replaySignal =
+          signal === undefined
+            ? timeoutController.signal
+            : AbortSignal.any([signal, timeoutController.signal])
+        try {
+          const outcome = await entry.replay(replaySignal)
+          if (outcome === 'applied') {
+            forgetFailedRecordApplication(session, entry.ticket)
+          } else if (outcome === 'skipped') {
+            if (signal?.aborted === true || stopped() || timeoutController.signal.aborted) {
+              return false
+            }
+            forgetFailedRecordApplication(session, entry.ticket)
+          } else {
+            retryLater = true
+            break
+          }
+        } catch (error) {
+          publishListenerError(workspace, error)
+          retryLater = true
+          break
+        } finally {
+          clearTimeout(timer)
+        }
       }
+      if (!retryLater) continue
+      const wait = Math.min(50, deadline - Date.now())
+      if (wait <= 0 || cancelledNow()) return false
+      await pause(wait)
     }
-    return true
   }
   const record = (
     workspace: string,
@@ -9979,6 +10187,7 @@ export function apply(
       batchClaimFinished = true
       batchClaims.finish(workspace, event.batch)
     }
+    let resolvedDefinitionEvents: readonly DefinitionEvent[] | undefined
     const runApplication = async (
       resolvedInput: JournalInput,
       wrapOwnClose: boolean,
@@ -9997,6 +10206,7 @@ export function apply(
           arrivalAt,
           appendGate,
           attemptSignal,
+          resolvedDefinitionEvents,
         )
       try {
         const applied = wrapOwnClose
@@ -10039,6 +10249,7 @@ export function apply(
             return
           }
           const resolvedInput = 'prepare' in input ? await input.prepare() : input
+          resolvedDefinitionEvents = definitionEventsOf(resolvedInput, event, workspace)
           const ticketDetails = ticketState.details[ticket]
           if (ticketDetails !== undefined) {
             ticketDetails.kind = resolvedInput.kind
@@ -10051,7 +10262,8 @@ export function apply(
             return
           }
           const needsApplication =
-            deferredStop || (await eventNeedsApplicationQueue(workspace, resolvedInput, event))
+            deferredStop ||
+            (await eventNeedsApplicationQueue(workspace, event, resolvedDefinitionEvents))
           if (ticketDetails !== undefined) ticketDetails.significant = needsApplication
           if (isCancelled()) {
             releaseOrder()
@@ -13643,9 +13855,10 @@ export function apply(
     workspace: string,
     runId: string,
     auth: HostAuth,
+    cancelled?: () => boolean,
   ): Promise<void> => {
     await withRunLock(workspace, runId, () =>
-      retirePolicyPendingLocked(workspace, runId, auth),
+      retirePolicyPendingLocked(workspace, runId, auth, cancelled),
     ).catch(() => undefined)
   }
   /** The locked form for callers already holding the per-run lifecycle lock. */
@@ -13653,8 +13866,11 @@ export function apply(
     workspace: string,
     runId: string,
     auth: HostAuth,
+    cancelled?: () => boolean,
   ): Promise<void> => {
+    if (cancelled?.() === true) return
     const current = await readAuthenticatedRun(workspace, runId, auth).catch(() => undefined)
+    if (cancelled?.() === true) return
     if (current === undefined || current.status !== 'interrupted') return
     if (
       current.context.explicitReview !== true ||
@@ -13664,7 +13880,7 @@ export function apply(
     }
     const retired = consumeReviewRequest(current)
     if (retired === current) return
-    await writeCommit(workspace, retired, auth).catch(() => undefined)
+    await writeCommit(workspace, retired, auth, cancelled).catch(() => undefined)
   }
   const settledReviewsByWorkspace = new WorkspaceKeyedMap<readonly ReviewSettledEntry[]>()
   /**
@@ -17382,6 +17598,7 @@ export function apply(
         typeof policyChange === 'string' &&
         CHANGE_NAME.test(policyChange)
       ) {
+        const policyReview = policyStep.review
         const policyRecordId =
           typeof input.context.taskId === 'string'
             ? input.context.taskId
@@ -17390,37 +17607,44 @@ export function apply(
                 input.context.section !== ''
               ? sectionRecordId(input.context.section)
               : undefined
-        let covered: string[] | undefined = Array.isArray(input.context.taskIds)
-          ? input.context.taskIds.filter((id): id is string => typeof id === 'string')
-          : undefined
-        if (covered === undefined && policyStep.review.scope === 'task') {
-          if (typeof input.context.section === 'string' && input.context.section !== '') {
-            try {
-              const plan = await readTasksPlan(input.workspace, policyChange)
-              covered = resolveTaskSection(plan, input.context.section, policyChange).covered.map(
-                (task) => task.id,
-              )
-            } catch {
-              covered = undefined
-            }
-          } else if (typeof input.context.taskId === 'string') {
-            covered = [input.context.taskId]
-          }
-        }
-        const conflictAt =
-          policyStep.review.phase === 'integration'
-            ? await currentConflictAt(input.workspace, policyChange).catch(() => undefined)
+        const preparedPolicy = await prepareOutside(async () => {
+          if (stoppedNow()) throw new AdmissionLostError()
+          let covered: string[] | undefined = Array.isArray(input.context.taskIds)
+            ? input.context.taskIds.filter((id): id is string => typeof id === 'string')
             : undefined
-        const refusal = await policyRefusalFor({
-          workspace: input.workspace,
-          definition: input.definition,
-          step: policyStep,
-          change: policyChange,
-          ...(policyRecordId === undefined ? {} : { recordId: policyRecordId }),
-          ...(policyStep.review.scope === 'task' && covered !== undefined ? { covered } : {}),
-          ...(conflictAt === undefined ? {} : { conflictAt }),
-          readRuns: async () => input.runs,
-        }).catch(() => undefined)
+          if (covered === undefined && policyReview.scope === 'task') {
+            if (typeof input.context.section === 'string' && input.context.section !== '') {
+              try {
+                const plan = await readTasksPlan(input.workspace, policyChange)
+                covered = resolveTaskSection(plan, input.context.section, policyChange).covered.map(
+                  (task) => task.id,
+                )
+              } catch {
+                covered = undefined
+              }
+            } else if (typeof input.context.taskId === 'string') {
+              covered = [input.context.taskId]
+            }
+          }
+          const conflictAt =
+            policyReview.phase === 'integration'
+              ? await currentConflictAt(input.workspace, policyChange).catch(() => undefined)
+              : undefined
+          const refusal = await policyRefusalFor({
+            workspace: input.workspace,
+            definition: input.definition,
+            step: policyStep,
+            change: policyChange,
+            ...(policyRecordId === undefined ? {} : { recordId: policyRecordId }),
+            ...(policyReview.scope === 'task' && covered !== undefined ? { covered } : {}),
+            ...(conflictAt === undefined ? {} : { conflictAt }),
+            ...(input.signal === undefined ? {} : { signal: input.signal }),
+            readRuns: async () => runs,
+          }).catch(() => undefined)
+          return refusal
+        })
+        if (stoppedNow()) return { kind: 'stopped' }
+        const refusal = preparedPolicy
         if (refusal?.blocked === true) {
           const record = refusal.record
           const resolvedReviewer = resolveReviewer(reviewers, policyStep.review.target)
@@ -17451,7 +17675,7 @@ export function apply(
               policyStep.review?.scope === 'task'
                 ? reviewKeyOfContext(policyStep, { ...input.context, name: policyChange })
                 : undefined
-            for (const run of input.runs) {
+            for (const run of runs) {
               if (
                 run.status !== 'interrupted' ||
                 run.session !== input.sessionId ||
@@ -17473,8 +17697,10 @@ export function apply(
               retireIds.add(run.id)
             }
             for (const runId of retireIds) {
-              await retirePolicyPending(input.workspace, runId, input.auth)
+              if (stoppedNow()) return { kind: 'stopped' }
+              await retirePolicyPending(input.workspace, runId, input.auth, stoppedNow)
             }
+            if (stoppedNow()) return { kind: 'stopped' }
             if (input.explicit) {
               return {
                 kind: 'refused',
@@ -17503,25 +17729,30 @@ export function apply(
     const stampReviewReservation = async (
       run: WorkflowRun,
       alreadyLocked = false,
-    ): Promise<WorkflowRun> => {
+    ): Promise<WorkflowRun | undefined> => {
       const stepId = reservationStepId
       if (stepId === undefined) return run
       const admittedAt = journal.time()
       // A resume path already holds the run's lifecycle lock; taking it again
       // would wait on itself. The fresh path takes it here.
-      const stamp = async (): Promise<WorkflowRun> => {
-        if (!alreadyLocked && stoppedNow()) return run
+      const stamp = async (): Promise<WorkflowRun | undefined> => {
+        if (stoppedNow()) return undefined
         const current = await readAuthenticatedRun(input.workspace, run.id, input.auth)
-        if (current === undefined) return run
-        if (!alreadyLocked && stoppedNow()) return current
+        if (current === undefined) return undefined
+        if (stoppedNow()) return undefined
         const phases = current.steps.find((step) => step.id === stepId)?.phases
         if (phases?.requestedAt !== undefined && phases.admittedAt !== undefined) return current
         const stamped = stampReviewPhase(current, stepId, {
           ...(phases?.requestedAt === undefined ? { requestedAt } : {}),
           ...(phases?.admittedAt === undefined ? { admittedAt } : {}),
         })
-        await writeCommit(input.workspace, stamped, input.auth).catch(() => false)
-        return stamped
+        const written = await writeCommit(
+          input.workspace,
+          stamped,
+          input.auth,
+          stoppedNow,
+        ).catch(() => false)
+        return written ? stamped : undefined
       }
       return alreadyLocked ? stamp() : withRunLock(input.workspace, run.id, stamp)
     }
@@ -17957,6 +18188,15 @@ export function apply(
           return { kind: 'stopped' }
         }
         const admitted = await stampReviewReservation(run)
+        if (admitted === undefined) {
+          await withdrawFreshRun(run)
+          return stoppedNow()
+            ? { kind: 'stopped' }
+            : {
+                kind: 'failed',
+                reason: 'the review reservation could not be persisted; retry the start',
+              }
+        }
         if (stoppedNow()) {
           await withdrawFreshRun(admitted)
           return { kind: 'stopped' }
@@ -18105,7 +18345,7 @@ export function apply(
       }
       return await liveReviewCoverage({ ...coverageInput, runs, wholeFacts })
     }
-    const ensureCheckedFactsCurrent = async (): Promise<void> => {
+    const ensureCheckedFactsCurrentNow = async (): Promise<void> => {
       if (stoppedNow()) throw new AdmissionLostError()
       if (!(await selectionCurrent())) throw new SelectionChangedError()
       const expectedRevision = preparedWholeFacts?.revision ?? checkedIntegrationRevision
@@ -18131,6 +18371,10 @@ export function apply(
           throw new ReviewInputsMovedError()
         }
       }
+      if (stoppedNow()) throw new AdmissionLostError()
+    }
+    const ensureCheckedFactsCurrent = async (): Promise<void> => {
+      if (stoppedNow()) throw new AdmissionLostError()
       if (integrationReview && earlyChange !== undefined) {
         const readiness = await prepareOutside(() =>
           integrationReadinessOfUncached(
@@ -18142,29 +18386,8 @@ export function apply(
         )
         if (stoppedNow()) throw new AdmissionLostError()
         if (!readiness.ready) throw new ReviewInputsMovedError()
-        if (
-          expectedRevision !== undefined &&
-          reviewedInputsRevision() !== expectedRevision
-        ) {
-          throw new ReviewInputsMovedError()
-        }
-        if (
-          expectedPlan !== undefined &&
-          reviewPlanPath !== undefined &&
-          (await planVersionOf(reviewPlanPath)) !== expectedPlan
-        ) {
-          throw new ReviewInputsMovedError()
-        }
-        if (conflictReview && earlyChange !== undefined) {
-          const currentConflict = await currentConflictAt(input.workspace, earlyChange).catch(
-            () => undefined,
-          )
-          if (!sameConflictIdentity(currentConflict, preparedConflictAt)) {
-            throw new ReviewInputsMovedError()
-          }
-        }
       }
-      if (stoppedNow()) throw new AdmissionLostError()
+      await ensureCheckedFactsCurrentNow()
     }
     const recordId = typeof input.context.taskId === 'string' ? input.context.taskId : undefined
     if (input.historyComplete === false) {
@@ -18296,6 +18519,7 @@ export function apply(
             prepareRecoveredRun(input.workspace, recoveredTarget, input.signal),
           )
           if (preparedRecovery !== undefined) {
+            await ensureCheckedFactsCurrent()
             await withRunLock(input.workspace, recoveredTarget.id, async () => {
               if (stoppedNow()) {
                 decision = { kind: 'stopped' }
@@ -18316,7 +18540,7 @@ export function apply(
               ) {
                 return
               }
-              await ensureCheckedFactsCurrent()
+              await ensureCheckedFactsCurrentNow()
               if (stoppedNow()) {
                 decision = { kind: 'stopped' }
                 return
@@ -18491,6 +18715,10 @@ export function apply(
         prepareRecoveredRun(input.workspace, candidate, input.signal),
       )
     }
+    // Heavy readiness preparation finishes before the per-run lock; the
+    // coverage below is then computed from the history refreshed by its final
+    // admission reacquisition and held through the authoritative write.
+    await ensureCheckedFactsCurrent()
     let candidateCoverage: { complete?: WorkflowRun; partial?: WorkflowRun } | undefined
     if (
       candidateSelection.kind === 'ok' &&
@@ -18521,7 +18749,7 @@ export function apply(
         current = undefined
       }
       if (current === undefined) return
-      await ensureCheckedFactsCurrent()
+      await ensureCheckedFactsCurrentNow()
       // A pinned target must still satisfy its own eligibility under the lock:
       // another start may have resumed or consumed it between discovery and
       // this read. An explicit retry needs its unconsumed request; an adoption
@@ -18581,7 +18809,7 @@ export function apply(
           return
         }
         if (preparedCandidateRecovery === undefined) throw new ReviewInputsMovedError()
-        await ensureCheckedFactsCurrent()
+        await ensureCheckedFactsCurrentNow()
         if (stoppedNow()) {
           decision = { kind: 'stopped' }
           return
@@ -18635,7 +18863,7 @@ export function apply(
       // The refreshed selection must still name the same unit key; a moved key
       // is a different unit and falls back to a fresh run.
       if (reviewKeyOfContext(step, refreshed.context) !== reviewKey) return
-      await ensureCheckedFactsCurrent()
+      await ensureCheckedFactsCurrentNow()
       if (stoppedNow()) {
         decision = { kind: 'stopped' }
         return
@@ -18716,9 +18944,25 @@ export function apply(
               `${input.workspace}\u0000${input.definition.id}\u0000${reviewKey}`,
               current.id,
             )
+            const admitted = await stampReviewReservation(nextRun, true)
+            if (admitted === undefined) {
+              await writeCommit(
+                input.workspace,
+                interruptEndedRun(prior, true, journal.time()) ?? prior,
+                input.auth,
+              ).catch(() => undefined)
+              bumpRunGeneration(current.id)
+              decision = stoppedNow()
+                ? { kind: 'stopped' }
+                : {
+                    kind: 'failed',
+                    reason: 'the review reservation could not be persisted; retry the start',
+                  }
+              return
+            }
             decision = {
               kind: 'started',
-              run: await stampReviewReservation(nextRun, true),
+              run: admitted,
               generation: runGeneration(current.id),
               resumed: true,
               resumedPrior: prior,
@@ -18782,9 +19026,25 @@ export function apply(
           `${input.workspace}\u0000${input.definition.id}\u0000${reviewKey}`,
           current.id,
         )
+        const admitted = await stampReviewReservation(rebound, true)
+        if (admitted === undefined) {
+          await writeCommit(
+            input.workspace,
+            interruptEndedRun(prior, true, journal.time()) ?? prior,
+            input.auth,
+          ).catch(() => undefined)
+          bumpRunGeneration(current.id)
+          decision = stoppedNow()
+            ? { kind: 'stopped' }
+            : {
+                kind: 'failed',
+                reason: 'the review reservation could not be persisted; retry the start',
+              }
+          return
+        }
         decision = {
           kind: 'started',
-          run: await stampReviewReservation(rebound, true),
+          run: admitted,
           generation: runGeneration(current.id),
           resumed: true,
           resumedPrior: prior,
@@ -23681,7 +23941,8 @@ export function apply(
         definitions,
         runs,
         stopped,
-        factSignal,
+        attemptSignal,
+        payload.turn,
       )
       for (const [id, settled] of reclaimed) {
         const index = runs.findIndex((entry) => entry.id === id)
@@ -28752,29 +29013,107 @@ export function apply(
                     readonly reason?: string
                     readonly text?: string
                   } = { ok: false, reason: 'the policy recovery round was not admitted' }
-                  const release = await acquireAdmission(workspace)
+                  let target: Awaited<ReturnType<typeof policyRecoveryTarget>>
                   try {
-                    const target = await withRunLock(workspace, runId, () =>
-                      policyRecoveryTarget(runId),
-                    )
-                    if (!target.ok) return { ok: false, reason: target.reason }
-                    if (policyRecoveryBindingKey(target.binding) !== pending.bindingKey) {
-                      return {
-                        ok: false,
-                        reason:
-                          'the refusal, reviewed inputs, or reviewer configuration changed while the confirmation was pending; the refusal remains in effect',
-                      }
+                    target = await policyRecoveryTarget(runId)
+                  } catch (error) {
+                    return { ok: false, reason: boundedError(error) }
+                  }
+                  if (!target.ok) return { ok: false, reason: target.reason }
+                  if (policyRecoveryBindingKey(target.binding) !== pending.bindingKey) {
+                    return {
+                      ok: false,
+                      reason:
+                        'the refusal, reviewed inputs, or reviewer configuration changed while the confirmation was pending; the refusal remains in effect',
                     }
-                    const listing = await listAuthenticatedRunsReporting(workspace, auth).catch(
-                      () => undefined,
-                    )
-                    if (listing === undefined || !listing.complete) {
-                      return {
-                        ok: false,
-                        reason:
-                          'the run history could not be read completely, so no policy recovery round was admitted',
+                  }
+                  const preparedChangeDirectory = `openspec/changes/${target.change}`
+                  const recordFingerprint = recoveredFileFingerprint(
+                    workspace,
+                    target.binding.recordPath,
+                  )
+                  const tasksFingerprint = recoveredFileFingerprint(
+                    workspace,
+                    `${preparedChangeDirectory}/tasks.md`,
+                  )
+                  const markerFingerprint = recoveredFileFingerprint(
+                    workspace,
+                    'openspec/review-approval.json',
+                  )
+                  let admissionHeld = false
+                  let release: () => Promise<void> = async () => undefined
+                  let currentListing: { readonly runs: WorkflowRun[]; revision: string } | undefined
+                  const releasePreparation = async (): Promise<void> => {
+                    if (!admissionHeld) return
+                    admissionHeld = false
+                    await release()
+                  }
+                  const reacquireCommit = async (): Promise<boolean> => {
+                    if (admissionHeld) return true
+                    for (let attempt = 0; attempt < 64; attempt += 1) {
+                      if (pluginDisposed) return false
+                      const next = await listAuthenticatedRunsReporting(workspace, auth).catch(
+                        () => undefined,
+                      )
+                      if (next === undefined || !next.complete || next.revision === undefined) {
+                        return false
                       }
+                      const nextRelease = await acquireAdmission(workspace).catch(() => undefined)
+                      if (nextRelease === undefined) return false
+                      if (pluginDisposed) {
+                        await nextRelease().catch(() => undefined)
+                        return false
+                      }
+                      const proof = await readRunStoreProof(workspace).catch(() => undefined)
+                      if (proof?.complete === true && proof.revision === next.revision) {
+                        release = nextRelease
+                        admissionHeld = true
+                        currentListing = { runs: [...next.runs], revision: next.revision }
+                        return true
+                      }
+                      await nextRelease().catch(() => undefined)
                     }
+                    return false
+                  }
+                  if (!(await reacquireCommit())) {
+                    return {
+                      ok: false,
+                      reason:
+                        'the run history could not be read completely, so no policy recovery round was admitted',
+                    }
+                  }
+                  try {
+                    let stale: string | undefined
+                    await withRunLock(workspace, runId, async () => {
+                      const current = await readAuthenticatedRun(workspace, runId, auth).catch(
+                        () => undefined,
+                      )
+                      if (
+                        current === undefined ||
+                        current.updatedAt !== target.run.updatedAt ||
+                        current.status !== target.run.status
+                      ) {
+                        stale =
+                          'the refused run changed while the confirmation was pending; the refusal remains in effect'
+                        return
+                      }
+                      if (
+                        recoveredFileFingerprint(workspace, target.binding.recordPath) !==
+                          recordFingerprint ||
+                        recoveredFileFingerprint(
+                          workspace,
+                          `${preparedChangeDirectory}/tasks.md`,
+                        ) !== tasksFingerprint ||
+                        recoveredFileFingerprint(workspace, 'openspec/review-approval.json') !==
+                          markerFingerprint
+                      ) {
+                        stale =
+                          'the refusal, reviewed inputs, or reviewer configuration changed while the confirmation was pending; the refusal remains in effect'
+                      }
+                    }).catch(() => {
+                      stale = 'the refused run could not be revalidated; retry'
+                    })
+                    if (stale !== undefined) return { ok: false, reason: stale }
                     policyRecovery.authorize(target.binding)
                     authorized = target.binding
                     const context = { ...target.run.context, explicitReview: true }
@@ -28789,8 +29128,13 @@ export function apply(
                       context,
                       explicit: true,
                       requestedAt: journal.time(),
-                      runs: [...listing.runs],
+                      runs: currentListing?.runs ?? [],
                       historyComplete: true,
+                      admission: {
+                        release: releasePreparation,
+                        reacquire: reacquireCommit,
+                        runs: () => currentListing?.runs ?? [],
+                      },
                       create: (selection, cancelled) =>
                         startRunForUnlocked(
                           workspace,
@@ -28843,7 +29187,7 @@ export function apply(
                     result = { ok: false, reason: boundedError(error) }
                   } finally {
                     if (authorized !== undefined) policyRecovery.revoke(authorized)
-                    await release()
+                    await releasePreparation()
                   }
                   if (advance !== undefined) {
                     const legacy = legacySignalState()
