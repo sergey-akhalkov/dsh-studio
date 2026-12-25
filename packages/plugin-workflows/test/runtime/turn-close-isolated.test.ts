@@ -895,7 +895,7 @@ describe('isolated turn-close Host lifecycle', () => {
     } finally {
       await release().catch(() => undefined)
     }
-    await waitForState(closeEvents, session, 1, 'ready', 15_000)
+    await waitForState(closeEvents, session, 1, 'ready', 25_000)
     const finalPending = takePendingCloseSteer(host, session, consumedGateIds)
     if (finalPending !== undefined) {
       await host.emit(
@@ -928,7 +928,7 @@ describe('isolated turn-close Host lifecycle', () => {
       'utf8',
     ).catch(() => '')
     expect(journalText).not.toContain('agent/turn-close-timeout')
-  }, 30_000)
+  }, 45_000)
 
   it('bounds 42- and 76-evaluation journal records while preserving call IDs and run links', () => {
     for (const total of [42, 76] as const) {

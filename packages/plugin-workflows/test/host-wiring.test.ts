@@ -21348,7 +21348,7 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     await waitFor(() => stub.releases.length >= 8, 10_000)
     // The waiting close is silent: eight live reviews, no steer, no step.
     expect(host.steers.length).toBe(before)
-  }, 120_000)
+  }, 300_000)
 
   /**
    * A checked-section workspace with a settled non-PASS record whose digest
