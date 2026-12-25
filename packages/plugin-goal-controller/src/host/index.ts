@@ -1702,6 +1702,7 @@ function reconstructJournalDependency(
       blockedReason: { code: 'owner-action-required', message: latest.message },
     },
     latest.time,
+    latest.time,
   )
   return { ...blocker, revision: goal.revision }
 }
@@ -1851,15 +1852,14 @@ function obligationTaskIds(
 ): string[] {
   const escapedRule = obligation.rule.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
   const escapedChange = obligation.change.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
-  const pattern = new RegExp(
-    `\\b${escapedRule}\\b[^\\r\\n]{0,80}?\\b(?:for|of|on)\\s+${escapedChange}([^\\r\\n]*)`,
-    'giu',
-  )
+  const rulePattern = new RegExp(`\\b${escapedRule}\\b`, 'giu')
+  const starts = [...criterion.matchAll(rulePattern)].map((match) => match.index ?? 0)
+  const changePattern = new RegExp(`\\b${escapedChange}(?![A-Za-z0-9._-])`, 'iu')
   const ids = new Set<string>()
-  for (const match of criterion.matchAll(pattern)) {
-    const tail =
-      (match[1] ?? '').split(/\b(?:task-review|spec-review|integration-review)\b/iu)[0] ?? ''
-    for (const id of tail.toLowerCase().match(/[0-9a-f]{16}/gu) ?? []) ids.add(id)
+  for (let index = 0; index < starts.length; index += 1) {
+    const segment = criterion.slice(starts[index], starts[index + 1] ?? criterion.length)
+    if (!changePattern.test(segment)) continue
+    for (const id of segment.toLowerCase().match(/[0-9a-f]{16}/gu) ?? []) ids.add(id)
   }
   return [...ids]
 }
@@ -2115,7 +2115,11 @@ export async function verifyMechanicalEvidence(input: {
           const tokens = requiredContentTokens(criterion, path.relative)
           if (tokens.length > 0) {
             const content = (await readFile(path.absolute)).toString('utf8')
-            if (tokens.some((token) => !content.includes(token))) invalidFileEvidence = true
+            const removal = /^\s*(?:remove|delete)\b/iu.test(criterion)
+            if (
+              tokens.some((token) => (removal ? content.includes(token) : !content.includes(token)))
+            )
+              invalidFileEvidence = true
           }
         } catch {
           invalidFileEvidence = true
@@ -3074,10 +3078,6 @@ export class GoalControllerRuntime {
           blocker: previousRecord.blocker,
           event: assessmentEvent,
         })
-        if (ownerMessageSignature(agent) !== beforeAssessmentOwner) {
-          this.enqueue(state, { event: { kind: 'owner-message' } })
-          return
-        }
         if (assessment?.independentWork === true) {
           independentWork = true
           independentWorkAction = assessment.nextAction
@@ -3094,6 +3094,13 @@ export class GoalControllerRuntime {
       } catch {
         if (event.kind === 'worker-event') independentWork = undefined
         else syntheticWorker = pendingEvidence !== undefined
+      }
+      if (ownerMessageSignature(agent) !== beforeAssessmentOwner) {
+        independentWork = undefined
+        independentWorkAction = undefined
+        assessmentComplete = false
+        syntheticWorker = false
+        this.enqueue(state, { event: { kind: 'owner-message' } })
       }
     }
     const controllerEvent: ControllerEvent =

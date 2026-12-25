@@ -631,6 +631,15 @@ export function validateBlockerProposal(
       retryable: true,
     }
   }
+  if (check.ok !== true && check.ok !== false) {
+    return {
+      ok: false,
+      reason: 'independent blocker validation returned a malformed conclusion',
+      nextAction:
+        'Retry blocker validation automatically; continue safe authorized work meanwhile.',
+      retryable: true,
+    }
+  }
   if (!check.ok) {
     return {
       ok: false,
@@ -687,7 +696,7 @@ function criteriaFor(objective: string): readonly string[] {
   if (normalized.length === 0) return [objective]
   if (
     /^(?:without\b|documentation only\b)/iu.test(normalized) ||
-    /\bexplain how to\b|\bdescribe how to\b|\bdocument how to\b/iu.test(normalized)
+    /\bdescribe how to\b|\bdocument how to\b/iu.test(normalized)
   ) {
     return [normalized]
   }
@@ -705,9 +714,13 @@ function criteriaFor(objective: string): readonly string[] {
   for (const piece of pieces) {
     const previous = criteria.at(-1)
     const sourceQualified = previous !== undefined && qualifier.test(previous)
+    const descriptiveContinuation =
+      previous !== undefined &&
+      /\b(?:explain|describe|document)\b/iu.test(previous) &&
+      !/\b(?:task-review|spec-review|integration-review)\b/iu.test(previous)
     if (
       criteria.length === 0 ||
-      imperative.test(piece) ||
+      (!descriptiveContinuation && imperative.test(piece)) ||
       (standalonePiece.test(piece) && !sourceQualified)
     ) {
       criteria.push(piece)
@@ -2312,6 +2325,16 @@ export function decide(input: {
       ((raw as { missing?: unknown }).missing === undefined ||
         (Array.isArray((raw as { missing?: unknown }).missing) &&
           (raw as { missing: unknown[] }).missing.every((entry) => typeof entry === 'string'))) &&
+      ((raw as { mechanicalGaps?: unknown }).mechanicalGaps === undefined ||
+        (Array.isArray((raw as { mechanicalGaps?: unknown }).mechanicalGaps) &&
+          (raw as { mechanicalGaps: unknown[] }).mechanicalGaps.every(
+            (entry) => typeof entry === 'string',
+          ))) &&
+      ((raw as { semanticNeeded?: unknown }).semanticNeeded === undefined ||
+        (Array.isArray((raw as { semanticNeeded?: unknown }).semanticNeeded) &&
+          (raw as { semanticNeeded: unknown[] }).semanticNeeded.every(
+            (entry) => typeof entry === 'string',
+          ))) &&
       ((raw as { scopeChanges?: unknown }).scopeChanges === undefined ||
         (Array.isArray((raw as { scopeChanges?: unknown }).scopeChanges) &&
           (raw as { scopeChanges: unknown[] }).scopeChanges.every(
@@ -3866,8 +3889,19 @@ export function validatePersistedRecord(value: unknown): value is ExecutionRecor
     if (result !== undefined) {
       if (typeof result !== 'object' || result === null) return false
       if (
+        (result.mechanicalGaps !== undefined &&
+          (!Array.isArray(result.mechanicalGaps) ||
+            result.mechanicalGaps.some((entry) => typeof entry !== 'string'))) ||
+        (result.semanticNeeded !== undefined &&
+          (!Array.isArray(result.semanticNeeded) ||
+            result.semanticNeeded.some((entry) => typeof entry !== 'string')))
+      )
+        return false
+      if (
         result.verified === true &&
         ((Array.isArray(result.missing) && result.missing.length > 0) ||
+          (Array.isArray(result.mechanicalGaps) && result.mechanicalGaps.length > 0) ||
+          (Array.isArray(result.semanticNeeded) && result.semanticNeeded.length > 0) ||
           result.unavailable === true ||
           result.malformed === true)
       )
