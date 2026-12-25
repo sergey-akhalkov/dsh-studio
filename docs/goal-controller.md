@@ -66,12 +66,16 @@ decision function in `lib/index.js` with table-driven tests.
   checks supply no blocker evidence and stay retryable. A structured proposal
   cannot self-confirm.
 - The resolver runs every `ownerDependencyProbes` entry matching the blocker
-  category as an OS process without a shell. Exit code 0 is `resolved`,
-  non-zero is `unresolved`, and a spawn error/timeout is `unknown`. The process
-  receives the goal revision, category, action, and session id in environment
-  variables. A profile configures probes for its real dependencies (for example
-  an MFA/payment state check); with no matching probe the controller stays
-  waiting instead of guessing.
+  category as an asynchronous, time-bounded OS process without a shell. Exit
+  code 0 is `resolved`, non-zero is `unresolved`, and a spawn error/timeout is
+  `unknown`. The process receives the goal revision, category, action, and
+  session id in environment variables. With no matching probe,
+  `owner-held-data` and `authority` dependencies are re-evaluated by the
+  independent evaluator from the ordered owner messages after validation
+  (honoring later corrections and revocations); `payment`, `login`, `mfa`, and
+  `physical-access` stay `unknown` and the goal remains `WAITING_USER` until a
+  profile configures a probe for its real dependency. The shipped defaults
+  configure no probes.
 - Completion is a verification proposal. Current evidence must cover every
   accepted criterion for the current revision; missing evidence becomes
   corrective work and unavailable/malformed verification schedules a retry.
@@ -141,7 +145,9 @@ Known limits:
   preset is unavailable, the controller rejects blockers and marks semantic
   verification unavailable, retrying automatically instead of self-approving.
 - Owner-dependency resolution depends on the profile's
-  `ownerDependencyProbes`; without a matching probe the dependency stays
-  unresolved and the goal stays `WAITING_USER`.
-- The installed Desktop runtime observed on this machine is 0.3.0-rc.3, outside
+  `ownerDependencyProbes`. Without a matching probe, `owner-held-data` and
+  `authority` are resolved by the independent owner-message evaluator, while
+  `payment`, `login`, `mfa`, and `physical-access` stay unresolved and the goal
+  remains `WAITING_USER`.
+- The installed Desktop runtime observed on this machine is 0.3.0-rc.5, outside
   the repository's supported `enginesDsh` range, and was not used for the probes.
