@@ -1511,6 +1511,29 @@ function reconcileGoalState(
     }
   }
   if (previous.state === 'COMPLETED') {
+    const stored = previous.verification
+    if (
+      stored !== undefined &&
+      stored.proposalRevision === goal.revision &&
+      stored.evidence.length > 0
+    ) {
+      return {
+        record: withDefined(previous, {
+          state: 'READY',
+          nextDueAt: now,
+          completedAt: undefined,
+          verification: { ...stored, result: undefined },
+          nextAction: 'Re-verify stored completion evidence against the current revision.',
+          lastDecision: {
+            at: now,
+            code: 'reverify-completion',
+            reason: 'persisted completion evidence requires fresh independent verification',
+          },
+        }),
+        changed: true,
+        verify: true,
+      }
+    }
     return {
       record: withDefined(previous, {
         state: 'READY',
