@@ -23941,7 +23941,7 @@ export function apply(
         definitions,
         runs,
         stopped,
-        factSignal,
+        attemptSignal,
         payload.turn,
       )
       for (const [id, settled] of reclaimed) {

@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { acquireFileLock } from '../src/host/admission-lock.ts'
 import { currentSpecDigest, verifyObligationUnfulfilled } from '../src/host/evidence.ts'
@@ -48,10 +49,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       const target = String(args[1]).replaceAll('\\', '/')
       if (target.includes('/.dsh/workflows/runs/') && target.endsWith('.json')) {
         faults.runRenameCount += 1
-        if (
-          faults.failRunRenameAt > 0 &&
-          faults.runRenameCount === faults.failRunRenameAt
-        ) {
+        if (faults.failRunRenameAt > 0 && faults.runRenameCount === faults.failRunRenameAt) {
           throw Object.assign(new Error('injected run write EIO'), { code: 'EIO' })
         }
       }
@@ -91,7 +89,11 @@ async function gitWorkspace(): Promise<string> {
   await writeFile(join(changeDir, 'proposal.md'), '# Proposal\n', 'utf8')
   await writeFile(join(changeDir, 'design.md'), '# Design\n', 'utf8')
   await writeFile(join(changeDir, 'specs', 'auth', 'spec.md'), '# Spec\n', 'utf8')
-  await writeFile(join(changeDir, 'tasks.md'), '# Tasks\n\n## 1. Engine\n\n- [x] 1.1 Only task\n', 'utf8')
+  await writeFile(
+    join(changeDir, 'tasks.md'),
+    '# Tasks\n\n## 1. Engine\n\n- [x] 1.1 Only task\n',
+    'utf8',
+  )
   const git = (...args: string[]): void => {
     execFileSync('git', args, { cwd: workspace, stdio: 'ignore' })
   }
@@ -114,8 +116,12 @@ interface HostHarness {
   readonly agent: Record<string, unknown>
   readonly toolDefinitions: Array<Record<string, unknown>>
   readonly commands: Array<Record<string, unknown>>
+  readonly steers: Array<Record<string, unknown>>
+  emit(name: string, ...args: unknown[]): Promise<unknown>
   dispose(): void
-  mutationReceipt(requestId: string): { status?: string; reason?: string; runId?: string } | undefined
+  mutationReceipt(
+    requestId: string,
+  ): { status?: string; reason?: string; runId?: string } | undefined
 }
 
 function fakeHost(
@@ -128,6 +134,13 @@ function fakeHost(
   const toolDefinitions: Array<Record<string, unknown>> = []
   const commands: Array<Record<string, unknown>> = []
   const effectCleanups: Array<() => void> = []
+  const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>()
+  const steers: Array<Record<string, unknown>> = []
+  const tools = new Map<string, unknown>([
+    ['work_checkpoint', { name: 'work_checkpoint' }],
+    ['read', { name: 'read' }],
+    ['write', { name: 'write' }],
+  ])
   const agent = {
     id: SESSION,
     session: {
@@ -136,7 +149,9 @@ function fakeHost(
       snapshotEvents: () => [],
     },
     ctx: { on: () => () => {} },
-    steer: () => {},
+    steer: (message: unknown) => {
+      steers.push(message as Record<string, unknown>)
+    },
     inject: () => {},
     inbox: { remove: () => true },
   }
@@ -164,10 +179,11 @@ function fakeHost(
       if (name === 'systemPrompt') return { context: () => () => {} }
       if (name === 'tools') {
         return {
-          get: () => undefined,
-          register: (definition: unknown) => {
+          get: (toolName: string) => tools.get(toolName),
+          register: (definition: { name: string }) => {
             toolDefinitions.push(definition as Record<string, unknown>)
-            return () => {}
+            tools.set(definition.name, definition)
+            return () => tools.delete(definition.name)
           },
         }
       }
@@ -186,7 +202,12 @@ function fakeHost(
     provide(name: string, value: unknown): void {
       provided.set(name, value)
     },
-    on: () => () => {},
+    on: (name: string, listener: (...args: unknown[]) => unknown): (() => void) => {
+      const list = listeners.get(name) ?? []
+      list.push(listener)
+      listeners.set(name, list)
+      return () => {}
+    },
     effect(callback: () => () => void): () => void {
       const cleanup = callback()
       if (typeof cleanup === 'function') effectCleanups.push(cleanup)
@@ -198,6 +219,22 @@ function fakeHost(
     agent,
     toolDefinitions,
     commands,
+    steers,
+    emit: async (name: string, ...args: unknown[]): Promise<unknown> => {
+      const registered = [...(listeners.get(name) ?? [])]
+      if (name === 'agent/pre-step' || name === 'tools/pre-execute' || name === 'tools/execute') {
+        const payload = args[0]
+        let next = args[1] as () => unknown
+        for (const listener of [...registered].reverse()) {
+          const following = next
+          next = () => listener(payload, following)
+        }
+        return await next()
+      }
+      let result: unknown
+      for (const listener of registered) result = await listener(...args)
+      return result
+    },
     dispose: () => {
       for (const cleanup of effectCleanups.splice(0).reverse()) {
         try {
@@ -324,7 +361,12 @@ async function writeSpecPolicyRefusal(workspace: string, runId: string): Promise
   })
   expect(written.ok).toBe(true)
   expect(
-    localReviewRecordPath({ definition: 'spec-review', change: 'auth', scope: 'whole', phase: 'spec' }),
+    localReviewRecordPath({
+      definition: 'spec-review',
+      change: 'auth',
+      scope: 'whole',
+      phase: 'spec',
+    }),
   ).toContain('spec-review')
 }
 
@@ -352,6 +394,40 @@ async function waitFor(
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`)
     await new Promise((resolve) => setTimeout(resolve, 10))
   }
+}
+
+async function emitPreStep(
+  host: HostHarness,
+  turn: number,
+  step: number,
+  messages: readonly unknown[],
+): Promise<void> {
+  await host.emit(
+    'agent/pre-step',
+    {
+      agent: host.agent,
+      turn,
+      step,
+      messages,
+      signal: new AbortController().signal,
+      modelSelection: { provider: 'p', model: 'm' },
+    },
+    async () => ({ kind: 'continue' }),
+  )
+}
+
+async function emitToolResult(
+  host: HostHarness,
+  callId: string,
+  name: string,
+  args: Record<string, unknown> = {},
+  content = 'ok',
+): Promise<void> {
+  await host.emit(
+    'tools/result',
+    { agent: host.agent, callId, name, arguments: args },
+    { isError: false, content: [{ type: 'text', text: content }] },
+  )
 }
 
 describe('review admission and recovery repairs', () => {
@@ -495,6 +571,223 @@ describe('review admission and recovery repairs', () => {
       expect(phases?.admittedAt).toBeDefined()
     } finally {
       faults.failRunRenameAt = 0
+    }
+  }, 120_000)
+
+  it('captures a retro timeout obligation when the recent checkpoint still has an unfinished decision', async () => {
+    const workspace = await gitWorkspace()
+    const host = fakeHost(workspace)
+    applyHost(host.ctx as never, { verify: { commands: [] } })
+    const realSetTimeout = globalThis.setTimeout
+    let release: (() => Promise<void>) | undefined
+    try {
+      await host.emit('agent/created', { agent: host.agent, source: 'fresh' })
+      release = await acquireFileLock(workspace, 'admission', { timeoutMs: 5_000, pollMs: 5 })
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+      })
+      try {
+        await emitPreStep(host, 1, 1, [
+          { role: 'user', content: [{ type: 'text', text: 'implement' }] },
+        ])
+        for (const callId of ['read-1', 'read-2', 'read-3']) {
+          await emitToolResult(host, callId, 'read', { file_path: 'notes.md' })
+        }
+        await emitToolResult(host, 'write-1', 'write', { file_path: 'src/app.ts' })
+        await emitToolResult(host, 'checkpoint-1', 'work_checkpoint', {}, 'checkpoint recorded')
+        const sessionKey = createHash('sha256').update(SESSION).digest('hex').slice(0, 16)
+        const checkpoint = join(workspace, '.dsh', 'work-checkpoints', sessionKey, '1.json')
+        await mkdir(dirname(checkpoint), { recursive: true })
+        await writeFile(
+          checkpoint,
+          JSON.stringify({
+            version: 2,
+            checkpoint: 'checkpoint-1',
+            callId: 'checkpoint-1',
+            revision: 1,
+            turn: 1,
+            outcome: 'continue',
+            lanes: [],
+            decisions: [],
+            bottleneck: { id: 'guard', owner: 'lead', action: 'user_decision', blockingLanes: [] },
+            next: 'wait for the answer',
+          }),
+          'utf8',
+        )
+        await host.emit('agent/turn-stopping', {
+          agent: host.agent,
+          turn: 1,
+          signal: new AbortController().signal,
+        })
+        await vi.advanceTimersByTimeAsync(31_000)
+        await host.emit('agent/status', { agent: host.agent, status: 'idle' })
+        await release()
+        release = undefined
+        let historical: WorkflowRun | undefined
+        for (let attempt = 0; attempt < 200 && historical === undefined; attempt += 1) {
+          await vi.advanceTimersByTimeAsync(25)
+          const runs = await listAuthenticatedRuns(workspace, auth())
+          historical = runs.find((run) => run.definition.id === 'retro')
+          if (historical === undefined) {
+            await new Promise((resolve) => realSetTimeout(resolve, 10))
+          }
+        }
+        expect(historical?.status).toBe('failed')
+        expect(historical?.reason).toBe('unfulfilled (close preparation timeout)')
+      } finally {
+        vi.useRealTimers()
+      }
+    } finally {
+      if (release !== undefined) await release().catch(() => undefined)
+      vi.useRealTimers()
+    }
+  }, 120_000)
+
+  it('drops a historical retro failure when later ask activity removes its applicability', async () => {
+    const workspace = await gitWorkspace()
+    const host = fakeHost(workspace)
+    applyHost(host.ctx as never, { verify: { commands: [] } })
+    const realSetTimeout = globalThis.setTimeout
+    let release: (() => Promise<void>) | undefined
+    try {
+      await host.emit('agent/created', { agent: host.agent, source: 'fresh' })
+      release = await acquireFileLock(workspace, 'admission', { timeoutMs: 5_000, pollMs: 5 })
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+      })
+      try {
+        await emitPreStep(host, 1, 1, [
+          { role: 'user', content: [{ type: 'text', text: 'implement' }] },
+        ])
+        for (const callId of ['read-1', 'read-2', 'read-3']) {
+          await emitToolResult(host, callId, 'read', { file_path: 'notes.md' })
+        }
+        await emitToolResult(host, 'write-1', 'write', { file_path: 'src/app.ts' })
+        await host.emit('agent/turn-stopping', {
+          agent: host.agent,
+          turn: 1,
+          signal: new AbortController().signal,
+        })
+        await vi.advanceTimersByTimeAsync(31_000)
+        await emitToolResult(
+          host,
+          'ask-1',
+          'ask_user_question',
+          {},
+          JSON.stringify({ pending: true, callId: 'ask-1' }),
+        )
+        await host.emit('agent/status', { agent: host.agent, status: 'idle' })
+        await release()
+        release = undefined
+        for (let attempt = 0; attempt < 60; attempt += 1) {
+          await vi.advanceTimersByTimeAsync(25)
+          await new Promise((resolve) => realSetTimeout(resolve, 10))
+        }
+        expect(await listAuthenticatedRuns(workspace, auth())).toHaveLength(0)
+      } finally {
+        vi.useRealTimers()
+      }
+    } finally {
+      if (release !== undefined) await release().catch(() => undefined)
+      vi.useRealTimers()
+    }
+  }, 120_000)
+
+  it('queues a verify timeout obligation only when commands are configured and no later check exists', async () => {
+    const workspace = await gitWorkspace()
+    const host = fakeHost(workspace)
+    applyHost(host.ctx as never, { verify: { commands: ['pnpm check'] } })
+    const realSetTimeout = globalThis.setTimeout
+    let release: (() => Promise<void>) | undefined
+    try {
+      await host.emit('agent/created', { agent: host.agent, source: 'fresh' })
+      release = await acquireFileLock(workspace, 'admission', { timeoutMs: 5_000, pollMs: 5 })
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+      })
+      try {
+        await emitPreStep(host, 1, 1, [
+          { role: 'user', content: [{ type: 'text', text: 'implement' }] },
+        ])
+        await emitToolResult(host, 'write-1', 'write', { file_path: 'src/app.ts' })
+        await host.emit('agent/turn-stopping', {
+          agent: host.agent,
+          turn: 1,
+          signal: new AbortController().signal,
+        })
+        await vi.advanceTimersByTimeAsync(31_000)
+        await host.emit('agent/status', { agent: host.agent, status: 'idle' })
+        await release()
+        release = undefined
+        let historical: WorkflowRun | undefined
+        for (let attempt = 0; attempt < 200 && historical === undefined; attempt += 1) {
+          await vi.advanceTimersByTimeAsync(25)
+          const runs = await listAuthenticatedRuns(workspace, auth())
+          historical = runs.find((run) => run.definition.id === 'verify')
+          if (historical === undefined) {
+            await new Promise((resolve) => realSetTimeout(resolve, 10))
+          }
+        }
+        expect(historical?.status).toBe('failed')
+        expect(historical?.reason).toBe('unfulfilled (close preparation timeout)')
+      } finally {
+        vi.useRealTimers()
+      }
+    } finally {
+      if (release !== undefined) await release().catch(() => undefined)
+      vi.useRealTimers()
+    }
+  }, 120_000)
+
+  it('interrupts a crashed run even when a FINDINGS record belongs to a previous attempt', async () => {
+    const workspace = await gitWorkspace()
+    const host = fakeHost(workspace)
+    try {
+      const digest = await currentSpecDigest(workspace, 'auth')
+      if (digest === undefined) throw new Error('the test change digest is unavailable')
+      const written = await writeLocalReviewRecord(workspace, {
+        definition: 'spec-review',
+        rule: 'spec-review',
+        change: 'auth',
+        phase: 'spec',
+        scope: 'whole',
+        digest,
+        verdict: 'FINDINGS',
+        findings: [
+          {
+            severity: 'P0',
+            class: 'state-persistence',
+            title: 'Previous attempt finding',
+            evidence: 'old evidence',
+            fix: 'repair',
+          },
+        ],
+        target: { provider: 'codex-subagent' },
+        reviewer: 'codex',
+        runId: 'run-previous-attempt',
+        time: new Date().toISOString(),
+      })
+      expect(written.ok).toBe(true)
+      const crashed = createRun({
+        definition: { id: 'spec-review', name: 'Whole-spec review', version: 1 },
+        trigger: 'turn.stopping',
+        session: SESSION,
+        workspace,
+        context: { name: 'auth' },
+        steps: ['review'],
+        now: 1_000,
+        reviewKey: 'review:auth:whole:spec',
+      })
+      await writeRun(workspace, crashed, auth())
+      applyHost(host.ctx as never, {
+        reviewers: { codex: { provider: 'codex-subagent' } },
+      })
+      await waitFor(async () => {
+        const stored = await readAuthenticatedRun(workspace, crashed.id, auth())
+        return stored?.status === 'interrupted'
+      }, 'crashed run interrupted despite previous attempt FINDINGS')
+    } finally {
+      host.dispose()
     }
   }, 120_000)
 })
