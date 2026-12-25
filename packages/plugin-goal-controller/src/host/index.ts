@@ -1774,7 +1774,7 @@ async function digestMatches(absolute: string, expected: unknown): Promise<boole
 }
 
 const SIMPLE_FILE_CRITERION =
-  /^(?:acceptance objective:\s*)?(?:write|create|save|generate|make|produce|add|build)\s+(?:the\s+|a\s+|an\s+)?(?:file\s+)?([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+)(?:\s+only)?\s*$/iu
+  /^(?:acceptance objective:\s*)?(?:write|create|save|generate|make|produce|add)\s+(?:the\s+|a\s+|an\s+)?(?:file\s+)?([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+)(?:\s+only)?\s*$/iu
 
 function requiredContentTokens(criterion: string, ref: string): string[] {
   const tokens = new Set<string>()
@@ -1822,6 +1822,31 @@ function requiredWorkflowObligations(
         const change = match[2]?.replace(/[.:;,]+$/u, '').toLowerCase()
         if (change === undefined || change.length === 0) continue
         obligations.push({ rule, change })
+        const tail = clause.slice((match.index ?? 0) + match[0].length)
+        const extra = /^\s+and\s+(?:for\s+)?([A-Za-z0-9][A-Za-z0-9._-]*)/iu
+          .exec(tail)?.[1]
+          ?.replace(/[.:;,]+$/u, '')
+          .toLowerCase()
+        const stopWords = new Set([
+          'a',
+          'an',
+          'and',
+          'create',
+          'deliver',
+          'delete',
+          'document',
+          'explain',
+          'for',
+          'keep',
+          'publish',
+          'remove',
+          'run',
+          'task',
+          'then',
+          'write',
+        ])
+        if (extra !== undefined && extra.length > 0 && extra !== change && !stopWords.has(extra))
+          obligations.push({ rule, change: extra })
         matchedRules.add(rule)
       }
       for (const match of clause.matchAll(/\b(task-review|spec-review|integration-review)\b/giu)) {
@@ -1854,7 +1879,7 @@ function obligationTaskIds(
   const escapedChange = obligation.change.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
   const rulePattern = new RegExp(`\\b${escapedRule}\\b`, 'giu')
   const starts = [...criterion.matchAll(rulePattern)].map((match) => match.index ?? 0)
-  const changePattern = new RegExp(`\\b${escapedChange}(?![A-Za-z0-9._-])`, 'iu')
+  const changePattern = new RegExp(`(?<![A-Za-z0-9_-])${escapedChange}(?![A-Za-z0-9_-])`, 'iu')
   const ids = new Set<string>()
   for (let index = 0; index < starts.length; index += 1) {
     const segment = criterion.slice(starts[index], starts[index + 1] ?? criterion.length)
@@ -2113,13 +2138,13 @@ export async function verifyMechanicalEvidence(input: {
             continue
           }
           const tokens = requiredContentTokens(criterion, path.relative)
-          if (tokens.length > 0) {
-            const content = (await readFile(path.absolute)).toString('utf8')
-            const removal = /^\s*(?:remove|delete)\b/iu.test(criterion)
-            if (
-              tokens.some((token) => (removal ? content.includes(token) : !content.includes(token)))
+          const semanticRemoval =
+            /\b(?:remove|delete|replace|keeping|preserve|preserving|exactly\s+one)\b/iu.test(
+              criterion,
             )
-              invalidFileEvidence = true
+          if (tokens.length > 0 && !semanticRemoval) {
+            const content = (await readFile(path.absolute)).toString('utf8')
+            if (tokens.some((token) => !content.includes(token))) invalidFileEvidence = true
           }
         } catch {
           invalidFileEvidence = true
@@ -2433,6 +2458,14 @@ export class GoalControllerRuntime {
         record.pendingWorkerEvidence !== undefined &&
         this.deps.independentWorkCheck !== undefined
       ) {
+        const retryAt = record.pendingWorkerEvidence.reduce<number | undefined>(
+          (earliest, entry) =>
+            entry.retryAt !== undefined && (earliest === undefined || entry.retryAt < earliest)
+              ? entry.retryAt
+              : earliest,
+          undefined,
+        )
+        if (retryAt !== undefined) return Math.min(now + this.config.reconcileIntervalMs, retryAt)
         return now + this.config.reconcileIntervalMs
       }
       return this.deps.resolveBlocker === undefined
@@ -2567,7 +2600,9 @@ export class GoalControllerRuntime {
       storedRecord = previousRecord
       const pendingTriggerBound =
         (trigger.event.goalId === undefined || trigger.event.goalId === goal.id) &&
-        (trigger.event.revision === undefined || trigger.event.revision === goal.revision)
+        (trigger.event.revision === undefined || trigger.event.revision === goal.revision) &&
+        (trigger.event.attemptId === undefined ||
+          trigger.event.attemptId === storedRecord.attempt?.id)
       if (storedRecord.nextDueAt !== undefined && storedRecord.nextDueAt > now) {
         if (
           pendingTriggerBound &&
@@ -3100,6 +3135,7 @@ export class GoalControllerRuntime {
         independentWorkAction = undefined
         assessmentComplete = false
         syntheticWorker = false
+        blockerResolved = undefined
         this.enqueue(state, { event: { kind: 'owner-message' } })
       }
     }

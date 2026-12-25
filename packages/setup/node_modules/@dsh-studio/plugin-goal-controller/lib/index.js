@@ -1339,7 +1339,7 @@ async function digestMatches(absolute, expected) {
             .replace(/^sha256:/i, '')
             .toLowerCase());
 }
-const SIMPLE_FILE_CRITERION = /^(?:acceptance objective:\s*)?(?:write|create|save|generate|make|produce|add|build)\s+(?:the\s+|a\s+|an\s+)?(?:file\s+)?([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+)(?:\s+only)?\s*$/iu;
+const SIMPLE_FILE_CRITERION = /^(?:acceptance objective:\s*)?(?:write|create|save|generate|make|produce|add)\s+(?:the\s+|a\s+|an\s+)?(?:file\s+)?([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+)(?:\s+only)?\s*$/iu;
 function requiredContentTokens(criterion, ref) {
     const tokens = new Set();
     for (const match of criterion.matchAll(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/gu)) {
@@ -1377,6 +1377,31 @@ function requiredWorkflowObligations(criterion) {
                 if (change === undefined || change.length === 0)
                     continue;
                 obligations.push({ rule, change });
+                const tail = clause.slice((match.index ?? 0) + match[0].length);
+                const extra = /^\s+and\s+(?:for\s+)?([A-Za-z0-9][A-Za-z0-9._-]*)/iu
+                    .exec(tail)?.[1]
+                    ?.replace(/[.:;,]+$/u, '')
+                    .toLowerCase();
+                const stopWords = new Set([
+                    'a',
+                    'an',
+                    'and',
+                    'create',
+                    'deliver',
+                    'delete',
+                    'document',
+                    'explain',
+                    'for',
+                    'keep',
+                    'publish',
+                    'remove',
+                    'run',
+                    'task',
+                    'then',
+                    'write',
+                ]);
+                if (extra !== undefined && extra.length > 0 && extra !== change && !stopWords.has(extra))
+                    obligations.push({ rule, change: extra });
                 matchedRules.add(rule);
             }
             for (const match of clause.matchAll(/\b(task-review|spec-review|integration-review)\b/giu)) {
@@ -1409,7 +1434,7 @@ function obligationTaskIds(criterion, obligation) {
     const escapedChange = obligation.change.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
     const rulePattern = new RegExp(`\\b${escapedRule}\\b`, 'giu');
     const starts = [...criterion.matchAll(rulePattern)].map((match) => match.index ?? 0);
-    const changePattern = new RegExp(`\\b${escapedChange}(?![A-Za-z0-9._-])`, 'iu');
+    const changePattern = new RegExp(`(?<![A-Za-z0-9_-])${escapedChange}(?![A-Za-z0-9_-])`, 'iu');
     const ids = new Set();
     for (let index = 0; index < starts.length; index += 1) {
         const segment = criterion.slice(starts[index], starts[index + 1] ?? criterion.length);
@@ -1669,10 +1694,10 @@ export async function verifyMechanicalEvidence(input) {
                         continue;
                     }
                     const tokens = requiredContentTokens(criterion, path.relative);
-                    if (tokens.length > 0) {
+                    const semanticRemoval = /\b(?:remove|delete|replace|keeping|preserve|preserving|exactly\s+one)\b/iu.test(criterion);
+                    if (tokens.length > 0 && !semanticRemoval) {
                         const content = (await readFile(path.absolute)).toString('utf8');
-                        const removal = /^\s*(?:remove|delete)\b/iu.test(criterion);
-                        if (tokens.some((token) => (removal ? content.includes(token) : !content.includes(token))))
+                        if (tokens.some((token) => !content.includes(token)))
                             invalidFileEvidence = true;
                     }
                 }
@@ -1994,6 +2019,11 @@ export class GoalControllerRuntime {
             // Periodic re-evaluation only when a structured dependency resolver exists.
             if (record.pendingWorkerEvidence !== undefined &&
                 this.deps.independentWorkCheck !== undefined) {
+                const retryAt = record.pendingWorkerEvidence.reduce((earliest, entry) => entry.retryAt !== undefined && (earliest === undefined || entry.retryAt < earliest)
+                    ? entry.retryAt
+                    : earliest, undefined);
+                if (retryAt !== undefined)
+                    return Math.min(now + this.config.reconcileIntervalMs, retryAt);
                 return now + this.config.reconcileIntervalMs;
             }
             return this.deps.resolveBlocker === undefined
@@ -2112,7 +2142,9 @@ export class GoalControllerRuntime {
             const deferredAction = previousRecord.pendingGoalAction;
             storedRecord = previousRecord;
             const pendingTriggerBound = (trigger.event.goalId === undefined || trigger.event.goalId === goal.id) &&
-                (trigger.event.revision === undefined || trigger.event.revision === goal.revision);
+                (trigger.event.revision === undefined || trigger.event.revision === goal.revision) &&
+                (trigger.event.attemptId === undefined ||
+                    trigger.event.attemptId === storedRecord.attempt?.id);
             if (storedRecord.nextDueAt !== undefined && storedRecord.nextDueAt > now) {
                 if (pendingTriggerBound &&
                     trigger.event.kind === 'worker-event' &&
@@ -2584,6 +2616,7 @@ export class GoalControllerRuntime {
                 independentWorkAction = undefined;
                 assessmentComplete = false;
                 syntheticWorker = false;
+                blockerResolved = undefined;
                 this.enqueue(state, { event: { kind: 'owner-message' } });
             }
         }

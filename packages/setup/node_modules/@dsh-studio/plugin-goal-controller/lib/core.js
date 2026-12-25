@@ -335,15 +335,14 @@ function criteriaFor(objective) {
     const normalized = objective.trim().replace(/\s+/gu, ' ');
     if (normalized.length === 0)
         return [objective];
-    if (/^(?:without\b|documentation only\b)/iu.test(normalized) ||
-        /\bdescribe how to\b|\bdocument how to\b/iu.test(normalized)) {
+    if (/^(?:without\b|documentation only\b)/iu.test(normalized)) {
         return [normalized];
     }
     const pieces = normalized
         .split(/\s+and\s+|;\s*|\r?\n+/iu)
         .map((entry) => entry.trim())
         .filter((entry) => entry.length > 0);
-    const imperative = /^(?:then\s+)?(?:add|append|build|create|delete|document|draft|edit|ensure|explain|fix|generate|implement|include|make|modify|prepare|produce|publish|refactor|remove|rename|replace|run|save|ship|test|update|verify|write)(?:\s+|$)/iu;
+    const imperative = /^(?:then\s+)?(?:add|append|build|create|delete|deliver|document|draft|edit|ensure|explain|fix|generate|implement|include|make|modify|prepare|produce|publish|refactor|remove|rename|replace|run|save|ship|test|update|verify|write)(?:\s+|$|[.,;:!?])/iu;
     const standalonePiece = /^(?:(?:a|an|the)\s+(?:detailed\s+|complete\s+|full\s+)?)?[A-Za-z0-9_.-]+(?:\.[A-Za-z0-9]+|\/[^\s]+)(?:\s|$)/iu;
     const qualifier = /\b(?:but|keep|keeps|keeping|kept|while|whilst|preserve|preserves|retain|retains|leave|leaves|except|without|not|unless|from|read-only|reading|following|by|using|into|onto|template|reference|source)\b/iu;
     const criteria = [];
@@ -352,10 +351,10 @@ function criteriaFor(objective) {
         const sourceQualified = previous !== undefined && qualifier.test(previous);
         const descriptiveContinuation = previous !== undefined &&
             /\b(?:explain|describe|document)\b/iu.test(previous) &&
-            !/\b(?:task-review|spec-review|integration-review)\b/iu.test(previous);
+            !/^(?:then\s+)?(?:run|perform|execute|obtain|get|complete)\s+(?:task|spec|integration)-review\b/iu.test(piece);
         if (criteria.length === 0 ||
             (!descriptiveContinuation && imperative.test(piece)) ||
-            (standalonePiece.test(piece) && !sourceQualified)) {
+            (!descriptiveContinuation && standalonePiece.test(piece) && !sourceQualified)) {
             criteria.push(piece);
         }
         else {
