@@ -52,16 +52,6 @@ function criteriaOf(info) {
   return [info?.objective ?? '']
 }
 
-function assessmentEvidence(info, evidenceText) {
-  return criteriaOf(info).map((criterion) => ({
-    criterion,
-    evidence: evidenceText,
-    kind: 'assessment',
-    current: true,
-    revision: info?.revision ?? 0,
-  }))
-}
-
 function fileOrAssessmentEvidence(info, ref, fileText, semanticText) {
   return criteriaOf(info).map((criterion) =>
     criterion.toLowerCase().includes(ref.toLowerCase())
@@ -137,6 +127,27 @@ class AcceptanceAdapter extends LlmAdapter {
     const isBlockerEvaluator = userText.includes('GOAL_EVALUATOR:BLOCKER_CONFIRMATION')
     const isCompletionEvaluator = userText.includes('GOAL_EVALUATOR:COMPLETION_CHECK')
     const isDependencyEvaluator = userText.includes('GOAL_EVALUATOR:DEPENDENCY_RESOLUTION')
+    const isIndependentWorkEvaluator = userText.includes('GOAL_EVALUATOR:INDEPENDENT_WORK_CHECK')
+    if (isIndependentWorkEvaluator) {
+      log(`EVALUATOR independent-work scenario=${scenario}`)
+      const marker = process.env.GC_INDEPENDENT_WORK_MARKER ?? ''
+      const available = marker.length > 0 && userText.includes(marker)
+      for (const chunk of textResult(
+        JSON.stringify(
+          available
+            ? {
+                independentWork: true,
+                nextAction: 'Fix the cited independent local issue without owner action',
+              }
+            : {
+                independentWork: false,
+                reason: 'no concrete independent work is proven by the evidence',
+              },
+        ),
+      ))
+        yield chunk
+      return
+    }
     if (isDependencyEvaluator) {
       log(`EVALUATOR dependency scenario=${scenario}`)
       const resolved = userText.includes('The project registration number is PRJ-4242.')
@@ -437,8 +448,10 @@ class AcceptanceAdapter extends LlmAdapter {
       for (const chunk of toolCall(`call-${randomUUID()}`, 'goal_controller_propose_completion', {
         goal_id: info?.goalId,
         revision: info?.revision,
-        evidence: assessmentEvidence(
+        evidence: fileOrAssessmentEvidence(
           info,
+          'goal-artifact.txt',
+          'workspace artifact written for the accepted objective',
           'independent assessment is required for this non-mechanical criterion',
         ),
       }))

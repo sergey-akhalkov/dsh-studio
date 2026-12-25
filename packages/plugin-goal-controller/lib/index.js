@@ -409,11 +409,16 @@ function analyzeRound(agent, goalMessageIndex, knownEvents) {
             const data = event.data;
             if (typeof data.callId === 'string' && typeof data.name === 'string') {
                 const canonical = canonicalToolArguments(data.arguments);
+                const operation = toolOperation(data.name, data.arguments);
                 calls.set(data.callId, {
                     name: data.name,
                     approach: `${data.name}: ${canonical.slice(0, 160) || '{}'}`,
-                    effect: toolOperation(data.name, data.arguments),
+                    effect: operation,
                 });
+                if (!SAFE_REPLAY_TOOLS.has(data.name) && operation.resource !== undefined) {
+                    verifiedResources.delete(operation.resource);
+                    lastModifiedResources.set(operation.resource, index);
+                }
             }
         }
         else if (event.type === 'tool/result') {
@@ -1178,6 +1183,20 @@ function eventBoundToCurrentDependency(event, goal, record) {
     }
     return true;
 }
+function ownerMessageSignature(agent) {
+    const events = trySessionEvents(agent);
+    if (events === undefined)
+        return 'unavailable';
+    return events
+        .filter((event) => {
+        if (event.type !== 'user/message')
+            return false;
+        const data = event.data;
+        return data?.source?.kind === 'user';
+    })
+        .map((event) => `${String(event.seq ?? '')}:${JSON.stringify(event.data)}`)
+        .join('\n');
+}
 function workspaceFilePath(workspace, ref) {
     if (typeof ref !== 'string' || ref.trim() === '' || ref.includes('\0'))
         return undefined;
@@ -1203,29 +1222,11 @@ async function digestMatches(absolute, expected) {
             .replace(/^sha256:/i, '')
             .toLowerCase());
 }
-const MECHANICAL_REMOVE_VERB = /\b(?:remove|delete)\b/iu;
-const MECHANICAL_MODIFICATION_VERB = /\b(?:add|append|insert|remove|delete|replace|rename|update|edit|change|fix|refactor|implement|modify|correct|rewrite)\b/iu;
-function requiredMechanicalTokens(criterion, ref) {
-    const tokens = new Set();
-    for (const match of criterion.matchAll(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/gu)) {
-        tokens.add(match[0]);
-    }
-    for (const match of criterion.matchAll(/["'`]([^"'`]{2,200})["'`]/gu)) {
-        const token = match[1]?.trim();
-        if (token !== undefined && token.length > 0)
-            tokens.add(token);
-    }
-    const normalizedRef = normalizeEffectResource(ref);
-    return [...tokens].filter((token) => !token.includes('/') &&
-        !token.includes('\\') &&
-        normalizeEffectResource(token) !== normalizedRef);
-}
-function hasMechanicalExistenceContext(criterion, ref) {
-    const text = criterion.replaceAll('\\', '/').toLowerCase();
-    const target = ref.replaceAll('\\', '/').toLowerCase();
-    const escaped = target.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-    return (new RegExp(`\\b(?:with|write|writes|written|create|creates|created|exists?|present)\\b[^.;\\n]{0,80}${escaped}`, 'u').test(text) ||
-        new RegExp(`${escaped}[^.;\\n]{0,40}\\b(?:exists?|present|written|created)\\b`, 'u').test(text));
+const WORKFLOW_RULE_TOKEN = /\b(task-review|spec-review|integration-review)\b/iu;
+const SIMPLE_FILE_CRITERION = /^(?:acceptance objective:\s*)?(?:write|create|save|generate|make|produce|add|build)\s+(?:the\s+|a\s+|an\s+)?(?:file\s+)?([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+)(?:\s+only)?\s*$/iu;
+function exactTokenPresent(text, token) {
+    const escaped = token.toLowerCase().replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+    return new RegExp(`(?:^|[^a-z0-9-])${escaped}(?:$|[^a-z0-9-])`, 'u').test(text.toLowerCase());
 }
 /** Mechanical verification of current workspace artifact and Workflows PASS-record evidence. */
 export async function verifyMechanicalEvidence(input) {
@@ -1252,6 +1253,7 @@ export async function verifyMechanicalEvidence(input) {
             return undefined;
         }
     })();
+    let lastWorkflowCoveredIds = [];
     const readWorkflowEvidence = async (absolute, relativePath, criterion) => {
         try {
             const info = await stat(absolute);
@@ -1372,73 +1374,44 @@ export async function verifyMechanicalEvidence(input) {
             if (!/^[0-9a-f]{40}$/iu.test(reviewedTree) || reviewedTree.toLowerCase() !== currentTree)
                 return false;
             const criterionText = criterion.toLowerCase();
-            if (!criterionText.includes(change.toLowerCase()))
+            if (!exactTokenPresent(criterionText, change))
                 return false;
-            if (!criterionText.includes(rule.toLowerCase()))
+            if (!exactTokenPresent(criterionText, rule))
                 return false;
-            const mentionedIds = criterionText.match(/[0-9a-f]{16}/gu) ?? [];
-            const allowedTaskIds = new Set([explicitTaskId, ...taskIds].filter((entry) => typeof entry === 'string'));
-            if (rule === 'task-review' &&
-                mentionedIds.length > 0 &&
-                !mentionedIds.some((entry) => allowedTaskIds.has(entry)))
-                return false;
+            lastWorkflowCoveredIds =
+                rule === 'task-review'
+                    ? record.scope === 'section'
+                        ? taskIds
+                        : explicitTaskId === undefined
+                            ? []
+                            : [explicitTaskId]
+                    : [];
             return true;
         }
         catch {
             return false;
         }
     };
+    const mechanicalGaps = [];
+    const semanticNeeded = [];
     for (const criterion of input.criteria) {
         let covered = false;
-        for (const entry of input.evidence) {
-            if (entry.current === false)
-                continue;
-            if (entry.revision !== undefined && entry.revision !== input.goal.revision)
-                continue;
-            if (entry.criterion.trim() !== criterion.trim())
-                continue;
-            if (entry.evidence.trim().length < 4)
-                continue;
-            if (entry.kind === 'file') {
-                const ref = typeof entry.ref === 'string' ? entry.ref.replaceAll('\\', '/').toLowerCase() : '';
-                const scopeText = `${criterion}\n${input.goal.objective}`
-                    .replaceAll('\\', '/')
-                    .toLowerCase();
-                if (ref.length === 0 || !scopeText.includes(ref))
+        const workflowRule = WORKFLOW_RULE_TOKEN.exec(criterion)?.[1]?.toLowerCase();
+        if (workflowRule !== undefined) {
+            const mentionedIds = new Set(criterion.toLowerCase().match(/[0-9a-f]{16}/gu) ?? []);
+            const coveredIds = new Set();
+            let matched = false;
+            for (const entry of input.evidence) {
+                if (entry.current === false)
                     continue;
-                const path = workspaceFilePath(input.workspace, entry.ref);
-                if (path === undefined)
+                if (entry.revision !== undefined && entry.revision !== input.goal.revision)
                     continue;
-                try {
-                    const info = await stat(path.absolute);
-                    if (!info.isFile() || info.size === 0 || info.size > 8 * 1024 * 1024)
-                        continue;
-                    if (!(await digestMatches(path.absolute, entry.digest)))
-                        continue;
-                    const tokens = requiredMechanicalTokens(criterion, path.relative);
-                    const modification = MECHANICAL_MODIFICATION_VERB.test(criterion);
-                    if (tokens.length === 0 &&
-                        (modification || !hasMechanicalExistenceContext(criterion, path.relative))) {
-                        continue;
-                    }
-                    if (tokens.length > 0) {
-                        const content = (await readFile(path.absolute)).toString('utf8');
-                        const lower = content.toLowerCase();
-                        const present = (token) => content.includes(token) || lower.includes(token.toLowerCase());
-                        if (MECHANICAL_REMOVE_VERB.test(criterion)) {
-                            if (tokens.some(present))
-                                continue;
-                        }
-                        else if (!tokens.every(present)) {
-                            continue;
-                        }
-                    }
-                    covered = true;
-                    break;
-                }
-                catch { }
-            }
-            else if (entry.kind === 'workflow') {
+                if (entry.criterion.trim() !== criterion.trim())
+                    continue;
+                if (entry.evidence.trim().length < 4)
+                    continue;
+                if (entry.kind !== 'workflow')
+                    continue;
                 const path = workspaceFilePath(input.workspace, entry.ref);
                 if (path === undefined ||
                     (!path.relative.startsWith('.dsh/workflows/records/') &&
@@ -1446,16 +1419,68 @@ export async function verifyMechanicalEvidence(input) {
                     continue;
                 if (!(await digestMatches(path.absolute, entry.digest)))
                     continue;
+                lastWorkflowCoveredIds = [];
                 if (!(await readWorkflowEvidence(path.absolute, path.relative, criterion)))
                     continue;
-                covered = true;
-                break;
+                matched = true;
+                for (const id of lastWorkflowCoveredIds)
+                    coveredIds.add(id.toLowerCase());
+            }
+            covered =
+                matched && (mentionedIds.size === 0 || [...mentionedIds].every((id) => coveredIds.has(id)));
+            if (!covered)
+                mechanicalGaps.push(criterion);
+        }
+        else {
+            const simpleFile = SIMPLE_FILE_CRITERION.exec(criterion.trim());
+            if (simpleFile === null) {
+                semanticNeeded.push(criterion);
+            }
+            else {
+                const expectedRef = (simpleFile[1] ?? '').replaceAll('\\', '/').toLowerCase();
+                for (const entry of input.evidence) {
+                    if (entry.current === false)
+                        continue;
+                    if (entry.revision !== undefined && entry.revision !== input.goal.revision)
+                        continue;
+                    if (entry.criterion.trim() !== criterion.trim())
+                        continue;
+                    if (entry.evidence.trim().length < 4)
+                        continue;
+                    if (entry.kind !== 'file')
+                        continue;
+                    const ref = typeof entry.ref === 'string' ? entry.ref.replaceAll('\\', '/').toLowerCase() : '';
+                    if (ref.length === 0 || ref !== expectedRef)
+                        continue;
+                    const path = workspaceFilePath(input.workspace, entry.ref);
+                    if (path === undefined)
+                        continue;
+                    try {
+                        const info = await stat(path.absolute);
+                        if (!info.isFile() || info.size === 0 || info.size > 8 * 1024 * 1024)
+                            continue;
+                        if (!(await digestMatches(path.absolute, entry.digest)))
+                            continue;
+                        covered = true;
+                        break;
+                    }
+                    catch { }
+                }
+                if (!covered)
+                    mechanicalGaps.push(criterion);
             }
         }
         if (!covered)
             missing.push(criterion);
     }
-    return missing.length === 0 ? { verified: true } : { verified: false, missing };
+    return missing.length === 0
+        ? { verified: true }
+        : {
+            verified: false,
+            missing,
+            ...(mechanicalGaps.length > 0 ? { mechanicalGaps } : {}),
+            ...(semanticNeeded.length > 0 ? { semanticNeeded } : {}),
+        };
 }
 export class GoalControllerRuntime {
     host;
@@ -1739,6 +1764,33 @@ export class GoalControllerRuntime {
         }
         const storedRecord = state.record;
         let previousRecord = storedRecord;
+        if (storedRecord?.pendingGoalAction !== undefined && goal !== undefined) {
+            if (storedRecord.nextDueAt !== undefined && storedRecord.nextDueAt > now) {
+                this.scheduleTimer(state, storedRecord.nextDueAt);
+                return;
+            }
+            const retried = await this.applyGoalAction(agent, goal, storedRecord.pendingGoalAction, storedRecord);
+            const record = retried?.record ?? storedRecord;
+            state.record = record;
+            state.persistPending = true;
+            const store = await this.ensureStore();
+            if (store !== undefined) {
+                try {
+                    await store.put(record);
+                    state.persistPending = false;
+                }
+                catch (error) {
+                    this.host.logger?.warn?.(`goal-controller: could not persist deferred goal projection: ${String(error)}`);
+                }
+            }
+            if (record.pendingGoalAction === undefined) {
+                this.enqueue(state, { event: { kind: 'reconcile' } });
+            }
+            else {
+                this.scheduleTimer(state, this.nextWakeAt(record));
+            }
+            return;
+        }
         const eventHistory = trySessionEvents(agent);
         const historyUnavailable = eventHistory === undefined;
         const events = eventHistory ?? [];
@@ -1834,6 +1886,7 @@ export class GoalControllerRuntime {
                 revision: goal.revision,
                 state: 'WAITING_USER',
                 attempt: undefined,
+                verification: undefined,
                 blocker: { ...blocker, revision: goal.revision },
                 nextDueAt: undefined,
                 nextAction: undefined,
@@ -1879,6 +1932,8 @@ export class GoalControllerRuntime {
             event.kind === 'startup') &&
             dependency !== undefined &&
             goal !== undefined &&
+            !historyUnavailable &&
+            !ownerBlockStale &&
             this.deps.resolveBlocker !== undefined &&
             eventBoundToCurrentDependency(event, goal, previousRecord)) {
             try {
@@ -1888,17 +1943,25 @@ export class GoalControllerRuntime {
                     revision: goal.revision,
                     dependency: { category: dependency.category, action: dependency.action },
                 };
+                const currentDependency = { ...dependency, revision: goal.revision };
+                const beforeOwnerSignature = ownerMessageSignature(agent);
                 const resolution = await this.deps.resolveBlocker({
                     agent,
-                    blocker: dependency,
+                    blocker: currentDependency,
                     event: authoritativeEvent,
                 });
-                blockerResolved =
-                    resolution === true || resolution === 'resolved'
-                        ? true
-                        : resolution === false || resolution === 'unresolved'
-                            ? false
-                            : undefined;
+                if (ownerMessageSignature(agent) !== beforeOwnerSignature) {
+                    blockerResolved = undefined;
+                    this.enqueue(state, { event: { kind: 'owner-message' } });
+                }
+                else {
+                    blockerResolved =
+                        resolution === true || resolution === 'resolved'
+                            ? true
+                            : resolution === false || resolution === 'unresolved'
+                                ? false
+                                : undefined;
+                }
             }
             catch {
                 blockerResolved = false;
@@ -1927,6 +1990,39 @@ export class GoalControllerRuntime {
             }
         }
         const admission = recordForAdmission === undefined ? undefined : inspectAttempt(agent, recordForAdmission);
+        let independentWork = event.kind === 'worker-event' ? event.independentWork : undefined;
+        let independentWorkAction;
+        if (event.kind === 'worker-event' &&
+            previousRecord?.state === 'WAITING_USER' &&
+            previousRecord.blocker !== undefined &&
+            goal !== undefined &&
+            this.deps.independentWorkCheck !== undefined) {
+            try {
+                const assessment = await this.deps.independentWorkCheck({
+                    agent,
+                    goal,
+                    blocker: previousRecord.blocker,
+                    event,
+                });
+                if (assessment?.independentWork === true) {
+                    independentWork = true;
+                    independentWorkAction = assessment.nextAction;
+                }
+                else {
+                    independentWork = false;
+                }
+            }
+            catch {
+                independentWork = false;
+            }
+        }
+        const controllerEvent = event.kind === 'worker-event'
+            ? {
+                ...event,
+                ...(independentWork === undefined ? {} : { independentWork }),
+                ...(independentWorkAction === undefined ? {} : { independentWorkAction }),
+            }
+            : event;
         const options = {
             now,
             sessionId: agent.id,
@@ -1956,7 +2052,7 @@ export class GoalControllerRuntime {
         const decision = decide({
             ...(goal === undefined ? {} : { goal: goalLike(goal) }),
             ...(previousRecord === undefined ? {} : { previous: previousRecord }),
-            event,
+            event: controllerEvent,
             options,
         });
         await this.applyDecision(state, goal, previousRecord, decision, options);
@@ -2146,6 +2242,7 @@ export class GoalControllerRuntime {
                 state.applyingGoalMutation -= 1;
             }
         };
+        let pauseRestore;
         const failedRecord = (reason) => ({
             ...record,
             state: 'READY',
@@ -2156,8 +2253,14 @@ export class GoalControllerRuntime {
         try {
             let updated;
             if (action.kind === 'pause') {
+                pauseRestore = record.restoreMaxGoalRounds ?? goal.maxGoalRounds;
                 if (goal.phase === 'active') {
                     updated = mutate(() => this.host.goals.pause(agent, goalRef(goal)));
+                    if (updated.maxGoalRounds !== pauseRestore) {
+                        updated = mutate(() => this.host.goals.edit(agent, goalRef(updated), {
+                            maxGoalRounds: pauseRestore,
+                        }));
+                    }
                     if (agent.status === 'running')
                         this.cancelAgent(agent, 'user');
                 }
@@ -2167,22 +2270,26 @@ export class GoalControllerRuntime {
                     }
                     catch {
                         let target = goal;
-                        let temporaryCap;
                         if (target.roundsStarted >= target.maxGoalRounds) {
-                            temporaryCap = target.roundsStarted + 1;
+                            const temporaryCap = target.roundsStarted + 1;
                             target = mutate(() => this.host.goals.edit(agent, goalRef(target), { maxGoalRounds: temporaryCap }));
                         }
                         const active = mutate(() => this.host.goals.resume(agent, goalRef(target)));
-                        let paused = mutate(() => this.host.goals.pause(agent, goalRef(active)));
-                        if (temporaryCap !== undefined && goal.maxGoalRounds !== temporaryCap) {
-                            paused = mutate(() => this.host.goals.edit(agent, goalRef(paused), {
-                                maxGoalRounds: goal.maxGoalRounds,
-                            }));
-                        }
-                        updated = paused;
+                        updated = mutate(() => this.host.goals.pause(agent, goalRef(active)));
+                    }
+                    if (updated.maxGoalRounds !== pauseRestore) {
+                        updated = mutate(() => this.host.goals.edit(agent, goalRef(updated), {
+                            maxGoalRounds: pauseRestore,
+                        }));
                     }
                     if (agent.status === 'running')
                         this.cancelAgent(agent, 'user');
+                }
+                else if (goal.phase === 'paused') {
+                    updated = goal;
+                    if (goal.maxGoalRounds !== pauseRestore) {
+                        updated = mutate(() => this.host.goals.edit(agent, goalRef(goal), { maxGoalRounds: pauseRestore }));
+                    }
                 }
             }
             else if (action.kind === 'block') {
@@ -2248,9 +2355,12 @@ export class GoalControllerRuntime {
                     updated = mutate(() => this.host.goals.edit(agent, goalRef(goal), {
                         maxGoalRounds: action.maxGoalRounds,
                     }));
-                    if (updated.phase === 'blocked' && updated.roundsStarted < updated.maxGoalRounds) {
-                        updated = mutate(() => this.host.goals.resume(agent, goalRef(updated)));
-                    }
+                }
+                else {
+                    updated = goal;
+                }
+                if (updated.phase === 'blocked' && updated.roundsStarted < updated.maxGoalRounds) {
+                    updated = mutate(() => this.host.goals.resume(agent, goalRef(updated)));
                 }
             }
             if (updated === undefined)
@@ -2260,6 +2370,11 @@ export class GoalControllerRuntime {
                 ...record,
                 revision,
                 blocker: record.blocker === undefined ? undefined : { ...record.blocker, revision },
+                outstandingDependency: record.outstandingDependency === undefined
+                    ? undefined
+                    : { ...record.outstandingDependency, revision },
+                pendingGoalAction: undefined,
+                restoreMaxGoalRounds: undefined,
             };
             if (action.kind === 'pause') {
                 next = {
@@ -2316,21 +2431,42 @@ export class GoalControllerRuntime {
         catch (error) {
             const detail = error instanceof Error ? error.message : String(error);
             this.host.logger?.warn?.(`goal-controller: goal action ${action.kind} failed: ${String(error)}`);
-            if (action.kind === 'edit-cap') {
+            if (action.kind === 'edit-cap' || action.kind === 'resume' || action.kind === 'pause') {
                 const retryCount = record.retryCount + 1;
                 const delay = retryDelayMs(record.retryCount, this.config.retryDelaysMs, this.random);
+                const pendingGoalAction = action.kind === 'pause'
+                    ? { kind: 'pause' }
+                    : action.kind === 'resume'
+                        ? { kind: 'resume' }
+                        : action;
+                const restoreMaxGoalRounds = action.kind === 'pause'
+                    ? (pauseRestore ?? record.restoreMaxGoalRounds ?? goal.maxGoalRounds)
+                    : record.restoreMaxGoalRounds;
                 return {
                     record: {
                         ...record,
-                        state: 'RETRY_WAIT',
+                        ...(action.kind === 'pause'
+                            ? {
+                                state: 'PAUSED',
+                                pausedAt: record.pausedAt ?? this.now(),
+                                nextAction: undefined,
+                                blocker: record.blocker,
+                            }
+                            : { state: 'RETRY_WAIT' }),
                         nextDueAt: this.now() + delay,
                         retryCount,
-                        nextAction: record.nextAction ??
-                            'Raise the technical round ceiling within existing authority and continue the accepted objective.',
+                        pendingGoalAction,
+                        ...(restoreMaxGoalRounds === undefined ? {} : { restoreMaxGoalRounds }),
+                        ...(action.kind === 'pause'
+                            ? {}
+                            : {
+                                nextAction: record.nextAction ??
+                                    'Complete the deferred goal projection within existing authority and continue the accepted objective.',
+                            }),
                         lastDecision: {
                             at: this.now(),
                             code: 'technical-retry',
-                            reason: 'technical round ceiling extension failed; automatic retry scheduled',
+                            reason: `goal action ${action.kind} failed; automatic retry scheduled`,
                             detail,
                         },
                     },
@@ -3432,6 +3568,7 @@ export function apply(ctx, config) {
         provideIfAbsent('goalControllerVerifier', evaluatorServices.verifier);
         provideIfAbsent('goalControllerBlockerVerifier', evaluatorServices.blockerVerifier);
         provideIfAbsent('goalControllerBlockerResolver', evaluatorServices.blockerResolver);
+        provideIfAbsent('goalControllerIndependentWorkAssessor', evaluatorServices.independentWorkAssessor);
     }
     installEvaluatorScope(ctx, resolved.evaluator.preset);
     const runtime = new GoalControllerRuntime(hostFromContext(ctx), config, {
@@ -3453,6 +3590,12 @@ export function apply(ctx, config) {
                 return undefined;
             }
             return checker.verify(input);
+        },
+        independentWorkCheck: (input) => {
+            const assessor = ctx.get('goalControllerIndependentWorkAssessor');
+            if (assessor?.assess === undefined)
+                return Promise.resolve(undefined);
+            return assessor.assess(input);
         },
         completionGuard: (input) => {
             const guard = (ctx.get('workflowsGoalGuard') ?? ctx.get('goalControllerCompletionGuard'));

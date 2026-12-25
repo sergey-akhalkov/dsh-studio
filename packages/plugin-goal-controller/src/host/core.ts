@@ -99,6 +99,10 @@ export interface VerificationProposal {
 export interface VerificationResult {
   readonly verified: boolean
   readonly missing?: readonly string[]
+  /** Criteria that cannot be established mechanically and require bounded semantic evaluation. */
+  readonly semanticNeeded?: readonly string[]
+  /** Criteria whose mechanical proof is missing or invalid and cannot be overridden semantically. */
+  readonly mechanicalGaps?: readonly string[]
   readonly optionalImprovements?: readonly string[]
   readonly malformed?: boolean
   readonly unavailable?: boolean
@@ -137,6 +141,8 @@ export interface ExecutionRecord {
   readonly blocker?: ValidatedBlocker
   readonly outstandingDependency?: ValidatedBlocker
   readonly verification?: VerificationState
+  readonly pendingGoalAction?: GoalAction
+  readonly restoreMaxGoalRounds?: number
   readonly corrections: readonly string[]
   readonly progress: readonly string[]
   readonly explicitRoundLimit?: number
@@ -254,6 +260,7 @@ export type ControllerEvent =
       readonly evidence?: readonly string[]
       readonly technicalWaitUntil?: number
       readonly blockerResolved?: boolean
+      readonly independentWorkAction?: string
     })
   | (ControllerEventBase & {
       readonly kind: 'attempt-admitted'
@@ -662,33 +669,37 @@ function criteriaFor(objective: string): readonly string[] {
   const normalized = objective.trim().replace(/\s+/gu, ' ')
   if (normalized.length === 0) return [objective]
   if (
-    /\b(?:but|keep|keeps|preserve|preserves|retain|retains|leave|leaves|except|without|only|not|unless)\b/iu.test(
+    /\b(?:but|keep|keeps|keeping|kept|while|whilst|preserve|preserves|retain|retains|leave|leaves|except|without|not|unless)\b/iu.test(
       normalized,
     )
   ) {
     return [normalized]
   }
-  const pieces = normalized.split(/\s+and\s+|;\s*|\r?\n+/iu)
-  const criteria: string[] = []
-  const fileLike = /^[A-Za-z0-9_.-]+(?:\.[A-Za-z0-9]+|\/[^\s]+)(?:\s|$)/u
+  const pieces = normalized
+    .split(/\s+and\s+|;\s*|\r?\n+/iu)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0)
   const imperative =
     /^(?:add|append|build|create|delete|document|draft|edit|ensure|explain|fix|generate|implement|make|modify|produce|publish|refactor|remove|rename|replace|run|save|ship|test|update|verify|write)\b/iu
-  for (const piece of pieces.map((entry) => entry.trim()).filter((entry) => entry.length > 0)) {
-    const standalone = fileLike.test(piece) || imperative.test(piece)
-    if (criteria.length === 0 || !standalone) {
-      if (criteria.length === 0) criteria.push(piece)
-      else criteria[criteria.length - 1] = `${criteria[criteria.length - 1]} and ${piece}`
-    } else {
+  const standalonePiece =
+    /^(?:(?:a|an|the)\s+(?:detailed\s+|complete\s+|full\s+)?)?[A-Za-z0-9_.-]+(?:\.[A-Za-z0-9]+|\/[^\s]+)(?:\s|$)/iu
+  const criteria: string[] = []
+  for (const piece of pieces) {
+    if (criteria.length === 0 || imperative.test(piece) || standalonePiece.test(piece)) {
       criteria.push(piece)
+    } else {
+      criteria[criteria.length - 1] = `${criteria[criteria.length - 1]} and ${piece}`
     }
   }
   const firstVerb = normalized.match(/^([A-Za-z-]+)\b/u)?.[1]
-  if (firstVerb !== undefined && imperative.test(firstVerb)) {
+  if (
+    firstVerb !== undefined &&
+    /^(?:add|append|build|create|generate|make|produce|save|write)$/iu.test(firstVerb)
+  ) {
     for (let index = 1; index < criteria.length; index += 1) {
       const entry = criteria[index] as string
-      if (fileLike.test(entry) && !imperative.test(entry)) {
+      if (standalonePiece.test(entry) && !imperative.test(entry))
         criteria[index] = `${firstVerb} ${entry}`
-      }
     }
   }
   return criteria
@@ -1061,6 +1072,28 @@ function reconcileGoalState(
   reason?: string
 } {
   const now = options.now
+  if (
+    previous !== undefined &&
+    previous.goalId === goal.id &&
+    previous.objective === goal.objective
+  ) {
+    const authoritativeCriteria = criteriaFor(goal.objective)
+    if (
+      previous.criteria.length !== authoritativeCriteria.length ||
+      previous.criteria.some((criterion, index) => criterion !== authoritativeCriteria[index])
+    ) {
+      previous = withDefined(previous, {
+        criteria: authoritativeCriteria,
+        verification: undefined,
+        lastDecision: {
+          at: now,
+          code: 'criteria-restored',
+          reason:
+            'stored criteria did not match the authoritative goal objective; verification invalidated',
+        },
+      })
+    }
+  }
   if (previous === undefined || previous.goalId !== goal.id) {
     let record = createRecord(
       previous?.sessionId ?? options.sessionId ?? '',
@@ -1168,9 +1201,28 @@ function reconcileGoalState(
     if (
       previous.state === 'WAITING_USER' &&
       previous.blocker !== undefined &&
-      (event.kind === 'owner-resume' ||
-        (event.kind === 'goal-changed' && event.operation === 'resume'))
+      previous.objective === goal.objective &&
+      options.ownerBlockStale !== true &&
+      !(event.kind === 'worker-event' && event.independentWork === true)
     ) {
+      if (options.ownerResumePending === true) {
+        return {
+          record: withDefined(record, {
+            state: 'WAITING_USER',
+            blocker: { ...previous.blocker, revision: goal.revision },
+            nextAction: undefined,
+            nextDueAt: undefined,
+            lastDecision: {
+              at: now,
+              code: 'owner-resume-pending',
+              reason:
+                'explicit owner resume is still in progress while the validated dependency remains',
+            },
+          }),
+          changed: true,
+          reason: 'owner resume command is not confirmed yet; unresolved dependency is preserved',
+        }
+      }
       if (options.blockerResolved !== true) {
         const waiting = withDefined(record, {
           state: 'WAITING_USER',
@@ -1186,15 +1238,11 @@ function reconcileGoalState(
         return {
           record: waiting,
           changed: true,
-          ...(options.ownerResumePending !== true
-            ? {
-                goalAction: {
-                  kind: 'block' as const,
-                  code: 'owner-action-required',
-                  message: blockerMessage({ ...previous.blocker, revision: goal.revision }),
-                },
-              }
-            : {}),
+          goalAction: {
+            kind: 'block' as const,
+            code: 'owner-action-required',
+            message: blockerMessage({ ...previous.blocker, revision: goal.revision }),
+          },
         }
       }
     }
@@ -1238,6 +1286,67 @@ function reconcileGoalState(
         }),
         changed: true,
         goalAction: { kind: 'pause' },
+        ...(cancelAttempt ? { cancelAttempt: true, technicalCancel: true } : {}),
+      }
+    }
+    if (
+      previous.state === 'WAITING_USER' &&
+      previous.blocker !== undefined &&
+      previous.objective === goal.objective &&
+      options.ownerBlockStale !== true &&
+      event.kind === 'worker-event' &&
+      event.independentWork === true
+    ) {
+      const dependency = { ...previous.blocker, revision: goal.revision }
+      const workAction =
+        event.independentWorkAction?.trim() ||
+        event.detail?.trim() ||
+        event.evidence?.join('; ') ||
+        'take the next executable step'
+      return {
+        record: withDefined(record, {
+          state: 'READY',
+          blocker: undefined,
+          outstandingDependency: dependency,
+          nextDueAt: now,
+          nextAction: `Continue the confirmed independent work: ${workAction}. Do not perform the protected dependent action (${dependency.category}: ${dependency.action}) until the owner resolves it.`,
+          lastDecision: {
+            at: now,
+            code: 'independent-work-available',
+            reason:
+              'new worker evidence shows executable independent work while the dependency remains',
+          },
+        }),
+        changed: true,
+        ...(cancelAttempt ? { cancelAttempt: true, technicalCancel: true } : {}),
+      }
+    }
+    if (
+      previous.blocker !== undefined &&
+      goal.phase === 'active' &&
+      options.ownerResumePending !== true &&
+      (event.kind === 'owner-resume' || options.ownerResumeConfirmed === true) &&
+      options.blockerResolved !== true
+    ) {
+      const blocker = { ...previous.blocker, revision: goal.revision }
+      return {
+        record: withDefined(record, {
+          state: 'WAITING_USER',
+          blocker,
+          nextAction: undefined,
+          nextDueAt: undefined,
+          lastDecision: {
+            at: now,
+            code: 'dependency-unresolved',
+            reason: 'confirmed owner resume preserved the still-unresolved validated dependency',
+          },
+        }),
+        changed: true,
+        goalAction: {
+          kind: 'block',
+          code: 'owner-action-required',
+          message: blockerMessage(blocker),
+        },
         ...(cancelAttempt ? { cancelAttempt: true, technicalCancel: true } : {}),
       }
     }
@@ -1320,19 +1429,31 @@ function reconcileGoalState(
       previous.state === 'WAITING_USER' &&
       previous.blocker !== undefined &&
       previous.blocker.revision === goal.revision &&
-      goal.blockedReason?.code === 'owner-action-required'
+      goal.blockedReason?.code === 'owner-action-required' &&
+      options.ownerBlockStale !== true &&
+      previous.objective === goal.objective
     ) {
       return { record: previous, changed: false }
     }
-    return reconcileBlockedGoal(previous, goal, event, options, false)
+    return reconcileBlockedGoal(
+      previous,
+      goal,
+      event,
+      options,
+      false,
+      options.ownerBlockStale !== true,
+    )
   }
   // goal.phase === 'active'
   if (
     previous.state === 'WAITING_USER' &&
     previous.blocker !== undefined &&
-    (event.kind === 'owner-resume' || options.ownerResumeConfirmed === true) &&
     options.blockerResolved !== true &&
-    options.ownerResumePending !== true
+    options.ownerResumePending !== true &&
+    previous.objective === goal.objective &&
+    options.ownerBlockStale !== true &&
+    event.kind !== 'dependency-cleared' &&
+    !(event.kind === 'worker-event' && event.independentWork === true)
   ) {
     return {
       record: previous,
@@ -1490,17 +1611,12 @@ export function restoreOwnerBlocker(
       if (items.length > 0) evidence = items
       body = body.slice(0, evidenceAt).trim()
     }
-    const split = body.indexOf('. ')
-    if (split >= 0) {
-      action = body.slice(0, split).trim() || action
-      ownerOnlyReason =
-        body
-          .slice(split + 2)
-          .trim()
-          .replace(/\.$/u, '') || ownerOnlyReason
-    } else {
-      action = body.replace(/\.$/u, '').trim() || action
-    }
+    // Legacy human-readable text is ambiguous when an action itself contains
+    // sentence punctuation. Preserve it verbatim and require independent
+    // confirmation instead of confirming a truncated action.
+    action = body.replace(/\.$/u, '').trim() || action
+    ownerOnlyReason =
+      'Legacy Goal Service record requires independent confirmation of the full action'
   }
   return {
     category,
@@ -1542,6 +1658,8 @@ function reconcileBlockedGoal(
             revision: goal.revision,
             state: 'WAITING_USER',
             blocker,
+            attempt: undefined,
+            verification: undefined,
             nextDueAt: undefined,
             nextAction: undefined,
             lastDecision: {
@@ -1556,6 +1674,7 @@ function reconcileBlockedGoal(
   const blocker = record.blocker
   const validatedControllerBlock =
     allowOwnerBlock &&
+    options.ownerBlockStale !== true &&
     goal.blockedReason?.code === 'owner-action-required' &&
     blocker !== undefined &&
     (blocker.revision === goal.revision || blocker.revision === record.revision)
@@ -1565,6 +1684,8 @@ function reconcileBlockedGoal(
         revision: goal.revision,
         state: 'WAITING_USER',
         blocker: { ...blocker, revision: goal.revision },
+        attempt: undefined,
+        verification: undefined,
         nextDueAt: undefined,
         nextAction: undefined,
       }),
@@ -1948,7 +2069,22 @@ export function decide(input: {
 
   // 3. Explicit completion and verified completion.
   if (event.kind === 'completion-proposal') {
-    if (goal.phase === 'complete' || record.state === 'COMPLETED') {
+    if (
+      record.state === 'WAITING_USER' ||
+      record.state === 'PAUSED' ||
+      record.state === 'COMPLETED' ||
+      record.blocker !== undefined ||
+      record.outstandingDependency !== undefined
+    ) {
+      return {
+        record,
+        changed: false,
+        startAttempt: false,
+        reason:
+          'completion proposal deferred while the goal is controlled or an owner dependency is unresolved',
+      }
+    }
+    if (goal.phase === 'complete') {
       return { record, changed, startAttempt: false, reason: 'goal is already complete' }
     }
     if (record.verification !== undefined && record.verification.result === undefined) {
@@ -2053,6 +2189,22 @@ export function decide(input: {
 
   if (event.kind === 'verification-result') {
     if (
+      goal.phase !== 'active' ||
+      record.state === 'WAITING_USER' ||
+      record.state === 'PAUSED' ||
+      record.state === 'COMPLETED' ||
+      record.blocker !== undefined ||
+      record.outstandingDependency !== undefined
+    ) {
+      return {
+        record,
+        changed: false,
+        startAttempt: false,
+        reason:
+          'verification result ignored while the goal is controlled or an owner dependency is unresolved',
+      }
+    }
+    if (
       event.proposalRevision !== goal.revision ||
       record.verification === undefined ||
       event.goalId !== goal.id ||
@@ -2089,8 +2241,10 @@ export function decide(input: {
     const contradictory =
       rawRecord !== undefined &&
       ((rawRecord.verified === true &&
-        Array.isArray(rawRecord.missing) &&
-        rawRecord.missing.length > 0) ||
+        ((Array.isArray(rawRecord.missing) && rawRecord.missing.length > 0) ||
+          rawRecord.malformed === true ||
+          rawRecord.unavailable === true ||
+          (typeof rawRecord.reason === 'string' && rawRecord.reason.trim().length > 0))) ||
         (rawRecord.verified === false &&
           rawRecord.malformed !== true &&
           rawRecord.unavailable !== true &&
@@ -2955,14 +3109,19 @@ export function decide(input: {
       ((event.detail?.trim().length ?? 0) > 0 ||
         (event.evidence?.some((entry) => entry.trim().length > 0) ?? false))
     if (independentWork && record.blocker !== undefined) {
-      const dependency = record.blocker
+      const dependency = { ...record.blocker, revision: goal.revision }
+      const workAction =
+        event.independentWorkAction?.trim() ||
+        event.detail?.trim() ||
+        event.evidence?.join('; ') ||
+        'take the next executable step'
       record = withDefined(record, {
         state: 'READY',
         blocker: undefined,
         outstandingDependency: dependency,
         technicalWaitUntil: undefined,
         nextDueAt: now,
-        nextAction: `Continue the confirmed independent work: ${event.detail?.trim() || event.evidence?.join('; ') || 'take the next executable step'}. Do not perform the protected dependent action (${dependency.category}: ${dependency.action}) until the owner resolves it.`,
+        nextAction: `Continue the confirmed independent work: ${workAction}. Do not perform the protected dependent action (${dependency.category}: ${dependency.action}) until the owner resolves it.`,
         lastDecision: {
           at: now,
           code: 'independent-work-available',
@@ -3456,6 +3615,7 @@ export function validatePersistedRecord(value: unknown): value is ExecutionRecor
       !nonEmptyStringArray(blocker.dependentWork) ||
       !nonEmptyStringArray(blocker.evidence) ||
       !Number.isSafeInteger(blocker.revision) ||
+      blocker.revision !== record.revision ||
       !validTimestamp(blocker.validatedAt)
     )
       return false
@@ -3473,6 +3633,7 @@ export function validatePersistedRecord(value: unknown): value is ExecutionRecor
       !nonEmptyStringArray(blocker.dependentWork) ||
       !nonEmptyStringArray(blocker.evidence) ||
       !Number.isSafeInteger(blocker.revision) ||
+      blocker.revision !== record.revision ||
       !validTimestamp(blocker.validatedAt)
     )
       return false
@@ -3515,6 +3676,38 @@ export function validatePersistedRecord(value: unknown): value is ExecutionRecor
           ['file', 'check', 'workflow', 'assessment', 'checkpoint'].includes(String(evidence.kind))
         )
       })
+    )
+      return false
+  }
+  if (record.pendingGoalAction !== undefined) {
+    const action = record.pendingGoalAction as Record<string, unknown>
+    if (typeof action !== 'object' || action === null) return false
+    if (
+      action.kind !== 'pause' &&
+      action.kind !== 'resume' &&
+      action.kind !== 'block' &&
+      action.kind !== 'complete' &&
+      action.kind !== 'edit-cap'
+    )
+      return false
+    if (
+      action.kind === 'edit-cap' &&
+      (typeof action.maxGoalRounds !== 'number' ||
+        !Number.isSafeInteger(action.maxGoalRounds) ||
+        action.maxGoalRounds < 1)
+    )
+      return false
+    if (
+      action.kind === 'block' &&
+      (!nonEmptyString(action.code) || !nonEmptyString(action.message))
+    )
+      return false
+  }
+  if (record.restoreMaxGoalRounds !== undefined) {
+    if (
+      typeof record.restoreMaxGoalRounds !== 'number' ||
+      !Number.isSafeInteger(record.restoreMaxGoalRounds) ||
+      record.restoreMaxGoalRounds < 1
     )
       return false
   }

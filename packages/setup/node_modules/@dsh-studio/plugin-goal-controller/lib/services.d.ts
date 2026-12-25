@@ -62,5 +62,19 @@ export interface GoalEvaluatorServices {
             readonly event: unknown;
         }): Promise<'resolved' | 'unresolved' | 'unknown'>;
     };
+    readonly independentWorkAssessor: {
+        assess(input: {
+            readonly agent: unknown;
+            readonly goal: GoalLike;
+            readonly blocker: ValidatedBlocker;
+            readonly event: unknown;
+        }): Promise<{
+            readonly independentWork: true;
+            readonly nextAction: string;
+        } | {
+            readonly independentWork: false;
+            readonly reason: string;
+        } | undefined>;
+    };
 }
 export declare function createGoalEvaluatorServices(rawOptions: GoalEvaluatorOptions): GoalEvaluatorServices;

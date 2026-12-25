@@ -1274,7 +1274,7 @@ describe('owner-only blockers', () => {
       expect(stale.record?.state).toBe('WAITING_USER')
       expect(stale.record?.blocker?.action).toBe(secondProposal.action)
       expect(stale.startAttempt).toBe(false)
-      expect(stale.changed).toBe(false)
+      expect(stale.changed, JSON.stringify({ event, reason: stale.reason })).toBe(false)
     }
   })
 })
@@ -1869,7 +1869,9 @@ describe('goal-controller review repair regressions', () => {
     })
     expect(restored.record?.state).toBe('WAITING_USER')
     expect(restored.record?.blocker?.category).toBe('mfa')
-    expect(restored.record?.blocker?.action).toBe('Approve the owner MFA prompt')
+    expect(restored.record?.blocker?.action).toBe(
+      'Approve the owner MFA prompt. Only the owner can approve it',
+    )
     expect(restored.goalAction).toBeUndefined()
     expect(restored.startAttempt).toBe(false)
   })

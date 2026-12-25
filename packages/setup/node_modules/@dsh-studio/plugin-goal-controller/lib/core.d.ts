@@ -75,6 +75,10 @@ export interface VerificationProposal {
 export interface VerificationResult {
     readonly verified: boolean;
     readonly missing?: readonly string[];
+    /** Criteria that cannot be established mechanically and require bounded semantic evaluation. */
+    readonly semanticNeeded?: readonly string[];
+    /** Criteria whose mechanical proof is missing or invalid and cannot be overridden semantically. */
+    readonly mechanicalGaps?: readonly string[];
     readonly optionalImprovements?: readonly string[];
     readonly malformed?: boolean;
     readonly unavailable?: boolean;
@@ -110,6 +114,8 @@ export interface ExecutionRecord {
     readonly blocker?: ValidatedBlocker;
     readonly outstandingDependency?: ValidatedBlocker;
     readonly verification?: VerificationState;
+    readonly pendingGoalAction?: GoalAction;
+    readonly restoreMaxGoalRounds?: number;
     readonly corrections: readonly string[];
     readonly progress: readonly string[];
     readonly explicitRoundLimit?: number;
@@ -159,6 +165,7 @@ export type ControllerEvent = (ControllerEventBase & {
     readonly evidence?: readonly string[];
     readonly technicalWaitUntil?: number;
     readonly blockerResolved?: boolean;
+    readonly independentWorkAction?: string;
 }) | (ControllerEventBase & {
     readonly kind: 'attempt-admitted';
     readonly attemptId?: string;

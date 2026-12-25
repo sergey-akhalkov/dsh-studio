@@ -1186,6 +1186,19 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
         const source = data?.source as JsonObject | undefined
         return source?.kind === 'goal' && Number(source.round) === 1
       })
+      const journalAttempt = (
+        event: (typeof beforeJournal)[number] | undefined,
+      ): string | undefined => {
+        const data = event?.data as JsonObject | undefined
+        const content = data?.content
+        const text = Array.isArray(content)
+          ? content
+              .filter((block) => (block as JsonObject | undefined)?.type === 'text')
+              .map((block) => String((block as JsonObject).text ?? ''))
+              .join('\n')
+          : ''
+        return /^Goal: .*; attempt ([^;\n]+); round \d+$/mu.exec(text)?.[1]
+      }
       const checks: ScenarioResult['checks'] = []
       check(
         checks,
@@ -1206,6 +1219,7 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
           queuedAttempt?.admittedAt === undefined &&
           queuedAttempt?.turn === undefined &&
           (preRecord?.lastDecision as JsonObject | undefined)?.code === 'attempt-claimed' &&
+          queuedAttempt?.id === journalAttempt(roundOne) &&
           queuedAttempt?.messageId === roundOneData?.id &&
           queuedAttempt?.goalId === roundOneSource?.goalId &&
           queuedAttempt?.revision === roundOneSource?.revision &&
@@ -1251,15 +1265,20 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
         const source = (event.data as JsonObject).source as JsonObject
         return Number(source.round)
       })
+      const attemptIds = goalMessages.map((event) => journalAttempt(event))
       check(
         checks,
-        'the admitted round kept its message identity and the next round used a distinct id',
+        'the admitted attempt and message identities were preserved and the next round used distinct ids',
         ids.length === 2 &&
           new Set(ids).size === 2 &&
           ids[0] === queuedAttempt?.messageId &&
           ids[1] !== queuedAttempt?.messageId &&
+          attemptIds[0] === queuedAttempt?.id &&
+          typeof attemptIds[1] === 'string' &&
+          attemptIds[1].length > 0 &&
+          attemptIds[1] !== attemptIds[0] &&
           JSON.stringify(rounds) === JSON.stringify([1, 2]),
-        JSON.stringify({ ids, rounds, queuedAttempt }),
+        JSON.stringify({ ids, attemptIds, rounds, queuedAttempt }),
       )
       return finish('crash_after_admission_missing_ack', checks)
     },

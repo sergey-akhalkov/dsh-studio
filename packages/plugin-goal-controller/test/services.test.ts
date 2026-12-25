@@ -590,6 +590,83 @@ describe('completion verifier', () => {
     expect(fake.activations[0]?.prompt).toContain('- Explain the design decisions')
     expect(fake.activations[0]?.prompt).not.toContain('- Create report.txt')
   })
+
+  it('sends a non-mechanical criterion with current file evidence to independent semantic review', async () => {
+    const criterion = 'Explain the architecture in README.md'
+    const { services, fake } = setup(
+      { respond: () => '{"verified": true}' },
+      {
+        mechanical: () => ({
+          verified: false,
+          missing: [criterion],
+          semanticNeeded: [criterion],
+        }),
+      },
+    )
+    const result = await services.verifier.verify(
+      verifyInput({
+        criteria: [criterion],
+        evidence: [
+          {
+            criterion,
+            evidence: 'README.md exists and describes the architecture',
+            kind: 'file',
+            ref: 'README.md',
+            current: true,
+            revision: 3,
+          },
+        ],
+      }),
+    )
+    expect(result).toEqual({ verified: true })
+    expect(fake.startCalls).toBe(1)
+    expect(fake.activations[0]?.prompt).toContain(`- ${criterion}`)
+  })
+
+  it('never lets semantic evidence override a mechanical gap such as a missing required file', async () => {
+    const criterion = 'Create b.txt'
+    const { services, fake } = setup(
+      { respond: () => '{"verified": true}' },
+      {
+        mechanical: () => ({
+          verified: false,
+          missing: [criterion],
+          mechanicalGaps: [criterion],
+        }),
+      },
+    )
+    const result = await services.verifier.verify(
+      verifyInput({
+        criteria: [criterion],
+        evidence: [assessment(criterion)],
+      }),
+    )
+    expect(result).toEqual({ verified: false, missing: [criterion] })
+    expect(fake.startCalls).toBe(0)
+  })
+
+  it('rejects contradictory semantic and blocker JSON objects with extra positive-negative fields', async () => {
+    const semantic = await setup({
+      respond: () => '{"verified": true, "unavailable": true}',
+    }).services.verifier.verify(verifyInput())
+    expect(semantic).toEqual({
+      verified: false,
+      malformed: true,
+      missing: ['malformed independent assessment output'],
+    })
+    const blockerResult = await setup({
+      respond: () => '{"ok": true, "independentWorkRemaining": true}',
+    }).services.blockerVerifier.verify({
+      agent,
+      proposal: proposal(),
+      goal: goal(),
+    })
+    expect(blockerResult).toEqual({
+      ok: false,
+      unavailable: true,
+      reason: 'independent blocker reviewer returned malformed output',
+    })
+  })
 })
 
 describe('blocker verifier', () => {
@@ -1052,6 +1129,21 @@ describe('owner-supplied dependency observer without configured probes', () => {
     expect(fake.activations[1]?.prompt).toContain('PRJ-4242')
   })
 
+  it('rejects contradictory resolved and unavailable fields without clearing the dependency', async () => {
+    const { services, fake } = setup(
+      { respond: () => '{"resolved": true, "unavailable": true}' },
+      { probes: [] },
+    )
+    await expect(
+      services.blockerResolver.resolve({
+        agent: ownerAgent([{ time: 120, text: 'PRJ-4242' }]),
+        blocker: heldData,
+        event: {},
+      }),
+    ).resolves.toBe('unknown')
+    expect(fake.activations).toHaveLength(1)
+  })
+
   it('does not reuse an owner message from before the validated blocker or treat malformed evaluator output as resolution', async () => {
     const stale = ownerAgent([{ time: 90, text: 'The registration is PRJ-4242' }])
     const { services, fake } = setup({ respond: () => '{"resolved": "maybe"}' }, { probes: [] })
@@ -1110,7 +1202,7 @@ describe('owner-supplied dependency observer without configured probes', () => {
     expect(fake.startCalls).toBe(2)
   })
 
-  it('keeps a late revocation after 4000 characters and refuses oversized uncheckable messages', async () => {
+  it('keeps a late revocation after 4000 characters and processes oversized messages in bounded parts', async () => {
     const authority = blocker({
       category: 'authority',
       action: 'Approve publishing the release',
@@ -1150,8 +1242,67 @@ describe('owner-supplied dependency observer without configured probes', () => {
         blocker: authority,
         event: {},
       }),
+    ).resolves.toBe('resolved')
+    expect(oversized.fake.startCalls).toBe(2)
+    for (const activation of oversized.fake.activations)
+      expect(activation.prompt.length).toBeLessThan(120_000)
+  })
+
+  it('processes a later sufficient answer after one message longer than a chunk', async () => {
+    const { services, fake } = setup(
+      {
+        respond: (activation) =>
+          JSON.stringify(
+            activation.prompt.includes('PRJ-4242')
+              ? { resolved: true }
+              : { resolved: false, reason: 'no registration number yet' },
+          ),
+      },
+      { probes: [] },
+    )
+    const messages = [
+      { time: 110, text: `Unstructured long status: ${'z'.repeat(80_001)}` },
+      { time: 120, text: 'The project registration number is PRJ-4242.' },
+    ]
+    await expect(
+      services.blockerResolver.resolve({
+        agent: ownerAgent(messages),
+        blocker: heldData,
+        event: { goalId: 'goal-1', revision: 3 },
+      }),
+    ).resolves.toBe('resolved')
+    expect(fake.startCalls).toBeGreaterThanOrEqual(2)
+    expect(fake.activations.at(-1)?.prompt).toContain('PRJ-4242')
+  })
+
+  it('keeps a revocation placed at the end of one oversized message', async () => {
+    const { services, fake } = setup(
+      {
+        respond: (activation) =>
+          JSON.stringify(
+            activation.prompt.includes('I revoke approval')
+              ? { resolved: false, reason: 'later text revokes approval' }
+              : { resolved: true },
+          ),
+      },
+      { probes: [] },
+    )
+    const text = `Approval granted. ${'x'.repeat(80_001)} I revoke approval.`
+    await expect(
+      services.blockerResolver.resolve({
+        agent: ownerAgent([{ time: 120, text }]),
+        blocker: blocker({
+          category: 'authority',
+          action: 'Approve publishing the release',
+          ownerOnlyReason: 'Only the owner can approve publication',
+          evidence: ['publication requires explicit approval'],
+          revision: 3,
+          validatedAt: 100,
+        }),
+        event: {},
+      }),
     ).resolves.toBe('unresolved')
-    expect(oversized.fake.startCalls).toBe(0)
+    expect(fake.startCalls).toBeGreaterThanOrEqual(2)
   })
 
   it('backs off unavailable evaluator retries and recovers after a sufficient answer plus irrelevant question', async () => {

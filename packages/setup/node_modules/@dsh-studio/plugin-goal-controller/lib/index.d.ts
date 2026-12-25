@@ -136,6 +136,18 @@ export interface RuntimeDeps {
         readonly proposal: Record<string, unknown>;
         readonly goal: GoalView;
     }) => Promise<BlockerCheck | undefined> | BlockerCheck | undefined;
+    readonly independentWorkCheck?: (input: {
+        readonly agent: Agent;
+        readonly goal: GoalView;
+        readonly blocker: NonNullable<ExecutionRecord['blocker']>;
+        readonly event: ControllerEvent;
+    }) => Promise<{
+        readonly independentWork: true;
+        readonly nextAction: string;
+    } | {
+        readonly independentWork: false;
+        readonly reason: string;
+    } | undefined>;
     readonly now?: () => number;
     readonly random?: () => number;
     readonly nextId?: () => string;

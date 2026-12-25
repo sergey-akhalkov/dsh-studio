@@ -180,6 +180,8 @@ describe('always-on contract budget', () => {
     expect(section).toContain('why owner-only')
     expect(section).toContain('goal_controller_propose_completion')
     expect(section).toContain('legacy `.dsh/goal-continuity`')
+    expect(section).toContain('Late answers: accept choice')
+    expect(section).toContain('fix work under a different reversible default')
   })
 
   it('states goal question continuation and forbids a continue question', () => {
