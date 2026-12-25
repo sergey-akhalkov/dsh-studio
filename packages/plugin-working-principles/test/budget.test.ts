@@ -5,7 +5,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { PromptSection } from '@deepseek-ai/dsh-system-prompt'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { describe, expect, it } from 'vitest'
-import { apply, DEFAULT_ON_PENDING_VARIABLE, GOAL_CREATION_VARIABLE } from '../lib/index.js'
+import {
+  apply,
+  DEFAULT_ON_PENDING_VARIABLE,
+  GOAL_COMPLETION_POLICY_VARIABLE,
+  GOAL_CREATION_VARIABLE,
+  GOAL_PENDING_POLICY_VARIABLE,
+} from '../lib/index.js'
 
 /**
  * The always-on contract is paid on every model step of every session, so its
@@ -66,6 +72,8 @@ function registeredSection(
   const section = prompt.sections[0] as PromptSection
   const pending = prompt.variables.get(DEFAULT_ON_PENDING_VARIABLE)
   const creation = prompt.variables.get(GOAL_CREATION_VARIABLE)
+  const pendingPolicy = prompt.variables.get(GOAL_PENDING_POLICY_VARIABLE)
+  const completionPolicy = prompt.variables.get(GOAL_COMPLETION_POLICY_VARIABLE)
   return renderPrompt({
     sections: [
       {
@@ -78,6 +86,8 @@ function registeredSection(
     variables: {
       [DEFAULT_ON_PENDING_VARIABLE]: pending?.(undefined) ?? 'disabled',
       [GOAL_CREATION_VARIABLE]: creation?.(undefined) ?? 'legacy',
+      [GOAL_PENDING_POLICY_VARIABLE]: pendingPolicy?.(undefined) ?? '',
+      [GOAL_COMPLETION_POLICY_VARIABLE]: completionPolicy?.(undefined) ?? '',
     },
     tools: [],
   } as never)
@@ -168,39 +178,50 @@ describe('always-on contract budget', () => {
   })
 
   it('states the goal-controller execution policy in the existing section', () => {
-    const section = contract.split('## Recover instead of repeating')[1] ?? ''
-    expect(section).toContain('`job_output(wait: true)`')
-    expect(section).toContain('one checkable user-only obstacle')
-    expect(section).toContain('user-only')
-    expect(section).toContain('not menu')
-    expect(section).toContain('Runtime permission never blocks')
-    expect(section).toContain('evidence for every requirement')
-    expect(section).toContain('max_goal_rounds')
-    expect(section).toContain('Goal Controller sets `waiting-user`')
-    expect(section).toContain('why owner-only')
-    expect(section).toContain('goal_controller_propose_completion')
-    expect(section).toContain('legacy `.dsh/goal-continuity`')
-    expect(section).toContain('Late answers: accept choice')
-    expect(section).toContain('fix work under a different reversible default')
+    const controller = registeredSection(false, undefined, true).replace(/\s+/gu, ' ')
+    const legacy = registeredSection(false, undefined, false).replace(/\s+/gu, ' ')
+    expect(controller).toContain('`job_output(wait: true)`')
+    expect(controller).toContain('one checkable user-only obstacle')
+    expect(controller).toContain('user-only')
+    expect(controller).toContain('not menu')
+    expect(controller).toContain('Runtime permission never blocks')
+    expect(controller).toContain('evidence for every requirement')
+    expect(controller).toContain('max_goal_rounds')
+    expect(controller).toContain('Goal Controller sets `waiting-user`')
+    expect(controller).toContain('why owner-only')
+    expect(controller).toContain('goal_controller_propose_completion')
+    expect(controller).toContain('legacy `.dsh/goal-continuity`')
+    expect(controller).toContain('Late answers: accept choice')
+    expect(controller).toContain('fix work under a different reversible default')
+    expect(legacy).not.toContain('Goal Controller')
+    expect(legacy).not.toContain('goal_controller_propose_completion')
   })
 
   it('states goal question continuation and forbids a continue question', () => {
-    const section = (contract.split('## Recover instead of repeating')[1] ?? '').replace(
-      /\s+/gu,
-      ' ',
+    const controller = registeredSection(false, undefined, true).replace(/\s+/gu, ' ')
+    expect(controller).toContain('Reversible defaults: `(Recommended)`')
+    expect(controller).toContain('silence is not consent')
+    expect(controller).toContain('payment/top-up, login/MFA, physical access')
+    expect(controller).toContain('owner-held data, or authority beyond a grant')
+    expect(controller).toContain('are not blockers')
+    expect(controller).toContain('Propose action, why owner-only, alternatives checked')
+    expect(controller).toContain('resolution re-evaluates without resume')
+    expect(controller).toContain('`workspace` under either policy')
+    expect(controller).toContain('`granted` fixture only under `reversible`')
+    expect(controller).toContain(
+      'scope/product/publication/credential/destructive/physical choices',
     )
-    expect(section).toContain('Reversible defaults: `(Recommended)`')
-    expect(section).toContain('silence is not consent')
-    expect(section).toContain('payment/top-up, login/MFA, physical access')
-    expect(section).toContain('owner-held data, or authority beyond a grant')
-    expect(section).toContain('are not blockers')
-    expect(section).toContain('Propose action, why owner-only, alternatives checked')
-    expect(section).toContain('resolution re-evaluates without resume')
-    expect(section).toContain('`workspace` under either policy')
-    expect(section).toContain('`granted` fixture only under `reversible`')
-    expect(section).toContain('scope/product/publication/credential/destructive/physical choices')
-    expect(section).toContain('`timeout: -1`, block')
-    expect(section).toContain('Decisions never end a turn while independent work continues')
+    expect(controller).toContain('`timeout: -1`, block')
+    expect(controller).toContain('Decisions never end a turn while independent work continues')
+    const legacy = registeredSection(true, 'reversible', false).replace(/\s+/gu, ' ')
+    expect(legacy).toContain('silence is not consent')
+    expect(legacy).toContain(
+      'Difficulty, uncertainty, checks, context loss, provider/internal limits',
+    )
+    expect(legacy).toContain('payment/top-up, login/MFA, physical access')
+    expect(legacy).toContain('name the action, why owner-only, alternatives checked')
+    expect(legacy).not.toContain('Goal Controller')
+    expect(legacy).not.toContain('goal_controller_propose_completion')
   })
 
   it('states the configuration-over-constants rule', () => {
@@ -222,12 +243,19 @@ describe('always-on contract budget', () => {
     expect(scope).toContain('lifecycle/acceptance scenario')
     expect(scope).toContain('Pick tests for agreed result')
     expect(contract).toContain('legacy `.dsh/goal-continuity`')
-    expect(contract).toContain('Completion and blockers are proposals')
     expect(contract).toContain('Verify tools, commands, inputs first')
     expect(contract).toContain('tracked files/output')
     expect(contract).toContain('with authorized route')
     expect(contract).toContain('escalate with cause and remedy')
-    expect(contract).toContain('goal_controller_propose_completion')
+    const controller = registeredSection(false, undefined, true).replace(/\s+/gu, ' ')
+    expect(controller).toContain('Completion and blockers are proposals')
+    expect(controller).toContain('goal_controller_propose_completion')
+    const legacy = registeredSection(false, undefined, false).replace(/\s+/gu, ' ')
+    expect(legacy).not.toContain('Completion and blockers are proposals')
+    expect(legacy).not.toContain('goal_controller_propose_completion')
+    expect(legacy).toContain('An independent block review gates a proposed goal block')
+    expect(legacy).toContain("denied block continues with the review's next action")
+    expect(legacy).toContain('Report `complete` only from current evidence')
   })
 
   it('makes a multi-step task a goal and exempts single-turn requests', () => {
@@ -242,6 +270,8 @@ describe('always-on contract budget', () => {
     expect(legacy).toContain('worker start alone insufficient')
     expect(legacy).toContain('Stopped/done/one-line/single-turn requests adopt nothing')
     expect(legacy).not.toContain('create the goal yourself')
+    expect(legacy).not.toContain('Goal Controller')
+    expect(legacy).not.toContain('goal_controller_propose_completion')
 
     const controller = registeredSection(false, undefined, true).replace(/\s+/gu, ' ')
     expect(controller).toContain(
@@ -255,6 +285,8 @@ describe('always-on contract budget', () => {
     )
     expect(controller).not.toContain('`continue` checkpoint adopts one')
     expect(controller).not.toContain('substantial turn adopts only')
+    expect(controller).toContain('Goal Controller sets `waiting-user`')
+    expect(controller).toContain('goal_controller_propose_completion')
   })
 
   it('names the workflow as the review owner while the tools and records remain', () => {

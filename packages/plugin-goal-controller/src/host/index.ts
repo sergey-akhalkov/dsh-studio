@@ -765,8 +765,7 @@ function analyzeRound(
         .trim()
       if (text.length > 0) lastAssistant = text.slice(0, 240)
     } else if (event.type === 'turn/end') {
-      const reason = event.data.reason as unknown as { kind?: string }
-      if (reason.kind !== 'completed') break
+      break
     }
   }
   const progress: string[] = [`tool calls: ${toolCalls}; tool errors: ${toolErrors}`]
@@ -1060,6 +1059,11 @@ function reconstructSettledRound(
   const effects = inspectUncertainEffects(agent, messageIndex, events, {
     includeSuccessful: outcome !== 'completed',
   })
+  const historyEffects = reconstructHistoryUncertainEffects(events, goal)
+  for (const effect of historyEffects) {
+    if (!effects.some((entry) => JSON.stringify(entry) === JSON.stringify(effect)))
+      effects.push(effect)
+  }
   const normalizedEffects = effects.filter(
     (effect) =>
       effect.resource === undefined ||
@@ -1137,6 +1141,75 @@ function reconstructSettledRound(
       reason: `last settled ${outcome} goal round reconstructed from the session journal`,
     },
   }
+}
+
+function reconstructHistoryUncertainEffects(
+  events: readonly SessionEvent[],
+  goal: GoalLike,
+): UncertainEffect[] {
+  let active = false
+  const calls = new Map<string, { effect: UncertainEffect; safe: boolean }>()
+  const outcomes = new Map<string, 'ok' | 'failed' | 'interrupted' | 'missing'>()
+  const clearedResources = new Set<string>()
+  for (const event of events) {
+    if (event.type === 'user/message') {
+      const data = event.data as unknown as {
+        source?: { kind?: unknown; goalId?: unknown; revision?: unknown }
+      }
+      if (
+        data.source?.kind === 'goal' &&
+        data.source.goalId === goal.id &&
+        data.source.revision === goal.revision
+      )
+        active = true
+      continue
+    }
+    if (!active) continue
+    if (event.type === 'tool/call') {
+      const data = event.data as unknown as {
+        callId?: unknown
+        name?: unknown
+        arguments?: unknown
+      }
+      if (typeof data.callId !== 'string' || typeof data.name !== 'string') continue
+      const effect = toolOperation(data.name, data.arguments)
+      const safe = SAFE_REPLAY_TOOLS.has(data.name)
+      calls.set(data.callId, { effect, safe })
+      if (safe && effect.resource !== undefined && clearedResources.has(effect.resource)) continue
+      outcomes.set(data.callId, 'missing')
+    } else if (event.type === 'tool/result') {
+      const message = event.data.message as unknown as {
+        toolCallId?: unknown
+        isError?: unknown
+        id?: unknown
+      }
+      if (typeof message.toolCallId !== 'string') continue
+      const call = calls.get(message.toolCallId)
+      if (call === undefined) continue
+      if (message.isError === true) {
+        outcomes.set(
+          message.toolCallId,
+          typeof message.id === 'string' && message.id.startsWith('interrupted-tool-result')
+            ? 'interrupted'
+            : 'failed',
+        )
+      } else {
+        outcomes.set(message.toolCallId, 'ok')
+        if (call.safe && call.effect.resource !== undefined)
+          clearedResources.add(call.effect.resource)
+      }
+    }
+  }
+  const effects: UncertainEffect[] = []
+  for (const [callId, call] of calls) {
+    if (call.safe) continue
+    const outcome = outcomes.get(callId)
+    if (outcome === 'failed' || outcome === 'ok') continue
+    if (call.effect.resource !== undefined && clearedResources.has(call.effect.resource)) continue
+    if (!effects.some((entry) => JSON.stringify(entry) === JSON.stringify(call.effect)))
+      effects.push(call.effect)
+  }
+  return effects
 }
 
 function argsObject(value: unknown): Record<string, unknown> | undefined {
@@ -1584,6 +1657,45 @@ function ownerMessageSignature(agent: Agent): string {
     .join('\n')
 }
 
+function reconstructJournalDependency(
+  events: readonly SessionEvent[],
+  goal: GoalView,
+): ValidatedBlocker | undefined {
+  let latest: { message: string; objective: string; revision: number } | undefined
+  for (const event of events) {
+    if (event.type !== 'goal/change') continue
+    const data = event.data as unknown as {
+      operation?: unknown
+      goal?: {
+        id?: unknown
+        revision?: unknown
+        objective?: unknown
+        phase?: unknown
+        blockedReason?: { code?: unknown; message?: unknown }
+      }
+    }
+    if (data.operation !== 'block' || data.goal?.phase !== 'blocked') continue
+    if (data.goal.id !== undefined && data.goal.id !== goal.id) continue
+    if (data.goal.blockedReason?.code !== 'owner-action-required') continue
+    if (typeof data.goal.blockedReason.message !== 'string') continue
+    latest = {
+      message: data.goal.blockedReason.message,
+      objective: typeof data.goal.objective === 'string' ? data.goal.objective : goal.objective,
+      revision: typeof data.goal.revision === 'number' ? data.goal.revision : goal.revision,
+    }
+  }
+  if (latest === undefined || latest.objective !== goal.objective) return undefined
+  const blocker = restoreOwnerBlocker(
+    {
+      ...goal,
+      phase: 'blocked',
+      blockedReason: { code: 'owner-action-required', message: latest.message },
+    },
+    goal.updatedAt ?? Date.now(),
+  )
+  return { ...blocker, revision: goal.revision }
+}
+
 export interface GoalControllerService {
   notify(
     sessionId: string,
@@ -1659,33 +1771,57 @@ function exactTokenPresent(text: string, token: string): boolean {
 
 function workflowTargetChange(criterion: string, rule: string): string | undefined {
   const escaped = rule.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
-  return new RegExp(
+  const captured = new RegExp(
     `\\b${escaped}\\b[^\\r\\n]{0,80}?\\b(?:for|of|on)\\s+([A-Za-z0-9][A-Za-z0-9._-]*)`,
     'iu',
-  )
-    .exec(criterion)?.[1]
-    ?.toLowerCase()
+  ).exec(criterion)?.[1]
+  return captured?.replace(/[.:;,]+$/u, '').toLowerCase()
 }
 
-function requiredWorkflowRules(criterion: string): string[] {
-  const rules = [
-    ...new Set(
-      [...criterion.matchAll(/\b(task-review|spec-review|integration-review)\b/giu)].map((match) =>
-        String(match[1]).toLowerCase(),
+function requiredWorkflowObligations(
+  criterion: string,
+): Array<{ readonly rule: string; readonly change: string }> {
+  const obligations: Array<{ rule: string; change: string }> = []
+  const clausePattern =
+    /\b(task-review|spec-review|integration-review)\b[^\r\n]{0,80}?\b(?:for|of|on)\s+([A-Za-z0-9][A-Za-z0-9._-]*)/giu
+  const clauses = criterion.split(/[;,\r\n]+/u)
+  for (const clause of clauses) {
+    if (/^\s*(?:using|explain|describe|document)\b/iu.test(clause)) continue
+    const matches = [...clause.matchAll(clausePattern)]
+    const demand =
+      /^\s*(?:run|obtain|get|require|complete|ensure|pass|provide|show|need|perform|execute|finish)\b/iu.test(
+        clause,
+      )
+    const targets = [
+      ...new Set(
+        matches
+          .map((match) => match[2]?.replace(/[.:;,]+$/u, '').toLowerCase())
+          .filter((entry): entry is string => entry !== undefined && entry.length > 0),
       ),
-    ),
-  ]
-  if (rules.length === 0) return []
-  if (
-    /^(?:run|obtain|get|require|complete|ensure|pass|provide|show|need|perform|execute|finish)\b/iu.test(
-      criterion.trim(),
-    )
-  ) {
-    return rules
+    ]
+    if (demand && targets.length > 0) {
+      for (const match of clause.matchAll(/\b(task-review|spec-review|integration-review)\b/giu)) {
+        const rule = String(match[1]).toLowerCase()
+        const explicit = matches.find((entry) => String(entry[1]).toLowerCase() === rule)?.[2]
+        const ruleTargets =
+          explicit === undefined ? targets : [explicit.replace(/[.:;,]+$/u, '').toLowerCase()]
+        for (const change of ruleTargets) obligations.push({ rule, change })
+      }
+      continue
+    }
+    for (const match of matches) {
+      const rule = String(match[1]).toLowerCase()
+      const change = match[2]?.replace(/[.:;,]+$/u, '').toLowerCase()
+      if (change !== undefined && change.length > 0) obligations.push({ rule, change })
+    }
   }
-  return rules.filter((rule) =>
-    new RegExp(`\\b${rule}\\b\\s+(?:PASS\\s+)?(?:for|of|on)\\b`, 'iu').test(criterion),
-  )
+  const seen = new Set<string>()
+  return obligations.filter((entry) => {
+    const key = `${entry.rule}:${entry.change}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
 }
 
 /** Mechanical verification of current workspace artifact and Workflows PASS-record evidence. */
@@ -1717,6 +1853,7 @@ export async function verifyMechanicalEvidence(input: {
   })()
   let lastWorkflowCoveredIds: string[] = []
   let lastWorkflowRule: string | undefined
+  let lastWorkflowChange: string | undefined
   const readWorkflowEvidence = async (
     absolute: string,
     relativePath: string,
@@ -1849,8 +1986,10 @@ export async function verifyMechanicalEvidence(input: {
       if (!/^[0-9a-f]{40}$/iu.test(reviewedTree) || reviewedTree.toLowerCase() !== currentTree)
         return false
       const criterionText = criterion.toLowerCase()
-      if (workflowTargetChange(criterionText, rule) !== change.toLowerCase()) return false
-      if (!exactTokenPresent(criterionText, rule)) return false
+      if (!/^(?:using|explain|describe|document)\b/iu.test(criterion.trim())) {
+        if (workflowTargetChange(criterionText, rule) !== change.toLowerCase()) return false
+        if (!exactTokenPresent(criterionText, rule)) return false
+      }
       lastWorkflowCoveredIds =
         rule === 'task-review'
           ? record.scope === 'section'
@@ -1860,6 +1999,7 @@ export async function verifyMechanicalEvidence(input: {
               : [explicitTaskId]
           : []
       lastWorkflowRule = rule
+      lastWorkflowChange = change.toLowerCase()
       return true
     } catch {
       return false
@@ -1870,10 +2010,10 @@ export async function verifyMechanicalEvidence(input: {
   for (const criterion of input.criteria) {
     let covered = false
     const simpleFile = SIMPLE_FILE_CRITERION.exec(criterion.trim())
-    const requiredRules = simpleFile === null ? requiredWorkflowRules(criterion) : []
-    if (simpleFile === null && requiredRules.length > 0) {
+    const obligations = simpleFile === null ? requiredWorkflowObligations(criterion) : []
+    if (simpleFile === null && obligations.length > 0) {
       const mentionedIds = new Set(criterion.toLowerCase().match(/[0-9a-f]{16}/gu) ?? [])
-      const coveredRules = new Set<string>()
+      const coveredKeys = new Set<string>()
       const coveredIdsByRule = new Map<string, Set<string>>()
       for (const entry of input.evidence) {
         if (entry.current === false) continue
@@ -1891,19 +2031,22 @@ export async function verifyMechanicalEvidence(input: {
         if (!(await digestMatches(path.absolute, entry.digest))) continue
         lastWorkflowCoveredIds = []
         lastWorkflowRule = undefined
+        lastWorkflowChange = undefined
         if (!(await readWorkflowEvidence(path.absolute, path.relative, criterion))) continue
-        if (lastWorkflowRule === undefined || !requiredRules.includes(lastWorkflowRule)) continue
-        coveredRules.add(lastWorkflowRule)
+        if (lastWorkflowRule === undefined || lastWorkflowChange === undefined) continue
+        const key = `${lastWorkflowRule}:${lastWorkflowChange}`
+        if (!obligations.some((entry) => `${entry.rule}:${entry.change}` === key)) continue
+        coveredKeys.add(key)
         const ids = coveredIdsByRule.get(lastWorkflowRule) ?? new Set<string>()
         for (const id of lastWorkflowCoveredIds) ids.add(id.toLowerCase())
         coveredIdsByRule.set(lastWorkflowRule, ids)
       }
-      covered = requiredRules.every(
-        (rule) =>
-          coveredRules.has(rule) &&
-          (rule !== 'task-review' ||
+      covered = obligations.every(
+        (entry) =>
+          coveredKeys.has(`${entry.rule}:${entry.change}`) &&
+          (entry.rule !== 'task-review' ||
             mentionedIds.size === 0 ||
-            [...mentionedIds].every((id) => coveredIdsByRule.get(rule)?.has(id) === true)),
+            [...mentionedIds].every((id) => coveredIdsByRule.get(entry.rule)?.has(id) === true)),
       )
       if (!covered) mechanicalGaps.push(criterion)
     } else if (simpleFile === null) {
@@ -2249,7 +2392,10 @@ export class GoalControllerRuntime {
         record.pendingWorkerEvidence !== undefined &&
         this.deps.independentWorkCheck !== undefined
       ) {
-        return now + this.config.reconcileIntervalMs
+        const retryAt = record.pendingWorkerEvidence[0]?.retryAt
+        return retryAt !== undefined && retryAt > now
+          ? retryAt
+          : now + this.config.reconcileIntervalMs
       }
       return this.deps.resolveBlocker === undefined
         ? undefined
@@ -2274,6 +2420,40 @@ export class GoalControllerRuntime {
     }
     let storedRecord = state.record
     let previousRecord = storedRecord
+    const pendingEvents =
+      previousRecord?.pendingGoalAction !== undefined ? trySessionEvents(agent) : undefined
+    const pendingStopConfirmed =
+      previousRecord?.pendingGoalAction?.kind === 'resume' &&
+      pendingEvents !== undefined &&
+      detectOwnerStop(pendingEvents)
+    if (pendingStopConfirmed && previousRecord !== undefined) {
+      previousRecord = {
+        ...previousRecord,
+        pendingGoalAction: undefined,
+        nextDueAt: undefined,
+      }
+      storedRecord = previousRecord
+      state.record = previousRecord
+      state.persistPending = true
+    }
+    if (
+      previousRecord?.pendingGoalAction?.kind === 'pause' &&
+      goal !== undefined &&
+      goal.phase === 'active' &&
+      !pendingStopConfirmed
+    ) {
+      const restore = previousRecord.restoreMaxGoalRounds
+      const needsRestore = restore !== undefined && goal.maxGoalRounds !== restore
+      previousRecord = {
+        ...previousRecord,
+        pendingGoalAction: needsRestore ? { kind: 'edit-cap', maxGoalRounds: restore } : undefined,
+        restoreMaxGoalRounds: undefined,
+        nextDueAt: needsRestore ? previousRecord.nextDueAt : undefined,
+      }
+      storedRecord = previousRecord
+      state.record = previousRecord
+      state.persistPending = true
+    }
     if (
       storedRecord?.pendingGoalAction !== undefined &&
       goal !== undefined &&
@@ -2292,11 +2472,37 @@ export class GoalControllerRuntime {
     if (
       previousRecord?.pendingGoalAction !== undefined &&
       goal !== undefined &&
-      previousRecord.goalId === goal.id
+      previousRecord.goalId === goal.id &&
+      pendingStopConfirmed !== true
     ) {
       const deferredAction = previousRecord.pendingGoalAction
       storedRecord = previousRecord
       if (storedRecord.nextDueAt !== undefined && storedRecord.nextDueAt > now) {
+        if (
+          trigger.event.kind === 'worker-event' &&
+          trigger.event.technicalWaitUntil !== undefined
+        ) {
+          const wait = Math.max(
+            storedRecord.technicalWaitUntil ?? 0,
+            trigger.event.technicalWaitUntil,
+          )
+          if (wait > now && wait !== storedRecord.technicalWaitUntil) {
+            const updated = { ...storedRecord, technicalWaitUntil: wait }
+            state.record = updated
+            state.persistPending = true
+            const store = await this.ensureStore()
+            if (store !== undefined) {
+              try {
+                await store.put(updated)
+                state.persistPending = false
+              } catch (error) {
+                this.host.logger?.warn?.(
+                  `goal-controller: could not persist technical wait: ${String(error)}`,
+                )
+              }
+            }
+          }
+        }
         this.scheduleTimer(state, storedRecord.nextDueAt)
         return
       }
@@ -2356,7 +2562,11 @@ export class GoalControllerRuntime {
         this.enqueue(state, { event: { kind: 'reconcile' } })
         return
       }
-      if (deferredAction.kind === 'resume' && storedRecord.blocker !== undefined) {
+      if (
+        deferredAction.kind === 'resume' &&
+        deferredAction.independent !== true &&
+        storedRecord.blocker !== undefined
+      ) {
         let stillResolved = false
         if (this.deps.resolveBlocker !== undefined) {
           const blocker = { ...storedRecord.blocker, revision: goal.revision }
@@ -2408,7 +2618,22 @@ export class GoalControllerRuntime {
         storedRecord,
         storedRecord.blocker,
       )
-      const record = retried?.record ?? storedRecord
+      let record = retried?.record ?? storedRecord
+      if (
+        record.technicalWaitUntil !== undefined &&
+        record.technicalWaitUntil > now &&
+        (record.state === 'READY' || record.state === 'RUNNING')
+      ) {
+        record = {
+          ...record,
+          state: 'RETRY_WAIT',
+          attempt: undefined,
+          nextDueAt: record.technicalWaitUntil,
+          nextAction:
+            record.nextAction ??
+            'Wait for the external technical condition to finish, then continue automatically.',
+        }
+      }
       await persistDeferred(record)
       if (record.pendingGoalAction === undefined) {
         this.enqueue(state, { event: { kind: 'reconcile' } })
@@ -2559,6 +2784,31 @@ export class GoalControllerRuntime {
       }
       state.record = previousRecord
     }
+    if (
+      previousRecord === undefined &&
+      goal !== undefined &&
+      goal.phase === 'active' &&
+      !historyUnavailable &&
+      !ownerBlockStale
+    ) {
+      const dependency = reconstructJournalDependency(events, goal)
+      if (dependency !== undefined) {
+        previousRecord = {
+          ...createRecord(agent.id, goalLike(goal), now, detectExplicitRoundLimit(events)),
+          revision: goal.revision,
+          state: 'WAITING_USER',
+          blocker: dependency,
+          nextDueAt: undefined,
+          nextAction: undefined,
+          lastDecision: {
+            at: now,
+            code: 'waiting-user',
+            reason: 'confirmed owner-only dependency reconstructed from the session journal',
+          },
+        }
+        state.record = previousRecord
+      }
+    }
     if (previousRecord !== storedRecord) state.persistPending = true
     const explicitRoundLimit = historyUnavailable ? undefined : detectExplicitRoundLimit(events)
     const recordForAdmission =
@@ -2673,10 +2923,13 @@ export class GoalControllerRuntime {
               : { technicalWaitUntil: event.technicalWaitUntil }),
           }
         : previousRecord?.state === 'WAITING_USER'
-          ? previousRecord.pendingWorkerEvidence
+          ? previousRecord.pendingWorkerEvidence?.[0]
           : undefined
     if (
-      (event.kind === 'worker-event' || pendingEvidence !== undefined) &&
+      (event.kind === 'worker-event' ||
+        ((event.kind === 'timer' || event.kind === 'reconcile' || event.kind === 'startup') &&
+          pendingEvidence !== undefined &&
+          (pendingEvidence.retryAt ?? 0) <= now)) &&
       previousRecord?.state === 'WAITING_USER' &&
       previousRecord.blocker !== undefined &&
       goal !== undefined &&
@@ -2702,20 +2955,30 @@ export class GoalControllerRuntime {
         } else if (event.kind === 'worker-event') {
           independentWork = undefined
         } else {
-          syntheticWorker = false
+          syntheticWorker = pendingEvidence !== undefined
         }
       } catch {
         if (event.kind === 'worker-event') independentWork = undefined
-        else syntheticWorker = false
+        else syntheticWorker = pendingEvidence !== undefined
       }
     }
     const controllerEvent: ControllerEvent =
       event.kind === 'worker-event'
         ? {
             ...event,
-            ...(independentWork === undefined ? {} : { independentWork }),
+            ...(this.deps.independentWorkCheck !== undefined
+              ? {
+                  independentWork:
+                    independentWork === true ? true : independentWork === false ? false : undefined,
+                }
+              : independentWork === undefined
+                ? {}
+                : { independentWork }),
             ...(independentWorkAction === undefined ? {} : { independentWorkAction }),
             ...(assessmentComplete ? { workerAssessmentComplete: true } : {}),
+            ...(previousRecord?.pendingWorkerEvidence !== undefined && independentWork === undefined
+              ? { pendingEvidenceRetry: true, workerAssessmentUnavailable: true }
+              : {}),
           }
         : syntheticWorker
           ? {
@@ -2724,9 +2987,16 @@ export class GoalControllerRuntime {
               ...(independentWork === true
                 ? {
                     independentWork: true,
+                    pendingEvidenceRetry: true,
                     ...(independentWorkAction === undefined ? {} : { independentWorkAction }),
                   }
-                : { independentWork: false, workerAssessmentComplete: true }),
+                : assessmentComplete
+                  ? {
+                      independentWork: false,
+                      workerAssessmentComplete: true,
+                      pendingEvidenceRetry: true,
+                    }
+                  : { pendingEvidenceRetry: true, workerAssessmentUnavailable: true }),
             }
           : event
 
@@ -2913,6 +3183,7 @@ export class GoalControllerRuntime {
         await store.put(record)
         state.persistPending = false
       } catch (error) {
+        state.persistPending = true
         this.host.logger?.warn?.(
           `goal-controller: could not persist execution record: ${String(error)}`,
         )
@@ -3198,7 +3469,10 @@ export class GoalControllerRuntime {
           action.kind === 'pause'
             ? ({ kind: 'pause' } as const)
             : action.kind === 'resume'
-              ? ({ kind: 'resume' } as const)
+              ? ({
+                  kind: 'resume',
+                  ...(record.outstandingDependency === undefined ? {} : { independent: true }),
+                } as const)
               : action
         const restoreMaxGoalRounds =
           action.kind === 'pause'
@@ -3217,6 +3491,7 @@ export class GoalControllerRuntime {
               : { state: 'RETRY_WAIT' as const }),
             ...(action.kind === 'resume' &&
             record.blocker === undefined &&
+            record.outstandingDependency === undefined &&
             resolvedDependency !== undefined
               ? { blocker: { ...resolvedDependency, revision: record.revision } }
               : {}),
@@ -3951,12 +4226,6 @@ export class GoalControllerRuntime {
       currentRecord?.state === 'COMPLETED' ||
       goal.phase === 'paused' ||
       goal.phase === 'complete'
-    ) {
-      return
-    }
-    if (
-      state.record?.attempt?.status === 'admitted' &&
-      (state.turnHasGoalRound || agent.status === 'running')
     ) {
       return
     }

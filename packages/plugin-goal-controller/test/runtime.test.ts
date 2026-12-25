@@ -1880,6 +1880,23 @@ describe('goal-controller helpers', () => {
       })
       expect(prefixResult.verified).toBe(false)
       expect(prefixResult.mechanicalGaps).toEqual([prefixGoal.objective])
+      const periodGoal = createGoal({ objective: 'Run task-review for alpha.' })
+      expect(
+        await verifyMechanicalEvidence({
+          workspace,
+          goal: periodGoal,
+          criteria: [periodGoal.objective],
+          evidence: [
+            {
+              criterion: periodGoal.objective,
+              evidence: 'workflow review evidence',
+              kind: 'workflow',
+              ref: alphaRecord,
+              current: true,
+            },
+          ],
+        }),
+      ).toEqual({ verified: true })
       const referenceGoal = createGoal({
         objective: 'Run task-review for alpha-docs using alpha as the reference',
       })
@@ -6058,7 +6075,7 @@ describe('goal-controller review repair runtime regressions', () => {
     await h.flush()
     let record = h.runtime.record(h.agent.id) as ExecutionRecord
     expect(record.state).toBe('WAITING_USER')
-    expect(record.pendingWorkerEvidence?.detail).toContain('settings.test')
+    expect(record.pendingWorkerEvidence?.[0]?.detail).toContain('settings.test')
     expect(calls).toBe(1)
     h.setNow(T0 + 5000)
     await h.fireTimers()

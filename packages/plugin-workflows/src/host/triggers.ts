@@ -775,6 +775,10 @@ export interface CheckpointApplicabilityInput {
   readonly requireWrite?: boolean
   /** The final ask's outcome; a pending question withholds the close, an answer needs its amendment. */
   readonly lastAskOutcome?: 'pending' | 'answered'
+  /** An earlier continue checkpoint in this turn still has an unresolved user_decision bottleneck. */
+  readonly unresolvedUserDecision?: boolean
+  /** Whether the work_checkpoint tool is installed; an unavailable tool cannot be demanded. */
+  readonly toolAvailable?: boolean
 }
 
 /** The outcome of one final `ask_user_question` result, when it is readable. */
@@ -794,10 +798,18 @@ export function askResultOutcome(
 }
 
 export function checkpointRequired(input: CheckpointApplicabilityInput): boolean {
+  if (input.toolAvailable === false) return false
   const minToolCalls = input.minToolCalls ?? 4
   if (input.toolCalls < minToolCalls) return false
   // A pending timed question withholds the close; a final answer still needs its amendment.
-  if (input.lastTool === 'ask_user_question' && input.lastAskOutcome !== 'answered') return false
+  // An earlier continue checkpoint with an unresolved user_decision keeps its close gate.
+  if (
+    input.lastTool === 'ask_user_question' &&
+    input.lastAskOutcome !== 'answered' &&
+    input.unresolvedUserDecision !== true
+  ) {
+    return false
+  }
   if ((input.requireWrite ?? true) && input.written === 0 && input.workers === 0) return false
   return true
 }

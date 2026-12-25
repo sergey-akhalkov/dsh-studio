@@ -585,12 +585,18 @@ export function askResultOutcome(resultText, isError) {
     }
 }
 export function checkpointRequired(input) {
+    if (input.toolAvailable === false)
+        return false;
     const minToolCalls = input.minToolCalls ?? 4;
     if (input.toolCalls < minToolCalls)
         return false;
     // A pending timed question withholds the close; a final answer still needs its amendment.
-    if (input.lastTool === 'ask_user_question' && input.lastAskOutcome !== 'answered')
+    // An earlier continue checkpoint with an unresolved user_decision keeps its close gate.
+    if (input.lastTool === 'ask_user_question' &&
+        input.lastAskOutcome !== 'answered' &&
+        input.unresolvedUserDecision !== true) {
         return false;
+    }
     if ((input.requireWrite ?? true) && input.written === 0 && input.workers === 0)
         return false;
     return true;

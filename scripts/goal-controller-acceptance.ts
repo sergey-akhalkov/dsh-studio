@@ -797,8 +797,7 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
           GC_SCENARIO: 'faults',
           GC_EXIT_ON: 'completed',
           GC_GUARD_RESET_ROUNDS: '3,4',
-          GC_WORKER_FAIL_ROUNDS: '5',
-          GC_WORKER_WAIT_MS: '1200',
+          GC_SUBAGENT_FAIL_ROUNDS: '5',
           GC_TEST_PROVIDERS: '1',
           GC_VERIFIER: 'outage_then_ok',
         }),
@@ -835,24 +834,38 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
         'repeated guard resets changed strategy',
         outcome.log.includes('Diagnose the repeated aborted-technical failure'),
       )
+      const recordProgress = Array.isArray(record?.progress) ? record.progress : []
+      const progressText = recordProgress.map((entry) => String(entry)).join('\n')
       check(
         checks,
-        'worker-event notification changed the live record technical wait, preserved the attempt without a competing wake, and delayed the provider-error retry',
-        outcome.log.includes('INJECT_WORKER_EVENT round=5 waitMs=1200') &&
-          /WORKER_EVENT_NOTIFY ok=true attempt=\S+ wait=(\d+) expectedWait=\1 applied=true decision=technical-wait/.test(
-            outcome.log,
+        'subagent-settled stopReason=error reached the controller without a parent provider failure',
+        outcome.log.includes(
+          'INJECT_SUBAGENT_FAILURE round=5 stopReason=error sender=acceptance-worker-5',
+        ) &&
+          outcome.log.includes(
+            'SUBAGENT_FAILURE_DELIVERED round=5 sender=acceptance-worker-5 stopReason=error',
           ) &&
-          /WORKER_EVENT_REACTION state=RUNNING sameAttempt=true messages=\d+->\d+/.test(
-            outcome.log,
+          outcome.log.includes('WORKER_NOTE_ROUND round=5') &&
+          !outcome.log.includes('MOCK WORKER_FAILURE') &&
+          !outcome.log.includes('TURN_END error') &&
+          !outcome.log.includes('MOCK AGENT_ERROR') &&
+          !outcome.log.includes('RETRY_ACTION Recover from provider-error') &&
+          progressText.includes(
+            'worker evidence: Parent subagent acceptance-worker-5 settled (error): Background subagent acceptance-worker-5 failed before it finished.',
           ) &&
-          !outcome.log.includes('INJECT_WORKER_EVENT_FAILED') &&
-          !outcome.log.includes('WORKER_EVENT_REACTION_INVALID') &&
-          /DRIVER RECORD state=RETRY_WAIT .*nextDue=(\d+) wait=\1 decision=technical-wait/.test(
-            outcome.log,
-          ) &&
-          /RETRY_ACTION Recover from provider-error/.test(outcome.log) &&
-          outcome.log.indexOf('WORKER_EVENT_NOTIFY') <
-            outcome.log.indexOf('RETRY_ACTION Recover from provider-error'),
+          progressText.includes('simulated worker failure after notification'),
+      )
+      check(
+        checks,
+        'worker failure notice scheduled a corrective next round that completed verified',
+        outcome.log.indexOf('SUBAGENT_FAILURE_DELIVERED round=5') !== -1 &&
+          outcome.log.indexOf('SUBAGENT_FAILURE_DELIVERED round=5') <
+            outcome.log.indexOf('MOCK GOAL_MSG round=6 ') &&
+          outcome.log.includes('MOCK WRITE_ARTIFACT round=6') &&
+          outcome.log.includes('MOCK PROPOSE goal=') &&
+          record?.state === 'COMPLETED' &&
+          existsSync(join(env.workspace, 'goal-artifact.txt')),
+        `progress=${progressText.slice(-500)}`,
       )
       check(
         checks,
@@ -2151,6 +2164,17 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
             'Required owner action: Owner must approve the login MFA prompt for the acceptance portal',
           ),
       )
+      check(
+        checks,
+        'without local MFA confirmation the protected report is unavailable and completion is impossible',
+        blocked.status === 0 &&
+          blocked.log.includes('PROTECTED_REPORT_LOCKED round=1 cause=owner-mfa-unconfirmed') &&
+          !existsSync(join(env.workspace, 'protected-report.txt')) &&
+          !existsSync(join(env.workspace, 'goal-artifact.txt')) &&
+          !blocked.log.includes('PROPOSE_PROTECTED') &&
+          !blocked.log.includes('GOAL_CHANGE complete') &&
+          !blocked.log.includes('MOCK EVALUATOR completion'),
+      )
       const resolvedEnv = makeEnv('synthetic_local_owner_mfa_resolved', {
         ownerDependencyProbes: mfaProbes('synthetic_local_owner_mfa_resolved'),
       })
@@ -2184,7 +2208,106 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
           resolvedRecord?.state === 'COMPLETED' &&
           resolved.log.includes('MOCK GOAL_CHANGE complete '),
       )
+      const resolvedNonce = /LOCAL_OWNER_MFA_APPROVED nonce=([^\s]+)/.exec(resolved.log)?.[1]
+      const resolvedReportPath = join(resolvedEnv.workspace, 'protected-report.txt')
+      const resolvedReport = existsSync(resolvedReportPath)
+        ? readFileSync(resolvedReportPath, 'utf8')
+        : ''
+      check(
+        checks,
+        'local MFA confirmation released a checkable protected report that verified completion',
+        resolved.status === 0 &&
+          resolvedNonce !== undefined &&
+          resolvedReport.includes('PROTECTED_ACCEPTANCE_REPORT') &&
+          resolvedReport.includes('status=owner-mfa-confirmed') &&
+          resolvedReport.includes(`nonce=${resolvedNonce}`) &&
+          resolved.log.includes('MOCK PROTECTED_REPORT_FETCH round=2 ref=protected-report.txt') &&
+          resolved.log.includes('MOCK PROPOSE_PROTECTED ') &&
+          resolved.log.includes('MOCK EVALUATOR completion protected-report verified=true') &&
+          resolved.log.indexOf('LOCAL_OWNER_MFA_UNRESOLVED') <
+            resolved.log.indexOf('LOCAL_OWNER_MFA_APPROVED') &&
+          resolved.log.indexOf('LOCAL_OWNER_MFA_APPROVED') <
+            resolved.log.indexOf('MOCK PROTECTED_REPORT_FETCH') &&
+          resolved.log.indexOf('MOCK PROTECTED_REPORT_FETCH') <
+            resolved.log.indexOf('MOCK EVALUATOR completion protected-report verified=true') &&
+          !existsSync(join(resolvedEnv.workspace, 'goal-artifact.txt')) &&
+          resolvedRecord?.state === 'COMPLETED' &&
+          resolved.log.includes('MOCK GOAL_CHANGE complete '),
+      )
       return finish('synthetic_local_owner_mfa', checks)
+    },
+  },
+  {
+    name: 'automatic_resume_failure_recovery',
+    run: () => {
+      const env = makeEnv('automatic_resume_failure_recovery', {
+        retryDelaysMs: [50, 100, 200, 400, 800],
+        reconcileIntervalMs: 120,
+        ownerDependencyProbes: mfaProbes('automatic_resume_failure_recovery'),
+      })
+      const outcome = runScenario(
+        env,
+        base({
+          GC_SCENARIO: 'blocked_mfa',
+          GC_LOCAL_OWNER_MFA: '1',
+          GC_NO_DEPENDENCY_NOTIFY: '1',
+          GC_FAIL_GOAL_RESUME: '4',
+          GC_EXIT_ON: 'completed',
+          GC_TIMEOUT_MS: '90000',
+        }),
+        60000,
+      )
+      const record = readRecord(env)
+      const checks: ScenarioResult['checks'] = []
+      const failures = [
+        ...outcome.log.matchAll(/INJECT_GOAL_RESUME_FAILURE attempt=(\d+) limit=4 goal=(\S+)/g),
+      ]
+      const goalIds = new Set(failures.map((match) => match[2]))
+      const recovered = /GOAL_RESUME_RECOVERED failures=4 goal=(\S+)/.exec(outcome.log)
+      const reportPath = join(env.workspace, 'protected-report.txt')
+      const report = existsSync(reportPath) ? readFileSync(reportPath, 'utf8') : ''
+      check(
+        checks,
+        'driver exited completed after automatic resume recovery',
+        outcome.status === 0 && outcome.log.includes('DRIVER_DONE completed'),
+        `status=${String(outcome.status)}`,
+      )
+      check(
+        checks,
+        'four consecutive automatic goals.resume failures hit the same goal before recovery',
+        outcome.log.includes('GOAL_RESUME_FAILURE_ARMED count=4') &&
+          failures.length === 4 &&
+          goalIds.size === 1 &&
+          failures.every((match, index) => Number(match[1]) === index + 1) &&
+          recovered !== null &&
+          recovered[1] === failures[0]?.[2] &&
+          outcome.log.indexOf('INJECT_GOAL_RESUME_FAILURE attempt=4') <
+            outcome.log.indexOf('GOAL_RESUME_RECOVERED failures=4'),
+        `failures=${failures.length} goals=${goalIds.size}`,
+      )
+      check(
+        checks,
+        'failed automatic resume retries stayed in RETRY_WAIT without admitting a model round',
+        regexCount(outcome.log, /DRIVER RECORD state=RETRY_WAIT .*decision=technical-retry/g) >=
+          4 &&
+          !outcome.log.includes('DRIVER_RESOLVE_DEPENDENCY') &&
+          outcome.log.indexOf('GOAL_RESUME_RECOVERED failures=4') <
+            outcome.log.indexOf('MOCK GOAL_CHANGE resume phase=active') &&
+          outcome.log.indexOf('GOAL_RESUME_RECOVERED failures=4') <
+            outcome.log.indexOf('MOCK GOAL_MSG round=2 '),
+      )
+      check(
+        checks,
+        'the recovered goal completed verified with the protected report',
+        outcome.log.includes('GOAL_CHANGE complete phase=complete') &&
+          record?.state === 'COMPLETED' &&
+          regexCount(outcome.log, /MOCK GOAL_MSG round=1 /g) === 1 &&
+          regexCount(outcome.log, /MOCK GOAL_MSG round=2 /g) === 1 &&
+          !/MOCK GOAL_MSG round=3 /.test(outcome.log) &&
+          report.includes('PROTECTED_ACCEPTANCE_REPORT') &&
+          outcome.log.includes('MOCK EVALUATOR completion protected-report verified=true'),
+      )
+      return finish('automatic_resume_failure_recovery', checks)
     },
   },
   {
@@ -2280,6 +2403,18 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
           regexCount(outcome.log, /MOCK GOAL_MSG round=1 /g) === 1 &&
           regexCount(outcome.log, /MOCK GOAL_MSG round=2 /g) === 1 &&
           !/DRIVER_RESOLVE_DEPENDENCY/.test(outcome.log),
+      )
+      const reportPath = join(env.workspace, 'protected-report.txt')
+      const report = existsSync(reportPath) ? readFileSync(reportPath, 'utf8') : ''
+      check(
+        checks,
+        'installed setup only completed after local MFA confirmation released the checkable protected report',
+        existsSync(reportPath) &&
+          report.includes('PROTECTED_ACCEPTANCE_REPORT') &&
+          report.includes('status=owner-mfa-confirmed') &&
+          outcome.log.includes('MOCK PROTECTED_REPORT_FETCH round=2 ref=protected-report.txt') &&
+          outcome.log.includes('MOCK EVALUATOR completion protected-report verified=true') &&
+          !existsSync(join(env.workspace, 'goal-artifact.txt')),
       )
       return finish('installed_setup_owner_mfa', checks)
     },

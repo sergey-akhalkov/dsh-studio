@@ -160,7 +160,7 @@ labels; temp artifacts are deleted on success and kept under the OS temp
 directory on failure. Historical reruns recorded 12/12 (2026-12-19), 13/13
 (2026-12-21), 16/16 and 17/17 (2026-12-25 production-closure iterations). The
 final review-repair closure run on 2026-12-25 with DSH `0.2.2-rc.2` CLI:
-**27/27 scenarios passed**, and `pnpm validate:composition` passed in target
+**28/28 scenarios passed**, and `pnpm validate:composition` passed in target
 mode.
 
 | Scenario | Gate tasks | Observed outcome |
@@ -276,7 +276,7 @@ mode.
   objective/criteria restoration, semantic file digest/content prechecks,
   and independent-work assessment retries.
   Goal Controller package suites: 238 tests passed; specified focused
-  integration suites: 109 tests passed. Full isolated acceptance `27/27` passed,
+  integration suites: 109 tests passed. Full isolated acceptance `28/28` passed,
   including 5002 real rounds, four independent blocker checks on one goal,
   queue rejection, worker-event technical wait, owner Stop/edit races during
   retry/recovery/verification with restart, installed blocker refusal, and the
@@ -287,7 +287,7 @@ mode.
   `pnpm gen:check`, `pnpm validate:repo`, and the strict OpenSpec validation
   also passed.
 - **Acceptance result**: full isolated suite on DSH 0.2.2-rc.2, 2026-12-25:
-  **27/27 scenarios passed**, including `reachable_completion`,
+  **28/28 scenarios passed**, including `reachable_completion`,
   `independent_semantic_verification`, `stress_100_and_50`,
   `fault_injection_real_loop`, `queue_rejected_real_loop`,
   `worker_event_technical_wait`, `repeated_blocker_checks`, `cold_discovery_restart`, crash/restart

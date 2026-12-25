@@ -26,6 +26,10 @@ const SECTION_NAME = 'dsh-studio:working-principles';
 export const DEFAULT_ON_PENDING_VARIABLE = 'goal_default_on_pending';
 /** Prompt variable carrying the effective goal creation policy. */
 export const GOAL_CREATION_VARIABLE = 'goal_creation_policy';
+/** Prompt variable carrying the pending-question and blocker policy for the mounted stack. */
+export const GOAL_PENDING_POLICY_VARIABLE = 'goal_pending_policy';
+/** Prompt variable carrying the completion and block-review policy for the mounted stack. */
+export const GOAL_COMPLETION_POLICY_VARIABLE = 'goal_completion_policy';
 /** Directly after the packaged lazy-dev ruleset (`100`), before plan policy (`500`). */
 const SECTION_ORDER = 110;
 const assetsDirectory = fileURLToPath(new URL('../assets', import.meta.url));
@@ -153,10 +157,26 @@ function effectiveGoalCreation(ctx) {
     }
     return 'Multi-step task: goal before first step; pause is a round. `continue` checkpoint adopts one on eligible root turn; substantial turn adopts only with configured tool-call minimum, two written path groups, open todo; worker start alone insufficient. Stopped/done/one-line/single-turn requests adopt nothing.';
 }
+/** The pending-question and blocker policy for the mounted stack. */
+function effectiveGoalPendingPolicy(ctx) {
+    if (controllerMounted(ctx)) {
+        return ' Goal Controller sets `waiting-user` only for proven owner-only action: payment/top-up, login/MFA, physical access, owner-held data, or authority beyond a grant. Difficulty, uncertainty, context loss, provider/internal limits are not blockers. Propose action, why owner-only, alternatives checked, dependents, evidence; resolution re-evaluates without resume.';
+    }
+    return ' Difficulty, uncertainty, checks, context loss, provider/internal limits, and granted permissions are not blockers. Eligible owner-only actions: payment/top-up, login/MFA, physical access, owner-held data, or authority beyond a grant; name the action, why owner-only, alternatives checked, dependents, evidence.';
+}
+/** The completion and block-review policy for the mounted stack. */
+function effectiveGoalCompletionPolicy(ctx) {
+    if (controllerMounted(ctx)) {
+        return 'Completion and blockers are proposals until the Goal Controller validates current evidence for every accepted requirement; submit via `goal_controller_propose_completion`. Model terminal updates and checkpoint `done` never commit state.';
+    }
+    return "An independent block review gates a proposed goal block: a denied block continues with the review's next action, an allowed block names exactly one user-only action, and it is never a reason to ask permission. Report `complete` only from current evidence for every requirement.";
+}
 /** Register the working contract as an interpolated system-prompt section. */
 function registerContract(ctx) {
     ctx.systemPrompt.variable(DEFAULT_ON_PENDING_VARIABLE, () => effectiveDefaultOnPending(ctx));
     ctx.systemPrompt.variable(GOAL_CREATION_VARIABLE, () => effectiveGoalCreation(ctx));
+    ctx.systemPrompt.variable(GOAL_PENDING_POLICY_VARIABLE, () => effectiveGoalPendingPolicy(ctx));
+    ctx.systemPrompt.variable(GOAL_COMPLETION_POLICY_VARIABLE, () => effectiveGoalCompletionPolicy(ctx));
     const contract = readFileSync(contractFile, 'utf8');
     const section = {
         name: SECTION_NAME,

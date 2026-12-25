@@ -4,7 +4,7 @@
 
 ### Requirement: Retro applicability
 
-The `retro` trigger SHALL apply the workflow row's `checkpointApplicability` (`minToolCalls` default 4, `requireWrite` default true) before creating a run. In standalone legacy mode the operator MUST mirror the goal-continuity row, and docs SHALL state this; in setup controller mode the workflow row's own value governs retro applicability without requiring the legacy supervisor to mirror it. A turn below `minToolCalls`, ending in a **pending** `ask_user_question`, or, when `requireWrite` is set, with no writes or workers SHALL record `not-applicable` and create no run. A turn that is otherwise substantial and whose final ask returned an **answer** is applicable: the answer still needs its amended checkpoint, and the run refuses the close until it exists. A below-threshold turn, or a turn with neither a successful write nor a worker start when `requireWrite` is true, with a final answer creates no run; in standalone legacy mode it leaves the supervisor's withholding in charge, while in setup controller mode no supervisor withholding is invoked and the Goal Controller independently evaluates continuation and owner dependencies while preserving independent work. A retro run that later evaluates non-applicable SHALL be completed and pruned.
+The `retro` trigger SHALL apply the workflow row's `checkpointApplicability` (`minToolCalls` default 4, `requireWrite` default true) before creating a run. In standalone legacy mode the operator MUST mirror the goal-continuity row, and docs SHALL state this; in setup controller mode the workflow row's own value governs retro applicability without requiring the legacy supervisor to mirror it. A turn below `minToolCalls`, ending in a **pending** `ask_user_question`, or, when `requireWrite` is set, with no writes or workers SHALL record `not-applicable` and create no run. A turn that is otherwise substantial and whose final ask returned an **answer** is applicable: the answer still needs its amended checkpoint, and the run refuses the close until it exists. A below-threshold turn, or a turn with neither a successful write nor a worker start when `requireWrite` is true, with a final answer creates no run; in standalone legacy mode it leaves the supervisor's withholding in charge, while in setup controller mode no supervisor withholding is invoked and the Goal Controller independently evaluates continuation and owner dependencies while preserving independent work. A retro run that later evaluates non-applicable SHALL be completed and pruned. When the `work_checkpoint` tool is unavailable (checkpoint disabled or its goal-continuity row disabled), the owned checkpoint obligation SHALL be disabled: `retro` records `not-applicable`, creates no run, and Workflows SHALL NOT demand the unavailable tool.
 
 #### Scenario: Short turn creates no retro run
 
@@ -56,9 +56,14 @@ The `retro` trigger SHALL apply the workflow row's `checkpointApplicability` (`m
 - **WHEN** an existing retro run later evaluates as non-applicable
 - **THEN** it is marked `completed` with reason `not-applicable` and is prunable
 
+#### Scenario: Checkpoint tool unavailable
+
+- **WHEN** setup controller mode runs with `checkpoint.enabled: false` or the goal-continuity row disabled, so the `work_checkpoint` tool is unavailable
+- **THEN** `retro` records `not-applicable`, creates no run, and Workflows does not demand the unavailable tool
+
 ### Requirement: Owned checkpoint gate
 
-When `retro` is `own`, the workflow SHALL request `work_checkpoint` at a substantial turn close, SHALL verify the lane plan, the bottleneck remedy, and the age rule, and SHALL refuse the close until the evidence is present. For a `user_decision` bottleneck the workflow SHALL accept an `answered` decision or, in standalone legacy mode, an `assumed` decision that the checkpoint tool authenticated at write time against the session's ask and declared default, with `reversible: true` and `defaultOnPending` enabled. In setup controller mode the Goal Controller owns goal execution and no supervisor is mounted for goal execution: a last pending timed ask without an outcome checkpoint or trusted assumption MUST NOT invoke supervisor withholding or fabricate owner consent; the turn SHALL close normally, and the Goal Controller SHALL evaluate continuation and owner dependencies independently while preserving independent work. Workflows evidence and review checks at close and explicit owner or checkpoint evidence remain binding in both modes. In standalone legacy mode, at close every saved `assumed` decision MUST be re-checked live through the goal supervisor against the current switch, goal epoch, direct-message trust, readable authentic review, and current grant eligibility (including a unique matching entry with an unchanged bound description); the write-time digest is not sufficient, and a withdrawn, changed, ambiguous, or unreadable grant, epoch, trust, or review refuses the close until an amended checkpoint carries a fresh decision. A historical `answered` settlement SHALL require the saved receipt's full ask/question key and the observed `answerSeq` and `answerDigest` matching the reply event; a keyless or partial saved record is not proof. A pending ask without an outcome MUST NOT satisfy the remedy. The age rule SHALL escape only on an answer or an authenticated assumption, never on a pending question. The `work_checkpoint` tool and record MUST remain available, and the legacy checkpoint automation MUST be off.
+When `retro` is `own`, the workflow SHALL request `work_checkpoint` at a substantial turn close, SHALL verify the lane plan, the bottleneck remedy, and the age rule, and SHALL refuse the close until the evidence is present. For a `user_decision` bottleneck the workflow SHALL accept an `answered` decision or, in standalone legacy mode, an `assumed` decision that the checkpoint tool authenticated at write time against the session's ask and declared default, with `reversible: true` and `defaultOnPending` enabled. In setup controller mode the Goal Controller owns goal execution and no supervisor is mounted for goal execution: a last pending timed ask without an outcome checkpoint or trusted assumption MUST NOT invoke supervisor withholding or fabricate owner consent; the turn SHALL close normally, and the Goal Controller SHALL evaluate continuation and owner dependencies independently while preserving independent work. Workflows evidence and review checks at close and explicit owner or checkpoint evidence remain binding in both modes. In standalone legacy mode, at close every saved `assumed` decision MUST be re-checked live through the goal supervisor against the current switch, goal epoch, direct-message trust, readable authentic review, and current grant eligibility (including a unique matching entry with an unchanged bound description); the write-time digest is not sufficient, and a withdrawn, changed, ambiguous, or unreadable grant, epoch, trust, or review refuses the close until an amended checkpoint carries a fresh decision. A historical `answered` settlement SHALL require the saved receipt's full ask/question key and the observed `answerSeq` and `answerDigest` matching the reply event; a keyless or partial saved record is not proof. A pending ask without an outcome MUST NOT satisfy the remedy. The age rule SHALL escape only on an answer or an authenticated assumption, never on a pending question. The `work_checkpoint` tool and record MUST remain available, and the legacy checkpoint automation MUST be off. When the tool is unavailable (checkpoint disabled or its row disabled), `retro` is `not-applicable` as specified in Retro applicability and Workflows does not demand the unavailable tool.
 
 #### Scenario: Checkpoint is requested
 
@@ -163,3 +168,44 @@ When `retro` is `own`, the workflow SHALL request `work_checkpoint` at a substan
 - **WHEN** the checkpoint names `user_decision`, records independent work, and has no answer or
   authenticated assumption
 - **THEN** the close is refused and ends with the visible UNCHECKED notice; in standalone legacy mode no next goal round starts, while in setup controller mode the Goal Controller independently schedules any preserved independent work
+
+### Requirement: Configuration and off switch
+
+The engine SHALL be configured by `enabled`, `maxBlocks`, `maxRuns`, `definitionsDir`,
+`runRetentionDays`, `allowIntent`, `checkpointApplicability` (`minToolCalls` default 4,
+`requireWrite` default true), `reviewers`, `reviewQueue`, and `timeouts.review` (default 600000),
+validated fail-loud. In standalone legacy mode `checkpointApplicability` MUST mirror the installed
+goal-continuity checkpoint settings and docs SHALL state this; in setup controller mode the workflow
+row's own `checkpointApplicability` governs retro applicability independently and MUST NOT require the
+legacy supervisor to mirror it. `enabled: false` SHALL stop new runs and steers while keeping existing
+run records readable. A configuration error MUST fail plugin load with the field.
+
+#### Scenario: Defaults apply
+
+- **WHEN** the row omits the workflow config
+- **THEN** the engine is enabled with the documented defaults, an empty `reviewers` map, and the default review queue
+
+#### Scenario: Applicability defaults and override
+
+- **WHEN** the row omits `checkpointApplicability`
+- **THEN** `minToolCalls` is 4 and `requireWrite` is true; an explicit value replaces the default and an out-of-range value fails load with the field
+
+#### Scenario: Standalone legacy settings mirror
+
+- **WHEN** standalone legacy mode sets the workflow row's `checkpointApplicability`
+- **THEN** it MUST mirror the installed goal-continuity checkpoint settings and the docs state that requirement
+
+#### Scenario: Controller mode settings are independent
+
+- **WHEN** setup controller mode sets `checkpointApplicability` on the workflow row
+- **THEN** retro applicability uses that value without requiring the legacy goal-continuity checkpoint settings to mirror it
+
+#### Scenario: Invalid configuration
+
+- **WHEN** `maxBlocks` is zero, `runRetentionDays` is negative, `reviewQueue.concurrency` is outside 1 to 10, or a reviewer sets `model` for a provider without `agentOptions` support
+- **THEN** plugin load fails with the field and accepted range or capability
+
+#### Scenario: Disabled engine
+
+- **WHEN** `enabled` is false
+- **THEN** no new run or steer starts and existing run records remain readable

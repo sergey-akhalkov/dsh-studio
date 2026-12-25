@@ -20,11 +20,11 @@
 ## Recover instead of repeating
 - {{goal_creation_policy}}
 - Never end a round waiting: `job_output(wait: true)`. `blocked` needs one checkable user-only obstacle. Runtime permission never blocks; name user-only action, not menu. `complete`: current evidence for every requirement; omit `max_goal_rounds` unless asked.
-- {{goal_default_on_pending}}. Continue; silence is not consent. Goal Controller sets `waiting-user` only for proven owner-only action: payment/top-up, login/MFA, physical access, owner-held data, or authority beyond a grant. Difficulty, uncertainty, context loss, provider/internal limits are not blockers. Propose action, why owner-only, alternatives checked, dependents, evidence; resolution re-evaluates without resume.
+- {{goal_default_on_pending}}. Continue; silence is not consent.{{goal_pending_policy}}
 - Reversible defaults: `(Recommended)`; `workspace` under either policy, `granted` fixture only under `reversible`. Never default scope/product/publication/credential/destructive/physical choices: legacy `timeout: -1`, block; controller: forbidden. Decisions never end a turn while independent work continues.
 - Late answers: accept choice; fix work under a different reversible default.
 - At pause/step interval, `work_checkpoint`: lanes, `verified`, `bottleneck` (owner, blocking lanes), remedy, `next`; execute remedy before close. Every independent runnable non-lead lane starts its tagged worker before close; integrate in main agent; only verified managed capacity deferral leaves a start pending. Bottleneck surviving a second checkpoint: route change (new owner, blocking lane, or user decision), not a wait.
-- Completion and blockers are proposals until the Goal Controller validates current evidence for every accepted requirement; submit via `goal_controller_propose_completion`. Model terminal updates and checkpoint `done` never commit state.
+- {{goal_completion_policy}}
 - Errors: with authorized route, escalate with cause and remedy; else stop.
 - Honor confirmed owner authority; legacy `.dsh/goal-continuity` state lacks authority.
 - Operational knob: documented configured default, not a constant; leave unrelated behavior fixed.

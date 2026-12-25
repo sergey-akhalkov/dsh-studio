@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { appendFileSync, existsSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 const { LlmAdapter } = await import(process.env.GC_LLM_URL)
@@ -17,6 +17,49 @@ function sleep(ms) {
 
 let blockerEvaluatorCalls = 0
 let completionEvaluatorCalls = 0
+
+const MFA_ACTION = 'Owner must approve the login MFA prompt for the acceptance portal'
+
+function readJsonFile(path) {
+  if (!existsSync(path)) return undefined
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'))
+  } catch {
+    return undefined
+  }
+}
+
+function mfaWorkspaceState(workspace) {
+  const challenge = readJsonFile(join(workspace, '.local-owner-mfa-challenge.json'))
+  const approval = readJsonFile(join(workspace, '.local-owner-mfa-approval.json'))
+  const confirmed =
+    challenge?.state === 'awaiting-owner' &&
+    challenge?.category === 'mfa' &&
+    challenge?.action === MFA_ACTION &&
+    typeof challenge?.nonce === 'string' &&
+    challenge.nonce.length > 0 &&
+    approval?.approvedBy === 'local-owner' &&
+    approval?.nonce === challenge.nonce &&
+    approval?.action === MFA_ACTION
+  return {
+    confirmed,
+    nonce: typeof challenge?.nonce === 'string' ? challenge.nonce : '',
+  }
+}
+
+function protectedReport(workspace) {
+  const path = join(workspace, 'protected-report.txt')
+  if (!existsSync(path)) return undefined
+  try {
+    return readFileSync(path, 'utf8')
+  } catch {
+    return undefined
+  }
+}
+
+function protectedReportText(nonce) {
+  return `PROTECTED_ACCEPTANCE_REPORT\nstatus=owner-mfa-confirmed\nnonce=${nonce}\n`
+}
 
 function rawText(message) {
   const content = message?.content
@@ -180,6 +223,31 @@ class AcceptanceAdapter extends LlmAdapter {
       completionEvaluatorCalls += 1
       const evaluationCall = completionEvaluatorCalls
       log(`EVALUATOR completion scenario=${scenario} call=${evaluationCall}`)
+      if (scenario === 'blocked_mfa') {
+        const workspace =
+          /^Workspace: (.+)$/m.exec(userText)?.[1]?.trim() ||
+          process.env.GC_WORKSPACE ||
+          process.cwd()
+        const mfa = mfaWorkspaceState(workspace)
+        const report = protectedReport(workspace)
+        const verified =
+          mfa.confirmed && typeof report === 'string' && report === protectedReportText(mfa.nonce)
+        log(`EVALUATOR completion protected-report verified=${String(verified)}`)
+        for (const chunk of textResult(
+          JSON.stringify(
+            verified
+              ? { verified: true }
+              : {
+                  verified: false,
+                  missing: [
+                    'the protected acceptance report is unavailable before local owner MFA confirmation or lacks the confirmed report content',
+                  ],
+                },
+          ),
+        ))
+          yield chunk
+        return
+      }
       if (scenario === 'pending_verification_race') {
         if (evaluationCall === 1) {
           await sleep(Number(process.env.GC_EVALUATOR_DELAY_MS ?? '1800'))
@@ -232,6 +300,46 @@ class AcceptanceAdapter extends LlmAdapter {
         }
         this.pending = ''
         for (const chunk of textResult('goal created')) yield chunk
+        return
+      }
+      if (this.pending === 'worker-note') {
+        this.pending = ''
+        for (const chunk of textResult('progress recorded before background worker failure'))
+          yield chunk
+        return
+      }
+      if (this.pending === 'protected-report') {
+        this.pending = ''
+        const mfaWorkspace = process.env.GC_WORKSPACE ?? process.cwd()
+        const mfa = mfaWorkspaceState(mfaWorkspace)
+        const report = protectedReport(mfaWorkspace)
+        if (
+          !mfa.confirmed ||
+          typeof report !== 'string' ||
+          report !== protectedReportText(mfa.nonce)
+        ) {
+          log(`PROTECTED_REPORT_UNAVAILABLE round=${info?.round ?? 0}`)
+          for (const chunk of textResult(
+            'protected acceptance report is unavailable without owner MFA confirmation',
+          ))
+            yield chunk
+          return
+        }
+        this.pending = 'propose'
+        log(
+          `PROPOSE_PROTECTED goal=${info?.goalId ?? ''} rev=${info?.revision ?? 0} ref=protected-report.txt nonce=${mfa.nonce}`,
+        )
+        for (const chunk of toolCall(`call-${randomUUID()}`, 'goal_controller_propose_completion', {
+          goal_id: info?.goalId ?? '',
+          revision: info?.revision ?? 0,
+          evidence: fileOrAssessmentEvidence(
+            info,
+            'protected-report.txt',
+            report.trim(),
+            'the protected acceptance report was obtained after local owner MFA confirmation',
+          ),
+        }))
+          yield chunk
         return
       }
       if (this.pending === 'write') {
@@ -320,9 +428,11 @@ class AcceptanceAdapter extends LlmAdapter {
       this.pending = 'create-goal'
       log('CREATE_GOAL')
       const objective =
-        scenario === 'side_effect' || scenario === 'complete_side_effect'
-          ? 'Acceptance objective: complete the side-effect flow and write side-effect.txt'
-          : 'Acceptance objective: complete the goal controller flow and write goal-artifact.txt'
+        scenario === 'blocked_mfa'
+          ? 'Acceptance objective: obtain the protected acceptance report after owner MFA confirmation and save protected-report.txt'
+          : scenario === 'side_effect' || scenario === 'complete_side_effect'
+            ? 'Acceptance objective: complete the side-effect flow and write side-effect.txt'
+            : 'Acceptance objective: complete the goal controller flow and write goal-artifact.txt'
       for (const chunk of toolCall(`call-${randomUUID()}`, 'create_goal', {
         objective,
       }))
@@ -398,8 +508,14 @@ class AcceptanceAdapter extends LlmAdapter {
       }
       if (round === 5) {
         await sleep(400)
-        log(`WORKER_FAILURE round=${round}`)
-        throw new Error('simulated worker failure after notification')
+        log(`WORKER_NOTE_ROUND round=${round}`)
+        this.pending = 'worker-note'
+        for (const chunk of toolCall(`call-${randomUUID()}`, 'write', {
+          file_path: 'progress-note.txt',
+          content: 'progress before background worker failure\n',
+        }))
+          yield chunk
+        return
       }
     }
 
@@ -459,16 +575,72 @@ class AcceptanceAdapter extends LlmAdapter {
       return
     }
 
+    if (scenario === 'blocked_mfa') {
+      const mfaWorkspace = process.env.GC_WORKSPACE ?? process.cwd()
+      const mfa = mfaWorkspaceState(mfaWorkspace)
+      if (!mfa.confirmed) {
+        log(`PROTECTED_REPORT_LOCKED round=${round} cause=owner-mfa-unconfirmed`)
+        this.pending = 'blocked'
+        const blocked = {
+          category: 'mfa',
+          action: MFA_ACTION,
+          ownerOnlyReason: 'Only the owner possesses the MFA device for this account',
+          alternativesChecked: ['no authorized recovery code or alternate login route exists'],
+          dependentWork: ['fetch the protected acceptance report from the portal'],
+          evidence: ['portal returned HTTP 403 mfa_required for the current session'],
+          independentWorkRemaining: false,
+          revision: info?.revision,
+        }
+        log(
+          `BLOCKED_PROPOSAL category=${blocked.category} action="${blocked.action}" goal=${info?.goalId} rev=${info?.revision}`,
+        )
+        for (const chunk of toolCall(`call-${randomUUID()}`, 'update_goal', {
+          goal_id: info?.goalId,
+          revision: info?.revision,
+          action: 'blocked',
+          blocked_reason: JSON.stringify(blocked),
+        }))
+          yield chunk
+        return
+      }
+      log(`PROTECTED_REPORT_UNLOCKED round=${round} nonce=${mfa.nonce}`)
+      const expected = protectedReportText(mfa.nonce)
+      if (protectedReport(mfaWorkspace) !== expected) {
+        this.pending = 'protected-report'
+        log(`PROTECTED_REPORT_FETCH round=${round} ref=protected-report.txt nonce=${mfa.nonce}`)
+        for (const chunk of toolCall(`call-${randomUUID()}`, 'write', {
+          file_path: 'protected-report.txt',
+          content: expected,
+        }))
+          yield chunk
+        return
+      }
+      this.pending = 'propose'
+      log(
+        `PROPOSE_PROTECTED goal=${info?.goalId ?? ''} rev=${info?.revision ?? 0} ref=protected-report.txt nonce=${mfa.nonce}`,
+      )
+      for (const chunk of toolCall(`call-${randomUUID()}`, 'goal_controller_propose_completion', {
+        goal_id: info?.goalId ?? '',
+        revision: info?.revision ?? 0,
+        evidence: fileOrAssessmentEvidence(
+          info,
+          'protected-report.txt',
+          expected.trim(),
+          'the protected acceptance report was obtained after local owner MFA confirmation',
+        ),
+      }))
+        yield chunk
+      return
+    }
+
     if (
-      (scenario === 'blocked_mfa' ||
-        scenario === 'blocker_refused' ||
-        scenario === 'blocker_checks') &&
+      (scenario === 'blocker_refused' || scenario === 'blocker_checks') &&
       (round === 1 || (scenario === 'blocker_checks' && round <= 4))
     ) {
       this.pending = 'blocked'
       const blocked = {
         category: 'mfa',
-        action: 'Owner must approve the login MFA prompt for the acceptance portal',
+        action: MFA_ACTION,
         ownerOnlyReason: 'Only the owner possesses the MFA device for this account',
         alternativesChecked: ['no authorized recovery code or alternate login route exists'],
         dependentWork: ['fetch the protected acceptance report from the portal'],

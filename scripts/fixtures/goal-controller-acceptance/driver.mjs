@@ -208,12 +208,39 @@ export function apply(ctx) {
       }
       log(`QUEUE_REJECT_ARMED round=${queueRejectRound}`)
     }
+    const failGoalResume = Number(process.env.GC_FAIL_GOAL_RESUME ?? '0')
+    if (Number.isSafeInteger(failGoalResume) && failGoalResume > 0) {
+      const goals = ctx.goals
+      const prototype = Object.getPrototypeOf(goals)
+      const originalResume = prototype?.resume
+      if (typeof originalResume !== 'function') {
+        throw new Error('goals.resume failure injection could not find the service method')
+      }
+      let resumeFailures = 0
+      prototype.resume = function (...args) {
+        const ref = args[1]
+        const goalId = String(ref?.id ?? 'unknown')
+        if (resumeFailures < failGoalResume) {
+          resumeFailures += 1
+          log(
+            `INJECT_GOAL_RESUME_FAILURE attempt=${resumeFailures} limit=${failGoalResume} goal=${goalId}`,
+          )
+          throw new Error(
+            `simulated temporary goals.resume failure ${resumeFailures} for ${goalId}`,
+          )
+        }
+        log(`GOAL_RESUME_RECOVERED failures=${resumeFailures} goal=${goalId}`)
+        return originalResume.apply(this, args)
+      }
+      log(`GOAL_RESUME_FAILURE_ARMED count=${failGoalResume}`)
+    }
     const guardRounds = roundsEnv('GC_GUARD_RESET_ROUNDS')
     const stopRounds = roundsEnv('GC_OWNER_STOP_ROUNDS')
     const workerEventRounds = new Set([
       ...roundsEnv('GC_WORKER_FAIL_ROUNDS'),
       ...roundsEnv('GC_WORKER_EVENT_ROUNDS'),
     ])
+    const subagentFailureRounds = roundsEnv('GC_SUBAGENT_FAIL_ROUNDS')
     const workerWaitMs = Number(process.env.GC_WORKER_WAIT_MS ?? '1200')
     const editRound = Number(process.env.GC_EDIT_ROUND ?? '0')
     const crashMode = process.env.GC_CRASH_MODE ?? ''
@@ -331,6 +358,33 @@ export function apply(ctx) {
             }
           })()
         }, 20)
+      }
+      if (subagentFailureRounds.has(round)) {
+        const sender = `acceptance-worker-${round}`
+        const summary = `Background subagent ${sender} failed before it finished.`
+        log(`INJECT_SUBAGENT_FAILURE round=${round} stopReason=error sender=${sender}`)
+        setTimeout(() => {
+          try {
+            agent.followup({
+              id: randomUUID(),
+              role: 'user',
+              content: [
+                { type: 'text', text: 'Its closing message:' },
+                { type: 'text', text: 'simulated worker failure after notification' },
+              ],
+              source: {
+                kind: 'subagent-settled',
+                form: 'notice',
+                summary,
+                stopReason: 'error',
+                senderSessionId: sender,
+              },
+            })
+            log(`SUBAGENT_FAILURE_DELIVERED round=${round} sender=${sender} stopReason=error`)
+          } catch (error) {
+            log(`INJECT_SUBAGENT_FAILURE_FAILED ${String(error?.message ?? error)}`)
+          }
+        }, 150)
       }
       if (editRound === round) {
         log(`INJECT_OBJECTIVE_EDIT round=${round}`)

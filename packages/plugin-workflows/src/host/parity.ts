@@ -3936,6 +3936,15 @@ export function checkpointReceiptUnreadable(workspace: string, checkpointPath: s
   }
 }
 
+/** True when the record is a continue plan whose user_decision bottleneck still lacks a decision. */
+export function checkpointUserDecisionPending(record: CheckpointCloseRecord): boolean {
+  if (record.outcome !== 'continue' || record.bottleneck?.action !== 'user_decision') return false
+  const id = typeof record.bottleneck.id === 'string' ? record.bottleneck.id.trim() : ''
+  if (id === '') return true
+  const decisions = persistedDecisions(record)
+  return !decisions.some((entry) => namesQuestion(entry, id) || namesAsk(entry, id))
+}
+
 /** The owned checkpoint remedy/age issue for a close, when a record exists. */
 export function checkpointGateIssue(
   workspace: string,

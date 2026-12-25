@@ -2,7 +2,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { PromptSection } from '@deepseek-ai/dsh-system-prompt'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { describe, expect, it } from 'vitest'
-import { apply, DEFAULT_ON_PENDING_VARIABLE, GOAL_CREATION_VARIABLE } from '../lib/index.js'
+import {
+  apply,
+  DEFAULT_ON_PENDING_VARIABLE,
+  GOAL_COMPLETION_POLICY_VARIABLE,
+  GOAL_CREATION_VARIABLE,
+  GOAL_PENDING_POLICY_VARIABLE,
+} from '../lib/index.js'
 
 interface FakePrompt {
   readonly sections: PromptSection[]
@@ -48,6 +54,8 @@ function assemble(prompt: FakePrompt, value: string): string {
   const section = prompt.sections[0] as PromptSection
   const pending = prompt.variables.get(DEFAULT_ON_PENDING_VARIABLE)
   const creation = prompt.variables.get(GOAL_CREATION_VARIABLE)
+  const pendingPolicy = prompt.variables.get(GOAL_PENDING_POLICY_VARIABLE)
+  const completionPolicy = prompt.variables.get(GOAL_COMPLETION_POLICY_VARIABLE)
   const rendered = {
     sections: [
       {
@@ -60,6 +68,8 @@ function assemble(prompt: FakePrompt, value: string): string {
     variables: {
       [DEFAULT_ON_PENDING_VARIABLE]: pending?.(undefined) ?? value,
       [GOAL_CREATION_VARIABLE]: creation?.(undefined) ?? 'legacy',
+      [GOAL_PENDING_POLICY_VARIABLE]: pendingPolicy?.(undefined) ?? '',
+      [GOAL_COMPLETION_POLICY_VARIABLE]: completionPolicy?.(undefined) ?? '',
     },
     tools: [],
   }
@@ -74,14 +84,17 @@ describe('effective defaultOnPending in the working contract', () => {
     expect(section.interpolate).not.toBe(false)
     expect(prompt.variables.has(DEFAULT_ON_PENDING_VARIABLE)).toBe(true)
     expect(prompt.variables.has(GOAL_CREATION_VARIABLE)).toBe(true)
+    expect(prompt.variables.has(GOAL_PENDING_POLICY_VARIABLE)).toBe(true)
+    expect(prompt.variables.has(GOAL_COMPLETION_POLICY_VARIABLE)).toBe(true)
     expect(prompt.variables.get(DEFAULT_ON_PENDING_VARIABLE)?.({})).toContain(
       'controller: authorized reversible defaults proceed',
     )
     expect(prompt.variables.get(GOAL_CREATION_VARIABLE)?.({})).toContain(
       'create the goal yourself before the first step',
     )
-    expect(section.text).toContain('Goal Controller sets `waiting-user`')
-    expect(section.text).toContain('goal_controller_propose_completion')
+    const rendered = assemble(prompt, 'controller')
+    expect(rendered).toContain('Goal Controller sets `waiting-user`')
+    expect(rendered).toContain('goal_controller_propose_completion')
   })
 
   it('renders controller and standalone legacy policy configurations distinctly', () => {
@@ -91,32 +104,40 @@ describe('effective defaultOnPending in the working contract', () => {
     expect(controllerPrompt).toContain('controller: authorized reversible defaults proceed')
     expect(controllerPrompt).toContain('no timeout or assumed answer')
     expect(controllerPrompt).toContain('controller: forbidden')
+    expect(controllerPrompt).toContain('Goal Controller sets `waiting-user`')
+    expect(controllerPrompt).toContain('goal_controller_propose_completion')
     expect(controllerPrompt).not.toContain('disabled: timeout')
 
     const operational = fakeContext(true, 'operational')
     apply(operational.ctx)
     const operationalPrompt = assemble(operational.prompt, 'enabled').replace(/\s+/gu, ' ')
     expect(operationalPrompt).toContain('enabled/operational')
-    expect(operationalPrompt).toContain('Goal Controller sets `waiting-user`')
+    expect(operationalPrompt).not.toContain('Goal Controller')
+    expect(operationalPrompt).not.toContain('goal_controller_propose_completion')
+    expect(operationalPrompt).toContain('An independent block review gates a proposed goal block')
 
     const reversible = fakeContext(true, 'reversible')
     apply(reversible.ctx)
     const reversiblePrompt = assemble(reversible.prompt, 'enabled').replace(/\s+/gu, ' ')
     expect(reversiblePrompt).toContain('enabled/reversible')
-    expect(reversiblePrompt).toContain('Goal Controller sets `waiting-user`')
+    expect(reversiblePrompt).not.toContain('Goal Controller')
+    expect(reversiblePrompt).not.toContain('goal_controller_propose_completion')
+    expect(reversiblePrompt).toContain('Report `complete` only from current evidence')
 
     const disabled = fakeContext(false)
     apply(disabled.ctx)
     const disabledPrompt = assemble(disabled.prompt, 'disabled').replace(/\s+/gu, ' ')
     expect(disabledPrompt).toContain('disabled: timeout: -1')
     expect(disabledPrompt).toContain('withhold dependent work')
-    expect(disabledPrompt).toContain('Goal Controller sets `waiting-user`')
+    expect(disabledPrompt).not.toContain('Goal Controller')
+    expect(disabledPrompt).not.toContain('goal_controller_propose_completion')
 
     const absent = fakeContext(undefined)
     apply(absent.ctx)
     const absentPrompt = assemble(absent.prompt, 'disabled').replace(/\s+/gu, ' ')
     expect(absentPrompt).toContain('disabled: timeout: -1')
-    expect(absentPrompt).toContain('Goal Controller sets `waiting-user`')
+    expect(absentPrompt).not.toContain('Goal Controller')
+    expect(absentPrompt).not.toContain('goal_controller_propose_completion')
   })
 
   it('keeps the policy and adoption clauses inside the assembled prompt', () => {
@@ -125,8 +146,13 @@ describe('effective defaultOnPending in the working contract', () => {
     const normalized = assemble(reversible.prompt, 'enabled (reversible)').replace(/\s+/gu, ' ')
     expect(normalized).toContain('Reversible defaults: `(Recommended)`')
     expect(normalized).toContain('silence is not consent')
-    expect(normalized).toContain('why owner-only')
-    expect(normalized).toContain('resolution re-evaluates without resume')
+    expect(normalized).toContain('Difficulty, uncertainty, checks, context loss')
+    expect(normalized).toContain('payment/top-up, login/MFA, physical access')
+    expect(normalized).toContain('name the action, why owner-only, alternatives checked')
+    expect(normalized).toContain('An independent block review gates a proposed goal block')
+    expect(normalized).toContain("denied block continues with the review's next action")
+    expect(normalized).toContain('it is never a reason to ask permission')
+    expect(normalized).toContain('Report `complete` only from current evidence')
     expect(normalized).toContain('`timeout: -1`, block')
     expect(normalized).toContain('`workspace` under either policy')
     expect(normalized).toContain('`granted` fixture only under `reversible`')
@@ -149,7 +175,8 @@ describe('effective defaultOnPending in the working contract', () => {
     expect(normalized).toContain('Pick tests for agreed result')
     expect(normalized).toContain('Do not edit in plan mode')
     expect(normalized).toContain('legacy `.dsh/goal-continuity`')
-    expect(normalized).toContain('Completion and blockers are proposals')
+    expect(normalized).not.toContain('Goal Controller')
+    expect(normalized).not.toContain('goal_controller_propose_completion')
     expect(normalized).toContain('with authorized route')
     expect(normalized).toContain('Verify tools, commands, inputs first')
     expect(normalized).toContain('tracked files/output')
@@ -173,6 +200,7 @@ describe('effective defaultOnPending in the working contract', () => {
     expect(controllerPrompt).not.toContain(
       'Stopped/done/one-line/single-turn requests adopt nothing',
     )
+    expect(controllerPrompt).toContain('goal_controller_propose_completion')
 
     const legacy = fakeContext(false, undefined, false)
     apply(legacy.ctx)
@@ -185,6 +213,8 @@ describe('effective defaultOnPending in the working contract', () => {
     expect(legacyPrompt).toContain('worker start alone insufficient')
     expect(legacyPrompt).toContain('Stopped/done/one-line/single-turn requests adopt nothing')
     expect(legacyPrompt).not.toContain('create the goal yourself')
+    expect(legacyPrompt).not.toContain('Goal Controller')
+    expect(legacyPrompt).not.toContain('goal_controller_propose_completion')
   })
 
   it('carries the verification-cost rule into the assembled prompt', () => {

@@ -184,6 +184,10 @@ export interface CheckpointApplicabilityInput {
     readonly requireWrite?: boolean;
     /** The final ask's outcome; a pending question withholds the close, an answer needs its amendment. */
     readonly lastAskOutcome?: 'pending' | 'answered';
+    /** An earlier continue checkpoint in this turn still has an unresolved user_decision bottleneck. */
+    readonly unresolvedUserDecision?: boolean;
+    /** Whether the work_checkpoint tool is installed; an unavailable tool cannot be demanded. */
+    readonly toolAvailable?: boolean;
 }
 /** The outcome of one final `ask_user_question` result, when it is readable. */
 export declare function askResultOutcome(resultText: string, isError: boolean): 'pending' | 'answered' | undefined;

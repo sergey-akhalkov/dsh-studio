@@ -327,7 +327,7 @@ function criteriaFor(objective) {
     const normalized = objective.trim().replace(/\s+/gu, ' ');
     if (normalized.length === 0)
         return [objective];
-    if (/\b(?:but|keep|keeps|keeping|kept|while|whilst|preserve|preserves|retain|retains|leave|leaves|except|without|not|unless)\b/iu.test(normalized)) {
+    if (/\b(?:but|keep|keeps|keeping|kept|while|whilst|preserve|preserves|retain|retains|leave|leaves|except|without|not|unless|from|read-only|using|into|onto)\b/iu.test(normalized)) {
         return [normalized];
     }
     const pieces = normalized
@@ -1006,7 +1006,8 @@ function reconcileGoalState(previous, goal, event, options) {
         };
     }
     if (previous.state === 'COMPLETED') {
-        if (previous.verification?.result?.verified === true) {
+        if (previous.verification?.result?.verified === true &&
+            previous.verification.proposalRevision === goal.revision) {
             return {
                 record: previous,
                 changed: false,
@@ -1999,6 +2000,38 @@ export function decide(input) {
         if (record.state === 'WAITING_USER') {
             const resolved = options.blockerResolved === true;
             if (resolved) {
+                const explicitLimit = options.explicitRoundLimit ?? record.explicitRoundLimit;
+                if (goal.phase === 'blocked' &&
+                    explicitLimit !== undefined &&
+                    goal.roundsStarted >= explicitLimit) {
+                    return {
+                        record: withDefined(record, {
+                            state: 'WAITING_USER',
+                            blocker: {
+                                category: 'authority',
+                                action: `Increase the goal round limit above ${explicitLimit} or narrow the objective`,
+                                ownerOnlyReason: 'The explicit owner round limit is binding and is never extended automatically',
+                                alternativesChecked: ['authorized work within the current round limit'],
+                                dependentWork: ['All remaining goal work beyond the explicit owner round limit'],
+                                evidence: [
+                                    `roundsStarted=${goal.roundsStarted}; explicit owner limit=${explicitLimit}`,
+                                ],
+                                validatedAt: now,
+                                revision: goal.revision,
+                            },
+                            nextDueAt: undefined,
+                            nextAction: undefined,
+                            lastDecision: {
+                                at: now,
+                                code: 'owner-limit-reached',
+                                reason: 'dependency resolved but the explicit owner round limit still needs owner action',
+                            },
+                        }),
+                        changed: true,
+                        startAttempt: false,
+                        reason: 'explicit owner round limit remains binding',
+                    };
+                }
                 record = withDefined(record, {
                     state: 'READY',
                     blocker: undefined,
@@ -2462,17 +2495,50 @@ export function decide(input) {
             const hasEvidence = detail.length > 0 || (event.evidence?.some((entry) => entry.trim().length > 0) ?? false);
             if (hasEvidence) {
                 const technicalWait = Math.max(event.technicalWaitUntil ?? 0, options.technicalWaitUntil ?? 0);
+                const existingEvidence = record.pendingWorkerEvidence ?? [];
+                let nextEvidence = [...existingEvidence];
+                if (event.independentWork === true) {
+                    nextEvidence = undefined;
+                }
+                else if (event.workerAssessmentComplete === true) {
+                    if (event.pendingEvidenceRetry === true) {
+                        nextEvidence = existingEvidence.slice(1);
+                        if (nextEvidence.length === 0)
+                            nextEvidence = undefined;
+                    }
+                    else if (existingEvidence.length === 0) {
+                        nextEvidence = undefined;
+                    }
+                }
+                else if (event.workerAssessmentUnavailable === true &&
+                    event.pendingEvidenceRetry === true) {
+                    const first = existingEvidence[0];
+                    if (first !== undefined) {
+                        const failures = (first.failures ?? 0) + 1;
+                        nextEvidence = [
+                            {
+                                ...first,
+                                failures,
+                                retryAt: now + retryDelayMs(failures - 1, options.retryDelaysMs, options.random),
+                            },
+                            ...existingEvidence.slice(1),
+                        ];
+                    }
+                }
+                else {
+                    const candidate = {
+                        ...(detail.length > 0 ? { detail } : {}),
+                        ...(event.evidence === undefined ? {} : { evidence: [...event.evidence] }),
+                        ...(technicalWait > 0 ? { technicalWaitUntil: technicalWait } : {}),
+                    };
+                    if (!existingEvidence.some((entry) => JSON.stringify(entry) === JSON.stringify(candidate)))
+                        nextEvidence = [...existingEvidence, candidate];
+                    if (nextEvidence.length === 0)
+                        nextEvidence = undefined;
+                }
                 record = withDefined(record, {
                     progress: boundedPush(record.progress, `worker evidence: ${detail || event.evidence?.join('; ')}`),
-                    ...(event.independentWork === true || event.workerAssessmentComplete === true
-                        ? { pendingWorkerEvidence: undefined }
-                        : {
-                            pendingWorkerEvidence: {
-                                ...(detail.length > 0 ? { detail } : {}),
-                                ...(event.evidence === undefined ? {} : { evidence: [...event.evidence] }),
-                                ...(technicalWait > 0 ? { technicalWaitUntil: technicalWait } : {}),
-                            },
-                        }),
+                    pendingWorkerEvidence: nextEvidence,
                 });
                 changed = true;
             }
@@ -2641,7 +2707,9 @@ export function decide(input) {
                 state: 'READY',
                 nextDueAt: now,
                 technicalWaitUntil: undefined,
-                nextAction: `Evaluate worker evidence and take the next concrete step toward revision ${goal.revision}: ${detail}`,
+                nextAction: record.nextAction !== undefined
+                    ? `${record.nextAction} Worker evidence: ${detail}`
+                    : `Evaluate worker evidence and take the next concrete step toward revision ${goal.revision}: ${detail}`,
                 lastDecision: {
                     at: now,
                     code: 'worker-event',
@@ -2999,6 +3067,7 @@ export function validatePersistedRecord(value) {
         if (typeof verification !== 'object' ||
             verification === null ||
             !Number.isSafeInteger(verification.proposalRevision) ||
+            verification.proposalRevision !== record.revision ||
             !validTimestamp(verification.requestedAt) ||
             !['model', 'checkpoint', 'semantic'].includes(String(verification.source)) ||
             !Array.isArray(verification.evidence) ||
@@ -3023,19 +3092,34 @@ export function validatePersistedRecord(value) {
                 !Number.isSafeInteger(action.maxGoalRounds) ||
                 action.maxGoalRounds < 1))
             return false;
+        if (action.kind === 'resume' &&
+            action.independent !== undefined &&
+            typeof action.independent !== 'boolean')
+            return false;
     }
     if (record.pendingWorkerEvidence !== undefined) {
-        const pending = record.pendingWorkerEvidence;
-        if (typeof pending !== 'object' || pending === null)
+        if (!Array.isArray(record.pendingWorkerEvidence))
             return false;
-        if (pending.detail !== undefined && typeof pending.detail !== 'string')
-            return false;
-        if (pending.evidence !== undefined &&
-            (!Array.isArray(pending.evidence) ||
-                !pending.evidence.every((entry) => typeof entry === 'string')))
-            return false;
-        if (pending.technicalWaitUntil !== undefined && !validTimestamp(pending.technicalWaitUntil))
-            return false;
+        for (const item of record.pendingWorkerEvidence) {
+            if (typeof item !== 'object' || item === null)
+                return false;
+            const pending = item;
+            if (pending.detail !== undefined && typeof pending.detail !== 'string')
+                return false;
+            if (pending.evidence !== undefined &&
+                (!Array.isArray(pending.evidence) ||
+                    !pending.evidence.every((entry) => typeof entry === 'string')))
+                return false;
+            if (pending.technicalWaitUntil !== undefined && !validTimestamp(pending.technicalWaitUntil))
+                return false;
+            if (pending.failures !== undefined &&
+                (typeof pending.failures !== 'number' ||
+                    !Number.isSafeInteger(pending.failures) ||
+                    pending.failures < 0))
+                return false;
+            if (pending.retryAt !== undefined && !validTimestamp(pending.retryAt))
+                return false;
+        }
     }
     if (record.restoreMaxGoalRounds !== undefined) {
         if (typeof record.restoreMaxGoalRounds !== 'number' ||
