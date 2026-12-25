@@ -327,7 +327,7 @@ function criteriaFor(objective) {
     const normalized = objective.trim().replace(/\s+/gu, ' ');
     if (normalized.length === 0)
         return [objective];
-    if (/\b(?:but|keep|keeps|keeping|kept|while|whilst|preserve|preserves|retain|retains|leave|leaves|except|without|not|unless|from|read-only|using|into|onto)\b/iu.test(normalized)) {
+    if (/\b(?:but|keep|keeps|keeping|kept|while|whilst|preserve|preserves|retain|retains|leave|leaves|except|without|not|unless|from|read-only|reading|by|into|onto)\b/iu.test(normalized)) {
         return [normalized];
     }
     const pieces = normalized
@@ -2530,6 +2530,8 @@ export function decide(input) {
                         ...(detail.length > 0 ? { detail } : {}),
                         ...(event.evidence === undefined ? {} : { evidence: [...event.evidence] }),
                         ...(technicalWait > 0 ? { technicalWaitUntil: technicalWait } : {}),
+                        failures: 1,
+                        retryAt: now + retryDelayMs(0, options.retryDelaysMs, options.random),
                     };
                     if (!existingEvidence.some((entry) => JSON.stringify(entry) === JSON.stringify(candidate)))
                         nextEvidence = [...existingEvidence, candidate];
@@ -3067,7 +3069,8 @@ export function validatePersistedRecord(value) {
         if (typeof verification !== 'object' ||
             verification === null ||
             !Number.isSafeInteger(verification.proposalRevision) ||
-            verification.proposalRevision !== record.revision ||
+            typeof verification.proposalRevision !== 'number' ||
+            verification.proposalRevision > record.revision ||
             !validTimestamp(verification.requestedAt) ||
             !['model', 'checkpoint', 'semantic'].includes(String(verification.source)) ||
             !Array.isArray(verification.evidence) ||

@@ -1175,6 +1175,7 @@ function reconstructHistoryUncertainEffects(
       const effect = toolOperation(data.name, data.arguments)
       const safe = SAFE_REPLAY_TOOLS.has(data.name)
       calls.set(data.callId, { effect, safe })
+      if (!safe && effect.resource !== undefined) clearedResources.delete(effect.resource)
       if (safe && effect.resource !== undefined && clearedResources.has(effect.resource)) continue
       outcomes.set(data.callId, 'missing')
     } else if (event.type === 'tool/result') {
@@ -2423,13 +2424,33 @@ export class GoalControllerRuntime {
     const pendingEvents =
       previousRecord?.pendingGoalAction !== undefined ? trySessionEvents(agent) : undefined
     const pendingStopConfirmed =
-      previousRecord?.pendingGoalAction?.kind === 'resume' &&
+      previousRecord?.pendingGoalAction !== undefined &&
       pendingEvents !== undefined &&
       detectOwnerStop(pendingEvents)
-    if (pendingStopConfirmed && previousRecord !== undefined) {
+    if (
+      pendingStopConfirmed &&
+      previousRecord?.pendingGoalAction?.kind === 'resume' &&
+      previousRecord !== undefined
+    ) {
       previousRecord = {
         ...previousRecord,
         pendingGoalAction: undefined,
+        nextDueAt: undefined,
+      }
+      storedRecord = previousRecord
+      state.record = previousRecord
+      state.persistPending = true
+    }
+    if (
+      previousRecord?.pendingGoalAction?.kind === 'resume' &&
+      previousRecord.pendingGoalAction.independent === true &&
+      goal !== undefined &&
+      (previousRecord.revision !== goal.revision || previousRecord.objective !== goal.objective)
+    ) {
+      previousRecord = {
+        ...previousRecord,
+        pendingGoalAction: undefined,
+        outstandingDependency: undefined,
         nextDueAt: undefined,
       }
       storedRecord = previousRecord
@@ -2472,8 +2493,7 @@ export class GoalControllerRuntime {
     if (
       previousRecord?.pendingGoalAction !== undefined &&
       goal !== undefined &&
-      previousRecord.goalId === goal.id &&
-      pendingStopConfirmed !== true
+      previousRecord.goalId === goal.id
     ) {
       const deferredAction = previousRecord.pendingGoalAction
       storedRecord = previousRecord
@@ -2518,6 +2538,23 @@ export class GoalControllerRuntime {
           this.host.logger?.warn?.(
             `goal-controller: could not persist deferred goal projection: ${String(error)}`,
           )
+        }
+      }
+      if (deferredAction.kind === 'edit-cap') {
+        const currentEvents = trySessionEvents(agent)
+        if (currentEvents === undefined) {
+          this.scheduleTimer(state, now + this.config.reconcileIntervalMs)
+          return
+        }
+        const explicitLimit = detectExplicitRoundLimit(currentEvents)
+        if (explicitLimit !== undefined && deferredAction.maxGoalRounds > explicitLimit) {
+          await persistDeferred({
+            ...storedRecord,
+            pendingGoalAction: undefined,
+            nextDueAt: undefined,
+          })
+          this.enqueue(state, { event: { kind: 'reconcile' } })
+          return
         }
       }
       if (deferredAction.kind === 'resume' && goal.phase !== 'blocked') {
@@ -2615,7 +2652,17 @@ export class GoalControllerRuntime {
         agent,
         goal,
         deferredAction,
-        storedRecord,
+        trigger.event.kind === 'worker-event' &&
+          trigger.event.technicalWaitUntil !== undefined &&
+          trigger.event.technicalWaitUntil > now
+          ? {
+              ...storedRecord,
+              technicalWaitUntil: Math.max(
+                storedRecord.technicalWaitUntil ?? 0,
+                trigger.event.technicalWaitUntil,
+              ),
+            }
+          : storedRecord,
         storedRecord.blocker,
       )
       let record = retried?.record ?? storedRecord
@@ -2976,9 +3023,6 @@ export class GoalControllerRuntime {
                 : { independentWork }),
             ...(independentWorkAction === undefined ? {} : { independentWorkAction }),
             ...(assessmentComplete ? { workerAssessmentComplete: true } : {}),
-            ...(previousRecord?.pendingWorkerEvidence !== undefined && independentWork === undefined
-              ? { pendingEvidenceRetry: true, workerAssessmentUnavailable: true }
-              : {}),
           }
         : syntheticWorker
           ? {
@@ -3381,7 +3425,10 @@ export class GoalControllerRuntime {
           updated = mutate(() => this.host.goals.resume(agent, goalRef(target)))
         }
       } else if (action.kind === 'edit-cap') {
-        if (goal.roundsStarted >= goal.maxGoalRounds || action.maxGoalRounds > goal.maxGoalRounds) {
+        if (
+          goal.roundsStarted >= goal.maxGoalRounds ||
+          action.maxGoalRounds !== goal.maxGoalRounds
+        ) {
           updated = mutate(() =>
             this.host.goals.edit(agent, goalRef(goal), {
               maxGoalRounds: action.maxGoalRounds,

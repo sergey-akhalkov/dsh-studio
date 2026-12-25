@@ -686,7 +686,7 @@ function criteriaFor(objective: string): readonly string[] {
   const normalized = objective.trim().replace(/\s+/gu, ' ')
   if (normalized.length === 0) return [objective]
   if (
-    /\b(?:but|keep|keeps|keeping|kept|while|whilst|preserve|preserves|retain|retains|leave|leaves|except|without|not|unless|from|read-only|using|into|onto)\b/iu.test(
+    /\b(?:but|keep|keeps|keeping|kept|while|whilst|preserve|preserves|retain|retains|leave|leaves|except|without|not|unless|from|read-only|reading|by|into|onto)\b/iu.test(
       normalized,
     )
   ) {
@@ -3180,6 +3180,8 @@ export function decide(input: {
             ...(detail.length > 0 ? { detail } : {}),
             ...(event.evidence === undefined ? {} : { evidence: [...event.evidence] }),
             ...(technicalWait > 0 ? { technicalWaitUntil: technicalWait } : {}),
+            failures: 1,
+            retryAt: now + retryDelayMs(0, options.retryDelaysMs, options.random),
           }
           if (
             !existingEvidence.some((entry) => JSON.stringify(entry) === JSON.stringify(candidate))
@@ -3786,7 +3788,8 @@ export function validatePersistedRecord(value: unknown): value is ExecutionRecor
       typeof verification !== 'object' ||
       verification === null ||
       !Number.isSafeInteger(verification.proposalRevision) ||
-      verification.proposalRevision !== record.revision ||
+      typeof verification.proposalRevision !== 'number' ||
+      verification.proposalRevision > record.revision ||
       !validTimestamp(verification.requestedAt) ||
       !['model', 'checkpoint', 'semantic'].includes(String(verification.source)) ||
       !Array.isArray(verification.evidence) ||
