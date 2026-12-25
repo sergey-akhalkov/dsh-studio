@@ -251,6 +251,7 @@ export function deliverReviewNotice(agent, notice, childId) {
                     .notify(agent.id, {
                     kind: 'worker-event',
                     detail: `review notice for child ${childId}: ${text}`,
+                    ...(status.attemptId === undefined ? {} : { attemptId: status.attemptId }),
                 })
                     .catch(() => undefined);
                 return true;

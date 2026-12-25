@@ -318,7 +318,7 @@ export function deliverReviewNotice(agent: Agent, notice: ReviewNotice, childId:
     if (agent.status === 'idle') {
       const controller = ctx.get?.('goalController') as
         | {
-            status?: (sessionId: string) => { state?: string }
+            status?: (sessionId: string) => { state?: string; attemptId?: string }
             notify?: (sessionId: string, event: Record<string, unknown>) => Promise<void>
           }
         | undefined
@@ -341,6 +341,7 @@ export function deliverReviewNotice(agent: Agent, notice: ReviewNotice, childId:
           .notify(agent.id, {
             kind: 'worker-event',
             detail: `review notice for child ${childId}: ${text}`,
+            ...(status.attemptId === undefined ? {} : { attemptId: status.attemptId }),
           })
           .catch(() => undefined)
         return true

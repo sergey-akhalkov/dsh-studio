@@ -75,6 +75,10 @@ export interface VerificationProposal {
 export interface VerificationResult {
     readonly verified: boolean;
     readonly missing?: readonly string[];
+    /** Criteria that cannot be established mechanically and require bounded semantic evaluation. */
+    readonly semanticNeeded?: readonly string[];
+    /** Criteria whose mechanical proof is missing or invalid and cannot be overridden semantically. */
+    readonly mechanicalGaps?: readonly string[];
     readonly optionalImprovements?: readonly string[];
     readonly malformed?: boolean;
     readonly unavailable?: boolean;
@@ -110,6 +114,13 @@ export interface ExecutionRecord {
     readonly blocker?: ValidatedBlocker;
     readonly outstandingDependency?: ValidatedBlocker;
     readonly verification?: VerificationState;
+    readonly pendingGoalAction?: PendingGoalAction;
+    readonly pendingWorkerEvidence?: readonly PendingWorkerEvidence[];
+    readonly pendingBlockerCheck?: {
+        readonly proposal: Record<string, unknown>;
+        readonly nextDueAt: number;
+    };
+    readonly restoreMaxGoalRounds?: number;
     readonly corrections: readonly string[];
     readonly progress: readonly string[];
     readonly explicitRoundLimit?: number;
@@ -122,6 +133,22 @@ export interface ExecutionRecord {
     readonly pausedAt?: number;
     readonly stoppedAt?: number;
     readonly completedAt?: number;
+}
+export type PendingGoalAction = {
+    readonly kind: 'pause';
+} | {
+    readonly kind: 'resume';
+    readonly independent?: boolean;
+} | {
+    readonly kind: 'edit-cap';
+    readonly maxGoalRounds: number;
+};
+export interface PendingWorkerEvidence {
+    readonly detail?: string;
+    readonly evidence?: readonly string[];
+    readonly technicalWaitUntil?: number;
+    readonly failures?: number;
+    readonly retryAt?: number;
 }
 export type OutcomeKind = 'completed' | 'max-tokens' | 'aborted-user' | 'aborted-technical' | 'provider-error' | 'queue-rejected' | 'prompt-rejected' | 'persistence-failure' | 'worker-error' | 'guard-reset' | 'unknown';
 export interface TurnEndLike {
@@ -148,6 +175,10 @@ export interface DependencyReference {
 export interface ControllerEventBase {
     readonly goalId?: string;
     readonly revision?: number;
+    readonly attemptId?: string;
+    readonly independentWork?: boolean;
+    /** Index of the queued worker evidence selected for assessment. */
+    readonly pendingEvidenceIndex?: number;
     /** Optional binding for a dependency-resolution proof. */
     readonly dependency?: DependencyReference;
 }
@@ -157,6 +188,10 @@ export type ControllerEvent = (ControllerEventBase & {
     readonly evidence?: readonly string[];
     readonly technicalWaitUntil?: number;
     readonly blockerResolved?: boolean;
+    readonly independentWorkAction?: string;
+    readonly workerAssessmentComplete?: boolean;
+    readonly pendingEvidenceRetry?: boolean;
+    readonly workerAssessmentUnavailable?: boolean;
 }) | (ControllerEventBase & {
     readonly kind: 'attempt-admitted';
     readonly attemptId?: string;
@@ -231,6 +266,9 @@ export interface DecisionOptions {
     readonly retryAfterAt?: number;
     readonly reconcileIntervalMs?: number;
     readonly ownerResumeConfirmed?: boolean;
+    readonly ownerResumePending?: boolean;
+    readonly ownerBlockStale?: boolean;
+    readonly objectiveChanged?: boolean;
     readonly historyUnavailable?: boolean;
 }
 export type GoalAction = {
@@ -270,6 +308,10 @@ export declare function parseBlockerProposal(raw: unknown): {
     ok: false;
     reason: string;
 };
+/** Strict wire contract for an independent blocker check conclusion. */
+export declare function normalizeBlockerCheck(value: unknown): BlockerCheck | undefined;
+/** Strict wire contract for mechanical, external, and semantic verification results. */
+export declare function normalizeVerificationResult(value: unknown): VerificationResult | undefined;
 export type BlockerValidation = {
     ok: true;
     blocker: ValidatedBlocker;
@@ -285,6 +327,8 @@ export declare function defaultVerify(goal: GoalLike, criteria: readonly string[
 export declare function createRecord(sessionId: string, goal: GoalLike, now: number, explicitRoundLimit?: number): ExecutionRecord;
 /** Normalize a workspace resource name for uncertainty identity checks. */
 export declare function normalizeEffectResource(value: string): string;
+/** Rebuild a validated owner dependency recorded by the Goal Service after a lost record. */
+export declare function restoreOwnerBlocker(goal: GoalLike, now: number, validatedAt?: number): ValidatedBlocker;
 export declare function decide(input: {
     readonly goal?: GoalLike;
     readonly previous?: ExecutionRecord;

@@ -352,13 +352,18 @@ const GOAL_CONTROLLER_DEFAULTS = [
   'leaseMs: 120000',
   'reconcileIntervalMs: 30000',
   'roundCeilingIncrement: 1000',
+  'verificationTimeoutMs: 60000',
+  'mountProviders: true',
+  'evaluator:',
+  'preset: goal-evaluator',
+  'ownerDependencyProbes: []',
 ] as const
 
 export type GoalCompositionMode = 'baseline' | 'target'
 
-// Task 6.1 flips this together with setup defaults and generated artifacts
-// only after the activation prerequisites have recorded evidence.
-export const EXPECTED_GOAL_COMPOSITION: GoalCompositionMode = 'baseline'
+// Goal Controller activation is the shipped composition; baseline remains for
+// rollback/rehearsal validation.
+export const EXPECTED_GOAL_COMPOSITION: GoalCompositionMode = 'target'
 
 /** Prove the previous verified composition remains the installed default. */
 export function assertBaselineGoalComposition(dump: string, label: string): void {
@@ -424,6 +429,22 @@ export function assertTargetGoalComposition(dump: string, label: string): void {
     (checkpoint as { readonly enabled?: unknown }).enabled !== true
   ) {
     throw new Error(`${label}: target composition lost the enabled checkpoint`)
+  }
+
+  const evaluator = rowBlock(dump, 'preset-goal-evaluator')
+  if (evaluator === '') throw new Error(`${label}: goal-evaluator preset row is missing`)
+  if (rowHasLine(evaluator, 'disabled: true'))
+    throw new Error(`${label}: goal-evaluator preset row is disabled`)
+  for (const expected of [
+    '@deepseek-ai/dsh-agent-preset',
+    'id: goal-evaluator',
+    'read: true',
+    'write: false',
+    'edit: false',
+  ]) {
+    if (!evaluator.includes(expected)) {
+      throw new Error(`${label}: goal-evaluator preset row lacks "${expected}"`)
+    }
   }
 
   const workflows = rowBlock(dump, 'dsh-studio-workflows')
@@ -537,6 +558,7 @@ function main(): number {
           'dsh-studio-serena-guidance',
           'dsh-studio-goal-continuity',
           'preset-goal-reviewer',
+          'preset-goal-evaluator',
           'reasoningEffort: xhigh',
           'preference: dark',
           'selectedDefault: cordis',
@@ -606,6 +628,34 @@ function main(): number {
         ]) {
           if (row.includes(forbidden)) {
             throw new Error(`preset-goal-reviewer row exposes "${forbidden}"`)
+          }
+        }
+      })
+
+      step('mount the read-only goal evaluator preset', () => {
+        const row = rowBlock(dump.stdout, 'preset-goal-evaluator')
+        if (row === '') throw new Error('preset-goal-evaluator row is missing')
+        if (rowHasLine(row, 'disabled: true'))
+          throw new Error('preset-goal-evaluator row is disabled')
+        for (const expected of [
+          '@deepseek-ai/dsh-agent-preset',
+          'id: goal-evaluator',
+          'read: true',
+          'write: false',
+          'edit: false',
+        ]) {
+          if (!row.includes(expected)) {
+            throw new Error(`preset-goal-evaluator row lacks "${expected}"`)
+          }
+        }
+        for (const forbidden of [
+          '@deepseek-ai/dsh-tool-shell',
+          'write: true',
+          'edit: true',
+          'pwsh',
+        ]) {
+          if (row.includes(forbidden)) {
+            throw new Error(`preset-goal-evaluator row exposes "${forbidden}"`)
           }
         }
       })
@@ -755,8 +805,9 @@ function main(): number {
           throw new Error('profile disabled:true did not disable the goal-continuity row')
         }
         for (const expected of GOAL_CONTINUITY_DEFAULTS) {
-          if (!rowHasLine(row, expected)) {
-            throw new Error(`disabled goal-continuity row lacks "${expected}"`)
+          const targetExpected = expected === 'supervise: true' ? 'supervise: false' : expected
+          if (!rowHasLine(row, targetExpected)) {
+            throw new Error(`disabled goal-continuity row lacks "${targetExpected}"`)
           }
         }
         assertGoalContinuityDefaults(row, 'disabled goal-continuity row')

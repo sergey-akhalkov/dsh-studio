@@ -318,20 +318,36 @@
     consecutiveFailures: 2
     answerMinutes: 30
 
-# Goal execution remains on the previous verified stack: the stock goal-round
-# driver and the legacy goal-continuity supervisor own execution. The Goal
-# Controller row stays mounted but disabled until native /goal retry-time status,
-# production blocker confirmation/resolution observation, production independent
-# assessment, and the single target-composition switch have recorded evidence.
-- id: dsh-studio-goal-controller
+# Goal execution runs on the Goal Controller alone: the stock goal-round driver
+# is disabled, and legacy goal-continuity stays mounted only for its work
+# checkpoint tool/gates (`supervise: false`).
+- id: goal-round-driver
   disabled: true
+- id: dsh-studio-goal-controller
+  config:
+    enabled: true
+    retryDelaysMs:
+      - 5000
+      - 15000
+      - 60000
+      - 300000
+      - 900000
+    leaseMs: 120000
+    reconcileIntervalMs: 30000
+    roundCeilingIncrement: 1000
+    verificationTimeoutMs: 60000
+    mountProviders: true
+    evaluator:
+      provider: spawn
+      preset: goal-evaluator
+    ownerDependencyProbes: []
 
 # The notice-only `periodic` switch keeps the bounded mid-turn request under the
-# workflows close gate while the legacy supervisor runs.
+# workflows close gate while the retired supervisor remains off.
 - id: dsh-studio-goal-continuity
   config:
     enabled: true
-    supervise: true
+    supervise: false
     resumeAfterRestart: unattended
     resumeAfterUserStop: never
     autoGoal: substantial
