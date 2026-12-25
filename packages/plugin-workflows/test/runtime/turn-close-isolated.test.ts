@@ -631,15 +631,12 @@ describe('isolated turn-close Host lifecycle', () => {
     // One full sequential return sample per fresh attempt; every registered listener records one span per attempt.
     expect(closeReturns).toHaveLength(closeAttempts)
     expect(closeOwn).toHaveLength(closeAttempts * registeredCloseListeners)
-    // The merged host runs session-review observation and larger workflows
-    // stores alongside these handlers. Keep the regression budget meaningful
-    // on a shared Windows runner without failing on single scheduler pauses.
-    expect(percentile(ordinary, 0.95), JSON.stringify(detail)).toBeLessThanOrEqual(8)
-    expect(Math.max(...ordinary), JSON.stringify(detail)).toBeLessThanOrEqual(80)
-    expect(percentile(closeOwn, 0.95), JSON.stringify(closeValues)).toBeLessThanOrEqual(40)
-    expect(Math.max(...closeOwn), JSON.stringify(closeValues)).toBeLessThanOrEqual(80)
-    expect(percentile(closeReturns, 0.95), JSON.stringify(closeValues)).toBeLessThanOrEqual(40)
-    expect(Math.max(...closeReturns), JSON.stringify(closeValues)).toBeLessThanOrEqual(80)
+    expect(percentile(ordinary, 0.95), JSON.stringify(detail)).toBeLessThanOrEqual(2)
+    expect(Math.max(...ordinary), JSON.stringify(detail)).toBeLessThanOrEqual(10)
+    expect(percentile(closeOwn, 0.95), JSON.stringify(closeValues)).toBeLessThanOrEqual(5)
+    expect(Math.max(...closeOwn), JSON.stringify(closeValues)).toBeLessThanOrEqual(15)
+    expect(percentile(closeReturns, 0.95), JSON.stringify(closeValues)).toBeLessThanOrEqual(5)
+    expect(Math.max(...closeReturns), JSON.stringify(closeValues)).toBeLessThanOrEqual(15)
   })
 
   it('measures every sequential turn-stopping listener including two awaited async delays', async () => {
@@ -750,7 +747,7 @@ describe('isolated turn-close Host lifecycle', () => {
         signal: stop.signal,
       })
       expect(initial.result).toBeUndefined()
-      expect(initial.elapsed).toBeLessThan(100)
+      expect(initial.elapsed).toBeLessThanOrEqual(15)
       expect(
         host.steers
           .slice(steersBefore)
@@ -776,8 +773,8 @@ describe('isolated turn-close Host lifecycle', () => {
         signal: stop.signal,
       })
       expect(retry.result).toBeUndefined()
-      expect(retry.elapsed).toBeLessThan(100)
-      await vi.advanceTimersByTimeAsync(120_500)
+      expect(retry.elapsed).toBeLessThanOrEqual(15)
+      await vi.advanceTimersByTimeAsync(30_500)
       await sleep(150)
       const warnings = host.steers.filter((entry) =>
         entry.text.includes('close preparation timeout'),

@@ -142,11 +142,11 @@ describe('turn close synchronous budget', () => {
       })
       expect(returned).toBeUndefined()
       const elapsed = performance.now() - startedAt
-      expect(elapsed).toBeLessThan(100)
+      expect(elapsed).toBeLessThanOrEqual(15)
       const span = spans.filter((entry) => entry.handler === 'agent/turn-stopping').at(-1)
       expect(span?.budgetMs).toBe(15)
-      expect(span?.exceeded).toBe((span?.ownWorkMs ?? 0) > 15)
-      expect(span?.ownWorkMs ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(70)
+      expect(span?.exceeded).toBe(false)
+      expect(span?.ownWorkMs ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(15)
     } finally {
       await release().catch(() => undefined)
       host.dispose()
