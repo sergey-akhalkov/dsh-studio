@@ -753,7 +753,8 @@ function delayedReviewHost(
       if (name === 'systemPrompt') return { context: () => () => {} }
       if (name === 'tools') {
         return {
-          get: () => undefined,
+          get: (toolName: string) =>
+            toolName === 'work_checkpoint' ? { name: 'work_checkpoint' } : undefined,
           register: (definition: unknown) => {
             toolDefinitions.push(definition as Record<string, unknown>)
             return () => {}

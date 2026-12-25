@@ -3117,7 +3117,7 @@ describe('1.5 reservations, races, handoff and assignment resolvers', () => {
       verdict: 'FINDINGS',
       findings: [
         {
-          severity: 'P1',
+          severity: 'P0',
           class: 'other',
           title: 'Fix core',
           evidence: 'src/core.ts line 1',
