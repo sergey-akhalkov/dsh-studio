@@ -39,8 +39,14 @@ export async function integrationLiveFallbackRefusal(input) {
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
-function ready() {
-    return { ready: true, state: 'ready', detail: '', remedy: '' };
+function ready(specDigest) {
+    return {
+        ready: true,
+        state: 'ready',
+        detail: '',
+        remedy: '',
+        ...(specDigest === undefined ? {} : { specDigest }),
+    };
 }
 function incomplete(detail, remedy) {
     return { ready: false, state: 'incomplete', detail, remedy };
@@ -433,5 +439,5 @@ export async function evaluateIntegrationReadiness(input) {
             return unverifiable(`the resolved revision of "${change}" cannot be read`, 'repair the Git repository and retry');
         }
     }
-    return ready();
+    return ready(currentDigest);
 }

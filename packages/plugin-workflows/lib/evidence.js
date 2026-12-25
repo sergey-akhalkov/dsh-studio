@@ -1193,6 +1193,18 @@ function verifyCheck(context, item) {
         },
     };
 }
+/**
+ * The shared verify applicability/satisfaction condition: a configured
+ * verification command must have completed strictly after the last code write.
+ * An empty command list or a turn without a code write leaves verify inert.
+ */
+export function verifyObligationUnfulfilled(commands, writeAt, lastCheckAt) {
+    if ((commands ?? []).length === 0)
+        return false;
+    if (writeAt === undefined)
+        return false;
+    return lastCheckAt === undefined || lastCheckAt <= writeAt;
+}
 function checkResult(evidence, context, item) {
     if (evidence.source === 'verify-settings')
         return verifyCheck(context, item);

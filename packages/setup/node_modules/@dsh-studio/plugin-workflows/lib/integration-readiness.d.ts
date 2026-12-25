@@ -22,6 +22,8 @@ export interface IntegrationReadiness {
     readonly detail: string;
     /** The next applicable action; empty when ready. */
     readonly remedy: string;
+    /** The current whole-spec digest proven by a ready readiness decision. */
+    readonly specDigest?: string;
 }
 export interface IntegrationReadinessInput {
     readonly workspace: string;

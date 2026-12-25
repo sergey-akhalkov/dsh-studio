@@ -303,6 +303,9 @@ export function capRecord(record, maxBytes = MAX_RECORD_BYTES) {
             if (fits(withOriginalSummary))
                 return withOriginalSummary;
         }
+        const withShortSubject = { ...value, summary: '' };
+        if (fits(withShortSubject))
+            return withShortSubject;
         return value;
     };
     const accept = (value) => ({

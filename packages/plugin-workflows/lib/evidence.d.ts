@@ -197,6 +197,12 @@ export declare function lastCodeWriteAt(calls: readonly ToolCallObservation[], w
  * directly, or after removing one leading `rtk` or `pnpm exec` wrapper — the
  * forms the pre-execute gate normalizes to the same match. */
 export declare function commandMatches(configured: string, invocation: string): boolean;
+/**
+ * The shared verify applicability/satisfaction condition: a configured
+ * verification command must have completed strictly after the last code write.
+ * An empty command list or a turn without a code write leaves verify inert.
+ */
+export declare function verifyObligationUnfulfilled(commands: readonly string[] | undefined, writeAt: number | undefined, lastCheckAt: number | undefined): boolean;
 /** Resolve every workspace-relative path an evidence contract will check. */
 export declare function collectEvidencePaths(value: Evidence, context: EvidenceContext, item?: string): string[];
 export declare function describeEvidence(value: Evidence, context: EvidenceContext): string;
