@@ -173,6 +173,8 @@ export interface ControllerEventBase {
     readonly revision?: number;
     readonly attemptId?: string;
     readonly independentWork?: boolean;
+    /** Index of the queued worker evidence selected for assessment. */
+    readonly pendingEvidenceIndex?: number;
     /** Optional binding for a dependency-resolution proof. */
     readonly dependency?: DependencyReference;
 }
@@ -262,6 +264,7 @@ export interface DecisionOptions {
     readonly ownerResumeConfirmed?: boolean;
     readonly ownerResumePending?: boolean;
     readonly ownerBlockStale?: boolean;
+    readonly objectiveChanged?: boolean;
     readonly historyUnavailable?: boolean;
 }
 export type GoalAction = {
@@ -301,6 +304,10 @@ export declare function parseBlockerProposal(raw: unknown): {
     ok: false;
     reason: string;
 };
+/** Strict wire contract for an independent blocker check conclusion. */
+export declare function normalizeBlockerCheck(value: unknown): BlockerCheck | undefined;
+/** Strict wire contract for mechanical, external, and semantic verification results. */
+export declare function normalizeVerificationResult(value: unknown): VerificationResult | undefined;
 export type BlockerValidation = {
     ok: true;
     blocker: ValidatedBlocker;

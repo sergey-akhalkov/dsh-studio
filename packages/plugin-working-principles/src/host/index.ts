@@ -107,7 +107,7 @@ export function alwaysOnFooter(): string {
   return [
     '',
     '',
-    'Always-on: @dsh-studio/plugin-working-principles. Say "stop working principles" or "normal mode" to suspend; set `alwaysOn: false` to disable.',
+    'Always-on: @dsh-studio/plugin-working-principles. Say "stop working principles" or "normal mode" to suspend; `alwaysOn: false` disables.',
   ].join('\n')
 }
 
@@ -194,23 +194,23 @@ function effectiveDefaultOnPending(ctx: Context): string {
  */
 function effectiveGoalCreation(ctx: Context): string {
   if (controllerMounted(ctx)) {
-    return 'Multi-step task: create the goal yourself before the first step; pause is a round. No automatic goal adoption exists in controller mode: the Goal Controller adopts no goal from a substantial turn or `continue` checkpoint, so an omitted goal stays absent. Single-turn, one-line, or purely informational requests need no goal.'
+    return 'Controller: create goal before first step; pause is a round. No adoption from substantial turn/`continue` checkpoint; omitted stays absent. Single-turn/one-line/informational: none.'
   }
-  return 'Multi-step task: goal before first step; pause is a round. `continue` checkpoint adopts one on eligible root turn; substantial turn adopts only with configured tool-call minimum, two written path groups, open todo; worker start alone insufficient. Stopped/done/one-line/single-turn requests adopt nothing.'
+  return 'goal before first step; pause is a round. `continue` checkpoint adopts one on eligible root turn; substantial turn only with tool-call minimum, two written path groups, open todo; worker start alone insufficient. Stopped/done/one-line/single-turn adopt nothing.'
 }
 
 /** The pending-question and blocker policy for the mounted stack. */
 function effectiveGoalPendingPolicy(ctx: Context): string {
   if (controllerMounted(ctx)) {
-    return ' Goal Controller sets `waiting-user` only for proven owner-only action: payment/top-up, login/MFA, physical access, owner-held data, or authority beyond a grant. Difficulty, uncertainty, context loss, provider/internal limits are not blockers. Propose action, why owner-only, alternatives checked, dependents, evidence; resolution re-evaluates without resume.'
+    return ' `waiting-user` only for proven owner-only: payment/top-up, login/MFA, physical access, owner-held data, or authority beyond a grant. Not blockers: difficulty/uncertainty/context loss/provider limits. Propose action, why owner-only, alternatives checked, dependents/evidence; resolution re-evaluates without resume.'
   }
-  return ' Difficulty, uncertainty, checks, context loss, provider/internal limits, and granted permissions are not blockers. Eligible owner-only actions: payment/top-up, login/MFA, physical access, owner-held data, or authority beyond a grant; name the action, why owner-only, alternatives checked, dependents, evidence.'
+  return ' No blockers: difficulty, uncertainty, checks, context loss, provider/internal limits, grants. Owner: payment/top-up, login/MFA, physical access, owner-held data, authority beyond a grant; name action, why owner-only, alternatives checked, dependents, evidence.'
 }
 
 /** The completion and block-review policy for the mounted stack. */
 function effectiveGoalCompletionPolicy(ctx: Context): string {
   if (controllerMounted(ctx)) {
-    return 'Completion and blockers are proposals until the Goal Controller validates current evidence for every accepted requirement; submit via `goal_controller_propose_completion`. Model terminal updates and checkpoint `done` never commit state.'
+    return 'Completion and blockers are proposals until Goal Controller validates current evidence per requirement. Completion: `goal_controller_propose_completion`; blockers: `update_goal blocked` + structured `blocked_reason`. Model terminal updates/checkpoint `done` never commit.'
   }
   return "An independent block review gates a proposed goal block: a denied block continues with the review's next action, an allowed block names exactly one user-only action, and it is never a reason to ask permission. Report `complete` only from current evidence for every requirement."
 }

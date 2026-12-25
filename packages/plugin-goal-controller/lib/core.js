@@ -191,6 +191,87 @@ function substantialStringArray(value, minimum) {
         value.length > 0 &&
         value.every((entry) => substantialString(entry, minimum)));
 }
+/** Strict wire contract for an independent blocker check conclusion. */
+export function normalizeBlockerCheck(value) {
+    if (typeof value !== 'object' || value === null || Array.isArray(value))
+        return undefined;
+    const check = value;
+    const keys = Object.keys(check);
+    if (typeof check.ok !== 'boolean')
+        return undefined;
+    if (keys.some((key) => !['ok', 'reason', 'unavailable'].includes(key)))
+        return undefined;
+    if (check.ok) {
+        return keys.length === 1 ? { ok: true } : undefined;
+    }
+    if (check.unavailable === true) {
+        if (check.reason !== undefined && !nonEmptyString(check.reason))
+            return undefined;
+        return {
+            ok: false,
+            unavailable: true,
+            ...(typeof check.reason === 'string' ? { reason: check.reason.trim() } : {}),
+        };
+    }
+    if (check.unavailable !== undefined)
+        return undefined;
+    if (!nonEmptyString(check.reason))
+        return undefined;
+    return { ok: false, reason: check.reason.trim() };
+}
+/** Strict wire contract for mechanical, external, and semantic verification results. */
+export function normalizeVerificationResult(value) {
+    if (typeof value !== 'object' || value === null || Array.isArray(value))
+        return undefined;
+    const result = value;
+    const allowed = [
+        'verified',
+        'missing',
+        'semanticNeeded',
+        'mechanicalGaps',
+        'optionalImprovements',
+        'malformed',
+        'unavailable',
+        'scopeChanges',
+    ];
+    if (Object.keys(result).some((key) => !allowed.includes(key)))
+        return undefined;
+    if (typeof result.verified !== 'boolean')
+        return undefined;
+    for (const field of [
+        'missing',
+        'semanticNeeded',
+        'mechanicalGaps',
+        'optionalImprovements',
+        'scopeChanges',
+    ]) {
+        const entry = result[field];
+        if (entry !== undefined &&
+            (!Array.isArray(entry) || !entry.every((item) => typeof item === 'string')))
+            return undefined;
+    }
+    for (const field of ['malformed', 'unavailable']) {
+        if (result[field] !== undefined && typeof result[field] !== 'boolean')
+            return undefined;
+    }
+    const malformed = result.malformed === true;
+    const unavailable = result.unavailable === true;
+    if (malformed && unavailable)
+        return undefined;
+    const missing = result.missing ?? [];
+    if (result.verified === true) {
+        if (malformed ||
+            unavailable ||
+            missing.length > 0 ||
+            (result.mechanicalGaps?.length ?? 0) > 0 ||
+            (result.semanticNeeded?.length ?? 0) > 0)
+            return undefined;
+    }
+    else if (!malformed && !unavailable && missing.length === 0) {
+        return undefined;
+    }
+    return result;
+}
 export function validateBlockerProposal(proposal, goal, now, check) {
     if (typeof proposal.revision === 'number' && proposal.revision !== goal.revision) {
         return {
@@ -264,15 +345,8 @@ export function validateBlockerProposal(proposal, goal, now, check) {
             nextAction: 'Continue diagnosis and authorized work; submit an owner-only blocker only when independent evidence confirms the required owner action.',
         };
     }
-    if (check.unavailable === true) {
-        return {
-            ok: false,
-            reason: 'independent validation is unavailable and supplies no blocker evidence',
-            nextAction: 'Retry blocker validation automatically; continue safe authorized work meanwhile.',
-            retryable: true,
-        };
-    }
-    if (check.ok !== true && check.ok !== false) {
+    const conclusion = normalizeBlockerCheck(check);
+    if (conclusion === undefined) {
         return {
             ok: false,
             reason: 'independent blocker validation returned a malformed conclusion',
@@ -280,10 +354,18 @@ export function validateBlockerProposal(proposal, goal, now, check) {
             retryable: true,
         };
     }
-    if (!check.ok) {
+    if (conclusion.unavailable === true) {
         return {
             ok: false,
-            reason: check.reason ?? 'independent blocker check rejected the proposal',
+            reason: 'independent validation is unavailable and supplies no blocker evidence',
+            nextAction: 'Retry blocker validation automatically; continue safe authorized work meanwhile.',
+            retryable: true,
+        };
+    }
+    if (!conclusion.ok) {
+        return {
+            ok: false,
+            reason: conclusion.reason ?? 'independent blocker check rejected the proposal',
             nextAction: 'Continue authorized work or diagnosis instead of waiting for the owner.',
         };
     }
@@ -335,39 +417,43 @@ function criteriaFor(objective) {
     const normalized = objective.trim().replace(/\s+/gu, ' ');
     if (normalized.length === 0)
         return [objective];
-    if (/^(?:without\b|documentation only\b)/iu.test(normalized)) {
+    if (/^(?:without\b|documentation only\b|write documentation only\b)/iu.test(normalized)) {
         return [normalized];
     }
     const pieces = normalized
         .split(/\s+and\s+|;\s*|\r?\n+/iu)
         .map((entry) => entry.trim())
         .filter((entry) => entry.length > 0);
-    const imperative = /^(?:then\s+)?(?:add|append|build|create|delete|deliver|document|draft|edit|ensure|explain|fix|generate|implement|include|make|modify|prepare|produce|publish|refactor|remove|rename|replace|run|save|ship|test|update|verify|write)(?:\s+|$|[.,;:!?])/iu;
+    const firstVerb = normalized.match(/^([A-Za-z-]+)\b/u)?.[1];
+    const outputVerb = firstVerb !== undefined &&
+        /^(?:add|append|build|create|generate|make|produce|save|write)$/iu.test(firstVerb);
+    const imperative = /^(?:then\s+)?(?:add|append|build|create|delete|deliver|document|draft|edit|ensure|execute|explain|finish|fix|generate|implement|include|make|modify|obtain|pass|perform|prepare|produce|publish|refactor|remove|rename|replace|run|save|ship|test|update|verify|write)(?=\s|$|[;:!?]|\.(?:\s|$))/iu;
     const standalonePiece = /^(?:(?:a|an|the)\s+(?:detailed\s+|complete\s+|full\s+)?)?[A-Za-z0-9_.-]+(?:\.[A-Za-z0-9]+|\/[^\s]+)(?:\s|$)/iu;
-    const qualifier = /\b(?:but|keep|keeps|keeping|kept|while|whilst|preserve|preserves|retain|retains|leave|leaves|except|without|not|unless|from|read-only|reading|following|by|using|into|onto|template|reference|source)\b/iu;
+    const qualifier = /\b(?:but|keep|keeps|keeping|kept|while|whilst|preserve|preserves|retain|retains|leave|leaves|except|without|not|unless|from|read-only|reading|following|by|using|into|onto|template|reference|source|files?|inputs?|materials?)\b/iu;
+    const filePiece = /^[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+(?:\s|$|[,;])/u;
+    const bareFilename = /^(?:[A-Z][A-Z0-9_]+|[A-Za-z0-9_-]+\.[A-Za-z0-9]+)$/u;
     const criteria = [];
     for (const piece of pieces) {
         const previous = criteria.at(-1);
         const sourceQualified = previous !== undefined && qualifier.test(previous);
-        const descriptiveContinuation = previous !== undefined &&
-            /\b(?:explain|describe|document)\b/iu.test(previous) &&
-            !/^(?:then\s+)?(?:run|perform|execute|obtain|get|complete)\s+(?:task|spec|integration)-review\b/iu.test(piece);
-        if (criteria.length === 0 ||
-            (!descriptiveContinuation && imperative.test(piece)) ||
-            (!descriptiveContinuation && standalonePiece.test(piece) && !sourceQualified)) {
+        const descriptiveContinuation = previous !== undefined && /\b(?:explain|describe|document)\s+how\s+to\b/iu.test(previous);
+        const sourceItem = previous !== undefined &&
+            sourceQualified &&
+            (filePiece.test(piece) || bareFilename.test(piece));
+        if (criteria.length === 0) {
             criteria.push(piece);
+        }
+        else if (descriptiveContinuation || sourceItem) {
+            criteria[criteria.length - 1] = `${criteria[criteria.length - 1]} and ${piece}`;
+        }
+        else if (imperative.test(piece)) {
+            criteria.push(piece);
+        }
+        else if (standalonePiece.test(piece) && !sourceQualified) {
+            criteria.push(outputVerb && firstVerb !== undefined ? `${firstVerb} ${piece}` : piece);
         }
         else {
             criteria[criteria.length - 1] = `${criteria[criteria.length - 1]} and ${piece}`;
-        }
-    }
-    const firstVerb = normalized.match(/^([A-Za-z-]+)\b/u)?.[1];
-    if (firstVerb !== undefined &&
-        /^(?:add|append|build|create|generate|make|produce|save|write)$/iu.test(firstVerb)) {
-        for (let index = 1; index < criteria.length; index += 1) {
-            const entry = criteria[index];
-            if (standalonePiece.test(entry) && !imperative.test(entry))
-                criteria[index] = `${firstVerb} ${entry}`;
         }
     }
     return criteria;
@@ -669,11 +755,38 @@ function reconcileGoalState(previous, goal, event, options) {
     const now = options.now;
     if (previous !== undefined &&
         previous.goalId === goal.id &&
+        previous.revision !== goal.revision &&
+        (previous.objective !== goal.objective || options.objectiveChanged === true)) {
+        previous = withDefined(previous, {
+            blocker: undefined,
+            outstandingDependency: undefined,
+            pendingWorkerEvidence: undefined,
+            verification: undefined,
+        });
+    }
+    if (previous !== undefined &&
+        previous.goalId === goal.id &&
         previous.revision === goal.revision) {
         const authoritativeCriteria = criteriaFor(goal.objective);
-        if (previous.objective !== goal.objective ||
-            previous.criteria.length !== authoritativeCriteria.length ||
-            previous.criteria.some((criterion, index) => criterion !== authoritativeCriteria[index])) {
+        const objectiveChanged = previous.objective !== goal.objective || options.objectiveChanged === true;
+        const criteriaMismatch = previous.criteria.length !== authoritativeCriteria.length ||
+            previous.criteria.some((criterion, index) => criterion !== authoritativeCriteria[index]);
+        if (objectiveChanged) {
+            previous = withDefined(previous, {
+                objective: goal.objective,
+                criteria: authoritativeCriteria,
+                blocker: undefined,
+                outstandingDependency: undefined,
+                pendingWorkerEvidence: undefined,
+                verification: undefined,
+                lastDecision: {
+                    at: now,
+                    code: 'objective-edited',
+                    reason: 'objective changed; prior dependency, worker evidence, and verification invalidated',
+                },
+            });
+        }
+        else if (criteriaMismatch) {
             previous = withDefined(previous, {
                 objective: goal.objective,
                 criteria: authoritativeCriteria,
@@ -759,6 +872,9 @@ function reconcileGoalState(previous, goal, event, options) {
                 record: withDefined(record, {
                     state: 'PAUSED',
                     pausedAt: now,
+                    ...(previous.objective === goal.objective && previous.blocker !== undefined
+                        ? { blocker: { ...previous.blocker, revision: goal.revision } }
+                        : {}),
                     ...(previous.objective === goal.objective && previous.outstandingDependency !== undefined
                         ? {
                             outstandingDependency: {
@@ -909,17 +1025,19 @@ function reconcileGoalState(previous, goal, event, options) {
                 ...(cancelAttempt ? { cancelAttempt: true, technicalCancel: true } : {}),
             };
         }
-        if (previous.blocker !== undefined &&
+        const previousDependency = previous.blocker ?? previous.outstandingDependency;
+        if (previousDependency !== undefined &&
             goal.phase === 'active' &&
             previous.objective === goal.objective &&
             options.ownerResumePending !== true &&
             (event.kind === 'owner-resume' || options.ownerResumeConfirmed === true) &&
             options.blockerResolved !== true) {
-            const blocker = { ...previous.blocker, revision: goal.revision };
+            const blocker = { ...previousDependency, revision: goal.revision };
             return {
                 record: withDefined(record, {
                     state: 'WAITING_USER',
                     blocker,
+                    outstandingDependency: undefined,
                     nextAction: undefined,
                     nextDueAt: undefined,
                     lastDecision: {
@@ -992,7 +1110,6 @@ function reconcileGoalState(previous, goal, event, options) {
             record: withDefined(previous, {
                 state: 'PAUSED',
                 attempt: undefined,
-                blocker: undefined,
                 nextDueAt: undefined,
                 nextAction: undefined,
                 pausedAt: previous.pausedAt ?? now,
@@ -1054,7 +1171,9 @@ function reconcileGoalState(previous, goal, event, options) {
         const stored = previous.verification;
         if (stored !== undefined &&
             stored.proposalRevision === goal.revision &&
-            stored.evidence.length > 0) {
+            stored.evidence.length > 0 &&
+            previous.outstandingDependency === undefined &&
+            previous.blocker === undefined) {
             return {
                 record: withDefined(previous, {
                     state: 'READY',
@@ -1092,10 +1211,14 @@ function reconcileGoalState(previous, goal, event, options) {
         const resumeConfirmed = event.kind === 'owner-resume' || options.ownerResumeConfirmed === true;
         if (resumeConfirmed) {
             const resolved = options.blockerResolved === true;
-            if (previous.blocker !== undefined && previous.objective === goal.objective && !resolved) {
+            const dependency = previous.blocker ?? previous.outstandingDependency;
+            if (dependency !== undefined && previous.objective === goal.objective && !resolved) {
+                const blocker = { ...dependency, revision: goal.revision };
                 return {
                     record: withDefined(previous, {
                         state: 'WAITING_USER',
+                        blocker,
+                        outstandingDependency: undefined,
                         nextDueAt: undefined,
                         nextAction: undefined,
                         lastDecision: {
@@ -1108,7 +1231,7 @@ function reconcileGoalState(previous, goal, event, options) {
                     goalAction: {
                         kind: 'block',
                         code: 'owner-action-required',
-                        message: blockerMessage(previous.blocker),
+                        message: blockerMessage(blocker),
                     },
                 };
             }
@@ -1117,6 +1240,7 @@ function reconcileGoalState(previous, goal, event, options) {
                     state: 'READY',
                     nextDueAt: now,
                     blocker: undefined,
+                    outstandingDependency: undefined,
                     nextAction: 'Evaluate the current objective, constraints, and dependencies after explicit owner resume.',
                     lastDecision: {
                         at: now,
@@ -1321,15 +1445,13 @@ function reconcileBlockedGoal(record, goal, _event, options, revisionChanged, al
         return {
             record: next,
             changed: true,
-            goalAction: goal.phase === 'blocked'
-                ? { kind: 'resume' }
-                : goal.phase === 'active'
-                    ? {
-                        kind: 'block',
-                        code: 'owner-action-required',
-                        message: blockerMessage(ownerBlocker),
-                    }
-                    : undefined,
+            goalAction: goal.phase === 'active'
+                ? {
+                    kind: 'block',
+                    code: 'owner-action-required',
+                    message: blockerMessage(ownerBlocker),
+                }
+                : undefined,
         };
     }
     if (goal.roundsStarted >= goal.maxGoalRounds && limit === undefined) {
@@ -1742,45 +1864,12 @@ export function decide(input) {
             event.proposalId !== record.verification.proposalId) {
             return { record, changed, startAttempt: false, reason: 'stale verification result ignored' };
         }
-        const raw = event.result;
-        const rawRecord = typeof raw === 'object' && raw !== null ? raw : undefined;
-        const shapeValid = typeof raw === 'object' &&
-            raw !== null &&
-            typeof raw.verified === 'boolean' &&
-            (raw.malformed === undefined ||
-                typeof raw.malformed === 'boolean') &&
-            (raw.unavailable === undefined ||
-                typeof raw.unavailable === 'boolean') &&
-            (raw.missing === undefined ||
-                (Array.isArray(raw.missing) &&
-                    raw.missing.every((entry) => typeof entry === 'string'))) &&
-            (raw.mechanicalGaps === undefined ||
-                (Array.isArray(raw.mechanicalGaps) &&
-                    raw.mechanicalGaps.every((entry) => typeof entry === 'string'))) &&
-            (raw.semanticNeeded === undefined ||
-                (Array.isArray(raw.semanticNeeded) &&
-                    raw.semanticNeeded.every((entry) => typeof entry === 'string'))) &&
-            (raw.scopeChanges === undefined ||
-                (Array.isArray(raw.scopeChanges) &&
-                    raw.scopeChanges.every((entry) => typeof entry === 'string'))) &&
-            (raw.optionalImprovements === undefined ||
-                (Array.isArray(raw.optionalImprovements) &&
-                    raw.optionalImprovements.every((entry) => typeof entry === 'string')));
-        const contradictory = rawRecord !== undefined &&
-            ((rawRecord.verified === true &&
-                ((Array.isArray(rawRecord.missing) && rawRecord.missing.length > 0) ||
-                    (Array.isArray(rawRecord.mechanicalGaps) && rawRecord.mechanicalGaps.length > 0) ||
-                    (Array.isArray(rawRecord.semanticNeeded) && rawRecord.semanticNeeded.length > 0) ||
-                    rawRecord.malformed === true ||
-                    rawRecord.unavailable === true ||
-                    (typeof rawRecord.reason === 'string' && rawRecord.reason.trim().length > 0))) ||
-                (rawRecord.verified === false &&
-                    rawRecord.malformed !== true &&
-                    rawRecord.unavailable !== true &&
-                    (!Array.isArray(rawRecord.missing) || rawRecord.missing.length === 0)));
-        const result = shapeValid && !contradictory
-            ? raw
-            : { verified: false, malformed: true, missing: ['malformed verification output'] };
+        const normalized = normalizeVerificationResult(event.result);
+        const result = normalized ?? {
+            verified: false,
+            malformed: true,
+            missing: ['malformed verification output'],
+        };
         if (result.unavailable === true || result.malformed === true) {
             const nextAttempt = record.verification.attempt + 1;
             const delay = retryDelayMs(nextAttempt - 1, options.retryDelaysMs, options.random);
@@ -2562,13 +2651,26 @@ export function decide(input) {
                 const technicalWait = Math.max(event.technicalWaitUntil ?? 0, options.technicalWaitUntil ?? 0);
                 const existingEvidence = record.pendingWorkerEvidence ?? [];
                 let nextEvidence = [...existingEvidence];
+                const selectedIndex = event.pendingEvidenceIndex !== undefined &&
+                    Number.isSafeInteger(event.pendingEvidenceIndex) &&
+                    event.pendingEvidenceIndex >= 0 &&
+                    event.pendingEvidenceIndex < existingEvidence.length
+                    ? event.pendingEvidenceIndex
+                    : undefined;
+                const removeSelected = () => {
+                    if (selectedIndex === undefined)
+                        return undefined;
+                    const remaining = existingEvidence.filter((_, index) => index !== selectedIndex);
+                    return remaining.length === 0 ? undefined : remaining;
+                };
                 if (event.independentWork === true) {
-                    nextEvidence = undefined;
+                    nextEvidence = selectedIndex === undefined ? undefined : removeSelected();
                 }
                 else if (event.workerAssessmentComplete === true) {
                     if (event.pendingEvidenceRetry === true) {
-                        nextEvidence = existingEvidence.slice(1);
-                        if (nextEvidence.length === 0)
+                        nextEvidence =
+                            selectedIndex === undefined ? existingEvidence.slice(1) : removeSelected();
+                        if (nextEvidence?.length === 0)
                             nextEvidence = undefined;
                     }
                     else if (existingEvidence.length === 0) {
@@ -2577,17 +2679,17 @@ export function decide(input) {
                 }
                 else if (event.workerAssessmentUnavailable === true &&
                     event.pendingEvidenceRetry === true) {
-                    const first = existingEvidence[0];
-                    if (first !== undefined) {
-                        const failures = (first.failures ?? 0) + 1;
-                        nextEvidence = [
-                            {
-                                ...first,
+                    const targetIndex = selectedIndex ?? 0;
+                    const selected = existingEvidence[targetIndex];
+                    if (selected !== undefined) {
+                        const failures = (selected.failures ?? 0) + 1;
+                        nextEvidence = existingEvidence.map((entry, index) => index === targetIndex
+                            ? {
+                                ...entry,
                                 failures,
                                 retryAt: now + retryDelayMs(failures - 1, options.retryDelaysMs, options.random),
-                            },
-                            ...existingEvidence.slice(1),
-                        ];
+                            }
+                            : entry);
                     }
                 }
                 else {
@@ -2646,7 +2748,6 @@ export function decide(input) {
                 state: 'READY',
                 blocker: undefined,
                 outstandingDependency: dependency,
-                pendingWorkerEvidence: undefined,
                 technicalWaitUntil: undefined,
                 nextDueAt: now,
                 nextAction: `Continue the confirmed independent work: ${workAction}. Do not perform the protected dependent action (${dependency.category}: ${dependency.action}) until the owner resolves it.`,
@@ -3149,25 +3250,9 @@ export function validatePersistedRecord(value) {
                     ['file', 'check', 'workflow', 'assessment', 'checkpoint'].includes(String(evidence.kind)));
             }))
             return false;
-        const result = verification.result;
-        if (result !== undefined) {
-            if (typeof result !== 'object' || result === null)
-                return false;
-            if ((result.mechanicalGaps !== undefined &&
-                (!Array.isArray(result.mechanicalGaps) ||
-                    result.mechanicalGaps.some((entry) => typeof entry !== 'string'))) ||
-                (result.semanticNeeded !== undefined &&
-                    (!Array.isArray(result.semanticNeeded) ||
-                        result.semanticNeeded.some((entry) => typeof entry !== 'string'))))
-                return false;
-            if (result.verified === true &&
-                ((Array.isArray(result.missing) && result.missing.length > 0) ||
-                    (Array.isArray(result.mechanicalGaps) && result.mechanicalGaps.length > 0) ||
-                    (Array.isArray(result.semanticNeeded) && result.semanticNeeded.length > 0) ||
-                    result.unavailable === true ||
-                    result.malformed === true))
-                return false;
-        }
+        if (verification.result !== undefined &&
+            normalizeVerificationResult(verification.result) === undefined)
+            return false;
     }
     if (record.pendingGoalAction !== undefined) {
         const action = record.pendingGoalAction;

@@ -114,13 +114,13 @@ const registered = POLICY_CONFIGS.map((config) => ({
 const sectionBytes = Math.max(...registered.map((entry) => entry.bytes))
 const estimatedTokens = sectionBytes / 4
 
-const BUDGET_TOKENS = 1575
+const BUDGET_TOKENS = 1500
 const MINIMUM_BYTES = 3200
 // The documented ceiling is the registered section, footer included.
-const MAX_SECTION_BYTES = 6300
+const MAX_SECTION_BYTES = 6000
 
 describe('always-on contract budget', () => {
-  it('stays inside the 6,300-byte section budget for each actual policy rendering', () => {
+  it('stays inside the 6,000-byte section budget for each actual policy rendering', () => {
     for (const entry of registered) {
       expect(
         entry.bytes,
@@ -187,12 +187,12 @@ describe('always-on contract budget', () => {
     expect(controller).toContain('Runtime permission never blocks')
     expect(controller).toContain('evidence for every requirement')
     expect(controller).toContain('max_goal_rounds')
-    expect(controller).toContain('Goal Controller sets `waiting-user`')
+    expect(controller).toContain('`waiting-user` only for proven owner-only')
     expect(controller).toContain('why owner-only')
     expect(controller).toContain('goal_controller_propose_completion')
     expect(controller).toContain('legacy `.dsh/goal-continuity`')
-    expect(controller).toContain('Late answers: accept choice')
-    expect(controller).toContain('fix work under a different reversible default')
+    expect(controller).toContain('Late: accept')
+    expect(controller).toContain('use another reversible default')
     expect(legacy).not.toContain('Goal Controller')
     expect(legacy).not.toContain('goal_controller_propose_completion')
   })
@@ -203,7 +203,7 @@ describe('always-on contract budget', () => {
     expect(controller).toContain('silence is not consent')
     expect(controller).toContain('payment/top-up, login/MFA, physical access')
     expect(controller).toContain('owner-held data, or authority beyond a grant')
-    expect(controller).toContain('are not blockers')
+    expect(controller).toContain('Not blockers:')
     expect(controller).toContain('Propose action, why owner-only, alternatives checked')
     expect(controller).toContain('resolution re-evaluates without resume')
     expect(controller).toContain('`workspace` under either policy')
@@ -216,10 +216,10 @@ describe('always-on contract budget', () => {
     const legacy = registeredSection(true, 'reversible', false).replace(/\s+/gu, ' ')
     expect(legacy).toContain('silence is not consent')
     expect(legacy).toContain(
-      'Difficulty, uncertainty, checks, context loss, provider/internal limits',
+      'difficulty, uncertainty, checks, context loss, provider/internal limits',
     )
     expect(legacy).toContain('payment/top-up, login/MFA, physical access')
-    expect(legacy).toContain('name the action, why owner-only, alternatives checked')
+    expect(legacy).toContain('name action, why owner-only, alternatives checked')
     expect(legacy).not.toContain('Goal Controller')
     expect(legacy).not.toContain('goal_controller_propose_completion')
   })
@@ -250,6 +250,8 @@ describe('always-on contract budget', () => {
     const controller = registeredSection(false, undefined, true).replace(/\s+/gu, ' ')
     expect(controller).toContain('Completion and blockers are proposals')
     expect(controller).toContain('goal_controller_propose_completion')
+    expect(controller).toContain('update_goal blocked')
+    expect(controller).toContain('blocked_reason')
     const legacy = registeredSection(false, undefined, false).replace(/\s+/gu, ' ')
     expect(legacy).not.toContain('Completion and blockers are proposals')
     expect(legacy).not.toContain('goal_controller_propose_completion')
@@ -260,32 +262,27 @@ describe('always-on contract budget', () => {
 
   it('makes a multi-step task a goal and exempts single-turn requests', () => {
     const legacy = registeredSection(false, undefined, false).replace(/\s+/gu, ' ')
-    expect(legacy).toContain('Multi-step task: goal before first step')
-    expect(legacy).toContain('`continue` checkpoint adopts one')
+    expect(legacy).toContain('goal before first step')
     expect(legacy).toContain('`continue` checkpoint adopts one on eligible root turn')
     expect(legacy).toContain(
-      'substantial turn adopts only with configured tool-call minimum, two written path groups, open todo',
+      'substantial turn only with tool-call minimum, two written path groups, open todo',
     )
     expect(legacy).toContain('two written path groups')
     expect(legacy).toContain('worker start alone insufficient')
-    expect(legacy).toContain('Stopped/done/one-line/single-turn requests adopt nothing')
+    expect(legacy).toContain('Stopped/done/one-line/single-turn adopt nothing')
     expect(legacy).not.toContain('create the goal yourself')
     expect(legacy).not.toContain('Goal Controller')
     expect(legacy).not.toContain('goal_controller_propose_completion')
 
     const controller = registeredSection(false, undefined, true).replace(/\s+/gu, ' ')
+    expect(controller).toContain('Controller: create goal before first step; pause is a round.')
     expect(controller).toContain(
-      'Multi-step task: create the goal yourself before the first step; pause is a round.',
+      'No adoption from substantial turn/`continue` checkpoint; omitted stays absent.',
     )
-    expect(controller).toContain(
-      'No automatic goal adoption exists in controller mode: the Goal Controller adopts no goal from a substantial turn or `continue` checkpoint, so an omitted goal stays absent.',
-    )
-    expect(controller).toContain(
-      'Single-turn, one-line, or purely informational requests need no goal.',
-    )
+    expect(controller).toContain('Single-turn/one-line/informational: none.')
     expect(controller).not.toContain('`continue` checkpoint adopts one')
-    expect(controller).not.toContain('substantial turn adopts only')
-    expect(controller).toContain('Goal Controller sets `waiting-user`')
+    expect(controller).not.toContain('substantial turn only')
+    expect(controller).toContain('`waiting-user` only for proven owner-only')
     expect(controller).toContain('goal_controller_propose_completion')
   })
 

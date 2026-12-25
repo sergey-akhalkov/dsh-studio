@@ -5,7 +5,7 @@
  * subagents; owner-dependency resolution comes from owner-configured OS probes.
  * This module has no DSH package imports so it can load from a setup plugin.
  */
-import { spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   BLOCKER_CATEGORIES,
@@ -14,6 +14,7 @@ import {
   type CompletionEvidence,
   type ExecutionRecord,
   type GoalLike,
+  normalizeVerificationResult,
   type ValidatedBlocker,
   type VerificationResult,
 } from './core.js'
@@ -53,7 +54,9 @@ export interface GoalEvaluatorOptions {
     command: string,
     args: readonly string[],
     options: { cwd: string; env: Record<string, string>; timeoutMs: number },
-  ) => { status: number | null; error?: unknown }
+  ) =>
+    | Promise<{ status: number | null; error?: unknown }>
+    | { status: number | null; error?: unknown }
 }
 
 export interface GoalEvaluatorServices {
@@ -818,17 +821,43 @@ function defaultRunProbe(
     readonly env: Record<string, string>
     readonly timeoutMs: number
   },
-): { status: number | null; error?: unknown } {
-  const result = spawnSync(command, [...args], {
-    cwd: options.cwd,
-    env: options.env,
-    timeout: options.timeoutMs,
-    shell: false,
+): Promise<{ status: number | null; error?: unknown }> {
+  return new Promise((resolve) => {
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const finish = (result: { status: number | null; error?: unknown }): void => {
+      if (settled) return
+      settled = true
+      if (timer !== undefined) clearTimeout(timer)
+      resolve(result)
+    }
+    let child: ReturnType<typeof spawn>
+    try {
+      child = spawn(command, [...args], {
+        cwd: options.cwd,
+        env: options.env,
+        shell: false,
+        stdio: 'ignore',
+        windowsHide: true,
+      })
+    } catch (error) {
+      finish({ status: null, error })
+      return
+    }
+    child.once('error', (error) => finish({ status: null, error }))
+    child.once('close', (code, signal) =>
+      finish({
+        status: code,
+        ...(signal === null ? {} : { error: new Error(`probe terminated by ${signal}`) }),
+      }),
+    )
+    timer = setTimeout(() => {
+      try {
+        child.kill()
+      } catch {}
+      finish({ status: null, error: new Error('probe timed out') })
+    }, options.timeoutMs)
   })
-  return {
-    status: result.status,
-    ...(result.error === undefined ? {} : { error: result.error }),
-  }
 }
 
 export function createGoalEvaluatorServices(
@@ -859,12 +888,17 @@ export function createGoalEvaluatorServices(
         agent = undefined
       }
       const workspace = resolveWorkspace(options, agent)
-      const mechanical = await options.mechanicalVerify({
+      const rawMechanical = await options.mechanicalVerify({
         workspace,
         goal: input.goal,
         criteria: input.criteria,
         evidence: input.evidence,
       })
+      const mechanical = normalizeVerificationResult(rawMechanical) ?? {
+        verified: false,
+        malformed: true,
+        missing: ['malformed mechanical verification output'],
+      }
       if (mechanical.verified === true) return mechanical
 
       const rawMissing =
@@ -941,9 +975,40 @@ export function createGoalEvaluatorServices(
         }
       }
       if (assessment.verified) {
-        return mechanicalOnlyMissing.length === 0
-          ? { verified: true }
-          : { verified: false, missing: mechanicalOnlyMissing }
+        if (mechanicalOnlyMissing.length > 0) {
+          return { verified: false, missing: mechanicalOnlyMissing }
+        }
+        const recheckedRaw = await options.mechanicalVerify({
+          workspace,
+          goal: input.goal,
+          criteria: input.criteria,
+          evidence: input.evidence,
+        })
+        const rechecked = normalizeVerificationResult(recheckedRaw)
+        if (rechecked === undefined || rechecked.malformed === true) {
+          return {
+            verified: false,
+            malformed: true,
+            missing: ['mechanical verification became malformed after semantic assessment'],
+          }
+        }
+        if (rechecked.unavailable === true) {
+          return {
+            verified: false,
+            unavailable: true,
+            missing: ['mechanical verification became unavailable after semantic assessment'],
+          }
+        }
+        if (rechecked.verified === true) return { verified: true }
+        const semanticSet = new Set(semanticCandidates)
+        const recheckedGaps = new Set(rechecked.mechanicalGaps ?? [])
+        const changedMechanical = (rechecked.missing ?? []).filter(
+          (criterion) => !semanticSet.has(criterion) || recheckedGaps.has(criterion),
+        )
+        if (changedMechanical.length > 0) {
+          return { verified: false, missing: changedMechanical }
+        }
+        return { verified: true }
       }
       return { verified: false, missing: [...mechanicalMissing, ...assessment.missing] }
     },
@@ -1111,7 +1176,7 @@ export function createGoalEvaluatorServices(
         const timeoutMs = probe.timeoutMs ?? Math.min(options.timeoutMs, 30000)
         let result: { status: number | null; error?: unknown }
         try {
-          result = runProbe(probe.command, probe.args ?? [], {
+          result = await runProbe(probe.command, probe.args ?? [], {
             cwd: workspace,
             env: probeEnvironment(overrides),
             timeoutMs,

@@ -90,10 +90,10 @@ describe('effective defaultOnPending in the working contract', () => {
       'controller: authorized reversible defaults proceed',
     )
     expect(prompt.variables.get(GOAL_CREATION_VARIABLE)?.({})).toContain(
-      'create the goal yourself before the first step',
+      'create goal before first step',
     )
     const rendered = assemble(prompt, 'controller')
-    expect(rendered).toContain('Goal Controller sets `waiting-user`')
+    expect(rendered).toContain('`waiting-user` only for proven owner-only')
     expect(rendered).toContain('goal_controller_propose_completion')
   })
 
@@ -104,7 +104,7 @@ describe('effective defaultOnPending in the working contract', () => {
     expect(controllerPrompt).toContain('controller: authorized reversible defaults proceed')
     expect(controllerPrompt).toContain('no timeout or assumed answer')
     expect(controllerPrompt).toContain('controller: forbidden')
-    expect(controllerPrompt).toContain('Goal Controller sets `waiting-user`')
+    expect(controllerPrompt).toContain('`waiting-user` only for proven owner-only')
     expect(controllerPrompt).toContain('goal_controller_propose_completion')
     expect(controllerPrompt).not.toContain('disabled: timeout')
 
@@ -146,9 +146,9 @@ describe('effective defaultOnPending in the working contract', () => {
     const normalized = assemble(reversible.prompt, 'enabled (reversible)').replace(/\s+/gu, ' ')
     expect(normalized).toContain('Reversible defaults: `(Recommended)`')
     expect(normalized).toContain('silence is not consent')
-    expect(normalized).toContain('Difficulty, uncertainty, checks, context loss')
+    expect(normalized).toContain('difficulty, uncertainty, checks, context loss')
     expect(normalized).toContain('payment/top-up, login/MFA, physical access')
-    expect(normalized).toContain('name the action, why owner-only, alternatives checked')
+    expect(normalized).toContain('name action, why owner-only, alternatives checked')
     expect(normalized).toContain('An independent block review gates a proposed goal block')
     expect(normalized).toContain("denied block continues with the review's next action")
     expect(normalized).toContain('it is never a reason to ask permission')
@@ -159,9 +159,9 @@ describe('effective defaultOnPending in the working contract', () => {
     expect(normalized).toContain('Decisions never end a turn while independent work continues')
     expect(normalized).toContain('`continue` checkpoint adopts one')
     expect(normalized).toContain('`continue` checkpoint adopts one on eligible root turn')
-    expect(normalized).toContain('substantial turn adopts only with configured tool-call minimum')
+    expect(normalized).toContain('substantial turn only with tool-call minimum')
     expect(normalized).toContain('worker start alone insufficient')
-    expect(normalized).toContain('Stopped/done/one-line/single-turn requests adopt nothing')
+    expect(normalized).toContain('Stopped/done/one-line/single-turn adopt nothing')
     expect(normalized).toContain('sole viable operational option: state/take it')
     expect(normalized).toContain('plan lanes/owners/scopes before edit')
     expect(normalized).toContain(
@@ -187,31 +187,29 @@ describe('effective defaultOnPending in the working contract', () => {
     apply(controller.ctx)
     const controllerPrompt = assemble(controller.prompt, 'controller').replace(/\s+/gu, ' ')
     expect(controllerPrompt).toContain(
-      'Multi-step task: create the goal yourself before the first step; pause is a round.',
+      'Controller: create goal before first step; pause is a round.',
     )
     expect(controllerPrompt).toContain(
-      'No automatic goal adoption exists in controller mode: the Goal Controller adopts no goal from a substantial turn or `continue` checkpoint, so an omitted goal stays absent.',
+      'No adoption from substantial turn/`continue` checkpoint; omitted stays absent.',
     )
-    expect(controllerPrompt).toContain(
-      'Single-turn, one-line, or purely informational requests need no goal.',
-    )
+    expect(controllerPrompt).toContain('Single-turn/one-line/informational: none.')
     expect(controllerPrompt).not.toContain('`continue` checkpoint adopts one')
-    expect(controllerPrompt).not.toContain('substantial turn adopts only')
-    expect(controllerPrompt).not.toContain(
-      'Stopped/done/one-line/single-turn requests adopt nothing',
-    )
+    expect(controllerPrompt).not.toContain('substantial turn only')
+    expect(controllerPrompt).not.toContain('Stopped/done/one-line/single-turn adopt nothing')
     expect(controllerPrompt).toContain('goal_controller_propose_completion')
+    expect(controllerPrompt).toContain('update_goal blocked')
+    expect(controllerPrompt).toContain('blocked_reason')
 
     const legacy = fakeContext(false, undefined, false)
     apply(legacy.ctx)
     const legacyPrompt = assemble(legacy.prompt, 'disabled').replace(/\s+/gu, ' ')
-    expect(legacyPrompt).toContain('Multi-step task: goal before first step')
+    expect(legacyPrompt).toContain('goal before first step')
     expect(legacyPrompt).toContain('`continue` checkpoint adopts one on eligible root turn')
     expect(legacyPrompt).toContain(
-      'substantial turn adopts only with configured tool-call minimum, two written path groups, open todo',
+      'substantial turn only with tool-call minimum, two written path groups, open todo',
     )
     expect(legacyPrompt).toContain('worker start alone insufficient')
-    expect(legacyPrompt).toContain('Stopped/done/one-line/single-turn requests adopt nothing')
+    expect(legacyPrompt).toContain('Stopped/done/one-line/single-turn adopt nothing')
     expect(legacyPrompt).not.toContain('create the goal yourself')
     expect(legacyPrompt).not.toContain('Goal Controller')
     expect(legacyPrompt).not.toContain('goal_controller_propose_completion')
@@ -268,7 +266,7 @@ describe('effective defaultOnPending in the working contract', () => {
     // direct observing that handle, not reporting failure or relaunching the check.
     expect(assembled).toContain('observe timed-out handle, never relaunch')
     expect(assembled).toContain('background result leaves gate unmet')
-    expect(assembled).toContain('one foreground retry with enough timeout')
+    expect(assembled).toContain('one foreground retry with timeout')
     expect(assembled).toContain('else report unmet gate')
   })
 
@@ -355,8 +353,8 @@ describe('effective defaultOnPending in the working contract', () => {
       )
       apply(ctx)
       const assembled = assemble(prompt, mode.name)
-      expect(Buffer.byteLength(assembled, 'utf8'), mode.name).toBeLessThanOrEqual(6300)
-      expect(Buffer.byteLength(assembled, 'utf8') / 4, mode.name).toBeLessThanOrEqual(1575)
+      expect(Buffer.byteLength(assembled, 'utf8'), mode.name).toBeLessThanOrEqual(6000)
+      expect(Buffer.byteLength(assembled, 'utf8') / 4, mode.name).toBeLessThanOrEqual(1500)
       expect(assembled).toContain('Session Execution Review per 30 active minutes')
     }
   })

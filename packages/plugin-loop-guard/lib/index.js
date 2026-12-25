@@ -443,6 +443,37 @@ export function apply(ctx, config) {
         if (resolved.maxResetsPerSession > 0)
             state.resets = 0;
     }
+    function isGoalAttributedTurn(agent, turn) {
+        try {
+            const snapshot = agent.session.snapshotEvents;
+            if (typeof snapshot !== 'function')
+                return false;
+            const attributed = new Map();
+            let current;
+            for (const event of snapshot.call(agent.session)) {
+                if (event.type === 'turn/start') {
+                    const value = event.data?.turn;
+                    current = typeof value === 'number' ? value : undefined;
+                    if (current !== undefined)
+                        attributed.set(current, false);
+                }
+                else if (event.type === 'user/message') {
+                    const ownerTurn = current ??
+                        (typeof event.data?.turn === 'number' ? event.data.turn : undefined);
+                    if (ownerTurn !== undefined && event.data?.source?.kind === 'goal')
+                        attributed.set(ownerTurn, true);
+                }
+                else if (event.type === 'turn/end') {
+                    if (current !== undefined && event.data?.turn === current)
+                        current = undefined;
+                }
+            }
+            return attributed.get(turn) === true;
+        }
+        catch {
+            return false;
+        }
+    }
     /** The one deferred action after the step-end publication unwinds. */
     function finishReset(agent, state, pending, reason) {
         const signal = pending.signal;
@@ -461,10 +492,8 @@ export function apply(ctx, config) {
             const controller = ctx.get('goalController');
             const status = controller?.status?.(agent.id);
             if (status !== undefined &&
-                status.state !== undefined &&
-                status.state !== 'absent' &&
-                status.state !== 'COMPLETED' &&
-                status.state !== 'PAUSED' &&
+                status.state === 'RUNNING' &&
+                isGoalAttributedTurn(agent, pending.turn) &&
                 typeof controller?.notify === 'function') {
                 void controller.notify(agent.id, {
                     kind: 'guard-reset',

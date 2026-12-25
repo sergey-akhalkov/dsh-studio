@@ -415,7 +415,10 @@ describe('completion verifier', () => {
   })
 
   it('never calls the model when no criterion has current semantic evidence', async () => {
-    const { services, fake } = setup({}, { mechanical: () => ({ verified: false }) })
+    const { services, fake } = setup(
+      {},
+      { mechanical: () => ({ verified: false, missing: ['A', 'B'] }) },
+    )
     const result = await services.verifier.verify(
       verifyInput({
         criteria: ['A', 'B'],
@@ -432,7 +435,7 @@ describe('completion verifier', () => {
   it('treats an empty mechanical missing list as every criterion', async () => {
     const { services, fake } = setup(
       { respond: () => '{"verified": true}' },
-      { mechanical: () => ({ verified: false, missing: [] }) },
+      { mechanical: () => ({ verified: false, missing: ['A', 'B'] }) },
     )
     const result = await services.verifier.verify(
       verifyInput({

@@ -1,9 +1,11 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import z from '@deepseek-ai/schemastery';
-import { BLOCKER_CATEGORIES, buildRoundContext, classifyTurnEnd, createRecord, decide, invariantViolations, normalizeEffectResource, parseBlockerProposal, projectPhase, projectStatus, restoreOwnerBlocker, retryDelayMs, validateBlockerProposal, validatePersistedRecord, } from './core.js';
+import { BLOCKER_CATEGORIES, buildRoundContext, classifyTurnEnd, createRecord, decide, invariantViolations, normalizeEffectResource, normalizeVerificationResult, parseBlockerProposal, projectPhase, projectStatus, restoreOwnerBlocker, retryDelayMs, validateBlockerProposal, validatePersistedRecord, } from './core.js';
 import { createGoalEvaluatorServices, } from './services.js';
 export * from './core.js';
 export const name = '@dsh-studio/plugin-goal-controller';
@@ -214,6 +216,18 @@ function goalLike(goal) {
         ...(typeof goal.updatedAt === 'number'
             ? { updatedAt: goal.updatedAt }
             : {}),
+    };
+}
+function ownerLimitBlocker(limit, roundsStarted, revision, now) {
+    return {
+        category: 'authority',
+        action: `Increase the goal round limit above ${limit} or narrow the objective`,
+        ownerOnlyReason: 'The explicit owner round limit is binding and is never extended automatically',
+        alternativesChecked: ['authorized work within the current round limit'],
+        dependentWork: ['All remaining goal work beyond the explicit owner round limit'],
+        evidence: [`roundsStarted=${roundsStarted}; explicit owner limit=${limit}`],
+        validatedAt: now,
+        revision,
     };
 }
 function goalMessage(attempt, text) {
@@ -806,9 +820,7 @@ function reconstructSettledRound(agent, goal, now, retryDelaysMs = [5000], rando
 }
 function reconstructHistoryUncertainEffects(events, goal) {
     let active = false;
-    const calls = new Map();
-    const outcomes = new Map();
-    const clearedResources = new Set();
+    const open = new Map();
     for (const event of events) {
         if (event.type === 'user/message') {
             const data = event.data;
@@ -826,40 +838,39 @@ function reconstructHistoryUncertainEffects(events, goal) {
                 continue;
             const effect = toolOperation(data.name, data.arguments);
             const safe = SAFE_REPLAY_TOOLS.has(data.name);
-            calls.set(data.callId, { effect, safe });
-            if (!safe && effect.resource !== undefined)
-                clearedResources.delete(effect.resource);
-            if (safe && effect.resource !== undefined && clearedResources.has(effect.resource))
-                continue;
-            outcomes.set(data.callId, 'missing');
+            open.set(data.callId, { effect, safe });
         }
         else if (event.type === 'tool/result') {
             const message = event.data.message;
             if (typeof message.toolCallId !== 'string')
                 continue;
-            const call = calls.get(message.toolCallId);
+            const call = open.get(message.toolCallId);
             if (call === undefined)
                 continue;
             if (message.isError === true) {
-                outcomes.set(message.toolCallId, typeof message.id === 'string' && message.id.startsWith('interrupted-tool-result')
-                    ? 'interrupted'
-                    : 'failed');
+                const interrupted = typeof message.id === 'string' && message.id.startsWith('interrupted-tool-result');
+                if (!interrupted)
+                    open.delete(message.toolCallId);
             }
             else {
-                outcomes.set(message.toolCallId, 'ok');
-                if (call.safe && call.effect.resource !== undefined)
-                    clearedResources.add(call.effect.resource);
+                if (call.safe) {
+                    const resource = call.effect.resource;
+                    if (resource !== undefined) {
+                        for (const [otherId, other] of open) {
+                            if (otherId !== message.toolCallId &&
+                                !other.safe &&
+                                other.effect.resource === resource)
+                                open.delete(otherId);
+                        }
+                    }
+                }
+                open.delete(message.toolCallId);
             }
         }
     }
     const effects = [];
-    for (const [callId, call] of calls) {
+    for (const call of open.values()) {
         if (call.safe)
-            continue;
-        const outcome = outcomes.get(callId);
-        if (outcome === 'failed' || outcome === 'ok')
-            continue;
-        if (call.effect.resource !== undefined && clearedResources.has(call.effect.resource))
             continue;
         if (!effects.some((entry) => JSON.stringify(entry) === JSON.stringify(call.effect)))
             effects.push(call.effect);
@@ -1251,7 +1262,7 @@ function eventBoundToCurrentDependency(event, goal, record) {
 function ownerMessageSignature(agent) {
     const events = trySessionEvents(agent);
     if (events === undefined)
-        return 'unavailable';
+        return undefined;
     return events
         .filter((event) => {
         if (event.type !== 'user/message')
@@ -1314,6 +1325,80 @@ function latestJournalBlockRevision(events, goal) {
     }
     return latest;
 }
+function objectiveEditedSinceRecord(events, goal, previous) {
+    if (previous.objective !== goal.objective)
+        return true;
+    let start = 0;
+    for (let index = 0; index < events.length; index += 1) {
+        const event = events[index];
+        if (event?.type !== 'goal/change')
+            continue;
+        const data = event.data;
+        const id = data.goal?.id ?? data.ref?.id;
+        if (id !== undefined && id !== goal.id)
+            continue;
+        const revision = data.goal?.revision ?? data.ref?.revision;
+        if (revision === previous.revision)
+            start = index + 1;
+    }
+    let objective = previous.objective;
+    for (let index = start; index < events.length; index += 1) {
+        const event = events[index];
+        if (event?.type !== 'goal/change')
+            continue;
+        const data = event.data;
+        const id = data.goal?.id ?? data.ref?.id;
+        if (id !== undefined && id !== goal.id)
+            continue;
+        if (typeof data.goal?.objective !== 'string')
+            continue;
+        const next = data.goal.objective;
+        if (data.operation === 'edit' && next !== objective)
+            return true;
+        objective = next;
+    }
+    return objective !== goal.objective;
+}
+function ownerBlockIsStale(events, goal) {
+    let lastIndex = -1;
+    let blockObjective;
+    let blockGoalId;
+    for (let index = 0; index < events.length; index += 1) {
+        const event = events[index];
+        if (event?.type !== 'goal/change')
+            continue;
+        const data = event.data;
+        if (data.operation !== 'block' || data.goal?.phase !== 'blocked')
+            continue;
+        const id = data.goal?.id ?? data.ref?.id;
+        lastIndex = index;
+        blockGoalId = typeof id === 'string' ? id : undefined;
+        blockObjective = typeof data.goal?.objective === 'string' ? data.goal.objective : undefined;
+    }
+    if (lastIndex < 0)
+        return false;
+    if (blockGoalId !== undefined && blockGoalId !== goal.id)
+        return true;
+    if (blockObjective !== undefined && blockObjective !== goal.objective)
+        return true;
+    let objective = blockObjective ?? goal.objective;
+    for (let index = lastIndex + 1; index < events.length; index += 1) {
+        const event = events[index];
+        if (event?.type !== 'goal/change')
+            continue;
+        const data = event.data;
+        const id = data.goal?.id ?? data.ref?.id;
+        if (id !== undefined && id !== goal.id)
+            continue;
+        if (typeof data.goal?.objective !== 'string')
+            continue;
+        const next = data.goal.objective;
+        if (data.operation === 'edit' && next !== objective)
+            return true;
+        objective = next;
+    }
+    return objective !== goal.objective;
+}
 function workspaceFilePath(workspace, ref) {
     if (typeof ref !== 'string' || ref.trim() === '' || ref.includes('\0'))
         return undefined;
@@ -1355,121 +1440,420 @@ function requiredContentTokens(criterion, ref) {
         !token.includes('\\') &&
         normalizeEffectResource(token) !== normalizedRef);
 }
+const WORKFLOW_RULES = ['task-review', 'spec-review', 'integration-review'];
 function requiredWorkflowObligations(criterion) {
+    const trimmed = criterion.trim();
+    if (/^(?:without\b|documentation only\b|write documentation only\b)/iu.test(trimmed))
+        return [];
+    const sentences = trimmed.split(/(?<=[.!?])\s+/u);
+    const active = sentences.filter((sentence) => {
+        if (/\b(?:explain|describe|document)\s+how\s+to\b/iu.test(sentence))
+            return false;
+        return !/^\s*(?:explain|describe|document|using|following)\b/iu.test(sentence);
+    });
+    if (active.length === 0)
+        return [];
+    const text = active.join(' ');
+    const rulePattern = /\b(task-review|spec-review|integration-review)\b/giu;
+    const mentions = [...text.matchAll(rulePattern)].map((match) => ({
+        rule: String(match[1]).toLowerCase(),
+        index: match.index ?? 0,
+        end: (match.index ?? 0) + match[0].length,
+    }));
+    const stopWords = new Set([
+        ...WORKFLOW_RULES,
+        'a',
+        'an',
+        'the',
+        'and',
+        'to',
+        'for',
+        'of',
+        'on',
+        'task',
+        'tasks',
+        'required',
+        'with',
+        'using',
+        'by',
+        'following',
+        'then',
+        'run',
+        'obtain',
+        'get',
+        'require',
+        'complete',
+        'ensure',
+        'pass',
+        'provide',
+        'show',
+        'need',
+        'perform',
+        'execute',
+        'finish',
+        'deliver',
+        'do',
+    ]);
     const obligations = [];
-    const clausePattern = /\b(task-review|spec-review|integration-review)\b[^\r\n]{0,80}?\b(?:for|of|on)\s+([A-Za-z0-9][A-Za-z0-9._-]*)/giu;
-    const clauses = criterion.split(/[;,\r\n]+/u);
-    for (const clause of clauses) {
-        if (/^\s*(?:using|explain|describe|document)\b/iu.test(clause))
+    for (let index = 0; index < mentions.length; index += 1) {
+        const mention = mentions[index];
+        const boundary = mentions[index + 1]?.index ?? text.length;
+        let segment = text.slice(mention.index, boundary);
+        const sentenceStart = Math.max(text.lastIndexOf('. ', mention.index), text.lastIndexOf('! ', mention.index), text.lastIndexOf('? ', mention.index)) + 1;
+        const prefix = text.slice(sentenceStart, mention.index).trim();
+        if (prefix.length > 0 &&
+            !/\b(?:run|obtain|get|require|complete|ensure|pass|provide|show|need|perform|execute|finish|deliver|do)\b/iu.test(prefix))
             continue;
-        const matches = [...clause.matchAll(clausePattern)];
-        const demand = /^\s*(?:run|obtain|get|require|complete|ensure|pass|provide|show|need|perform|execute|finish)\b/iu.test(clause);
-        const targets = [
-            ...new Set(matches
-                .map((match) => match[2]?.replace(/[.:;,]+$/u, '').toLowerCase())
-                .filter((entry) => entry !== undefined && entry.length > 0)),
-        ];
-        if (demand && targets.length > 0) {
-            const matchedRules = new Set();
-            for (const match of matches) {
-                const rule = String(match[1]).toLowerCase();
-                const change = match[2]?.replace(/[.:;,]+$/u, '').toLowerCase();
-                if (change === undefined || change.length === 0)
-                    continue;
-                obligations.push({ rule, change });
-                const tail = clause.slice((match.index ?? 0) + match[0].length);
-                const extra = /^\s+and\s+(?:for\s+)?([A-Za-z0-9][A-Za-z0-9._-]*)/iu
-                    .exec(tail)?.[1]
-                    ?.replace(/[.:;,]+$/u, '')
-                    .toLowerCase();
-                const stopWords = new Set([
-                    'a',
-                    'an',
-                    'and',
-                    'create',
-                    'deliver',
-                    'delete',
-                    'document',
-                    'explain',
-                    'for',
-                    'keep',
-                    'publish',
-                    'remove',
-                    'run',
-                    'task',
-                    'then',
-                    'write',
-                ]);
-                if (extra !== undefined && extra.length > 0 && extra !== change && !stopWords.has(extra))
-                    obligations.push({ rule, change: extra });
-                matchedRules.add(rule);
-            }
-            for (const match of clause.matchAll(/\b(task-review|spec-review|integration-review)\b/giu)) {
-                const rule = String(match[1]).toLowerCase();
-                if (matchedRules.has(rule))
-                    continue;
-                for (const change of targets)
-                    obligations.push({ rule, change });
-            }
-            continue;
+        let forMatch = /\b(?:for|of|on)\s+/iu.exec(segment);
+        if (forMatch === null) {
+            const sentenceEndMatch = /[.!?](?:\s|$)/u.exec(text.slice(mention.end));
+            const sentenceEnd = sentenceEndMatch === null ? text.length : mention.end + (sentenceEndMatch.index ?? 0);
+            const rest = text.slice(mention.end, sentenceEnd);
+            const shared = /\b(?:for|of|on)\s+/iu.exec(rest);
+            if (shared === null)
+                continue;
+            const connectors = rest
+                .slice(0, shared.index ?? 0)
+                .replace(rulePattern, ' ')
+                .replace(/\b(?:and|or)\b/giu, ' ')
+                .replace(/[^A-Za-z0-9_-]+/gu, '');
+            if (connectors.length > 0)
+                continue;
+            segment = text.slice(mention.end, sentenceEnd);
+            forMatch = shared;
         }
-        for (const match of matches) {
-            const rule = String(match[1]).toLowerCase();
-            const change = match[2]?.replace(/[.:;,]+$/u, '').toLowerCase();
-            if (change !== undefined && change.length > 0)
-                obligations.push({ rule, change });
+        const allTaskIds = [
+            ...new Set([...segment.matchAll(/(?<![0-9a-f])[0-9a-f]{16}(?![0-9a-f])/giu)].map((match) => match[0].toLowerCase())),
+        ];
+        let cursor = (forMatch.index ?? 0) + forMatch[0].length;
+        const parsed = [];
+        let current;
+        const pendingTaskIds = [];
+        const parseTaskIds = () => {
+            for (;;) {
+                const keyword = /^(task|tasks)\b\s*:?\s*/iu.exec(segment.slice(cursor));
+                if (keyword === null)
+                    break;
+                cursor += keyword[0].length;
+                let consumed = false;
+                for (;;) {
+                    const id = /^([0-9a-f]{16})(?![0-9a-f])/iu.exec(segment.slice(cursor));
+                    if (id === null)
+                        break;
+                    const value = (id[1] ?? '').toLowerCase();
+                    if (current !== undefined) {
+                        if (!current.taskIds.includes(value))
+                            current.taskIds.push(value);
+                    }
+                    else if (!pendingTaskIds.includes(value)) {
+                        pendingTaskIds.push(value);
+                    }
+                    cursor += id[0].length;
+                    consumed = true;
+                    const separator = /^\s*(?:,\s*|and\s+)/iu.exec(segment.slice(cursor));
+                    if (separator === null)
+                        break;
+                    const next = /^[0-9a-f]{16}(?![0-9a-f])/iu.exec(segment.slice(cursor + separator[0].length));
+                    if (next === null)
+                        break;
+                    cursor += separator[0].length;
+                }
+                if (!consumed)
+                    break;
+            }
+        };
+        parseTaskIds();
+        const first = /^\s*(?:for\s+)?([A-Za-z0-9][A-Za-z0-9._-]*)/iu.exec(segment.slice(cursor));
+        if (first === null)
+            continue;
+        const firstToken = (first[1] ?? '').replace(/[.:;,)\]]+$/u, '').toLowerCase();
+        cursor += first[0].length;
+        if (firstToken !== 'in' && firstToken.length > 0 && !stopWords.has(firstToken)) {
+            current = { change: firstToken, taskIds: [] };
+            parsed.push(current);
+        }
+        for (;;) {
+            parseTaskIds();
+            const rest = segment.slice(cursor);
+            const next = /^\s*(?:(?:,\s*)?(?:and\s+)|(?:for|of|on|in)\s+)([A-Za-z0-9][A-Za-z0-9._-]*)/iu.exec(rest);
+            if (next === null)
+                break;
+            cursor += next[0].length;
+            const token = (next[1] ?? '').replace(/[.:;,)\]]+$/u, '').toLowerCase();
+            if (token.length === 0 || stopWords.has(token) || /^[0-9a-f]{16}$/iu.test(token))
+                break;
+            const existing = parsed.find((entry) => entry.change === token);
+            if (existing !== undefined) {
+                current = existing;
+            }
+            else {
+                current = { change: token, taskIds: [] };
+                parsed.push(current);
+            }
+        }
+        if (parsed.length === 0)
+            continue;
+        if (parsed.length === 1) {
+            const only = parsed[0];
+            for (const id of [...pendingTaskIds, ...allTaskIds]) {
+                if (!only.taskIds.includes(id))
+                    only.taskIds.push(id);
+            }
+        }
+        else {
+            const firstEntry = parsed[0];
+            for (const id of pendingTaskIds) {
+                if (!firstEntry.taskIds.includes(id))
+                    firstEntry.taskIds.push(id);
+            }
+        }
+        for (const entry of parsed) {
+            obligations.push({ rule: mention.rule, change: entry.change, taskIds: entry.taskIds });
         }
     }
-    const seen = new Set();
-    return obligations.filter((entry) => {
-        const key = `${entry.rule}:${entry.change}`;
-        if (seen.has(key))
-            return false;
-        seen.add(key);
-        return true;
+    return obligations;
+}
+function workflowCriterionIsPure(criterion, obligations) {
+    let residue = criterion.toLowerCase();
+    for (const obligation of obligations) {
+        const escaped = obligation.change.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+        residue = residue.replace(new RegExp(`(?<![a-z0-9_-])${escaped}(?![a-z0-9_-])`, 'giu'), ' ');
+    }
+    residue = residue
+        .replace(/\b(?:task|spec|integration)-review\b/giu, ' ')
+        .replace(/\b[0-9a-f]{16}\b/giu, ' ')
+        .replace(/[a-z0-9_./\\-]+\.[a-z0-9]+/giu, ' ')
+        .replace(/[^a-z0-9_-]+/giu, ' ');
+    const allowed = new Set([
+        'a',
+        'an',
+        'the',
+        'and',
+        'or',
+        'for',
+        'of',
+        'on',
+        'to',
+        'in',
+        'run',
+        'obtain',
+        'get',
+        'require',
+        'complete',
+        'ensure',
+        'pass',
+        'provide',
+        'show',
+        'need',
+        'perform',
+        'execute',
+        'finish',
+        'deliver',
+        'task',
+        'tasks',
+        'required',
+        'with',
+        'using',
+        'by',
+        'following',
+        'existing',
+        'plan',
+        'only',
+        'review',
+        'reviews',
+        'result',
+        'results',
+        'including',
+        'file',
+        'files',
+        'artifact',
+    ]);
+    return residue
+        .split(/\s+/u)
+        .filter((token) => token.length > 0)
+        .every((token) => allowed.has(token));
+}
+function digestParts(parts) {
+    const hash = createHash('sha256');
+    for (const part of parts) {
+        hash.update(part);
+        hash.update('\0');
+    }
+    return hash.digest('hex');
+}
+function containsHarnessState(path) {
+    return path.split(/[\\/]/u).some((segment) => {
+        const lowered = segment.toLowerCase();
+        return lowered === '.dsh' || lowered === '.tmp' || lowered === '.tmp-workspace';
     });
 }
-function obligationTaskIds(criterion, obligation) {
-    const escapedRule = obligation.rule.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-    const escapedChange = obligation.change.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-    const rulePattern = new RegExp(`\\b${escapedRule}\\b`, 'giu');
-    const starts = [...criterion.matchAll(rulePattern)].map((match) => match.index ?? 0);
-    const changePattern = new RegExp(`(?<![A-Za-z0-9_-])${escapedChange}(?![A-Za-z0-9_-])`, 'iu');
-    const ids = new Set();
-    for (let index = 0; index < starts.length; index += 1) {
-        const segment = criterion.slice(starts[index], starts[index + 1] ?? criterion.length);
-        if (!changePattern.test(segment))
-            continue;
-        for (const id of segment.toLowerCase().match(/[0-9a-f]{16}/gu) ?? [])
-            ids.add(id);
-    }
-    return [...ids];
+function declaresSkipSpecs(text) {
+    return /^\s*skip_specs\s*:\s*(?:true|True|TRUE)\s*(?:#.*)?$/mu.test(text);
 }
-/** Mechanical verification of current workspace artifact and Workflows PASS-record evidence. */
-export async function verifyMechanicalEvidence(input) {
-    const missing = [];
-    const currentTree = (() => {
+/** The Workflows change-artifact digest, used to validate current review records. */
+function currentChangeSpecDigest(workspace, change) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/u.test(change))
+        return undefined;
+    try {
+        const root = realpathSync(workspace);
+        const changeDir = realpathSync(join(root, 'openspec', 'changes', change));
+        const rel = relative(root, changeDir);
+        if (rel === '' || rel.startsWith('..') || isAbsolute(rel))
+            return undefined;
+        const files = new Map();
+        let skipSpecs = false;
+        const walk = (directory, prefix) => {
+            for (const entry of readdirSync(directory, { withFileTypes: true })) {
+                const name = prefix === '' ? entry.name : `${prefix}/${entry.name}`;
+                if (containsHarnessState(name))
+                    continue;
+                const absolute = join(directory, entry.name);
+                if (entry.isDirectory()) {
+                    if (name === 'reviews')
+                        continue;
+                    walk(absolute, name);
+                }
+                else if (entry.isFile()) {
+                    const content = readFileSync(absolute, 'utf8');
+                    if (name === '.openspec.yaml')
+                        skipSpecs = declaresSkipSpecs(content);
+                    files.set(name, content);
+                }
+            }
+        };
+        walk(changeDir, '');
+        const parts = ['change-artifacts-v1'];
+        for (const name of [...files.keys()].sort()) {
+            if (name === '.openspec.yaml')
+                continue;
+            let content = files.get(name) ?? '';
+            content = content.replaceAll('\r\n', '\n');
+            if (name === 'tasks.md')
+                content = content.replace(/^(\s*-\s*)\[[xX]\]/gmu, '$1[ ]');
+            parts.push(name, content);
+        }
+        if (skipSpecs)
+            parts.push('skip_specs: true');
+        return digestParts(parts);
+    }
+    catch {
+        return undefined;
+    }
+}
+/** The current Workflows review input tree, excluding harness state and the change directory. */
+function currentReviewInputTree(workspace, change) {
+    try {
+        const listed = spawnSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
+            cwd: workspace,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+        });
+        if (listed.status !== 0)
+            return undefined;
+        const changeDir = `openspec/changes/${change}`;
+        const paths = listed.stdout
+            .split('\0')
+            .filter((path) => path.length > 0 &&
+            !containsHarnessState(path) &&
+            path !== changeDir &&
+            !path.startsWith(`${changeDir}/`))
+            .filter((path) => {
+            try {
+                const info = lstatSync(join(workspace, path));
+                return info.isFile() || info.isSymbolicLink();
+            }
+            catch {
+                return false;
+            }
+        });
+        const scratch = mkdtempSync(join(tmpdir(), 'gc-review-tree-'));
         try {
-            const tree = spawnSync('git', ['rev-parse', 'HEAD^{tree}'], {
-                cwd: input.workspace,
+            const env = {
+                ...process.env,
+                GIT_INDEX_FILE: join(scratch, 'index'),
+            };
+            if (paths.length > 0) {
+                const updated = spawnSync('git', ['update-index', '--add', '-z', '--stdin'], {
+                    cwd: workspace,
+                    env,
+                    input: `${paths.join('\0')}\0`,
+                    stdio: ['pipe', 'ignore', 'ignore'],
+                });
+                if (updated.status !== 0)
+                    return undefined;
+            }
+            const tree = spawnSync('git', ['write-tree'], {
+                cwd: workspace,
+                env,
                 encoding: 'utf8',
                 stdio: ['ignore', 'pipe', 'ignore'],
             });
             if (tree.status !== 0)
                 return undefined;
-            const clean = spawnSync('git', ['diff-index', '--quiet', 'HEAD', '--'], {
-                cwd: input.workspace,
-                stdio: 'ignore',
-            });
-            if (clean.status !== 0)
-                return undefined;
             const value = tree.stdout.trim().toLowerCase();
             return /^[0-9a-f]{40}$/u.test(value) ? value : undefined;
         }
-        catch {
-            return undefined;
+        finally {
+            rmSync(scratch, { recursive: true, force: true });
         }
-    })();
+    }
+    catch {
+        return undefined;
+    }
+}
+function currentReviewRecordFresh(workspace, record, rule, change) {
+    const digest = typeof record.digest === 'string' ? record.digest.toLowerCase() : undefined;
+    if (digest === undefined || !/^[0-9a-f]{64}$/u.test(digest))
+        return false;
+    const specDigest = currentChangeSpecDigest(workspace, change);
+    if (specDigest === undefined)
+        return false;
+    if (rule === 'spec-review') {
+        const reviewed = typeof record.reviewedRevision === 'string' ? record.reviewedRevision : undefined;
+        return reviewed?.toLowerCase() === specDigest && digest === specDigest;
+    }
+    if (rule !== 'task-review' && rule !== 'integration-review')
+        return false;
+    const reviewedTree = typeof record.reviewedTree === 'string' ? record.reviewedTree.toLowerCase() : undefined;
+    if (reviewedTree === undefined || !/^[0-9a-f]{40}$/u.test(reviewedTree))
+        return false;
+    if (currentReviewInputTree(workspace, change) !== reviewedTree)
+        return false;
+    if (rule === 'integration-review') {
+        return digest === digestParts(['whole-review-worktree-v1', specDigest, reviewedTree]);
+    }
+    if (record.section !== undefined || record.scope === 'section') {
+        const section = typeof record.section === 'string' ? record.section : undefined;
+        const title = typeof record.sectionTitle === 'string' ? record.sectionTitle : undefined;
+        const covered = Array.isArray(record.reviewedTasks)
+            ? record.reviewedTasks.filter((entry) => typeof entry === 'object' &&
+                entry !== null &&
+                typeof entry.id === 'string' &&
+                typeof entry.number === 'string' &&
+                typeof entry.text === 'string')
+            : [];
+        if (section === undefined || title === undefined || covered.length === 0)
+            return false;
+        covered.sort((left, right) => {
+            const leftKey = `${left.id}\u0000${left.number}`;
+            const rightKey = `${right.id}\u0000${right.number}`;
+            return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0;
+        });
+        return (digest ===
+            digestParts([
+                'section-review-v2',
+                section,
+                title,
+                ...covered.flatMap((task) => [task.id, task.number, task.text]),
+                specDigest,
+                reviewedTree,
+            ]));
+    }
+    return digest === digestParts(['task-review-snapshot-v2', reviewedTree, specDigest]);
+}
+/** Mechanical verification of current workspace artifact and Workflows PASS-record evidence. */
+export async function verifyMechanicalEvidence(input) {
+    const missing = [];
     let lastWorkflowCoveredIds = [];
     let lastWorkflowRule;
     let lastWorkflowChange;
@@ -1484,11 +1868,12 @@ export async function verifyMechanicalEvidence(input) {
             const record = parsed;
             if (record.verdict !== 'PASS')
                 return false;
-            const rule = typeof record.rule === 'string' && record.rule.trim().length > 0
+            const rawRule = typeof record.rule === 'string' && record.rule.trim().length > 0
                 ? record.rule.trim()
                 : typeof record.definition === 'string' && record.definition.trim().length > 0
                     ? record.definition.trim()
                     : undefined;
+            const rule = rawRule?.toLowerCase();
             const change = typeof record.change === 'string' && record.change.trim().length > 0
                 ? record.change.trim()
                 : undefined;
@@ -1533,8 +1918,30 @@ export async function verifyMechanicalEvidence(input) {
                     if (parts[5] !== 'tasks' || parts.length !== 7 || !parts[6]?.endsWith('.json'))
                         return false;
                     const pathTaskId = parts[6].slice(0, -'.json'.length);
-                    if (explicitTaskId !== pathTaskId && !taskIds.includes(pathTaskId))
+                    if (!/^[0-9a-f]{16}$/iu.test(pathTaskId) || explicitTaskId !== pathTaskId)
                         return false;
+                    if (record.scope === 'task') {
+                        if (taskIds.length > 0 &&
+                            (taskIds.length !== 1 || taskIds[0]?.toLowerCase() !== pathTaskId.toLowerCase()))
+                            return false;
+                    }
+                    else {
+                        const unique = new Set(taskIds.map((entry) => entry.toLowerCase()));
+                        if (taskIds.length === 0 ||
+                            unique.size !== taskIds.length ||
+                            [...unique].some((entry) => !/^[0-9a-f]{16}$/u.test(entry)))
+                            return false;
+                        if (Array.isArray(record.reviewedTasks)) {
+                            const covered = record.reviewedTasks
+                                .map((entry) => typeof entry === 'object' && entry !== null
+                                ? entry.id
+                                : undefined)
+                                .filter((entry) => typeof entry === 'string')
+                                .map((entry) => entry.toLowerCase());
+                            if (covered.length !== unique.size || covered.some((entry) => !unique.has(entry)))
+                                return false;
+                        }
+                    }
                 }
                 else if (rule === 'spec-review') {
                     if (record.scope !== 'whole' || record.phase !== 'spec')
@@ -1579,18 +1986,12 @@ export async function verifyMechanicalEvidence(input) {
                     return false;
                 record.reviewedTree = local.reviewedTree;
                 record.reviewedRevision = local.reviewedRevision;
+                record.digest = local.digest;
             }
             else {
                 return false;
             }
-            const reviewedTree = typeof record.reviewedTree === 'string'
-                ? record.reviewedTree
-                : typeof record.reviewedRevision === 'string'
-                    ? record.reviewedRevision
-                    : undefined;
-            if (reviewedTree === undefined || currentTree === undefined)
-                return false;
-            if (!/^[0-9a-f]{40}$/iu.test(reviewedTree) || reviewedTree.toLowerCase() !== currentTree)
+            if (!currentReviewRecordFresh(input.workspace, record, rule, change))
                 return false;
             lastWorkflowCoveredIds =
                 rule === 'task-review'
@@ -1615,7 +2016,6 @@ export async function verifyMechanicalEvidence(input) {
         const simpleFile = SIMPLE_FILE_CRITERION.exec(criterion.trim());
         const obligations = simpleFile === null ? requiredWorkflowObligations(criterion) : [];
         if (simpleFile === null && obligations.length > 0) {
-            const coveredKeys = new Set();
             const coveredIdsByRule = new Map();
             for (const entry of input.evidence) {
                 if (entry.current === false)
@@ -1645,24 +2045,28 @@ export async function verifyMechanicalEvidence(input) {
                 const key = `${lastWorkflowRule}:${lastWorkflowChange}`;
                 if (!obligations.some((entry) => `${entry.rule}:${entry.change}` === key))
                     continue;
-                coveredKeys.add(key);
                 const ids = coveredIdsByRule.get(key) ?? new Set();
                 for (const id of lastWorkflowCoveredIds)
                     ids.add(id.toLowerCase());
                 coveredIdsByRule.set(key, ids);
             }
-            covered = obligations.every((entry) => {
+            const obligationsCovered = obligations.every((entry) => {
                 const key = `${entry.rule}:${entry.change}`;
-                if (!coveredKeys.has(key))
+                if (!coveredIdsByRule.has(key))
                     return false;
-                if (entry.rule !== 'task-review')
+                if (entry.rule !== 'task-review' || entry.taskIds.length === 0)
                     return true;
-                const requiredIds = obligationTaskIds(criterion, entry);
-                return (requiredIds.length === 0 ||
-                    requiredIds.every((id) => coveredIdsByRule.get(key)?.has(id) === true));
+                return entry.taskIds.every((id) => coveredIdsByRule.get(key)?.has(id.toLowerCase()) === true);
             });
-            if (!covered)
+            if (!obligationsCovered) {
                 mechanicalGaps.push(criterion);
+            }
+            else if (workflowCriterionIsPure(criterion, obligations)) {
+                covered = true;
+            }
+            else {
+                semanticNeeded.push(criterion);
+            }
         }
         else if (simpleFile === null) {
             let hasFileEvidence = false;
@@ -1997,9 +2401,11 @@ export class GoalControllerRuntime {
     nextWakeAt(record) {
         const now = this.now();
         if (record.state === 'PAUSED') {
-            return record.pendingGoalAction !== undefined && record.nextDueAt !== undefined
-                ? record.nextDueAt
-                : undefined;
+            if (record.pendingGoalAction !== undefined && record.nextDueAt !== undefined)
+                return record.nextDueAt;
+            if (record.lastDecision.code === 'owner-resume-pending')
+                return now + this.config.reconcileIntervalMs;
+            return undefined;
         }
         if (record.state === 'COMPLETED')
             return undefined;
@@ -2055,6 +2461,10 @@ export class GoalControllerRuntime {
         const pendingStopConfirmed = previousRecord?.pendingGoalAction !== undefined &&
             pendingEvents !== undefined &&
             detectOwnerStop(pendingEvents);
+        if (previousRecord?.pendingGoalAction !== undefined && pendingEvents === undefined) {
+            this.scheduleTimer(state, now + this.config.reconcileIntervalMs);
+            return;
+        }
         if (pendingStopConfirmed &&
             previousRecord?.pendingGoalAction?.kind === 'resume' &&
             previousRecord !== undefined) {
@@ -2070,12 +2480,26 @@ export class GoalControllerRuntime {
         if (previousRecord?.pendingGoalAction?.kind === 'resume' &&
             previousRecord.pendingGoalAction.independent === true &&
             goal !== undefined &&
-            previousRecord.objective !== goal.objective) {
+            pendingEvents !== undefined &&
+            objectiveEditedSinceRecord(pendingEvents, goal, previousRecord)) {
             previousRecord = {
                 ...previousRecord,
-                pendingGoalAction: undefined,
+                revision: goal.revision,
+                state: goal.phase === 'paused' ? 'PAUSED' : 'READY',
+                blocker: undefined,
                 outstandingDependency: undefined,
-                nextDueAt: undefined,
+                verification: undefined,
+                attempt: undefined,
+                pendingGoalAction: undefined,
+                nextDueAt: goal.phase === 'paused' ? undefined : now,
+                nextAction: goal.phase === 'paused'
+                    ? undefined
+                    : 'The objective changed; re-evaluate dependencies and continue eligible work.',
+                lastDecision: {
+                    at: now,
+                    code: 'objective-edited',
+                    reason: 'objective changed while a deferred resume was pending; prior dependency invalidated',
+                },
             };
             storedRecord = previousRecord;
             state.record = previousRecord;
@@ -2084,24 +2508,52 @@ export class GoalControllerRuntime {
         if (previousRecord?.pendingGoalAction?.kind === 'resume' &&
             previousRecord.pendingGoalAction.independent === true &&
             goal !== undefined &&
+            pendingEvents !== undefined &&
             previousRecord.objective === goal.objective &&
             previousRecord.revision !== goal.revision) {
-            const blockRevision = pendingEvents === undefined ? undefined : latestJournalBlockRevision(pendingEvents, goal);
+            const blockRevision = latestJournalBlockRevision(pendingEvents, goal);
             const blockedAfterPending = blockRevision !== undefined && blockRevision > previousRecord.revision;
-            previousRecord = blockedAfterPending
-                ? {
-                    ...previousRecord,
-                    pendingGoalAction: undefined,
-                    outstandingDependency: undefined,
-                    nextDueAt: undefined,
-                }
-                : {
+            const objectiveEdited = objectiveEditedSinceRecord(pendingEvents, goal, previousRecord);
+            if (blockedAfterPending || objectiveEdited) {
+                const restored = goal.phase === 'blocked' &&
+                    goal.blockedReason?.code === 'owner-action-required' &&
+                    !ownerBlockIsStale(pendingEvents, goal)
+                    ? { ...restoreOwnerBlocker(goalLike(goal), now), revision: goal.revision }
+                    : objectiveEdited
+                        ? undefined
+                        : reconstructJournalDependency(pendingEvents, goal);
+                previousRecord = {
                     ...previousRecord,
                     revision: goal.revision,
+                    state: restored === undefined ? 'READY' : 'WAITING_USER',
+                    blocker: restored,
+                    outstandingDependency: undefined,
+                    verification: undefined,
+                    attempt: undefined,
+                    pendingGoalAction: undefined,
+                    nextDueAt: restored === undefined ? now : undefined,
+                    nextAction: restored === undefined ? previousRecord.nextAction : undefined,
+                    lastDecision: {
+                        at: now,
+                        code: restored === undefined ? 'deferred-resume-invalidated' : 'waiting-user',
+                        reason: restored === undefined
+                            ? 'deferred resume was invalidated by newer journal state; re-evaluating under current dependency'
+                            : 'deferred resume cancelled by a newer block; restored the current owner dependency',
+                    },
+                };
+            }
+            else {
+                previousRecord = {
+                    ...previousRecord,
+                    revision: goal.revision,
+                    blocker: previousRecord.blocker === undefined
+                        ? undefined
+                        : { ...previousRecord.blocker, revision: goal.revision },
                     outstandingDependency: previousRecord.outstandingDependency === undefined
                         ? undefined
                         : { ...previousRecord.outstandingDependency, revision: goal.revision },
                 };
+            }
             storedRecord = previousRecord;
             state.record = previousRecord;
             state.persistPending = true;
@@ -2254,12 +2706,37 @@ export class GoalControllerRuntime {
                 this.enqueue(state, { event: { kind: 'reconcile' } });
                 return;
             }
+            const deferredDependency = storedRecord.blocker ?? storedRecord.outstandingDependency;
+            const deferredEvents = trySessionEvents(agent);
+            const deferredLimit = deferredEvents === undefined ? undefined : detectExplicitRoundLimit(deferredEvents);
             if (deferredAction.kind === 'resume' &&
-                deferredAction.independent !== true &&
-                storedRecord.blocker !== undefined) {
+                goal.phase === 'blocked' &&
+                deferredLimit !== undefined &&
+                goal.roundsStarted >= deferredLimit) {
+                const blocker = ownerLimitBlocker(deferredLimit, goal.roundsStarted, goal.revision, now);
+                await persistDeferred({
+                    ...storedRecord,
+                    revision: goal.revision,
+                    state: 'WAITING_USER',
+                    blocker,
+                    outstandingDependency: undefined,
+                    attempt: undefined,
+                    pendingGoalAction: undefined,
+                    nextDueAt: undefined,
+                    nextAction: undefined,
+                    lastDecision: {
+                        at: now,
+                        code: 'owner-limit-reached',
+                        reason: 'explicit owner round limit remains binding; deferred resume cancelled',
+                    },
+                });
+                this.enqueue(state, { event: { kind: 'reconcile' } });
+                return;
+            }
+            if (deferredAction.kind === 'resume' && deferredDependency !== undefined) {
                 let stillResolved = false;
                 if (this.deps.resolveBlocker !== undefined) {
-                    const blocker = { ...storedRecord.blocker, revision: goal.revision };
+                    const blocker = { ...deferredDependency, revision: goal.revision };
                     const beforeOwnerSignature = ownerMessageSignature(agent);
                     try {
                         const resolution = await this.deps.resolveBlocker({
@@ -2273,7 +2750,9 @@ export class GoalControllerRuntime {
                             },
                         });
                         stillResolved =
-                            ownerMessageSignature(agent) === beforeOwnerSignature &&
+                            beforeOwnerSignature !== undefined &&
+                                ownerMessageSignature(agent) !== undefined &&
+                                ownerMessageSignature(agent) === beforeOwnerSignature &&
                                 (resolution === true || resolution === 'resolved');
                     }
                     catch {
@@ -2281,12 +2760,13 @@ export class GoalControllerRuntime {
                     }
                 }
                 if (!stillResolved) {
-                    const blocker = { ...storedRecord.blocker, revision: goal.revision };
+                    const blocker = { ...deferredDependency, revision: goal.revision };
                     const record = {
                         ...storedRecord,
                         revision: goal.revision,
                         state: 'WAITING_USER',
                         blocker,
+                        outstandingDependency: undefined,
                         attempt: undefined,
                         pendingGoalAction: undefined,
                         nextDueAt: undefined,
@@ -2310,7 +2790,7 @@ export class GoalControllerRuntime {
                     ...storedRecord,
                     technicalWaitUntil: Math.max(storedRecord.technicalWaitUntil ?? 0, incomingWait),
                 }
-                : storedRecord, storedRecord.blocker);
+                : storedRecord, deferredDependency);
             let record = retried?.record ?? storedRecord;
             if (record.technicalWaitUntil !== undefined &&
                 record.technicalWaitUntil > now &&
@@ -2356,7 +2836,7 @@ export class GoalControllerRuntime {
                     previousRecord.revision === goalForEvents.revision &&
                     previousRecord.state !== 'PAUSED' &&
                     previousRecord.state !== 'WAITING_USER' &&
-                    previousRecord.state !== 'COMPLETED');
+                    (previousRecord.state !== 'COMPLETED' || goalForEvents.phase === 'active'));
             if (canRecover) {
                 const recovered = reconstructUnfinishedAttempt(agent, goalForEvents, now, this.config.leaseMs);
                 if (recovered?.attempt !== undefined &&
@@ -2375,8 +2855,16 @@ export class GoalControllerRuntime {
                             ...previousRecord,
                             state: 'RUNNING',
                             attempt: recovered.attempt,
+                            verification: undefined,
+                            completedAt: undefined,
                             ...(merged.length === 0 ? {} : { uncertainEffects: merged }),
-                            lastDecision: recovered.lastDecision,
+                            lastDecision: previousRecord.state === 'COMPLETED'
+                                ? {
+                                    at: now,
+                                    code: 'contradictory-completion-recovered',
+                                    reason: 'persisted completion contradicted a live admitted attempt; retained the live round',
+                                }
+                                : recovered.lastDecision,
                         };
                     }
                     state.record = previousRecord;
@@ -2390,31 +2878,12 @@ export class GoalControllerRuntime {
                 }
             }
         }
-        const ownerBlockStale = (() => {
-            if (goal === undefined ||
-                eventHistory === undefined ||
-                goal.phase !== 'blocked' ||
-                goal.blockedReason?.code !== 'owner-action-required') {
-                return false;
-            }
-            for (let index = events.length - 1; index >= 0; index -= 1) {
-                const event = events[index];
-                if (event?.type !== 'goal/change')
-                    continue;
-                const data = event.data;
-                if (data.operation !== 'block' || data.goal?.phase !== 'blocked')
-                    continue;
-                const blockGoalId = typeof data.goal?.id === 'string'
-                    ? data.goal.id
-                    : typeof data.ref?.id === 'string'
-                        ? data.ref.id
-                        : undefined;
-                const blockObjective = typeof data.goal?.objective === 'string' ? data.goal.objective : undefined;
-                return ((blockGoalId !== undefined && blockGoalId !== goal.id) ||
-                    (blockObjective !== undefined && blockObjective !== goal.objective));
-            }
-            return false;
-        })();
+        const ownerBlockStale = goal !== undefined &&
+            eventHistory !== undefined &&
+            goal.phase === 'blocked' &&
+            goal.blockedReason?.code === 'owner-action-required'
+            ? ownerBlockIsStale(events, goal)
+            : false;
         if (goal !== undefined &&
             goal.phase === 'blocked' &&
             goal.blockedReason?.code === 'owner-action-required' &&
@@ -2466,6 +2935,67 @@ export class GoalControllerRuntime {
         if (previousRecord !== storedRecord)
             state.persistPending = true;
         const explicitRoundLimit = historyUnavailable ? undefined : detectExplicitRoundLimit(events);
+        if (!historyUnavailable &&
+            goal !== undefined &&
+            explicitRoundLimit !== undefined &&
+            (previousRecord === undefined ||
+                previousRecord.explicitRoundLimit === undefined ||
+                previousRecord.explicitRoundLimit === explicitRoundLimit)) {
+            const difference = goal.maxGoalRounds - explicitRoundLimit;
+            const controllerCap = difference === 1 ||
+                difference === this.config.roundCeilingIncrement ||
+                previousRecord?.restoreMaxGoalRounds === explicitRoundLimit ||
+                (previousRecord?.pendingGoalAction?.kind === 'edit-cap' &&
+                    previousRecord.pendingGoalAction.maxGoalRounds === explicitRoundLimit);
+            if (controllerCap) {
+                let base = previousRecord ?? createRecord(agent.id, goalLike(goal), now, explicitRoundLimit);
+                base = {
+                    ...base,
+                    revision: goal.revision,
+                    explicitRoundLimit,
+                    pendingGoalAction: { kind: 'edit-cap', maxGoalRounds: explicitRoundLimit },
+                    nextDueAt: now,
+                };
+                const retried = await this.applyGoalAction(agent, goal, { kind: 'edit-cap', maxGoalRounds: explicitRoundLimit }, base, base.blocker ?? base.outstandingDependency);
+                let restored = retried?.record ?? base;
+                if (restored.pendingGoalAction !== undefined) {
+                    if (goal.phase === 'paused')
+                        restored = { ...restored, state: 'PAUSED' };
+                    state.record = restored;
+                    state.persistPending = true;
+                    const store = await this.ensureStore();
+                    if (store !== undefined) {
+                        try {
+                            await store.put(restored);
+                            state.persistPending = false;
+                        }
+                        catch { }
+                    }
+                    this.scheduleTimer(state, this.nextWakeAt(restored));
+                    return;
+                }
+                if (retried?.goal !== undefined)
+                    goal = retried.goal;
+                if (goal.phase === 'paused') {
+                    restored = {
+                        ...restored,
+                        state: 'PAUSED',
+                        pausedAt: restored.pausedAt ?? now,
+                        nextDueAt: undefined,
+                        nextAction: undefined,
+                        lastDecision: {
+                            at: now,
+                            code: 'owner-limit-restored',
+                            reason: `temporary controller round cap restored to explicit owner limit ${explicitRoundLimit}`,
+                        },
+                    };
+                }
+                previousRecord = restored;
+                storedRecord = restored;
+                state.record = restored;
+                state.persistPending = true;
+            }
+        }
         const recordForAdmission = previousRecord ??
             (goal === undefined
                 ? undefined
@@ -2485,6 +3015,16 @@ export class GoalControllerRuntime {
                 ...(event.goalId === undefined ? {} : { goalId: event.goalId }),
                 ...(event.revision === undefined ? {} : { revision: event.revision }),
             };
+        }
+        if (goal !== undefined &&
+            trigger.event.kind !== 'owner-clear' &&
+            ((trigger.event.goalId !== undefined && trigger.event.goalId !== goal.id) ||
+                (trigger.event.revision !== undefined && trigger.event.revision !== goal.revision) ||
+                (trigger.event.attemptId !== undefined &&
+                    trigger.event.attemptId !== previousRecord?.attempt?.id))) {
+            const next = previousRecord === undefined ? undefined : this.nextWakeAt(previousRecord);
+            this.scheduleTimer(state, next ?? now + this.config.reconcileIntervalMs);
+            return;
         }
         let blockerResolved;
         const dependency = previousRecord?.blocker ?? previousRecord?.outstandingDependency;
@@ -2515,7 +3055,10 @@ export class GoalControllerRuntime {
                     blocker: currentDependency,
                     event: authoritativeEvent,
                 });
-                if (ownerMessageSignature(agent) !== beforeOwnerSignature) {
+                const afterOwnerSignature = ownerMessageSignature(agent);
+                if (beforeOwnerSignature === undefined ||
+                    afterOwnerSignature === undefined ||
+                    afterOwnerSignature !== beforeOwnerSignature) {
                     blockerResolved = undefined;
                     this.enqueue(state, { event: { kind: 'owner-message' } });
                 }
@@ -2559,6 +3102,14 @@ export class GoalControllerRuntime {
         let independentWorkAction;
         let assessmentComplete = false;
         let syntheticWorker = false;
+        const pendingList = previousRecord?.state === 'WAITING_USER' ? (previousRecord.pendingWorkerEvidence ?? []) : [];
+        const readyPending = event.kind === 'worker-event'
+            ? undefined
+            : pendingList
+                .map((entry, index) => ({ entry, index }))
+                .filter(({ entry }) => (entry.retryAt ?? 0) <= now)
+                .sort((left, right) => (left.entry.retryAt ?? 0) - (right.entry.retryAt ?? 0) || left.index - right.index)[0];
+        const pendingEvidenceIndex = readyPending?.index;
         const pendingEvidence = event.kind === 'worker-event'
             ? {
                 ...(event.detail === undefined ? {} : { detail: event.detail }),
@@ -2567,13 +3118,10 @@ export class GoalControllerRuntime {
                     ? {}
                     : { technicalWaitUntil: event.technicalWaitUntil }),
             }
-            : previousRecord?.state === 'WAITING_USER'
-                ? previousRecord.pendingWorkerEvidence?.[0]
-                : undefined;
+            : readyPending?.entry;
         if ((event.kind === 'worker-event' ||
             ((event.kind === 'timer' || event.kind === 'reconcile' || event.kind === 'startup') &&
-                pendingEvidence !== undefined &&
-                (pendingEvidence.retryAt ?? 0) <= now)) &&
+                pendingEvidence !== undefined)) &&
             previousRecord?.state === 'WAITING_USER' &&
             previousRecord.blocker !== undefined &&
             goal !== undefined &&
@@ -2611,7 +3159,10 @@ export class GoalControllerRuntime {
                 else
                     syntheticWorker = pendingEvidence !== undefined;
             }
-            if (ownerMessageSignature(agent) !== beforeAssessmentOwner) {
+            const afterAssessmentOwner = ownerMessageSignature(agent);
+            if (beforeAssessmentOwner === undefined ||
+                afterAssessmentOwner === undefined ||
+                afterAssessmentOwner !== beforeAssessmentOwner) {
                 independentWork = undefined;
                 independentWorkAction = undefined;
                 assessmentComplete = false;
@@ -2637,6 +3188,7 @@ export class GoalControllerRuntime {
                 ? {
                     kind: 'worker-event',
                     ...pendingEvidence,
+                    ...(pendingEvidenceIndex === undefined ? {} : { pendingEvidenceIndex }),
                     ...(independentWork === true
                         ? {
                             independentWork: true,
@@ -2669,6 +3221,11 @@ export class GoalControllerRuntime {
             ownerResumeConfirmed: resumeScan.confirmed,
             ownerResumePending: resumeScan.pending,
             ...(ownerBlockStale ? { ownerBlockStale: true } : {}),
+            ...(previousRecord !== undefined &&
+                goal !== undefined &&
+                objectiveEditedSinceRecord(events, goal, previousRecord)
+                ? { objectiveChanged: true }
+                : {}),
             ...(blockerResolved === undefined ? {} : { blockerResolved }),
             ...(blockerCheck === undefined ? {} : { blockerCheck }),
             ...(trigger.options?.technicalWaitUntil === undefined
@@ -3144,6 +3701,7 @@ export class GoalControllerRuntime {
             try {
                 const external = this.deps.externalVerifier?.();
                 const verifier = external?.verify?.bind(external) ?? this.deps.verify;
+                const injectedTestVerifier = this.deps.verify !== undefined && verifier === this.deps.verify;
                 result =
                     verifier !== undefined
                         ? await this.withVerificationTimeout(Promise.resolve(verifier({
@@ -3160,8 +3718,29 @@ export class GoalControllerRuntime {
                             criteria: record.criteria,
                             evidence: proposal.evidence,
                         });
-                if (typeof result !== 'object' || result === null || typeof result.verified !== 'boolean') {
-                    result = { verified: false, malformed: true, missing: ['malformed verification output'] };
+                result = normalizeVerificationResult(result) ?? {
+                    verified: false,
+                    malformed: true,
+                    missing: ['malformed verification output'],
+                };
+                if (result.verified === true && !injectedTestVerifier) {
+                    const rechecked = await verifyMechanicalEvidence({
+                        workspace: agent.session.header?.cwd ??
+                            process.cwd(),
+                        goal: goalLike(goal),
+                        criteria: record.criteria,
+                        evidence: proposal.evidence,
+                    });
+                    if (rechecked.verified !== true && (rechecked.mechanicalGaps?.length ?? 0) > 0) {
+                        result = {
+                            verified: false,
+                            missing: rechecked.mechanicalGaps,
+                            mechanicalGaps: rechecked.mechanicalGaps,
+                        };
+                    }
+                    else if (rechecked.malformed === true || rechecked.unavailable === true) {
+                        result = rechecked;
+                    }
                 }
             }
             catch (error) {

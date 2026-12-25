@@ -31,7 +31,10 @@ export interface GoalEvaluatorOptions {
         cwd: string;
         env: Record<string, string>;
         timeoutMs: number;
-    }) => {
+    }) => Promise<{
+        status: number | null;
+        error?: unknown;
+    }> | {
         status: number | null;
         error?: unknown;
     };
