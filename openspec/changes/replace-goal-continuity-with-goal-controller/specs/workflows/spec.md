@@ -8,7 +8,7 @@ The `retro` trigger SHALL apply the workflow row's `checkpointApplicability` (`m
 
 #### Scenario: Short turn creates no retro run
 
-- **WHEN** a turn stops below the configured `minToolCalls`, even with a final answer
+- **WHEN** a turn stops below the configured `minToolCalls`, even with a final answer, and no checkpoint records an unresolved `user_decision` bottleneck
 - **THEN** the evaluation records `not-applicable` and no retro run is created
 
 #### Scenario: Question-ending turn creates no retro run
@@ -23,7 +23,7 @@ The `retro` trigger SHALL apply the workflow row's `checkpointApplicability` (`m
 
 #### Scenario: Read-only turn creates no retro run
 
-- **WHEN** `requireWrite` is set and the turn has no writes or workers, even with a final answer
+- **WHEN** `requireWrite` is set and the turn has no writes or workers, even with a final answer, and no checkpoint records an unresolved `user_decision` bottleneck
 - **THEN** no retro run is created
 
 #### Scenario: Writes optional read-only final answer is applicable

@@ -323,6 +323,15 @@ describe('retro applicability', () => {
         unresolvedUserDecision: true,
       }),
     ).toEqual({ runs: 1, reason: 'run-created' })
+    expect(
+      await evaluate({
+        toolCalls: 3,
+        lastTool: 'ask_user_question',
+        lastAskOutcome: 'pending',
+        written: 0,
+        unresolvedUserDecision: true,
+      }),
+    ).toEqual({ runs: 1, reason: 'run-created' })
     // Without the work_checkpoint tool the owned checkpoint obligation cannot apply.
     expect(await evaluate({ toolCalls: 5, written: 1, toolAvailable: false })).toEqual({
       runs: 0,

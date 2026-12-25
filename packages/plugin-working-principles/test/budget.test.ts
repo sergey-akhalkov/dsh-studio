@@ -49,7 +49,7 @@ function fakeContext(
     },
     get: (name: string) =>
       name === 'goalController' && controller
-        ? {}
+        ? { status: () => ({ state: 'READY' }) }
         : name === 'goalContinuityStatus'
           ? {
               automation: true,
@@ -74,6 +74,7 @@ function registeredSection(
   const creation = prompt.variables.get(GOAL_CREATION_VARIABLE)
   const pendingPolicy = prompt.variables.get(GOAL_PENDING_POLICY_VARIABLE)
   const completionPolicy = prompt.variables.get(GOAL_COMPLETION_POLICY_VARIABLE)
+  const context = { agent: { id: 'session-1' } }
   return renderPrompt({
     sections: [
       {
@@ -84,10 +85,10 @@ function registeredSection(
     ],
     contexts: [],
     variables: {
-      [DEFAULT_ON_PENDING_VARIABLE]: pending?.(undefined) ?? 'disabled',
-      [GOAL_CREATION_VARIABLE]: creation?.(undefined) ?? 'legacy',
-      [GOAL_PENDING_POLICY_VARIABLE]: pendingPolicy?.(undefined) ?? '',
-      [GOAL_COMPLETION_POLICY_VARIABLE]: completionPolicy?.(undefined) ?? '',
+      [DEFAULT_ON_PENDING_VARIABLE]: pending?.(context) ?? 'disabled',
+      [GOAL_CREATION_VARIABLE]: creation?.(context) ?? 'legacy',
+      [GOAL_PENDING_POLICY_VARIABLE]: pendingPolicy?.(context) ?? '',
+      [GOAL_COMPLETION_POLICY_VARIABLE]: completionPolicy?.(context) ?? '',
     },
     tools: [],
   } as never)

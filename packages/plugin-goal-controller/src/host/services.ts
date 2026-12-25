@@ -570,6 +570,13 @@ function ownerMessagesAfter(agent: unknown, afterTime: number): OwnerMessage[] {
     return []
   }
   if (!Array.isArray(events)) return []
+  const askCalls = new Map<string, number | undefined>()
+  for (const raw of events) {
+    if (!isRecord(raw) || raw.type !== 'tool/call') continue
+    const data = isRecord(raw.data) ? raw.data : undefined
+    if (data?.name !== 'ask_user_question' || typeof data.callId !== 'string') continue
+    askCalls.set(data.callId, typeof raw.time === 'number' ? raw.time : undefined)
+  }
   const messages: OwnerMessage[] = []
   for (let index = 0; index < events.length; index += 1) {
     const raw = events[index]
@@ -578,10 +585,21 @@ function ownerMessagesAfter(agent: unknown, afterTime: number): OwnerMessage[] {
     if (time !== undefined && time < afterTime) continue
     const data = isRecord(raw.data) ? raw.data : undefined
     const source = data !== undefined && isRecord(data.source) ? data.source : undefined
-    if (source?.kind !== 'user') continue
+    const direct = source?.kind === 'user'
+    const deferredReply =
+      source?.kind === 'user-question-reply' &&
+      typeof source.callId === 'string' &&
+      askCalls.has(source.callId) &&
+      (source.outcome === undefined || source.outcome === 'answered') &&
+      (time === undefined ||
+        askCalls.get(source.callId) === undefined ||
+        (askCalls.get(source.callId) as number) <= time)
+    if (!direct && !deferredReply) continue
     const content = data?.content
     let text = ''
-    if (typeof content === 'string') {
+    if (typeof data?.text === 'string' && data.text.trim().length > 0) {
+      text = data.text
+    } else if (typeof content === 'string') {
       text = content
     } else if (Array.isArray(content)) {
       text = content
@@ -1098,15 +1116,13 @@ export function createGoalEvaluatorServices(
     async resolve(input) {
       const matching = probes.filter((probe) => probe.category === input.blocker.category)
       if (matching.length === 0) {
-        if (
-          probes.length > 0 &&
-          input.blocker.category !== 'owner-held-data' &&
-          input.blocker.category !== 'authority'
-        ) {
-          return 'unknown'
-        }
         const messages = ownerMessagesAfter(input.agent, input.blocker.validatedAt)
-        if (messages.length === 0) return 'unresolved'
+        if (messages.length === 0)
+          return probes.length > 0 &&
+            input.blocker.category !== 'owner-held-data' &&
+            input.blocker.category !== 'authority'
+            ? 'unknown'
+            : 'unresolved'
         const event = isRecord(input.event) ? input.event : {}
         const parts: OwnerMessage[] = []
         for (const message of messages) {

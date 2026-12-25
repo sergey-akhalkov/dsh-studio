@@ -110,12 +110,17 @@ The always-on working contract SHALL state that a multi-step task runs under an 
 
 ### Requirement: Effective default policy in the prompt
 
-The setup SHALL render the effective question-default policy into the always-on working contract through the prompt registration, including when goal-continuity is absent, and the rendered section MUST stay within the documented 1500 estimated-token budget. In setup controller mode, the contract SHALL name the controller policy, allow authorized reversible in-scope defaults to continue automatically without a timeout or recorded assumption, keep protected choices unauthorized, and preserve that silence grants no owner consent or assumed answer. In standalone legacy mode without the Goal Controller, the contract SHALL name the effective `defaultOnPending` value and its assumption policy; when the policy is disabled or its prerequisites are unavailable, it SHALL direct the agent to use `timeout: -1` and withhold dependent work.
+The setup SHALL render the effective question-default policy into the always-on working contract through the prompt registration, including when goal-continuity is absent, and the rendered section MUST stay within the documented 1500 estimated-token budget. In setup controller mode, only while the session has an active managed goal (not absent or complete), the contract SHALL name the controller policy, allow authorized reversible in-scope defaults to continue automatically without a timeout or recorded assumption, keep protected choices unauthorized, and preserve that silence grants no owner consent or assumed answer. A session with the controller mounted but no active managed goal retains the ordinary no-goal rule: unless the effective legacy policy is enabled with its prerequisites, it SHALL name the disabled policy and direct the agent to use `timeout: -1` and withhold dependent work, without granting controller continuation defaults. In standalone legacy mode without the Goal Controller, the contract SHALL name the effective `defaultOnPending` value and its assumption policy; when the policy is disabled or its prerequisites are unavailable, it SHALL direct the agent to use `timeout: -1` and withhold dependent work.
 
 #### Scenario: Controller mode is rendered
 
-- **WHEN** the Goal Controller is mounted and the standalone legacy `defaultOnPending` status is disabled
+- **WHEN** the Goal Controller is mounted for a session with an active managed goal and the standalone legacy `defaultOnPending` status is disabled
 - **THEN** the assembled contract names the controller policy, allows authorized reversible in-scope defaults without timeout or recorded assumption, and does not present the legacy disabled policy as controlling the goal
+
+#### Scenario: Controller mounted without an active managed goal
+
+- **WHEN** the Goal Controller is mounted but the current session has no active managed goal and the effective legacy `defaultOnPending` policy is disabled
+- **THEN** the assembled contract names the disabled `timeout: -1` policy, withholds dependent work, and does not grant controller continuation defaults
 
 #### Scenario: Policy enabled is rendered
 
@@ -154,7 +159,7 @@ The setup SHALL render the effective question-default policy into the always-on 
 
 ### Requirement: Goal question continuation
 
-In setup controller mode, the always-on working contract SHALL direct the agent to continue independent work while a question is pending and use a reversible in-scope technical default when authorized. Silence MUST NOT count as an answer, an assumed owner answer or expanded authority. Only the Goal Controller MAY place the goal in `waiting-user` after validating an owner-only dependency. Resolving it SHALL trigger re-evaluation without a separate resume command.
+In setup controller mode, while the session has an active managed goal, the always-on working contract SHALL direct the agent to continue independent work while a question is pending and use a reversible in-scope technical default when authorized. Silence MUST NOT count as an answer, an assumed owner answer or expanded authority. Only the Goal Controller MAY place the goal in `waiting-user` after validating an owner-only dependency. Resolving it SHALL trigger re-evaluation without a separate resume command. An ordinary turn in a session without an active managed goal keeps the previous pending-question behavior and does not gain controller continuation defaults.
 
 #### Scenario: Reversible technical question
 

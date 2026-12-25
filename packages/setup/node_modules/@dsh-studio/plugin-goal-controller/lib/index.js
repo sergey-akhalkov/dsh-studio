@@ -1279,7 +1279,10 @@ function ownerMessageSignature(agent) {
         if (event.type !== 'user/message')
             return false;
         const data = event.data;
-        return data?.source?.kind === 'user';
+        return (data?.source?.kind === 'user' ||
+            (data?.source?.kind === 'user-question-reply' &&
+                typeof data.source.callId === 'string' &&
+                (data.source.outcome === undefined || data.source.outcome === 'answered')));
     })
         .map((event) => `${String(event.seq ?? '')}:${JSON.stringify(event.data)}`)
         .join('\n');

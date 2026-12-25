@@ -1685,8 +1685,15 @@ function ownerMessageSignature(agent: Agent): string | undefined {
   return events
     .filter((event) => {
       if (event.type !== 'user/message') return false
-      const data = event.data as unknown as { source?: { kind?: unknown } } | undefined
-      return data?.source?.kind === 'user'
+      const data = event.data as unknown as
+        | { source?: { kind?: unknown; callId?: unknown; outcome?: unknown } }
+        | undefined
+      return (
+        data?.source?.kind === 'user' ||
+        (data?.source?.kind === 'user-question-reply' &&
+          typeof data.source.callId === 'string' &&
+          (data.source.outcome === undefined || data.source.outcome === 'answered'))
+      )
     })
     .map((event) => `${String(event.seq ?? '')}:${JSON.stringify(event.data)}`)
     .join('\n')

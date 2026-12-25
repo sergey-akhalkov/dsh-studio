@@ -19,6 +19,7 @@ function fakeContext(
   defaultOnPending: boolean | undefined,
   assumptionPolicy?: 'operational' | 'reversible',
   controller = false,
+  controllerState: 'READY' | 'absent' = 'READY',
 ): {
   ctx: Context
   prompt: FakePrompt
@@ -38,7 +39,12 @@ function fakeContext(
     },
     get: (name: string) =>
       name === 'goalController' && controller
-        ? { status: () => ({ state: 'absent', phase: 'absent' }) }
+        ? {
+            status: () => ({
+              state: controllerState,
+              phase: controllerState === 'absent' ? 'absent' : 'active',
+            }),
+          }
         : name === 'goalContinuityStatus' && defaultOnPending !== undefined
           ? {
               automation: true,
@@ -56,6 +62,7 @@ function assemble(prompt: FakePrompt, value: string): string {
   const creation = prompt.variables.get(GOAL_CREATION_VARIABLE)
   const pendingPolicy = prompt.variables.get(GOAL_PENDING_POLICY_VARIABLE)
   const completionPolicy = prompt.variables.get(GOAL_COMPLETION_POLICY_VARIABLE)
+  const context = { agent: { id: 'session-1' } }
   const rendered = {
     sections: [
       {
@@ -66,10 +73,10 @@ function assemble(prompt: FakePrompt, value: string): string {
     ],
     contexts: [],
     variables: {
-      [DEFAULT_ON_PENDING_VARIABLE]: pending?.(undefined) ?? value,
-      [GOAL_CREATION_VARIABLE]: creation?.(undefined) ?? 'legacy',
-      [GOAL_PENDING_POLICY_VARIABLE]: pendingPolicy?.(undefined) ?? '',
-      [GOAL_COMPLETION_POLICY_VARIABLE]: completionPolicy?.(undefined) ?? '',
+      [DEFAULT_ON_PENDING_VARIABLE]: pending?.(context) ?? value,
+      [GOAL_CREATION_VARIABLE]: creation?.(context) ?? 'legacy',
+      [GOAL_PENDING_POLICY_VARIABLE]: pendingPolicy?.(context) ?? '',
+      [GOAL_COMPLETION_POLICY_VARIABLE]: completionPolicy?.(context) ?? '',
     },
     tools: [],
   }
@@ -86,9 +93,9 @@ describe('effective defaultOnPending in the working contract', () => {
     expect(prompt.variables.has(GOAL_CREATION_VARIABLE)).toBe(true)
     expect(prompt.variables.has(GOAL_PENDING_POLICY_VARIABLE)).toBe(true)
     expect(prompt.variables.has(GOAL_COMPLETION_POLICY_VARIABLE)).toBe(true)
-    expect(prompt.variables.get(DEFAULT_ON_PENDING_VARIABLE)?.({})).toContain(
-      'controller: authorized reversible defaults proceed',
-    )
+    expect(
+      prompt.variables.get(DEFAULT_ON_PENDING_VARIABLE)?.({ agent: { id: 'session-1' } }),
+    ).toContain('controller: authorized reversible defaults proceed')
     expect(prompt.variables.get(GOAL_CREATION_VARIABLE)?.({})).toContain(
       'create goal before first step',
     )
@@ -138,6 +145,14 @@ describe('effective defaultOnPending in the working contract', () => {
     expect(absentPrompt).toContain('disabled: timeout: -1')
     expect(absentPrompt).not.toContain('Goal Controller')
     expect(absentPrompt).not.toContain('goal_controller_propose_completion')
+
+    const noManagedGoal = fakeContext(false, undefined, true, 'absent')
+    apply(noManagedGoal.ctx)
+    const noGoalPrompt = assemble(noManagedGoal.prompt, 'disabled').replace(/\s+/gu, ' ')
+    expect(noGoalPrompt).toContain('disabled: timeout: -1')
+    expect(noGoalPrompt).toContain('withhold dependent work')
+    expect(noGoalPrompt).not.toContain('controller: authorized reversible defaults proceed')
+    expect(noGoalPrompt).not.toContain('goal_controller_propose_completion')
   })
 
   it('keeps the policy and adoption clauses inside the assembled prompt', () => {

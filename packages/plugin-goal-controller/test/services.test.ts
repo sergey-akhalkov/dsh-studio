@@ -1162,6 +1162,80 @@ describe('owner-supplied dependency observer without configured probes', () => {
     expect(fake.startCalls).toBe(1)
   })
 
+  it('falls back to owner messages when other categories have probes and binds deferred replies', async () => {
+    const replyAgent = (replies: readonly { time: number; text: string; callId?: string }[]) => ({
+      id: 'session-owner',
+      session: {
+        header: { cwd: '/fake/workspace' },
+        snapshotEvents: () => [
+          {
+            type: 'tool/call',
+            seq: 0,
+            time: 105,
+            data: {
+              name: 'ask_user_question',
+              callId: 'ask-1',
+              arguments: JSON.stringify({
+                questions: [{ id: 'mfa', question: 'Have you completed the MFA challenge?' }],
+              }),
+            },
+          },
+          ...replies.map((reply, index) => ({
+            type: 'user/message',
+            seq: index + 1,
+            time: reply.time,
+            data: {
+              id: `reply-${index}`,
+              role: 'user',
+              content: [{ type: 'text', text: reply.text }],
+              source: {
+                kind: 'user-question-reply',
+                callId: reply.callId ?? 'ask-1',
+                outcome: 'answered',
+              },
+            },
+          })),
+        ],
+      },
+    })
+    const { services, fake } = setup(
+      {
+        respond: (activation) =>
+          JSON.stringify({
+            resolved: !activation.prompt.includes('revoked'),
+            ...(activation.prompt.includes('revoked')
+              ? { reason: 'The owner later revoked completion.' }
+              : {}),
+          }),
+      },
+      {
+        probes: [{ category: 'login', command: 'login-probe' }],
+        runProbe: () => ({ status: 1 }),
+      },
+    )
+    const mfa = blocker({ category: 'mfa', validatedAt: 100 })
+    await expect(
+      services.blockerResolver.resolve({
+        agent: replyAgent([{ time: 120, text: 'I completed the MFA challenge.' }]),
+        blocker: mfa,
+        event: {},
+      }),
+    ).resolves.toBe('resolved')
+    await expect(
+      services.blockerResolver.resolve({
+        agent: replyAgent([{ time: 120, text: 'I revoked my approval.' }]),
+        blocker: mfa,
+        event: {},
+      }),
+    ).resolves.toBe('unresolved')
+    const unbound = replyAgent([{ time: 120, text: 'PRJ-4242', callId: 'unknown-ask' }])
+    const calls = fake.startCalls
+    await expect(
+      services.blockerResolver.resolve({ agent: unbound, blocker: mfa, event: {} }),
+    ).resolves.toBe('unknown')
+    expect(fake.startCalls).toBe(calls)
+  })
+
   it('leaves an insufficient owner reply unresolved and resolves the concrete reply through the independent evaluator', async () => {
     const { services, fake } = setup(
       {

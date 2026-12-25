@@ -70,12 +70,13 @@ decision function in `lib/index.js` with table-driven tests.
   code 0 is `resolved`, non-zero is `unresolved`, and a spawn error/timeout is
   `unknown`. The process receives the goal revision, category, action, and
   session id in environment variables. The shipped defaults configure no
-  probes; in that mode ordered owner messages after validation are evaluated by
-  the independent evaluator for every category, honoring later corrections and
-  revocations. `owner-held-data` and `authority` always use that observer. When
-  probes are configured but none matches `payment`, `login`, `mfa`, or
-  `physical-access`, that category stays `unknown` and the goal remains
-  `WAITING_USER` until a matching probe is added.
+  probes; when no probe matches a category, ordered owner messages after
+  validation (including confirmed `user-question-reply` answers bound to their
+  `ask_user_question` call) are evaluated by the independent evaluator for
+  every category, honoring later corrections and revocations. If probes are
+  configured for some categories and none matches an external category, that
+  category stays `unknown` until an owner reply supplies evidence or a matching
+  probe is added.
 - Completion is a verification proposal. Current evidence must cover every
   accepted criterion for the current revision; missing evidence becomes
   corrective work and unavailable/malformed verification schedules a retry.
@@ -146,8 +147,9 @@ Known limits:
   verification unavailable, retrying automatically instead of self-approving.
 - Owner-dependency resolution depends on the profile's
   `ownerDependencyProbes`. With the shipped empty probe list, all categories
-  are resolved by the independent owner-message evaluator; with configured
-  probes, an uncovered `payment`, `login`, `mfa`, or `physical-access` category
-  stays unresolved and the goal remains `WAITING_USER`.
+  are resolved by the independent owner-message evaluator; with partially
+  configured probes, an uncovered external category still uses owner-message
+  evaluation (or stays unknown before any reply) and the goal remains
+  `WAITING_USER` until evidence or a matching probe resolves it.
 - The installed Desktop runtime observed on this machine is 0.3.0-rc.5, outside
   the repository's supported `enginesDsh` range, and was not used for the probes.
