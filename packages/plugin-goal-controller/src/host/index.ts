@@ -1662,7 +1662,7 @@ function reconstructJournalDependency(
   events: readonly SessionEvent[],
   goal: GoalView,
 ): ValidatedBlocker | undefined {
-  let latest: { message: string; objective: string; revision: number } | undefined
+  let latest: { message: string; objective: string; revision: number; time: number } | undefined
   for (const event of events) {
     if (event.type !== 'goal/change') continue
     const data = event.data as unknown as {
@@ -1675,6 +1675,14 @@ function reconstructJournalDependency(
         blockedReason?: { code?: unknown; message?: unknown }
       }
     }
+    if (
+      data.operation === 'edit' &&
+      latest !== undefined &&
+      typeof data.goal?.objective === 'string' &&
+      data.goal.objective !== latest.objective
+    ) {
+      latest = undefined
+    }
     if (data.operation !== 'block' || data.goal?.phase !== 'blocked') continue
     if (data.goal.id !== undefined && data.goal.id !== goal.id) continue
     if (data.goal.blockedReason?.code !== 'owner-action-required') continue
@@ -1683,6 +1691,7 @@ function reconstructJournalDependency(
       message: data.goal.blockedReason.message,
       objective: typeof data.goal.objective === 'string' ? data.goal.objective : goal.objective,
       revision: typeof data.goal.revision === 'number' ? data.goal.revision : goal.revision,
+      time: typeof event.time === 'number' ? event.time : (goal.updatedAt ?? Date.now()),
     }
   }
   if (latest === undefined || latest.objective !== goal.objective) return undefined
@@ -1692,7 +1701,7 @@ function reconstructJournalDependency(
       phase: 'blocked',
       blockedReason: { code: 'owner-action-required', message: latest.message },
     },
-    goal.updatedAt ?? Date.now(),
+    latest.time,
   )
   return { ...blocker, revision: goal.revision }
 }
@@ -1834,6 +1843,25 @@ function requiredWorkflowObligations(
     seen.add(key)
     return true
   })
+}
+
+function obligationTaskIds(
+  criterion: string,
+  obligation: { readonly rule: string; readonly change: string },
+): string[] {
+  const escapedRule = obligation.rule.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+  const escapedChange = obligation.change.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+  const pattern = new RegExp(
+    `\\b${escapedRule}\\b[^\\r\\n]{0,80}?\\b(?:for|of|on)\\s+${escapedChange}([^\\r\\n]*)`,
+    'giu',
+  )
+  const ids = new Set<string>()
+  for (const match of criterion.matchAll(pattern)) {
+    const tail =
+      (match[1] ?? '').split(/\b(?:task-review|spec-review|integration-review)\b/iu)[0] ?? ''
+    for (const id of tail.toLowerCase().match(/[0-9a-f]{16}/gu) ?? []) ids.add(id)
+  }
+  return [...ids]
 }
 
 /** Mechanical verification of current workspace artifact and Workflows PASS-record evidence. */
@@ -2019,7 +2047,6 @@ export async function verifyMechanicalEvidence(input: {
     const simpleFile = SIMPLE_FILE_CRITERION.exec(criterion.trim())
     const obligations = simpleFile === null ? requiredWorkflowObligations(criterion) : []
     if (simpleFile === null && obligations.length > 0) {
-      const mentionedIds = new Set(criterion.toLowerCase().match(/[0-9a-f]{16}/gu) ?? [])
       const coveredKeys = new Set<string>()
       const coveredIdsByRule = new Map<string, Set<string>>()
       for (const entry of input.evidence) {
@@ -2044,17 +2071,20 @@ export async function verifyMechanicalEvidence(input: {
         const key = `${lastWorkflowRule}:${lastWorkflowChange}`
         if (!obligations.some((entry) => `${entry.rule}:${entry.change}` === key)) continue
         coveredKeys.add(key)
-        const ids = coveredIdsByRule.get(lastWorkflowRule) ?? new Set<string>()
+        const ids = coveredIdsByRule.get(key) ?? new Set<string>()
         for (const id of lastWorkflowCoveredIds) ids.add(id.toLowerCase())
-        coveredIdsByRule.set(lastWorkflowRule, ids)
+        coveredIdsByRule.set(key, ids)
       }
-      covered = obligations.every(
-        (entry) =>
-          coveredKeys.has(`${entry.rule}:${entry.change}`) &&
-          (entry.rule !== 'task-review' ||
-            mentionedIds.size === 0 ||
-            [...mentionedIds].every((id) => coveredIdsByRule.get(entry.rule)?.has(id) === true)),
-      )
+      covered = obligations.every((entry) => {
+        const key = `${entry.rule}:${entry.change}`
+        if (!coveredKeys.has(key)) return false
+        if (entry.rule !== 'task-review') return true
+        const requiredIds = obligationTaskIds(criterion, entry)
+        return (
+          requiredIds.length === 0 ||
+          requiredIds.every((id) => coveredIdsByRule.get(key)?.has(id) === true)
+        )
+      })
       if (!covered) mechanicalGaps.push(criterion)
     } else if (simpleFile === null) {
       let hasFileEvidence = false
@@ -2695,18 +2725,18 @@ export class GoalControllerRuntime {
           return
         }
       }
+      const incomingWait =
+        trigger.event.kind === 'worker-event' ? trigger.event.technicalWaitUntil : undefined
       const retried = await this.applyGoalAction(
         agent,
         goal,
         deferredAction,
-        trigger.event.kind === 'worker-event' &&
-          trigger.event.technicalWaitUntil !== undefined &&
-          trigger.event.technicalWaitUntil > now
+        incomingWait !== undefined && incomingWait > now
           ? {
               ...storedRecord,
               technicalWaitUntil: Math.max(
                 storedRecord.technicalWaitUntil ?? 0,
-                trigger.event.technicalWaitUntil,
+                incomingWait,
               ),
             }
           : storedRecord,
@@ -3031,6 +3061,7 @@ export class GoalControllerRuntime {
     ) {
       const assessmentEvent: ControllerEvent =
         event.kind === 'worker-event' ? event : { kind: 'worker-event', ...pendingEvidence }
+      const beforeAssessmentOwner = ownerMessageSignature(agent)
       try {
         const assessment = await this.deps.independentWorkCheck({
           agent,
@@ -3038,6 +3069,10 @@ export class GoalControllerRuntime {
           blocker: previousRecord.blocker,
           event: assessmentEvent,
         })
+        if (ownerMessageSignature(agent) !== beforeAssessmentOwner) {
+          this.enqueue(state, { event: { kind: 'owner-message' } })
+          return
+        }
         if (assessment?.independentWork === true) {
           independentWork = true
           independentWorkAction = assessment.nextAction

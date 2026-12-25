@@ -1268,6 +1268,12 @@ function reconstructJournalDependency(events, goal) {
         if (event.type !== 'goal/change')
             continue;
         const data = event.data;
+        if (data.operation === 'edit' &&
+            latest !== undefined &&
+            typeof data.goal?.objective === 'string' &&
+            data.goal.objective !== latest.objective) {
+            latest = undefined;
+        }
         if (data.operation !== 'block' || data.goal?.phase !== 'blocked')
             continue;
         if (data.goal.id !== undefined && data.goal.id !== goal.id)
@@ -1280,6 +1286,7 @@ function reconstructJournalDependency(events, goal) {
             message: data.goal.blockedReason.message,
             objective: typeof data.goal.objective === 'string' ? data.goal.objective : goal.objective,
             revision: typeof data.goal.revision === 'number' ? data.goal.revision : goal.revision,
+            time: typeof event.time === 'number' ? event.time : (goal.updatedAt ?? Date.now()),
         };
     }
     if (latest === undefined || latest.objective !== goal.objective)
@@ -1288,7 +1295,7 @@ function reconstructJournalDependency(events, goal) {
         ...goal,
         phase: 'blocked',
         blockedReason: { code: 'owner-action-required', message: latest.message },
-    }, goal.updatedAt ?? Date.now());
+    }, latest.time);
     return { ...blocker, revision: goal.revision };
 }
 function latestJournalBlockRevision(events, goal) {
@@ -1396,6 +1403,18 @@ function requiredWorkflowObligations(criterion) {
         seen.add(key);
         return true;
     });
+}
+function obligationTaskIds(criterion, obligation) {
+    const escapedRule = obligation.rule.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+    const escapedChange = obligation.change.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+    const pattern = new RegExp(`\\b${escapedRule}\\b[^\\r\\n]{0,80}?\\b(?:for|of|on)\\s+${escapedChange}([^\\r\\n]*)`, 'giu');
+    const ids = new Set();
+    for (const match of criterion.matchAll(pattern)) {
+        const tail = (match[1] ?? '').split(/\b(?:task-review|spec-review|integration-review)\b/iu)[0] ?? '';
+        for (const id of tail.toLowerCase().match(/[0-9a-f]{16}/gu) ?? [])
+            ids.add(id);
+    }
+    return [...ids];
 }
 /** Mechanical verification of current workspace artifact and Workflows PASS-record evidence. */
 export async function verifyMechanicalEvidence(input) {
@@ -1567,7 +1586,6 @@ export async function verifyMechanicalEvidence(input) {
         const simpleFile = SIMPLE_FILE_CRITERION.exec(criterion.trim());
         const obligations = simpleFile === null ? requiredWorkflowObligations(criterion) : [];
         if (simpleFile === null && obligations.length > 0) {
-            const mentionedIds = new Set(criterion.toLowerCase().match(/[0-9a-f]{16}/gu) ?? []);
             const coveredKeys = new Set();
             const coveredIdsByRule = new Map();
             for (const entry of input.evidence) {
@@ -1599,15 +1617,21 @@ export async function verifyMechanicalEvidence(input) {
                 if (!obligations.some((entry) => `${entry.rule}:${entry.change}` === key))
                     continue;
                 coveredKeys.add(key);
-                const ids = coveredIdsByRule.get(lastWorkflowRule) ?? new Set();
+                const ids = coveredIdsByRule.get(key) ?? new Set();
                 for (const id of lastWorkflowCoveredIds)
                     ids.add(id.toLowerCase());
-                coveredIdsByRule.set(lastWorkflowRule, ids);
+                coveredIdsByRule.set(key, ids);
             }
-            covered = obligations.every((entry) => coveredKeys.has(`${entry.rule}:${entry.change}`) &&
-                (entry.rule !== 'task-review' ||
-                    mentionedIds.size === 0 ||
-                    [...mentionedIds].every((id) => coveredIdsByRule.get(entry.rule)?.has(id) === true)));
+            covered = obligations.every((entry) => {
+                const key = `${entry.rule}:${entry.change}`;
+                if (!coveredKeys.has(key))
+                    return false;
+                if (entry.rule !== 'task-review')
+                    return true;
+                const requiredIds = obligationTaskIds(criterion, entry);
+                return (requiredIds.length === 0 ||
+                    requiredIds.every((id) => coveredIdsByRule.get(key)?.has(id) === true));
+            });
             if (!covered)
                 mechanicalGaps.push(criterion);
         }
@@ -2236,12 +2260,11 @@ export class GoalControllerRuntime {
                     return;
                 }
             }
-            const retried = await this.applyGoalAction(agent, goal, deferredAction, trigger.event.kind === 'worker-event' &&
-                trigger.event.technicalWaitUntil !== undefined &&
-                trigger.event.technicalWaitUntil > now
+            const incomingWait = trigger.event.kind === 'worker-event' ? trigger.event.technicalWaitUntil : undefined;
+            const retried = await this.applyGoalAction(agent, goal, deferredAction, incomingWait !== undefined && incomingWait > now
                 ? {
                     ...storedRecord,
-                    technicalWaitUntil: Math.max(storedRecord.technicalWaitUntil ?? 0, trigger.event.technicalWaitUntil),
+                    technicalWaitUntil: Math.max(storedRecord.technicalWaitUntil ?? 0, incomingWait),
                 }
                 : storedRecord, storedRecord.blocker);
             let record = retried?.record ?? storedRecord;
@@ -2512,6 +2535,7 @@ export class GoalControllerRuntime {
             goal !== undefined &&
             this.deps.independentWorkCheck !== undefined) {
             const assessmentEvent = event.kind === 'worker-event' ? event : { kind: 'worker-event', ...pendingEvidence };
+            const beforeAssessmentOwner = ownerMessageSignature(agent);
             try {
                 const assessment = await this.deps.independentWorkCheck({
                     agent,
@@ -2519,6 +2543,10 @@ export class GoalControllerRuntime {
                     blocker: previousRecord.blocker,
                     event: assessmentEvent,
                 });
+                if (ownerMessageSignature(agent) !== beforeAssessmentOwner) {
+                    this.enqueue(state, { event: { kind: 'owner-message' } });
+                    return;
+                }
                 if (assessment?.independentWork === true) {
                     independentWork = true;
                     independentWorkAction = assessment.nextAction;

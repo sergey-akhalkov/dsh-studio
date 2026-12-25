@@ -745,6 +745,14 @@ function reconcileGoalState(previous, goal, event, options) {
                 record: withDefined(record, {
                     state: 'PAUSED',
                     pausedAt: now,
+                    ...(previous.objective === goal.objective && previous.outstandingDependency !== undefined
+                        ? {
+                            outstandingDependency: {
+                                ...previous.outstandingDependency,
+                                revision: goal.revision,
+                            },
+                        }
+                        : {}),
                     nextAction: undefined,
                     nextDueAt: undefined,
                     lastDecision: { at: now, code: 'paused', reason: 'owner paused the goal' },
@@ -948,7 +956,16 @@ function reconcileGoalState(previous, goal, event, options) {
             };
         }
         return {
-            record,
+            record: previous.objective === goal.objective &&
+                previous.outstandingDependency !== undefined &&
+                record.outstandingDependency === undefined
+                ? withDefined(record, {
+                    outstandingDependency: {
+                        ...previous.outstandingDependency,
+                        revision: goal.revision,
+                    },
+                })
+                : record,
             changed: true,
             ...(cancelAttempt ? { cancelAttempt: true, technicalCancel: true } : {}),
         };
@@ -1859,7 +1876,6 @@ export function decide(input) {
                 }
                 record = withDefined(record, {
                     corrections: boundedPush(record.corrections, `Blocker rejected: ${detail}`),
-                    outstandingDependency: undefined,
                     nextAction: validation.nextAction,
                     lastDecision: { at: now, code: 'blocker-rejected', reason: detail },
                 });
@@ -2360,11 +2376,13 @@ export function decide(input) {
             }
         }
         else if (event.kind === 'guard-reset' ||
+            event.kind === 'dependency-cleared' ||
             event.kind === 'worker-event' ||
             event.kind === 'owner-input' ||
             event.kind === 'owner-message' ||
             event.kind === 'checkpoint') {
-            const providedWait = event.technicalWaitUntil ?? options.technicalWaitUntil;
+            const providedWait = event.technicalWaitUntil ??
+                options.technicalWaitUntil;
             if (event.kind === 'worker-event' && (event.detail?.trim().length ?? 0) > 0) {
                 record = withDefined(record, {
                     progress: boundedPush(record.progress, `worker evidence: ${event.detail}`),
