@@ -11689,7 +11689,9 @@ describe('owned review at runtime', { timeout: 300_000 }, () => {
       gateTexts(host).filter(
         (text) =>
           text.includes('retry it with workflows resume') ||
-          text.includes('the review gate has no refusal budget'),
+          text.includes(
+            'the per-turn refusal bound does not settle or release the review obligation',
+          ),
       ).length
     await host.emit(
       'agent/pre-step',
@@ -15176,6 +15178,156 @@ describe('user-clicked archive authorization', () => {
       kind: 'adoption',
       change: 'auth',
     })
+  })
+
+  it('completes pending exceptional-publication rollback before authorizing a click', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    await completeChange(workspace)
+    const { taskIdOf } = await import('../src/host/tasks.ts')
+    const { beginPendingPublication, readPendingPublications } = await import(
+      '../src/host/publication-journal.ts'
+    )
+    const taskId = taskIdOf('Complete work')
+    const approvalRelative = `openspec/changes/auth/reviews/${taskId}.json`
+    const approvalPath = join(workspace, approvalRelative)
+    const recordRelative = `.dsh/workflows/records/task-review/auth/tasks/${taskId}.json`
+    const recordPath = join(workspace, recordRelative)
+    await mkdir(join(recordPath, '..'), { recursive: true })
+    await mkdir(join(workspace, 'openspec', 'changes', 'auth', 'reviews'), { recursive: true })
+    const time = '2026-12-19T00:00:00.000Z'
+    await writeFile(
+      recordPath,
+      `${JSON.stringify({
+        definition: 'task-review',
+        rule: 'task-review',
+        change: 'auth',
+        phase: 'task',
+        scope: 'task',
+        taskId,
+        digest: 'a'.repeat(64),
+        verdict: 'FINDINGS',
+        findings: [
+          { severity: 'P0', class: 'missing-test', title: 'Open', evidence: 'x', fix: 'y' },
+        ],
+        target: { provider: 'spawn' },
+        time,
+      })}\n`,
+      'utf8',
+    )
+    await beginPendingPublication(workspace, {
+      change: 'auth',
+      runId: 'run-new',
+      recordPath: recordRelative,
+      approvalTime: time,
+      paths: [{ path: approvalRelative }],
+    })
+    await writeFile(
+      approvalPath,
+      `${JSON.stringify({
+        rule: 'task-review',
+        change: 'auth',
+        scope: 'task',
+        taskId,
+        digest: 'a'.repeat(64),
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'spawn' },
+        time,
+      })}\n`,
+      'utf8',
+    )
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const result = await serviceOf(host).authorizeAndCheck(workspace, 'auth')
+    expect(result).toEqual({ ok: true })
+    expect(readPendingPublications(workspace)).toEqual({ kind: 'none' })
+    await expect(readFile(approvalPath, 'utf8')).rejects.toThrow()
+    const prior = JSON.parse(await readFile(recordPath, 'utf8')) as { verdict?: string }
+    expect(prior.verdict).toBe('FINDINGS')
+  })
+
+  it('refuses a click while an unfinished approval stays staged and completes after index release', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    await writeFile(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
+    await completeChange(workspace)
+    const git = (...args: string[]): string =>
+      execFileSync('git', args, { cwd: workspace, encoding: 'utf8' }).trim()
+    git('init')
+    git('config', 'user.name', 'archive-rollback-test')
+    git('config', 'user.email', 'archive-rollback-test@example.test')
+    git('add', '-A')
+    git('commit', '-m', 'complete change')
+    const { taskIdOf } = await import('../src/host/tasks.ts')
+    const { beginPendingPublication, readPendingPublications } = await import(
+      '../src/host/publication-journal.ts'
+    )
+    const taskId = taskIdOf('Complete work')
+    const approvalRelative = `openspec/changes/auth/reviews/${taskId}.json`
+    const approvalPath = join(workspace, approvalRelative)
+    const recordRelative = `.dsh/workflows/records/task-review/auth/tasks/${taskId}.json`
+    const recordPath = join(workspace, recordRelative)
+    await mkdir(join(recordPath, '..'), { recursive: true })
+    await mkdir(join(workspace, 'openspec', 'changes', 'auth', 'reviews'), { recursive: true })
+    const time = '2026-12-19T00:00:00.000Z'
+    await writeFile(
+      recordPath,
+      `${JSON.stringify({
+        definition: 'task-review',
+        rule: 'task-review',
+        change: 'auth',
+        phase: 'task',
+        scope: 'task',
+        taskId,
+        digest: 'a'.repeat(64),
+        verdict: 'FINDINGS',
+        findings: [
+          { severity: 'P0', class: 'missing-test', title: 'Open', evidence: 'x', fix: 'y' },
+        ],
+        target: { provider: 'spawn' },
+        time,
+      })}\n`,
+      'utf8',
+    )
+    await beginPendingPublication(workspace, {
+      change: 'auth',
+      runId: 'run-new',
+      recordPath: recordRelative,
+      approvalTime: time,
+      paths: [{ path: approvalRelative }],
+    })
+    await writeFile(
+      approvalPath,
+      `${JSON.stringify({
+        rule: 'task-review',
+        change: 'auth',
+        scope: 'task',
+        taskId,
+        digest: 'a'.repeat(64),
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'spawn' },
+        time,
+      })}\n`,
+      'utf8',
+    )
+    git('add', '--', approvalRelative)
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const refused = await serviceOf(host).authorizeAndCheck(workspace, 'auth')
+    expect(refused.ok).toBe(false)
+    if (!refused.ok) expect(refused.reason).toContain('pending exceptional-publication rollback')
+    expect(readPendingPublications(workspace).kind).toBe('ok')
+    expect(git('ls-files', '--', approvalRelative)).toBe(approvalRelative)
+    git('rm', '--cached', '--quiet', '--', approvalRelative)
+    const allowed = await serviceOf(host).authorizeAndCheck(workspace, 'auth')
+    expect(allowed).toEqual({ ok: true })
+    expect(readPendingPublications(workspace)).toEqual({ kind: 'none' })
+    await expect(readFile(approvalPath, 'utf8')).rejects.toThrow()
+    expect(git('ls-files', '--', approvalRelative)).toBe('')
   })
 
   it('refuses a click without the current PASS record', async () => {
@@ -20320,6 +20472,10 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
           options.reviewer !== undefined
             ? options.reviewer(activations.length, digest)
             : (() => {
+                const focused = /^## Previous findings$/mu.test(instruction)
+                const priorIds = focused
+                  ? [...instruction.matchAll(/^- (f\d+) \[/gmu)].map((match) => match[1] as string)
+                  : []
                 const findings =
                   activations.length === 1
                     ? [
@@ -20336,6 +20492,9 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
                   digest,
                   verdict: findings.length === 0 ? 'PASS' : 'FINDINGS',
                   findings,
+                  ...(focused
+                    ? { previous: priorIds.map((id) => ({ id, status: 'closed' })) }
+                    : {}),
                 })}\n\`\`\``
               })()
         return {
@@ -23019,6 +23178,150 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     delete process.env.DSH_WORKFLOWS_HOST_KEY
   }, 120_000)
 
+  it('reports four FINDINGS units and one terminal ERROR in a real all-suppressed batch', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { dir } = await reviewWorkspace()
+    const { currentSpecDigest } = await import('../src/host/evidence.ts')
+    const { defaultGit } = await import('../src/host/git.ts')
+    const { reviewInputTree } = await import('../src/host/review-snapshot.ts')
+    const { resolveSectionReview } = await import('../src/host/index.ts')
+    const { sectionReviewDigest } = await import('../src/host/review.ts')
+    const { sectionRecordId, taskSections } = await import('../src/host/tasks.ts')
+    const tasks = Array.from(
+      { length: 5 },
+      (_, index) =>
+        `## ${String(index + 1)}. Unit ${String(index + 1)}\n\n- [x] ${String(index + 1)}.1 Task ${String(index + 1)}\n`,
+    ).join('\n')
+    const tasksPath = `# Tasks\n\n${tasks}`
+    const changeDir = join(dir, 'openspec', 'changes', 'auth')
+    await writeFile(join(changeDir, 'tasks.md'), tasksPath, 'utf8')
+    const specDigest = await currentSpecDigest(dir, 'auth')
+    if (specDigest === undefined) throw new Error('the fixture spec digest is missing')
+    const specRecord = join(dir, '.dsh', 'workflows', 'records', 'spec-review', 'auth', 'spec.json')
+    await mkdir(join(specRecord, '..'), { recursive: true })
+    await writeFile(
+      specRecord,
+      `${JSON.stringify({
+        rule: 'spec-review',
+        change: 'auth',
+        phase: 'spec',
+        scope: 'whole',
+        digest: specDigest,
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'spawn' },
+        reviewer: 'codex',
+        time: '2026-01-01T00:00:00.000Z',
+      })}\n`,
+      'utf8',
+    )
+    const tree = await reviewInputTree(
+      dir,
+      { dir: changeDir },
+      defaultGit,
+      AbortSignal.timeout(30_000),
+    )
+    for (const [index, parsed] of taskSections(tasksPath).entries()) {
+      if (parsed.key === '' || parsed.covered.length === 0) continue
+      const section = resolveSectionReview(
+        tasksPath,
+        {
+          key: parsed.key,
+          taskIds: parsed.covered.map((task) => task.id),
+          recordId: sectionRecordId(parsed.key),
+        },
+        'auth',
+        false,
+      )
+      const recordId = sectionRecordId(parsed.key)
+      const recordPath = join(
+        dir,
+        '.dsh',
+        'workflows',
+        'records',
+        'task-review',
+        'auth',
+        'tasks',
+        `${recordId}.json`,
+      )
+      await mkdir(join(recordPath, '..'), { recursive: true })
+      const isError = parsed.key === '5'
+      await writeFile(
+        recordPath,
+        `${JSON.stringify({
+          definition: 'task-review',
+          rule: 'task-review',
+          change: 'auth',
+          phase: 'task',
+          scope: 'task',
+          taskId: recordId,
+          section: parsed.key,
+          sectionTitle: section.title,
+          taskIds: section.covered.map((task) => task.id),
+          digest: sectionReviewDigest(section, specDigest, tree),
+          verdict: isError ? 'ERROR' : 'FINDINGS',
+          findings: isError
+            ? []
+            : [
+                {
+                  severity: 'P0',
+                  class: 'state-persistence',
+                  title: `Finding ${String(index + 1)}`,
+                  evidence: 'a probe fails',
+                  fix: 'repair the finding',
+                },
+              ],
+          ...(isError
+            ? {
+                failureClass: 'invalid-output',
+                error: 'the reviewer returned prose only',
+              }
+            : {}),
+          target: { provider: 'spawn' },
+          reviewer: 'codex',
+          time: '2026-01-01T00:00:00.000Z',
+        })}\n`,
+        'utf8',
+      )
+    }
+    const involvement = join(dir, '.dsh', 'workflows', 'involvement', 'session-1.json')
+    await mkdir(join(involvement, '..'), { recursive: true })
+    await writeFile(involvement, `${JSON.stringify({ changes: ['auth'], at: 1 })}\n`, 'utf8')
+    const activations: string[] = []
+    const host = fakeHost(dir, {
+      subagents: {
+        getProvider: (provider: string) => (provider === 'codex-subagent' ? {} : undefined),
+        startActivation: async (spec: { prompt: Array<{ text: string }> }) => {
+          activations.push(spec.prompt.map((block) => block.text).join('\n'))
+          throw new Error('a suppressed batch must not activate a reviewer')
+        },
+      },
+    })
+    apply(host.ctx as never, {
+      reviewers: { codex: { provider: 'codex-subagent' } },
+      reviewAutostart: false,
+    })
+    const text = await runStart(host, { action: 'start', all: true })
+    expect(text.split('\n')[0]).toBe(
+      '5 due review units: 0 started, 5 suppressed, 0 refused, 0 already live',
+    )
+    for (const index of [1, 2, 3, 4]) {
+      expect(text).toContain(
+        `auth task-review ${String(index)}. Unit ${String(index)}: suppressed (needs_repair:`,
+      )
+    }
+    expect(text).toContain(
+      'auth task-review 5. Unit 5: suppressed (review_error: ERROR (invalid-output)',
+    )
+    expect(text).toContain('0 reviews started: every due review unit is suppressed')
+    expect(text).toContain('- needs_repair:')
+    expect(text).toContain('- review_error (invalid-output):')
+    expect(text).not.toContain('no due review units')
+    expect(text).not.toMatch(/\bPASS\b|\bVIOLATION\b/u)
+    expect(activations).toHaveLength(0)
+    delete process.env.DSH_WORKFLOWS_HOST_KEY
+  }, 120_000)
+
   it('refuses an exceptional round until the canonical commit guard is selected', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const { dir, taskId } = await reviewWorkspace()
@@ -23048,6 +23351,10 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
         const instruction = spec.prompt.map((block) => block.text).join('\n')
         activations.push(instruction)
         const digest = /- Digest: ([a-f0-9]{64})/u.exec(instruction)?.[1] ?? ''
+        const focused = /^## Previous findings$/mu.test(instruction)
+        const priorIds = focused
+          ? [...instruction.matchAll(/^- (f\d+) \[/gmu)].map((match) => match[1] as string)
+          : []
         const findings =
           activations.length === 1
             ? [
@@ -23070,6 +23377,9 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
                   digest,
                   verdict: findings.length === 0 ? 'PASS' : 'FINDINGS',
                   findings,
+                  ...(focused
+                    ? { previous: priorIds.map((id) => ({ id, status: 'closed' })) }
+                    : {}),
                 })}\n\`\`\``,
               },
             ],
@@ -23136,6 +23446,56 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     })
     await waitFor(() => activations.length >= 2, 30_000)
     expect(activations).toHaveLength(2)
+    await waitFor(async () => {
+      const record = JSON.parse(await readFile(recordPath, 'utf8').catch(() => '{}')) as {
+        verdict?: string
+      }
+      return record.verdict === 'PASS'
+    }, 30_000)
+    const approval = JSON.parse(await readFile(approvalPath, 'utf8')) as {
+      verdict?: string
+      taskId?: string
+    }
+    expect(approval).toMatchObject({ verdict: 'PASS', taskId })
+    expect(activations).toHaveLength(2)
+    delete process.env.DSH_WORKFLOWS_HOST_KEY
+  }, 120_000)
+
+  it('activates nothing when the settled record changes after the owner confirms', async () => {
+    let mutate: (() => Promise<void>) | undefined
+    let asks = 0
+    const fixture = await exceptionalReviewFixture({
+      ask: async (request) => {
+        asks += 1
+        await mutate?.()
+        return {
+          answers: request.questions.map((question) => ({
+            id: question.id,
+            selected: ['yes'],
+          })),
+        }
+      },
+    })
+    await fixture.startFindings()
+    expect(fixture.activations).toHaveLength(1)
+    mutate = async () => {
+      const record = JSON.parse(await readFile(fixture.recordPath, 'utf8')) as {
+        findings: Array<{ title: string }>
+      }
+      const first = record.findings[0]
+      if (first !== undefined) first.title = 'Changed before activation'
+      await writeFile(fixture.recordPath, `${JSON.stringify(record)}\n`, 'utf8')
+    }
+    await runStart(fixture.host, fixture.override).catch(() => undefined)
+    await waitFor(() => asks === 1, 5_000)
+    await new Promise((resolve) => setTimeout(resolve, 350))
+    expect(fixture.activations).toHaveLength(1)
+    const current = JSON.parse(await readFile(fixture.recordPath, 'utf8')) as {
+      verdict?: string
+      findings?: Array<{ title?: string }>
+    }
+    expect(current.verdict).toBe('FINDINGS')
+    expect(current.findings?.[0]?.title).toBe('Changed before activation')
     delete process.env.DSH_WORKFLOWS_HOST_KEY
   }, 120_000)
 

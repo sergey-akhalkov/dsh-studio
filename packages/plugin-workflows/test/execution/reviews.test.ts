@@ -310,7 +310,7 @@ function sectionReviewRecord(input: {
       input.verdict === 'FINDINGS'
         ? [
             {
-              severity: 'P1',
+              severity: 'P0',
               class: 'other',
               title: 'Fix the bug',
               evidence: 'src/alpha/app.ts line 1',
@@ -3570,7 +3570,7 @@ describe('Change Lead delivery, review handoffs and archive readiness', () => {
     ).toMatchObject({ ok: false, code: 'MISSING_INTEGRATION_PASS' })
   })
 
-  it('routes only reproduced P0 whole-spec findings to the accountable lead and keeps P1 observations non-blocking', async () => {
+  it('routes reproduced P0 and blocking P1 conformance findings and keeps non-blocking P1 observations non-blocking', async () => {
     const { root } = await repository()
     await write(root, 'openspec/changes/auth/tasks.md', '# Tasks\n\n## 1. Work\n\n- [x] 1.1 Done\n')
     const digest = await currentSpecDigest(root, 'auth')
@@ -3615,6 +3615,30 @@ describe('Change Lead delivery, review handoffs and archive readiness', () => {
       changeLead: binding,
     })
     expect(routed).toMatchObject({
+      ok: true,
+      route: { unitKey: 'spec:whole', accountableOwner: 'lead-1', status: 'correction_assigned' },
+    })
+    expect(
+      await routeManagedFindings({
+        workspace: root,
+        change: 'auth',
+        definition,
+        record: record({
+          runId: 'spec-conformance-p1-run',
+          findings: [
+            {
+              severity: 'P1',
+              class: 'spec-conformance',
+              title: 'Approved scenario is not implemented',
+              evidence: 'the requirement scenario fails',
+              fix: 'implement the approved scenario',
+            },
+          ],
+        }),
+        accountableOwner: 'lead-1',
+        changeLead: binding,
+      }),
+    ).toMatchObject({
       ok: true,
       route: { unitKey: 'spec:whole', accountableOwner: 'lead-1', status: 'correction_assigned' },
     })

@@ -1492,6 +1492,108 @@ describe('owner-authorized exceptional unchanged round', () => {
     expect(await readFile(recordFile, 'utf8')).toBe(priorBytes)
     restarted.dispose()
   })
+
+  it('preserves prior FINDINGS after exhausted exceptional transport retries', async () => {
+    const { root, digest } = await reviewWorkspace()
+    const written = await writeLocalReviewRecord(root, {
+      definition: 'spec-review',
+      rule: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest,
+      verdict: 'FINDINGS',
+      findings: [
+        {
+          severity: 'P0',
+          class: 'state-persistence',
+          title: 'Lost state',
+          evidence: 'the state is lost',
+          fix: 'repair the state',
+        },
+      ],
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      time: new Date().toISOString(),
+    })
+    expect(written.ok).toBe(true)
+    const recordFile = join(
+      root,
+      localReviewRecordPath({
+        definition: 'spec-review',
+        change: 'auth',
+        phase: 'spec',
+        scope: 'whole',
+      }),
+    )
+    const priorBytes = await readFile(recordFile, 'utf8')
+    const persisted: WorkflowRun[] = []
+    let calls = 0
+    const until = async (condition: () => boolean): Promise<void> => {
+      for (let attempt = 0; attempt < 400; attempt += 1) {
+        if (condition()) return
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      throw new Error(
+        `condition not reached: persisted=${String(persisted.length)} calls=${String(calls)}`,
+      )
+    }
+    const scheduler = scheduledWithSignals(
+      limitsFor({ maxAttempts: 2, baseDelayMs: 0, maxDelayMs: 0 }),
+      {
+        persistRun: async (_workspace, run) => {
+          persisted.push(run)
+          return run
+        },
+        discardSnapshot: async () => undefined,
+        ownerOverrideApplies: (runId) => runId === 'granted-exhausted',
+      },
+    )
+    const runner: SubagentRunner = {
+      run: async () => {
+        calls += 1
+        throw new Error('active child limit reached')
+      },
+    }
+    const granted = requestFor(root, digest, {
+      runner,
+      run: {
+        ...requestFor(root, digest).run,
+        id: 'granted-exhausted',
+        context: { name: 'auth', ownerOverrideGrant: 'grant-1' },
+      },
+    })
+    try {
+      await scheduler.enqueue({
+        workspace: root,
+        run: granted.run,
+        request: granted,
+        rule: 'spec-review',
+        change: 'auth',
+        digest,
+      })
+      await until(() => calls === 2 && persisted.some((run) => run.status === 'failed'))
+      expect(persisted.some((run) => run.status === 'failed')).toBe(true)
+      expect(await readFile(recordFile, 'utf8')).toBe(priorBytes)
+      const ordinary = requestFor(root, digest, { runner })
+      await scheduler.enqueue({
+        workspace: root,
+        run: ordinary.run,
+        request: ordinary,
+        rule: 'spec-review',
+        change: 'auth',
+        digest,
+      })
+      await until(() => persisted.length >= 2)
+      expect(calls).toBe(2)
+      expect(await readFile(recordFile, 'utf8')).toBe(priorBytes)
+      expect((JSON.parse(await readFile(recordFile, 'utf8')) as ReviewRecord).verdict).toBe(
+        'FINDINGS',
+      )
+    } finally {
+      scheduler.dispose()
+    }
+  })
 })
 
 describe('review scheduler cancellation and phase boundaries', () => {
@@ -2891,7 +2993,7 @@ describe('review scheduler retries and publication', () => {
     )
     expect(step?.reason).toContain('state-persistence (2)')
     expect(step?.reason).toContain(
-      'fix reproduced P0 blockers and blocking conformance gaps, defer only non-blocking P1 observations in local review records, and re-review after the reviewed inputs change',
+      'fix reproduced P0 blockers and blocking conformance gaps at either severity, including P1 conformance gaps, defer only non-blocking P1 observations in local review records, and re-review after the reviewed inputs change',
     )
     expect(step?.reason).toContain('then re-review the repaired unit')
     expect(step?.reason).not.toContain('fix the findings')

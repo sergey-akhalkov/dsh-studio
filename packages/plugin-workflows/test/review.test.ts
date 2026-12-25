@@ -5193,7 +5193,7 @@ describe('stored verdict settlement', () => {
     expect(stored?.reason).toContain('FINDINGS')
     expect(stored?.reason).not.toContain('start a fresh round')
     expect(stored?.reason).toContain(
-      'fix reproduced P0 blockers and blocking conformance gaps, defer only non-blocking P1 observations in local review records, and re-review after the reviewed inputs change',
+      'fix reproduced P0 blockers and blocking conformance gaps at either severity, including P1 conformance gaps, defer only non-blocking P1 observations in local review records, and re-review after the reviewed inputs change',
     )
     expect(stored?.reason).toContain('then re-review the repaired unit')
     expect(stored?.reason).toContain('concentrated classes: path-boundary (2)')
@@ -6355,7 +6355,7 @@ describe('review prompt guidance', () => {
 
 describe('mixed findings guidance', () => {
   const guidance =
-    'fix reproduced P0 blockers and blocking conformance gaps, defer only non-blocking P1 observations in local review records, and re-review after the reviewed inputs change'
+    'fix reproduced P0 blockers and blocking conformance gaps at either severity, including P1 conformance gaps, defer only non-blocking P1 observations in local review records, and re-review after the reviewed inputs change'
 
   async function checkedTask(): Promise<{
     root: string

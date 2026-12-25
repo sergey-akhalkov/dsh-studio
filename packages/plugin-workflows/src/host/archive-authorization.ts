@@ -70,7 +70,7 @@ export async function decideArchiveAuthorization(
         ? { ok: true }
         : {
             ok: false,
-            text: `the task list is complete and ${conformance.detail}; ${integrationFreshReviewRemedy(change)}`,
+            text: `the task list is complete and ${conformance.detail}${conformance.freshReview === false ? '' : `; ${integrationFreshReviewRemedy(change)}`}`,
           }
     }
   } catch {

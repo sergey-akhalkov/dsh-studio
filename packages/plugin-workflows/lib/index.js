@@ -968,7 +968,10 @@ function settledWholeScopeSuppression(definition, change, settled) {
     if (isCyberPolicyRecord(settled.record)) {
         return `the ${definition.id} review is settled on ${settled.verdict} (digest: ${settled.digest}, record: ${settled.recordPath}); ${policyRefusalGuidance(settled.record, settled.recordPath)}; ${remedy}`;
     }
-    return `the ${definition.id} review is settled on ${settled.verdict} (digest: ${settled.digest}, record: ${settled.recordPath}); ${remedy}`;
+    const counts = settled.verdict === 'FINDINGS'
+        ? ` (${String(settled.record.findings.length)} P0/P1)`
+        : '';
+    return `the ${definition.id} review is settled on ${settled.verdict}${counts} (digest: ${settled.digest}, record: ${settled.recordPath}); ${remedy}`;
 }
 /**
  * The stored verdict of one whole-scope unit at its live prepared digest:
@@ -15608,7 +15611,8 @@ export function apply(ctx, config = {}, observers) {
                 runGit: defaultGit,
             });
             if (!conformance.ok) {
-                return `the archive of "${change}" is refused: the task list is complete and the current integration-review PASS is not accepted (${conformance.detail.slice(0, 300)}); ${integrationFreshReviewRemedy(change)}, or use the archive button as the explicit override`;
+                const freshReview = conformance.freshReview === false ? '' : `; ${integrationFreshReviewRemedy(change)}`;
+                return `the archive of "${change}" is refused: the task list is complete and the current integration-review PASS is not accepted (${conformance.detail.slice(0, 300)})${freshReview}, or use the archive button as the explicit override`;
             }
         }
         const merge = await readMergeState(workspace, change);

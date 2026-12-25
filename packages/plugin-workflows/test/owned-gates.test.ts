@@ -1691,7 +1691,7 @@ describe('the review unit steer', () => {
     )
     expect(text).not.toContain('start a fresh round')
     expect(text).toContain(
-      'fix reproduced P0 blockers and blocking conformance gaps, defer only non-blocking P1 observations in local review records, and re-review after the reviewed inputs change',
+      'fix reproduced P0 blockers and blocking conformance gaps at either severity, including P1 conformance gaps, defer only non-blocking P1 observations in local review records, and re-review after the reviewed inputs change',
     )
     expect(text.length).toBeLessThanOrEqual(900)
   })
@@ -1802,7 +1802,7 @@ describe('the review unit steer', () => {
       },
     }
     expect(reviewUnitSummary('change-a', unit)).toBe(
-      `change "change-a" task "1.1 Task" (0123456789abcdef): settled on FINDINGS at digest ${'d'.repeat(12)}… (record ${recordPath}); fix reproduced P0 blockers and blocking conformance gaps, defer only non-blocking P1 observations in local review records, and re-review after the reviewed inputs change`,
+      `change "change-a" task "1.1 Task" (0123456789abcdef): settled on FINDINGS at digest ${'d'.repeat(12)}… (record ${recordPath}); fix reproduced P0 blockers and blocking conformance gaps at either severity, including P1 conformance gaps, defer only non-blocking P1 observations in local review records, and re-review after the reviewed inputs change`,
     )
   })
 

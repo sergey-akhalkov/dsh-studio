@@ -951,6 +951,48 @@ describe('batch review start', () => {
     expect(calls.starts).toBe(0)
   })
 
+  it('keeps suppressed disposition guidance alongside started units in a mixed batch', async () => {
+    const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
+    const entry = definition('task-review', { settings: settings() })
+    const due: DueReviewStart[] = [
+      {
+        definition: 'task-review',
+        change: 'change-start',
+        unit: '1.1 Start',
+        selection: { change: 'change-start', section: '1' },
+      },
+      {
+        definition: 'task-review',
+        change: 'change-repair',
+        unit: '1.2 Repair',
+        selection: { change: 'change-repair', section: '1' },
+        disposition: 'needs_repair',
+        detail: 'FINDINGS at digest aaaaaaaaaaaa…; findings 1',
+      },
+      {
+        definition: 'task-review',
+        change: 'change-error',
+        unit: '1.3 Error',
+        selection: { change: 'change-error', section: '1' },
+        disposition: 'review_error',
+        recovery: 'owner_exception',
+        detail: 'ERROR (invalid-output) at digest bbbbbbbbbbbb…; findings 0',
+      },
+    ]
+    const target: WorkflowsToolHost = {
+      ...host([entry], [], calls),
+      dueReviewStarts: async () => due,
+    }
+    const text = await executeWorkflowsTool({ action: 'start', all: true }, target)
+    expect(text.split('\n')[0]).toBe(
+      '3 due review units: 1 started, 2 suppressed, 0 refused, 0 already live',
+    )
+    expect(text).not.toContain('0 reviews started: every due review unit')
+    expect(text).toContain(`- needs_repair: ${FINDINGS_REPAIR_GUIDANCE}.`)
+    expect(text).toContain('- review_error (invalid-output):')
+    expect(calls.starts).toBe(1)
+  })
+
   it('bounds the report and turns one failed start into its own refusal line', async () => {
     const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
     const entry = definition('task-review', { settings: settings() })

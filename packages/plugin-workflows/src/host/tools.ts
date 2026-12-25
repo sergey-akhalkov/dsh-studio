@@ -691,20 +691,21 @@ async function startDueReviews(host: WorkflowsToolHost, at: number): Promise<str
     lines.push(
       '0 reviews started: every due review unit is suppressed at its current reviewed inputs.',
     )
-    if (outcomes.some((entry) => entry.disposition === 'needs_repair')) {
-      lines.push(`- needs_repair: ${FINDINGS_REPAIR_GUIDANCE}.`)
-    }
-    const reviewErrors = outcomes.filter((entry) => entry.disposition === 'review_error')
-    if (reviewErrors.some((entry) => entry.recovery === 'operator_policy')) {
-      lines.push(
-        '- review_error (confirmed CYBER_POLICY refusal): use operator-confirmed /workflows retry-policy for the refused run after external resolution; no approval is granted.',
-      )
-    }
-    if (reviewErrors.some((entry) => entry.recovery !== 'operator_policy')) {
-      lines.push(
-        '- review_error (invalid-output): request the separate host-mediated owner exception for one unchanged round; it grants no approval and is not an ordinary retry.',
-      )
-    }
+  }
+  const suppressedOutcomes = outcomes.filter((entry) => entry.outcome === 'suppressed')
+  if (suppressedOutcomes.some((entry) => entry.disposition === 'needs_repair')) {
+    lines.push(`- needs_repair: ${FINDINGS_REPAIR_GUIDANCE}.`)
+  }
+  const reviewErrors = suppressedOutcomes.filter((entry) => entry.disposition === 'review_error')
+  if (reviewErrors.some((entry) => entry.recovery === 'operator_policy')) {
+    lines.push(
+      '- review_error (confirmed CYBER_POLICY refusal): use operator-confirmed /workflows retry-policy for the refused run after external resolution; no approval is granted.',
+    )
+  }
+  if (reviewErrors.some((entry) => entry.recovery !== 'operator_policy')) {
+    lines.push(
+      '- review_error (invalid-output): request the separate host-mediated owner exception for one unchanged round; it grants no approval and is not an ordinary retry.',
+    )
   }
   return lines.join('\n')
 }

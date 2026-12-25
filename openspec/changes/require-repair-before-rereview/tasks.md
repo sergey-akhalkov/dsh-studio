@@ -27,7 +27,7 @@ Serial because these groups of code share the host files `index.ts`, `gates.ts`,
 
 ## 3. Implementation conformance (serial)
 
-- [ ] 3.1 Before closing, compare the delivered tree against every goal in `proposal.md`, every decision in `design.md`, and every requirement and scenario in both delta specs (`specs/workflows/spec.md` and `specs/review-approval/spec.md`); record concrete code and test/check evidence for each, fix every discrepancy found, and rerun the affected checks until the delivered implementation and evidence conform completely.
+- [x] 3.1 Before closing, compare the delivered tree against every goal in `proposal.md`, every decision in `design.md`, and every requirement and scenario in both delta specs (`specs/workflows/spec.md` and `specs/review-approval/spec.md`); record concrete code and test/check evidence for each, fix every discrepancy found, and rerun the affected checks until the delivered implementation and evidence conform completely.
 
 ## Workflow follow-up
 

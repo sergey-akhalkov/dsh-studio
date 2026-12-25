@@ -4,7 +4,9 @@ import { cleanTransitionWorktreeCurrent, currentSpecDigest, declaresSkipSpecs, M
 import { defaultGit } from './git.js';
 import { verifyIntegrationCoverage } from './merge-authorization.js';
 import { localRecordError } from './projection.js';
+import { isTerminalReviewRecord } from './review.js';
 import { FINDINGS_REPAIR_GUIDANCE } from './review-guidance.js';
+import { isCyberPolicyRecord } from './review-policy.js';
 import { integrationConformanceLedgerDetail, readExpectedConformance } from './spec-conformance.js';
 export function integrationRecordPath(change) {
     return `.dsh/workflows/records/integration-review/${change}/integration.json`;
@@ -22,13 +24,13 @@ function findingsRefusalDetail(record) {
                 finding.blockingConformance === true));
     const p0 = findings.some((finding) => isRecord(finding) && finding.severity === 'P0');
     if (!conformanceGap && !p0) {
-        return `the current integration-review verdict is FINDINGS with only non-blocking P1 observations and no blocking conformance gap; it remains unapproved until a fresh integration review; ${FINDINGS_REPAIR_GUIDANCE}`;
+        return `the current integration-review verdict is FINDINGS with only non-blocking P1 observations and no blocking conformance gap; it remains unapproved in needs_repair and is not converted to PASS; no repair of non-blocking observations is demanded; an unchanged ordinary round is suppressed and re-review requires changed reviewed inputs, conflict coverage, or a separate host-mediated owner exception; ${FINDINGS_REPAIR_GUIDANCE}`;
     }
     const blockers = [
         ...(p0 ? ['reproduced P0 blockers'] : []),
         ...(conformanceGap ? ['blocking conformance gaps'] : []),
     ].join(' and ');
-    return `the current integration-review verdict is FINDINGS with ${blockers}; ${FINDINGS_REPAIR_GUIDANCE}; run a fresh integration review`;
+    return `the current integration-review verdict is FINDINGS with ${blockers}; ${FINDINGS_REPAIR_GUIDANCE}; re-review only after the reviewed inputs or conflict coverage change; an unchanged ordinary round is suppressed and the owner exception is a separate host-mediated action`;
 }
 export async function integrationConformanceStatus(input) {
     const runGit = input.runGit ?? defaultGit;
@@ -86,11 +88,39 @@ export async function integrationConformanceStatus(input) {
         };
     }
     if (parsed.verdict !== 'PASS') {
+        if (parsed.verdict === 'FINDINGS') {
+            return {
+                ok: false,
+                detail: findingsRefusalDetail(parsed),
+                freshReview: false,
+            };
+        }
+        if (parsed.verdict === 'ERROR') {
+            const failureClass = typeof parsed.failureClass === 'string' ? ` (${parsed.failureClass})` : '';
+            const detail = typeof parsed.error === 'string' ? `: ${parsed.error.slice(0, 160)}` : '';
+            const digest = typeof parsed.digest === 'string' ? parsed.digest : 'unknown';
+            if (isCyberPolicyRecord(parsed)) {
+                return {
+                    ok: false,
+                    detail: `the current integration-review verdict is ERROR${failureClass} under CYBER_POLICY at digest ${digest} (record ${path})${detail}; no approval was produced and repeating the unchanged request is suspended; after resolving the external issue use operator-confirmed recovery (/workflows retry-policy <runId>) for the refused run; the owner exception does not apply`,
+                    freshReview: false,
+                };
+            }
+            if (isTerminalReviewRecord(parsed)) {
+                return {
+                    ok: false,
+                    detail: `the current integration-review verdict is terminal ERROR${failureClass} at digest ${digest} (record ${path})${detail}; an unchanged ordinary round is suppressed until the reviewed inputs or conflict coverage change; the separate host-mediated owner exception may authorize one exceptional round without granting approval`,
+                    freshReview: false,
+                };
+            }
+            return {
+                ok: false,
+                detail: `the current integration-review verdict is ERROR${failureClass} at digest ${digest} (record ${path})${detail}; fix the start or transport failure and retry`,
+            };
+        }
         return {
             ok: false,
-            detail: parsed.verdict === 'FINDINGS'
-                ? findingsRefusalDetail(parsed)
-                : `the current integration-review verdict is ${String(parsed.verdict)}, not PASS; run a fresh integration review`,
+            detail: `the current integration-review verdict is ${String(parsed.verdict)}, not PASS; run a fresh integration review`,
         };
     }
     const ledgerError = integrationConformanceLedgerDetail(parsed, derived.expected);
