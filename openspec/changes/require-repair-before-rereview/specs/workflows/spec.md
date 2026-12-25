@@ -581,8 +581,8 @@ missing, stale, or superseded by an unresolved review obligation when the plan i
 non-empty. The review and archive SHALL run in the change worktree. A current integration
 `FINDINGS` or terminal `ERROR` suppresses ordinary dispatch at unchanged reviewed inputs and
 conflict coverage; only changed inputs, a new conflict resolution, or a direct owner-authorized
-exceptional round makes another round eligible. The user-clicked archive remains the explicit
-human archive override and MUST NOT grant managed merge authorization.
+exceptional round makes another round eligible, subject to integration readiness. The user-clicked
+archive remains the explicit human archive override and MUST NOT grant managed merge authorization.
 
 #### Scenario: Integration FINDINGS loops
 
@@ -741,9 +741,14 @@ resumed as verdict-less, even when the crash left the run file unstamped.
 
 When `reviewAutostart` is false, eligibility still follows the digest and coverage above, but the
 engine starts no round automatically: the due unit is reported with its explicit start command.
+
+An integration round MUST also satisfy integration readiness. After an integration `FINDINGS`,
+a change to the change artifacts moves the reviewed digest, but the integration unit waits for a
+new current whole-spec `PASS` and the remaining readiness conditions before it can start.
+
 #### Scenario: Changed whole-scope digest starts one round
 
-- **WHEN** a whole-scope unit's reviewed worktree or change artifacts change after a settled verdict and `reviewAutostart` is true
+- **WHEN** a whole-scope unit's reviewed worktree or change artifacts change after a settled verdict, the unit is eligible, and `reviewAutostart` is true
 - **THEN** the next close starts exactly one round for the unit at the new digest
 
 #### Scenario: Changed coverage starts one round
@@ -760,6 +765,11 @@ engine starts no round automatically: the due unit is reported with its explicit
 
 - **WHEN** an integration unit's applicable digest is unchanged but its required conflict resolution revision changes
 - **THEN** the unit becomes due and may start a new ordinary round
+
+#### Scenario: Changed artifacts after integration FINDINGS wait for a new whole-spec PASS
+
+- **WHEN** an integration unit settled on `FINDINGS` and its change artifacts change so the integration digest moves while the required whole-spec `PASS` is stale or missing
+- **THEN** the integration unit does not auto-start; after a new current whole-spec `PASS` restores integration readiness, the next eligible evaluation may start one integration round
 
 #### Scenario: Same source edit after PASS stays historical
 
@@ -1151,7 +1161,7 @@ historical accepted `PASS` retains its existing validity and is not made due by 
 #### Scenario: Source change after PASS stays historical
 
 - **WHEN** a section with matching accepted portable approvals has a reviewed source file changed with unchanged covered task ids and texts
-- **THEN** the snapshot digest changes but the historical `PASS` stays accepted and does not by itself make the section dispatch-due; the optional integration review covers the current worktree
+- **THEN** the snapshot digest changes but the historical `PASS` stays accepted and does not by itself make the section dispatch-due; the required integration review covers the current worktree
 
 #### Scenario: Unrelated file change leaves unit suppressed
 

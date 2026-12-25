@@ -21023,12 +21023,15 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     host: ReturnType<typeof fakeHost>
   }> {
     const tasks = '- [x] 1.1 Task\n'
-    // The section heading owns `a.txt`: the scoped digest binds only that file,
-    // so a commit elsewhere in the repository does not make the unit due.
-    const tasksPath = `# Tasks\n\n## 1. Engine \`a.txt\`\n\n${tasks}`
+    // The section heading owns the publication-journal recovery module: the
+    // scoped digest binds only that path, so a commit elsewhere in the
+    // repository does not make the unit due.
+    const ownedFile = 'packages/plugin-workflows/src/host/publication-journal.ts'
+    const tasksPath = `# Tasks\n\n## 1. Engine (owns \`${ownedFile}\`)\n\n${tasks}`
     const dir = await sectionWorkspace(tasks)
     await writeFile(join(dir, 'openspec', 'changes', 'auth', 'tasks.md'), tasksPath, 'utf8')
-    await writeFile(join(dir, 'a.txt'), 'a\n', 'utf8')
+    await mkdir(join(dir, 'packages', 'plugin-workflows', 'src', 'host'), { recursive: true })
+    await writeFile(join(dir, ownedFile), 'export const journal = 1\n', 'utf8')
     const { sectionReviewDigest } = await import('../src/host/review.ts')
     const { currentSpecDigest } = await import('../src/host/evidence.ts')
     const { reviewInputTree, scopedReviewTree } = await import('../src/host/review-snapshot.ts')
@@ -21166,9 +21169,11 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
       await new Promise((resolve) => setTimeout(resolve, 200))
       expect(await taskRuns()).toBe(0)
-      // A commit inside the owned path moves the scoped digest: exactly one round.
-      await writeFile(join(dir, 'a.txt'), 'b\n', 'utf8')
-      execFileSync('git', ['add', 'a.txt'], { cwd: dir, stdio: 'ignore' })
+      // A commit inside the owned recovery path moves the scoped digest:
+      // exactly one round.
+      const ownedFile = 'packages/plugin-workflows/src/host/publication-journal.ts'
+      await writeFile(join(dir, ownedFile), 'export const journal = 2\n', 'utf8')
+      execFileSync('git', ['add', ownedFile], { cwd: dir, stdio: 'ignore' })
       execFileSync('git', ['commit', '-m', 'feat: change the owned file'], {
         cwd: dir,
         stdio: 'ignore',

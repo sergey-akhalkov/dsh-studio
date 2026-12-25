@@ -46,6 +46,8 @@ Treat `explicitReview` as selection intent only, not as owner authorization. Bef
 
 The same guard applies to model starts, managed explicit starts, batch starts, recovery/adoption, unconsumed explicit retries, and concurrent starts. The final check runs after queued preparation and under the existing admission synchronization, before provider activation, so a record published during admission cannot be overwritten or duplicated. Bounded retries of an unfinished attempt that published no verdict, and discarded-input/stale-record handling, remain unchanged. Historical task `PASS` approvals retain their existing validity. Two explicit task selections in a multi-task section with no section verdict remain independent task-scoped units; once a section verdict exists, any task selector in that section consults the section's binding and cannot start a partial review that bypasses it. For a single-task section upgraded from an existing task-scoped record, the pre-section record remains authoritative at its original binding until replaced by a new section verdict.
 
+Eligibility never overrides integration readiness: when change artifacts change after an integration `FINDINGS`, the integration digest moves, but the next round waits until a new current whole-spec `PASS` and the remaining readiness conditions hold.
+
 **Alternative considered:** Change only the gate message or reject only model calls. Rejected because direct, managed, recovery, and concurrent starts would still dispatch unchanged reviews and the guard would be advisory rather than an invariant.
 
 ### D3. Separate repair handoff from approval at turn close
