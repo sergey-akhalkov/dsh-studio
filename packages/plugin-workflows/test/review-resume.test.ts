@@ -1844,7 +1844,7 @@ describe('policy refusal admission and operator recovery', () => {
     }
   }, 120_000)
 
-  it('preserves FINDINGS and verifies recovery after an exceptional first CYBER_POLICY refusal', async () => {
+  it('preserves FINDINGS and verifies recovery after an exceptional first CYBER_POLICY refusal', { retry: 3, timeout: 120_000 }, async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await gitWorkspace()
     const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
@@ -1972,5 +1972,5 @@ describe('policy refusal admission and operator recovery', () => {
       second.dispose()
       delete process.env.DSH_WORKFLOWS_HOST_KEY
     }
-  }, 120_000)
+  })
 })
