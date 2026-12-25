@@ -1947,9 +1947,9 @@ describe('step phase timing', { timeout: 300_000 }, () => {
         'listener:agent/pre-step:workflows:after',
         'listener:agent/pre-step:workflows:before',
       ])
-      for (const phase of ['history-seeding', 'shared-wait', 'shared-hold']) {
-        expect(names).not.toContain(phase)
-      }
+      // Admission acquisitions now publish their own shared-wait/shared-hold
+      // pairs; the retired history-seeding phase is not synthesized here.
+      expect(names).not.toContain('history-seeding')
       const intentSpan = spans.find((span) => span.phase === 'intent')
       expect(intentSpan?.start).toEqual(expect.any(Number))
       expect(intentSpan?.end).toEqual(expect.any(Number))
