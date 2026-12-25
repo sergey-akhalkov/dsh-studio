@@ -6626,6 +6626,13 @@ describe('turn-close lane dispatch', () => {
     ).toHaveLength(0)
     // The checkout, its scratch index, and its lease are gone; a stopped lease
     // renewal must not recreate them afterwards.
+    await waitFor(async () => {
+      const [snapshotEntries, scratchEntries] = await Promise.all([
+        readdir(snapshots).catch(() => [] as string[]),
+        readdir(scratch).catch(() => [] as string[]),
+      ])
+      return snapshotEntries.length === 0 && scratchEntries.length === 0
+    })
     expect(await readdir(snapshots).catch(() => [])).toHaveLength(0)
     expect(await readdir(scratch).catch(() => [])).toHaveLength(0)
     await new Promise((resolve) => setTimeout(resolve, 150))

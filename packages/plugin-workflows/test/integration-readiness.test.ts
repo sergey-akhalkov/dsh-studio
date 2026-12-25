@@ -534,7 +534,13 @@ describe('integration readiness', () => {
       change: 'auth',
       runGit: defaultGit,
     })
-    expect(readiness).toEqual({ ready: true, state: 'ready', detail: '', remedy: '' })
+    expect(readiness).toEqual({
+      ready: true,
+      state: 'ready',
+      detail: '',
+      remedy: '',
+      specDigest: expect.any(String),
+    })
   })
 
   it('clears a delivered head on re-dispatch and rejects a delivery from the old assignment', async () => {

@@ -740,7 +740,9 @@ describe('review admission transaction', () => {
       )
       await waitFor(async () => (await taskRuns('spec-review')) === 1)
       expect(digestCalls.filter((entry) => entry === 'evidence/spec-digest')).toHaveLength(0)
-      expect(faults.admissionAcquisitions).toBe(1)
+      // One pre-start wait and one reacquire after the outside-admission
+      // policy-refusal preparation; no whole-scope digest is computed.
+      expect(faults.admissionAcquisitions).toBe(2)
     } finally {
       for (const release of stub.releases.splice(0)) release()
     }
