@@ -907,4 +907,69 @@ describe('turn-close regressions', () => {
       host.dispose()
     }
   }, 30_000)
+
+  it('retains a newly applicable retro obligation after the close deadline expired', async () => {
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never, { reviewAutostart: false })
+    const realSetTimeout = globalThis.setTimeout
+    const stop = new AbortController()
+    let release: (() => Promise<void>) | undefined
+    try {
+      await emitPreStep(host, 1, 1, 'work')
+      await emitToolResult(host, 'write', 'seed-write', {
+        file_path: 'src/app.ts',
+        content: 'export const app = 1\n',
+      })
+      await emitToolResult(host, 'read', 'seed-read-1', { file_path: 'notes.md' })
+      await emitToolResult(host, 'read', 'seed-read-2', { file_path: 'notes.md' })
+      const journalPath = join(workspace, '.dsh', 'workflows', 'events', 'session-1.jsonl')
+      await waitUntil(async () => {
+        const text = await readFile(journalPath, 'utf8').catch(() => '')
+        return text.split('\n').filter((line) => line.includes('"kind":"tools/result"')).length >= 3
+      }, 'three tool observations')
+      release = await acquireFileLock(workspace, 'admission', { timeoutMs: 5_000, pollMs: 5 })
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+      })
+      try {
+        await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1, signal: stop.signal })
+        expect(pendingSteers(steerTexts(host.steers))).toHaveLength(1)
+        await vi.advanceTimersByTimeAsync(30_100)
+        await new Promise((resolve) => realSetTimeout(resolve, 100))
+        expect(
+          steerTexts(host.steers).filter((text) =>
+            text.includes('workflows close preparation timeout'),
+          ),
+        ).toHaveLength(1)
+        // The fourth call happens only after expiry: retro becomes applicable
+        // and must join the retained outcome without another warning or deadline.
+        await emitToolResult(host, 'read', 'post-expiry-read', { file_path: 'notes.md' })
+      } finally {
+        await release().catch(() => undefined)
+        release = undefined
+        vi.useRealTimers()
+      }
+      await new Promise((resolve) => realSetTimeout(resolve, 100))
+      await host.emit('agent/status', { agent: host.agent, status: 'idle' })
+      await waitUntil(async () => {
+        const runs = await listAuthenticatedRuns(workspace, auth())
+        return runs.some((run) => run.definition.id === 'retro' && run.reason === TIMEOUT_REASON)
+      }, 'post-expiry retro timeout failure')
+      const runs = await listAuthenticatedRuns(workspace, auth())
+      const retro = runs.filter((run) => run.definition.id === 'retro')
+      expect(retro).toHaveLength(1)
+      expect(retro[0]?.status).toBe('failed')
+      expect(retro[0]?.reason).toBe(TIMEOUT_REASON)
+      expect(
+        steerTexts(host.steers).filter((text) =>
+          text.includes('workflows close preparation timeout'),
+        ),
+      ).toHaveLength(1)
+    } finally {
+      if (release !== undefined) await release().catch(() => undefined)
+      vi.useRealTimers()
+      host.dispose()
+    }
+  }, 30_000)
 })

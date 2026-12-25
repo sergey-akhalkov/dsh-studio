@@ -592,6 +592,22 @@ describe('startup recovery and resume', () => {
     )
   })
 
+  it('refuses to cancel a historical close-preparation timeout failure', async () => {
+    const workspace = await tempWorkspace()
+    const stored = {
+      ...setRunStatus(intakeRun(workspace, 'auth', 1_000), 'failed', 1_200),
+      reason: 'unfulfilled (close preparation timeout)',
+    }
+    await writeRun(workspace, stored, auth())
+    await expect(cancelRun(workspace, stored.id, auth(), 2_000, 'session-1')).rejects.toThrow(
+      /historical close-preparation timeout failure; it cannot be cancelled/u,
+    )
+    await expect(cancelRun(workspace, stored.id, auth(), 3_000)).rejects.toThrow(
+      /historical close-preparation timeout failure; it cannot be cancelled/u,
+    )
+    expect(await readAuthenticatedRun(workspace, stored.id, auth())).toEqual(stored)
+  })
+
   it('reopens a failed step when a failed run resumes', async () => {
     const workspace = await tempWorkspace()
     let run = intakeRun(workspace, 'auth', 1_000)

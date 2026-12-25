@@ -156,6 +156,9 @@ export async function cancelRun(workspace, runId, auth, now = Date.now(), sessio
     if (run === undefined) {
         throw new Error(`run "${runId}" is unsigned, modified, or unreadable; it cannot be cancelled`);
     }
+    if (run.status === 'failed' && run.reason === 'unfulfilled (close preparation timeout)') {
+        throw new Error(`run "${runId}" is a historical close-preparation timeout failure; it cannot be cancelled`);
+    }
     // A completed run is authorization evidence and stays; a failed run is
     // terminal but still counts as a related run for the archive gate, so
     // clearing it is the documented recovery path for a change it dead-locked.

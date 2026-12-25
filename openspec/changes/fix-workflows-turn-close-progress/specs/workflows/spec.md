@@ -126,7 +126,7 @@ An `interrupted`, `blocked`, or `failed` run SHALL be resumable by run id at its
 
 ### Requirement: Model interface
 
-The `workflows` tool SHALL expose `list`, `start`, `resume`, `status`, `evidence`, `cancel`, and `adopt`. `start` SHALL require `allowModelStart` and user confirmation for `risk: high`. `list` SHALL name a definition whose `allowModelStart` is false as user-started and MUST NOT report it as a refused or failed model start. `resume` SHALL continue an `interrupted`, `blocked`, or `failed` run in the current session and workspace at its pending step without starting a new run, except that a failed run with the historical close-preparation timeout reason `unfulfilled (close preparation timeout)` MUST be refused without changing the stored run. `cancel` SHALL be allowed for a run of the current session or for a run whose owning agent is not executing a turn (absent or idle); while the owning agent is executing a turn the call SHALL be refused. `status` SHALL name a review step's liveness (`live`, `waiting on <runId>`, or `orphaned`). `evidence` SHALL be accepted only when the host verifies it. `adopt` SHALL request adoption of one existing change and MUST write a receipt only after the host asks the user and the user answers yes. The tool MUST NOT accept a raw script or definition, install one, or write a receipt for any other action.
+The `workflows` tool SHALL expose `list`, `start`, `resume`, `status`, `evidence`, `cancel`, and `adopt`. `start` SHALL require `allowModelStart` and user confirmation for `risk: high`. `list` SHALL name a definition whose `allowModelStart` is false as user-started and MUST NOT report it as a refused or failed model start. `resume` SHALL continue an `interrupted`, `blocked`, or `failed` run in the current session and workspace at its pending step without starting a new run, except that a failed run with the historical close-preparation timeout reason `unfulfilled (close preparation timeout)` MUST be refused without changing the stored run. `cancel` SHALL be allowed for a run of the current session or for a run whose owning agent is not executing a turn (absent or idle), except that a failed run with the historical close-preparation timeout reason `unfulfilled (close preparation timeout)` MUST be refused without changing its stored run, step or evidence; while the owning agent is executing a turn the call SHALL be refused. `status` SHALL name a review step's liveness (`live`, `waiting on <runId>`, or `orphaned`). `evidence` SHALL be accepted only when the host verifies it. `adopt` SHALL request adoption of one existing change and MUST write a receipt only after the host asks the user and the user answers yes. The tool MUST NOT accept a raw script or definition, install one, or write a receipt for any other action.
 
 #### Scenario: List definitions
 
@@ -158,6 +158,11 @@ The `workflows` tool SHALL expose `list`, `start`, `resume`, `status`, `evidence
 - **WHEN** the model calls `resume` with a failed run id whose stored reason is `unfulfilled (close preparation timeout)`
 - **THEN** the call is refused and the stored run, its evidence, and its historical failure remain unchanged
 
+#### Scenario: Historical timeout run refuses cancel
+
+- **WHEN** the model calls `cancel` with a failed run id whose stored reason is `unfulfilled (close preparation timeout)`, from its own session or an idle/absent session
+- **THEN** the call is refused and the stored run, its step, evidence, and historical failure remain unchanged
+
 #### Scenario: Dead-session run is cancellable
 
 - **WHEN** the model calls `cancel` for a run whose owning agent is absent or idle
@@ -182,6 +187,37 @@ The `workflows` tool SHALL expose `list`, `start`, `resume`, `status`, `evidence
 
 - **WHEN** the model calls `adopt` for an existing adoptable change
 - **THEN** the host asks the user to confirm and no receipt is written before a yes answer
+
+### Requirement: Batch review start report
+
+The batch form SHALL report one line per selected unit naming the change, the definition, the unit,
+and the outcome, preceded by the started, refused, suppressed and already-live counts. A fully
+suppressed batch MUST retain every suppressed unit and disposition without a fixed unit-line cap or
+remainder line while keeping each line within the bounded line length. Every other batch MUST be
+bounded by a fixed number of unit lines and line length, with a remainder line naming the rest. One
+unit's failure MUST be that unit's refusal line and MUST NOT fail the call; only a schema misuse
+fails it.
+
+#### Scenario: All-suppressed report retains every unit
+
+- **WHEN** the batch selects fifteen units and every unit is suppressed by a current stored disposition
+- **THEN** the text carries all fifteen unit lines with each identity and disposition and no remainder line, each within the bounded line length
+- **AND** the summary reports zero started, fifteen suppressed, zero refused and zero already live
+
+#### Scenario: The report is bounded
+
+- **WHEN** the batch selects more units than the report bound and it is not entirely suppressed
+- **THEN** the text carries the bounded number of unit lines and a remainder line naming the rest
+
+#### Scenario: One unit fails without failing the call
+
+- **WHEN** one selected unit's start throws
+- **THEN** its line reports the bounded refusal reason and the other selected units still start
+
+#### Scenario: Schema misuse fails the call
+
+- **WHEN** the request mixes the batch marker with a named definition or a selector
+- **THEN** the call fails before selecting or starting any unit
 
 ## ADDED Requirements
 
@@ -482,6 +518,12 @@ Read-only/status steps and an all-suppressed `workflows start all:true` batch SH
 - **THEN** the same logical close and its original 30-second deadline remain in force
 - **AND** the preparation re-checks current applicability and reuses shared heavy facts without creating a fresh logical close or extending the deadline
 - **AND** a ready decision for the earlier inputs cannot allow the close to bypass the newly applicable `retro` obligation
+
+#### Scenario: Post-expiry read makes a new obligation applicable without another preparation
+
+- **WHEN** a turn's close preparation has expired with only three tool calls including a code write and a later read-only or status call in the same open turn makes `retro` newly applicable
+- **THEN** Workflows adds the still-unfulfilled newly applicable obligation to the retained expired outcome without starting another preparation, deadline or timeout warning
+- **AND** at actual turn end that obligation is finalized once with the historical close-preparation timeout failure and its originating turn context and evidence
 
 ### Requirement: Single timeout warning per open turn
 

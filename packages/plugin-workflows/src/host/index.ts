@@ -11724,6 +11724,17 @@ export function apply(
         }
         if (observed.length > 100) observed.shift()
         sessionToolCalls.set(sessionId, observed)
+        const timeoutTurn = turns.get(sessionId) ?? recoveredTurns.get(sessionId)
+        if (timeoutTurn !== undefined) {
+          const timeoutKey = timeoutTurnKey(workspace, sessionId, timeoutTurn)
+          if (expiredTimeoutObligations.has(timeoutKey) || timeoutWarningsDelivered.has(timeoutKey)) {
+            // After a real expiry, later no-progress calls may make a new
+            // obligation applicable: retain it in the frozen outcome without
+            // opening another preparation, deadline or warning.
+            rememberCloseTurnFacts(workspace, sessionId, timeoutTurn)
+            captureTimeoutObligations(workspace, sessionId, timeoutTurn, true)
+          }
+        }
         pendingCallSeq.delete(String(exec.callId))
         if (
           observation.ok &&
@@ -26092,6 +26103,7 @@ export function apply(
     readonly startedAt: number
     readonly deadline: number
     readonly revision: string
+    readonly coreRevision: string
     readonly controller: AbortController
     readonly observationController?: AbortController
     readonly token: number
@@ -26171,18 +26183,8 @@ export function apply(
   }
   let closeAttempts = 0
   const closeRequestGenerations = new Map<string, number>()
-  const closeExternalRevision = (workspace: string, sessionId: string, turn: number): string => {
+  const closeCoreRevision = (workspace: string, sessionId: string, turn: number): string => {
     const workspaceKey = workspaceStoreKey(workspace)
-    const metrics = turnMetrics.get(sessionId)
-    const checkpointApplicable = checkpointRequired({
-      toolCalls: metrics?.toolCalls ?? 0,
-      ...(metrics?.lastTool === undefined ? {} : { lastTool: metrics.lastTool }),
-      ...(metrics?.lastAskOutcome === undefined
-        ? {}
-        : { lastAskOutcome: metrics.lastAskOutcome }),
-      written: metrics?.written ?? 0,
-      workers: metrics?.workers ?? 0,
-    })
     return [
       turnCloseRevision({
         sessionGeneration: sessionGeneration(sessionId),
@@ -26194,8 +26196,20 @@ export function apply(
         definitionsFailed: definitionLoadFailed.get(workspace) === true,
       }),
       String(reviewStateEpochs.get(workspaceKey) ?? 0),
-      checkpointApplicable ? '1' : '0',
     ].join('|')
+  }
+  const closeExternalRevision = (workspace: string, sessionId: string, turn: number): string => {
+    const metrics = turnMetrics.get(sessionId)
+    const checkpointApplicable = checkpointRequired({
+      toolCalls: metrics?.toolCalls ?? 0,
+      ...(metrics?.lastTool === undefined ? {} : { lastTool: metrics.lastTool }),
+      ...(metrics?.lastAskOutcome === undefined
+        ? {}
+        : { lastAskOutcome: metrics.lastAskOutcome }),
+      written: metrics?.written ?? 0,
+      workers: metrics?.workers ?? 0,
+    })
+    return `${closeCoreRevision(workspace, sessionId, turn)}|${checkpointApplicable ? '1' : '0'}`
   }
   const deliverTurnCloseSteers = (
     agent: Agent,
@@ -26303,6 +26317,7 @@ export function apply(
         const observationController = stopObservationControllers.get(baseKey)
         stopObservationControllers.delete(baseKey)
         const externalRevision = closeExternalRevision(workspace, sessionId, turn)
+        const coreRevision = closeCoreRevision(workspace, sessionId, turn)
         submitRuntimeEvent(
           workspace,
           'turn/stopping',
@@ -26374,7 +26389,7 @@ export function apply(
         if (
           existingPreparation?.state === 'failed' &&
           existingPreparation.generation === generation &&
-          existingPreparation.revision === externalRevision
+          existingPreparation.coreRevision === coreRevision
         ) {
           // An unchanged retry only consumes the terminal outcome; historical
           // timeout failures wait for the originating turn's confirmed end.
@@ -26440,6 +26455,7 @@ export function apply(
             token,
             state: 'preparing',
             revision: externalRevision,
+            coreRevision,
             startedAt,
             attempt,
             deadline,
@@ -27897,6 +27913,7 @@ export function apply(
         if (stopped()) throw new Error('the run cancel was stopped before it was committed')
         await recoverIfNeeded(workspace)
         if (stopped()) throw new Error('the run cancel was stopped before it was committed')
+        let refusal: string | undefined
         // The transition is read, validated and committed inside the lock; a
         // delayed disposal either goes first (and the cancel reads it) or sees
         // the terminal cancellation and skips.
@@ -27917,13 +27934,14 @@ export function apply(
             bumpRunGeneration(runId)
             forgetSettledTriggerKey(seen, cancelledRun)
             return cancelledRun
-          } catch {
+          } catch (error) {
+            refusal = error instanceof Error ? error.message : String(error)
             return undefined
           }
         })
         if (committed === undefined) {
           if (stopped()) throw new Error('the run cancel was stopped before it was committed')
-          throw new Error('the run could not be cancelled; retry')
+          throw new Error(refusal ?? 'the run could not be cancelled; retry')
         }
         cancelRunMutations(runId, 'the run was cancelled')
         void refreshPromptRuns(workspace)

@@ -9522,6 +9522,17 @@ export function apply(ctx, config = {}, observers) {
             if (observed.length > 100)
                 observed.shift();
             sessionToolCalls.set(sessionId, observed);
+            const timeoutTurn = turns.get(sessionId) ?? recoveredTurns.get(sessionId);
+            if (timeoutTurn !== undefined) {
+                const timeoutKey = timeoutTurnKey(workspace, sessionId, timeoutTurn);
+                if (expiredTimeoutObligations.has(timeoutKey) || timeoutWarningsDelivered.has(timeoutKey)) {
+                    // After a real expiry, later no-progress calls may make a new
+                    // obligation applicable: retain it in the frozen outcome without
+                    // opening another preparation, deadline or warning.
+                    rememberCloseTurnFacts(workspace, sessionId, timeoutTurn);
+                    captureTimeoutObligations(workspace, sessionId, timeoutTurn, true);
+                }
+            }
             pendingCallSeq.delete(String(exec.callId));
             if (observation.ok &&
                 observation.seq !== undefined &&
@@ -21437,18 +21448,8 @@ export function apply(ctx, config = {}, observers) {
     }
     let closeAttempts = 0;
     const closeRequestGenerations = new Map();
-    const closeExternalRevision = (workspace, sessionId, turn) => {
+    const closeCoreRevision = (workspace, sessionId, turn) => {
         const workspaceKey = workspaceStoreKey(workspace);
-        const metrics = turnMetrics.get(sessionId);
-        const checkpointApplicable = checkpointRequired({
-            toolCalls: metrics?.toolCalls ?? 0,
-            ...(metrics?.lastTool === undefined ? {} : { lastTool: metrics.lastTool }),
-            ...(metrics?.lastAskOutcome === undefined
-                ? {}
-                : { lastAskOutcome: metrics.lastAskOutcome }),
-            written: metrics?.written ?? 0,
-            workers: metrics?.workers ?? 0,
-        });
         return [
             turnCloseRevision({
                 sessionGeneration: sessionGeneration(sessionId),
@@ -21460,8 +21461,20 @@ export function apply(ctx, config = {}, observers) {
                 definitionsFailed: definitionLoadFailed.get(workspace) === true,
             }),
             String(reviewStateEpochs.get(workspaceKey) ?? 0),
-            checkpointApplicable ? '1' : '0',
         ].join('|');
+    };
+    const closeExternalRevision = (workspace, sessionId, turn) => {
+        const metrics = turnMetrics.get(sessionId);
+        const checkpointApplicable = checkpointRequired({
+            toolCalls: metrics?.toolCalls ?? 0,
+            ...(metrics?.lastTool === undefined ? {} : { lastTool: metrics.lastTool }),
+            ...(metrics?.lastAskOutcome === undefined
+                ? {}
+                : { lastAskOutcome: metrics.lastAskOutcome }),
+            written: metrics?.written ?? 0,
+            workers: metrics?.workers ?? 0,
+        });
+        return `${closeCoreRevision(workspace, sessionId, turn)}|${checkpointApplicable ? '1' : '0'}`;
     };
     const deliverTurnCloseSteers = (agent, stopSignal, texts, continuation, onDelivered) => {
         if (texts.length === 0)
@@ -21567,6 +21580,7 @@ export function apply(ctx, config = {}, observers) {
             const observationController = stopObservationControllers.get(baseKey);
             stopObservationControllers.delete(baseKey);
             const externalRevision = closeExternalRevision(workspace, sessionId, turn);
+            const coreRevision = closeCoreRevision(workspace, sessionId, turn);
             submitRuntimeEvent(workspace, 'turn/stopping', { turn, generation }, { sessionId, turnId: String(turn) });
             const closeRevision = { generation, revision: externalRevision };
             const consumePreparedClose = (revision = closeRevision) => {
@@ -21634,7 +21648,7 @@ export function apply(ctx, config = {}, observers) {
             const existingPreparation = closePreparations.get(baseKey);
             if (existingPreparation?.state === 'failed' &&
                 existingPreparation.generation === generation &&
-                existingPreparation.revision === externalRevision) {
+                existingPreparation.coreRevision === coreRevision) {
                 // An unchanged retry only consumes the terminal outcome; historical
                 // timeout failures wait for the originating turn's confirmed end.
                 observationController?.abort();
@@ -21693,6 +21707,7 @@ export function apply(ctx, config = {}, observers) {
                     token,
                     state: 'preparing',
                     revision: externalRevision,
+                    coreRevision,
                     startedAt,
                     attempt,
                     deadline,
@@ -22986,6 +23001,7 @@ export function apply(ctx, config = {}, observers) {
                 await recoverIfNeeded(workspace);
                 if (stopped())
                     throw new Error('the run cancel was stopped before it was committed');
+                let refusal;
                 // The transition is read, validated and committed inside the lock; a
                 // delayed disposal either goes first (and the cancel reads it) or sees
                 // the terminal cancellation and skips.
@@ -23003,14 +23019,15 @@ export function apply(ctx, config = {}, observers) {
                         forgetSettledTriggerKey(seen, cancelledRun);
                         return cancelledRun;
                     }
-                    catch {
+                    catch (error) {
+                        refusal = error instanceof Error ? error.message : String(error);
                         return undefined;
                     }
                 });
                 if (committed === undefined) {
                     if (stopped())
                         throw new Error('the run cancel was stopped before it was committed');
-                    throw new Error('the run could not be cancelled; retry');
+                    throw new Error(refusal ?? 'the run could not be cancelled; retry');
                 }
                 cancelRunMutations(runId, 'the run was cancelled');
                 void refreshPromptRuns(workspace);
