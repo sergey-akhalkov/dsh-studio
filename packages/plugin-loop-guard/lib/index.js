@@ -388,6 +388,8 @@ export function apply(ctx, config) {
         if (state === undefined) {
             state = {
                 turn: null,
+                observedTurn: null,
+                goalAttributedTurn: null,
                 interventions: 0,
                 resets: 0,
                 detectedThisTurn: false,
@@ -443,11 +445,11 @@ export function apply(ctx, config) {
         if (resolved.maxResetsPerSession > 0)
             state.resets = 0;
     }
-    function isGoalAttributedTurn(agent, turn) {
+    function isGoalAttributedTurn(agent, turn, state) {
         try {
             const snapshot = agent.session.snapshotEvents;
             if (typeof snapshot !== 'function')
-                return false;
+                return state.goalAttributedTurn === turn;
             const attributed = new Map();
             let current;
             for (const event of snapshot.call(agent.session)) {
@@ -471,7 +473,7 @@ export function apply(ctx, config) {
             return attributed.get(turn) === true;
         }
         catch {
-            return false;
+            return state.goalAttributedTurn === turn;
         }
     }
     /** The one deferred action after the step-end publication unwinds. */
@@ -493,7 +495,7 @@ export function apply(ctx, config) {
             const status = controller?.status?.(agent.id);
             if (status !== undefined &&
                 status.state === 'RUNNING' &&
-                isGoalAttributedTurn(agent, pending.turn) &&
+                isGoalAttributedTurn(agent, pending.turn, state) &&
                 typeof controller?.notify === 'function') {
                 void controller.notify(agent.id, {
                     kind: 'guard-reset',
@@ -583,8 +585,6 @@ export function apply(ctx, config) {
         }
     }
     ctx.on('session/event', (session, event) => {
-        if (event.type !== 'step/end' && event.type !== 'tool/result')
-            return;
         let agent;
         try {
             agent = ctx.agents.get(session.id);
@@ -598,6 +598,21 @@ export function apply(ctx, config) {
             return;
         const state = states.get(agent);
         if (state === undefined)
+            return;
+        if (event.type === 'turn/start') {
+            const turn = event.data.turn;
+            state.observedTurn = typeof turn === 'number' ? turn : null;
+            state.goalAttributedTurn = null;
+            return;
+        }
+        if (event.type === 'user/message') {
+            const source = event.data.source;
+            if (source?.kind === 'goal') {
+                state.goalAttributedTurn = state.observedTurn ?? state.turn;
+            }
+            return;
+        }
+        if (event.type !== 'step/end' && event.type !== 'tool/result')
             return;
         if (event.type === 'tool/result') {
             markProgress(state);

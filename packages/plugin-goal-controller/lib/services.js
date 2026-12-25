@@ -7,6 +7,8 @@
  */
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { readFile, stat } from 'node:fs/promises';
+import { isAbsolute, relative, resolve } from 'node:path';
 import { BLOCKER_CATEGORIES, normalizeVerificationResult, } from './core.js';
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -642,6 +644,23 @@ function probeEnvironment(overrides) {
     }
     return { ...env, ...overrides };
 }
+async function fileEvidenceFingerprint(workspace, ref) {
+    try {
+        const root = resolve(workspace);
+        const absolute = resolve(root, ref);
+        const rel = relative(root, absolute);
+        if (rel === '' || rel.startsWith('..') || isAbsolute(rel))
+            return 'invalid';
+        const info = await stat(absolute);
+        if (!info.isFile())
+            return 'missing';
+        const bytes = await readFile(absolute);
+        return createHash('sha256').update(bytes).digest('hex');
+    }
+    catch {
+        return 'missing';
+    }
+}
 function defaultRunProbe(command, args, options) {
     return new Promise((resolve) => {
         let settled = false;
@@ -748,6 +767,21 @@ export function createGoalEvaluatorServices(rawOptions) {
             if (semanticCandidates.length === 0) {
                 return { verified: false, missing: mechanicalMissing };
             }
+            const referencedFiles = new Map();
+            const criteriaByFile = new Map();
+            for (const entry of input.evidence) {
+                if (entry.kind !== 'file' || typeof entry.ref !== 'string')
+                    continue;
+                const ref = entry.ref.trim();
+                if (ref.length === 0)
+                    continue;
+                if (!referencedFiles.has(ref)) {
+                    referencedFiles.set(ref, await fileEvidenceFingerprint(workspace, ref));
+                }
+                const criteria = criteriaByFile.get(ref) ?? new Set();
+                criteria.add(entry.criterion.trim());
+                criteriaByFile.set(ref, criteria);
+            }
             const outcome = await runIndependentChild(options, {
                 agent,
                 workspace,
@@ -777,6 +811,28 @@ export function createGoalEvaluatorServices(rawOptions) {
             if (assessment.verified) {
                 if (mechanicalOnlyMissing.length > 0) {
                     return { verified: false, missing: mechanicalOnlyMissing };
+                }
+                const changedFiles = [];
+                for (const [ref, digest] of referencedFiles) {
+                    if ((await fileEvidenceFingerprint(workspace, ref)) !== digest) {
+                        changedFiles.push(ref);
+                    }
+                }
+                if (changedFiles.length > 0) {
+                    const changedCriteria = new Set();
+                    for (const ref of changedFiles) {
+                        for (const criterion of criteriaByFile.get(ref) ?? [])
+                            changedCriteria.add(criterion);
+                    }
+                    if (changedCriteria.size === 0) {
+                        for (const criterion of semanticCandidates)
+                            changedCriteria.add(criterion);
+                    }
+                    const affected = input.criteria.filter((criterion) => changedCriteria.has(criterion.trim()));
+                    return {
+                        verified: false,
+                        missing: affected.length > 0 ? affected : semanticCandidates,
+                    };
                 }
                 const recheckedRaw = await options.mechanicalVerify({
                     workspace,
@@ -843,7 +899,8 @@ export function createGoalEvaluatorServices(rawOptions) {
         async resolve(input) {
             const matching = probes.filter((probe) => probe.category === input.blocker.category);
             if (matching.length === 0) {
-                if (input.blocker.category !== 'owner-held-data' &&
+                if (probes.length > 0 &&
+                    input.blocker.category !== 'owner-held-data' &&
                     input.blocker.category !== 'authority') {
                     return 'unknown';
                 }

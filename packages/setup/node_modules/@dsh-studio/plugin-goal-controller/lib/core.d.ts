@@ -116,6 +116,10 @@ export interface ExecutionRecord {
     readonly verification?: VerificationState;
     readonly pendingGoalAction?: PendingGoalAction;
     readonly pendingWorkerEvidence?: readonly PendingWorkerEvidence[];
+    readonly pendingBlockerCheck?: {
+        readonly proposal: Record<string, unknown>;
+        readonly nextDueAt: number;
+    };
     readonly restoreMaxGoalRounds?: number;
     readonly corrections: readonly string[];
     readonly progress: readonly string[];

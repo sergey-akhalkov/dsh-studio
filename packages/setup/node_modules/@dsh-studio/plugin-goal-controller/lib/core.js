@@ -420,26 +420,39 @@ function criteriaFor(objective) {
     if (/^(?:without\b|documentation only\b|write documentation only\b)/iu.test(normalized)) {
         return [normalized];
     }
-    const pieces = normalized
-        .split(/\s+and\s+|;\s*|\r?\n+/iu)
-        .map((entry) => entry.trim())
-        .filter((entry) => entry.length > 0);
+    const parts = normalized.split(/(\s+and\s+|;\s*|\r?\n+)/iu);
     const firstVerb = normalized.match(/^([A-Za-z-]+)\b/u)?.[1];
     const outputVerb = firstVerb !== undefined &&
         /^(?:add|append|build|create|generate|make|produce|save|write)$/iu.test(firstVerb);
-    const imperative = /^(?:then\s+)?(?:add|append|build|create|delete|deliver|document|draft|edit|ensure|execute|explain|finish|fix|generate|implement|include|make|modify|obtain|pass|perform|prepare|produce|publish|refactor|remove|rename|replace|run|save|ship|test|update|verify|write)(?=\s|$|[;:!?]|\.(?:\s|$))/iu;
+    const imperative = /^(?:then\s+)?(?:add|append|build|create|delete|deliver|describe|document|draft|edit|ensure|execute|explain|finish|fix|generate|implement|include|make|modify|obtain|pass|perform|prepare|produce|publish|refactor|remove|rename|replace|run|save|ship|test|update|verify|write)(?=\s|$|[;:!?]|\.(?:\s|$))/iu;
     const standalonePiece = /^(?:(?:a|an|the)\s+(?:detailed\s+|complete\s+|full\s+)?)?[A-Za-z0-9_.-]+(?:\.[A-Za-z0-9]+|\/[^\s]+)(?:\s|$)/iu;
-    const qualifier = /\b(?:but|keep|keeps|keeping|kept|while|whilst|preserve|preserves|retain|retains|leave|leaves|except|without|not|unless|from|read-only|reading|following|by|using|into|onto|template|reference|source|files?|inputs?|materials?)\b/iu;
+    const qualifier = /\b(?:but|keep|keeps|keeping|kept|while|whilst|preserve|preserves|retain|retains|leave|leaves|except|without|not|unless|from|with|including|containing|read-only|reading|following|by|using|into|onto|template|reference|source|files?|inputs?|materials?)\b/iu;
     const filePiece = /^[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+(?:\s|$|[,;])/u;
     const bareFilename = /^(?:[A-Z][A-Z0-9_]+|[A-Za-z0-9_-]+\.[A-Za-z0-9]+)$/u;
+    const sourceBare = /^[A-Za-z0-9_.-]+$/u;
     const criteria = [];
-    for (const piece of pieces) {
+    let separator = '';
+    for (let partIndex = 0; partIndex < parts.length; partIndex += 1) {
+        const raw = parts[partIndex] ?? '';
+        if (partIndex % 2 === 1) {
+            separator = raw;
+            continue;
+        }
+        const piece = raw.trim();
+        if (piece.length === 0)
+            continue;
         const previous = criteria.at(-1);
         const sourceQualified = previous !== undefined && qualifier.test(previous);
-        const descriptiveContinuation = previous !== undefined && /\b(?:explain|describe|document)\s+how\s+to\b/iu.test(previous);
+        const clauseBreak = /[;\r\n]/u.test(separator);
+        const proceduralDescription = previous !== undefined &&
+            !clauseBreak &&
+            /\b(?:explain|describe|document)\s+how\b/iu.test(previous);
+        const descriptiveContext = previous !== undefined && !clauseBreak && /\b(?:explain|describe|document)\b/iu.test(previous);
+        const independentReviewCommand = /^(?:then\s+)?(?:run|perform|execute|obtain|get|complete|ensure|verify|pass)\b[^.;]*\b(?:task|spec|integration)-review\b/iu.test(piece);
+        const descriptiveContinuation = proceduralDescription || (descriptiveContext && !independentReviewCommand);
         const sourceItem = previous !== undefined &&
             sourceQualified &&
-            (filePiece.test(piece) || bareFilename.test(piece));
+            (filePiece.test(piece) || bareFilename.test(piece) || sourceBare.test(piece));
         if (criteria.length === 0) {
             criteria.push(piece);
         }
@@ -1574,6 +1587,33 @@ export function decide(input) {
             reason: event.kind === 'owner-clear' ? 'goal cleared by owner' : 'no current goal',
         };
     }
+    if (options.historyUnavailable === true &&
+        previous !== undefined &&
+        previous.goalId === goal.id &&
+        previous.revision !== goal.revision) {
+        const due = now + (options.reconcileIntervalMs ?? DEFAULT_RECONCILE_INTERVAL_MS);
+        const record = previous.state === 'PAUSED' ||
+            previous.state === 'WAITING_USER' ||
+            previous.state === 'COMPLETED' ||
+            previous.attempt !== undefined
+            ? previous
+            : withDefined(previous, {
+                state: 'RETRY_WAIT',
+                nextDueAt: due,
+                lastDecision: {
+                    at: now,
+                    code: 'history-unavailable',
+                    reason: 'session history is unavailable during a revision change; prior revision and dependency preserved',
+                },
+            });
+        return {
+            record,
+            changed: record !== previous,
+            startAttempt: false,
+            scheduleAt: due,
+            reason: 'session history unavailable during revision change',
+        };
+    }
     const reconciled = reconcileGoalState(previous, goal, event, options);
     let record = reconciled.record;
     let changed = reconciled.changed;
@@ -1660,6 +1700,28 @@ export function decide(input) {
             reason: 'stale notification ignored',
         };
     }
+    if (record.pendingBlockerCheck !== undefined &&
+        record.attempt === undefined &&
+        event.kind !== 'blocker-proposal') {
+        const dueAt = record.pendingBlockerCheck.nextDueAt;
+        record = withDefined(record, {
+            state: record.state === 'PAUSED' ? 'PAUSED' : 'RETRY_WAIT',
+            nextDueAt: Math.max(dueAt, now),
+            nextAction: 'Retry independent blocker validation before admitting further work.',
+            lastDecision: {
+                at: now,
+                code: 'blocker-check-retry',
+                reason: 'blocker validation retry is pending',
+            },
+        });
+        return {
+            record,
+            changed: true,
+            startAttempt: false,
+            scheduleAt: Math.max(dueAt, now),
+            reason: 'blocker validation retry is pending',
+        };
+    }
     if (options.explicitRoundLimit !== undefined &&
         record.explicitRoundLimit !== options.explicitRoundLimit) {
         record = withDefined(record, { explicitRoundLimit: options.explicitRoundLimit });
@@ -1673,6 +1735,19 @@ export function decide(input) {
             goalAction,
             reason: 'project the reconciled goal transition before admitting work',
         };
+    }
+    if (options.blockerResolved === true &&
+        record.outstandingDependency !== undefined &&
+        record.outstandingDependency.revision === goal.revision) {
+        record = withDefined(record, {
+            outstandingDependency: undefined,
+            lastDecision: {
+                at: now,
+                code: 'dependency-cleared',
+                reason: 'independently confirmed resolution cleared the outstanding dependency',
+            },
+        });
+        changed = true;
     }
     if (event.kind === 'effect-verified') {
         const existing = record.uncertainEffects;
@@ -1952,6 +2027,7 @@ export function decide(input) {
         const parsed = parseBlockerProposal(event.raw);
         if (!parsed.ok) {
             record = withDefined(record, {
+                pendingBlockerCheck: undefined,
                 corrections: boundedPush(record.corrections, parsed.reason),
                 nextAction: `Blocker rejected: ${parsed.reason}. Continue diagnosis and authorized work; submit a structured owner-only proposal with category, action, ownerOnlyReason, alternativesChecked, dependentWork, evidence, and independentWorkRemaining.`,
                 lastDecision: { at: now, code: 'blocker-rejected', reason: parsed.reason },
@@ -1968,10 +2044,27 @@ export function decide(input) {
                 if (validation.retryable === true) {
                     const nextAttempt = record.retryCount + 1;
                     const delay = retryDelayMs(nextAttempt - 1, options.retryDelaysMs, options.random);
+                    const dueAt = now + delay;
+                    if (record.attempt !== undefined) {
+                        record = withDefined(record, {
+                            retryCount: nextAttempt,
+                            corrections: boundedPush(record.corrections, `Blocker validation unavailable: ${detail}`),
+                            nextAction: validation.nextAction,
+                            pendingBlockerCheck: { proposal: parsed.proposal, nextDueAt: dueAt },
+                            lastDecision: { at: now, code: 'blocker-check-unavailable', reason: detail },
+                        });
+                        return {
+                            record,
+                            changed: true,
+                            startAttempt: false,
+                            reason: 'blocker validation unavailable; retry deferred while attempt is live',
+                        };
+                    }
                     record = withDefined(record, {
                         state: 'RETRY_WAIT',
-                        nextDueAt: now + delay,
+                        nextDueAt: dueAt,
                         retryCount: nextAttempt,
+                        pendingBlockerCheck: { proposal: parsed.proposal, nextDueAt: dueAt },
                         corrections: boundedPush(record.corrections, `Blocker validation unavailable: ${detail}`),
                         nextAction: validation.nextAction,
                         lastDecision: { at: now, code: 'blocker-check-unavailable', reason: detail },
@@ -1984,6 +2077,7 @@ export function decide(input) {
                     };
                 }
                 record = withDefined(record, {
+                    pendingBlockerCheck: undefined,
                     corrections: boundedPush(record.corrections, `Blocker rejected: ${detail}`),
                     nextAction: validation.nextAction,
                     lastDecision: { at: now, code: 'blocker-rejected', reason: detail },
@@ -2001,6 +2095,7 @@ export function decide(input) {
                     blocker,
                     verification: undefined,
                     outstandingDependency: undefined,
+                    pendingBlockerCheck: undefined,
                     nextDueAt: undefined,
                     nextAction: undefined,
                     lastDecision: {
@@ -2527,6 +2622,28 @@ export function decide(input) {
         else {
             return { record, changed, startAttempt: false, reason: 'live attempt preserved' };
         }
+    }
+    if (record.pendingBlockerCheck !== undefined &&
+        record.attempt === undefined &&
+        event.kind !== 'blocker-proposal') {
+        const dueAt = record.pendingBlockerCheck.nextDueAt;
+        record = withDefined(record, {
+            state: record.state === 'PAUSED' ? 'PAUSED' : 'RETRY_WAIT',
+            nextDueAt: Math.max(dueAt, now),
+            nextAction: 'Retry independent blocker validation before admitting further work.',
+            lastDecision: {
+                at: now,
+                code: 'blocker-check-retry',
+                reason: 'blocker validation retry is pending',
+            },
+        });
+        return {
+            record,
+            changed: true,
+            startAttempt: false,
+            scheduleAt: Math.max(dueAt, now),
+            reason: 'blocker validation retry is pending',
+        };
     }
     // 5. An independently observed dependency resolution applies before verification
     // suppression so a valid release cannot be trapped behind an obsolete wait.
@@ -3302,6 +3419,18 @@ export function validatePersistedRecord(value) {
         if (typeof record.restoreMaxGoalRounds !== 'number' ||
             !Number.isSafeInteger(record.restoreMaxGoalRounds) ||
             record.restoreMaxGoalRounds < 1)
+            return false;
+    }
+    if (record.pendingBlockerCheck !== undefined) {
+        if (typeof record.pendingBlockerCheck !== 'object' ||
+            record.pendingBlockerCheck === null ||
+            Array.isArray(record.pendingBlockerCheck))
+            return false;
+        const pending = record.pendingBlockerCheck;
+        if (typeof pending.proposal !== 'object' ||
+            pending.proposal === null ||
+            Array.isArray(pending.proposal) ||
+            !validTimestamp(pending.nextDueAt))
             return false;
     }
     return true;

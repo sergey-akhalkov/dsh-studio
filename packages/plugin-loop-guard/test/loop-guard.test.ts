@@ -782,6 +782,45 @@ describe('loop guard step-end reset', () => {
     expect(notified).toBe(0)
   })
 
+  it('keeps routing a confirmed managed goal round to the controller when the journal snapshot fails', async () => {
+    const notifications: Array<{ sessionId: string; event: Record<string, unknown> }> = []
+    const harness = createHarness(
+      { maxInterventionsPerTurn: 1, maxResetsPerSession: 1 },
+      {
+        realSession: true,
+        goalController: {
+          status: () => ({ state: 'RUNNING', attemptId: 'attempt-1' }),
+          notify: async (sessionId, event) => {
+            notifications.push({ sessionId, event })
+          },
+        },
+      },
+    )
+    await harness.preStep(1, 1)
+    harness.session.append('turn/start', { turn: 1 })
+    harness.session.append(
+      'user/message',
+      {
+        id: randomUUID() as never,
+        role: 'user',
+        content: [{ type: 'text', text: 'Continue the goal round.' }],
+        source: { kind: 'goal', goalId: 'goal-1', revision: 1, round: 1 } as never,
+      },
+      { surfaceOp: 'append' as const },
+    )
+    await runStep(harness, 1, 1, repeatedReasoning(), false)
+    const session = harness.session as unknown as { snapshotEvents: () => readonly SessionEvent[] }
+    session.snapshotEvents = () => {
+      throw new Error('journal temporarily unavailable')
+    }
+    await runStep(harness, 1, 2, repeatedReasoning(), false)
+    await flushMicrotasks()
+    expect(harness.agent.cancels).toHaveLength(1)
+    expect(harness.agent.followups).toHaveLength(0)
+    expect(notifications).toHaveLength(1)
+    expect(notifications[0]?.event.kind).toBe('guard-reset')
+  })
+
   it('cancels at step end, removes its notice, keeps user steering, and starts one follow-up', async () => {
     const harness = createHarness(
       { maxInterventionsPerTurn: 2, maxResetsPerSession: 1 },

@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import type {
   CompletionEvidence,
@@ -336,6 +339,50 @@ describe('completion verifier', () => {
     expect(activation?.prompt).toContain('"verified": true')
     expect(activation?.prompt).toContain('"missing"')
     expect(fake.disposeCalls).toBe(1)
+  })
+
+  it('rejects a positive semantic verdict when an evidenced file changes during evaluation', async () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'gc-stale-evidence-'))
+    try {
+      const report = join(workspace, 'report.txt')
+      writeFileSync(report, 'A complete explanation of the design.\n', 'utf8')
+      const { services } = setup(
+        {
+          respond: async () => {
+            writeFileSync(report, 'TODO\n', 'utf8')
+            return '{"verified": true}'
+          },
+        },
+        {
+          workspaceOf: () => workspace,
+          mechanical: () => ({
+            verified: false,
+            missing: ['Explain the design in report.txt'],
+            semanticNeeded: ['Explain the design in report.txt'],
+          }),
+        },
+      )
+      const result = await services.verifier.verify(
+        verifyInput({
+          criteria: ['Create report.txt', 'Explain the design in report.txt'],
+          evidence: [
+            {
+              criterion: 'Create report.txt',
+              evidence: 'report.txt exists',
+              kind: 'file',
+              ref: 'report.txt',
+              current: true,
+              revision: 3,
+            },
+            assessment('Explain the design in report.txt'),
+          ],
+        }),
+      )
+      expect(result.verified).toBe(false)
+      expect(result.missing).toContain('Create report.txt')
+    } finally {
+      rmSync(workspace, { recursive: true, force: true })
+    }
   })
 
   it('accepts a single fenced json verdict and keeps refused gaps alongside mechanical missing', async () => {
@@ -1101,6 +1148,18 @@ describe('owner-supplied dependency observer without configured probes', () => {
     evidence: ['the form requires the registration number'],
     revision: 3,
     validatedAt: 100,
+  })
+
+  it('observes owner completion for MFA when the shipped probe list is empty', async () => {
+    const { services, fake } = setup({ respond: () => '{"resolved": true}' }, { probes: [] })
+    await expect(
+      services.blockerResolver.resolve({
+        agent: ownerAgent([{ time: 120, text: 'I completed the MFA challenge.' }]),
+        blocker: blocker({ category: 'mfa', validatedAt: 100 }),
+        event: {},
+      }),
+    ).resolves.toBe('resolved')
+    expect(fake.startCalls).toBe(1)
   })
 
   it('leaves an insufficient owner reply unresolved and resolves the concrete reply through the independent evaluator', async () => {

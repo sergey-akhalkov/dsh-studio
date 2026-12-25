@@ -166,6 +166,22 @@ describe('twelfth-wave review regressions', () => {
       'Explain the architecture',
       'run task-review for alpha',
     ])
+    for (const objective of [
+      'Describe how developers prepare a change and delete its task-review record',
+      'Explain how maintainers prepare a release and publish it',
+      'Describe how users can prepare a change and then run task-review for alpha and then delete data.csv',
+      'Explain how maintainers run task-review for alpha and then delete data.csv',
+      'Write a guide. Explain the difference between production.log and test.log',
+      'Write summary.txt from the read-only files README.md and build and LICENSE.md',
+    ])
+      expect(criteria(objective)).toEqual([objective])
+    expect(
+      criteria('Explain how to reproduce the bug; run task-review for alpha before shipping'),
+    ).toEqual(['Explain how to reproduce the bug', 'run task-review for alpha before shipping'])
+    expect(criteria('Run task-review for alpha and describe how to reproduce the bug')).toEqual([
+      'Run task-review for alpha',
+      'describe how to reproduce the bug',
+    ])
   })
 
   it('rejects contradictory blocker checks and malformed verification results', () => {
@@ -264,6 +280,36 @@ describe('twelfth-wave review regressions', () => {
     expect(resumed.record?.blocker?.action).toBe(blocker.action)
   })
 
+  it('clears a confirmed outstanding dependency during an active attempt without replacing it', () => {
+    const running: ExecutionRecord = {
+      ...createRecord('session-1', goal(), T0),
+      state: 'RUNNING',
+      outstandingDependency: blocker,
+      attempt: {
+        id: 'attempt-live',
+        messageId: 'message-live',
+        goalId: 'goal-1',
+        revision: 1,
+        round: 1,
+        claimedAt: T0,
+        leaseExpiresAt: T0 + 120000,
+        status: 'admitted',
+      },
+      lastDecision: { at: T0, code: 'attempt-admitted', reason: 'running' },
+    }
+    for (const event of [{ kind: 'timer' as const }, { kind: 'dependency-cleared' as const }]) {
+      const resolved = decide({
+        goal: goal(),
+        previous: running,
+        event,
+        options: options(T0 + 100, { blockerResolved: true }),
+      })
+      expect(resolved.record?.attempt?.id).toBe('attempt-live')
+      expect(resolved.record?.outstandingDependency).toBeUndefined()
+      expect(resolved.record?.state).toBe('RUNNING')
+    }
+  })
+
   it('does not re-verify contradictory persisted completion while a dependency is outstanding', () => {
     const completed: ExecutionRecord = {
       ...createRecord('session-1', goal(), T0),
@@ -305,6 +351,75 @@ describe('twelfth-wave review regressions', () => {
     })
     expect(result.record?.state).toBe('WAITING_USER')
     expect(result.goalAction).toBeUndefined()
+  })
+
+  it('defers blocker validation while an attempt is live and keeps the pending retry', () => {
+    const running: ExecutionRecord = {
+      ...createRecord('session-1', goal(), T0),
+      state: 'RUNNING',
+      attempt: {
+        id: 'attempt-1',
+        messageId: 'message-1',
+        goalId: 'goal-1',
+        revision: 1,
+        round: 1,
+        claimedAt: T0,
+        leaseExpiresAt: T0 + 120000,
+        status: 'admitted',
+      },
+      lastDecision: { at: T0, code: 'attempt-admitted', reason: 'running' },
+    }
+    const result = decide({
+      goal: goal(),
+      previous: running,
+      event: {
+        kind: 'blocker-proposal',
+        raw: {
+          category: 'mfa',
+          action: 'Approve the MFA prompt',
+          ownerOnlyReason: 'Only the owner can approve MFA',
+          alternativesChecked: ['no authorized bypass'],
+          dependentWork: ['publish release'],
+          evidence: ['mfa_required'],
+          independentWorkRemaining: false,
+          revision: 1,
+        },
+      },
+      options: options(T0 + 1, { blockerCheck: { ok: true, reason: 'contradictory' } }),
+    })
+    expect(result.record?.state).toBe('RUNNING')
+    expect(result.record?.attempt?.id).toBe('attempt-1')
+    expect(result.record?.pendingBlockerCheck?.nextDueAt).toBeGreaterThan(T0 + 1)
+    expect(result.record?.pendingBlockerCheck?.proposal.category).toBe('mfa')
+  })
+
+  it('preserves the prior revision and dependency while history is unavailable across an edit', () => {
+    const previous: ExecutionRecord = {
+      ...createRecord('session-1', goal({ revision: 3 }), T0),
+      revision: 3,
+      state: 'READY',
+      outstandingDependency: { ...blocker, revision: 3 },
+      nextDueAt: T0,
+      lastDecision: { at: T0, code: 'independent-work-available', reason: 'independent work' },
+    }
+    const deferred = decide({
+      goal: goal({ revision: 5 }),
+      previous,
+      event: { kind: 'timer' },
+      options: options(T0 + 1, { historyUnavailable: true, reconcileIntervalMs: 1000 }),
+    })
+    expect(deferred.record?.revision).toBe(3)
+    expect(deferred.record?.outstandingDependency?.action).toBe(blocker.action)
+    expect(deferred.startAttempt).toBe(false)
+    expect(deferred.goalAction).toBeUndefined()
+    const invalidated = decide({
+      goal: goal({ revision: 5 }),
+      previous: deferred.record as ExecutionRecord,
+      event: { kind: 'timer' },
+      options: options(T0 + 2, { objectiveChanged: true }),
+    })
+    expect(invalidated.record?.outstandingDependency).toBeUndefined()
+    expect(invalidated.record?.blocker).toBeUndefined()
   })
 })
 

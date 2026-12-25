@@ -108,10 +108,13 @@ keep the existing Loop Guard follow-up behavior.
 
 Workflows keeps its checkpoint, evidence, and review gates. In controller mode no supervisor is
 mounted for goal execution: a last pending timed ask without an outcome checkpoint or trusted
-assumption MUST NOT invoke supervisor withholding or fabricate consent, the turn closes normally,
-and the controller evaluates continuation and owner dependencies independently while preserving
-independent work. Explicit owner or checkpoint evidence and Workflows close checks remain binding;
-standalone legacy mode keeps the existing supervisor behavior where applicable.
+assumption MUST NOT invoke supervisor withholding or fabricate consent; the turn closes normally
+only when no checkpoint records an unresolved `user_decision`. Such a checkpoint remains binding
+and takes precedence, refusing the close until the answer, authenticated assumption, or amended
+checkpoint is recorded, while the controller evaluates continuation and owner dependencies
+independently and preserves independent work. Explicit owner or checkpoint evidence and Workflows
+close checks remain binding; standalone legacy mode keeps the existing supervisor behavior where
+applicable.
 
 ## Blocker validation
 
@@ -129,6 +132,10 @@ diagnostic step. Independent confirmation and resolution observation come from t
 `goalControllerBlockerVerifier` and `goalControllerBlockerResolver` sources. A resolution proof binds
 the current goal, revision, and specific dependency; an unbound notification may only trigger an
 authoritative re-check and cannot clear another goal or blocker.
+
+An interrupted external shell command remains uncertain until an authoritative result or proven
+idempotence resolves it. Reading a source script or other file named in the command is not proof
+that the external effect happened and cannot clear that uncertainty by resource-name match.
 
 Expose the required action through the existing goal surface. Re-evaluate on relevant owner input
 or observable resolution. Resume automatically once the dependency clears, unless explicitly paused.

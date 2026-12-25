@@ -1808,26 +1808,85 @@ describe('goal-controller helpers', () => {
         ),
         'utf8',
       )
+      const sectionA = 'aaaaaaaaaaaaaaaa'
+      const sectionB = 'bbbbbbbbbbbbbbbb'
+      const sectionRecordId = 'efaae6536926e379'
+      const sectionTitle = '2. Test section'
+      const sectionTasks = [
+        { id: sectionB, number: '2.2', text: 'Second task' },
+        { id: sectionA, number: '2.1', text: 'First task' },
+      ]
+      const sortedSectionTasks = [...sectionTasks].sort((left, right) => {
+        const leftKey = `${left.id}\u0000${left.number}`
+        const rightKey = `${right.id}\u0000${right.number}`
+        return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0
+      })
+      const sectionDigest = digestParts([
+        'section-review-v2',
+        '2',
+        sectionTitle,
+        ...sortedSectionTasks.flatMap((task) => [task.id, task.number, task.text]),
+        specDigest('alpha'),
+        tree,
+      ])
+      const sectionWorktreeDigest = digestParts(['section-review-snapshot-v1', tree])
+      const sectionRecordPath = `.dsh/workflows/records/task-review/alpha/tasks/${sectionRecordId}.json`
+      mkdirSync(join(workspace, sectionRecordPath, '..'), { recursive: true })
+      const sectionRecordValue = recordFor({
+        scope: 'task',
+        taskId: sectionRecordId,
+        taskIds: [sectionA, sectionB],
+        section: '2',
+        sectionTitle,
+        reviewedTasks: sectionTasks,
+        reviewedTree: tree,
+        reviewedRevision: tree,
+        digest: sectionDigest,
+        worktreeDigest: sectionWorktreeDigest,
+      })
+      writeFileSync(join(workspace, sectionRecordPath), JSON.stringify(sectionRecordValue), 'utf8')
+      const sectionPortable = (task: string) => `openspec/changes/alpha/reviews/${task}.json`
+      mkdirSync(join(workspace, 'openspec', 'changes', 'alpha', 'reviews'), { recursive: true })
+      for (const task of [sectionA, sectionB]) {
+        writeFileSync(
+          join(workspace, sectionPortable(task)),
+          JSON.stringify({
+            rule: 'task-review',
+            change: 'alpha',
+            scope: 'task',
+            taskId: task,
+            digest: sectionDigest,
+            worktreeDigest: sectionWorktreeDigest,
+            verdict: 'PASS',
+            findings: [],
+            target: sectionRecordValue.target,
+            time: sectionRecordValue.time,
+          }),
+          'utf8',
+        )
+      }
       const portableAlpha = `openspec/changes/alpha/reviews/${taskId}.json`
       const portableBeta = `openspec/changes/beta/reviews/${taskId}.json`
       mkdirSync(join(workspace, 'openspec', 'changes', 'alpha', 'reviews'), { recursive: true })
       mkdirSync(join(workspace, 'openspec', 'changes', 'beta', 'reviews'), { recursive: true })
+      const alphaLocal = recordFor()
+      const betaLocal = recordFor({ change: 'beta' })
       const portable = {
         rule: 'task-review',
         change: 'alpha',
         scope: 'task',
         taskId,
-        digest: 'a'.repeat(64),
-        worktreeDigest: 'b'.repeat(64),
+        digest: alphaLocal.digest,
+        worktreeDigest: alphaLocal.worktreeDigest,
         verdict: 'PASS',
         findings: [],
-        target: { provider: 'codex', model: 'gpt', reasoningEffort: 'xhigh' },
-        time: '2026-12-25T00:00:00.000Z',
+        target: alphaLocal.target,
+        time: alphaLocal.time,
       }
       writeFileSync(join(workspace, portableAlpha), JSON.stringify(portable), 'utf8')
       writeFileSync(
         join(workspace, portableBeta),
-        JSON.stringify({ ...portable, change: 'beta' }),
+        JSON.stringify({ ...portable, change: 'beta', digest: betaLocal.digest }),
         'utf8',
       )
       const goal: GoalView = createGoal({
@@ -1878,6 +1937,77 @@ describe('goal-controller helpers', () => {
             ],
           }),
         ).toEqual({ verified: true })
+      }
+      const specCriterion = 'Run spec-review for alpha'
+      expect(
+        await verifyMechanicalEvidence({
+          workspace,
+          goal: createGoal({ objective: specCriterion }),
+          criteria: [specCriterion],
+          evidence: [
+            {
+              criterion: specCriterion,
+              evidence: 'current spec review PASS for alpha',
+              kind: 'workflow',
+              ref: specRecordPath,
+              current: true,
+            },
+          ],
+        }),
+      ).toEqual({ verified: true })
+      const sectionCriterion = 'Run task-review for alpha'
+      expect(
+        await verifyMechanicalEvidence({
+          workspace,
+          goal: createGoal({ objective: sectionCriterion }),
+          criteria: [sectionCriterion],
+          evidence: [
+            {
+              criterion: sectionCriterion,
+              evidence: 'current section task-review PASS for alpha',
+              kind: 'workflow',
+              ref: sectionRecordPath,
+              current: true,
+            },
+          ],
+        }),
+      ).toEqual({ verified: true })
+      const sectionTaskCriterion = `Run task-review for alpha task ${sectionA}`
+      expect(
+        await verifyMechanicalEvidence({
+          workspace,
+          goal: createGoal({ objective: sectionTaskCriterion }),
+          criteria: [sectionTaskCriterion],
+          evidence: [
+            {
+              criterion: sectionTaskCriterion,
+              evidence: 'portable section approval for the covered task',
+              kind: 'workflow',
+              ref: sectionPortable(sectionA),
+              current: true,
+            },
+          ],
+        }),
+      ).toEqual({ verified: true })
+      for (const [criterionText, refs] of [
+        ['Run task-review for alpha and beta task 7777777777777777', [alphaRecord, betaRecord]],
+        ['Run task-review task fedcba0987654321 for alpha and beta', [alphaRecord, betaRecord]],
+        ['Verify that integration-review for alpha passed', [alphaRecord]],
+      ] as const) {
+        const failed = await verifyMechanicalEvidence({
+          workspace,
+          goal: createGoal({ objective: criterionText }),
+          criteria: [criterionText],
+          evidence: refs.map((ref) => ({
+            criterion: criterionText,
+            evidence: 'claim without the requested review coverage',
+            kind: 'workflow' as const,
+            ref,
+            current: true,
+          })),
+        })
+        expect(failed.verified, criterionText).toBe(false)
+        expect(failed.mechanicalGaps, criterionText).toEqual([criterionText])
       }
       const multiTaskCriterion =
         'Run task-review for alpha tasks 0123456789abcdef and 7777777777777777'
@@ -2334,6 +2464,17 @@ describe('goal-controller helpers', () => {
       { type: 'tool/result', data: { message: { toolCallId: 'call-edit', isError: false } } },
     ] as never
     expect(detectExplicitRoundLimit(raised)).toBe(4)
+    const ownerRaised = [
+      ...events,
+      {
+        type: 'goal/change',
+        data: {
+          operation: 'edit',
+          goal: { id: 'goal-1', phase: 'active', maxGoalRounds: 9 },
+        },
+      },
+    ] as never
+    expect(detectExplicitRoundLimit(ownerRaised)).toBe(9)
     const defaultCreate = [
       {
         type: 'goal/change',
@@ -6774,6 +6915,109 @@ describe('twelfth-wave runtime review regressions', () => {
     expect(assessCalls).toBe(0)
     expect(h.runtime.record(h.agent.id)?.state).toBe('WAITING_USER')
     expect(h.agent.messages).toHaveLength(0)
+  })
+
+  it('accepts a valid stored completion once without starting another round', async () => {
+    const goal = createGoal()
+    const store = new MemoryRecordStore()
+    await store.put({
+      ...createRecord('session-1', goal, T0 - 20),
+      state: 'COMPLETED',
+      completedAt: T0 - 10,
+      verification: {
+        proposalId: 'valid-proposal',
+        proposalRevision: 1,
+        source: 'model',
+        evidence: [
+          {
+            criterion: goal.objective,
+            evidence: 'assessment evidence',
+            kind: 'assessment',
+            current: true,
+            revision: 1,
+          },
+        ],
+        requestedAt: T0 - 15,
+        attempt: 1,
+      },
+      lastDecision: { at: T0 - 10, code: 'verified-complete', reason: 'stored completion' },
+    })
+    let calls = 0
+    const h = createHarness({
+      goal,
+      store,
+      verify: async () => {
+        calls += 1
+        return { verified: true }
+      },
+    })
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    const record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(calls).toBe(1)
+    expect(record.state).toBe('COMPLETED')
+    expect(record.verification?.result).toEqual({ verified: true })
+    expect(h.calls.filter((call) => call.op === 'complete')).toHaveLength(1)
+    expect(h.agent.messages).toHaveLength(0)
+  })
+
+  it('retries a temporarily failed independent resume while preserving its work and dependency', async () => {
+    const h = createHarness({
+      blockerCheck: () => ({ ok: true }),
+      resolveBlocker: () => 'unresolved',
+      independentWorkCheck: () => ({
+        independentWork: true,
+        nextAction: 'Fix the independent parser.test fixture',
+      }),
+      failResume: 1,
+    })
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    await h.admit(1)
+    await h.runtime.preTool(
+      {
+        name: 'update_goal',
+        agent: h.agent as never,
+        arguments: {
+          goal_id: 'goal-1',
+          revision: 1,
+          action: 'blocked',
+          blocked_reason: JSON.stringify({
+            category: 'mfa',
+            action: 'Approve the MFA prompt',
+            ownerOnlyReason: 'Only the owner can approve MFA',
+            alternativesChecked: ['no authorized bypass'],
+            dependentWork: ['publish release'],
+            evidence: ['portal requires MFA'],
+            independentWorkRemaining: false,
+            revision: 1,
+          }),
+        },
+      } as never,
+      async () => ({ kind: 'allow' }),
+    )
+    await h.flush()
+    await h.runtime.notify(h.agent.id, {
+      kind: 'worker-event',
+      detail: 'Local parser.test fixture is independently fixable.',
+    })
+    await h.flush()
+    let record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('RETRY_WAIT')
+    expect(record.pendingGoalAction).toEqual({ kind: 'resume', independent: true })
+    expect(record.nextAction).toContain('parser.test')
+    expect(record.outstandingDependency?.category).toBe('mfa')
+    h.setNow(record.nextDueAt as number)
+    await h.fireTimers()
+    await h.flush()
+    await h.flush()
+    record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('RUNNING')
+    expect(record.pendingGoalAction).toBeUndefined()
+    expect(record.blocker).toBeUndefined()
+    expect(record.outstandingDependency?.category).toBe('mfa')
+    expect(h.calls.filter((call) => call.op === 'resume')).toHaveLength(2)
+    expect(h.agent.messages).toHaveLength(2)
   })
 })
 

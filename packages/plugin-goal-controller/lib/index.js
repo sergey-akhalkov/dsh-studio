@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
-import { readFile, stat } from 'node:fs/promises';
+import { readdir, readFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import z from '@deepseek-ai/schemastery';
@@ -335,16 +335,21 @@ function extractToolResource(args) {
                 ? args.script
                 : undefined;
     if (command !== undefined) {
-        const matches = command.match(/[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+/gu) ?? [];
-        const resources = [
-            ...new Set(matches
-                .filter((token) => !token.startsWith('-'))
-                .map(normalizeEffectResource)
-                .filter((token) => token !== '')),
-        ].sort();
-        if (resources.length > 0)
-            return resources.join(',');
+        const resources = new Set();
+        for (const match of command.matchAll(/(?:^|\s)(?:-Path|--path|--out|--output|-o)\s+["']?([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+)/giu)) {
+            const resource = match[1] === undefined ? '' : normalizeEffectResource(match[1]);
+            if (resource !== '')
+                resources.add(resource);
+        }
+        for (const match of command.matchAll(/(?:^|\s)(?:>>?|1>)\s*["']?([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+)/gu)) {
+            const resource = match[1] === undefined ? '' : normalizeEffectResource(match[1]);
+            if (resource !== '')
+                resources.add(resource);
+        }
+        if (resources.size > 0)
+            return [...resources].sort().join(',');
     }
+    // Source scripts named by a shell command are never effect resources.
     return undefined;
 }
 function toolOperation(name, rawArgs) {
@@ -965,6 +970,12 @@ export function detectExplicitRoundLimit(events) {
                 pendingCreateCallId = undefined;
                 currentCreateCallId = undefined;
             }
+            else if (data.operation === 'edit' &&
+                explicit !== undefined &&
+                typeof data.goal?.maxGoalRounds === 'number' &&
+                data.goal.maxGoalRounds !== explicit) {
+                explicit = data.goal.maxGoalRounds;
+            }
         }
     }
     return explicit;
@@ -1447,7 +1458,7 @@ function requiredWorkflowObligations(criterion) {
         return [];
     const sentences = trimmed.split(/(?<=[.!?])\s+/u);
     const active = sentences.filter((sentence) => {
-        if (/\b(?:explain|describe|document)\s+how\s+to\b/iu.test(sentence))
+        if (/\b(?:explain|describe|document)\s+how\b/iu.test(sentence))
             return false;
         return !/^\s*(?:explain|describe|document|using|following)\b/iu.test(sentence);
     });
@@ -1502,7 +1513,7 @@ function requiredWorkflowObligations(criterion) {
         const sentenceStart = Math.max(text.lastIndexOf('. ', mention.index), text.lastIndexOf('! ', mention.index), text.lastIndexOf('? ', mention.index)) + 1;
         const prefix = text.slice(sentenceStart, mention.index).trim();
         if (prefix.length > 0 &&
-            !/\b(?:run|obtain|get|require|complete|ensure|pass|provide|show|need|perform|execute|finish|deliver|do)\b/iu.test(prefix))
+            !/\b(?:run|obtain|get|require|complete|ensure|pass|verify|validate|confirm|check|prove|demonstrate|provide|show|need|perform|execute|finish|deliver|do)\b/iu.test(prefix))
             continue;
         let forMatch = /\b(?:for|of|on)\s+/iu.exec(segment);
         if (forMatch === null) {
@@ -1531,16 +1542,31 @@ function requiredWorkflowObligations(criterion) {
         const pendingTaskIds = [];
         const parseTaskIds = () => {
             for (;;) {
-                const keyword = /^(task|tasks)\b\s*:?\s*/iu.exec(segment.slice(cursor));
+                const keyword = /^\s*(task|tasks)\b\s*:?\s*/iu.exec(segment.slice(cursor));
                 if (keyword === null)
                     break;
-                cursor += keyword[0].length;
-                let consumed = false;
+                let nextCursor = cursor + keyword[0].length;
+                const found = [];
                 for (;;) {
-                    const id = /^([0-9a-f]{16})(?![0-9a-f])/iu.exec(segment.slice(cursor));
+                    const id = /^([0-9a-f]{16})(?![0-9a-f])/iu.exec(segment.slice(nextCursor));
                     if (id === null)
                         break;
                     const value = (id[1] ?? '').toLowerCase();
+                    if (!found.includes(value))
+                        found.push(value);
+                    nextCursor += id[0].length;
+                    const separator = /^\s*(?:,\s*|and\s+)/iu.exec(segment.slice(nextCursor));
+                    if (separator === null)
+                        break;
+                    const next = /^[0-9a-f]{16}(?![0-9a-f])/iu.exec(segment.slice(nextCursor + separator[0].length));
+                    if (next === null)
+                        break;
+                    nextCursor += separator[0].length;
+                }
+                if (found.length === 0)
+                    break;
+                cursor = nextCursor;
+                for (const value of found) {
                     if (current !== undefined) {
                         if (!current.taskIds.includes(value))
                             current.taskIds.push(value);
@@ -1548,18 +1574,7 @@ function requiredWorkflowObligations(criterion) {
                     else if (!pendingTaskIds.includes(value)) {
                         pendingTaskIds.push(value);
                     }
-                    cursor += id[0].length;
-                    consumed = true;
-                    const separator = /^\s*(?:,\s*|and\s+)/iu.exec(segment.slice(cursor));
-                    if (separator === null)
-                        break;
-                    const next = /^[0-9a-f]{16}(?![0-9a-f])/iu.exec(segment.slice(cursor + separator[0].length));
-                    if (next === null)
-                        break;
-                    cursor += separator[0].length;
                 }
-                if (!consumed)
-                    break;
             }
         };
         parseTaskIds();
@@ -1601,10 +1616,15 @@ function requiredWorkflowObligations(criterion) {
             }
         }
         else {
-            const firstEntry = parsed[0];
-            for (const id of pendingTaskIds) {
-                if (!firstEntry.taskIds.includes(id))
-                    firstEntry.taskIds.push(id);
+            const alreadyAssigned = new Set(parsed.flatMap((entry) => entry.taskIds));
+            const sharedIds = [
+                ...new Set([...pendingTaskIds, ...allTaskIds].filter((id) => !alreadyAssigned.has(id))),
+            ];
+            for (const entry of parsed) {
+                for (const id of sharedIds) {
+                    if (!entry.taskIds.includes(id))
+                        entry.taskIds.push(id);
+                }
             }
         }
         for (const entry of parsed) {
@@ -1667,6 +1687,8 @@ function workflowCriterionIsPure(criterion, obligations) {
         'file',
         'files',
         'artifact',
+        'that',
+        'passed',
     ]);
     return residue
         .split(/\s+/u)
@@ -1851,6 +1873,52 @@ function currentReviewRecordFresh(workspace, record, rule, change) {
     }
     return digest === digestParts(['task-review-snapshot-v2', reviewedTree, specDigest]);
 }
+function sectionTaskIds(record) {
+    const section = typeof record.section === 'string' ? record.section.trim() : '';
+    const sectionTitle = typeof record.sectionTitle === 'string' ? record.sectionTitle.trim() : '';
+    if (section.length === 0 ||
+        sectionTitle.length === 0 ||
+        !Array.isArray(record.taskIds) ||
+        !Array.isArray(record.reviewedTasks) ||
+        record.reviewedTasks.length === 0)
+        return undefined;
+    const taskIds = record.taskIds.map((entry) => typeof entry === 'string' ? entry.toLowerCase() : '');
+    const unique = new Set(taskIds);
+    if (taskIds.some((entry) => !/^[0-9a-f]{16}$/u.test(entry)) || unique.size !== taskIds.length)
+        return undefined;
+    const covered = new Set();
+    for (const entry of record.reviewedTasks) {
+        if (typeof entry !== 'object' || entry === null || Array.isArray(entry))
+            return undefined;
+        const task = entry;
+        if (typeof task.id !== 'string' ||
+            typeof task.number !== 'string' ||
+            typeof task.text !== 'string' ||
+            !/^[0-9a-f]{16}$/u.test(task.id.toLowerCase()))
+            return undefined;
+        covered.add(task.id.toLowerCase());
+    }
+    if (covered.size !== unique.size || [...unique].some((id) => !covered.has(id)))
+        return undefined;
+    return { section, sectionTitle, taskIds };
+}
+function taskRecordPassesShape(record, rule, change) {
+    const recordRule = typeof record.rule === 'string'
+        ? record.rule
+        : typeof record.definition === 'string'
+            ? record.definition
+            : undefined;
+    if (recordRule !== rule || record.change !== change || record.verdict !== 'PASS')
+        return false;
+    if (!Array.isArray(record.findings))
+        return false;
+    return !record.findings.some((entry) => {
+        if (typeof entry !== 'object' || entry === null || Array.isArray(entry))
+            return true;
+        const finding = entry;
+        return finding.severity !== 'P1' || finding.class === 'spec-conformance';
+    });
+}
 /** Mechanical verification of current workspace artifact and Workflows PASS-record evidence. */
 export async function verifyMechanicalEvidence(input) {
     const missing = [];
@@ -1909,6 +1977,7 @@ export async function verifyMechanicalEvidence(input) {
                 ? record.taskIds.filter((entry) => typeof entry === 'string')
                 : [];
             const explicitTaskId = typeof record.taskId === 'string' ? record.taskId : undefined;
+            let coveredIds = [];
             if (parts[0] === '.dsh' && parts[1] === 'workflows' && parts[2] === 'records') {
                 if (parts[3] !== rule || parts[4] !== change)
                     return false;
@@ -1920,27 +1989,19 @@ export async function verifyMechanicalEvidence(input) {
                     const pathTaskId = parts[6].slice(0, -'.json'.length);
                     if (!/^[0-9a-f]{16}$/iu.test(pathTaskId) || explicitTaskId !== pathTaskId)
                         return false;
-                    if (record.scope === 'task') {
+                    const sectionData = sectionTaskIds(record);
+                    if (record.scope === 'section' ||
+                        record.section !== undefined ||
+                        record.sectionTitle !== undefined) {
+                        if (sectionData === undefined)
+                            return false;
+                        coveredIds = sectionData.taskIds;
+                    }
+                    else {
                         if (taskIds.length > 0 &&
                             (taskIds.length !== 1 || taskIds[0]?.toLowerCase() !== pathTaskId.toLowerCase()))
                             return false;
-                    }
-                    else {
-                        const unique = new Set(taskIds.map((entry) => entry.toLowerCase()));
-                        if (taskIds.length === 0 ||
-                            unique.size !== taskIds.length ||
-                            [...unique].some((entry) => !/^[0-9a-f]{16}$/u.test(entry)))
-                            return false;
-                        if (Array.isArray(record.reviewedTasks)) {
-                            const covered = record.reviewedTasks
-                                .map((entry) => typeof entry === 'object' && entry !== null
-                                ? entry.id
-                                : undefined)
-                                .filter((entry) => typeof entry === 'string')
-                                .map((entry) => entry.toLowerCase());
-                            if (covered.length !== unique.size || covered.some((entry) => !unique.has(entry)))
-                                return false;
-                        }
+                        coveredIds = [pathTaskId];
                     }
                 }
                 else if (rule === 'spec-review') {
@@ -1963,44 +2024,89 @@ export async function verifyMechanicalEvidence(input) {
                 const pathTaskId = parts[4].slice(0, -'.json'.length);
                 if (explicitTaskId !== pathTaskId || rule !== 'task-review')
                     return false;
-                const localPath = join(input.workspace, '.dsh', 'workflows', 'records', rule, change, 'tasks', `${pathTaskId}.json`);
-                const localRecord = JSON.parse(await readFile(localPath, 'utf8'));
-                if (typeof localRecord !== 'object' || localRecord === null || Array.isArray(localRecord))
-                    return false;
-                const local = localRecord;
-                const localRule = typeof local.rule === 'string'
-                    ? local.rule
-                    : typeof local.definition === 'string'
-                        ? local.definition
-                        : undefined;
-                if (local.verdict !== 'PASS' ||
-                    !Array.isArray(local.findings) ||
-                    local.findings.some((entry) => typeof entry !== 'object' ||
-                        entry === null ||
-                        entry.severity !== 'P1' ||
-                        entry.class === 'spec-conformance') ||
-                    localRule !== rule ||
-                    local.change !== change ||
-                    local.scope !== 'task' ||
-                    local.taskId !== pathTaskId)
+                const tasksDir = join(input.workspace, '.dsh', 'workflows', 'records', rule, change, 'tasks');
+                const readLocal = async (file) => {
+                    try {
+                        const parsedLocal = JSON.parse(await readFile(file, 'utf8'));
+                        return typeof parsedLocal === 'object' &&
+                            parsedLocal !== null &&
+                            !Array.isArray(parsedLocal)
+                            ? parsedLocal
+                            : undefined;
+                    }
+                    catch {
+                        return undefined;
+                    }
+                };
+                const matchesPortable = (local) => {
+                    if (!taskRecordPassesShape(local, rule, change))
+                        return false;
+                    if (local.digest !== record.digest)
+                        return false;
+                    if (record.worktreeDigest !== undefined && local.worktreeDigest !== record.worktreeDigest)
+                        return false;
+                    if (local.time !== record.time)
+                        return false;
+                    const localTarget = local.target;
+                    const recordTarget = record.target;
+                    if (localTarget === undefined ||
+                        localTarget.provider !== recordTarget.provider ||
+                        localTarget.model !== recordTarget.model ||
+                        localTarget.reasoningEffort !== recordTarget.reasoningEffort)
+                        return false;
+                    if (local.section !== undefined ||
+                        local.sectionTitle !== undefined ||
+                        local.scope === 'section') {
+                        const data = sectionTaskIds(local);
+                        return data?.taskIds.includes(pathTaskId.toLowerCase()) === true;
+                    }
+                    if (local.scope !== 'task' || local.taskId !== pathTaskId)
+                        return false;
+                    return (!Array.isArray(local.taskIds) ||
+                        (local.taskIds.length === 1 &&
+                            typeof local.taskIds[0] === 'string' &&
+                            local.taskIds[0].toLowerCase() === pathTaskId.toLowerCase()));
+                };
+                let local = await readLocal(join(tasksDir, `${pathTaskId}.json`));
+                if (local === undefined || !matchesPortable(local)) {
+                    let entries = [];
+                    try {
+                        entries = (await readdir(join(tasksDir), { withFileTypes: true }))
+                            .filter((entry) => entry.isFile() && entry.name.endsWith('.json'))
+                            .map((entry) => entry.name);
+                    }
+                    catch {
+                        entries = [];
+                    }
+                    const matches = [];
+                    for (const entry of entries) {
+                        const candidate = await readLocal(join(tasksDir, entry));
+                        if (candidate !== undefined && matchesPortable(candidate))
+                            matches.push(candidate);
+                    }
+                    if (matches.length !== 1)
+                        return false;
+                    local = matches[0];
+                }
+                if (record.digest !== local.digest)
                     return false;
                 record.reviewedTree = local.reviewedTree;
                 record.reviewedRevision = local.reviewedRevision;
                 record.digest = local.digest;
+                record.scope = local.scope;
+                record.taskId = local.taskId;
+                record.section = local.section;
+                record.sectionTitle = local.sectionTitle;
+                record.reviewedTasks = local.reviewedTasks;
+                record.worktreeDigest = local.worktreeDigest;
+                coveredIds = [pathTaskId.toLowerCase()];
             }
             else {
                 return false;
             }
             if (!currentReviewRecordFresh(input.workspace, record, rule, change))
                 return false;
-            lastWorkflowCoveredIds =
-                rule === 'task-review'
-                    ? record.scope === 'section'
-                        ? taskIds
-                        : explicitTaskId === undefined
-                            ? []
-                            : [explicitTaskId]
-                    : [];
+            lastWorkflowCoveredIds = rule === 'task-review' ? coveredIds : [];
             lastWorkflowRule = rule;
             lastWorkflowChange = change.toLowerCase();
             return true;
@@ -2418,7 +2524,10 @@ export class GoalControllerRuntime {
         }
         if (record.state === 'RUNNING') {
             const lease = record.attempt?.leaseExpiresAt;
-            const due = Math.min(lease ?? now + this.config.reconcileIntervalMs, now + this.config.reconcileIntervalMs);
+            const pendingBlockerDue = record.pendingBlockerCheck?.nextDueAt;
+            const due = Math.min(lease ?? now + this.config.reconcileIntervalMs, now + this.config.reconcileIntervalMs, pendingBlockerDue !== undefined && pendingBlockerDue > now
+                ? pendingBlockerDue
+                : now + this.config.reconcileIntervalMs);
             return due > now ? due : now + this.config.reconcileIntervalMs;
         }
         if (record.state === 'WAITING_USER') {
@@ -2462,7 +2571,33 @@ export class GoalControllerRuntime {
             pendingEvents !== undefined &&
             detectOwnerStop(pendingEvents);
         if (previousRecord?.pendingGoalAction !== undefined && pendingEvents === undefined) {
-            this.scheduleTimer(state, now + this.config.reconcileIntervalMs);
+            if (trigger.event.kind === 'worker-event' &&
+                goal !== undefined &&
+                (trigger.event.goalId === undefined || trigger.event.goalId === goal.id) &&
+                (trigger.event.revision === undefined || trigger.event.revision === goal.revision) &&
+                (trigger.event.attemptId === undefined ||
+                    trigger.event.attemptId === previousRecord.attempt?.id) &&
+                trigger.event.technicalWaitUntil !== undefined &&
+                trigger.event.technicalWaitUntil > now) {
+                const updated = {
+                    ...previousRecord,
+                    technicalWaitUntil: Math.max(previousRecord.technicalWaitUntil ?? 0, trigger.event.technicalWaitUntil),
+                };
+                state.record = updated;
+                state.persistPending = true;
+                const store = await this.ensureStore();
+                if (store !== undefined) {
+                    try {
+                        await store.put(updated);
+                        state.persistPending = false;
+                    }
+                    catch { }
+                }
+            }
+            const pendingDue = previousRecord.nextDueAt;
+            this.scheduleTimer(state, pendingDue !== undefined && pendingDue > now
+                ? pendingDue
+                : now + this.config.reconcileIntervalMs);
             return;
         }
         if (pendingStopConfirmed &&
@@ -2482,25 +2617,36 @@ export class GoalControllerRuntime {
             goal !== undefined &&
             pendingEvents !== undefined &&
             objectiveEditedSinceRecord(pendingEvents, goal, previousRecord)) {
-            previousRecord = {
-                ...previousRecord,
-                revision: goal.revision,
-                state: goal.phase === 'paused' ? 'PAUSED' : 'READY',
-                blocker: undefined,
-                outstandingDependency: undefined,
-                verification: undefined,
-                attempt: undefined,
-                pendingGoalAction: undefined,
-                nextDueAt: goal.phase === 'paused' ? undefined : now,
-                nextAction: goal.phase === 'paused'
-                    ? undefined
-                    : 'The objective changed; re-evaluate dependencies and continue eligible work.',
-                lastDecision: {
-                    at: now,
-                    code: 'objective-edited',
-                    reason: 'objective changed while a deferred resume was pending; prior dependency invalidated',
-                },
-            };
+            const reset = createRecord(agent.id, goalLike(goal), now, previousRecord.explicitRoundLimit);
+            previousRecord =
+                goal.phase === 'paused'
+                    ? {
+                        ...reset,
+                        revision: goal.revision,
+                        state: 'PAUSED',
+                        pausedAt: previousRecord.pausedAt ?? now,
+                        ...(previousRecord.stoppedAt === undefined
+                            ? {}
+                            : { stoppedAt: previousRecord.stoppedAt }),
+                        nextDueAt: undefined,
+                        nextAction: undefined,
+                        lastDecision: {
+                            at: now,
+                            code: 'objective-edited',
+                            reason: 'objective changed while a deferred resume was pending; prior progress invalidated',
+                        },
+                    }
+                    : {
+                        ...reset,
+                        revision: goal.revision,
+                        nextDueAt: now,
+                        nextAction: 'The objective changed; evaluate only the current objective and its constraints.',
+                        lastDecision: {
+                            at: now,
+                            code: 'objective-edited',
+                            reason: 'objective changed while a deferred resume was pending; prior progress invalidated',
+                        },
+                    };
             storedRecord = previousRecord;
             state.record = previousRecord;
             state.persistPending = true;
@@ -2733,7 +2879,9 @@ export class GoalControllerRuntime {
                 this.enqueue(state, { event: { kind: 'reconcile' } });
                 return;
             }
-            if (deferredAction.kind === 'resume' && deferredDependency !== undefined) {
+            if (deferredAction.kind === 'resume' &&
+                deferredAction.independent !== true &&
+                deferredDependency !== undefined) {
                 let stillResolved = false;
                 if (this.deps.resolveBlocker !== undefined) {
                     const blocker = { ...deferredDependency, revision: goal.revision };
@@ -3025,6 +3173,18 @@ export class GoalControllerRuntime {
             const next = previousRecord === undefined ? undefined : this.nextWakeAt(previousRecord);
             this.scheduleTimer(state, next ?? now + this.config.reconcileIntervalMs);
             return;
+        }
+        if ((event.kind === 'timer' || event.kind === 'reconcile' || event.kind === 'startup') &&
+            previousRecord?.pendingBlockerCheck !== undefined &&
+            previousRecord.attempt === undefined &&
+            previousRecord.pendingBlockerCheck.nextDueAt <= now &&
+            goal !== undefined) {
+            event = {
+                kind: 'blocker-proposal',
+                raw: previousRecord.pendingBlockerCheck.proposal,
+                goalId: goal.id,
+                revision: goal.revision,
+            };
         }
         let blockerResolved;
         const dependency = previousRecord?.blocker ?? previousRecord?.outstandingDependency;

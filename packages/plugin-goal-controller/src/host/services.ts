@@ -7,6 +7,8 @@
  */
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { readFile, stat } from 'node:fs/promises'
+import { isAbsolute, relative, resolve } from 'node:path'
 import {
   BLOCKER_CATEGORIES,
   type BlockerCategory,
@@ -813,6 +815,21 @@ function probeEnvironment(overrides: Record<string, string>): Record<string, str
   return { ...env, ...overrides }
 }
 
+async function fileEvidenceFingerprint(workspace: string, ref: string): Promise<string> {
+  try {
+    const root = resolve(workspace)
+    const absolute = resolve(root, ref)
+    const rel = relative(root, absolute)
+    if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return 'invalid'
+    const info = await stat(absolute)
+    if (!info.isFile()) return 'missing'
+    const bytes = await readFile(absolute)
+    return createHash('sha256').update(bytes).digest('hex')
+  } catch {
+    return 'missing'
+  }
+}
+
 function defaultRunProbe(
   command: string,
   args: readonly string[],
@@ -948,6 +965,19 @@ export function createGoalEvaluatorServices(
         return { verified: false, missing: mechanicalMissing }
       }
 
+      const referencedFiles = new Map<string, string>()
+      const criteriaByFile = new Map<string, Set<string>>()
+      for (const entry of input.evidence) {
+        if (entry.kind !== 'file' || typeof entry.ref !== 'string') continue
+        const ref = entry.ref.trim()
+        if (ref.length === 0) continue
+        if (!referencedFiles.has(ref)) {
+          referencedFiles.set(ref, await fileEvidenceFingerprint(workspace, ref))
+        }
+        const criteria = criteriaByFile.get(ref) ?? new Set<string>()
+        criteria.add(entry.criterion.trim())
+        criteriaByFile.set(ref, criteria)
+      }
       const outcome = await runIndependentChild(options, {
         agent,
         workspace,
@@ -977,6 +1007,28 @@ export function createGoalEvaluatorServices(
       if (assessment.verified) {
         if (mechanicalOnlyMissing.length > 0) {
           return { verified: false, missing: mechanicalOnlyMissing }
+        }
+        const changedFiles: string[] = []
+        for (const [ref, digest] of referencedFiles) {
+          if ((await fileEvidenceFingerprint(workspace, ref)) !== digest) {
+            changedFiles.push(ref)
+          }
+        }
+        if (changedFiles.length > 0) {
+          const changedCriteria = new Set<string>()
+          for (const ref of changedFiles) {
+            for (const criterion of criteriaByFile.get(ref) ?? []) changedCriteria.add(criterion)
+          }
+          if (changedCriteria.size === 0) {
+            for (const criterion of semanticCandidates) changedCriteria.add(criterion)
+          }
+          const affected = input.criteria.filter((criterion) =>
+            changedCriteria.has(criterion.trim()),
+          )
+          return {
+            verified: false,
+            missing: affected.length > 0 ? affected : semanticCandidates,
+          }
         }
         const recheckedRaw = await options.mechanicalVerify({
           workspace,
@@ -1047,6 +1099,7 @@ export function createGoalEvaluatorServices(
       const matching = probes.filter((probe) => probe.category === input.blocker.category)
       if (matching.length === 0) {
         if (
+          probes.length > 0 &&
           input.blocker.category !== 'owner-held-data' &&
           input.blocker.category !== 'authority'
         ) {
