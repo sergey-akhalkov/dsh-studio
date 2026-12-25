@@ -327,6 +327,10 @@ function criteriaFor(objective) {
     const normalized = objective.trim().replace(/\s+/gu, ' ');
     if (normalized.length === 0)
         return [objective];
+    if (/^(?:without\b|documentation only\b)/iu.test(normalized) ||
+        /\bexplain how to\b|\bdescribe how to\b|\bdocument how to\b/iu.test(normalized)) {
+        return [normalized];
+    }
     const pieces = normalized
         .split(/\s+and\s+|;\s*|\r?\n+/iu)
         .map((entry) => entry.trim())
@@ -3137,9 +3141,6 @@ export function validatePersistedRecord(value) {
                 ((Array.isArray(result.missing) && result.missing.length > 0) ||
                     result.unavailable === true ||
                     result.malformed === true))
-                return false;
-            if (result.verified === true &&
-                (!Array.isArray(verification.evidence) || verification.evidence.length === 0))
                 return false;
         }
     }

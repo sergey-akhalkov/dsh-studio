@@ -2561,8 +2561,12 @@ export class GoalControllerRuntime {
     ) {
       const deferredAction = previousRecord.pendingGoalAction
       storedRecord = previousRecord
+      const pendingTriggerBound =
+        (trigger.event.goalId === undefined || trigger.event.goalId === goal.id) &&
+        (trigger.event.revision === undefined || trigger.event.revision === goal.revision)
       if (storedRecord.nextDueAt !== undefined && storedRecord.nextDueAt > now) {
         if (
+          pendingTriggerBound &&
           trigger.event.kind === 'worker-event' &&
           trigger.event.technicalWaitUntil !== undefined
         ) {
@@ -2608,7 +2612,9 @@ export class GoalControllerRuntime {
         const currentEvents = trySessionEvents(agent)
         if (currentEvents === undefined) {
           const incomingWait =
-            trigger.event.kind === 'worker-event' ? trigger.event.technicalWaitUntil : undefined
+            pendingTriggerBound && trigger.event.kind === 'worker-event'
+              ? trigger.event.technicalWaitUntil
+              : undefined
           if (incomingWait !== undefined && incomingWait > now) {
             await persistDeferred({
               ...storedRecord,
@@ -2726,7 +2732,9 @@ export class GoalControllerRuntime {
         }
       }
       const incomingWait =
-        trigger.event.kind === 'worker-event' ? trigger.event.technicalWaitUntil : undefined
+        pendingTriggerBound && trigger.event.kind === 'worker-event'
+          ? trigger.event.technicalWaitUntil
+          : undefined
       const retried = await this.applyGoalAction(
         agent,
         goal,
@@ -2734,10 +2742,7 @@ export class GoalControllerRuntime {
         incomingWait !== undefined && incomingWait > now
           ? {
               ...storedRecord,
-              technicalWaitUntil: Math.max(
-                storedRecord.technicalWaitUntil ?? 0,
-                incomingWait,
-              ),
+              technicalWaitUntil: Math.max(storedRecord.technicalWaitUntil ?? 0, incomingWait),
             }
           : storedRecord,
         storedRecord.blocker,

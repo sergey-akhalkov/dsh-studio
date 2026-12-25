@@ -2106,8 +2106,11 @@ export class GoalControllerRuntime {
             previousRecord.goalId === goal.id) {
             const deferredAction = previousRecord.pendingGoalAction;
             storedRecord = previousRecord;
+            const pendingTriggerBound = (trigger.event.goalId === undefined || trigger.event.goalId === goal.id) &&
+                (trigger.event.revision === undefined || trigger.event.revision === goal.revision);
             if (storedRecord.nextDueAt !== undefined && storedRecord.nextDueAt > now) {
-                if (trigger.event.kind === 'worker-event' &&
+                if (pendingTriggerBound &&
+                    trigger.event.kind === 'worker-event' &&
                     trigger.event.technicalWaitUntil !== undefined) {
                     const wait = Math.max(storedRecord.technicalWaitUntil ?? 0, trigger.event.technicalWaitUntil);
                     if (wait > now && wait !== storedRecord.technicalWaitUntil) {
@@ -2146,7 +2149,9 @@ export class GoalControllerRuntime {
             if (deferredAction.kind === 'edit-cap') {
                 const currentEvents = trySessionEvents(agent);
                 if (currentEvents === undefined) {
-                    const incomingWait = trigger.event.kind === 'worker-event' ? trigger.event.technicalWaitUntil : undefined;
+                    const incomingWait = pendingTriggerBound && trigger.event.kind === 'worker-event'
+                        ? trigger.event.technicalWaitUntil
+                        : undefined;
                     if (incomingWait !== undefined && incomingWait > now) {
                         await persistDeferred({
                             ...storedRecord,
@@ -2260,7 +2265,9 @@ export class GoalControllerRuntime {
                     return;
                 }
             }
-            const incomingWait = trigger.event.kind === 'worker-event' ? trigger.event.technicalWaitUntil : undefined;
+            const incomingWait = pendingTriggerBound && trigger.event.kind === 'worker-event'
+                ? trigger.event.technicalWaitUntil
+                : undefined;
             const retried = await this.applyGoalAction(agent, goal, deferredAction, incomingWait !== undefined && incomingWait > now
                 ? {
                     ...storedRecord,
