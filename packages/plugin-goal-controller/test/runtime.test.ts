@@ -1880,6 +1880,105 @@ describe('goal-controller helpers', () => {
       })
       expect(prefixResult.verified).toBe(false)
       expect(prefixResult.mechanicalGaps).toEqual([prefixGoal.objective])
+      const referenceGoal = createGoal({
+        objective: 'Run task-review for alpha-docs using alpha as the reference',
+      })
+      const referenceResult = await verifyMechanicalEvidence({
+        workspace,
+        goal: referenceGoal,
+        criteria: [referenceGoal.objective],
+        evidence: [
+          {
+            criterion: referenceGoal.objective,
+            evidence: 'workflow review evidence',
+            kind: 'workflow',
+            ref: alphaRecord,
+            current: true,
+          },
+        ],
+      })
+      expect(referenceResult.verified).toBe(false)
+      expect(referenceResult.mechanicalGaps).toEqual([referenceGoal.objective])
+      const twoRuleCriterion = 'Run task-review and integration-review for alpha'
+      const twoRuleGoal = createGoal({ objective: twoRuleCriterion })
+      const oneRuleResult = await verifyMechanicalEvidence({
+        workspace,
+        goal: twoRuleGoal,
+        criteria: [twoRuleCriterion],
+        evidence: [
+          {
+            criterion: twoRuleCriterion,
+            evidence: 'task review only',
+            kind: 'workflow',
+            ref: alphaRecord,
+            current: true,
+          },
+        ],
+      })
+      expect(oneRuleResult.verified).toBe(false)
+      expect(oneRuleResult.mechanicalGaps).toEqual([twoRuleCriterion])
+      const descriptiveGoal = createGoal({ objective: 'Explain the task-review process' })
+      expect(
+        await verifyMechanicalEvidence({
+          workspace,
+          goal: descriptiveGoal,
+          criteria: [descriptiveGoal.objective],
+          evidence: [
+            {
+              criterion: descriptiveGoal.objective,
+              evidence: 'assessment explains the process',
+              kind: 'assessment',
+              current: true,
+            },
+          ],
+        }),
+      ).toMatchObject({ verified: false, semanticNeeded: [descriptiveGoal.objective] })
+      writeFileSync(join(workspace, 'README.md'), '# Architecture\n', 'utf8')
+      const digestCriterion = 'Explain the architecture in README.md'
+      const digestGoal = createGoal({ objective: digestCriterion })
+      const digestResult = await verifyMechanicalEvidence({
+        workspace,
+        goal: digestGoal,
+        criteria: [digestCriterion],
+        evidence: [
+          {
+            criterion: digestCriterion,
+            evidence: 'mismatched file digest',
+            kind: 'file',
+            ref: 'README.md',
+            digest: '0'.repeat(64),
+            current: true,
+          },
+          {
+            criterion: digestCriterion,
+            evidence: 'assessment claims explanation',
+            kind: 'assessment',
+            current: true,
+          },
+        ],
+      })
+      expect(digestResult.verified).toBe(false)
+      expect(digestResult.mechanicalGaps).toEqual([digestCriterion])
+      for (const filename of ['task-review.md', 'spec-review.md']) {
+        writeFileSync(join(workspace, filename), '# local notes\n', 'utf8')
+        const fileGoal = createGoal({ objective: `Create ${filename}` })
+        expect(
+          await verifyMechanicalEvidence({
+            workspace,
+            goal: fileGoal,
+            criteria: [fileGoal.objective],
+            evidence: [
+              {
+                criterion: fileGoal.objective,
+                evidence: 'current non-empty local file',
+                kind: 'file',
+                ref: filename,
+                current: true,
+              },
+            ],
+          }),
+        ).toEqual({ verified: true })
+      }
       for (const ref of [
         betaRecord,
         portableBeta,
@@ -2354,7 +2453,7 @@ describe('task-review P0 regressions', () => {
       ]
       expect(
         await verifyMechanicalEvidence({ workspace, goal, criteria: [criterion], evidence }),
-      ).toEqual({ verified: false, missing: [criterion], semanticNeeded: [criterion] })
+      ).toEqual({ verified: false, missing: [criterion], mechanicalGaps: [criterion] })
       const vague = createGoal({ objective: 'Explain the architecture in README.md' })
       expect(
         await verifyMechanicalEvidence({
@@ -5669,6 +5768,343 @@ describe('goal-controller review repair runtime regressions', () => {
     expect(record.blocker).toBeUndefined()
     expect(h.goal.phase).toBe('active')
     expect(h.agent.messages).toHaveLength(1)
+  })
+
+  it('cancels a deferred resume when a later authoritative owner pause is recorded', async () => {
+    const h = createHarness({
+      goal: {
+        phase: 'blocked',
+        revision: 2,
+        roundsStarted: 1,
+        maxGoalRounds: 10,
+        blockedReason: {
+          code: 'owner-action-required',
+          message:
+            'Owner action required (mfa): Approve MFA. Only the owner can approve MFA. Evidence: mfa_required.',
+        },
+      },
+      failResume: 1,
+      resolveBlocker: () => 'resolved',
+    })
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    const pending = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(pending.state).toBe('RETRY_WAIT')
+    expect(pending.pendingGoalAction).toEqual({ kind: 'resume' })
+    const due = pending.nextDueAt as number
+    h.setNow(T0 + 10)
+    const pausedGoal = createGoal({
+      phase: 'paused',
+      revision: 3,
+      roundsStarted: 1,
+      maxGoalRounds: 10,
+      objective: h.goal.objective,
+    })
+    h.setGoal(pausedGoal)
+    const pauseEvent = {
+      type: 'goal/change',
+      seq: h.agent.session.events.length,
+      time: T0 + 10,
+      data: { operation: 'pause', goal: pausedGoal },
+    }
+    h.agent.session.events.push(pauseEvent)
+    h.runtime.onSessionEvent(h.agent.session as never, pauseEvent as never)
+    await h.flush()
+    let record = h.runtime.record(h.agent.id) as ExecutionRecord
+    const messages = h.agent.messages.length
+    h.setNow(due)
+    await h.fireTimers()
+    await h.flush()
+    record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('PAUSED')
+    expect(record.pendingGoalAction).toBeUndefined()
+    expect(h.goal.phase).toBe('paused')
+    expect(h.agent.messages).toHaveLength(messages)
+  })
+
+  it('rechecks an owner revocation before retrying a deferred resume', async () => {
+    let granted = false
+    const h = createHarness({
+      blockerCheck: () => ({ ok: true }),
+      failResume: 1,
+      resolveBlocker: (input: unknown) => {
+        const events = (input as { agent: FakeAgent }).agent.session.events
+        if (JSON.stringify(events).includes('I revoke approval. Do not publish.'))
+          return 'unresolved'
+        return granted ? 'resolved' : 'unresolved'
+      },
+    })
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    await h.admit(1)
+    await h.runtime.preTool(
+      {
+        name: 'update_goal',
+        agent: h.agent as never,
+        arguments: {
+          goal_id: 'goal-1',
+          revision: 1,
+          action: 'blocked',
+          blocked_reason: JSON.stringify({
+            category: 'authority',
+            action: 'Publish this release',
+            ownerOnlyReason: 'Only the owner can approve publication',
+            alternativesChecked: ['no delegated publication authority exists'],
+            dependentWork: ['publish the release'],
+            evidence: ['publication requires explicit owner approval'],
+            independentWorkRemaining: false,
+            revision: 1,
+          }),
+        },
+      } as never,
+      async () => ({ kind: 'allow' }),
+    )
+    await h.flush()
+    expect(h.runtime.record(h.agent.id)?.state).toBe('WAITING_USER')
+    granted = true
+    const grant = {
+      type: 'user/message',
+      seq: h.agent.session.events.length,
+      time: T0 + 1,
+      data: {
+        id: 'grant',
+        role: 'user',
+        content: [{ type: 'text', text: 'Publish this release.' }],
+        source: { kind: 'user' },
+      },
+    }
+    h.agent.session.events.push(grant)
+    h.runtime.onSessionEvent(h.agent.session as never, grant as never)
+    await h.flush()
+    const pending = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(pending.state).toBe('RETRY_WAIT')
+    expect(pending.pendingGoalAction).toEqual({ kind: 'resume' })
+    expect(pending.blocker?.category).toBe('authority')
+    const revoke = {
+      type: 'user/message',
+      seq: h.agent.session.events.length,
+      time: T0 + 2,
+      data: {
+        id: 'revoke',
+        role: 'user',
+        content: [{ type: 'text', text: 'I revoke approval. Do not publish.' }],
+        source: { kind: 'user' },
+      },
+    }
+    h.agent.session.events.push(revoke)
+    h.runtime.onSessionEvent(h.agent.session as never, revoke as never)
+    h.setNow(pending.nextDueAt as number)
+    await h.fireTimers()
+    await h.flush()
+    const record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('WAITING_USER')
+    expect(record.blocker?.category).toBe('authority')
+    expect(record.pendingGoalAction).toBeUndefined()
+    expect(record.outstandingDependency).toBeUndefined()
+    expect(h.agent.messages).toHaveLength(1)
+    expect(h.calls.filter((call) => call.op === 'resume')).toHaveLength(1)
+  })
+
+  it('clears a deferred resume once a later manual owner resume succeeds', async () => {
+    const h = createHarness({
+      goal: {
+        phase: 'blocked',
+        revision: 2,
+        roundsStarted: 1,
+        maxGoalRounds: 10,
+        blockedReason: {
+          code: 'owner-action-required',
+          message:
+            'Owner action required (mfa): Approve MFA. Only the owner can approve MFA. Evidence: mfa_required.',
+        },
+      },
+      failResume: 1,
+      resolveBlocker: () => 'resolved',
+    })
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    const pending = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(pending.pendingGoalAction).toEqual({ kind: 'resume' })
+    const activeGoal = createGoal({
+      phase: 'active',
+      revision: 3,
+      roundsStarted: 1,
+      maxGoalRounds: 10,
+      objective: h.goal.objective,
+    })
+    h.setGoal(activeGoal)
+    const resumeEvent = {
+      type: 'goal/change',
+      seq: h.agent.session.events.length,
+      time: T0 + 10,
+      data: { operation: 'resume', goal: activeGoal },
+    }
+    h.agent.session.events.push(resumeEvent)
+    h.runtime.onSessionEvent(h.agent.session as never, resumeEvent as never)
+    h.setNow(pending.nextDueAt as number)
+    await h.fireTimers()
+    await h.flush()
+    await h.flush()
+    const record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('RUNNING')
+    expect(record.pendingGoalAction).toBeUndefined()
+    expect(record.blocker).toBeUndefined()
+    expect(h.agent.messages).toHaveLength(1)
+  })
+
+  it('retries a failed temporary Stop cap restoration without restart or another owner event', async () => {
+    const blocked = createGoal({
+      phase: 'blocked',
+      revision: 2,
+      roundsStarted: 1,
+      maxGoalRounds: 1,
+      blockedReason: {
+        code: 'owner-action-required',
+        message:
+          'Owner action required (mfa): Approve MFA. Only the owner can approve MFA. Evidence: mfa_required.',
+      },
+    })
+    const h = createHarness({
+      goal: blocked,
+      strictTransitions: true,
+      failEditAt: 2,
+      resolveBlocker: () => 'unresolved',
+    })
+    const events = h.agent.session.events
+    events.push(
+      {
+        type: 'goal/change',
+        seq: 0,
+        time: T0 - 20,
+        data: {
+          operation: 'create',
+          goal: { id: 'goal-1', revision: 1, phase: 'active', objective: blocked.objective },
+        },
+      },
+      { type: 'turn/start', seq: 1, time: T0 - 19, data: { turn: 1 } },
+      {
+        type: 'user/message',
+        seq: 2,
+        time: T0 - 18,
+        data: { source: { kind: 'goal', goalId: 'goal-1', revision: 1, round: 1 } },
+      },
+      {
+        type: 'turn/end',
+        seq: 3,
+        time: T0 - 17,
+        data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } },
+      },
+      { type: 'goal/change', seq: 4, time: T0 - 16, data: { operation: 'block', goal: blocked } },
+    )
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    const pending = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(pending.state).toBe('PAUSED')
+    expect(pending.pendingGoalAction).toEqual({ kind: 'pause' })
+    expect(h.goal.maxGoalRounds).toBe(2)
+    h.setNow(pending.nextDueAt as number)
+    await h.fireTimers()
+    await h.flush()
+    const restored = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(restored.state).toBe('PAUSED')
+    expect(restored.pendingGoalAction).toBeUndefined()
+    expect(h.goal.phase).toBe('paused')
+    expect(h.goal.maxGoalRounds).toBe(1)
+    expect(h.agent.messages).toHaveLength(0)
+  })
+
+  it('retries an unavailable independent-work assessment while preserving the evidence', async () => {
+    let calls = 0
+    const h = createHarness({
+      blockerCheck: () => ({ ok: true }),
+      resolveBlocker: () => 'unresolved',
+      independentWorkCheck: () => {
+        calls += 1
+        return calls === 1
+          ? undefined
+          : { independentWork: true, nextAction: 'Fix the local settings.test JSON fixture' }
+      },
+    })
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    await h.admit(1)
+    await h.runtime.preTool(
+      {
+        name: 'update_goal',
+        agent: h.agent as never,
+        arguments: {
+          goal_id: 'goal-1',
+          revision: 1,
+          action: 'blocked',
+          blocked_reason: JSON.stringify({
+            category: 'mfa',
+            action: 'Approve the MFA prompt',
+            ownerOnlyReason: 'Only the owner can approve MFA',
+            alternativesChecked: ['no authorized bypass'],
+            dependentWork: ['publish release'],
+            evidence: ['portal requires MFA'],
+            independentWorkRemaining: false,
+            revision: 1,
+          }),
+        },
+      } as never,
+      async () => ({ kind: 'allow' }),
+    )
+    await h.flush()
+    await h.runtime.notify(h.agent.id, {
+      kind: 'worker-event',
+      detail: 'Local settings.test JSON fixture is independently fixable.',
+    })
+    await h.flush()
+    let record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('WAITING_USER')
+    expect(record.pendingWorkerEvidence?.detail).toContain('settings.test')
+    expect(calls).toBe(1)
+    h.setNow(T0 + 5000)
+    await h.fireTimers()
+    await h.flush()
+    record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(calls).toBeGreaterThanOrEqual(2)
+    expect(record.state).toBe('RUNNING')
+    expect(record.pendingWorkerEvidence).toBeUndefined()
+    expect(record.outstandingDependency?.category).toBe('mfa')
+    expect(h.agent.messages).toHaveLength(2)
+  })
+
+  it('restores an authoritative objective and criteria when both stored fields are corrupted', async () => {
+    const authoritative = createGoal({ objective: 'Create a.txt and write b.txt' })
+    const store = new MemoryRecordStore()
+    await store.put({
+      ...createRecord('session-1', authoritative, T0 - 10),
+      state: 'READY',
+      objective: 'Create a.txt',
+      criteria: ['Create a.txt'],
+      verification: {
+        proposalId: 'old',
+        proposalRevision: 1,
+        source: 'model',
+        evidence: [
+          {
+            criterion: 'Create a.txt',
+            evidence: 'old evidence',
+            kind: 'assessment',
+            current: true,
+            revision: 1,
+          },
+        ],
+        requestedAt: T0 - 9,
+        attempt: 1,
+      },
+      lastDecision: { at: T0 - 9, code: 'completion-proposed', reason: 'old proposal' },
+    })
+    const h = createHarness({ goal: authoritative, store })
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    const record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.objective).toBe('Create a.txt and write b.txt')
+    expect(record.criteria).toEqual(['Create a.txt', 'write b.txt'])
+    expect(record.verification).toBeUndefined()
+    expect(h.calls.some((call) => call.op === 'complete')).toBe(false)
   })
 })
 

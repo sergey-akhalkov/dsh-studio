@@ -653,11 +653,13 @@ function reconcileGoalState(previous, goal, event, options) {
     const now = options.now;
     if (previous !== undefined &&
         previous.goalId === goal.id &&
-        previous.objective === goal.objective) {
+        previous.revision === goal.revision) {
         const authoritativeCriteria = criteriaFor(goal.objective);
-        if (previous.criteria.length !== authoritativeCriteria.length ||
+        if (previous.objective !== goal.objective ||
+            previous.criteria.length !== authoritativeCriteria.length ||
             previous.criteria.some((criterion, index) => criterion !== authoritativeCriteria[index])) {
             previous = withDefined(previous, {
+                objective: goal.objective,
                 criteria: authoritativeCriteria,
                 verification: undefined,
                 lastDecision: {
@@ -804,6 +806,12 @@ function reconcileGoalState(previous, goal, event, options) {
                 record: withDefined(record, {
                     state: 'PAUSED',
                     pausedAt: previous.pausedAt ?? now,
+                    blocker: previous.blocker === undefined
+                        ? undefined
+                        : { ...previous.blocker, revision: goal.revision },
+                    outstandingDependency: previous.outstandingDependency === undefined
+                        ? undefined
+                        : { ...previous.outstandingDependency, revision: goal.revision },
                     nextAction: undefined,
                     nextDueAt: undefined,
                     lastDecision: {
@@ -852,6 +860,7 @@ function reconcileGoalState(previous, goal, event, options) {
                     state: 'READY',
                     blocker: undefined,
                     outstandingDependency: dependency,
+                    pendingWorkerEvidence: undefined,
                     nextDueAt: now,
                     nextAction: `Continue the confirmed independent work: ${workAction}. Do not perform the protected dependent action (${dependency.category}: ${dependency.action}) until the owner resolves it.`,
                     lastDecision: {
@@ -866,6 +875,7 @@ function reconcileGoalState(previous, goal, event, options) {
         }
         if (previous.blocker !== undefined &&
             goal.phase === 'active' &&
+            previous.objective === goal.objective &&
             options.ownerResumePending !== true &&
             (event.kind === 'owner-resume' || options.ownerResumeConfirmed === true) &&
             options.blockerResolved !== true) {
@@ -1023,7 +1033,7 @@ function reconcileGoalState(previous, goal, event, options) {
         const resumeConfirmed = event.kind === 'owner-resume' || options.ownerResumeConfirmed === true;
         if (resumeConfirmed) {
             const resolved = options.blockerResolved === true;
-            if (previous.blocker !== undefined && !resolved) {
+            if (previous.blocker !== undefined && previous.objective === goal.objective && !resolved) {
                 return {
                     record: withDefined(previous, {
                         state: 'WAITING_USER',
@@ -1694,6 +1704,8 @@ export function decide(input) {
         const contradictory = rawRecord !== undefined &&
             ((rawRecord.verified === true &&
                 ((Array.isArray(rawRecord.missing) && rawRecord.missing.length > 0) ||
+                    (Array.isArray(rawRecord.mechanicalGaps) && rawRecord.mechanicalGaps.length > 0) ||
+                    (Array.isArray(rawRecord.semanticNeeded) && rawRecord.semanticNeeded.length > 0) ||
                     rawRecord.malformed === true ||
                     rawRecord.unavailable === true ||
                     (typeof rawRecord.reason === 'string' && rawRecord.reason.trim().length > 0))) ||
@@ -2314,7 +2326,9 @@ export function decide(input) {
                 }
             }
             // Notifications do not start a second wake while an attempt is live.
-            if (attempt.status === 'admitted' && options.inboxHasMessage !== true) {
+            if (attempt.status === 'admitted' &&
+                options.inboxHasMessage !== true &&
+                options.blockerResolved !== true) {
                 return {
                     record,
                     changed,
@@ -2447,8 +2461,18 @@ export function decide(input) {
             const detail = event.detail?.trim() ?? '';
             const hasEvidence = detail.length > 0 || (event.evidence?.some((entry) => entry.trim().length > 0) ?? false);
             if (hasEvidence) {
+                const technicalWait = Math.max(event.technicalWaitUntil ?? 0, options.technicalWaitUntil ?? 0);
                 record = withDefined(record, {
                     progress: boundedPush(record.progress, `worker evidence: ${detail || event.evidence?.join('; ')}`),
+                    ...(event.independentWork === true || event.workerAssessmentComplete === true
+                        ? { pendingWorkerEvidence: undefined }
+                        : {
+                            pendingWorkerEvidence: {
+                                ...(detail.length > 0 ? { detail } : {}),
+                                ...(event.evidence === undefined ? {} : { evidence: [...event.evidence] }),
+                                ...(technicalWait > 0 ? { technicalWaitUntil: technicalWait } : {}),
+                            },
+                        }),
                 });
                 changed = true;
             }
@@ -2488,6 +2512,7 @@ export function decide(input) {
                 state: 'READY',
                 blocker: undefined,
                 outstandingDependency: dependency,
+                pendingWorkerEvidence: undefined,
                 technicalWaitUntil: undefined,
                 nextDueAt: now,
                 nextAction: `Continue the confirmed independent work: ${workAction}. Do not perform the protected dependent action (${dependency.category}: ${dependency.action}) until the owner resolves it.`,
@@ -2991,19 +3016,25 @@ export function validatePersistedRecord(value) {
         const action = record.pendingGoalAction;
         if (typeof action !== 'object' || action === null)
             return false;
-        if (action.kind !== 'pause' &&
-            action.kind !== 'resume' &&
-            action.kind !== 'block' &&
-            action.kind !== 'complete' &&
-            action.kind !== 'edit-cap')
+        if (action.kind !== 'pause' && action.kind !== 'resume' && action.kind !== 'edit-cap')
             return false;
         if (action.kind === 'edit-cap' &&
             (typeof action.maxGoalRounds !== 'number' ||
                 !Number.isSafeInteger(action.maxGoalRounds) ||
                 action.maxGoalRounds < 1))
             return false;
-        if (action.kind === 'block' &&
-            (!nonEmptyString(action.code) || !nonEmptyString(action.message)))
+    }
+    if (record.pendingWorkerEvidence !== undefined) {
+        const pending = record.pendingWorkerEvidence;
+        if (typeof pending !== 'object' || pending === null)
+            return false;
+        if (pending.detail !== undefined && typeof pending.detail !== 'string')
+            return false;
+        if (pending.evidence !== undefined &&
+            (!Array.isArray(pending.evidence) ||
+                !pending.evidence.every((entry) => typeof entry === 'string')))
+            return false;
+        if (pending.technicalWaitUntil !== undefined && !validTimestamp(pending.technicalWaitUntil))
             return false;
     }
     if (record.restoreMaxGoalRounds !== undefined) {

@@ -114,7 +114,8 @@ export interface ExecutionRecord {
     readonly blocker?: ValidatedBlocker;
     readonly outstandingDependency?: ValidatedBlocker;
     readonly verification?: VerificationState;
-    readonly pendingGoalAction?: GoalAction;
+    readonly pendingGoalAction?: PendingGoalAction;
+    readonly pendingWorkerEvidence?: PendingWorkerEvidence;
     readonly restoreMaxGoalRounds?: number;
     readonly corrections: readonly string[];
     readonly progress: readonly string[];
@@ -128,6 +129,19 @@ export interface ExecutionRecord {
     readonly pausedAt?: number;
     readonly stoppedAt?: number;
     readonly completedAt?: number;
+}
+export type PendingGoalAction = {
+    readonly kind: 'pause';
+} | {
+    readonly kind: 'resume';
+} | {
+    readonly kind: 'edit-cap';
+    readonly maxGoalRounds: number;
+};
+export interface PendingWorkerEvidence {
+    readonly detail?: string;
+    readonly evidence?: readonly string[];
+    readonly technicalWaitUntil?: number;
 }
 export type OutcomeKind = 'completed' | 'max-tokens' | 'aborted-user' | 'aborted-technical' | 'provider-error' | 'queue-rejected' | 'prompt-rejected' | 'persistence-failure' | 'worker-error' | 'guard-reset' | 'unknown';
 export interface TurnEndLike {
@@ -166,6 +180,7 @@ export type ControllerEvent = (ControllerEventBase & {
     readonly technicalWaitUntil?: number;
     readonly blockerResolved?: boolean;
     readonly independentWorkAction?: string;
+    readonly workerAssessmentComplete?: boolean;
 }) | (ControllerEventBase & {
     readonly kind: 'attempt-admitted';
     readonly attemptId?: string;

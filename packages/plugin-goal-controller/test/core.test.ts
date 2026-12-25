@@ -129,6 +129,52 @@ describe('goal controller state model', () => {
   })
 })
 
+describe('fourth review repair regressions', () => {
+  it('rejects persisted deferred terminal or block actions outside supported recovery operations', () => {
+    const base = createRecord('session-1', goal(), T0)
+    expect(validatePersistedRecord({ ...base, pendingGoalAction: { kind: 'complete' } })).toBe(
+      false,
+    )
+    expect(validatePersistedRecord({ ...base, pendingGoalAction: { kind: 'block' } })).toBe(false)
+    expect(validatePersistedRecord({ ...base, pendingGoalAction: { kind: 'resume' } })).toBe(true)
+    expect(validatePersistedRecord({ ...base, pendingGoalAction: { kind: 'pause' } })).toBe(true)
+  })
+
+  it('restores both the authoritative objective and criteria when a persisted record corrupts them', () => {
+    const authoritative = goal({ objective: 'Create a.txt and create b.txt' })
+    const corrupted: ExecutionRecord = {
+      ...createRecord('session-1', authoritative, T0),
+      objective: 'Create a.txt',
+      criteria: ['Create a.txt'],
+      verification: {
+        proposalId: 'old',
+        proposalRevision: 1,
+        source: 'model',
+        evidence: [
+          {
+            criterion: 'Create a.txt',
+            evidence: 'old evidence',
+            kind: 'assessment',
+            current: true,
+            revision: 1,
+          },
+        ],
+        requestedAt: T0,
+        attempt: 1,
+      },
+    }
+    const restored = decide({
+      goal: authoritative,
+      previous: corrupted,
+      event: { kind: 'timer' },
+      options: options(T0 + 1),
+    })
+    expect(restored.record?.objective).toBe('Create a.txt and create b.txt')
+    expect(restored.record?.criteria).toEqual(['Create a.txt', 'create b.txt'])
+    expect(restored.record?.verification).toBeUndefined()
+  })
+})
+
 describe('ordered decision policy and owner controls', () => {
   it('honors owner Stop before admitting any work and keeps it across ordinary messages and restart', () => {
     const stopped = decide({

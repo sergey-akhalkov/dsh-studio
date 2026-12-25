@@ -1222,11 +1222,42 @@ async function digestMatches(absolute, expected) {
             .replace(/^sha256:/i, '')
             .toLowerCase());
 }
-const WORKFLOW_RULE_TOKEN = /\b(task-review|spec-review|integration-review)\b/iu;
 const SIMPLE_FILE_CRITERION = /^(?:acceptance objective:\s*)?(?:write|create|save|generate|make|produce|add|build)\s+(?:the\s+|a\s+|an\s+)?(?:file\s+)?([A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+)(?:\s+only)?\s*$/iu;
+function requiredContentTokens(criterion, ref) {
+    const tokens = new Set();
+    for (const match of criterion.matchAll(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/gu)) {
+        tokens.add(match[0]);
+    }
+    for (const match of criterion.matchAll(/["'`]([^"'`]{2,200})["'`]/gu)) {
+        const token = match[1]?.trim();
+        if (token !== undefined && token.length > 0)
+            tokens.add(token);
+    }
+    const normalizedRef = normalizeEffectResource(ref);
+    return [...tokens].filter((token) => !token.includes('/') &&
+        !token.includes('\\') &&
+        normalizeEffectResource(token) !== normalizedRef);
+}
 function exactTokenPresent(text, token) {
     const escaped = token.toLowerCase().replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
     return new RegExp(`(?:^|[^a-z0-9-])${escaped}(?:$|[^a-z0-9-])`, 'u').test(text.toLowerCase());
+}
+function workflowTargetChange(criterion, rule) {
+    const escaped = rule.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+    return new RegExp(`\\b${escaped}\\b[^\\r\\n]{0,80}?\\b(?:for|of|on)\\s+([A-Za-z0-9][A-Za-z0-9._-]*)`, 'iu')
+        .exec(criterion)?.[1]
+        ?.toLowerCase();
+}
+function requiredWorkflowRules(criterion) {
+    const rules = [
+        ...new Set([...criterion.matchAll(/\b(task-review|spec-review|integration-review)\b/giu)].map((match) => String(match[1]).toLowerCase())),
+    ];
+    if (rules.length === 0)
+        return [];
+    if (/^(?:run|obtain|get|require|complete|ensure|pass|provide|show|need|perform|execute|finish)\b/iu.test(criterion.trim())) {
+        return rules;
+    }
+    return rules.filter((rule) => new RegExp(`\\b${rule}\\b\\s+(?:PASS\\s+)?(?:for|of|on)\\b`, 'iu').test(criterion));
 }
 /** Mechanical verification of current workspace artifact and Workflows PASS-record evidence. */
 export async function verifyMechanicalEvidence(input) {
@@ -1254,6 +1285,7 @@ export async function verifyMechanicalEvidence(input) {
         }
     })();
     let lastWorkflowCoveredIds = [];
+    let lastWorkflowRule;
     const readWorkflowEvidence = async (absolute, relativePath, criterion) => {
         try {
             const info = await stat(absolute);
@@ -1374,7 +1406,7 @@ export async function verifyMechanicalEvidence(input) {
             if (!/^[0-9a-f]{40}$/iu.test(reviewedTree) || reviewedTree.toLowerCase() !== currentTree)
                 return false;
             const criterionText = criterion.toLowerCase();
-            if (!exactTokenPresent(criterionText, change))
+            if (workflowTargetChange(criterionText, rule) !== change.toLowerCase())
                 return false;
             if (!exactTokenPresent(criterionText, rule))
                 return false;
@@ -1386,6 +1418,7 @@ export async function verifyMechanicalEvidence(input) {
                             ? []
                             : [explicitTaskId]
                     : [];
+            lastWorkflowRule = rule;
             return true;
         }
         catch {
@@ -1396,11 +1429,12 @@ export async function verifyMechanicalEvidence(input) {
     const semanticNeeded = [];
     for (const criterion of input.criteria) {
         let covered = false;
-        const workflowRule = WORKFLOW_RULE_TOKEN.exec(criterion)?.[1]?.toLowerCase();
-        if (workflowRule !== undefined) {
+        const simpleFile = SIMPLE_FILE_CRITERION.exec(criterion.trim());
+        const requiredRules = simpleFile === null ? requiredWorkflowRules(criterion) : [];
+        if (simpleFile === null && requiredRules.length > 0) {
             const mentionedIds = new Set(criterion.toLowerCase().match(/[0-9a-f]{16}/gu) ?? []);
-            const coveredIds = new Set();
-            let matched = false;
+            const coveredRules = new Set();
+            const coveredIdsByRule = new Map();
             for (const entry of input.evidence) {
                 if (entry.current === false)
                     continue;
@@ -1420,55 +1454,101 @@ export async function verifyMechanicalEvidence(input) {
                 if (!(await digestMatches(path.absolute, entry.digest)))
                     continue;
                 lastWorkflowCoveredIds = [];
+                lastWorkflowRule = undefined;
                 if (!(await readWorkflowEvidence(path.absolute, path.relative, criterion)))
                     continue;
-                matched = true;
+                if (lastWorkflowRule === undefined || !requiredRules.includes(lastWorkflowRule))
+                    continue;
+                coveredRules.add(lastWorkflowRule);
+                const ids = coveredIdsByRule.get(lastWorkflowRule) ?? new Set();
                 for (const id of lastWorkflowCoveredIds)
-                    coveredIds.add(id.toLowerCase());
+                    ids.add(id.toLowerCase());
+                coveredIdsByRule.set(lastWorkflowRule, ids);
             }
-            covered =
-                matched && (mentionedIds.size === 0 || [...mentionedIds].every((id) => coveredIds.has(id)));
+            covered = requiredRules.every((rule) => coveredRules.has(rule) &&
+                (rule !== 'task-review' ||
+                    mentionedIds.size === 0 ||
+                    [...mentionedIds].every((id) => coveredIdsByRule.get(rule)?.has(id) === true)));
             if (!covered)
                 mechanicalGaps.push(criterion);
         }
-        else {
-            const simpleFile = SIMPLE_FILE_CRITERION.exec(criterion.trim());
-            if (simpleFile === null) {
-                semanticNeeded.push(criterion);
-            }
-            else {
-                const expectedRef = (simpleFile[1] ?? '').replaceAll('\\', '/').toLowerCase();
-                for (const entry of input.evidence) {
-                    if (entry.current === false)
-                        continue;
-                    if (entry.revision !== undefined && entry.revision !== input.goal.revision)
-                        continue;
-                    if (entry.criterion.trim() !== criterion.trim())
-                        continue;
-                    if (entry.evidence.trim().length < 4)
-                        continue;
-                    if (entry.kind !== 'file')
-                        continue;
-                    const ref = typeof entry.ref === 'string' ? entry.ref.replaceAll('\\', '/').toLowerCase() : '';
-                    if (ref.length === 0 || ref !== expectedRef)
-                        continue;
-                    const path = workspaceFilePath(input.workspace, entry.ref);
-                    if (path === undefined)
-                        continue;
-                    try {
-                        const info = await stat(path.absolute);
-                        if (!info.isFile() || info.size === 0 || info.size > 8 * 1024 * 1024)
-                            continue;
-                        if (!(await digestMatches(path.absolute, entry.digest)))
-                            continue;
-                        covered = true;
-                        break;
-                    }
-                    catch { }
+        else if (simpleFile === null) {
+            let hasFileEvidence = false;
+            let invalidFileEvidence = false;
+            for (const entry of input.evidence) {
+                if (entry.current === false)
+                    continue;
+                if (entry.revision !== undefined && entry.revision !== input.goal.revision)
+                    continue;
+                if (entry.criterion.trim() !== criterion.trim())
+                    continue;
+                if (entry.evidence.trim().length < 4)
+                    continue;
+                if (entry.kind !== 'file')
+                    continue;
+                hasFileEvidence = true;
+                const path = workspaceFilePath(input.workspace, entry.ref);
+                if (path === undefined) {
+                    invalidFileEvidence = true;
+                    continue;
                 }
-                if (!covered)
-                    mechanicalGaps.push(criterion);
+                try {
+                    const info = await stat(path.absolute);
+                    if (!info.isFile() ||
+                        info.size === 0 ||
+                        info.size > 8 * 1024 * 1024 ||
+                        !(await digestMatches(path.absolute, entry.digest))) {
+                        invalidFileEvidence = true;
+                        continue;
+                    }
+                    const tokens = requiredContentTokens(criterion, path.relative);
+                    if (tokens.length > 0) {
+                        const content = (await readFile(path.absolute)).toString('utf8');
+                        if (tokens.some((token) => !content.includes(token)))
+                            invalidFileEvidence = true;
+                    }
+                }
+                catch {
+                    invalidFileEvidence = true;
+                }
             }
+            if (hasFileEvidence && invalidFileEvidence)
+                mechanicalGaps.push(criterion);
+            else
+                semanticNeeded.push(criterion);
+        }
+        else {
+            const expectedRef = (simpleFile[1] ?? '').replaceAll('\\', '/').toLowerCase();
+            for (const entry of input.evidence) {
+                if (entry.current === false)
+                    continue;
+                if (entry.revision !== undefined && entry.revision !== input.goal.revision)
+                    continue;
+                if (entry.criterion.trim() !== criterion.trim())
+                    continue;
+                if (entry.evidence.trim().length < 4)
+                    continue;
+                if (entry.kind !== 'file')
+                    continue;
+                const ref = typeof entry.ref === 'string' ? entry.ref.replaceAll('\\', '/').toLowerCase() : '';
+                if (ref.length === 0 || ref !== expectedRef)
+                    continue;
+                const path = workspaceFilePath(input.workspace, entry.ref);
+                if (path === undefined)
+                    continue;
+                try {
+                    const info = await stat(path.absolute);
+                    if (!info.isFile() || info.size === 0 || info.size > 8 * 1024 * 1024)
+                        continue;
+                    if (!(await digestMatches(path.absolute, entry.digest)))
+                        continue;
+                    covered = true;
+                    break;
+                }
+                catch { }
+            }
+            if (!covered)
+                mechanicalGaps.push(criterion);
         }
         if (!covered)
             missing.push(criterion);
@@ -1723,7 +1803,12 @@ export class GoalControllerRuntime {
     }
     nextWakeAt(record) {
         const now = this.now();
-        if (record.state === 'PAUSED' || record.state === 'COMPLETED')
+        if (record.state === 'PAUSED') {
+            return record.pendingGoalAction !== undefined && record.nextDueAt !== undefined
+                ? record.nextDueAt
+                : undefined;
+        }
+        if (record.state === 'COMPLETED')
             return undefined;
         if (record.verification !== undefined && record.verification.result === undefined) {
             return now + this.config.reconcileIntervalMs;
@@ -1739,6 +1824,10 @@ export class GoalControllerRuntime {
         }
         if (record.state === 'WAITING_USER') {
             // Periodic re-evaluation only when a structured dependency resolver exists.
+            if (record.pendingWorkerEvidence !== undefined &&
+                this.deps.independentWorkCheck !== undefined) {
+                return now + this.config.reconcileIntervalMs;
+            }
             return this.deps.resolveBlocker === undefined
                 ? undefined
                 : now + this.config.reconcileIntervalMs;
@@ -1762,19 +1851,36 @@ export class GoalControllerRuntime {
             this.scheduleTimer(state, now + this.config.reconcileIntervalMs);
             return;
         }
-        const storedRecord = state.record;
+        let storedRecord = state.record;
         let previousRecord = storedRecord;
-        if (storedRecord?.pendingGoalAction !== undefined && goal !== undefined) {
+        if (storedRecord?.pendingGoalAction !== undefined &&
+            goal !== undefined &&
+            storedRecord.goalId !== goal.id) {
+            previousRecord = {
+                ...storedRecord,
+                pendingGoalAction: undefined,
+                pendingWorkerEvidence: undefined,
+                restoreMaxGoalRounds: undefined,
+                nextDueAt: undefined,
+            };
+            state.record = previousRecord;
+            state.persistPending = true;
+        }
+        if (previousRecord?.pendingGoalAction !== undefined &&
+            goal !== undefined &&
+            previousRecord.goalId === goal.id) {
+            const deferredAction = previousRecord.pendingGoalAction;
+            storedRecord = previousRecord;
             if (storedRecord.nextDueAt !== undefined && storedRecord.nextDueAt > now) {
                 this.scheduleTimer(state, storedRecord.nextDueAt);
                 return;
             }
-            const retried = await this.applyGoalAction(agent, goal, storedRecord.pendingGoalAction, storedRecord);
-            const record = retried?.record ?? storedRecord;
-            state.record = record;
-            state.persistPending = true;
-            const store = await this.ensureStore();
-            if (store !== undefined) {
+            const persistDeferred = async (record) => {
+                state.record = record;
+                state.persistPending = true;
+                const store = await this.ensureStore();
+                if (store === undefined)
+                    return;
                 try {
                     await store.put(record);
                     state.persistPending = false;
@@ -1782,7 +1888,96 @@ export class GoalControllerRuntime {
                 catch (error) {
                     this.host.logger?.warn?.(`goal-controller: could not persist deferred goal projection: ${String(error)}`);
                 }
+            };
+            if (deferredAction.kind === 'resume' && goal.phase !== 'blocked') {
+                const blocker = storedRecord.blocker === undefined
+                    ? undefined
+                    : { ...storedRecord.blocker, revision: goal.revision };
+                const record = goal.phase === 'paused'
+                    ? {
+                        ...storedRecord,
+                        revision: goal.revision,
+                        state: 'PAUSED',
+                        pausedAt: storedRecord.pausedAt ?? now,
+                        blocker,
+                        attempt: undefined,
+                        pendingGoalAction: undefined,
+                        nextDueAt: undefined,
+                        nextAction: undefined,
+                        lastDecision: {
+                            at: now,
+                            code: 'owner-paused',
+                            reason: 'deferred resume cancelled by a later authoritative owner pause',
+                        },
+                    }
+                    : {
+                        ...storedRecord,
+                        revision: goal.revision,
+                        state: blocker === undefined ? 'READY' : 'WAITING_USER',
+                        blocker,
+                        attempt: undefined,
+                        pendingGoalAction: undefined,
+                        nextDueAt: blocker === undefined ? now : undefined,
+                        nextAction: undefined,
+                        lastDecision: {
+                            at: now,
+                            code: 'owner-resumed',
+                            reason: 'deferred resume completed by a later confirmed owner resume',
+                        },
+                    };
+                await persistDeferred(record);
+                this.enqueue(state, { event: { kind: 'reconcile' } });
+                return;
             }
+            if (deferredAction.kind === 'resume' && storedRecord.blocker !== undefined) {
+                let stillResolved = false;
+                if (this.deps.resolveBlocker !== undefined) {
+                    const blocker = { ...storedRecord.blocker, revision: goal.revision };
+                    const beforeOwnerSignature = ownerMessageSignature(agent);
+                    try {
+                        const resolution = await this.deps.resolveBlocker({
+                            agent,
+                            blocker,
+                            event: {
+                                kind: 'timer',
+                                goalId: goal.id,
+                                revision: goal.revision,
+                                dependency: { category: blocker.category, action: blocker.action },
+                            },
+                        });
+                        stillResolved =
+                            ownerMessageSignature(agent) === beforeOwnerSignature &&
+                                (resolution === true || resolution === 'resolved');
+                    }
+                    catch {
+                        stillResolved = false;
+                    }
+                }
+                if (!stillResolved) {
+                    const blocker = { ...storedRecord.blocker, revision: goal.revision };
+                    const record = {
+                        ...storedRecord,
+                        revision: goal.revision,
+                        state: 'WAITING_USER',
+                        blocker,
+                        attempt: undefined,
+                        pendingGoalAction: undefined,
+                        nextDueAt: undefined,
+                        nextAction: undefined,
+                        lastDecision: {
+                            at: now,
+                            code: 'dependency-unresolved',
+                            reason: 'deferred resume rechecked the current owner dependency and it is unresolved',
+                        },
+                    };
+                    await persistDeferred(record);
+                    this.enqueue(state, { event: { kind: 'reconcile' } });
+                    return;
+                }
+            }
+            const retried = await this.applyGoalAction(agent, goal, deferredAction, storedRecord, storedRecord.blocker);
+            const record = retried?.record ?? storedRecord;
+            await persistDeferred(record);
             if (record.pendingGoalAction === undefined) {
                 this.enqueue(state, { event: { kind: 'reconcile' } });
             }
@@ -1992,28 +2187,55 @@ export class GoalControllerRuntime {
         const admission = recordForAdmission === undefined ? undefined : inspectAttempt(agent, recordForAdmission);
         let independentWork = event.kind === 'worker-event' ? event.independentWork : undefined;
         let independentWorkAction;
-        if (event.kind === 'worker-event' &&
+        let assessmentComplete = false;
+        let syntheticWorker = false;
+        const pendingEvidence = event.kind === 'worker-event'
+            ? {
+                ...(event.detail === undefined ? {} : { detail: event.detail }),
+                ...(event.evidence === undefined ? {} : { evidence: event.evidence }),
+                ...(event.technicalWaitUntil === undefined
+                    ? {}
+                    : { technicalWaitUntil: event.technicalWaitUntil }),
+            }
+            : previousRecord?.state === 'WAITING_USER'
+                ? previousRecord.pendingWorkerEvidence
+                : undefined;
+        if ((event.kind === 'worker-event' || pendingEvidence !== undefined) &&
             previousRecord?.state === 'WAITING_USER' &&
             previousRecord.blocker !== undefined &&
             goal !== undefined &&
             this.deps.independentWorkCheck !== undefined) {
+            const assessmentEvent = event.kind === 'worker-event' ? event : { kind: 'worker-event', ...pendingEvidence };
             try {
                 const assessment = await this.deps.independentWorkCheck({
                     agent,
                     goal,
                     blocker: previousRecord.blocker,
-                    event,
+                    event: assessmentEvent,
                 });
                 if (assessment?.independentWork === true) {
                     independentWork = true;
                     independentWorkAction = assessment.nextAction;
+                    syntheticWorker = true;
+                }
+                else if (assessment?.independentWork === false) {
+                    independentWork = false;
+                    assessmentComplete = true;
+                    if (event.kind !== 'worker-event')
+                        syntheticWorker = true;
+                }
+                else if (event.kind === 'worker-event') {
+                    independentWork = undefined;
                 }
                 else {
-                    independentWork = false;
+                    syntheticWorker = false;
                 }
             }
             catch {
-                independentWork = false;
+                if (event.kind === 'worker-event')
+                    independentWork = undefined;
+                else
+                    syntheticWorker = false;
             }
         }
         const controllerEvent = event.kind === 'worker-event'
@@ -2021,8 +2243,20 @@ export class GoalControllerRuntime {
                 ...event,
                 ...(independentWork === undefined ? {} : { independentWork }),
                 ...(independentWorkAction === undefined ? {} : { independentWorkAction }),
+                ...(assessmentComplete ? { workerAssessmentComplete: true } : {}),
             }
-            : event;
+            : syntheticWorker
+                ? {
+                    kind: 'worker-event',
+                    ...pendingEvidence,
+                    ...(independentWork === true
+                        ? {
+                            independentWork: true,
+                            ...(independentWorkAction === undefined ? {} : { independentWorkAction }),
+                        }
+                        : { independentWork: false, workerAssessmentComplete: true }),
+                }
+                : event;
         const options = {
             now,
             sessionId: agent.id,
@@ -2169,7 +2403,7 @@ export class GoalControllerRuntime {
         }
         let projectedGoal;
         if (decision.goalAction !== undefined && goal !== undefined) {
-            const updated = await this.applyGoalAction(agent, goal, decision.goalAction, record);
+            const updated = await this.applyGoalAction(agent, goal, decision.goalAction, record, previousRecord?.blocker ?? previousRecord?.outstandingDependency);
             if (updated !== undefined) {
                 record = updated.record;
                 projectedGoal = updated.goal;
@@ -2229,7 +2463,7 @@ export class GoalControllerRuntime {
             // Disposed agents fail open.
         }
     }
-    async applyGoalAction(agent, goal, action, record) {
+    async applyGoalAction(agent, goal, action, record, resolvedDependency) {
         const state = this.states.get(agent.id);
         if (state === undefined)
             return undefined;
@@ -2453,6 +2687,11 @@ export class GoalControllerRuntime {
                                 blocker: record.blocker,
                             }
                             : { state: 'RETRY_WAIT' }),
+                        ...(action.kind === 'resume' &&
+                            record.blocker === undefined &&
+                            resolvedDependency !== undefined
+                            ? { blocker: { ...resolvedDependency, revision: record.revision } }
+                            : {}),
                         nextDueAt: this.now() + delay,
                         retryCount,
                         pendingGoalAction,
