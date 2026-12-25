@@ -23430,20 +23430,25 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
       const { listAuthenticatedRuns } = await import('../src/host/runs.ts')
       const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
       await new Promise((resolve) => setTimeout(resolve, 500))
-      let suppressed = ''
-      for (let attempt = 0; attempt < 300; attempt += 1) {
-        suppressed = (await tool.execute({ action: 'start', all: true }, { agent: host.agent }))
-          .text
-        if (
-          suppressed.includes('0 started') &&
-          suppressed.includes('suppressed (needs_repair:') &&
-          suppressed.includes('suppressed (review_error:')
-        ) {
-          break
+      const runSuppressedBatch = async (): Promise<string> => {
+        let batch = ''
+        for (let attempt = 0; attempt < 300; attempt += 1) {
+          batch = (await tool.execute({ action: 'start', all: true }, { agent: host.agent })).text
+          if (
+            batch.includes('0 started') &&
+            batch.includes('suppressed (needs_repair:') &&
+            batch.includes('suppressed (review_error:')
+          ) {
+            break
+          }
+          await new Promise((resolve) => setTimeout(resolve, 100))
         }
-        await new Promise((resolve) => setTimeout(resolve, 100))
+        expect(batch.split('\n')[0]).toContain('0 started')
+        expect(batch).toContain('suppressed (needs_repair:')
+        expect(batch).toContain('suppressed (review_error:')
+        return batch
       }
-      expect(suppressed.split('\n')[0]).toContain('0 started')
+      await runSuppressedBatch()
       const activationsBefore = activations.length
       expect(activationsBefore).toBeGreaterThanOrEqual(2)
       const before = await listAuthenticatedRuns(dir, auth)
@@ -23453,6 +23458,27 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
         )
         .map((entry) => entry.id)
         .sort()
+      const reviewState = (runs: Awaited<ReturnType<typeof listAuthenticatedRuns>>): string =>
+        JSON.stringify(
+          runs
+            .filter(
+              (entry) =>
+                entry.definition.id === 'spec-review' || entry.definition.id === 'task-review',
+            )
+            .map((entry) => ({
+              id: entry.id,
+              status: entry.status,
+              reason: entry.reason ?? null,
+              violations: entry.violations?.length ?? 0,
+              steps: entry.steps.map((step) => ({
+                id: step.id,
+                state: step.state,
+                reason: step.reason ?? null,
+              })),
+            }))
+            .sort((left, right) => left.id.localeCompare(right.id)),
+        )
+      const beforeReviewState = reviewState(before)
 
       const { acquireFileLock } = await import('../src/host/admission-lock.ts')
       const realSetTimeout = globalThis.setTimeout
@@ -23460,12 +23486,70 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
       let release: (() => Promise<void>) | undefined
       let warnings: string[] = []
       let pendingCount = 0
+      let afterExpiryPending = 0
+      const batchTexts: string[] = []
       try {
         release = await acquireFileLock(dir, 'admission', { timeoutMs: 5_000, pollMs: 5 })
         vi.useFakeTimers({
           toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
         })
         try {
+          const texts = (): string[] =>
+            host.steers.map((message) =>
+              ((message as { content?: Array<{ text?: string }> }).content ?? [])
+                .map((block) => block.text ?? '')
+                .join(''),
+            )
+          const pendingMessages = (): Array<{ id?: string; content?: unknown }> =>
+            host.steers.filter((message) =>
+              JSON.stringify(message).includes('close preparation is automatic'),
+            ) as Array<{ id?: string; content?: unknown }>
+          const batchArgs = { action: 'start', all: true }
+          let stepNumber = 1
+          let batchCall = 0
+          const preStep = async (messages: readonly unknown[]): Promise<void> => {
+            stepNumber += 1
+            await host.emit(
+              'agent/pre-step',
+              {
+                agent: host.agent,
+                turn: 1,
+                step: stepNumber,
+                messages,
+                signal: stop.signal,
+              },
+              async () => ({ kind: 'continue' }),
+            )
+          }
+          const answerPending = async (): Promise<void> => {
+            const message = pendingMessages().at(-1)
+            if (message?.id === undefined) throw new Error('no pending message to answer')
+            await preStep([
+              {
+                id: message.id,
+                role: 'user',
+                content: message.content,
+                source: { kind: 'workflows-gate' },
+              },
+            ])
+            batchCall += 1
+            const batch = await tool.execute(batchArgs, { agent: host.agent })
+            expect(batch.text.split('\n')[0]).toContain('0 started')
+            expect(batch.text).toContain('suppressed (needs_repair:')
+            expect(batch.text).toContain('suppressed (review_error:')
+            batchTexts.push(batch.text)
+            await host.emit(
+              'tools/result',
+              {
+                agent: host.agent,
+                callId: `batch-loop-${String(batchCall)}`,
+                name: 'workflows',
+                arguments: batchArgs,
+              },
+              { isError: false, content: [{ type: 'text', text: batch.text }] },
+            )
+            await preStep([])
+          }
           await host.emit(
             'agent/pre-step',
             {
@@ -23484,61 +23568,12 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
             turn: 1,
             signal: stop.signal,
           })
-          const texts = (): string[] =>
-            host.steers.map((message) =>
-              ((message as { content?: Array<{ text?: string }> }).content ?? [])
-                .map((block) => block.text ?? '')
-                .join(''),
-            )
           const pending = texts().filter((text) => text.includes('close preparation is automatic'))
           expect(pending).toHaveLength(1)
           expect(pending[0]).toContain('no action is needed')
           expect(pending[0]).not.toContain('retry close')
           expect(pending[0]).not.toContain('workflows start')
-          const pendingMessage = host.steers.at(-1) as {
-            id?: string
-            content?: Array<{ text?: string }>
-          }
-          await host.emit(
-            'agent/pre-step',
-            {
-              agent: host.agent,
-              turn: 1,
-              step: 2,
-              messages: [
-                {
-                  id: pendingMessage.id,
-                  role: 'user',
-                  content: pendingMessage.content,
-                  source: { kind: 'workflows-gate' },
-                },
-              ],
-              signal: stop.signal,
-            },
-            async () => ({ kind: 'continue' }),
-          )
-          const batchArgs = { action: 'start', all: true }
-          // The scripted model repeats the same all-suppressed batch call.
-          const batch = { text: suppressed }
-          expect(batch.text).toContain('0 started')
-          expect(batch.text).toContain('suppressed (needs_repair:')
-          expect(batch.text).toContain('suppressed (review_error:')
-          await host.emit(
-            'tools/result',
-            { agent: host.agent, callId: 'batch-loop-1', name: 'workflows', arguments: batchArgs },
-            { isError: false, content: [{ type: 'text', text: batch.text }] },
-          )
-          await host.emit(
-            'agent/pre-step',
-            {
-              agent: host.agent,
-              turn: 1,
-              step: 3,
-              messages: [],
-              signal: stop.signal,
-            },
-            async () => ({ kind: 'continue' }),
-          )
+          await answerPending()
           await host.emit('agent/turn-stopping', {
             agent: host.agent,
             turn: 1,
@@ -23547,20 +23582,38 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
           expect(
             texts().filter((text) => text.includes('close preparation is automatic')),
           ).toHaveLength(2)
+          await answerPending()
           await vi.advanceTimersByTimeAsync(20_000)
           await host.emit('agent/turn-stopping', {
             agent: host.agent,
             turn: 1,
             signal: stop.signal,
           })
+          expect(pendingMessages()).toHaveLength(3)
+          await answerPending()
           await vi.advanceTimersByTimeAsync(9_000)
           expect(
             texts().filter((text) => text.includes('workflows close preparation timeout')),
           ).toHaveLength(0)
+          await host.emit('agent/turn-stopping', {
+            agent: host.agent,
+            turn: 1,
+            signal: stop.signal,
+          })
+          expect(pendingMessages()).toHaveLength(4)
+          await answerPending()
           await vi.advanceTimersByTimeAsync(2_000)
           await new Promise((resolve) => realSetTimeout(resolve, 100))
           warnings = texts().filter((text) => text.includes('workflows close preparation timeout'))
           pendingCount = texts().filter((text) =>
+            text.includes('close preparation is automatic'),
+          ).length
+          await host.emit('agent/turn-stopping', {
+            agent: host.agent,
+            turn: 1,
+            signal: stop.signal,
+          })
+          afterExpiryPending = texts().filter((text) =>
             text.includes('close preparation is automatic'),
           ).length
         } finally {
@@ -23579,13 +23632,16 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
       expect(warnings[0]).toContain('oldest incomplete significant record ticket')
       expect(warnings[0]).not.toContain('retry close')
       expect(warnings[0]).not.toContain('workflows start')
-      expect(pendingCount).toBeGreaterThanOrEqual(2)
+      expect(batchTexts).toHaveLength(4)
+      expect(pendingCount).toBe(4)
+      expect(afterExpiryPending).toBe(4)
       await new Promise((resolve) => realSetTimeout(resolve, 200))
       const after = await listAuthenticatedRuns(dir, auth)
       const afterReviews = after.filter(
         (entry) => entry.definition.id === 'spec-review' || entry.definition.id === 'task-review',
       )
       expect(afterReviews.map((entry) => entry.id).sort()).toEqual(beforeIds)
+      expect(reviewState(after)).toBe(beforeReviewState)
       expect(activations).toHaveLength(activationsBefore)
     } finally {
       host.dispose()

@@ -9938,35 +9938,56 @@ export function apply(
       .filter((entry) => entry.ticket < boundary && entry.workspace === workspace)
       .sort((left, right) => left.ticket - right.ticket)
     for (const entry of pending) {
-      if (stopped() || pluginDisposed || turnCancelled(session, turn) || turnEnded(session, turn)) {
-        return false
-      }
-      if (Date.now() >= deadline) return false
-      const remaining = Math.max(1, deadline - Date.now())
-      const timeoutController = new AbortController()
-      const timer = setTimeout(() => timeoutController.abort(), remaining)
-      timer.unref?.()
-      const replaySignal =
-        signal === undefined
-          ? timeoutController.signal
-          : AbortSignal.any([signal, timeoutController.signal])
-      try {
-        const outcome = await entry.replay(replaySignal)
+      for (;;) {
+        if (
+          stopped() ||
+          pluginDisposed ||
+          turnCancelled(session, turn) ||
+          turnEnded(session, turn)
+        ) {
+          return false
+        }
+        if (Date.now() >= deadline) return false
+        const remaining = Math.max(1, deadline - Date.now())
+        const timeoutController = new AbortController()
+        const timer = setTimeout(() => timeoutController.abort(), remaining)
+        timer.unref?.()
+        const replaySignal =
+          signal === undefined
+            ? timeoutController.signal
+            : AbortSignal.any([signal, timeoutController.signal])
+        let outcome: 'applied' | 'skipped' | 'failed'
+        try {
+          outcome = await entry.replay(replaySignal)
+        } catch (error) {
+          publishListenerError(workspace, error)
+          outcome = 'failed'
+        } finally {
+          clearTimeout(timer)
+        }
         if (outcome === 'applied') {
           forgetFailedRecordApplication(session, entry.ticket)
-        } else if (outcome === 'skipped') {
+          break
+        }
+        if (outcome === 'skipped') {
           if (signal?.aborted === true || stopped() || timeoutController.signal.aborted) {
             return false
           }
           forgetFailedRecordApplication(session, entry.ticket)
-        } else {
-          return false
+          break
         }
-      } catch (error) {
-        publishListenerError(workspace, error)
-        return false
-      } finally {
-        clearTimeout(timer)
+        if (signal?.aborted === true || stopped() || Date.now() >= deadline) return false
+        // Retry a transient replay failure with a bounded delay until the deadline.
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(done, Math.min(50, Math.max(1, deadline - Date.now())))
+          timer.unref?.()
+          function done(): void {
+            clearTimeout(timer)
+            signal?.removeEventListener('abort', done)
+            resolve()
+          }
+          signal?.addEventListener('abort', done, { once: true })
+        })
       }
     }
     return true
@@ -11822,16 +11843,20 @@ export function apply(
         if (observed.length > 100) observed.shift()
         sessionToolCalls.set(sessionId, observed)
         const timeoutTurn = turns.get(sessionId) ?? recoveredTurns.get(sessionId)
+        if (timeoutTurn !== undefined) {
+          rememberCloseTurnFacts(workspace, sessionId, timeoutTurn)
+        }
         if (exec.name === 'work_checkpoint' && observation.ok && timeoutTurn !== undefined) {
-          void refreshUserDecisionCheckpoint(workspace, sessionId, timeoutTurn)
+          const checkpointTurn = timeoutTurn
+          void refreshUserDecisionCheckpoint(activeWorkspace, sessionId, checkpointTurn)
             .then(() => {
-              const timeoutKey = timeoutTurnKey(workspace, sessionId, timeoutTurn)
+              const timeoutKey = timeoutTurnKey(activeWorkspace, sessionId, checkpointTurn)
               if (
                 expiredTimeoutObligations.has(timeoutKey) ||
                 timeoutWarningsDelivered.has(timeoutKey)
               ) {
-                rememberCloseTurnFacts(workspace, sessionId, timeoutTurn)
-                captureTimeoutObligations(workspace, sessionId, timeoutTurn, true)
+                rememberCloseTurnFacts(activeWorkspace, sessionId, checkpointTurn)
+                captureTimeoutObligations(activeWorkspace, sessionId, checkpointTurn, true)
               }
             })
             .catch(() => undefined)
