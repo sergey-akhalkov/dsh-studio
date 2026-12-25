@@ -1291,6 +1291,22 @@ function reconstructJournalDependency(events, goal) {
     }, goal.updatedAt ?? Date.now());
     return { ...blocker, revision: goal.revision };
 }
+function latestJournalBlockRevision(events, goal) {
+    let latest;
+    for (const event of events) {
+        if (event.type !== 'goal/change')
+            continue;
+        const data = event.data;
+        if (data.operation !== 'block' || data.goal?.phase !== 'blocked')
+            continue;
+        if (data.goal.id !== undefined && data.goal.id !== goal.id)
+            continue;
+        const revision = typeof data.goal.revision === 'number' ? data.goal.revision : undefined;
+        if (revision !== undefined && (latest === undefined || revision > latest))
+            latest = revision;
+    }
+    return latest;
+}
 function workspaceFilePath(workspace, ref) {
     if (typeof ref !== 'string' || ref.trim() === '' || ref.includes('\0'))
         return undefined;
@@ -1331,15 +1347,6 @@ function requiredContentTokens(criterion, ref) {
     return [...tokens].filter((token) => !token.includes('/') &&
         !token.includes('\\') &&
         normalizeEffectResource(token) !== normalizedRef);
-}
-function exactTokenPresent(text, token) {
-    const escaped = token.toLowerCase().replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-    return new RegExp(`(?:^|[^a-z0-9-])${escaped}(?:$|[^a-z0-9-])`, 'u').test(text.toLowerCase());
-}
-function workflowTargetChange(criterion, rule) {
-    const escaped = rule.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-    const captured = new RegExp(`\\b${escaped}\\b[^\\r\\n]{0,80}?\\b(?:for|of|on)\\s+([A-Za-z0-9][A-Za-z0-9._-]*)`, 'iu').exec(criterion)?.[1];
-    return captured?.replace(/[.:;,]+$/u, '').toLowerCase();
 }
 function requiredWorkflowObligations(criterion) {
     const obligations = [];
@@ -1418,7 +1425,7 @@ export async function verifyMechanicalEvidence(input) {
     let lastWorkflowCoveredIds = [];
     let lastWorkflowRule;
     let lastWorkflowChange;
-    const readWorkflowEvidence = async (absolute, relativePath, criterion) => {
+    const readWorkflowEvidence = async (absolute, relativePath, _criterion) => {
         try {
             const info = await stat(absolute);
             if (!info.isFile() || info.size === 0 || info.size > 8 * 1024 * 1024)
@@ -1537,13 +1544,6 @@ export async function verifyMechanicalEvidence(input) {
                 return false;
             if (!/^[0-9a-f]{40}$/iu.test(reviewedTree) || reviewedTree.toLowerCase() !== currentTree)
                 return false;
-            const criterionText = criterion.toLowerCase();
-            if (!/^(?:using|explain|describe|document)\b/iu.test(criterion.trim())) {
-                if (workflowTargetChange(criterionText, rule) !== change.toLowerCase())
-                    return false;
-                if (!exactTokenPresent(criterionText, rule))
-                    return false;
-            }
             lastWorkflowCoveredIds =
                 rule === 'task-review'
                     ? record.scope === 'section'
@@ -1965,10 +1965,7 @@ export class GoalControllerRuntime {
             // Periodic re-evaluation only when a structured dependency resolver exists.
             if (record.pendingWorkerEvidence !== undefined &&
                 this.deps.independentWorkCheck !== undefined) {
-                const retryAt = record.pendingWorkerEvidence[0]?.retryAt;
-                return retryAt !== undefined && retryAt > now
-                    ? retryAt
-                    : now + this.config.reconcileIntervalMs;
+                return now + this.config.reconcileIntervalMs;
             }
             return this.deps.resolveBlocker === undefined
                 ? undefined
@@ -2030,13 +2027,22 @@ export class GoalControllerRuntime {
             goal !== undefined &&
             previousRecord.objective === goal.objective &&
             previousRecord.revision !== goal.revision) {
-            previousRecord = {
-                ...previousRecord,
-                revision: goal.revision,
-                outstandingDependency: previousRecord.outstandingDependency === undefined
-                    ? undefined
-                    : { ...previousRecord.outstandingDependency, revision: goal.revision },
-            };
+            const blockRevision = pendingEvents === undefined ? undefined : latestJournalBlockRevision(pendingEvents, goal);
+            const blockedAfterPending = blockRevision !== undefined && blockRevision > previousRecord.revision;
+            previousRecord = blockedAfterPending
+                ? {
+                    ...previousRecord,
+                    pendingGoalAction: undefined,
+                    outstandingDependency: undefined,
+                    nextDueAt: undefined,
+                }
+                : {
+                    ...previousRecord,
+                    revision: goal.revision,
+                    outstandingDependency: previousRecord.outstandingDependency === undefined
+                        ? undefined
+                        : { ...previousRecord.outstandingDependency, revision: goal.revision },
+                };
             storedRecord = previousRecord;
             state.record = previousRecord;
             state.persistPending = true;
@@ -2137,6 +2143,10 @@ export class GoalControllerRuntime {
                     this.enqueue(state, { event: { kind: 'reconcile' } });
                     return;
                 }
+            }
+            if (deferredAction.kind === 'pause' && pendingEvents === undefined) {
+                this.scheduleTimer(state, now + this.config.reconcileIntervalMs);
+                return;
             }
             if (deferredAction.kind === 'resume' && goal.phase !== 'blocked') {
                 const blocker = storedRecord.blocker === undefined

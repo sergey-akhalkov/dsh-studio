@@ -331,7 +331,7 @@ function criteriaFor(objective) {
         .split(/\s+and\s+|;\s*|\r?\n+/iu)
         .map((entry) => entry.trim())
         .filter((entry) => entry.length > 0);
-    const imperative = /^(?:add|append|build|create|delete|document|draft|edit|ensure|explain|fix|generate|implement|make|modify|produce|publish|refactor|remove|rename|replace|run|save|ship|test|update|verify|write)\b/iu;
+    const imperative = /^(?:then\s+)?(?:add|append|build|create|delete|document|draft|edit|ensure|explain|fix|generate|implement|include|make|modify|prepare|produce|publish|refactor|remove|rename|replace|run|save|ship|test|update|verify|write)(?:\s+|$)/iu;
     const standalonePiece = /^(?:(?:a|an|the)\s+(?:detailed\s+|complete\s+|full\s+)?)?[A-Za-z0-9_.-]+(?:\.[A-Za-z0-9]+|\/[^\s]+)(?:\s|$)/iu;
     const qualifier = /\b(?:but|keep|keeps|keeping|kept|while|whilst|preserve|preserves|retain|retains|leave|leaves|except|without|not|unless|from|read-only|reading|following|by|using|into|onto|template|reference|source)\b/iu;
     const criteria = [];
@@ -3108,6 +3108,9 @@ export function validatePersistedRecord(value) {
                     result.unavailable === true ||
                     result.malformed === true))
                 return false;
+            if (result.verified === true &&
+                (!Array.isArray(verification.evidence) || verification.evidence.length === 0))
+                return false;
         }
     }
     if (record.pendingGoalAction !== undefined) {
@@ -3124,6 +3127,10 @@ export function validatePersistedRecord(value) {
         if (action.kind === 'resume' &&
             action.independent !== undefined &&
             typeof action.independent !== 'boolean')
+            return false;
+        if (action.kind === 'resume' &&
+            action.independent === true &&
+            (record.outstandingDependency === undefined || !nonEmptyString(record.nextAction)))
             return false;
     }
     if (record.pendingWorkerEvidence !== undefined) {
