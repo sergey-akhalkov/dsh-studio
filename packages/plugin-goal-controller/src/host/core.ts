@@ -1511,17 +1511,6 @@ function reconcileGoalState(
     }
   }
   if (previous.state === 'COMPLETED') {
-    if (
-      previous.verification?.result?.verified === true &&
-      previous.verification.proposalRevision === goal.revision
-    ) {
-      return {
-        record: previous,
-        changed: false,
-        goalAction: { kind: 'complete' },
-        reason: 'resume pending completion projection',
-      }
-    }
     return {
       record: withDefined(previous, {
         state: 'READY',
