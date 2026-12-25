@@ -109,6 +109,19 @@ export function apply(ctx) {
           return new Promise(() => undefined)
         },
       })
+    } else if (verifier === 'accept') {
+      let calls = 0
+      ctx.provide('goalControllerVerifier', {
+        verify: async (input) => {
+          if (!Array.isArray(input.evidence) || input.evidence.length === 0) {
+            log('VERIFIER_MISSING_EVIDENCE')
+            return { verified: false, missing: [...input.criteria] }
+          }
+          calls += 1
+          log(`VERIFIER_CALL ${calls} accept`)
+          return { verified: true }
+        },
+      })
     }
   }
 
@@ -144,9 +157,35 @@ export function apply(ctx) {
     }
     log(`ATTACHED id=${agent.id} fresh=${String(fresh)}`)
     const gc = ctx.get('goalController')
+    log(
+      `SERVICES goalController=${String(gc !== undefined)} goalContinuityStatus=${String(ctx.get('goalContinuityStatus') !== undefined)}`,
+    )
+    const queueRejectRound = Number(process.env.GC_QUEUE_REJECT_ROUND ?? '0')
+    if (queueRejectRound > 0) {
+      const originalFollowup = agent.followup.bind(agent)
+      let rejected = false
+      agent.followup = (...args) => {
+        const message = args[0]
+        if (
+          !rejected &&
+          message?.source?.kind === 'goal' &&
+          Number(message.source.round) === queueRejectRound
+        ) {
+          rejected = true
+          log(`INJECT_QUEUE_REJECTION round=${queueRejectRound}`)
+          throw new Error('simulated agent.followup queue rejection')
+        }
+        return originalFollowup(...args)
+      }
+      log(`QUEUE_REJECT_ARMED round=${queueRejectRound}`)
+    }
     const guardRounds = roundsEnv('GC_GUARD_RESET_ROUNDS')
     const stopRounds = roundsEnv('GC_OWNER_STOP_ROUNDS')
-    const workerRounds = roundsEnv('GC_WORKER_FAIL_ROUNDS')
+    const workerEventRounds = new Set([
+      ...roundsEnv('GC_WORKER_FAIL_ROUNDS'),
+      ...roundsEnv('GC_WORKER_EVENT_ROUNDS'),
+    ])
+    const workerWaitMs = Number(process.env.GC_WORKER_WAIT_MS ?? '1200')
     const editRound = Number(process.env.GC_EDIT_ROUND ?? '0')
     const crashMode = process.env.GC_CRASH_MODE ?? ''
     let crashed = false
@@ -160,20 +199,24 @@ export function apply(ctx) {
     const secondDelay = Number(process.env.GC_SECOND_USER_DELAY_MS ?? '500')
     const secondTask = process.env.GC_SECOND_TASK ?? 'ordinary follow-up message'
     const afterSecondMs = Number(process.env.GC_AFTER_SECOND_MS ?? '900')
-
-    if (process.env.GC_ARM_ON_RESUME === '1') {
-      const armDeadline = Date.now() + 5000
-      while (Date.now() < armDeadline) {
-        const goal = ctx.goals.get(agent)
-        if (goal !== undefined) {
-          if (goal.phase === 'active' && goal.activation !== 'armed') {
-            const resumed = ctx.goals.resume(agent, { id: goal.id, revision: goal.revision })
-            log(`PRIOR_OWNER_RESUME rev=${resumed.revision} activation=${resumed.activation}`)
-          }
-          break
-        }
-        await sleep(20)
+    const pauseOnRetryWait = process.env.GC_PAUSE_ON_RETRY_WAIT === '1'
+    const editOnRetryWait = process.env.GC_EDIT_ON_RETRY_WAIT ?? ''
+    const pauseOnVerification = process.env.GC_PAUSE_ON_PENDING_VERIFICATION === '1'
+    const editOnVerification = process.env.GC_EDIT_ON_PENDING_VERIFICATION ?? ''
+    let pauseOnRetryWaitDone = false
+    let editOnRetryWaitDone = false
+    let pauseOnVerificationDone = false
+    let editOnVerificationDone = false
+    const runGoalCommand = async (line, label) => {
+      const commands = ctx.get('commands')
+      if (commands === undefined) {
+        log(`${label}_UNAVAILABLE`)
+        return
       }
+      const execution = await commands.execute(agent, line, [], new AbortController().signal)
+      log(
+        `${label} kind=${String(execution?.result.kind ?? 'undefined')} text=${JSON.stringify((execution?.result.text ?? '').slice(0, 240))}`,
+      )
     }
 
     ctx.on('session/event', (session, event) => {
@@ -205,8 +248,8 @@ export function apply(ctx) {
           }
         }, 30)
       }
-      if (workerRounds.has(round)) {
-        log(`INJECT_WORKER_FAILURE round=${round}`)
+      if (workerEventRounds.has(round)) {
+        log(`INJECT_WORKER_EVENT round=${round} waitMs=${workerWaitMs}`)
         setTimeout(() => {
           void (async () => {
             try {
@@ -222,26 +265,39 @@ export function apply(ctx) {
                 ).length
               }
               const messagesBefore = countGoals()
-              await gc.notify(agent.id, { kind: 'worker-event', detail: 'injected worker failure' })
+              const waitUntil = Date.now() + workerWaitMs
+              await gc.notify(agent.id, {
+                kind: 'worker-event',
+                detail: 'injected worker event technical condition',
+                technicalWaitUntil: waitUntil,
+              })
               await sleep(40)
               const after = gc.record(agent.id)
               const messagesAfter = countGoals()
               const sameAttempt =
                 before?.attempt?.id !== undefined && before.attempt.id === after?.attempt?.id
-              log(`WORKER_FAILURE_NOTIFY ok=true attempt=${String(after?.attempt?.id)}`)
+              const waitApplied =
+                after?.technicalWaitUntil === waitUntil &&
+                after?.lastDecision?.code === 'technical-wait' &&
+                after?.lastDecision?.reason ===
+                  'technical wait condition retained while attempt is live'
               log(
-                `WORKER_FAILURE_REACTION state=${String(after?.state)} sameAttempt=${String(sameAttempt)} messages=${messagesBefore}->${messagesAfter}`,
+                `WORKER_EVENT_NOTIFY ok=true attempt=${String(after?.attempt?.id)} wait=${String(after?.technicalWaitUntil ?? '-')} expectedWait=${waitUntil} applied=${String(waitApplied)} decision=${String(after?.lastDecision?.code ?? '-')}`,
+              )
+              log(
+                `WORKER_EVENT_REACTION state=${String(after?.state)} sameAttempt=${String(sameAttempt)} messages=${messagesBefore}->${messagesAfter}`,
               )
               if (
                 sameAttempt !== true ||
                 after?.state !== 'RUNNING' ||
-                messagesBefore !== messagesAfter
+                messagesBefore !== messagesAfter ||
+                waitApplied !== true
               ) {
-                log('WORKER_FAILURE_REACTION_INVALID')
+                log('WORKER_EVENT_REACTION_INVALID')
                 process.exit(4)
               }
             } catch (error) {
-              log(`INJECT_WORKER_FAILURE_FAILED ${String(error?.message ?? error)}`)
+              log(`INJECT_WORKER_EVENT_FAILED ${String(error?.message ?? error)}`)
               process.exit(4)
             }
           })()
@@ -291,6 +347,8 @@ export function apply(ctx) {
         `GOAL_COMMAND id=${String(execution.commandId)} kind=${execution.result.kind} text=${JSON.stringify(execution.result.text ?? '')}`,
       )
     }
+    const initialTaskDelay = Number(process.env.GC_INITIAL_TASK_DELAY_MS ?? '0')
+    if (initialTaskDelay > 0) await sleep(initialTaskDelay)
     if (process.env.GC_SEND_TASK !== '0' && !process.env.GC_GOAL_COMMAND) {
       agent.followup({
         id: randomUUID(),
@@ -328,13 +386,15 @@ export function apply(ctx) {
           max: goal.maxGoalRounds,
           blocked: goal.blockedReason,
           objective: goal.objective,
+          activation: goal.activation,
         },
       )
       const recordLine =
         record &&
         `RECORD state=${record.state} rev=${record.revision} attempt=${record.attempt?.id ?? '-'}/${record.attempt?.status ?? '-'} ` +
           `due=${record.nextDueAt === undefined ? '-' : record.nextDueAt > Date.now() ? 'future' : 'past'} ` +
-          `retry=${record.retryCount} repeated=${record.repeatedFailureCount} verification=${record.verification ? (record.verification.result ? 'result' : 'pending') : '-'}`
+          `retry=${record.retryCount} repeated=${record.repeatedFailureCount} verification=${record.verification ? (record.verification.result ? 'result' : 'pending') : '-'} ` +
+          `nextDue=${record.nextDueAt ?? '-'} wait=${record.technicalWaitUntil ?? '-'} decision=${record.lastDecision?.code ?? '-'}`
       if (recordLine && recordLine !== lastRecordLine) {
         lastRecordLine = recordLine
         log(recordLine)
@@ -364,6 +424,82 @@ export function apply(ctx) {
             `GOAL_STATUS kind=${execution?.result.kind ?? 'undefined'} text=${JSON.stringify(execution?.result.text ?? '')}`,
           )
         }
+      }
+      if (
+        pauseOnRetryWait &&
+        !pauseOnRetryWaitDone &&
+        record?.state === 'RETRY_WAIT' &&
+        record.attempt === undefined &&
+        goal?.phase === 'active'
+      ) {
+        pauseOnRetryWaitDone = true
+        log(
+          `INJECT_GOAL_PAUSE state=RETRY_WAIT rev=${goal.revision} due=${record.nextDueAt ?? '-'}`,
+        )
+        await runGoalCommand('/goal pause', 'GOAL_PAUSE_COMMAND')
+        await sleep(80)
+        const afterGoal = ctx.goals.get(agent)
+        const afterRecord = gc?.record(agent.id)
+        log(
+          `GOAL_PAUSE_OBSERVED state=${String(afterRecord?.state)} phase=${String(afterGoal?.phase)} rev=${String(afterGoal?.revision)}`,
+        )
+      }
+      if (
+        editOnRetryWait !== '' &&
+        !editOnRetryWaitDone &&
+        record?.state === 'RETRY_WAIT' &&
+        record.attempt === undefined &&
+        goal?.phase === 'active'
+      ) {
+        editOnRetryWaitDone = true
+        log(
+          `INJECT_GOAL_EDIT state=RETRY_WAIT rev=${goal.revision} objective=${JSON.stringify(editOnRetryWait)}`,
+        )
+        await runGoalCommand(`/goal edit ${editOnRetryWait}`, 'GOAL_EDIT_COMMAND')
+        await sleep(80)
+        const afterGoal = ctx.goals.get(agent)
+        const afterRecord = gc?.record(agent.id)
+        log(
+          `GOAL_EDIT_OBSERVED state=${String(afterRecord?.state)} phase=${String(afterGoal?.phase)} rev=${String(afterGoal?.revision)} objective=${JSON.stringify(afterGoal?.objective ?? '')}`,
+        )
+      }
+      if (
+        pauseOnVerification &&
+        !pauseOnVerificationDone &&
+        record?.verification !== undefined &&
+        record.verification.result === undefined &&
+        goal?.phase === 'active'
+      ) {
+        pauseOnVerificationDone = true
+        await sleep(250)
+        log(`INJECT_GOAL_PAUSE state=VERIFICATION_PENDING rev=${goal.revision}`)
+        await runGoalCommand('/goal pause', 'GOAL_PAUSE_COMMAND')
+        await sleep(80)
+        const afterGoal = ctx.goals.get(agent)
+        const afterRecord = gc?.record(agent.id)
+        log(
+          `GOAL_PAUSE_OBSERVED state=${String(afterRecord?.state)} phase=${String(afterGoal?.phase)} rev=${String(afterGoal?.revision)}`,
+        )
+      }
+      if (
+        editOnVerification !== '' &&
+        !editOnVerificationDone &&
+        record?.verification !== undefined &&
+        record.verification.result === undefined &&
+        goal?.phase === 'active'
+      ) {
+        editOnVerificationDone = true
+        await sleep(250)
+        log(
+          `INJECT_GOAL_EDIT state=VERIFICATION_PENDING rev=${goal.revision} objective=${JSON.stringify(editOnVerification)}`,
+        )
+        await runGoalCommand(`/goal edit ${editOnVerification}`, 'GOAL_EDIT_COMMAND')
+        await sleep(80)
+        const afterGoal = ctx.goals.get(agent)
+        const afterRecord = gc?.record(agent.id)
+        log(
+          `GOAL_EDIT_OBSERVED state=${String(afterRecord?.state)} phase=${String(afterGoal?.phase)} rev=${String(afterGoal?.revision)} objective=${JSON.stringify(afterGoal?.objective ?? '')}`,
+        )
       }
 
       if (
@@ -523,15 +659,67 @@ export function apply(ctx) {
           process.exit(0)
         }
       }
+      let priorRoundEnded = false
+      if (exitOn === 'prior_rounds') {
+        const events =
+          typeof agent.session.snapshotEvents === 'function'
+            ? agent.session.snapshotEvents()
+            : (agent.session.events ?? [])
+        const targetRound = Number(process.env.GC_EXIT_ROUNDS ?? '2')
+        let started = false
+        for (const event of events) {
+          if (!started) {
+            if (
+              event.type === 'user/message' &&
+              event.data?.source?.kind === 'goal' &&
+              Number(event.data.source.round) >= targetRound
+            )
+              started = true
+          } else if (event.type === 'turn/end') {
+            priorRoundEnded = true
+            break
+          }
+        }
+      }
       const done =
         (exitOn === 'completed' && goal?.phase === 'complete') ||
         (exitOn === 'blocked' && goal?.phase === 'blocked' && record?.state === 'WAITING_USER') ||
         (exitOn === 'paused' && goal?.phase === 'paused' && record?.state === 'PAUSED') ||
         (exitOn === 'retry' && record?.state === 'RETRY_WAIT') ||
+        (exitOn === 'prior_rounds' && priorRoundEnded) ||
         (exitOn === 'rounds' &&
           goal !== undefined &&
           goal.roundsStarted >= Number(process.env.GC_EXIT_ROUNDS ?? '1'))
       if (done) {
+        const notBefore = Math.max(
+          Number(process.env.GC_EXIT_AFTER_MS ?? '0'),
+          Date.now() + Number(process.env.GC_HOLD_AFTER_DONE_MS ?? '0'),
+        )
+        if (notBefore > Date.now()) {
+          await sleep(notBefore - Date.now())
+          const lateGoal = ctx.goals.get(agent)
+          const lateRecord = gc?.record(agent.id)
+          const lateSnapshot = JSON.stringify(
+            lateGoal && {
+              phase: lateGoal.phase,
+              revision: lateGoal.revision,
+              rounds: lateGoal.roundsStarted,
+              max: lateGoal.maxGoalRounds,
+              blocked: lateGoal.blockedReason,
+              objective: lateGoal.objective,
+              activation: lateGoal.activation,
+            },
+          )
+          log(
+            `WAITED_AFTER_DONE until=${notBefore} now=${Date.now()} goal=${lateSnapshot ?? 'undefined'} recordState=${lateRecord?.state ?? '-'} verification=${lateRecord?.verification ? (lateRecord.verification.result ? 'result' : 'pending') : '-'}`,
+          )
+          log(
+            `DRIVER_DONE ${exitOn} goal=${lateSnapshot ?? 'undefined'} recordState=${lateRecord?.state ?? '-'}`,
+          )
+          await flushSession(ctx, agent)
+          await sleep(300)
+          process.exit(0)
+        }
         log(
           `DRIVER_DONE ${exitOn} goal=${snapshot ?? 'undefined'} recordState=${record?.state ?? '-'}`,
         )

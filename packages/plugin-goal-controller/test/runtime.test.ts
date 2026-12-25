@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -10,16 +11,20 @@ import {
   DEFAULT_CONFIG,
   detectExplicitRoundLimit,
   detectOwnerStop,
+  EVALUATOR_TOOLS,
   type ExecutionRecord,
   GoalControllerRuntime,
   inspectAttempt,
   inspectProgress,
+  installEvaluatorScope,
+  installGoalStatusExtension,
   MemoryRecordStore,
   type RecordStore,
   type ResolvedConfig,
   resolveConfig,
   verifyMechanicalEvidence,
 } from '../lib/index.js'
+import { createGoalEvaluatorServices } from '../lib/services.js'
 
 const T0 = 2_000_000
 
@@ -226,14 +231,17 @@ function createHarness(
   const setNow = (value: number): void => {
     now = value
   }
-  const fireTimers = async (): Promise<void> => {
+  const fireTimers = async (): Promise<number> => {
+    let fired = 0
     for (const [id, timer] of [...timers.entries()]) {
       if (timer.at <= clock()) {
         timers.delete(id)
+        fired += 1
         timer.callback()
       }
     }
     await flush()
+    return fired
   }
   const admit = async (turn = 1): Promise<void> => {
     const message = agent.messages.at(-1)
@@ -563,13 +571,18 @@ describe('GoalControllerRuntime dispatch and fencing', () => {
     await h.runtime.attach(h.agent as never)
     await h.flush()
     await h.admit(1)
+    h.setNow(T0 + 1000)
+    let timerFired = 0
     await Promise.all([
       h.runtime.notify(h.agent.id, { kind: 'worker-event', detail: 'worker completed' }),
       h.runtime.notify(h.agent.id, { kind: 'guard-reset', detail: 'guard reset' }),
       h.runtime.notify(h.agent.id, { kind: 'checkpoint', detail: 'checkpoint recorded' }),
-      h.fireTimers(),
+      h.fireTimers().then((count) => {
+        timerFired = count
+      }),
       h.endTurn(1, { kind: 'completed' }),
     ])
+    expect(timerFired).toBeGreaterThan(0)
     // A duplicate round-end for the settled attempt is stale and must not start another round.
     await h.endTurn(1, { kind: 'completed' })
     await h.flush()
@@ -1005,6 +1018,8 @@ describe('GoalControllerRuntime recovery and cold discovery', () => {
     await h.flush()
     const record = h.runtime.record(h.agent.id) as ExecutionRecord
     expect(record.state).toBe('PAUSED')
+    expect(h.goal.phase).toBe('paused')
+    expect(h.calls.some((call) => call.op === 'pause')).toBe(true)
     expect(h.calls.some((call) => call.op === 'resume')).toBe(false)
     expect(h.agent.messages).toHaveLength(0)
     let nextCalled = 0
@@ -1374,8 +1389,9 @@ describe('GoalControllerRuntime recovery and cold discovery', () => {
   })
 
   it('exposes a notify service that resumes eligible work once a dependency clears', async () => {
+    let resolution: 'unresolved' | 'resolved' = 'unresolved'
     const h = createHarness({
-      resolveBlocker: () => 'resolved',
+      resolveBlocker: () => resolution,
       blockerCheck: () => ({ ok: true }),
     })
     await h.runtime.attach(h.agent as never)
@@ -1422,6 +1438,7 @@ describe('GoalControllerRuntime recovery and cold discovery', () => {
     )
     await h.flush()
     expect(h.runtime.record(h.agent.id)?.state).toBe('WAITING_USER')
+    resolution = 'resolved'
     await h.runtime.notify(h.agent.id, {
       kind: 'dependency-cleared',
       blockerResolved: true,
@@ -1554,23 +1571,127 @@ describe('goal-controller helpers', () => {
     expect(h.agent.inbox.nextTurn.map((item) => item.id)).not.toContain(first?.messageId)
   })
 
-  it('verifies mechanical file and Workflows PASS-record evidence, including digests and traversal guards', async () => {
+  it('verifies mechanical file and current Workflows evidence bound to change, scope, criterion, and tree', async () => {
     const workspace = mkdtempSync(join(tmpdir(), 'gc-evidence-'))
+    const git = (...args: string[]): string => {
+      const result = spawnSync('git', args, { cwd: workspace, encoding: 'utf8' })
+      expect(result.status, result.stderr).toBe(0)
+      return result.stdout.trim()
+    }
     try {
       writeFileSync(join(workspace, 'artifact.txt'), 'verified artifact\n', 'utf8')
-      mkdirSync(join(workspace, '.dsh', 'workflows', 'records', 'review'), { recursive: true })
+      writeFileSync(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
+      git('init')
+      git('config', 'user.email', 'goal-test@example.invalid')
+      git('config', 'user.name', 'Goal Test')
+      git('add', '.gitignore')
+      git('commit', '-m', 'fixture')
+      const tree = git('rev-parse', 'HEAD^{tree}')
+      expect(tree).toMatch(/^[0-9a-f]{40}$/u)
+      const taskId = '0123456789abcdef'
+      const workflowRecord = (overrides: Record<string, unknown> = {}) => ({
+        definition: 'task-review',
+        rule: 'task-review',
+        change: 'alpha',
+        phase: 'task',
+        scope: 'task',
+        taskId,
+        taskIds: [taskId],
+        reviewedRevision: tree,
+        reviewedTree: tree,
+        digest: 'a'.repeat(64),
+        worktreeDigest: 'b'.repeat(64),
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'codex', model: 'gpt', reasoningEffort: 'xhigh' },
+        time: '2026-12-25T00:00:00.000Z',
+        ...overrides,
+      })
+      const alphaRecord = `.dsh/workflows/records/task-review/alpha/tasks/${taskId}.json`
+      const betaRecord = `.dsh/workflows/records/task-review/beta/tasks/${taskId}.json`
+      const bareRecord = '.dsh/workflows/records/review/pass.json'
+      const incompleteRecord =
+        '.dsh/workflows/records/task-review/alpha/tasks/fedcba0987654321.json'
+      const wrongTreeId = '1111111111111111'
+      const wrongTreeRecord = `.dsh/workflows/records/task-review/alpha/tasks/${wrongTreeId}.json`
+      const failRecord = `.dsh/workflows/records/task-review/alpha/tasks/2222222222222222.json`
+      for (const file of [
+        alphaRecord,
+        betaRecord,
+        bareRecord,
+        incompleteRecord,
+        wrongTreeRecord,
+        failRecord,
+      ]) {
+        mkdirSync(join(workspace, file, '..'), { recursive: true })
+      }
+      writeFileSync(join(workspace, alphaRecord), JSON.stringify(workflowRecord()), 'utf8')
       writeFileSync(
-        join(workspace, '.dsh', 'workflows', 'records', 'review', 'pass.json'),
-        JSON.stringify({ verdict: 'PASS' }),
+        join(workspace, betaRecord),
+        JSON.stringify(workflowRecord({ change: 'beta' })),
+        'utf8',
+      )
+      writeFileSync(join(workspace, bareRecord), JSON.stringify({ verdict: 'PASS' }), 'utf8')
+      writeFileSync(
+        join(workspace, incompleteRecord),
+        JSON.stringify(
+          workflowRecord({
+            taskId: 'fedcba0987654321',
+            taskIds: ['fedcba0987654321'],
+            reviewedTree: undefined,
+            reviewedRevision: undefined,
+          }),
+        ),
         'utf8',
       )
       writeFileSync(
-        join(workspace, '.dsh', 'workflows', 'records', 'review', 'fail.json'),
-        JSON.stringify({ verdict: 'FAIL' }),
+        join(workspace, wrongTreeRecord),
+        JSON.stringify(
+          workflowRecord({
+            taskId: wrongTreeId,
+            taskIds: [wrongTreeId],
+            reviewedTree: 'c'.repeat(40),
+            reviewedRevision: 'c'.repeat(40),
+          }),
+        ),
+        'utf8',
+      )
+      writeFileSync(
+        join(workspace, failRecord),
+        JSON.stringify(
+          workflowRecord({
+            taskId: '2222222222222222',
+            taskIds: ['2222222222222222'],
+            verdict: 'FAIL',
+            findings: [{ severity: 'P1' }],
+          }),
+        ),
+        'utf8',
+      )
+      const portableAlpha = `openspec/changes/alpha/reviews/${taskId}.json`
+      const portableBeta = `openspec/changes/beta/reviews/${taskId}.json`
+      mkdirSync(join(workspace, 'openspec', 'changes', 'alpha', 'reviews'), { recursive: true })
+      mkdirSync(join(workspace, 'openspec', 'changes', 'beta', 'reviews'), { recursive: true })
+      const portable = {
+        rule: 'task-review',
+        change: 'alpha',
+        scope: 'task',
+        taskId,
+        digest: 'a'.repeat(64),
+        worktreeDigest: 'b'.repeat(64),
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'codex', model: 'gpt', reasoningEffort: 'xhigh' },
+        time: '2026-12-25T00:00:00.000Z',
+      }
+      writeFileSync(join(workspace, portableAlpha), JSON.stringify(portable), 'utf8')
+      writeFileSync(
+        join(workspace, portableBeta),
+        JSON.stringify({ ...portable, change: 'beta' }),
         'utf8',
       )
       const goal: GoalView = createGoal({
-        objective: 'Reach verified completion with artifact.txt',
+        objective: 'Run task-review for alpha with artifact.txt',
       })
       const criterion = goal.objective
       expect(
@@ -1583,38 +1704,49 @@ describe('goal-controller helpers', () => {
           ],
         }),
       ).toEqual({ verified: true })
-      expect(
-        await verifyMechanicalEvidence({
+      for (const ref of [alphaRecord, portableAlpha]) {
+        expect(
+          await verifyMechanicalEvidence({
+            workspace,
+            goal,
+            criteria: [criterion],
+            evidence: [
+              {
+                criterion,
+                evidence: 'current task-review PASS for alpha',
+                kind: 'workflow',
+                ref,
+                current: true,
+              },
+            ],
+          }),
+        ).toEqual({ verified: true })
+      }
+      for (const ref of [
+        betaRecord,
+        portableBeta,
+        bareRecord,
+        incompleteRecord,
+        wrongTreeRecord,
+        failRecord,
+      ]) {
+        const result = await verifyMechanicalEvidence({
           workspace,
           goal,
           criteria: [criterion],
           evidence: [
             {
               criterion,
-              evidence: 'workflow review',
+              evidence: 'workflow review evidence',
               kind: 'workflow',
-              ref: '.dsh/workflows/records/review/pass.json',
+              ref,
               current: true,
             },
           ],
-        }),
-      ).toEqual({ verified: true })
-      const failedWorkflow = await verifyMechanicalEvidence({
-        workspace,
-        goal,
-        criteria: [criterion],
-        evidence: [
-          {
-            criterion,
-            evidence: 'workflow review',
-            kind: 'workflow',
-            ref: '.dsh/workflows/records/review/fail.json',
-            current: true,
-          },
-        ],
-      })
-      expect(failedWorkflow.verified).toBe(false)
-      expect(failedWorkflow.missing).toEqual([criterion])
+        })
+        expect(result.verified, ref).toBe(false)
+        expect(result.missing, ref).toEqual([criterion])
+      }
       for (const evidence of [
         [
           {
@@ -2863,6 +2995,9 @@ describe('task-review repair regressions', () => {
     expect(record.nextDueAt).toBe(T0 + 60000)
     expect(record.nextAction).toContain('quota or rate limit resets automatically')
     expect(h.agent.messages).toHaveLength(0)
+    const persisted = h.store.get(h.agent.id)
+    expect(persisted?.state).toBe('RETRY_WAIT')
+    expect(persisted?.nextDueAt).toBe(T0 + 60000)
     h.setNow(T0 + 60000)
     await h.fireTimers()
     await h.flush()
@@ -3175,6 +3310,841 @@ describe('task-review repair regressions', () => {
     expect(record.revision).toBe(2)
     expect(record.state).not.toBe('COMPLETED')
     expect(second.calls.some((call) => call.op === 'complete')).toBe(false)
+  })
+})
+
+describe('goal-controller review repair runtime regressions', () => {
+  const microtasks = async (): Promise<void> => {
+    for (let index = 0; index < 30; index += 1) await Promise.resolve()
+  }
+
+  it('recomputes admission for the current attempt when startup is delayed behind a newer round', async () => {
+    const store = new MemoryRecordStore()
+    const goal = createGoal({ roundsStarted: 1 })
+    const record: ExecutionRecord = {
+      ...createRecord('session-1', goal, T0),
+      state: 'RUNNING',
+      attempt: {
+        id: 'attempt-1',
+        messageId: 'message-1',
+        goalId: goal.id,
+        revision: 1,
+        round: 1,
+        claimedAt: T0 - 10,
+        leaseExpiresAt: T0 + 120_000,
+        status: 'admitted',
+        admittedAt: T0 - 9,
+        turn: 1,
+      },
+      lastDecision: { at: T0 - 10, code: 'attempt-admitted', reason: 'first round admitted' },
+    }
+    await store.put(record)
+    const h = createHarness({ store, goal: { roundsStarted: 1 } })
+    h.agent.session.events.push(
+      { type: 'turn/start', seq: 0, time: T0 - 10, data: { turn: 1 } },
+      {
+        type: 'user/message',
+        seq: 1,
+        time: T0 - 9,
+        data: {
+          id: 'message-1',
+          role: 'user',
+          content: [{ type: 'text', text: 'first round' }],
+          source: { kind: 'goal', goalId: 'goal-1', revision: 1, round: 1 },
+        },
+      },
+      {
+        type: 'turn/end',
+        seq: 2,
+        time: T0 - 1,
+        data: { turn: 1, reason: { kind: 'completed' } },
+      },
+    )
+    await h.runtime.attach(h.agent as never)
+    h.runtime.onAgentStatus(h.agent as never, 'idle')
+    await microtasks()
+    let current = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(current.attempt?.round).toBe(2)
+    expect(current.attempt?.status).toBe('queued')
+    const second = h.agent.messages[0] as FakeAgent['messages'][number]
+    h.agent.inbox.nextTurn = h.agent.inbox.nextTurn.filter((item) => item.id !== second.id)
+    h.agent.status = 'running'
+    h.setGoal(createGoal({ roundsStarted: 2 }))
+    const startEvent = {
+      type: 'turn/start',
+      seq: h.agent.session.events.length,
+      time: T0,
+      data: { turn: 2 },
+    }
+    h.agent.session.events.push(startEvent)
+    h.runtime.onSessionEvent(h.agent.session as never, startEvent as never)
+    const messageEvent = {
+      type: 'user/message',
+      seq: h.agent.session.events.length,
+      time: T0,
+      data: second,
+    }
+    h.agent.session.events.push(messageEvent)
+    h.runtime.onSessionEvent(h.agent.session as never, messageEvent as never)
+    await microtasks()
+    await h.flush()
+    current = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(current.attempt?.round).toBe(2)
+    expect(current.attempt?.status).toBe('admitted')
+    expect(current.state).toBe('RUNNING')
+    expect(h.agent.messages).toHaveLength(1)
+    expect(h.agent.cancels).toHaveLength(0)
+  })
+
+  it('restores max-tokens uncertain effects and persistence after losing the controller record', async () => {
+    const h = createHarness({ goal: { roundsStarted: 1 } })
+    const events = h.agent.session.events
+    events.push(
+      { type: 'turn/start', seq: events.length, time: T0, data: { turn: 1 } },
+      {
+        type: 'user/message',
+        seq: events.length,
+        time: T0,
+        data: {
+          id: 'goal-round-1',
+          role: 'user',
+          content: [{ type: 'text', text: 'goal round' }],
+          source: { kind: 'goal', goalId: 'goal-1', revision: 1, round: 1 },
+        },
+      },
+      {
+        type: 'tool/call',
+        seq: events.length,
+        time: T0 + 1,
+        data: {
+          callId: 'write-1',
+          name: 'write',
+          arguments: JSON.stringify({ file_path: 'a.txt', content: 'once' }),
+        },
+      },
+      {
+        type: 'tool/result',
+        seq: events.length,
+        time: T0 + 2,
+        data: { message: { toolCallId: 'write-1', isError: false, content: [] } },
+      },
+      {
+        type: 'turn/end',
+        seq: events.length,
+        time: T0 + 3,
+        data: { turn: 1, reason: { kind: 'max-tokens' } },
+      },
+    )
+    h.setNow(T0 + 10)
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    const record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('RETRY_WAIT')
+    expect(record.nextAction).toContain('Restore working context')
+    expect(record.uncertainEffects).toEqual([
+      expect.objectContaining({ tool: 'write', resource: 'a.txt' }),
+    ])
+    expect(h.store.get(h.agent.id)?.uncertainEffects).toEqual([
+      expect.objectContaining({ tool: 'write', resource: 'a.txt' }),
+    ])
+    const repeat = await h.runtime.preTool(
+      {
+        name: 'write',
+        agent: h.agent as never,
+        arguments: { file_path: 'a.txt', content: 'again' },
+      } as never,
+      async () => ({ kind: 'allow' }),
+    )
+    expect(repeat.kind).toBe('deny')
+  })
+
+  it('restores a confirmed owner dependency from the Goal Service and binds resolver checks to current goal revision', async () => {
+    const inputs: Array<{ blocker: unknown; event: Record<string, unknown> }> = []
+    let resolution: 'unresolved' | 'resolved' = 'unresolved'
+    const h = createHarness({
+      goal: {
+        phase: 'blocked',
+        revision: 2,
+        roundsStarted: 1,
+        blockedReason: {
+          code: 'owner-action-required',
+          message:
+            'Owner action required (mfa): Approve the login MFA prompt. Only the owner can approve the MFA prompt. Evidence: HTTP 403 mfa_required.',
+        },
+      },
+      resolveBlocker: (input: unknown) => {
+        inputs.push(input as { blocker: unknown; event: Record<string, unknown> })
+        return resolution
+      },
+    })
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    let record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('WAITING_USER')
+    expect(record.blocker?.category).toBe('mfa')
+    expect(record.blocker?.action).toBe('Approve the login MFA prompt')
+    expect(record.revision).toBe(2)
+    expect(h.calls.some((call) => call.op === 'resume')).toBe(false)
+    expect(h.agent.messages).toHaveLength(0)
+    const first = inputs.at(-1)
+    expect(first?.event).toMatchObject({
+      kind: 'startup',
+      goalId: 'goal-1',
+      revision: 2,
+      dependency: { category: 'mfa', action: 'Approve the login MFA prompt' },
+    })
+    resolution = 'resolved'
+    h.setNow(T0 + 1000)
+    await h.fireTimers()
+    await h.flush()
+    record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('RUNNING')
+    expect(record.blocker).toBeUndefined()
+    expect(h.calls.some((call) => call.op === 'resume')).toBe(true)
+    expect(h.agent.messages).toHaveLength(1)
+    const timerCall = inputs.at(-1)
+    expect(timerCall?.event).toMatchObject({
+      kind: 'timer',
+      goalId: 'goal-1',
+      revision: 2,
+    })
+  })
+
+  it('keeps a pending explicit resume from admitting or pausing, then resumes after command/done success', async () => {
+    const goal = createGoal({ phase: 'paused', revision: 2 })
+    const store = new MemoryRecordStore()
+    await store.put({
+      ...createRecord('session-1', goal, T0 - 10),
+      state: 'PAUSED',
+      pausedAt: T0 - 10,
+      nextAction: undefined,
+    })
+    const h = createHarness({ store, goal: { phase: 'paused', revision: 2 } })
+    const events = h.agent.session.events
+    events.push(
+      {
+        type: 'goal/change',
+        seq: events.length,
+        time: T0 - 20,
+        data: {
+          operation: 'create',
+          goal: {
+            id: 'goal-1',
+            revision: 1,
+            phase: 'active',
+            objective: 'Reach verified completion',
+          },
+        },
+      },
+      { type: 'turn/start', seq: events.length, time: T0 - 19, data: { turn: 1 } },
+      {
+        type: 'user/message',
+        seq: events.length,
+        time: T0 - 18,
+        data: { source: { kind: 'goal', goalId: 'goal-1', revision: 1, round: 1 } },
+      },
+      {
+        type: 'turn/end',
+        seq: events.length,
+        time: T0 - 17,
+        data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } },
+      },
+      {
+        type: 'goal/change',
+        seq: events.length,
+        time: T0 - 16,
+        data: { operation: 'pause', goal: { id: 'goal-1', revision: 2, phase: 'paused' } },
+      },
+    )
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    expect(h.runtime.record(h.agent.id)?.state).toBe('PAUSED')
+    const resumeStart = {
+      type: 'command/run',
+      seq: events.length,
+      time: T0,
+      data: { commandId: 'cmd-resume', name: 'goal', args: 'resume', source: { kind: 'user' } },
+    }
+    const active = createGoal({ revision: 3 })
+    h.setGoal(active)
+    const resumeChange = {
+      type: 'goal/change',
+      seq: events.length + 1,
+      time: T0,
+      data: { operation: 'resume', goal: active },
+    }
+    events.push(resumeStart, resumeChange)
+    h.runtime.onSessionEvent(h.agent.session as never, resumeStart as never)
+    h.runtime.onSessionEvent(h.agent.session as never, resumeChange as never)
+    await h.flush()
+    let record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('PAUSED')
+    expect(record.lastDecision.code).toBe('owner-resume-pending')
+    expect(h.agent.messages).toHaveLength(0)
+    expect(h.calls.some((call) => call.op === 'pause' || call.op === 'resume')).toBe(false)
+    const done = {
+      type: 'command/done',
+      seq: events.length,
+      time: T0 + 1,
+      data: { commandId: 'cmd-resume', kind: 'success' },
+    }
+    events.push(done)
+    h.runtime.onSessionEvent(h.agent.session as never, done as never)
+    await h.flush()
+    record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('RUNNING')
+    expect(record.attempt?.round).toBe(1)
+    expect(h.agent.messages).toHaveLength(1)
+    expect(h.calls.some((call) => call.op === 'pause')).toBe(false)
+  })
+
+  it('rejects model update_goal resume without lifting an owner pause', async () => {
+    const goal = createGoal({ phase: 'paused', revision: 2 })
+    const store = new MemoryRecordStore()
+    await store.put({
+      ...createRecord('session-1', goal, T0 - 10),
+      state: 'PAUSED',
+      pausedAt: T0 - 10,
+      nextAction: undefined,
+    })
+    const h = createHarness({ store, goal: { phase: 'paused', revision: 2 } })
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    let nextCalled = 0
+    const denied = await h.runtime.preTool(
+      {
+        name: 'update_goal',
+        agent: h.agent as never,
+        arguments: { goal_id: 'goal-1', revision: 2, action: 'resume' },
+      } as never,
+      async () => {
+        nextCalled += 1
+        return { kind: 'allow' }
+      },
+    )
+    expect(denied.kind).toBe('deny')
+    expect(nextCalled).toBe(0)
+    expect(h.calls.some((call) => call.op === 'resume')).toBe(false)
+    expect(h.runtime.record(h.agent.id)?.state).toBe('PAUSED')
+    expect(h.agent.messages).toHaveLength(0)
+  })
+
+  it('discovers a lost goal creation from the journal and from the periodic fallback', async () => {
+    const journaled = createHarness()
+    journaled.setGoal(undefined as never)
+    await journaled.runtime.attach(journaled.agent as never)
+    await journaled.flush()
+    expect(journaled.runtime.record(journaled.agent.id)).toBeUndefined()
+    const created = createGoal()
+    journaled.setGoal(created)
+    const createEvent = {
+      type: 'goal/change',
+      seq: 0,
+      time: T0,
+      data: { operation: 'create', goal: created },
+    }
+    journaled.agent.session.events.push(createEvent)
+    journaled.runtime.onSessionEvent(journaled.agent.session as never, createEvent as never)
+    await journaled.flush()
+    expect(journaled.runtime.record(journaled.agent.id)?.state).toBe('RUNNING')
+    expect(journaled.agent.messages).toHaveLength(1)
+
+    const periodic = createHarness()
+    periodic.setGoal(undefined as never)
+    await periodic.runtime.attach(periodic.agent as never)
+    await periodic.flush()
+    periodic.setGoal(createGoal())
+    periodic.setNow(T0 + 1000)
+    const fired = await periodic.fireTimers()
+    await periodic.flush()
+    expect(fired).toBeGreaterThan(0)
+    expect(periodic.runtime.record(periodic.agent.id)?.state).toBe('RUNNING')
+    expect(periodic.agent.messages).toHaveLength(1)
+  })
+
+  it('keeps a pending verification from old revision and clears the attempt when a blocker advances revision', async () => {
+    const h = createHarness({ blockerCheck: () => ({ ok: true }) })
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    await h.admit(1)
+    await h.runtime.preTool(
+      {
+        name: 'update_goal',
+        agent: h.agent as never,
+        arguments: { goal_id: 'goal-1', revision: 1, action: 'complete' },
+      } as never,
+      async () => ({ kind: 'allow' }),
+    )
+    await h.flush()
+    expect(h.runtime.record(h.agent.id)?.verification).toBeDefined()
+    const proposal = {
+      category: 'mfa',
+      action: 'Approve the login MFA prompt',
+      ownerOnlyReason: 'Only the owner can approve the MFA prompt',
+      alternativesChecked: ['no authorized alternative exists'],
+      dependentWork: ['call the protected API'],
+      evidence: ['HTTP 403 mfa_required'],
+      independentWorkRemaining: false,
+      revision: 1,
+    }
+    h.setNow(T0 + 200)
+    const decision = await h.runtime.preTool(
+      {
+        name: 'update_goal',
+        agent: h.agent as never,
+        arguments: {
+          goal_id: 'goal-1',
+          revision: 1,
+          action: 'blocked',
+          blocked_reason: JSON.stringify(proposal),
+        },
+      } as never,
+      async () => ({ kind: 'allow' }),
+    )
+    expect(decision.kind).toBe('deny')
+    await h.flush()
+    const record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('WAITING_USER')
+    expect(record.blocker?.revision).toBe(2)
+    expect(record.revision).toBe(2)
+    expect(record.attempt).toBeUndefined()
+    expect(record.verification).toBeUndefined()
+    expect(h.goal.phase).toBe('blocked')
+  })
+
+  it('continues independent work after worker evidence while preserving the protected dependency', async () => {
+    let resolution: 'unresolved' | 'resolved' = 'unresolved'
+    const h = createHarness({
+      blockerCheck: () => ({ ok: true }),
+      resolveBlocker: () => resolution,
+    })
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    await h.admit(1)
+    const proposal = {
+      category: 'mfa',
+      action: 'Approve the release MFA prompt',
+      ownerOnlyReason: 'Only the owner can approve the MFA prompt',
+      alternativesChecked: ['no authorized alternative exists'],
+      dependentWork: ['publish the protected release'],
+      evidence: ['HTTP 403 mfa_required'],
+      independentWorkRemaining: false,
+      revision: 1,
+    }
+    await h.runtime.preTool(
+      {
+        name: 'update_goal',
+        agent: h.agent as never,
+        arguments: {
+          goal_id: 'goal-1',
+          revision: 1,
+          action: 'blocked',
+          blocked_reason: JSON.stringify(proposal),
+        },
+      } as never,
+      async () => ({ kind: 'allow' }),
+    )
+    await h.flush()
+    expect(h.runtime.record(h.agent.id)?.state).toBe('WAITING_USER')
+    const blockedRevision = h.goal.revision
+    await h.runtime.notify(h.agent.id, {
+      kind: 'worker-event',
+      detail: 'local test failure is independently fixable without the protected release API',
+    })
+    await h.flush()
+    const record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('RUNNING')
+    expect(record.attempt?.round).toBe(2)
+    expect(h.goal.phase).toBe('active')
+    expect(h.goal.revision).toBeGreaterThan(blockedRevision)
+    expect(record.outstandingDependency?.category).toBe('mfa')
+    const text = JSON.stringify(h.agent.messages[1]?.content)
+    expect(text).toContain('Outstanding owner dependency (do not perform protected action)')
+    expect(text).toContain('Approve the release MFA prompt')
+    resolution = 'resolved'
+  })
+
+  it('preserves a corrective action across repeated worker notifications and rejects stale attempt events', async () => {
+    const h = createHarness({
+      config: { retryDelaysMs: [60000, 120000], reconcileIntervalMs: 60000 },
+    })
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    await h.admit(1)
+    await h.runtime.notify(h.agent.id, {
+      kind: 'worker-event',
+      detail: 'external check pending',
+      technicalWaitUntil: T0 + 60000,
+    })
+    h.setNow(T0 + 100)
+    await h.endTurn(1, { kind: 'max-tokens' })
+    let record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('RETRY_WAIT')
+    expect(record.nextAction).toContain('Restore working context')
+    h.setNow(T0 + 200)
+    await h.runtime.notify(h.agent.id, {
+      kind: 'worker-event',
+      detail: 'worker still pending',
+      technicalWaitUntil: T0 + 60000,
+    })
+    await h.flush()
+    record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.nextAction).toContain('Restore working context')
+    h.setNow(record.nextDueAt as number)
+    await h.fireTimers()
+    await h.flush()
+    await h.admit(2)
+    record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(JSON.stringify(h.agent.messages[1]?.content)).toContain('Restore working context')
+    expect(record.attempt?.round).toBe(2)
+    h.setNow(T0 + 70000)
+    const staleAttempt = record.attempt?.id
+    await h.runtime.notify(h.agent.id, {
+      kind: 'worker-event',
+      attemptId: 'older-attempt',
+      detail: 'stale late notification',
+      technicalWaitUntil: T0 + 900000,
+    })
+    await h.flush()
+    const afterStale = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(afterStale.attempt?.id).toBe(staleAttempt)
+    expect(afterStale.technicalWaitUntil).toBeUndefined()
+    expect(afterStale.nextDueAt).toBeUndefined()
+  })
+
+  it('keeps parent settlement notices inside the controller without starting a separate turn', async () => {
+    const h = createHarness({
+      config: { retryDelaysMs: [60000], reconcileIntervalMs: 60000 },
+    })
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    await h.admit(1)
+    await h.endTurn(1, {
+      kind: 'error',
+      error: { code: 'PROVIDER_ERROR', message: 'worker provider failed' },
+    })
+    expect(h.runtime.record(h.agent.id)?.state).toBe('RETRY_WAIT')
+    const notice = {
+      id: 'child-notice-1',
+      role: 'user',
+      content: [{ type: 'text', text: 'child finished with report contents' }],
+      source: {
+        kind: 'subagent-settled',
+        form: 'notice',
+        senderSessionId: 'child-1',
+        summary: 'Background subagent finished',
+        stopReason: 'completed',
+      },
+    }
+    h.agent.inbox.nextTurn.push({ id: notice.id })
+    h.runtime.onInboxInserted(h.agent as never, notice as never)
+    await h.flush()
+    expect(h.agent.inbox.nextTurn.some((entry) => entry.id === notice.id)).toBe(false)
+    expect(h.agent.messages).toHaveLength(1)
+    const record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('RETRY_WAIT')
+    expect(record.nextDueAt).toBe(T0 + 60000)
+    expect(record.progress.join(' ')).toContain('child finished with report contents')
+
+    let directNext = 0
+    const direct = await h.runtime.preStep(
+      { agent: h.agent as never, messages: [notice as never] },
+      async () => {
+        directNext += 1
+        return { kind: 'enter', messages: [notice as never] }
+      },
+    )
+    expect(direct).toEqual({ kind: 'reject' })
+    expect(directNext).toBe(0)
+    await h.flush()
+    expect(h.agent.messages).toHaveLength(1)
+    expect((h.runtime.record(h.agent.id) as ExecutionRecord).progress.join(' ')).toContain(
+      'Background subagent finished',
+    )
+
+    const running = {
+      ...notice,
+      id: 'child-notice-2',
+    }
+    h.agent.inbox.nextStep.push({ id: running.id })
+    h.runtime.onInboxInserted(h.agent as never, running as never)
+    expect(h.agent.inbox.nextStep.some((entry) => entry.id === running.id)).toBe(true)
+
+    const ordinary = createHarness()
+    ordinary.setGoal(undefined as never)
+    await ordinary.runtime.attach(ordinary.agent as never)
+    await ordinary.flush()
+    const undelivered = { ...notice, id: 'child-notice-3' }
+    ordinary.agent.inbox.nextTurn.push({ id: undelivered.id })
+    ordinary.runtime.onInboxInserted(ordinary.agent as never, undelivered as never)
+    expect(ordinary.agent.inbox.nextTurn.some((entry) => entry.id === undelivered.id)).toBe(true)
+
+    const active = createHarness()
+    await active.runtime.attach(active.agent as never)
+    await active.flush()
+    await active.admit(1)
+    let activeNext = 0
+    const delivered = await active.runtime.preStep(
+      { agent: active.agent as never, messages: [{ ...notice, id: 'child-notice-4' } as never] },
+      async () => {
+        activeNext += 1
+        return { kind: 'enter', messages: [{ ...notice, id: 'child-notice-4' } as never] }
+      },
+    )
+    expect(delivered).toMatchObject({ kind: 'enter' })
+    expect(activeNext).toBe(1)
+  })
+
+  it('formats corrupt persisted retry times safely in the /goal command extension and recovers from the journal', async () => {
+    const goal = createGoal({ roundsStarted: 1 })
+    const h = createHarness({ goal: { roundsStarted: 1 } })
+    await h.store.put({
+      ...createRecord('session-1', goal, T0),
+      state: 'RETRY_WAIT',
+      nextDueAt: 10_000_000_000_000_000,
+    })
+    const events = h.agent.session.events
+    events.push(
+      { type: 'turn/start', seq: events.length, time: T0, data: { turn: 1 } },
+      {
+        type: 'user/message',
+        seq: events.length,
+        time: T0,
+        data: {
+          id: 'recovered-round',
+          role: 'user',
+          content: [{ type: 'text', text: 'goal round' }],
+          source: { kind: 'goal', goalId: 'goal-1', revision: 1, round: 1 },
+        },
+      },
+      {
+        type: 'turn/end',
+        seq: events.length,
+        time: T0,
+        data: {
+          turn: 1,
+          reason: {
+            kind: 'error',
+            error: { code: 'RATE_LIMIT', message: 'slow down', providerRetryAfterMs: 60000 },
+          },
+        },
+      },
+    )
+    h.setNow(T0 + 1000)
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    const record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('RETRY_WAIT')
+    expect(record.nextDueAt).toBe(T0 + 60000)
+    expect(h.store.get(h.agent.id)?.nextDueAt).toBe(T0 + 60000)
+    expect(h.runtime.status(h.agent.id).nextDueAt).toBe(T0 + 60000)
+    expect(() => new Date(record.nextDueAt as number).toISOString()).not.toThrow()
+
+    const calls: Array<{ line: string }> = []
+    const execute = async (_agent: unknown, line: string) => {
+      calls.push({ line })
+      return {
+        commandId: 'cmd-1',
+        result: { kind: 'success' as const, text: 'Goal created\nStatus: active' },
+      }
+    }
+    const commands = { execute }
+    let cleanup: (() => void) | undefined
+    installGoalStatusExtension(
+      {
+        get: (name: string) => (name === 'commands' ? commands : undefined),
+        effect: (callback: () => () => void) => {
+          cleanup = callback()
+        },
+      } as never,
+      {
+        status: () => ({ state: 'RETRY_WAIT', phase: 'active', nextDueAt: 10_000_000_000_000_000 }),
+      } as never,
+    )
+    const bad = await (
+      commands.execute as never as (
+        agent: unknown,
+        line: string,
+        attachments: unknown[],
+        signal: AbortSignal,
+      ) => Promise<{ result: { text: string } }>
+    )(h.agent, '/goal', [], new AbortController().signal)
+    expect(bad.result.text).toBe('Goal created\nStatus: active\nExecution: RETRY_WAIT')
+    expect(calls).toHaveLength(1)
+    cleanup?.()
+    expect(commands.execute).toBe(execute)
+  })
+
+  it('restricts evaluator children to read-only tools before their first step and fails closed', () => {
+    const handlers: Array<(payload: { agent: unknown }) => unknown> = []
+    const restricted: unknown[] = []
+    installEvaluatorScope(
+      {
+        on: (name: string, callback: (payload: { agent: unknown }) => unknown) => {
+          if (name === 'agent/created') handlers.push(callback)
+        },
+      } as never,
+      'goal-evaluator',
+    )
+    const parentTools = {
+      write: true,
+      edit: true,
+      restrict: (options: unknown) => {
+        restricted.push(options)
+        return () => undefined
+      },
+    }
+    const child = {
+      session: { header: { origin: 'subagent', agentPreset: 'goal-evaluator' } },
+      ctx: { tools: parentTools },
+    }
+    expect(() => handlers[0]?.({ agent: child })).not.toThrow()
+    expect(restricted).toEqual([{ allow: [...EVALUATOR_TOOLS] }])
+    expect(EVALUATOR_TOOLS).toEqual(['read', 'grep', 'glob'])
+    expect(() =>
+      handlers[0]?.({
+        agent: {
+          session: { header: { origin: 'subagent', agentPreset: 'goal-evaluator' } },
+          ctx: { tools: {} },
+        },
+      }),
+    ).toThrow(/evaluator scope restriction failed/u)
+    expect(() =>
+      handlers[0]?.({
+        agent: {
+          session: { header: { origin: 'subagent', agentPreset: 'goal-evaluator' } },
+          ctx: {
+            tools: {
+              restrict: () => {
+                throw new Error('restriction refused')
+              },
+            },
+          },
+        },
+      }),
+    ).toThrow(/restriction refused/u)
+    expect(() =>
+      handlers[0]?.({
+        agent: {
+          session: { header: { origin: 'root', agentPreset: 'goal-evaluator' } },
+          ctx: { tools: {} },
+        },
+      }),
+    ).not.toThrow()
+  })
+
+  it('does not re-run the owner evaluator on multiple passive timers after an insufficient reply', async () => {
+    let activations = 0
+    const agent = {
+      id: 'session-1',
+      session: {
+        header: { cwd: '/fake/workspace' },
+        snapshotEvents: () => [
+          {
+            type: 'user/message',
+            seq: 1,
+            time: T0 + 10,
+            data: {
+              id: 'owner-reply-1',
+              role: 'user',
+              content: [{ type: 'text', text: 'I am still working on that.' }],
+              source: { kind: 'user' },
+            },
+          },
+        ],
+      },
+    }
+    const services = createGoalEvaluatorServices({
+      policy: { provider: 'spawn', preset: 'goal-evaluator' },
+      timeoutMs: 500,
+      probes: [],
+      getAgent: () => agent,
+      getSubagents: () => ({
+        getProvider: () => ({
+          name: 'spawn',
+          capabilities: { agentPreset: true, agentOptions: true },
+          inheritsParentContext: false,
+        }),
+        startActivation: () => {
+          activations += 1
+          return Promise.resolve({
+            result: Promise.resolve({
+              output: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    resolved: false,
+                    reason: 'The owner did not supply the registration number',
+                  }),
+                },
+              ],
+              stopReason: 'completed',
+            }),
+            dispose: () => undefined,
+          })
+        },
+      }),
+      mechanicalVerify: () => ({ verified: false }),
+    })
+    const h = createHarness({
+      blockerCheck: () => ({ ok: true }),
+      resolveBlocker: (input: unknown) => {
+        const request = input as {
+          agent: unknown
+          blocker: NonNullable<ExecutionRecord['blocker']>
+          event: unknown
+        }
+        return services.blockerResolver.resolve(request)
+      },
+      config: { reconcileIntervalMs: 1000 },
+    })
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    await h.admit(1)
+    const proposal = {
+      category: 'owner-held-data',
+      action: 'Owner must provide the project registration number',
+      ownerOnlyReason: 'The registration number is held only by the owner',
+      alternativesChecked: ['no authorized alternative source exists'],
+      dependentWork: ['submit the registration form'],
+      evidence: ['the form requires the registration number'],
+      independentWorkRemaining: false,
+      revision: 1,
+    }
+    await h.runtime.preTool(
+      {
+        name: 'update_goal',
+        agent: h.agent as never,
+        arguments: {
+          goal_id: 'goal-1',
+          revision: 1,
+          action: 'blocked',
+          blocked_reason: JSON.stringify(proposal),
+        },
+      } as never,
+      async () => ({ kind: 'allow' }),
+    )
+    await h.flush()
+    expect(h.runtime.record(h.agent.id)?.state).toBe('WAITING_USER')
+    const ownerMessage = {
+      type: 'user/message',
+      seq: h.agent.session.events.length,
+      time: T0 + 100,
+      data: {
+        id: 'owner-reply-1',
+        role: 'user',
+        content: [{ type: 'text', text: 'I am still working on that.' }],
+        source: { kind: 'user' },
+      },
+    }
+    h.agent.session.events.push(ownerMessage)
+    for (let timer = 1; timer <= 3; timer += 1) {
+      h.setNow(T0 + timer * 1000)
+      await h.fireTimers()
+      await h.flush()
+    }
+    expect(h.runtime.record(h.agent.id)?.state).toBe('WAITING_USER')
+    expect(activations).toBe(1)
   })
 })
 

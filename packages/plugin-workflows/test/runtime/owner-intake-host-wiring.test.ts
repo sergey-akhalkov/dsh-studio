@@ -393,6 +393,15 @@ describe('owner-intake host wiring', () => {
     expect(denialReason(goal.result)).toContain('goal completion is refused')
     expect(denialReason(goal.result)).toContain('still pending')
 
+    const goalGuard = (host.ctx.get as (name: string) => unknown)('workflowsGoalGuard') as {
+      check(input: { agent: unknown; goal: { id: string } }): Promise<string | undefined>
+    }
+    const guardRefusal = await goalGuard.check({ agent: host.agent, goal: { id: 'goal-1' } })
+    expect(guardRefusal).toContain('goal completion is refused')
+    expect(guardRefusal).toContain('evt-pending')
+    expect(guardRefusal).toContain('still pending')
+    expect(await goalGuard.check({ agent: host.other, goal: { id: 'goal-2' } })).toBeUndefined()
+
     await host.close(host.agent, 1)
     expect(textsFor(host, 'session-1')).toContain('close is refused')
     expect(textsFor(host, 'session-1')).toContain('still pending')

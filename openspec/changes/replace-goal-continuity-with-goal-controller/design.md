@@ -101,6 +101,18 @@ Workflows, Loop Guard, workers, and checkpoints may report events or interrupt c
 They request controller evaluation for goal continuation. Their non-goal behavior stays unchanged.
 The model cannot grant authority, clear owner controls, or commit a terminal goal transition.
 
+Loop Guard may cancel or interrupt a managed repeating round and preserves settled tool results and
+pending user input, but it MUST NOT start its own follow-up turn; it reports the interruption or
+reset to the controller as failure evidence for diagnosis or a changed approach. Non-goal turns
+keep the existing Loop Guard follow-up behavior.
+
+Workflows keeps its checkpoint, evidence, and review gates. In controller mode no supervisor is
+mounted for goal execution: a last pending timed ask without an outcome checkpoint or trusted
+assumption MUST NOT invoke supervisor withholding or fabricate consent, the turn closes normally,
+and the controller evaluates continuation and owner dependencies independently while preserving
+independent work. Explicit owner or checkpoint evidence and Workflows close checks remain binding;
+standalone legacy mode keeps the existing supervisor behavior where applicable.
+
 ## Blocker validation
 
 A proposal must identify the required action, why only the owner can perform it, alternatives

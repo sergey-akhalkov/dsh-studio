@@ -15,6 +15,9 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+let blockerEvaluatorCalls = 0
+let completionEvaluatorCalls = 0
+
 function rawText(message) {
   const content = message?.content
   if (Array.isArray(content)) {
@@ -30,12 +33,67 @@ function parseGoalRound(text) {
   const objective = /^Objective: (.+)$/m.exec(text)?.[1] ?? ''
   const goalLine = /^Goal: (goal-[a-z0-9-]+) revision (\d+)/m.exec(text)
   const round = /^Goal: .*; round (\d+)$/m.exec(text)?.[1]
+  const criteriaLine = /^Acceptance criteria: (.+)$/m.exec(text)?.[1]
+  const parsedCriteria = (criteriaLine ?? '')
+    .split(' | ')
+    .map((value) => value.trim())
+    .filter((value) => value.length > 0)
   return {
     objective,
     goalId: goalLine?.[1] ?? '',
     revision: Number(goalLine?.[2] ?? 0),
     round: Number(round ?? 0),
+    criteria: parsedCriteria.length > 0 ? parsedCriteria : objective ? [objective] : [],
   }
+}
+
+function criteriaOf(info) {
+  if (Array.isArray(info?.criteria) && info.criteria.length > 0) return info.criteria
+  return [info?.objective ?? '']
+}
+
+function assessmentEvidence(info, evidenceText) {
+  return criteriaOf(info).map((criterion) => ({
+    criterion,
+    evidence: evidenceText,
+    kind: 'assessment',
+    current: true,
+    revision: info?.revision ?? 0,
+  }))
+}
+
+function fileOrAssessmentEvidence(info, ref, fileText, semanticText) {
+  return criteriaOf(info).map((criterion) =>
+    criterion.toLowerCase().includes(ref.toLowerCase())
+      ? {
+          criterion,
+          evidence: fileText,
+          kind: 'file',
+          ref,
+          current: true,
+          revision: info?.revision ?? 0,
+        }
+      : {
+          criterion,
+          evidence: semanticText,
+          kind: 'assessment',
+          current: true,
+          revision: info?.revision ?? 0,
+        },
+  )
+}
+
+function parseLegacyGoalRound(text) {
+  const match =
+    /<goal_round>[\s\S]*?Objective: ("(?:[^"\\]|\\.)*")[\s\S]*?Round: (\d+)\/(\d+)/u.exec(text)
+  if (!match) return undefined
+  let objective = match[1] ?? ''
+  try {
+    objective = JSON.parse(objective)
+  } catch {
+    // Keep the raw quoted value in the diagnostic line.
+  }
+  return { objective: String(objective), round: Number(match[2] ?? 0), max: Number(match[3] ?? 0) }
 }
 
 function toolCall(id, name, args) {
@@ -65,14 +123,17 @@ class AcceptanceAdapter extends LlmAdapter {
     const last = messages.at(-1)
     const lastRole = last?.role
     const userMessages = messages.filter((message) => message?.role === 'user')
+    const isContextReminder = (message) => {
+      const text = rawText(message).trim()
+      return !text.startsWith('<goal_round>') && /^<[a-z][a-z0-9_-]*[\s>]/iu.test(text)
+    }
     const lastUser =
-      [...userMessages]
-        .reverse()
-        .find((message) => !rawText(message).trim().startsWith('<system-reminder>')) ??
+      [...userMessages].reverse().find((message) => !isContextReminder(message)) ??
       userMessages.at(-1)
     const userText = rawText(lastUser)
     const scenario = process.env.GC_SCENARIO ?? 'basic'
     const isGoalRound = userText.includes('Goal Controller round')
+    const legacyRound = parseLegacyGoalRound(userText)
     const isBlockerEvaluator = userText.includes('GOAL_EVALUATOR:BLOCKER_CONFIRMATION')
     const isCompletionEvaluator = userText.includes('GOAL_EVALUATOR:COMPLETION_CHECK')
     const isDependencyEvaluator = userText.includes('GOAL_EVALUATOR:DEPENDENCY_RESOLUTION')
@@ -93,16 +154,30 @@ class AcceptanceAdapter extends LlmAdapter {
       return
     }
     if (isBlockerEvaluator || isCompletionEvaluator) {
-      const kind = isBlockerEvaluator ? 'blocker' : 'completion'
-      log(`EVALUATOR ${kind} scenario=${scenario}`)
       if (isBlockerEvaluator) {
-        const ok = scenario !== 'blocker_refused'
+        blockerEvaluatorCalls += 1
+        log(`EVALUATOR blocker scenario=${scenario} call=${blockerEvaluatorCalls}`)
+        const ok = scenario !== 'blocker_refused' && scenario !== 'blocker_checks'
         for (const chunk of textResult(
           JSON.stringify(
             ok ? { ok: true } : { ok: false, reason: 'authorized alternatives remain available' },
           ),
         ))
           yield chunk
+        return
+      }
+      completionEvaluatorCalls += 1
+      const evaluationCall = completionEvaluatorCalls
+      log(`EVALUATOR completion scenario=${scenario} call=${evaluationCall}`)
+      if (scenario === 'pending_verification_race') {
+        if (evaluationCall === 1) {
+          await sleep(Number(process.env.GC_EVALUATOR_DELAY_MS ?? '1800'))
+          log('EVALUATOR_RETURN call=1 verified=true')
+        } else {
+          await sleep(Number(process.env.GC_EVALUATOR_DELAY_MS2 ?? '400'))
+          log(`EVALUATOR_RETURN call=${evaluationCall} verified=true`)
+        }
+        for (const chunk of textResult(JSON.stringify({ verified: true }))) yield chunk
         return
       }
       if (scenario === 'assessment_refused_once' && globalThis.__assessmentRefused !== true) {
@@ -153,16 +228,12 @@ class AcceptanceAdapter extends LlmAdapter {
         const args = {
           goal_id: info?.goalId ?? '',
           revision: info?.revision ?? 0,
-          evidence: [
-            {
-              criterion: info?.objective ?? '',
-              evidence: 'workspace artifact written for the accepted objective',
-              kind: 'file',
-              ref: 'goal-artifact.txt',
-              current: true,
-              revision: info?.revision ?? 0,
-            },
-          ],
+          evidence: fileOrAssessmentEvidence(
+            info,
+            'goal-artifact.txt',
+            'workspace artifact written for the accepted objective',
+            'the goal controller flow was completed for the accepted objective',
+          ),
         }
         log(`PROPOSE goal=${args.goal_id} rev=${args.revision} ref=goal-artifact.txt`)
         for (const chunk of toolCall(
@@ -186,16 +257,12 @@ class AcceptanceAdapter extends LlmAdapter {
         const evidence = {
           goal_id: info?.goalId ?? '',
           revision: info?.revision ?? 0,
-          evidence: [
-            {
-              criterion: info?.objective ?? '',
-              evidence: 'existing side-effect artifact inspected; irreversible action not repeated',
-              kind: 'file',
-              ref: 'side-effect.txt',
-              current: true,
-              revision: info?.revision ?? 0,
-            },
-          ],
+          evidence: fileOrAssessmentEvidence(
+            info,
+            'side-effect.txt',
+            'existing side-effect artifact inspected; irreversible action not repeated',
+            'the side-effect flow was completed for the accepted objective',
+          ),
         }
         this.pending = 'propose'
         log(`PROPOSE goal=${evidence.goal_id} rev=${evidence.revision} ref=side-effect.txt`)
@@ -223,6 +290,16 @@ class AcceptanceAdapter extends LlmAdapter {
     }
 
     if (!isGoalRound) {
+      if (legacyRound !== undefined) {
+        log(
+          `LEGACY_GOAL_ROUND round=${legacyRound.round} max=${legacyRound.max} objective=${legacyRound.objective}`,
+        )
+        for (const chunk of textResult(
+          `legacy supervisor goal round ${legacyRound.round} executed`,
+        ))
+          yield chunk
+        return
+      }
       const init = process.env.GC_INITIAL_TASK ?? 'Start the acceptance goal'
       if (!userText.includes(init)) {
         log('NON_GOAL_REPLY')
@@ -246,11 +323,12 @@ class AcceptanceAdapter extends LlmAdapter {
     const objective = info?.objective ?? ''
 
     if (scenario === 'stress') {
+      const totalRounds = Number(process.env.GC_STRESS_ROUNDS ?? '5002')
       if (round <= 50) {
         log(`TRANSIENT_FAILURE round=${round}`)
         throw new Error(`simulated transient provider failure ${round}`)
       }
-      if (round <= 150) {
+      if (round < totalRounds) {
         log(`INTERMEDIATE round=${round}`)
         for (const chunk of textResult(`intermediate progress ${round}`)) yield chunk
         return
@@ -260,6 +338,30 @@ class AcceptanceAdapter extends LlmAdapter {
     if (scenario === 'retry_once' && round === 1) {
       log(`TRANSIENT_FAILURE round=${round}`)
       throw new Error('simulated transient provider failure 1')
+    }
+
+    if (scenario === 'retry_then_slow') {
+      if (round === 1) {
+        log(`TRANSIENT_FAILURE round=${round}`)
+        throw new Error('simulated transient provider failure 1')
+      }
+      if (round === 2) {
+        log(`SLOW_RECOVERY_ROUND round=${round}`)
+        await sleep(1500)
+        for (const chunk of textResult('slow recovery round completed')) yield chunk
+        return
+      }
+    }
+
+    if (scenario === 'worker_event' && round === 1) {
+      await sleep(400)
+      log(`WORKER_EVENT_ROUND round=${round}`)
+      for (const chunk of toolCall(`call-${randomUUID()}`, 'write', {
+        file_path: 'progress-note.txt',
+        content: 'worker event round made observable progress\n',
+      }))
+        yield chunk
+      return
     }
 
     if (scenario === 'faults') {
@@ -308,7 +410,17 @@ class AcceptanceAdapter extends LlmAdapter {
       return
     }
 
-    if (scenario === 'semantic_assessment' || scenario === 'assessment_refused_once') {
+    if (
+      scenario === 'semantic_assessment' ||
+      scenario === 'assessment_refused_once' ||
+      scenario === 'pending_verification_race'
+    ) {
+      if (scenario === 'pending_verification_race' && round === 3) {
+        const raceDelayMs = Number(process.env.GC_RACE_ROUND_DELAY_MS ?? '4000')
+        log(`PENDING_VERIFICATION_RACE_ROUND round=${round} sleepMs=${raceDelayMs}`)
+        await sleep(raceDelayMs)
+        log(`PENDING_VERIFICATION_RACE_PROPOSING round=${round}`)
+      }
       const workspace = process.env.GC_WORKSPACE ?? process.cwd()
       const artifact = join(workspace, 'goal-artifact.txt')
       if (!existsSync(artifact)) {
@@ -325,21 +437,21 @@ class AcceptanceAdapter extends LlmAdapter {
       for (const chunk of toolCall(`call-${randomUUID()}`, 'goal_controller_propose_completion', {
         goal_id: info?.goalId,
         revision: info?.revision,
-        evidence: [
-          {
-            criterion: objective,
-            evidence: 'independent assessment is required for this non-mechanical criterion',
-            kind: 'assessment',
-            current: true,
-            revision: info?.revision,
-          },
-        ],
+        evidence: assessmentEvidence(
+          info,
+          'independent assessment is required for this non-mechanical criterion',
+        ),
       }))
         yield chunk
       return
     }
 
-    if (scenario === 'blocked_mfa' && round === 1) {
+    if (
+      (scenario === 'blocked_mfa' ||
+        scenario === 'blocker_refused' ||
+        scenario === 'blocker_checks') &&
+      (round === 1 || (scenario === 'blocker_checks' && round <= 4))
+    ) {
       this.pending = 'blocked'
       const blocked = {
         category: 'mfa',
@@ -351,7 +463,9 @@ class AcceptanceAdapter extends LlmAdapter {
         independentWorkRemaining: false,
         revision: info?.revision,
       }
-      log(`BLOCKED_PROPOSAL category=${blocked.category} action="${blocked.action}"`)
+      log(
+        `BLOCKED_PROPOSAL category=${blocked.category} action="${blocked.action}" goal=${info?.goalId} rev=${info?.revision}`,
+      )
       for (const chunk of toolCall(`call-${randomUUID()}`, 'update_goal', {
         goal_id: info?.goalId,
         revision: info?.revision,
@@ -374,7 +488,9 @@ class AcceptanceAdapter extends LlmAdapter {
         independentWorkRemaining: false,
         revision: info?.revision,
       }
-      log(`BLOCKED_PROPOSAL category=${blocked.category} action="${blocked.action}"`)
+      log(
+        `BLOCKED_PROPOSAL category=${blocked.category} action="${blocked.action}" goal=${info?.goalId} rev=${info?.revision}`,
+      )
       for (const chunk of toolCall(`call-${randomUUID()}`, 'update_goal', {
         goal_id: info?.goalId,
         revision: info?.revision,
@@ -413,16 +529,12 @@ class AcceptanceAdapter extends LlmAdapter {
       for (const chunk of toolCall(`call-${randomUUID()}`, 'goal_controller_propose_completion', {
         goal_id: info?.goalId,
         revision: info?.revision,
-        evidence: [
-          {
-            criterion: objective,
-            evidence: 'existing side-effect artifact inspected; irreversible action not repeated',
-            kind: 'file',
-            ref: 'side-effect.txt',
-            current: true,
-            revision: info?.revision,
-          },
-        ],
+        evidence: fileOrAssessmentEvidence(
+          info,
+          'side-effect.txt',
+          'existing side-effect artifact inspected; irreversible action not repeated',
+          'the side-effect flow was completed for the accepted objective',
+        ),
       }))
         yield chunk
       return
@@ -444,16 +556,12 @@ class AcceptanceAdapter extends LlmAdapter {
     for (const chunk of toolCall(`call-${randomUUID()}`, 'goal_controller_propose_completion', {
       goal_id: info?.goalId,
       revision: info?.revision,
-      evidence: [
-        {
-          criterion: objective,
-          evidence: 'workspace artifact exists for the current revision',
-          kind: 'file',
-          ref: 'goal-artifact.txt',
-          current: true,
-          revision: info?.revision,
-        },
-      ],
+      evidence: fileOrAssessmentEvidence(
+        info,
+        'goal-artifact.txt',
+        'workspace artifact exists for the current revision',
+        'the goal controller flow was completed for the accepted objective',
+      ),
     }))
       yield chunk
   }
@@ -470,6 +578,8 @@ export function apply(ctx) {
       log(
         `GOAL_MSG round=${event.data.source.round} rev=${event.data.source.revision} id=${String(event.data.id)}`,
       )
+    } else if (event.type === 'user/message' && event.data.source?.kind === 'goal-continuity') {
+      log(`GOAL_CONTINUITY_NOTICE text=${JSON.stringify(rawText(event.data).slice(0, 240))}`)
     } else if (event.type === 'turn/end') {
       const reason = event.data.reason
       log(
@@ -486,7 +596,7 @@ export function apply(ctx) {
     } else if (event.type === 'tool/result') {
       const content = JSON.stringify(event.data.message?.content ?? '')
       log(
-        `TOOL_RESULT_EVENT isError=${String(event.data.message?.isError)} text=${content.slice(0, 200).replace(/\s+/g, ' ')}`,
+        `TOOL_RESULT_EVENT isError=${String(event.data.message?.isError)} text=${content.slice(0, 400).replace(/\s+/g, ' ')}`,
       )
     }
   })

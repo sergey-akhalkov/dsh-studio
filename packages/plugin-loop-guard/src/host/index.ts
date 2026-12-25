@@ -598,7 +598,7 @@ export function apply(ctx: Context, config?: Config): void {
     try {
       const controller = ctx.get('goalController') as
         | {
-            status?: (sessionId: string) => { state?: string }
+            status?: (sessionId: string) => { state?: string; attemptId?: string }
             notify?: (sessionId: string, event: Record<string, unknown>) => Promise<void>
           }
         | undefined
@@ -614,6 +614,7 @@ export function apply(ctx: Context, config?: Config): void {
         void controller.notify(agent.id, {
           kind: 'guard-reset',
           detail: `loop-guard reset: repeated ${pending.detection.kind} line`,
+          ...(status.attemptId === undefined ? {} : { attemptId: status.attemptId }),
         })
         return
       }

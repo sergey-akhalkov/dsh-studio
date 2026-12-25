@@ -455,6 +455,7 @@ export interface ContinuousExecutionManagerOptions {
   readonly goalController?: (sessionId: string) =>
     | {
         suppress?: boolean
+        attemptId?: string
         notify?: (sessionId: string, event: Record<string, unknown>) => Promise<void>
       }
     | undefined
@@ -4635,6 +4636,7 @@ export class ContinuousExecutionManager implements ExecutionService {
               await controller.notify(liveRecipient, {
                 kind: 'worker-event',
                 detail: message.content[0]?.text ?? 'workflows worker event',
+                ...(controller.attemptId === undefined ? {} : { attemptId: controller.attemptId }),
               })
             } else {
               if (typeof liveAgent.steer !== 'function')

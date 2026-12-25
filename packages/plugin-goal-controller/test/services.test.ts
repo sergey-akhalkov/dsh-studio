@@ -192,6 +192,7 @@ interface SetupOverrides {
   readonly mechanical?: (input: MechanicalInput) => VerificationResult | Promise<VerificationResult>
   readonly workspaceOf?: (agent: unknown) => string | undefined
   readonly runProbe?: GoalEvaluatorOptions['runProbe']
+  readonly now?: () => number
   readonly getAgent?: (sessionId: string) => unknown
   readonly getSubagents?: () => unknown
 }
@@ -211,6 +212,7 @@ function setup(runtimeOptions: FakeRuntimeOptions = {}, overrides: SetupOverride
     },
     ...(overrides.workspaceOf === undefined ? {} : { workspaceOf: overrides.workspaceOf }),
     ...(overrides.runProbe === undefined ? {} : { runProbe: overrides.runProbe }),
+    ...(overrides.now === undefined ? {} : { now: overrides.now }),
   }
   return {
     services: createGoalEvaluatorServices(options),
@@ -456,6 +458,8 @@ describe('completion verifier', () => {
     '{"verified": false, "missing": []}',
     '{"verified": false, "missing": ["ok", 3]}',
     '{"verified": false, "missing": ["  "]}',
+    '{"verified": true, "missing": ["report not written"]}',
+    '{"verified": true, "reason": "not needed"}',
     '[]',
   ])('treats malformed evaluator output %j as malformed', async (output) => {
     const { services } = setup({ respond: () => output })
@@ -553,6 +557,39 @@ describe('completion verifier', () => {
     expect(result).toEqual({ verified: true })
     expect(fake.disposeCalls).toBe(1)
   })
+
+  it('never lets a semantic verdict override a mechanically established missing artifact', async () => {
+    const { services, fake } = setup(
+      { respond: () => '{"verified": true}' },
+      {
+        mechanical: () => ({
+          verified: false,
+          missing: ['Create report.txt', 'Explain the design decisions'],
+        }),
+      },
+    )
+    const result = await services.verifier.verify(
+      verifyInput({
+        criteria: ['Create report.txt', 'Explain the design decisions'],
+        evidence: [
+          {
+            criterion: 'Create report.txt',
+            evidence: 'report.txt was not created',
+            kind: 'file',
+            ref: 'report.txt',
+            current: true,
+            revision: 3,
+          },
+          assessment('Create report.txt'),
+          assessment('Explain the design decisions'),
+        ],
+      }),
+    )
+    expect(result).toEqual({ verified: false, missing: ['Create report.txt'] })
+    expect(fake.startCalls).toBe(1)
+    expect(fake.activations[0]?.prompt).toContain('- Explain the design decisions')
+    expect(fake.activations[0]?.prompt).not.toContain('- Create report.txt')
+  })
 })
 
 describe('blocker verifier', () => {
@@ -628,6 +665,8 @@ describe('blocker verifier', () => {
     '{"ok": "yes"}',
     '{"ok": false}',
     '{"ok": false, "reason": "   "}',
+    '{"ok": true, "reason": "The owner action is not needed, independent work remains."}',
+    '{"ok": true, "unavailable": true}',
     '```json\n{"ok": true}\n```\n```json\n{"ok": false}\n```',
     '[]',
   ])('marks malformed blocker output %j unavailable', async (output) => {
@@ -1024,5 +1063,158 @@ describe('owner-supplied dependency observer without configured probes', () => {
     await expect(
       services.blockerResolver.resolve({ agent: fresh, blocker: heldData, event: {} }),
     ).resolves.toBe('unknown')
+  })
+
+  it('does not re-evaluate the same unresolved owner reply on passive timer checks', async () => {
+    const { services, fake } = setup(
+      {
+        respond: (activation) =>
+          JSON.stringify(
+            activation.prompt.includes('PRJ-4242')
+              ? { resolved: true }
+              : { resolved: false, reason: 'The owner did not supply the registration number' },
+          ),
+      },
+      { probes: [] },
+    )
+    const first = ownerAgent([{ time: 110, text: 'I am still working on that.' }])
+    for (let timer = 0; timer < 3; timer += 1) {
+      await expect(
+        services.blockerResolver.resolve({
+          agent: first,
+          blocker: heldData,
+          event: {
+            goalId: 'goal-1',
+            revision: 3,
+            dependency: { category: heldData.category, action: heldData.action },
+          },
+        }),
+      ).resolves.toBe('unresolved')
+    }
+    expect(fake.startCalls).toBe(1)
+    const next = ownerAgent([
+      { time: 110, text: 'I am still working on that.' },
+      { time: 140, text: 'The project registration number is PRJ-4242.' },
+    ])
+    await expect(
+      services.blockerResolver.resolve({
+        agent: next,
+        blocker: heldData,
+        event: {
+          goalId: 'goal-1',
+          revision: 3,
+          dependency: { category: heldData.category, action: heldData.action },
+        },
+      }),
+    ).resolves.toBe('resolved')
+    expect(fake.startCalls).toBe(2)
+  })
+
+  it('keeps a late revocation after 4000 characters and refuses oversized uncheckable messages', async () => {
+    const authority = blocker({
+      category: 'authority',
+      action: 'Approve publishing the release',
+      ownerOnlyReason: 'Only the owner can approve publication',
+      evidence: ['publication requires explicit approval'],
+      revision: 3,
+      validatedAt: 100,
+    })
+    const long = `Approval granted: publish the release. ${'x'.repeat(4100)}\nCorrection: I revoke approval. Do not publish.`
+    const { services, fake } = setup(
+      {
+        respond: (activation) =>
+          JSON.stringify(
+            activation.prompt.includes('I revoke approval')
+              ? { resolved: false, reason: 'the later owner message revokes approval' }
+              : { resolved: true },
+          ),
+      },
+      { probes: [] },
+    )
+    await expect(
+      services.blockerResolver.resolve({
+        agent: ownerAgent([{ time: 120, text: long }]),
+        blocker: authority,
+        event: {},
+      }),
+    ).resolves.toBe('unresolved')
+    expect(fake.startCalls).toBe(1)
+    const prompt = fake.activations[0]?.prompt ?? ''
+    expect(prompt).toContain('Approval granted: publish the release.')
+    expect(prompt).toContain('Correction: I revoke approval. Do not publish.')
+
+    const oversized = setup({ respond: () => '{"resolved": true}' }, { probes: [] })
+    await expect(
+      oversized.services.blockerResolver.resolve({
+        agent: ownerAgent([{ time: 120, text: `Approval granted. ${'y'.repeat(100_050)}` }]),
+        blocker: authority,
+        event: {},
+      }),
+    ).resolves.toBe('unresolved')
+    expect(oversized.fake.startCalls).toBe(0)
+  })
+
+  it('backs off unavailable evaluator retries and recovers after a sufficient answer plus irrelevant question', async () => {
+    let clock = 0
+    let calls = 0
+    let owner = ownerAgent([{ time: 110, text: 'PRJ-4242' }])
+    const { services, fake } = setup(
+      {
+        respond: (activation) => {
+          calls += 1
+          if (calls === 1) throw new Error('evaluator temporarily unavailable')
+          return JSON.stringify(
+            activation.prompt.includes('PRJ-4242')
+              ? { resolved: true }
+              : { resolved: false, reason: 'missing registration number' },
+          )
+        },
+      },
+      { probes: [], now: () => clock, getAgent: () => owner },
+    )
+    await expect(
+      services.blockerResolver.resolve({ agent: owner, blocker: heldData, event: {} }),
+    ).resolves.toBe('unknown')
+    await expect(
+      services.blockerResolver.resolve({ agent: owner, blocker: heldData, event: {} }),
+    ).resolves.toBe('unknown')
+    expect(fake.startCalls).toBe(1)
+    clock += 5000
+    await expect(
+      services.blockerResolver.resolve({ agent: owner, blocker: heldData, event: {} }),
+    ).resolves.toBe('resolved')
+    expect(fake.startCalls).toBe(2)
+
+    clock = 0
+    calls = 1
+    const second = setup(
+      {
+        respond: (activation) => {
+          calls += 1
+          if (calls === 2) throw new Error('evaluator temporarily unavailable')
+          return JSON.stringify(
+            activation.prompt.includes('PRJ-4242')
+              ? { resolved: true }
+              : { resolved: false, reason: 'missing registration number' },
+          )
+        },
+      },
+      { probes: [], now: () => clock, getAgent: () => owner },
+    )
+    owner = ownerAgent([{ time: 110, text: 'PRJ-4242' }])
+    await expect(
+      second.services.blockerResolver.resolve({ agent: owner, blocker: heldData, event: {} }),
+    ).resolves.toBe('unknown')
+    owner = ownerAgent([
+      { time: 110, text: 'PRJ-4242' },
+      { time: 130, text: 'What is the status of my request?' },
+    ])
+    clock += 1
+    await expect(
+      second.services.blockerResolver.resolve({ agent: owner, blocker: heldData, event: {} }),
+    ).resolves.toBe('resolved')
+    expect(second.fake.startCalls).toBe(2)
+    expect(second.fake.activations[1]?.prompt).toContain('PRJ-4242')
+    expect(second.fake.activations[1]?.prompt).toContain('What is the status of my request?')
   })
 })

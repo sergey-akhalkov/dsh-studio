@@ -35,6 +35,9 @@ const SECTION_NAME = 'dsh-studio:working-principles'
 /** Prompt variable carrying the effective assumption policy. */
 export const DEFAULT_ON_PENDING_VARIABLE = 'goal_default_on_pending'
 
+/** Prompt variable carrying the effective goal creation policy. */
+export const GOAL_CREATION_VARIABLE = 'goal_creation_policy'
+
 /** Directly after the packaged lazy-dev ruleset (`100`), before plan policy (`500`). */
 const SECTION_ORDER = 110
 
@@ -149,16 +152,26 @@ interface GoalContinuityStatus {
   readonly assumptionPolicy?: 'operational' | 'reversible'
 }
 
+/** The Goal Controller owns goal execution whenever it is mounted. */
+function controllerMounted(ctx: Context): boolean {
+  try {
+    const get = (ctx as unknown as { get(name: string): unknown }).get.bind(ctx)
+    return get('goalController') !== undefined
+  } catch {
+    return false
+  }
+}
+
 /**
  * Read the effective policy: the controller owns question continuation when mounted;
  * otherwise the standalone legacy goal-continuity status supplies the policy.
  */
 function effectiveDefaultOnPending(ctx: Context): string {
+  if (controllerMounted(ctx)) {
+    return 'controller: authorized reversible defaults proceed; no timeout or assumed answer'
+  }
   try {
     const get = (ctx as unknown as { get(name: string): unknown }).get.bind(ctx)
-    if (get('goalController') !== undefined) {
-      return 'controller: authorized reversible defaults proceed; no timeout or assumed answer'
-    }
     const status = get('goalContinuityStatus') as GoalContinuityStatus | undefined
     if (status?.defaultOnPending !== true) {
       return 'disabled: timeout: -1; withhold dependent work'
@@ -169,9 +182,21 @@ function effectiveDefaultOnPending(ctx: Context): string {
   }
 }
 
+/**
+ * Read the effective goal creation policy: in controller mode the agent creates every
+ * goal and no automatic adoption exists; standalone legacy keeps checkpoint adoption.
+ */
+function effectiveGoalCreation(ctx: Context): string {
+  if (controllerMounted(ctx)) {
+    return 'Multi-step task: create the goal yourself before the first step; pause is a round. No automatic goal adoption exists in controller mode: the Goal Controller adopts no goal from a substantial turn or `continue` checkpoint, so an omitted goal stays absent. Single-turn, one-line, or purely informational requests need no goal.'
+  }
+  return 'Multi-step task: goal before first step; pause is a round. `continue` checkpoint adopts one on eligible root turn; substantial turn adopts only with configured tool-call minimum, two written path groups, open todo; worker start alone insufficient. Stopped/done/one-line/single-turn requests adopt nothing.'
+}
+
 /** Register the working contract as an interpolated system-prompt section. */
 function registerContract(ctx: Context): void {
   ctx.systemPrompt.variable(DEFAULT_ON_PENDING_VARIABLE, () => effectiveDefaultOnPending(ctx))
+  ctx.systemPrompt.variable(GOAL_CREATION_VARIABLE, () => effectiveGoalCreation(ctx))
   const contract = readFileSync(contractFile, 'utf8')
   const section: PromptSection = {
     name: SECTION_NAME,

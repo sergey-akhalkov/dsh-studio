@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { PromptSection } from '@deepseek-ai/dsh-system-prompt'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { describe, expect, it } from 'vitest'
-import { apply, DEFAULT_ON_PENDING_VARIABLE } from '../lib/index.js'
+import { apply, DEFAULT_ON_PENDING_VARIABLE, GOAL_CREATION_VARIABLE } from '../lib/index.js'
 
 interface FakePrompt {
   readonly sections: PromptSection[]
@@ -46,7 +46,8 @@ function fakeContext(
 
 function assemble(prompt: FakePrompt, value: string): string {
   const section = prompt.sections[0] as PromptSection
-  const provider = prompt.variables.get(DEFAULT_ON_PENDING_VARIABLE)
+  const pending = prompt.variables.get(DEFAULT_ON_PENDING_VARIABLE)
+  const creation = prompt.variables.get(GOAL_CREATION_VARIABLE)
   const rendered = {
     sections: [
       {
@@ -56,7 +57,10 @@ function assemble(prompt: FakePrompt, value: string): string {
       },
     ],
     contexts: [],
-    variables: { [DEFAULT_ON_PENDING_VARIABLE]: provider?.(undefined) ?? value },
+    variables: {
+      [DEFAULT_ON_PENDING_VARIABLE]: pending?.(undefined) ?? value,
+      [GOAL_CREATION_VARIABLE]: creation?.(undefined) ?? 'legacy',
+    },
     tools: [],
   }
   return renderPrompt(rendered as never)
@@ -69,8 +73,12 @@ describe('effective defaultOnPending in the working contract', () => {
     const section = prompt.sections[0] as PromptSection
     expect(section.interpolate).not.toBe(false)
     expect(prompt.variables.has(DEFAULT_ON_PENDING_VARIABLE)).toBe(true)
+    expect(prompt.variables.has(GOAL_CREATION_VARIABLE)).toBe(true)
     expect(prompt.variables.get(DEFAULT_ON_PENDING_VARIABLE)?.({})).toContain(
       'controller: authorized reversible defaults proceed',
+    )
+    expect(prompt.variables.get(GOAL_CREATION_VARIABLE)?.({})).toContain(
+      'create the goal yourself before the first step',
     )
     expect(section.text).toContain('Goal Controller sets `waiting-user`')
     expect(section.text).toContain('goal_controller_propose_completion')
@@ -145,6 +153,38 @@ describe('effective defaultOnPending in the working contract', () => {
     expect(normalized).toContain('with authorized route')
     expect(normalized).toContain('Verify tools, commands, inputs first')
     expect(normalized).toContain('tracked files/output')
+  })
+
+  it('renders controller goal creation responsibility and retains legacy checkpoint adoption', () => {
+    const controller = fakeContext(false, undefined, true)
+    apply(controller.ctx)
+    const controllerPrompt = assemble(controller.prompt, 'controller').replace(/\s+/gu, ' ')
+    expect(controllerPrompt).toContain(
+      'Multi-step task: create the goal yourself before the first step; pause is a round.',
+    )
+    expect(controllerPrompt).toContain(
+      'No automatic goal adoption exists in controller mode: the Goal Controller adopts no goal from a substantial turn or `continue` checkpoint, so an omitted goal stays absent.',
+    )
+    expect(controllerPrompt).toContain(
+      'Single-turn, one-line, or purely informational requests need no goal.',
+    )
+    expect(controllerPrompt).not.toContain('`continue` checkpoint adopts one')
+    expect(controllerPrompt).not.toContain('substantial turn adopts only')
+    expect(controllerPrompt).not.toContain(
+      'Stopped/done/one-line/single-turn requests adopt nothing',
+    )
+
+    const legacy = fakeContext(false, undefined, false)
+    apply(legacy.ctx)
+    const legacyPrompt = assemble(legacy.prompt, 'disabled').replace(/\s+/gu, ' ')
+    expect(legacyPrompt).toContain('Multi-step task: goal before first step')
+    expect(legacyPrompt).toContain('`continue` checkpoint adopts one on eligible root turn')
+    expect(legacyPrompt).toContain(
+      'substantial turn adopts only with configured tool-call minimum, two written path groups, open todo',
+    )
+    expect(legacyPrompt).toContain('worker start alone insufficient')
+    expect(legacyPrompt).toContain('Stopped/done/one-line/single-turn requests adopt nothing')
+    expect(legacyPrompt).not.toContain('create the goal yourself')
   })
 
   it('carries the verification-cost rule into the assembled prompt', () => {
@@ -270,9 +310,19 @@ describe('effective defaultOnPending in the working contract', () => {
       { name: 'Team', defaultOnPending: true, assumptionPolicy: 'reversible' as const },
       { name: 'sequential', defaultOnPending: true, assumptionPolicy: 'operational' as const },
       { name: 'restricted', defaultOnPending: false, assumptionPolicy: undefined },
+      {
+        name: 'Controller',
+        defaultOnPending: false,
+        assumptionPolicy: undefined,
+        controller: true,
+      },
     ]
     for (const mode of modes) {
-      const { ctx, prompt } = fakeContext(mode.defaultOnPending, mode.assumptionPolicy)
+      const { ctx, prompt } = fakeContext(
+        mode.defaultOnPending,
+        mode.assumptionPolicy,
+        'controller' in mode && mode.controller,
+      )
       apply(ctx)
       const assembled = assemble(prompt, mode.name)
       expect(Buffer.byteLength(assembled, 'utf8'), mode.name).toBeLessThanOrEqual(6300)

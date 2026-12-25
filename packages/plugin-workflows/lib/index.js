@@ -2339,7 +2339,10 @@ export function apply(ctx, config = {}, observers) {
                     return { suppress: true };
                 return controller?.notify === undefined
                     ? undefined
-                    : { notify: controller.notify.bind(controller) };
+                    : {
+                        notify: controller.notify.bind(controller),
+                        ...(status.attemptId === undefined ? {} : { attemptId: status.attemptId }),
+                    };
             }
             catch {
                 return undefined;
@@ -2595,49 +2598,14 @@ export function apply(ctx, config = {}, observers) {
                     return 'goal completion refused: the session workspace is unavailable; the goal stays active.';
                 }
                 const sessionId = String(input.agent.session.id);
-                if (typeof awaitObservations === 'function') {
-                    await awaitObservations(workspace, sessionId);
-                }
                 const definitions = await definitionsFor(workspace);
                 const turn = turns.get(sessionId) ?? recoveredTurns.get(sessionId) ?? 0;
-                let goalEpoch;
-                try {
-                    const continuity = optionalService('goalContinuityStatus');
-                    const rawEpoch = continuity?.epochFor?.(input.agent);
-                    if (isRecord(rawEpoch) &&
-                        typeof rawEpoch.goalId === 'string' &&
-                        typeof rawEpoch.objectiveDigest === 'string' &&
-                        typeof rawEpoch.materialCounter === 'number') {
-                        goalEpoch = `${rawEpoch.goalId}:${String(rawEpoch.materialCounter)}:${rawEpoch.objectiveDigest}`;
-                    }
-                }
-                catch {
-                    // Absence of a goal epoch leaves the session-linked execution guard active.
-                }
-                return goalCompletionRefusal({
-                    workspace,
-                    definitions,
-                    involved: async () => {
-                        const snapshot = await involvedChangesOf(workspace, sessionId, turns.get(sessionId));
-                        return snapshot.complete ? snapshot.changes : undefined;
-                    },
-                    managedCompletion: async () => executionService.completionRefusal({
-                        workspace,
-                        sessionId,
-                        turn,
-                        checkpointId: checkpointIdFor(sessionId, turn),
-                        callId: '',
-                        outcome: 'done',
-                        arguments: {},
-                        legacyAutomation: config.checkpoint
-                            ?.automation === true,
-                        ...(goalEpoch === undefined ? {} : { goalEpoch }),
-                    }),
-                    exec: {
-                        name: 'update_goal',
-                        arguments: { action: 'complete' },
-                    },
-                });
+                return goalCompletionGateRefusal(workspace, sessionId, turn, {
+                    agent: input.agent,
+                    callId: '',
+                    name: 'update_goal',
+                    arguments: { action: 'complete' },
+                }, definitions);
             },
         };
         ctx.provide('workflowsGoalGuard', goalGuardService);

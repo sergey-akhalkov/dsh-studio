@@ -148,6 +148,7 @@ export interface DependencyReference {
 export interface ControllerEventBase {
     readonly goalId?: string;
     readonly revision?: number;
+    readonly attemptId?: string;
     /** Optional binding for a dependency-resolution proof. */
     readonly dependency?: DependencyReference;
 }
@@ -231,6 +232,7 @@ export interface DecisionOptions {
     readonly retryAfterAt?: number;
     readonly reconcileIntervalMs?: number;
     readonly ownerResumeConfirmed?: boolean;
+    readonly ownerResumePending?: boolean;
     readonly historyUnavailable?: boolean;
 }
 export type GoalAction = {
@@ -285,6 +287,8 @@ export declare function defaultVerify(goal: GoalLike, criteria: readonly string[
 export declare function createRecord(sessionId: string, goal: GoalLike, now: number, explicitRoundLimit?: number): ExecutionRecord;
 /** Normalize a workspace resource name for uncertainty identity checks. */
 export declare function normalizeEffectResource(value: string): string;
+/** Rebuild a validated owner dependency recorded by the Goal Service after a lost record. */
+export declare function restoreOwnerBlocker(goal: GoalLike, now: number, validatedAt?: number): ValidatedBlocker;
 export declare function decide(input: {
     readonly goal?: GoalLike;
     readonly previous?: ExecutionRecord;

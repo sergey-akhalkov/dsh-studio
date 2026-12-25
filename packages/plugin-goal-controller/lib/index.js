@@ -1,8 +1,9 @@
+import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import z from '@deepseek-ai/schemastery';
-import { BLOCKER_CATEGORIES, buildRoundContext, classifyTurnEnd, createRecord, decide, invariantViolations, normalizeEffectResource, parseBlockerProposal, projectPhase, projectStatus, retryDelayMs, validateBlockerProposal, validatePersistedRecord, } from './core.js';
+import { BLOCKER_CATEGORIES, buildRoundContext, classifyTurnEnd, createRecord, decide, invariantViolations, normalizeEffectResource, parseBlockerProposal, projectPhase, projectStatus, restoreOwnerBlocker, retryDelayMs, validateBlockerProposal, validatePersistedRecord, } from './core.js';
 import { createGoalEvaluatorServices, } from './services.js';
 export * from './core.js';
 export const name = '@dsh-studio/plugin-goal-controller';
@@ -674,8 +675,8 @@ function reconstructUnfinishedAttempt(agent, goal, now, leaseMs) {
         },
     };
 }
-/** Recover a known provider quota reset from the latest settled round when the record is missing. */
-function reconstructSettledQuotaRetry(agent, goal, now) {
+/** Recover the last settled goal round's outcome and uncertain effects after record loss. */
+function reconstructSettledRound(agent, goal, now, retryDelaysMs = [5000], random = () => 0.5) {
     const events = trySessionEvents(agent);
     if (events === undefined)
         return undefined;
@@ -705,27 +706,85 @@ function reconstructSettledQuotaRetry(agent, goal, now) {
         return undefined;
     const reason = endEvent.data.reason;
     const classified = classifyTurnEnd(reason);
-    if (classified.retryAfterMs === undefined || classified.retryAfterMs <= 0)
-        return undefined;
     const endedAt = typeof endEvent.time === 'number'
         ? endEvent.time
         : now;
-    const dueAt = endedAt + classified.retryAfterMs;
-    if (dueAt <= now)
-        return undefined;
+    const safeEndedAt = Number.isFinite(endedAt) && Math.abs(endedAt) <= 8_640_000_000_000_000 ? endedAt : now;
     const base = createRecord(agent.id, goal, now);
+    const diagnostics = analyzeRound(agent, messageIndex, events);
+    const outcome = classified.outcome;
+    const effects = inspectUncertainEffects(agent, messageIndex, events, {
+        includeSuccessful: outcome !== 'completed',
+    });
+    const normalizedEffects = effects.filter((effect) => effect.resource === undefined ||
+        !diagnostics.verifiedResources.includes(normalizeEffectResource(effect.resource)));
+    if (outcome === 'aborted-user') {
+        return {
+            ...base,
+            state: 'PAUSED',
+            pausedAt: safeEndedAt,
+            stoppedAt: now,
+            lastDecision: {
+                at: now,
+                code: 'owner-stop',
+                reason: 'owner Stop recovered from the last settled goal round',
+            },
+        };
+    }
+    if (outcome === 'completed') {
+        const failed = diagnostics.failedApproach;
+        const failureDetail = diagnostics.failureDetail;
+        const noEffect = failed?.toLowerCase().includes('no-effect') === true;
+        const detail = failureDetail?.trim() ||
+            (noEffect ? 'no observable progress or concrete action' : 'tool reported an error');
+        return {
+            ...base,
+            state: 'READY',
+            nextDueAt: now,
+            progress: diagnostics.progress,
+            ...(normalizedEffects.length === 0 ? {} : { uncertainEffects: normalizedEffects }),
+            ...(failed === undefined
+                ? {}
+                : {
+                    lastFailureSignature: `${failed.toLowerCase()} \u2192 ${detail.toLowerCase()}`,
+                    repeatedFailureCount: 1,
+                }),
+            nextAction: failed === undefined
+                ? `Assess actual progress and take the next concrete step toward the accepted objective at revision ${goal.revision}: ${goal.objective}`
+                : `The last round completed but this action failed (${failed}; ${detail}). Inspect the error and adjust the approach before continuing toward revision ${goal.revision}.`,
+            lastDecision: {
+                at: now,
+                code: 'round-recovered',
+                reason: 'last settled completed goal round reconstructed from the session journal',
+            },
+        };
+    }
+    const delay = retryDelayMs(0, retryDelaysMs, random);
+    const retryAfterMs = classified.retryAfterMs;
+    const dueAt = retryAfterMs !== undefined && retryAfterMs > 0
+        ? safeEndedAt + retryAfterMs
+        : safeEndedAt + delay;
+    const detail = classified.detail ?? outcome;
+    const quotaReset = retryAfterMs !== undefined && retryAfterMs > 0;
+    const nextAction = quotaReset
+        ? `Provider quota or rate limit resets automatically at ${safeStatusTime(dueAt) ?? 'the scheduled time'}; retry without requesting owner intervention.`
+        : outcome === 'max-tokens'
+            ? 'Restore working context (compaction or a verified-progress summary) and resume from the last verified progress without repeating completed work.'
+            : `Recover from ${outcome} (${detail}): verify persisted state and artifacts, then take a safe corrective step toward revision ${goal.revision}.`;
     return {
         ...base,
         state: 'RETRY_WAIT',
         nextDueAt: dueAt,
         retryCount: 1,
-        lastFailureSignature: `${classified.outcome}:${(classified.detail ?? '').trim().toLowerCase()}`,
+        lastFailureSignature: `${outcome}:${detail.trim().toLowerCase()}`,
         repeatedFailureCount: 1,
-        nextAction: `Provider quota or rate limit resets automatically at ${new Date(dueAt).toISOString()}; retry without requesting owner intervention.`,
+        progress: diagnostics.progress,
+        nextAction,
+        ...(normalizedEffects.length === 0 ? {} : { uncertainEffects: normalizedEffects }),
         lastDecision: {
             at: now,
-            code: 'quota-reset-recovered',
-            reason: `last settled ${classified.outcome} round quota reset reconstructed from the session journal`,
+            code: quotaReset ? 'quota-reset-recovered' : 'round-recovered',
+            reason: `last settled ${outcome} goal round reconstructed from the session journal`,
         },
     };
 }
@@ -868,10 +927,11 @@ export function detectOwnerStop(events) {
     }
     return stopActive;
 }
-/** Goal resume events bracketed by a successful explicit owner `/goal resume` command. */
-function explicitOwnerResumeIndexes(events) {
+/** Explicit owner `/goal resume` transitions, distinguishing confirmed from in-progress commands. */
+function scanOwnerResume(events) {
     const runs = new Map();
-    const resumes = new Set();
+    const confirmed = new Set();
+    const pending = new Set();
     for (let index = 0; index < events.length; index += 1) {
         const event = events[index];
         if (event === undefined)
@@ -884,28 +944,85 @@ function explicitOwnerResumeIndexes(events) {
                 data.source?.kind === 'user' &&
                 typeof data.args === 'string' &&
                 data.args.trim().split(/\s+/u)[0] === 'resume') {
-                runs.set(data.commandId, index);
+                runs.set(data.commandId, { start: index, resumes: [] });
+            }
+        }
+        else if (type === 'goal/change') {
+            const operation = event.data.operation;
+            if (operation === 'resume') {
+                for (const run of runs.values())
+                    run.resumes.push(index);
             }
         }
         else if (type === 'command/done') {
             const data = event.data;
-            if (typeof data.commandId !== 'string' || data.kind !== 'success')
+            if (typeof data.commandId !== 'string')
                 continue;
-            const start = runs.get(data.commandId);
-            if (start === undefined)
+            const run = runs.get(data.commandId);
+            if (run === undefined)
                 continue;
-            for (let cursor = start + 1; cursor < index; cursor += 1) {
-                const candidate = events[cursor];
-                if (candidate?.type !== 'goal/change')
-                    continue;
-                const operation = candidate.data.operation;
-                if (operation === 'resume')
-                    resumes.add(cursor);
-            }
             runs.delete(data.commandId);
+            if (data.kind === 'success')
+                for (const at of run.resumes)
+                    confirmed.add(at);
         }
     }
-    return resumes;
+    for (const run of runs.values())
+        for (const at of run.resumes)
+            pending.add(at);
+    const indexes = new Set([...confirmed, ...pending]);
+    let goalPresent = false;
+    let turnHasGoalRound = false;
+    let lastBoundary = -1;
+    for (let index = 0; index < events.length; index += 1) {
+        const event = events[index];
+        if (event === undefined)
+            continue;
+        if (event.type === 'turn/start')
+            turnHasGoalRound = false;
+        else if (event.type === 'user/message') {
+            const source = event.data.source;
+            if (source?.kind === 'goal')
+                turnHasGoalRound = true;
+        }
+        else if (event.type === 'turn/end') {
+            const reason = event.data.reason;
+            if ((goalPresent || turnHasGoalRound) &&
+                reason.kind === 'aborted' &&
+                reason.reason?.kind === 'user') {
+                lastBoundary = index;
+            }
+            turnHasGoalRound = false;
+        }
+        else if (event.type === 'goal/change') {
+            const data = event.data;
+            if (data.operation === 'clear' || data.goal?.phase === 'complete') {
+                goalPresent = false;
+            }
+            else {
+                goalPresent = data.goal?.phase !== 'complete';
+                if (data.operation === 'pause')
+                    lastBoundary = index;
+            }
+        }
+    }
+    let lastConfirmed = -1;
+    let lastPending = -1;
+    for (const index of confirmed)
+        if (index > lastBoundary)
+            lastConfirmed = Math.max(lastConfirmed, index);
+    for (const index of pending)
+        if (index > lastBoundary)
+            lastPending = Math.max(lastPending, index);
+    return {
+        indexes,
+        confirmed: lastConfirmed > lastBoundary && lastPending === -1,
+        pending: lastPending > lastBoundary && lastPending > lastConfirmed,
+    };
+}
+/** Goal resume events bracketed by an explicit owner `/goal resume` command. */
+function explicitOwnerResumeIndexes(events) {
+    return scanOwnerResume(events).indexes;
 }
 /** Whether a cold persisted session has a current unfinished goal. */
 export function coldSessionHasUnfinishedGoal(events) {
@@ -964,6 +1081,29 @@ function notificationKind(kind) {
         kind === 'owner-input' ||
         kind === 'owner-message');
 }
+function subagentSettlementMessage(message) {
+    const source = message.source;
+    const rawContent = message.content;
+    const content = Array.isArray(rawContent)
+        ? rawContent
+            .filter((block) => typeof block === 'object' &&
+            block !== null &&
+            block.type === 'text' &&
+            typeof block.text === 'string')
+            .map((block) => block.text)
+            .join('\n')
+            .trim()
+        : typeof rawContent === 'string'
+            ? rawContent.trim()
+            : '';
+    const summary = typeof source.summary === 'string' ? source.summary.trim() : '';
+    const sender = typeof source.senderSessionId === 'string' ? source.senderSessionId : 'unknown';
+    const stopReason = typeof source.stopReason === 'string' ? source.stopReason : 'settled';
+    return {
+        detail: `Parent subagent ${sender} settled (${stopReason}): ${summary}${content.length > 0 ? ` ${content}` : ''}`.slice(0, 1200),
+        evidence: [summary, ...(content.length > 0 ? [content.slice(0, 800)] : [])].filter((entry) => entry.length > 0),
+    };
+}
 /** Whether explicit binding fields still target the current goal and its validated dependency. */
 function eventBoundToCurrentDependency(event, goal, record) {
     if (goal === undefined)
@@ -973,7 +1113,7 @@ function eventBoundToCurrentDependency(event, goal, record) {
     if (event.revision !== undefined && event.revision !== goal.revision)
         return false;
     if (event.dependency !== undefined) {
-        const blocker = record?.blocker;
+        const blocker = record?.blocker ?? record?.outstandingDependency;
         if (blocker === undefined || blocker.revision !== goal.revision)
             return false;
         if (typeof event.dependency.action !== 'string')
@@ -1036,6 +1176,130 @@ function hasMechanicalExistenceContext(criterion, ref) {
 /** Mechanical verification of current workspace artifact and Workflows PASS-record evidence. */
 export async function verifyMechanicalEvidence(input) {
     const missing = [];
+    const currentTree = (() => {
+        try {
+            const tree = spawnSync('git', ['rev-parse', 'HEAD^{tree}'], {
+                cwd: input.workspace,
+                encoding: 'utf8',
+                stdio: ['ignore', 'pipe', 'ignore'],
+            });
+            if (tree.status !== 0)
+                return undefined;
+            const clean = spawnSync('git', ['diff-index', '--quiet', 'HEAD', '--'], {
+                cwd: input.workspace,
+                stdio: 'ignore',
+            });
+            if (clean.status !== 0)
+                return undefined;
+            const value = tree.stdout.trim().toLowerCase();
+            return /^[0-9a-f]{40}$/u.test(value) ? value : undefined;
+        }
+        catch {
+            return undefined;
+        }
+    })();
+    const readWorkflowEvidence = async (absolute, relativePath, criterion) => {
+        try {
+            const info = await stat(absolute);
+            if (!info.isFile() || info.size === 0 || info.size > 8 * 1024 * 1024)
+                return false;
+            const parsed = JSON.parse(await readFile(absolute, 'utf8'));
+            if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed))
+                return false;
+            const record = parsed;
+            if (record.verdict !== 'PASS')
+                return false;
+            if (!Array.isArray(record.findings) || record.findings.length !== 0)
+                return false;
+            const rule = typeof record.rule === 'string' && record.rule.trim().length > 0
+                ? record.rule.trim()
+                : typeof record.definition === 'string' && record.definition.trim().length > 0
+                    ? record.definition.trim()
+                    : undefined;
+            const change = typeof record.change === 'string' && record.change.trim().length > 0
+                ? record.change.trim()
+                : undefined;
+            if (rule === undefined || change === undefined)
+                return false;
+            const parts = relativePath.split('/');
+            const taskIds = Array.isArray(record.taskIds)
+                ? record.taskIds.filter((entry) => typeof entry === 'string')
+                : [];
+            const explicitTaskId = typeof record.taskId === 'string' ? record.taskId : undefined;
+            if (parts[0] === '.dsh' && parts[1] === 'workflows' && parts[2] === 'records') {
+                if (parts[3] !== rule || parts[4] !== change)
+                    return false;
+                if (rule === 'task-review') {
+                    if (record.scope !== 'task' && record.scope !== 'section')
+                        return false;
+                    if (parts[5] !== 'tasks' || parts.length !== 7 || !parts[6]?.endsWith('.json'))
+                        return false;
+                    const pathTaskId = parts[6].slice(0, -'.json'.length);
+                    if (explicitTaskId !== pathTaskId && !taskIds.includes(pathTaskId))
+                        return false;
+                }
+                else if (rule === 'spec-review') {
+                    if (record.scope !== 'whole' || record.phase !== 'spec')
+                        return false;
+                    if (parts[5] !== 'spec.json' || parts.length !== 6)
+                        return false;
+                }
+                else if (record.scope !== 'whole') {
+                    return false;
+                }
+            }
+            else if (parts[0] === 'openspec' &&
+                parts[1] === 'changes' &&
+                parts[3] === 'reviews' &&
+                parts.length === 5 &&
+                parts[4]?.endsWith('.json')) {
+                if (parts[2] !== change || record.scope !== 'task')
+                    return false;
+                const pathTaskId = parts[4].slice(0, -'.json'.length);
+                if (explicitTaskId !== pathTaskId || rule !== 'task-review')
+                    return false;
+                const localPath = join(input.workspace, '.dsh', 'workflows', 'records', rule, change, 'tasks', `${pathTaskId}.json`);
+                const localRecord = JSON.parse(await readFile(localPath, 'utf8'));
+                if (typeof localRecord !== 'object' || localRecord === null || Array.isArray(localRecord))
+                    return false;
+                const local = localRecord;
+                const localRule = typeof local.rule === 'string'
+                    ? local.rule
+                    : typeof local.definition === 'string'
+                        ? local.definition
+                        : undefined;
+                if (local.verdict !== 'PASS' ||
+                    !Array.isArray(local.findings) ||
+                    local.findings.length !== 0 ||
+                    localRule !== rule ||
+                    local.change !== change ||
+                    local.scope !== 'task' ||
+                    local.taskId !== pathTaskId)
+                    return false;
+                record.reviewedTree = local.reviewedTree;
+                record.reviewedRevision = local.reviewedRevision;
+            }
+            else {
+                return false;
+            }
+            const reviewedTree = typeof record.reviewedTree === 'string'
+                ? record.reviewedTree
+                : typeof record.reviewedRevision === 'string'
+                    ? record.reviewedRevision
+                    : undefined;
+            if (reviewedTree === undefined || currentTree === undefined)
+                return false;
+            if (!/^[0-9a-f]{40}$/iu.test(reviewedTree) || reviewedTree.toLowerCase() !== currentTree)
+                return false;
+            const criterionText = criterion.toLowerCase();
+            if (!criterionText.includes(change.toLowerCase()))
+                return false;
+            return true;
+        }
+        catch {
+            return false;
+        }
+    };
     for (const criterion of input.criteria) {
         let covered = false;
         for (const entry of input.evidence) {
@@ -1088,23 +1352,16 @@ export async function verifyMechanicalEvidence(input) {
             }
             else if (entry.kind === 'workflow') {
                 const path = workspaceFilePath(input.workspace, entry.ref);
-                if (path === undefined || !path.relative.startsWith('.dsh/workflows/records/'))
+                if (path === undefined ||
+                    (!path.relative.startsWith('.dsh/workflows/records/') &&
+                        !/^openspec\/changes\/[^/]+\/reviews\/[0-9a-f]{16}\.json$/u.test(path.relative)))
                     continue;
-                try {
-                    const info = await stat(path.absolute);
-                    if (!info.isFile() || info.size === 0 || info.size > 8 * 1024 * 1024)
-                        continue;
-                    if (!(await digestMatches(path.absolute, entry.digest)))
-                        continue;
-                    const record = JSON.parse(await readFile(path.absolute, 'utf8'));
-                    if (typeof record !== 'object' || record === null || Array.isArray(record))
-                        continue;
-                    if (record.verdict !== 'PASS')
-                        continue;
-                    covered = true;
-                    break;
-                }
-                catch { }
+                if (!(await digestMatches(path.absolute, entry.digest)))
+                    continue;
+                if (!(await readWorkflowEvidence(path.absolute, path.relative, criterion)))
+                    continue;
+                covered = true;
+                break;
             }
         }
         if (!covered)
@@ -1219,21 +1476,9 @@ export class GoalControllerRuntime {
         const ownerStopped = events !== undefined && detectOwnerStop(events);
         if (ownerStopped)
             state.pendingOwnerStop = true;
-        const record = state.record;
         const schedule = () => {
-            if (ownerStopped && record?.state !== 'COMPLETED') {
-                this.enqueue(state, { event: { kind: 'owner-stop' } });
-            }
-            else if (events === undefined) {
-                // Unavailable history is not an empty journal; runEvaluation retries before deciding.
-                this.enqueue(state, { event: { kind: 'startup' } });
-            }
-            else {
-                this.enqueue(state, {
-                    event: { kind: 'startup' },
-                    options: { admission: inspectAttempt(agent, record ?? createPlaceholder(agent)) },
-                });
-            }
+            // Admission is recomputed inside the serialized evaluation from the current record.
+            this.enqueue(state, { event: { kind: 'startup' } });
         };
         // agent/created is awaited before the new Agent's session announcement completes;
         // defer the first evaluation one turn so dispatch never races that boundary.
@@ -1455,25 +1700,62 @@ export class GoalControllerRuntime {
                     state.record = previousRecord;
                 }
                 if (previousRecord === undefined) {
-                    const quotaRetry = reconstructSettledQuotaRetry(agent, goalForEvents, now);
-                    if (quotaRetry !== undefined) {
-                        previousRecord = quotaRetry;
-                        state.record = quotaRetry;
+                    const settled = reconstructSettledRound(agent, goalForEvents, now, this.config.retryDelaysMs, this.random);
+                    if (settled !== undefined) {
+                        previousRecord = settled;
+                        state.record = settled;
                     }
                 }
             }
         }
+        if (goal !== undefined &&
+            goal.phase === 'blocked' &&
+            goal.blockedReason?.code === 'owner-action-required' &&
+            (previousRecord === undefined || previousRecord.blocker === undefined)) {
+            const base = previousRecord ??
+                createRecord(agent.id, goalLike(goal), now, historyUnavailable ? undefined : detectExplicitRoundLimit(events));
+            const blocker = restoreOwnerBlocker(goalLike(goal), now);
+            previousRecord = {
+                ...base,
+                revision: goal.revision,
+                state: 'WAITING_USER',
+                attempt: undefined,
+                blocker: { ...blocker, revision: goal.revision },
+                nextDueAt: undefined,
+                nextAction: undefined,
+                lastDecision: {
+                    at: now,
+                    code: 'waiting-user',
+                    reason: 'confirmed owner-only dependency restored from the Goal Service',
+                },
+            };
+            state.record = previousRecord;
+        }
+        if (previousRecord !== storedRecord)
+            state.persistPending = true;
         const explicitRoundLimit = historyUnavailable ? undefined : detectExplicitRoundLimit(events);
         const recordForAdmission = previousRecord ??
             (goal === undefined
                 ? undefined
                 : createRecord(agent.id, goalLike(goal), now, explicitRoundLimit));
+        const resumeScan = eventHistory === undefined
+            ? { indexes: new Set(), confirmed: false, pending: false }
+            : scanOwnerResume(events);
         let event = trigger.event;
         // A confirmed owner Stop outranks legacy blocks, admission, and other events.
         if (detectOwnerStop(events) && event.kind !== 'owner-clear') {
             event = { kind: 'owner-stop' };
         }
+        if (event.kind === 'owner-resume' && resumeScan.confirmed !== true) {
+            event = {
+                kind: 'goal-changed',
+                operation: 'resume',
+                ...(event.goalId === undefined ? {} : { goalId: event.goalId }),
+                ...(event.revision === undefined ? {} : { revision: event.revision }),
+            };
+        }
         let blockerResolved;
+        const dependency = previousRecord?.blocker ?? previousRecord?.outstandingDependency;
         if ((event.kind === 'owner-resume' ||
             event.kind === 'owner-message' ||
             event.kind === 'owner-input' ||
@@ -1481,14 +1763,21 @@ export class GoalControllerRuntime {
             event.kind === 'timer' ||
             event.kind === 'reconcile' ||
             event.kind === 'startup') &&
-            previousRecord?.blocker !== undefined &&
+            dependency !== undefined &&
+            goal !== undefined &&
             this.deps.resolveBlocker !== undefined &&
             eventBoundToCurrentDependency(event, goal, previousRecord)) {
             try {
+                const authoritativeEvent = {
+                    ...event,
+                    goalId: goal.id,
+                    revision: goal.revision,
+                    dependency: { category: dependency.category, action: dependency.action },
+                };
                 const resolution = await this.deps.resolveBlocker({
                     agent,
-                    blocker: previousRecord.blocker,
-                    event,
+                    blocker: dependency,
+                    event: authoritativeEvent,
                 });
                 blockerResolved =
                     resolution === true || resolution === 'resolved'
@@ -1501,8 +1790,6 @@ export class GoalControllerRuntime {
                 blockerResolved = false;
             }
         }
-        if (event.kind === 'owner-resume' && previousRecord?.state === 'PAUSED')
-            blockerResolved = true;
         let blockerCheck;
         if (event.kind === 'blocker-proposal' &&
             this.deps.blockerCheck !== undefined &&
@@ -1525,8 +1812,7 @@ export class GoalControllerRuntime {
                 }
             }
         }
-        const admission = trigger.options?.admission ??
-            (recordForAdmission === undefined ? undefined : inspectAttempt(agent, recordForAdmission));
+        const admission = recordForAdmission === undefined ? undefined : inspectAttempt(agent, recordForAdmission);
         const options = {
             now,
             sessionId: agent.id,
@@ -1541,6 +1827,8 @@ export class GoalControllerRuntime {
             ...(admission === undefined ? {} : { admission }),
             inboxHasMessage: inboxHasMessage(agent, recordForAdmission?.attempt?.messageId),
             agentRunning: agent.status === 'running',
+            ownerResumeConfirmed: resumeScan.confirmed,
+            ownerResumePending: resumeScan.pending,
             ...(blockerResolved === undefined ? {} : { blockerResolved }),
             ...(blockerCheck === undefined ? {} : { blockerCheck }),
             ...(trigger.options?.technicalWaitUntil === undefined
@@ -1564,7 +1852,8 @@ export class GoalControllerRuntime {
         const store = await this.ensureStore();
         if (decision.record === undefined) {
             state.record = undefined;
-            this.scheduleTimer(state, undefined);
+            state.persistPending = false;
+            this.scheduleTimer(state, now + this.config.reconcileIntervalMs);
             if (previousRecord?.attempt !== undefined) {
                 this.removeInboxMessage(agent, previousRecord.attempt.messageId);
                 if (decision.cancelAttempt === true && agent.status === 'running')
@@ -1617,6 +1906,7 @@ export class GoalControllerRuntime {
             }
             try {
                 await store.put(record);
+                state.persistPending = false;
             }
             catch (error) {
                 const message = error instanceof Error ? error.message : String(error);
@@ -1674,9 +1964,11 @@ export class GoalControllerRuntime {
                 projectedGoal = updated.goal;
             }
         }
-        if (store !== undefined && (decision.changed || record !== previousRecord)) {
+        if (store !== undefined &&
+            (decision.changed || record !== previousRecord || state.persistPending === true)) {
             try {
                 await store.put(record);
+                state.persistPending = false;
             }
             catch (error) {
                 this.host.logger?.warn?.(`goal-controller: could not persist execution record: ${String(error)}`);
@@ -1754,6 +2046,17 @@ export class GoalControllerRuntime {
                     if (agent.status === 'running')
                         this.cancelAgent(agent, 'user');
                 }
+                else if (goal.phase === 'blocked') {
+                    try {
+                        updated = mutate(() => this.host.goals.pause(agent, goalRef(goal)));
+                    }
+                    catch {
+                        const active = mutate(() => this.host.goals.resume(agent, goalRef(goal)));
+                        updated = mutate(() => this.host.goals.pause(agent, goalRef(active)));
+                    }
+                    if (agent.status === 'running')
+                        this.cancelAgent(agent, 'user');
+                }
             }
             else if (action.kind === 'block') {
                 if (goal.phase === 'active') {
@@ -1824,18 +2127,27 @@ export class GoalControllerRuntime {
                 next = {
                     ...next,
                     state: 'PAUSED',
+                    attempt: undefined,
                     nextDueAt: undefined,
                     nextAction: undefined,
                     pausedAt: record.pausedAt ?? updated.updatedAt,
                 };
             }
             else if (action.kind === 'block') {
-                next = { ...next, state: 'WAITING_USER', nextDueAt: undefined, nextAction: undefined };
+                next = {
+                    ...next,
+                    state: 'WAITING_USER',
+                    attempt: undefined,
+                    ...(record.attempt === undefined ? {} : { lastAttemptId: record.attempt.id }),
+                    nextDueAt: undefined,
+                    nextAction: undefined,
+                };
             }
             else if (action.kind === 'complete') {
                 next = {
                     ...next,
                     state: 'COMPLETED',
+                    attempt: undefined,
                     nextDueAt: undefined,
                     nextAction: undefined,
                     completedAt: record.completedAt ?? updated.updatedAt,
@@ -1845,6 +2157,7 @@ export class GoalControllerRuntime {
                 next = {
                     ...next,
                     state: 'READY',
+                    attempt: undefined,
                     nextDueAt: this.now(),
                     blocker: undefined,
                     nextAction: action.kind === 'edit-cap'
@@ -2004,8 +2317,36 @@ export class GoalControllerRuntime {
             const source = message.source;
             return source.kind === 'goal';
         });
-        if (submitted === undefined)
-            return next();
+        if (submitted === undefined) {
+            const settlement = payload.messages.find((message) => {
+                const source = message.source;
+                return source.kind === 'subagent-settled';
+            });
+            if (settlement === undefined)
+                return next();
+            const state = this.states.get(agent.id);
+            const goal = this.readGoal(agent);
+            if (state === undefined || goal === undefined)
+                return next();
+            const record = state.record;
+            if (record?.state === 'PAUSED' ||
+                record?.state === 'COMPLETED' ||
+                goal.phase === 'paused' ||
+                goal.phase === 'complete') {
+                return { kind: 'reject' };
+            }
+            if (state.turnHasGoalRound && record?.attempt?.status === 'admitted')
+                return next();
+            const notice = subagentSettlementMessage(settlement);
+            this.enqueue(state, {
+                event: {
+                    kind: 'worker-event',
+                    detail: notice.detail,
+                    ...(notice.evidence.length === 0 ? {} : { evidence: notice.evidence }),
+                },
+            });
+            return { kind: 'reject' };
+        }
         const state = this.states.get(agent.id);
         const events = trySessionEvents(agent);
         if (events === undefined) {
@@ -2150,6 +2491,16 @@ export class GoalControllerRuntime {
                     }
                 }
             }
+            if (record === undefined) {
+                const goal = this.readGoal(exec.agent);
+                if (goal !== undefined) {
+                    const settled = reconstructSettledRound(exec.agent, goalLike(goal), this.now(), this.config.retryDelaysMs, this.random);
+                    if (settled !== undefined) {
+                        record = settled;
+                        guardState.record = settled;
+                    }
+                }
+            }
             let uncertain = record?.uncertainEffects;
             if (uncertain !== undefined && uncertain.length > 0 && record?.attempt !== undefined) {
                 const events = trySessionEvents(exec.agent);
@@ -2185,6 +2536,12 @@ export class GoalControllerRuntime {
         if (args === undefined)
             return next();
         const action = args.action;
+        if (action === 'resume') {
+            return {
+                kind: 'deny',
+                reason: 'Only an explicit owner /goal resume command can resume a paused goal; model goal updates cannot clear owner control.',
+            };
+        }
         if (action === 'edit' &&
             (args.max_goal_rounds !== undefined || args.maxGoalRounds !== undefined)) {
             return {
@@ -2417,8 +2774,11 @@ export class GoalControllerRuntime {
                     : inspectUncertainEffects(state.agent, messageIndex, events, {
                         includeSuccessful: classified.outcome !== 'completed',
                     });
-                const retryAfterAt = classified.retryAfterMs !== undefined && classified.retryAfterMs > 0
+                const retryCandidate = classified.retryAfterMs !== undefined && classified.retryAfterMs > 0
                     ? this.now() + classified.retryAfterMs
+                    : undefined;
+                const retryAfterAt = retryCandidate !== undefined && safeStatusTime(retryCandidate) !== undefined
+                    ? retryCandidate
                     : undefined;
                 this.enqueue(state, {
                     event: {
@@ -2444,8 +2804,73 @@ export class GoalControllerRuntime {
             }
             return;
         }
-        if (event.type === 'goal/change')
+        if (event.type === 'command/done') {
+            this.enqueue(state, { event: { kind: 'reconcile' } });
             return;
+        }
+        if (event.type === 'goal/change') {
+            if (state.applyingGoalMutation > 0)
+                return;
+            const data = event.data;
+            const ref = data.ref ??
+                (data.goal === undefined
+                    ? undefined
+                    : { id: data.goal.id, revision: data.goal.revision });
+            this.enqueue(state, {
+                event: touchGoalChange(state, {
+                    ...(data.operation === undefined ? {} : { operation: data.operation }),
+                    ...(ref === undefined ? {} : { ref }),
+                    ...(data.goal === undefined ? {} : { goal: data.goal }),
+                }),
+            });
+        }
+    }
+    /** Keep parent settlement notices from bypassing a managed goal's serialized controller. */
+    onInboxInserted(agent, message) {
+        if (this.stopped || !this.config.enabled)
+            return;
+        const state = this.states.get(agent.id);
+        if (state === undefined || state.disposed)
+            return;
+        const source = message.source;
+        if (source.kind !== 'subagent-settled')
+            return;
+        const goal = this.readGoal(agent);
+        if (goal === undefined)
+            return;
+        if (state.record?.attempt?.status === 'admitted' &&
+            (state.turnHasGoalRound || agent.status === 'running')) {
+            return;
+        }
+        try {
+            const inbox = agent.inbox;
+            const id = String(message.id);
+            const inNextStep = inbox.nextStep?.some((entry) => String(entry.id) === id) === true;
+            if (inNextStep)
+                return;
+            const inNextTurn = inbox.nextTurn?.some((entry) => String(entry.id) === id) === true;
+            if (!inNextTurn)
+                return;
+            inbox.remove?.(message.id);
+        }
+        catch {
+            return;
+        }
+        const record = state.record;
+        if (record?.state === 'PAUSED' ||
+            record?.state === 'COMPLETED' ||
+            goal.phase === 'paused' ||
+            goal.phase === 'complete') {
+            return;
+        }
+        const notice = subagentSettlementMessage(message);
+        this.enqueue(state, {
+            event: {
+                kind: 'worker-event',
+                detail: notice.detail,
+                ...(notice.evidence.length === 0 ? {} : { evidence: notice.evidence }),
+            },
+        });
     }
     onGoalChanged(agent, change) {
         const state = this.states.get(agent.id);
@@ -2477,6 +2902,7 @@ export class GoalControllerRuntime {
         const binding = {
             ...(event.goalId === undefined ? {} : { goalId: event.goalId }),
             ...(event.revision === undefined ? {} : { revision: event.revision }),
+            ...(event.attemptId === undefined ? {} : { attemptId: event.attemptId }),
             ...(event.dependency === undefined ? {} : { dependency: event.dependency }),
         };
         if (event.kind === 'dependency-cleared') {
@@ -2623,22 +3049,6 @@ export class GoalControllerRuntime {
         return resumed;
     }
 }
-function createPlaceholder(agent) {
-    return {
-        v: 1,
-        sessionId: agent.id,
-        goalId: '',
-        revision: 0,
-        objective: '',
-        criteria: [],
-        state: 'READY',
-        lastDecision: { at: 0, code: 'placeholder', reason: 'no record' },
-        corrections: [],
-        progress: [],
-        retryCount: 0,
-        repeatedFailureCount: 0,
-    };
-}
 function parseCompletionEvidence(args) {
     const raw = args.evidence;
     if (!Array.isArray(raw))
@@ -2761,7 +3171,43 @@ function hostFromContext(ctx) {
  * shortcut: wraps the public command service's execute method until DSH
  * exposes a native command-status extension; upgrade when that hook exists.
  */
-function installGoalStatusExtension(ctx, runtime) {
+export const EVALUATOR_TOOLS = Object.freeze(['read', 'grep', 'glob']);
+const EVALUATOR_SCOPE_FAILURE_PREFIX = 'goal-controller: evaluator scope restriction failed';
+/** Restrict every evaluator child to read-only tools before its first step. */
+export function installEvaluatorScope(ctx, preset) {
+    ctx.on('agent/created', ({ agent }) => {
+        try {
+            const header = agent.session.header;
+            if (header?.origin !== 'subagent' || header.agentPreset !== preset)
+                return undefined;
+            const tools = agent.ctx.tools;
+            if (typeof tools?.restrict !== 'function') {
+                throw new Error('the evaluator child scope has no tools service');
+            }
+            const dispose = tools.restrict({ allow: [...EVALUATOR_TOOLS] });
+            if (typeof dispose !== 'function') {
+                throw new Error('the evaluator child scope restriction returned no disposer');
+            }
+            return undefined;
+        }
+        catch (error) {
+            throw new Error(`${EVALUATOR_SCOPE_FAILURE_PREFIX}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+    });
+}
+function safeStatusTime(value) {
+    if (typeof value !== 'number' ||
+        !Number.isFinite(value) ||
+        Math.abs(value) > 8_640_000_000_000_000)
+        return undefined;
+    try {
+        return new Date(value).toISOString();
+    }
+    catch {
+        return undefined;
+    }
+}
+export function installGoalStatusExtension(ctx, runtime) {
     const injectable = ctx;
     const install = (scope) => {
         const commands = scope.get('commands');
@@ -2783,11 +3229,12 @@ function installGoalStatusExtension(ctx, runtime) {
             if (status.state === 'absent')
                 return execution;
             const lines = [`Execution: ${status.state}`];
-            if (status.state === 'RETRY_WAIT' && status.nextDueAt !== undefined) {
-                lines.push(`Next automatic attempt: ${new Date(status.nextDueAt).toISOString()}`);
+            const nextDue = safeStatusTime(status.nextDueAt);
+            if (status.state === 'RETRY_WAIT' && nextDue !== undefined) {
+                lines.push(`Next automatic attempt: ${nextDue}`);
             }
-            if (status.state === 'READY' && status.nextDueAt !== undefined) {
-                lines.push(`Attempt due: ${new Date(status.nextDueAt).toISOString()}`);
+            if (status.state === 'READY' && nextDue !== undefined) {
+                lines.push(`Attempt due: ${nextDue}`);
             }
             if (status.requiredOwnerAction !== undefined) {
                 lines.push(`Required owner action: ${status.requiredOwnerAction}`);
@@ -2838,6 +3285,7 @@ export function apply(ctx, config) {
         provideIfAbsent('goalControllerBlockerVerifier', evaluatorServices.blockerVerifier);
         provideIfAbsent('goalControllerBlockerResolver', evaluatorServices.blockerResolver);
     }
+    installEvaluatorScope(ctx, resolved.evaluator.preset);
     const runtime = new GoalControllerRuntime(hostFromContext(ctx), config, {
         storeFactory: () => {
             const facility = ctx.get('storageDomain');
@@ -2895,6 +3343,9 @@ export function apply(ctx, config) {
     });
     ctx.on('agent/error', ({ agent }) => {
         runtime.onAgentError(agent);
+    });
+    ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+        runtime.onInboxInserted(agent, message);
     });
     ctx.on('session/event', (session, event) => {
         runtime.onSessionEvent(session, event);

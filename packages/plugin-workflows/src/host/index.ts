@@ -3374,7 +3374,7 @@ export function apply(
     goalController: (sessionId) => {
       try {
         const controller = optionalService<{
-          status?: (id: string) => { state?: string }
+          status?: (id: string) => { state?: string; attemptId?: string }
           notify?: (id: string, event: Record<string, unknown>) => Promise<void>
         }>('goalController')
         const status = controller?.status?.(sessionId)
@@ -3384,7 +3384,10 @@ export function apply(
         if (status.state === 'COMPLETED' || status.state === 'PAUSED') return { suppress: true }
         return controller?.notify === undefined
           ? undefined
-          : { notify: controller.notify.bind(controller) }
+          : {
+              notify: controller.notify.bind(controller),
+              ...(status.attemptId === undefined ? {} : { attemptId: status.attemptId }),
+            }
       } catch {
         return undefined
       }
@@ -3677,54 +3680,20 @@ export function apply(
           return 'goal completion refused: the session workspace is unavailable; the goal stays active.'
         }
         const sessionId = String(input.agent.session.id)
-        if (typeof awaitObservations === 'function') {
-          await awaitObservations(workspace, sessionId)
-        }
         const definitions = await definitionsFor(workspace)
         const turn = turns.get(sessionId) ?? recoveredTurns.get(sessionId) ?? 0
-        let goalEpoch: string | undefined
-        try {
-          const continuity = optionalService<{
-            epochFor?: (value: unknown) => unknown
-          }>('goalContinuityStatus')
-          const rawEpoch = continuity?.epochFor?.(input.agent)
-          if (
-            isRecord(rawEpoch) &&
-            typeof rawEpoch.goalId === 'string' &&
-            typeof rawEpoch.objectiveDigest === 'string' &&
-            typeof rawEpoch.materialCounter === 'number'
-          ) {
-            goalEpoch = `${rawEpoch.goalId}:${String(rawEpoch.materialCounter)}:${rawEpoch.objectiveDigest}`
-          }
-        } catch {
-          // Absence of a goal epoch leaves the session-linked execution guard active.
-        }
-        return goalCompletionRefusal({
+        return goalCompletionGateRefusal(
           workspace,
-          definitions,
-          involved: async () => {
-            const snapshot = await involvedChangesOf(workspace, sessionId, turns.get(sessionId))
-            return snapshot.complete ? snapshot.changes : undefined
-          },
-          managedCompletion: async () =>
-            executionService.completionRefusal({
-              workspace,
-              sessionId,
-              turn,
-              checkpointId: checkpointIdFor(sessionId, turn),
-              callId: '',
-              outcome: 'done',
-              arguments: {},
-              legacyAutomation:
-                (config as { readonly checkpoint?: { readonly automation?: boolean } }).checkpoint
-                  ?.automation === true,
-              ...(goalEpoch === undefined ? {} : { goalEpoch }),
-            }),
-          exec: {
+          sessionId,
+          turn,
+          {
+            agent: input.agent,
+            callId: '',
             name: 'update_goal',
             arguments: { action: 'complete' },
           },
-        })
+          definitions,
+        )
       },
     }
     ctx.provide('workflowsGoalGuard', goalGuardService)
@@ -18976,7 +18945,12 @@ export function apply(
     workspace: string,
     sessionId: string,
     entryTurn: number | undefined,
-    exec: Readonly<ToolExecution>,
+    exec: {
+      readonly agent?: Agent
+      readonly callId?: unknown
+      readonly name: string
+      readonly arguments?: unknown
+    },
     definitions: readonly Definition[],
   ): Promise<string | undefined> => {
     const completionGoalEpoch = ((): string | undefined => {

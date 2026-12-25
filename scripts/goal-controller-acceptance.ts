@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   existsSync,
   mkdirSync,
@@ -574,6 +575,20 @@ function overrideRecord(env: ScenarioEnv, mutate: (record: JsonObject) => void):
   return true
 }
 
+function seedPriorContinuityState(env: ScenarioEnv, sessionId: string): string {
+  const dir = join(
+    env.workspace,
+    '.dsh',
+    'goal-continuity',
+    'state',
+    createHash('sha256').update(sessionId).digest('hex').slice(0, 16),
+  )
+  mkdirSync(dir, { recursive: true })
+  const file = join(dir, 'known-clear.json')
+  writeFileSync(file, JSON.stringify({ version: 1, at: new Date().toISOString() }), 'utf8')
+  return file
+}
+
 function check(
   checks: ScenarioResult['checks'],
   label: string,
@@ -595,6 +610,12 @@ function base(extra: Record<string, string> = {}): Record<string, string> {
     GC_TIMEOUT_MS: '90000',
     ...extra,
   }
+}
+
+function sleepMs(ms: number): void {
+  if (ms <= 0) return
+  const buffer = new Int32Array(new SharedArrayBuffer(4))
+  Atomics.wait(buffer, 0, 0, ms)
 }
 
 function mfaProbes(name: string) {
@@ -698,14 +719,19 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
     run: () => {
       const env = makeEnv('stress_100_and_50', {
         maxGoalRounds: 5,
-        roundCeilingIncrement: 50,
-        retryDelaysMs: [10, 20, 40, 80, 160],
-        reconcileIntervalMs: 100,
+        roundCeilingIncrement: 1000,
+        retryDelaysMs: [5, 5, 5, 5, 5],
+        reconcileIntervalMs: 2000,
       })
       const outcome = runScenario(
         env,
-        base({ GC_SCENARIO: 'stress', GC_EXIT_ON: 'completed', GC_TIMEOUT_MS: '600000' }),
-        660000,
+        base({
+          GC_SCENARIO: 'stress',
+          GC_STRESS_ROUNDS: '5002',
+          GC_EXIT_ON: 'completed',
+          GC_TIMEOUT_MS: '900000',
+        }),
+        960000,
       )
       const record = readRecord(env)
       const checks: ScenarioResult['checks'] = []
@@ -722,8 +748,8 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
       )
       check(
         checks,
-        '100 intermediate answers executed',
-        regexCount(outcome.log, /MOCK INTERMEDIATE round=\d+/g) === 100,
+        '4951 intermediate answers executed',
+        regexCount(outcome.log, /MOCK INTERMEDIATE round=\d+/g) === 4951,
       )
       const goalRounds = [...outcome.log.matchAll(/MOCK GOAL_MSG round=(\d+) /g)].map((match) =>
         Number(match[1]),
@@ -731,20 +757,36 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
       const uniqueRounds = new Set(goalRounds)
       check(
         checks,
-        'rounds 1..151 each admitted exactly once',
-        goalRounds.length === 151 && uniqueRounds.size === 151 && Math.max(...goalRounds) === 151,
+        'rounds 1..5002 each admitted exactly once through the real DSH loop',
+        goalRounds.length === 5002 &&
+          uniqueRounds.size === 5002 &&
+          goalRounds.every((round) => round >= 1 && round <= 5002) &&
+          Math.max(...goalRounds) === 5002,
+        `rounds=${goalRounds.length} unique=${uniqueRounds.size} max=${String(Math.max(...goalRounds))}`,
       )
+      const ceilingEdits = [
+        ...outcome.log.matchAll(/GOAL_CHANGE edit phase=active rev=\d+ rounds=\d+ max=(\d+)/g),
+      ].map((match) => Number(match[1]))
       check(
         checks,
-        'technical round ceiling raised past former limits',
-        /GOAL_CHANGE edit phase=active rev=2 rounds=5 max=55/.test(outcome.log) &&
-          /max=105/.test(outcome.log) &&
-          /max=155/.test(outcome.log),
+        'technical round ceiling raised repeatedly past the former absolute 5000-round limit',
+        outcome.log.includes('GOAL_CHANGE create phase=active rev=1 rounds=0 max=5') &&
+          ceilingEdits.length === 5 &&
+          JSON.stringify(ceilingEdits) === JSON.stringify([1005, 2005, 3005, 4005, 5005]) &&
+          Math.max(...ceilingEdits) > 5000,
+        `ceilingEdits=${ceilingEdits.join(',')}`,
       )
       check(
         checks,
         'record COMPLETED after recovery',
         record?.state === 'COMPLETED' && record?.retryCount === 0,
+      )
+      check(
+        checks,
+        'no manual continue, resume or extension was sent',
+        !/SEND_SECOND_USER|DRIVER_RESOLVE_DEPENDENCY|PRIOR_OWNER_RESUME|GOAL_EDIT_COMMAND|GOAL_PAUSE_COMMAND/.test(
+          outcome.log,
+        ),
       )
       return finish('stress_100_and_50', checks)
     },
@@ -764,6 +806,7 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
           GC_EXIT_ON: 'completed',
           GC_GUARD_RESET_ROUNDS: '3,4',
           GC_WORKER_FAIL_ROUNDS: '5',
+          GC_WORKER_WAIT_MS: '1200',
           GC_TEST_PROVIDERS: '1',
           GC_VERIFIER: 'outage_then_ok',
         }),
@@ -802,13 +845,22 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
       )
       check(
         checks,
-        'worker failure notification was delivered, preserved the live attempt without a competing wake, and scheduled a retry',
-        outcome.log.includes('INJECT_WORKER_FAILURE round=5') &&
-          outcome.log.includes('WORKER_FAILURE_NOTIFY ok=true') &&
-          outcome.log.includes('WORKER_FAILURE_REACTION state=RUNNING') &&
-          !outcome.log.includes('INJECT_WORKER_FAILURE_FAILED') &&
-          !outcome.log.includes('WORKER_FAILURE_REACTION_INVALID') &&
-          /RETRY_ACTION Recover from provider-error/.test(outcome.log),
+        'worker-event notification changed the live record technical wait, preserved the attempt without a competing wake, and delayed the provider-error retry',
+        outcome.log.includes('INJECT_WORKER_EVENT round=5 waitMs=1200') &&
+          /WORKER_EVENT_NOTIFY ok=true attempt=\S+ wait=(\d+) expectedWait=\1 applied=true decision=technical-wait/.test(
+            outcome.log,
+          ) &&
+          /WORKER_EVENT_REACTION state=RUNNING sameAttempt=true messages=\d+->\d+/.test(
+            outcome.log,
+          ) &&
+          !outcome.log.includes('INJECT_WORKER_EVENT_FAILED') &&
+          !outcome.log.includes('WORKER_EVENT_REACTION_INVALID') &&
+          /DRIVER RECORD state=RETRY_WAIT .*nextDue=(\d+) wait=\1 decision=technical-wait/.test(
+            outcome.log,
+          ) &&
+          /RETRY_ACTION Recover from provider-error/.test(outcome.log) &&
+          outcome.log.indexOf('WORKER_EVENT_NOTIFY') <
+            outcome.log.indexOf('RETRY_ACTION Recover from provider-error'),
       )
       check(
         checks,
@@ -826,6 +878,221 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
         goalRounds.length === 6 && new Set(goalRounds).size === 6 && record?.state === 'COMPLETED',
       )
       return finish('fault_injection_real_loop', checks)
+    },
+  },
+  {
+    name: 'queue_rejected_real_loop',
+    run: () => {
+      const env = makeEnv('queue_rejected_real_loop', {
+        retryDelaysMs: [1200, 2400, 4800, 9600, 19200],
+        reconcileIntervalMs: 120,
+      })
+      const outcome = runScenario(
+        env,
+        base({
+          GC_SCENARIO: 'basic',
+          GC_QUEUE_REJECT_ROUND: '1',
+          GC_EXIT_ON: 'completed',
+          GC_TIMEOUT_MS: '60000',
+        }),
+        45000,
+      )
+      const record = readRecord(env)
+      const checks: ScenarioResult['checks'] = []
+      const injectedAt = outcome.log.indexOf('INJECT_QUEUE_REJECTION round=1')
+      const retryWaitAt = outcome.log.indexOf('DRIVER RECORD state=RETRY_WAIT')
+      const retryActionAt = outcome.log.indexOf('RETRY_ACTION Recover from queue-rejected')
+      const roundAt = outcome.log.indexOf('MOCK GOAL_MSG round=1 ')
+      check(
+        checks,
+        'driver exited completed',
+        outcome.status === 0 && outcome.log.includes('DRIVER_DONE completed'),
+        `status=${String(outcome.status)}`,
+      )
+      check(
+        checks,
+        'agent.followup exception rejected the queued goal round before admission',
+        outcome.log.includes('QUEUE_REJECT_ARMED round=1') &&
+          injectedAt !== -1 &&
+          roundAt !== -1 &&
+          injectedAt < roundAt &&
+          regexCount(outcome.log, /MOCK GOAL_MSG round=1 /g) === 1,
+      )
+      check(
+        checks,
+        'controller recorded queue-rejected in RETRY_WAIT with a future retry due time',
+        retryWaitAt !== -1 &&
+          retryActionAt !== -1 &&
+          /DRIVER RECORD state=RETRY_WAIT .*due=future retry=1 .*decision=technical-retry/.test(
+            outcome.log,
+          ) &&
+          outcome.log.includes(
+            'RETRY_ACTION Recover from queue-rejected (simulated agent.followup queue rejection)',
+          ),
+      )
+      check(
+        checks,
+        'timer advanced to nextDueAt, the next send admitted round 1 once, and verification completed the goal',
+        injectedAt !== -1 &&
+          retryWaitAt !== -1 &&
+          retryActionAt !== -1 &&
+          roundAt !== -1 &&
+          injectedAt < retryWaitAt &&
+          retryWaitAt < retryActionAt &&
+          retryActionAt < roundAt &&
+          outcome.log.includes('GOAL_CHANGE complete phase=complete') &&
+          regexCount(outcome.log, /MOCK GOAL_MSG round=2 /g) === 0 &&
+          record?.state === 'COMPLETED' &&
+          existsSync(join(env.workspace, 'goal-artifact.txt')),
+      )
+      return finish('queue_rejected_real_loop', checks)
+    },
+  },
+  {
+    name: 'worker_event_technical_wait',
+    run: () => {
+      const env = makeEnv('worker_event_technical_wait', {
+        retryDelaysMs: [2000, 4000, 8000, 16000, 32000],
+        reconcileIntervalMs: 120,
+      })
+      const outcome = runScenario(
+        env,
+        base({
+          GC_SCENARIO: 'worker_event',
+          GC_WORKER_EVENT_ROUNDS: '1',
+          GC_WORKER_WAIT_MS: '1500',
+          GC_EXIT_ON: 'completed',
+          GC_TIMEOUT_MS: '60000',
+        }),
+        45000,
+      )
+      const record = readRecord(env)
+      const checks: ScenarioResult['checks'] = []
+      const notify =
+        /WORKER_EVENT_NOTIFY ok=true attempt=\S+ wait=(\d+) expectedWait=(\d+) applied=true decision=technical-wait/.exec(
+          outcome.log,
+        )
+      const held =
+        /DRIVER RECORD state=RETRY_WAIT .*nextDue=(\d+) wait=(\d+) .*decision=technical-wait/.exec(
+          outcome.log,
+        )
+      const notifyAt = outcome.log.indexOf('WORKER_EVENT_NOTIFY')
+      const heldAt = outcome.log.indexOf('DRIVER RECORD state=RETRY_WAIT')
+      const round2At = outcome.log.indexOf('MOCK GOAL_MSG round=2 ')
+      const goalRounds = [...outcome.log.matchAll(/MOCK GOAL_MSG round=(\d+) /g)].map((match) =>
+        Number(match[1]),
+      )
+      check(
+        checks,
+        'driver exited completed',
+        outcome.status === 0 && outcome.log.includes('DRIVER_DONE completed'),
+        `status=${String(outcome.status)}`,
+      )
+      check(
+        checks,
+        'worker-event notification changed the live record technical wait without an error or competing wake',
+        outcome.log.includes('INJECT_WORKER_EVENT round=1 waitMs=1500') &&
+          /WORKER_EVENT_REACTION state=RUNNING sameAttempt=true messages=\d+->\d+/.test(
+            outcome.log,
+          ) &&
+          notify !== null &&
+          notify[1] === notify[2] &&
+          !outcome.log.includes('INJECT_WORKER_EVENT_FAILED') &&
+          !outcome.log.includes('WORKER_EVENT_REACTION_INVALID'),
+      )
+      check(
+        checks,
+        'completed round entered RETRY_WAIT due at the notified technical wait and resumed automatically after it',
+        held !== null &&
+          notify !== null &&
+          held[1] === notify[1] &&
+          held[2] === notify[1] &&
+          notifyAt !== -1 &&
+          heldAt !== -1 &&
+          round2At !== -1 &&
+          notifyAt < heldAt &&
+          heldAt < round2At &&
+          !outcome.log.includes('TRANSIENT_FAILURE') &&
+          !/RETRY_ACTION Recover from provider-error/.test(outcome.log),
+      )
+      check(
+        checks,
+        'rounds 1 and 2 were each admitted once and verified completion followed',
+        goalRounds.length === 2 &&
+          new Set(goalRounds).size === 2 &&
+          goalRounds.includes(1) &&
+          goalRounds.includes(2) &&
+          outcome.log.includes('GOAL_CHANGE complete phase=complete') &&
+          record?.state === 'COMPLETED' &&
+          record?.retryCount === 0,
+      )
+      return finish('worker_event_technical_wait', checks)
+    },
+  },
+  {
+    name: 'repeated_blocker_checks',
+    run: () => {
+      const env = makeEnv('repeated_blocker_checks', {
+        retryDelaysMs: [50, 100, 200, 400, 800],
+        reconcileIntervalMs: 120,
+      })
+      const outcome = runScenario(
+        env,
+        base({
+          GC_SCENARIO: 'blocker_checks',
+          GC_EXIT_ON: 'completed',
+          GC_TIMEOUT_MS: '120000',
+        }),
+        150000,
+      )
+      const record = readRecord(env)
+      const checks: ScenarioResult['checks'] = []
+      const blockerCalls = [
+        ...outcome.log.matchAll(/MOCK EVALUATOR blocker scenario=blocker_checks call=(\d+)/g),
+      ].map((match) => Number(match[1]))
+      const proposals = [
+        ...outcome.log.matchAll(
+          /MOCK BLOCKED_PROPOSAL category=mfa action="[^"]*" goal=(\S+) rev=(\d+)/g,
+        ),
+      ]
+      const goalIds = new Set(proposals.map((match) => match[1]))
+      const rejections = regexCount(
+        outcome.log,
+        /TOOL_RESULT_EVENT isError=true .*Blocker proposal rejected: Continue authorized work or diagnosis/g,
+      )
+      const goalRounds = [...outcome.log.matchAll(/MOCK GOAL_MSG round=(\d+) /g)].map((match) =>
+        Number(match[1]),
+      )
+      check(
+        checks,
+        'driver exited completed',
+        outcome.status === 0 && outcome.log.includes('DRIVER_DONE completed'),
+        `status=${String(outcome.status)}`,
+      )
+      check(
+        checks,
+        'production independent blocker verifier checked four proposals for the same goal',
+        JSON.stringify(blockerCalls) === JSON.stringify([1, 2, 3, 4]) &&
+          proposals.length === 4 &&
+          goalIds.size === 1 &&
+          rejections === 4,
+        `calls=${blockerCalls.join(',')} proposals=${proposals.length} goals=${goalIds.size} rejections=${rejections}`,
+      )
+      check(
+        checks,
+        'refused blockers never entered WAITING_USER or blocked phase; the active goal continued diagnosis and completed verified',
+        !outcome.log.includes('WAITING_USER') &&
+          !outcome.log.includes('"phase":"blocked"') &&
+          !outcome.log.includes('GOAL_CHANGE block') &&
+          !outcome.log.includes('GOAL_CHANGE pause') &&
+          goalRounds.length === 5 &&
+          new Set(goalRounds).size === 5 &&
+          goalRounds.every((round) => round >= 1 && round <= 5) &&
+          /GOAL_CHANGE complete phase=complete rev=2 rounds=5 /.test(outcome.log) &&
+          record?.state === 'COMPLETED' &&
+          existsSync(join(env.workspace, 'goal-artifact.txt')),
+      )
+      return finish('repeated_blocker_checks', checks)
     },
   },
   {
@@ -1073,6 +1340,457 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
     },
   },
   {
+    name: 'owner_pause_during_retry_wait_restart',
+    run: () => {
+      const env = makeEnv('owner_pause_during_retry_wait_restart', {
+        retryDelaysMs: [8000, 16000, 32000, 64000, 128000],
+        reconcileIntervalMs: 100,
+      })
+      const first = runScenario(
+        env,
+        base({
+          GC_SCENARIO: 'retry_once',
+          GC_EXIT_ON: 'retry',
+          GC_TIMEOUT_MS: '30000',
+        }),
+        30000,
+      )
+      const waiting = readRecord(env)
+      const dueAt = Number(waiting?.nextDueAt ?? 0)
+      const checks: ScenarioResult['checks'] = []
+      check(
+        checks,
+        'first host exited with a future durable RETRY_WAIT obligation',
+        first.status === 0 &&
+          waiting?.state === 'RETRY_WAIT' &&
+          typeof waiting?.nextDueAt === 'number' &&
+          dueAt > Date.now() &&
+          regexCount(first.log, /MOCK GOAL_MSG round=1 /g) === 1,
+        `status=${String(first.status)} dueAt=${dueAt}`,
+      )
+      const second = runScenario(
+        env,
+        base({
+          GC_SCENARIO: 'basic',
+          GC_SEND_TASK: '0',
+          GC_PAUSE_ON_RETRY_WAIT: '1',
+          GC_EXIT_ON: 'paused',
+          GC_EXIT_AFTER_MS: String(dueAt + 800),
+          GC_TIMEOUT_MS: '30000',
+        }),
+        30000,
+      )
+      const afterFirst = second.log.slice(first.log.length)
+      const pauseAt = afterFirst.indexOf('INJECT_GOAL_PAUSE state=RETRY_WAIT')
+      const observedAt = afterFirst.indexOf('GOAL_PAUSE_OBSERVED state=PAUSED phase=paused')
+      check(
+        checks,
+        'owner /goal pause during the pending retry wait persisted PAUSED and cleared the scheduled round',
+        second.status === 0 &&
+          pauseAt !== -1 &&
+          observedAt !== -1 &&
+          pauseAt < observedAt &&
+          afterFirst.includes('GOAL_PAUSE_COMMAND kind=success') &&
+          /GOAL_CHANGE pause phase=paused/.test(afterFirst) &&
+          !/MOCK GOAL_MSG/.test(afterFirst) &&
+          !/MOCK STREAM .*goalRound=true/.test(afterFirst) &&
+          /WAITED_AFTER_DONE .*"rounds":1[,}].*recordState=PAUSED/.test(afterFirst) &&
+          /DRIVER_DONE paused /.test(afterFirst),
+        `status=${String(second.status)}`,
+      )
+      check(
+        checks,
+        'record stayed PAUSED while the old retry timer due time elapsed',
+        readRecord(env)?.state === 'PAUSED' && afterFirst.includes('WAITED_AFTER_DONE'),
+      )
+      const third = runScenario(
+        env,
+        base({
+          GC_SCENARIO: 'basic',
+          GC_SEND_TASK: '0',
+          GC_SEND_SECOND_USER: '1',
+          GC_SECOND_USER_DELAY_MS: '150',
+          GC_EXIT_ON: 'paused_quiet',
+          GC_AFTER_SECOND_MS: '700',
+          GC_TIMEOUT_MS: '30000',
+        }),
+        25000,
+      )
+      const afterSecond = third.log.slice(second.log.length)
+      check(
+        checks,
+        'restart after the old due time preserved PAUSED with no round or wake even after an ordinary message',
+        third.status === 0 &&
+          readRecord(env)?.state === 'PAUSED' &&
+          third.log.includes('SEND_SECOND_USER') &&
+          !/MOCK GOAL_MSG/.test(afterSecond) &&
+          !/MOCK STREAM .*goalRound=true/.test(afterSecond) &&
+          regexCount(third.log, /MOCK GOAL_MSG round=1 /g) === 1,
+      )
+      return finish('owner_pause_during_retry_wait_restart', checks)
+    },
+  },
+  {
+    name: 'owner_stop_during_recovery_round_restart',
+    run: () => {
+      const env = makeEnv('owner_stop_during_recovery_round_restart', {
+        retryDelaysMs: [1200, 2400, 4800, 9600, 19200],
+        reconcileIntervalMs: 100,
+      })
+      const first = runScenario(
+        env,
+        base({
+          GC_SCENARIO: 'retry_then_slow',
+          GC_OWNER_STOP_ROUNDS: '2',
+          GC_EXIT_ON: 'paused',
+          GC_TIMEOUT_MS: '30000',
+        }),
+        30000,
+      )
+      const record = readRecord(env)
+      const checks: ScenarioResult['checks'] = []
+      const failureAt = first.log.indexOf('MOCK TRANSIENT_FAILURE round=1')
+      const recoveryAt = first.log.indexOf('MOCK GOAL_MSG round=2 ')
+      check(
+        checks,
+        'UI Stop during the automatic recovery round after a provider failure persisted PAUSED',
+        first.status === 0 &&
+          failureAt !== -1 &&
+          recoveryAt !== -1 &&
+          failureAt < recoveryAt &&
+          first.log.includes('INJECT_OWNER_STOP round=2') &&
+          first.log.includes('TURN_END aborted:user') &&
+          /GOAL_CHANGE pause phase=paused/.test(first.log) &&
+          first.log.includes('DRIVER_DONE paused') &&
+          record?.state === 'PAUSED' &&
+          regexCount(first.log, /MOCK GOAL_MSG round=1 /g) === 1 &&
+          regexCount(first.log, /MOCK GOAL_MSG round=2 /g) === 1 &&
+          !/MOCK GOAL_MSG round=3 /.test(first.log),
+        `status=${String(first.status)}`,
+      )
+      sleepMs(700)
+      const second = runScenario(
+        env,
+        base({
+          GC_SCENARIO: 'basic',
+          GC_SEND_TASK: '0',
+          GC_SEND_SECOND_USER: '1',
+          GC_SECOND_USER_DELAY_MS: '150',
+          GC_EXIT_ON: 'paused_quiet',
+          GC_AFTER_SECOND_MS: '700',
+          GC_TIMEOUT_MS: '30000',
+        }),
+        25000,
+      )
+      const afterFirst = second.log.slice(first.log.length)
+      check(
+        checks,
+        'restart after the old retry timer due time kept PAUSED with no wake or stale recovery round',
+        second.status === 0 &&
+          readRecord(env)?.state === 'PAUSED' &&
+          second.log.includes('SEND_SECOND_USER') &&
+          !/MOCK GOAL_MSG/.test(afterFirst) &&
+          !/MOCK STREAM .*goalRound=true/.test(afterFirst) &&
+          regexCount(second.log, /MOCK GOAL_MSG round=1 /g) === 1 &&
+          regexCount(second.log, /MOCK GOAL_MSG round=2 /g) === 1 &&
+          !/MOCK GOAL_MSG round=3 /.test(second.log),
+      )
+      return finish('owner_stop_during_recovery_round_restart', checks)
+    },
+  },
+  {
+    name: 'objective_edit_during_retry_wait_restart',
+    run: () => {
+      const env = makeEnv('objective_edit_during_retry_wait_restart', {
+        retryDelaysMs: [5000, 10000, 20000, 40000, 80000],
+        reconcileIntervalMs: 100,
+      })
+      const first = runScenario(
+        env,
+        base({
+          GC_SCENARIO: 'retry_once',
+          GC_EXIT_ON: 'retry',
+          GC_TIMEOUT_MS: '30000',
+        }),
+        30000,
+      )
+      const waiting = readRecord(env)
+      const dueAt = Number(waiting?.nextDueAt ?? 0)
+      const checks: ScenarioResult['checks'] = []
+      check(
+        checks,
+        'first host exited with a future durable RETRY_WAIT obligation',
+        first.status === 0 &&
+          waiting?.state === 'RETRY_WAIT' &&
+          typeof waiting?.nextDueAt === 'number' &&
+          dueAt > Date.now(),
+        `status=${String(first.status)} dueAt=${dueAt}`,
+      )
+      const second = runScenario(
+        env,
+        base({
+          GC_SCENARIO: 'basic',
+          GC_SEND_TASK: '0',
+          GC_EDIT_ON_RETRY_WAIT: 'Edited acceptance objective with goal-artifact.txt',
+          GC_EXIT_ON: 'completed',
+          GC_EXIT_AFTER_MS: String(dueAt + 800),
+          GC_TIMEOUT_MS: '45000',
+        }),
+        45000,
+      )
+      const afterFirst = second.log.slice(first.log.length)
+      const record = readRecord(env)
+      const artifact = existsSync(join(env.workspace, 'goal-artifact.txt'))
+        ? readFileSync(join(env.workspace, 'goal-artifact.txt'), 'utf8')
+        : ''
+      const editedWakeAt = afterFirst.indexOf(
+        'MOCK WAKE round=2 rev=2 objective=Edited acceptance objective with goal-artifact.txt',
+      )
+      const waitedAt = afterFirst.indexOf('WAITED_AFTER_DONE')
+      check(
+        checks,
+        'owner /goal edit during the pending retry wait advanced to revision 2 and admitted the next round with the edited objective',
+        second.status === 0 &&
+          afterFirst.includes('INJECT_GOAL_EDIT state=RETRY_WAIT rev=1') &&
+          afterFirst.includes('GOAL_EDIT_COMMAND kind=success') &&
+          /GOAL_EDIT_OBSERVED state=\S+ phase=active rev=2 objective="Edited acceptance objective with goal-artifact\.txt"/.test(
+            afterFirst,
+          ) &&
+          editedWakeAt !== -1 &&
+          !/MOCK WAKE round=2 rev=1 /.test(afterFirst) &&
+          !/MOCK GOAL_MSG round=2 rev=1 /.test(afterFirst),
+        `status=${String(second.status)}`,
+      )
+      check(
+        checks,
+        'old retry timer due elapsed without a stale round and the edited revision completed with current evidence',
+        waitedAt !== -1 &&
+          editedWakeAt < waitedAt &&
+          regexCount(afterFirst, /MOCK GOAL_MSG /g) === 1 &&
+          /GOAL_CHANGE complete phase=complete rev=3 rounds=2 /.test(afterFirst) &&
+          /WAITED_AFTER_DONE .*"rounds":2[,}].*recordState=COMPLETED/.test(afterFirst) &&
+          record?.state === 'COMPLETED' &&
+          record?.objective === 'Edited acceptance objective with goal-artifact.txt' &&
+          Array.isArray(record?.criteria) &&
+          (record?.criteria as string[] | undefined)?.[0] ===
+            'Edited acceptance objective with goal-artifact.txt' &&
+          artifact.includes('Edited acceptance objective with goal-artifact.txt'),
+      )
+      const third = runScenario(
+        env,
+        base({
+          GC_SCENARIO: 'basic',
+          GC_SEND_TASK: '0',
+          GC_EXIT_ON: 'completed',
+          GC_TIMEOUT_MS: '20000',
+        }),
+        25000,
+      )
+      const afterSecond = third.log.slice(second.log.length)
+      check(
+        checks,
+        'restart after the old due time kept the edited revision completed with no stale or duplicate round',
+        third.status === 0 &&
+          readRecord(env)?.state === 'COMPLETED' &&
+          !/MOCK GOAL_MSG/.test(afterSecond) &&
+          !/MOCK STREAM .*goalRound=true/.test(afterSecond) &&
+          regexCount(third.log, /MOCK GOAL_MSG round=2 /g) === 1 &&
+          regexCount(third.log, /GOAL_CHANGE complete /g) === 1,
+      )
+      return finish('objective_edit_during_retry_wait_restart', checks)
+    },
+  },
+  {
+    name: 'owner_pause_during_pending_verification_restart',
+    run: () => {
+      const env = makeEnv('owner_pause_during_pending_verification_restart', {
+        retryDelaysMs: [1000, 2000, 4000, 8000, 16000],
+        reconcileIntervalMs: 120,
+      })
+      const outcome = runScenario(
+        env,
+        base({
+          GC_SCENARIO: 'pending_verification_race',
+          GC_PAUSE_ON_PENDING_VERIFICATION: '1',
+          GC_EVALUATOR_DELAY_MS: '1500',
+          GC_HOLD_AFTER_DONE_MS: '3500',
+          GC_EXIT_ON: 'paused',
+          GC_TIMEOUT_MS: '45000',
+        }),
+        60000,
+      )
+      const record = readRecord(env)
+      const checks: ScenarioResult['checks'] = []
+      const pauseAt = outcome.log.indexOf('INJECT_GOAL_PAUSE state=VERIFICATION_PENDING rev=1')
+      const positiveAt = outcome.log.indexOf('EVALUATOR_RETURN call=1 verified=true')
+      check(
+        checks,
+        'owner /goal pause during pending production verification persisted PAUSED',
+        outcome.status === 0 &&
+          outcome.log.includes('DRIVER_DONE paused') &&
+          pauseAt !== -1 &&
+          outcome.log.includes('GOAL_PAUSE_COMMAND kind=success') &&
+          /GOAL_PAUSE_OBSERVED state=PAUSED phase=paused/.test(outcome.log) &&
+          record?.state === 'PAUSED' &&
+          outcome.log.includes(
+            'MOCK EVALUATOR completion scenario=pending_verification_race call=1',
+          ),
+        `status=${String(outcome.status)}`,
+      )
+      const goalRounds = [...outcome.log.matchAll(/MOCK GOAL_MSG round=(\d+) /g)].map((match) =>
+        Number(match[1]),
+      )
+      check(
+        checks,
+        'delayed positive verification arrived after Stop without completing the stopped goal or starting a round',
+        positiveAt !== -1 &&
+          pauseAt !== -1 &&
+          pauseAt < positiveAt &&
+          !outcome.log.includes('GOAL_CHANGE complete') &&
+          !outcome.log.includes('GOAL_CHANGE resume') &&
+          !outcome.log.includes('"phase":"complete"') &&
+          /WAITED_AFTER_DONE .*recordState=PAUSED/.test(outcome.log) &&
+          goalRounds.length === 2 &&
+          new Set(goalRounds).size === 2 &&
+          goalRounds.includes(1) &&
+          goalRounds.includes(2) &&
+          !goalRounds.includes(3),
+      )
+      const third = runScenario(
+        env,
+        base({
+          GC_SCENARIO: 'basic',
+          GC_SEND_TASK: '0',
+          GC_SEND_SECOND_USER: '1',
+          GC_SECOND_USER_DELAY_MS: '150',
+          GC_EXIT_ON: 'paused_quiet',
+          GC_AFTER_SECOND_MS: '700',
+          GC_TIMEOUT_MS: '30000',
+        }),
+        25000,
+      )
+      const afterFirst = third.log.slice(outcome.log.length)
+      check(
+        checks,
+        'restart after the late positive result kept PAUSED with no wake, completion, or further round',
+        third.status === 0 &&
+          readRecord(env)?.state === 'PAUSED' &&
+          third.log.includes('SEND_SECOND_USER') &&
+          !/MOCK GOAL_MSG/.test(afterFirst) &&
+          !/MOCK STREAM .*goalRound=true/.test(afterFirst) &&
+          !/GOAL_CHANGE (complete|resume)/.test(afterFirst) &&
+          regexCount(third.log, /MOCK GOAL_MSG round=1 /g) === 1 &&
+          regexCount(third.log, /MOCK GOAL_MSG round=2 /g) === 1 &&
+          !/MOCK GOAL_MSG round=3 /.test(third.log),
+      )
+      return finish('owner_pause_during_pending_verification_restart', checks)
+    },
+  },
+  {
+    name: 'objective_edit_during_pending_verification_restart',
+    run: () => {
+      const env = makeEnv('objective_edit_during_pending_verification_restart', {
+        retryDelaysMs: [1000, 2000, 4000, 8000, 16000],
+        reconcileIntervalMs: 120,
+      })
+      const outcome = runScenario(
+        env,
+        base({
+          GC_SCENARIO: 'pending_verification_race',
+          GC_EDIT_ON_PENDING_VERIFICATION: 'Edited acceptance objective with goal-artifact.txt',
+          GC_EVALUATOR_DELAY_MS: '1500',
+          GC_RACE_ROUND_DELAY_MS: '4000',
+          GC_EXIT_ON: 'completed',
+          GC_TIMEOUT_MS: '60000',
+        }),
+        75000,
+      )
+      const record = readRecord(env)
+      const checks: ScenarioResult['checks'] = []
+      const editAt = outcome.log.indexOf('INJECT_GOAL_EDIT state=VERIFICATION_PENDING rev=1')
+      const oldReturnAt = outcome.log.indexOf('EVALUATOR_RETURN call=1 verified=true')
+      const proposingAt = outcome.log.indexOf('PENDING_VERIFICATION_RACE_PROPOSING round=3')
+      const secondCallAt = outcome.log.indexOf(
+        'MOCK EVALUATOR completion scenario=pending_verification_race call=2',
+      )
+      const secondReturnAt = outcome.log.indexOf('EVALUATOR_RETURN call=2 verified=true')
+      const completeAt = outcome.log.indexOf('GOAL_CHANGE complete phase=complete')
+      const goalRounds = [...outcome.log.matchAll(/MOCK GOAL_MSG round=(\d+) /g)].map((match) =>
+        Number(match[1]),
+      )
+      check(
+        checks,
+        'owner /goal edit during pending production verification advanced to revision 2 while the old check was in flight',
+        outcome.status === 0 &&
+          outcome.log.includes('DRIVER_DONE completed') &&
+          editAt !== -1 &&
+          outcome.log.includes('GOAL_EDIT_COMMAND kind=success') &&
+          /GOAL_EDIT_OBSERVED state=\S+ phase=active rev=2 objective="Edited acceptance objective with goal-artifact\.txt"/.test(
+            outcome.log,
+          ) &&
+          outcome.log.includes(
+            'MOCK EVALUATOR completion scenario=pending_verification_race call=1',
+          ) &&
+          oldReturnAt !== -1 &&
+          editAt < oldReturnAt,
+        `status=${String(outcome.status)}`,
+      )
+      check(
+        checks,
+        'old positive verification arriving during the new revision round did not complete it; new-round evidence completed revision 2',
+        oldReturnAt !== -1 &&
+          proposingAt !== -1 &&
+          secondCallAt !== -1 &&
+          secondReturnAt !== -1 &&
+          completeAt !== -1 &&
+          oldReturnAt < proposingAt &&
+          proposingAt < secondCallAt &&
+          secondCallAt < secondReturnAt &&
+          secondReturnAt < completeAt &&
+          outcome.log.includes('MOCK PROPOSE_ASSESSMENT round=3 rev=2') &&
+          outcome.log.includes(
+            'MOCK WAKE round=3 rev=2 objective=Edited acceptance objective with goal-artifact.txt',
+          ) &&
+          !/MOCK GOAL_MSG round=3 rev=1 /.test(outcome.log) &&
+          /GOAL_CHANGE complete phase=complete rev=3 rounds=3 /.test(outcome.log) &&
+          regexCount(outcome.log, /GOAL_CHANGE complete /g) === 1 &&
+          record?.state === 'COMPLETED' &&
+          record?.revision === 3 &&
+          record?.objective === 'Edited acceptance objective with goal-artifact.txt' &&
+          Array.isArray(record?.criteria) &&
+          (record?.criteria as string[] | undefined)?.[0] ===
+            'Edited acceptance objective with goal-artifact.txt' &&
+          goalRounds.length === 3 &&
+          new Set(goalRounds).size === 3 &&
+          goalRounds.every((round) => round >= 1 && round <= 3),
+      )
+      const third = runScenario(
+        env,
+        base({
+          GC_SCENARIO: 'basic',
+          GC_SEND_TASK: '0',
+          GC_EXIT_ON: 'completed',
+          GC_TIMEOUT_MS: '20000',
+        }),
+        25000,
+      )
+      const afterFirst = third.log.slice(outcome.log.length)
+      check(
+        checks,
+        'restart kept revision 2 completed with no stale completion or extra round',
+        third.status === 0 &&
+          readRecord(env)?.state === 'COMPLETED' &&
+          readRecord(env)?.objective === 'Edited acceptance objective with goal-artifact.txt' &&
+          !/MOCK GOAL_MSG/.test(afterFirst) &&
+          !/MOCK STREAM .*goalRound=true/.test(afterFirst) &&
+          !/GOAL_CHANGE complete/.test(afterFirst) &&
+          regexCount(third.log, /MOCK GOAL_MSG round=3 /g) === 1 &&
+          regexCount(third.log, /GOAL_CHANGE complete /g) === 1,
+      )
+      return finish('objective_edit_during_pending_verification_restart', checks)
+    },
+  },
+  {
     name: 'durable_owner_stop_restart',
     run: () => {
       const env = makeEnv('durable_owner_stop_restart')
@@ -1228,6 +1946,8 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
         base({
           GC_SCENARIO: 'basic',
           GC_SEND_TASK: '0',
+          GC_TEST_PROVIDERS: '1',
+          GC_VERIFIER: 'accept',
           GC_EXIT_ON: 'completed',
           GC_TIMEOUT_MS: '60000',
         }),
@@ -1387,6 +2107,7 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
           GC_SCENARIO: 'blocked_mfa',
           GC_LOCAL_OWNER_MFA: '1',
           GC_NO_DEPENDENCY_NOTIFY: '1',
+          GC_INITIAL_TASK_DELAY_MS: '1000',
           GC_EXIT_ON: 'completed',
           GC_TIMEOUT_MS: '90000',
         }),
@@ -1428,6 +2149,7 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
         base({
           GC_SCENARIO: 'owner_held_data',
           GC_OWNER_DATA_TEST: '1',
+          GC_INITIAL_TASK_DELAY_MS: '1000',
           GC_EXIT_ON: 'completed',
           GC_TIMEOUT_MS: '90000',
         }),
@@ -1463,6 +2185,55 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
           !outcome.log.includes('DRIVER_RESOLVE_DEPENDENCY'),
       )
       return finish('installed_setup_owner_held_data', checks)
+    },
+  },
+  {
+    name: 'installed_setup_blocker_refused',
+    run: () => {
+      const env = makeInstalledEnv('installed_setup_blocker_refused')
+      const outcome = runScenario(
+        env,
+        base({
+          GC_SCENARIO: 'blocker_refused',
+          GC_INITIAL_TASK_DELAY_MS: '1000',
+          GC_EXIT_ON: 'completed',
+          GC_TIMEOUT_MS: '90000',
+        }),
+        90000,
+      )
+      const record = readRecord(env)
+      const checks: ScenarioResult['checks'] = []
+      check(
+        checks,
+        'installed setup host exited completed through the production blocker verifier refusal',
+        outcome.status === 0 &&
+          outcome.log.includes('DRIVER_DONE completed') &&
+          outcome.log.includes('MOCK EVALUATOR blocker scenario=blocker_refused call=1') &&
+          record?.state === 'COMPLETED',
+        `status=${String(outcome.status)}`,
+      )
+      check(
+        checks,
+        'production independent blocker refusal rejected the proposal without WAITING_USER or blocking the active goal',
+        outcome.log.includes('MOCK BLOCKED_PROPOSAL category=mfa') &&
+          /TOOL_RESULT_EVENT isError=true .*Blocker proposal rejected: Continue authorized work or diagnosis instead of waiting for the owner\./.test(
+            outcome.log,
+          ) &&
+          !outcome.log.includes('WAITING_USER') &&
+          !outcome.log.includes('"phase":"blocked"') &&
+          !outcome.log.includes('GOAL_CHANGE block') &&
+          !outcome.log.includes('GOAL_CHANGE pause'),
+      )
+      check(
+        checks,
+        'controller continued diagnosis to the next round and verified completion',
+        regexCount(outcome.log, /MOCK GOAL_MSG round=1 /g) === 1 &&
+          regexCount(outcome.log, /MOCK GOAL_MSG round=2 /g) === 1 &&
+          !/MOCK GOAL_MSG round=3 /.test(outcome.log) &&
+          outcome.log.includes('GOAL_CHANGE complete phase=complete') &&
+          existsSync(join(env.workspace, 'goal-artifact.txt')),
+      )
+      return finish('installed_setup_blocker_refused', checks)
     },
   },
   {
@@ -1535,6 +2306,7 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
       const state = JSON.parse(readFileSync(env.stateFile, 'utf8')) as { sessionId?: string }
       if (typeof state.sessionId !== 'string') throw new Error('downgrade session id missing')
       const beforeEvents = readSessionJournal(env.home, state.sessionId)
+      const knownClear = seedPriorContinuityState(env, state.sessionId)
       const goalHistoryBefore = regexCount(first.log, /MOCK GOAL_MSG round=1 /g)
       const checks: ScenarioResult['checks'] = []
       check(
@@ -1570,9 +2342,8 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
         base({
           GC_SCENARIO: 'basic',
           GC_SEND_TASK: '0',
-          GC_EXIT_ON: 'rounds',
+          GC_EXIT_ON: 'prior_rounds',
           GC_EXIT_ROUNDS: '2',
-          GC_ARM_ON_RESUME: '1',
           GC_TIMEOUT_MS: '60000',
         }),
         30000,
@@ -1587,10 +2358,28 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
         )
       check(
         checks,
-        'restored prior supervisor observed owner resume and ran the next round',
+        'prior supervisor known-clear precondition is present for the restored session',
+        existsSync(knownClear) && readFileSync(knownClear, 'utf8').includes('"version":1'),
+      )
+      const resumedAt = checksAfter.indexOf('GOAL_CHANGE resume phase=active')
+      const noticeAt = checksAfter.indexOf('GOAL_CONTINUITY_NOTICE text=')
+      const priorRoundAt = checksAfter.indexOf('MOCK LEGACY_GOAL_ROUND round=2 ')
+      const goalRoundAt = checksAfter.indexOf('MOCK GOAL_MSG round=2 ')
+      check(
+        checks,
+        'restored prior supervisor automatically resumed the active goal and its intervention led to a completed next round',
         second.status === 0 &&
-          /PRIOR_OWNER_RESUME/.test(checksAfter) &&
-          /MOCK GOAL_MSG round=2 /.test(checksAfter),
+          resumedAt !== -1 &&
+          noticeAt !== -1 &&
+          /GOAL_CONTINUITY_NOTICE text="Goal continuity resumed the goal after a session restart\./.test(
+            checksAfter,
+          ) &&
+          priorRoundAt !== -1 &&
+          goalRoundAt !== -1 &&
+          resumedAt < noticeAt &&
+          noticeAt < goalRoundAt &&
+          /DRIVER_DONE prior_rounds/.test(checksAfter) &&
+          !/PRIOR_OWNER_RESUME/.test(second.log),
         `status=${String(second.status)}`,
       )
       check(
@@ -1618,7 +2407,7 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
       )
       check(
         checks,
-        'prior supervisor ran without rejecting the restored session',
+        'prior supervisor ran without rejecting the restored session and the driver never called resume',
         second.status === 0 && !/DRIVER_ERROR/.test(checksAfter),
       )
       return finish('downgrade_rehearsal', checks)

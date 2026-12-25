@@ -469,6 +469,7 @@ export function apply(ctx, config) {
                 void controller.notify(agent.id, {
                     kind: 'guard-reset',
                     detail: `loop-guard reset: repeated ${pending.detection.kind} line`,
+                    ...(status.attemptId === undefined ? {} : { attemptId: status.attemptId }),
                 });
                 return;
             }

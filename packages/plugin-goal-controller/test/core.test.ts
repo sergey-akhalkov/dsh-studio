@@ -1115,6 +1115,21 @@ describe('owner-only blockers', () => {
     })
     expect(unbound.record?.state).toBe('WAITING_USER')
     expect(unbound.changed).toBe(false)
+    const unconfirmedBound = decide({
+      goal: blockedGoal,
+      previous: rebound,
+      event: {
+        kind: 'dependency-cleared',
+        goalId: blockedGoal.id,
+        revision: blockedGoal.revision,
+        dependency: { category: 'payment', action: validProposal.action },
+        blockerResolved: true,
+        evidence: ['payment cleared'],
+      },
+      options: options(T0 + 175),
+    })
+    expect(unconfirmedBound.record?.state).toBe('WAITING_USER')
+    expect(unconfirmedBound.changed).toBe(false)
     const cleared = decide({
       goal: blockedGoal,
       previous: rebound,
@@ -1126,7 +1141,7 @@ describe('owner-only blockers', () => {
         blockerResolved: true,
         evidence: ['payment cleared'],
       },
-      options: options(T0 + 200),
+      options: options(T0 + 200, { blockerResolved: true }),
     })
     expect(cleared.record?.state).toBe('READY')
     expect(cleared.record?.blocker).toBeUndefined()
@@ -1192,7 +1207,7 @@ describe('owner-only blockers', () => {
         blockerResolved: true,
         evidence: ['owner cleared goal A payment'],
       },
-      options: options(T0 + 2),
+      options: options(T0 + 2, { blockerResolved: true }),
     })
     expect(clearedA.record?.state).toBe('READY')
     expect(clearedA.goalAction).toEqual({ kind: 'resume' })
@@ -1217,34 +1232,43 @@ describe('owner-only blockers', () => {
     expect(waitingB.state).toBe('WAITING_USER')
     expect(waitingB.blocker?.action).toBe(secondProposal.action)
 
-    for (const event of [
+    for (const { event, independent } of [
       {
-        kind: 'dependency-cleared' as const,
-        goalId: goalA.id,
-        revision: goalA.revision,
-        dependency: { category: 'payment' as const, action: validProposal.action },
-        blockerResolved: true,
-        evidence: ['late proof for goal A'],
+        independent: true,
+        event: {
+          kind: 'dependency-cleared' as const,
+          goalId: goalA.id,
+          revision: goalA.revision,
+          dependency: { category: 'payment' as const, action: validProposal.action },
+          blockerResolved: true,
+          evidence: ['late proof for goal A'],
+        },
       },
       {
-        kind: 'dependency-cleared' as const,
-        blockerResolved: true,
-        evidence: ['unbound late proof for goal A'],
+        independent: false,
+        event: {
+          kind: 'dependency-cleared' as const,
+          blockerResolved: true,
+          evidence: ['unbound late proof for goal A'],
+        },
       },
       {
-        kind: 'dependency-cleared' as const,
-        goalId: goalB.id,
-        revision: goalB.revision,
-        dependency: { category: 'payment' as const, action: validProposal.action },
-        blockerResolved: true,
-        evidence: ['wrong dependency for goal B'],
+        independent: true,
+        event: {
+          kind: 'dependency-cleared' as const,
+          goalId: goalB.id,
+          revision: goalB.revision,
+          dependency: { category: 'payment' as const, action: validProposal.action },
+          blockerResolved: true,
+          evidence: ['wrong dependency for goal B'],
+        },
       },
     ]) {
       const stale = decide({
         goal: goalB,
         previous: waitingB,
         event,
-        options: options(T0 + 5),
+        options: options(T0 + 5, independent ? { blockerResolved: true } : {}),
       })
       expect(stale.record?.state).toBe('WAITING_USER')
       expect(stale.record?.blocker?.action).toBe(secondProposal.action)
@@ -1571,5 +1595,346 @@ describe('former internal budgets', () => {
     expect(result.startAttempt).toBe(true)
     expect(result.record?.state).toBe('RUNNING')
     expect(result.record?.attempt?.round).toBe(1)
+  })
+})
+
+describe('goal-controller review repair regressions', () => {
+  const blockerProposal = {
+    category: 'mfa',
+    action: 'Complete the owner MFA challenge for the portal',
+    ownerOnlyReason: 'Only the account owner can approve the MFA prompt',
+    alternativesChecked: ['no authorized bypass exists'],
+    dependentWork: ['submit the protected report'],
+    evidence: ['the portal responded with mfa_required'],
+    independentWorkRemaining: false,
+    revision: 1,
+  }
+
+  it('splits composite objectives into independently verifiable criteria', () => {
+    const composite = createRecord(
+      'session-1',
+      goal({
+        objective:
+          'Create README.md and acceptance-report.txt and explain all design and implementation decisions in the report',
+      }),
+      T0,
+    )
+    expect(composite.criteria).toEqual([
+      'Create README.md',
+      'Create acceptance-report.txt',
+      'explain all design and implementation decisions in the report',
+    ])
+    expect(
+      defaultVerify(goal({ objective: composite.objective }), composite.criteria, {
+        source: 'model',
+        revision: 1,
+        proposedAt: T0,
+        evidence: [
+          {
+            criterion: 'Create README.md',
+            evidence: 'README.md exists',
+            kind: 'file',
+            ref: 'README.md',
+            current: true,
+            revision: 1,
+          },
+        ],
+      }),
+    ).toEqual({
+      verified: false,
+      missing: [
+        'Create acceptance-report.txt',
+        'explain all design and implementation decisions in the report',
+      ],
+    })
+  })
+
+  it('rejects corrupt or missing retry due timestamps in persisted records', () => {
+    const retry: ExecutionRecord = {
+      ...createRecord('session-1', goal(), T0),
+      state: 'RETRY_WAIT',
+      nextDueAt: T0 + 1000,
+    }
+    expect(validatePersistedRecord(retry)).toBe(true)
+    expect(validatePersistedRecord({ ...retry, nextDueAt: 10_000_000_000_000_000 })).toBe(false)
+    expect(validatePersistedRecord({ ...retry, nextDueAt: Number.POSITIVE_INFINITY })).toBe(false)
+    expect(validatePersistedRecord({ ...retry, nextDueAt: undefined })).toBe(false)
+  })
+
+  it('treats a contradictory verification result as malformed and retries verification', () => {
+    const pending = decide({
+      goal: goal(),
+      previous: createRecord('session-1', goal(), T0),
+      event: { kind: 'completion-proposal', source: 'model', evidence: [] },
+      options: options(T0 + 1),
+    }).record as ExecutionRecord
+    const retried = decide({
+      goal: goal(),
+      previous: pending,
+      event: {
+        kind: 'verification-result',
+        goalId: 'goal-1',
+        proposalId: pending.verification?.proposalId,
+        proposalRevision: 1,
+        result: { verified: true, missing: ['report not written'] },
+      },
+      options: options(T0 + 2),
+    })
+    expect(retried.record?.state).toBe('RETRY_WAIT')
+    expect(retried.startAttempt).toBe(false)
+    expect(retried.record?.verification?.result?.malformed).toBe(true)
+    expect(retried.goalAction).toBeUndefined()
+  })
+
+  it('invalidates incompatible pending verification when a blocker is accepted', () => {
+    const pendingVerification: ExecutionRecord = {
+      ...createRecord('session-1', goal(), T0),
+      verification: {
+        proposalRevision: 1,
+        source: 'model',
+        evidence: [],
+        requestedAt: T0,
+        attempt: 1,
+      },
+    }
+    const blocked = decide({
+      goal: goal(),
+      previous: pendingVerification,
+      event: { kind: 'blocker-proposal', raw: blockerProposal },
+      options: options(T0 + 1, { blockerCheck: { ok: true } }),
+    })
+    expect(blocked.record?.state).toBe('WAITING_USER')
+    expect(blocked.record?.verification).toBeUndefined()
+  })
+
+  it('applies independently confirmed resolution before verification suppression', () => {
+    const waiting: ExecutionRecord = {
+      ...createRecord('session-1', goal(), T0),
+      state: 'WAITING_USER',
+      blocker: {
+        ...blockerProposal,
+        alternativesChecked: blockerProposal.alternativesChecked,
+        dependentWork: blockerProposal.dependentWork,
+        evidence: blockerProposal.evidence,
+        ownerOnlyReason: blockerProposal.ownerOnlyReason,
+        category: 'mfa',
+        action: blockerProposal.action,
+        validatedAt: T0,
+        revision: 1,
+      },
+      verification: {
+        proposalRevision: 1,
+        source: 'model',
+        evidence: [],
+        requestedAt: T0,
+        attempt: 1,
+      },
+    }
+    const blockedGoal = goal({
+      phase: 'blocked',
+      blockedReason: { code: 'owner-action-required', message: 'owner action required' },
+    })
+    const resolved = decide({
+      goal: blockedGoal,
+      previous: waiting,
+      event: { kind: 'timer' },
+      options: options(T0 + 1, { blockerResolved: true }),
+    })
+    expect(resolved.record?.state).toBe('READY')
+    expect(resolved.record?.blocker).toBeUndefined()
+    expect(resolved.goalAction).toEqual({ kind: 'resume' })
+    expect(resolved.startAttempt).toBe(false)
+  })
+
+  it('holds admission without rolling back the phase while owner resume is in progress', () => {
+    const paused: ExecutionRecord = {
+      ...createRecord('session-1', goal({ revision: 2 }), T0),
+      state: 'PAUSED',
+      pausedAt: T0,
+      nextAction: undefined,
+    }
+    const pending = decide({
+      goal: goal({ revision: 3 }),
+      previous: paused,
+      event: { kind: 'owner-resume' },
+      options: options(T0 + 1, { ownerResumePending: true }),
+    })
+    expect(pending.record?.state).toBe('PAUSED')
+    expect(pending.startAttempt).toBe(false)
+    expect(pending.goalAction).toBeUndefined()
+    const confirmed = decide({
+      goal: goal({ revision: 3 }),
+      previous: pending.record,
+      event: { kind: 'reconcile' },
+      options: options(T0 + 2, { ownerResumeConfirmed: true }),
+    })
+    expect(confirmed.record?.state).toBe('RUNNING')
+    expect(confirmed.startAttempt).toBe(true)
+  })
+
+  it('rejects a stale attempt notification even when no attempt is live', () => {
+    const ready = createRecord('session-1', goal(), T0)
+    const stale = decide({
+      goal: goal(),
+      previous: ready,
+      event: {
+        kind: 'worker-event',
+        attemptId: 'completed-attempt',
+        detail: 'late worker result',
+      },
+      options: options(T0 + 1),
+    })
+    expect(stale.changed).toBe(false)
+    expect(stale.record).toBe(ready)
+    expect(stale.startAttempt).toBe(false)
+  })
+
+  it('preserves a corrective retry action when a worker event repeats during retry wait', () => {
+    const previous: ExecutionRecord = {
+      ...createRecord('session-1', goal(), T0),
+      state: 'RETRY_WAIT',
+      nextDueAt: T0 + 60_000,
+      nextAction: 'Restore working context and resume from verified progress.',
+    }
+    const repeated = decide({
+      goal: goal(),
+      previous,
+      event: {
+        kind: 'worker-event',
+        detail: 'worker still waiting',
+        technicalWaitUntil: T0 + 60_000,
+      },
+      options: options(T0 + 100),
+    })
+    expect(repeated.record?.state).toBe('RETRY_WAIT')
+    expect(repeated.record?.nextAction).toBe(
+      'Restore working context and resume from verified progress.',
+    )
+    expect(repeated.record?.lastDecision.code).toBe('technical-wait')
+  })
+
+  it('continues independent work on worker evidence while preserving the owner dependency', () => {
+    const waiting: ExecutionRecord = {
+      ...createRecord('session-1', goal({ phase: 'blocked', revision: 2 }), T0),
+      revision: 2,
+      state: 'WAITING_USER',
+      blocker: {
+        category: 'mfa',
+        action: blockerProposal.action,
+        ownerOnlyReason: blockerProposal.ownerOnlyReason,
+        alternativesChecked: blockerProposal.alternativesChecked,
+        dependentWork: blockerProposal.dependentWork,
+        evidence: blockerProposal.evidence,
+        validatedAt: T0,
+        revision: 2,
+      },
+      nextAction: undefined,
+    }
+    const resumed = decide({
+      goal: goal({
+        phase: 'blocked',
+        revision: 2,
+        blockedReason: { code: 'owner-action-required', message: 'owner action required' },
+      }),
+      previous: waiting,
+      event: {
+        kind: 'worker-event',
+        detail: 'local test failure is independently fixable without the protected API',
+      },
+      options: options(T0 + 1),
+    })
+    expect(resumed.record?.state).toBe('READY')
+    expect(resumed.record?.blocker).toBeUndefined()
+    expect(resumed.record?.outstandingDependency?.category).toBe('mfa')
+    expect(resumed.goalAction).toEqual({ kind: 'resume' })
+    expect(resumed.startAttempt).toBe(false)
+  })
+
+  it('never treats a confirmed owner-action-required block as a legacy technical hold', () => {
+    const blockedGoal = goal({
+      phase: 'blocked',
+      revision: 2,
+      blockedReason: {
+        code: 'owner-action-required',
+        message:
+          'Owner action required (mfa): Approve the owner MFA prompt. Only the owner can approve it. Evidence: mfa_required.',
+      },
+    })
+    const restored = decide({
+      goal: blockedGoal,
+      event: { kind: 'startup' },
+      options: options(T0),
+    })
+    expect(restored.record?.state).toBe('WAITING_USER')
+    expect(restored.record?.blocker?.category).toBe('mfa')
+    expect(restored.record?.blocker?.action).toBe('Approve the owner MFA prompt')
+    expect(restored.goalAction).toBeUndefined()
+    expect(restored.startAttempt).toBe(false)
+  })
+
+  it('projects a confirmed owner Stop on a blocked goal to a pause action', () => {
+    const blockedGoal = goal({
+      phase: 'blocked',
+      revision: 2,
+      blockedReason: { code: 'owner-action-required', message: 'owner action required' },
+    })
+    const stopped = decide({
+      goal: blockedGoal,
+      previous: createRecord('session-1', blockedGoal, T0),
+      event: { kind: 'owner-stop' },
+      options: options(T0 + 1),
+    })
+    expect(stopped.record?.state).toBe('PAUSED')
+    expect(stopped.goalAction).toEqual({ kind: 'pause' })
+    expect(stopped.startAttempt).toBe(false)
+  })
+
+  it('keeps a validated dependency through explicit resume until the independent observer resolves it', () => {
+    const blocker = {
+      category: 'mfa' as const,
+      action: blockerProposal.action,
+      ownerOnlyReason: blockerProposal.ownerOnlyReason,
+      alternativesChecked: blockerProposal.alternativesChecked,
+      dependentWork: blockerProposal.dependentWork,
+      evidence: blockerProposal.evidence,
+      validatedAt: T0,
+      revision: 1,
+    }
+    const waiting: ExecutionRecord = {
+      ...createRecord('session-1', goal(), T0),
+      state: 'WAITING_USER',
+      blocker,
+      nextAction: undefined,
+    }
+    const pending = decide({
+      goal: goal({ revision: 2 }),
+      previous: waiting,
+      event: { kind: 'owner-resume' },
+      options: options(T0 + 1, { ownerResumePending: true }),
+    })
+    expect(pending.record?.state).toBe('WAITING_USER')
+    expect(pending.record?.blocker?.revision).toBe(2)
+    expect(pending.goalAction).toBeUndefined()
+    expect(pending.startAttempt).toBe(false)
+
+    const unresolved = decide({
+      goal: goal({ revision: 2 }),
+      previous: pending.record,
+      event: { kind: 'reconcile' },
+      options: options(T0 + 2, { ownerResumeConfirmed: true, blockerResolved: false }),
+    })
+    expect(unresolved.record?.state).toBe('WAITING_USER')
+    expect(unresolved.goalAction?.kind).toBe('block')
+    expect(unresolved.startAttempt).toBe(false)
+
+    const resolved = decide({
+      goal: goal({ revision: 2 }),
+      previous: pending.record,
+      event: { kind: 'reconcile' },
+      options: options(T0 + 3, { ownerResumeConfirmed: true, blockerResolved: true }),
+    })
+    expect(resolved.record?.state).toBe('RUNNING')
+    expect(resolved.record?.blocker).toBeUndefined()
+    expect(resolved.startAttempt).toBe(true)
   })
 })

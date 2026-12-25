@@ -18,7 +18,7 @@
 - Only lead ticks verified tasks after exclusive working-copy handoff in handed-off sibling; never batch ticks. Name commit and check in reply.
 
 ## Recover instead of repeating
-- Multi-step task: goal before first step; pause is a round. `continue` checkpoint adopts one on eligible root turn; substantial turn adopts only with configured tool-call minimum, two written path groups, open todo; worker start alone insufficient. Stopped/done/one-line/single-turn requests adopt nothing.
+- {{goal_creation_policy}}
 - Never end a round waiting: `job_output(wait: true)`. `blocked` needs one checkable user-only obstacle. Runtime permission never blocks; name user-only action, not menu. `complete`: current evidence for every requirement; omit `max_goal_rounds` unless asked.
 - {{goal_default_on_pending}}. Continue; silence is not consent. Goal Controller sets `waiting-user` only for proven owner-only action: payment/top-up, login/MFA, physical access, owner-held data, or authority beyond a grant. Difficulty, uncertainty, checks, context loss, provider/internal limits are not blockers. Propose action, why owner-only, alternatives checked, dependents, evidence; resolution re-evaluates without resume.
 - Reversible defaults: `(Recommended)`; `workspace` under either policy, `granted` fixture only under `reversible`. Never default scope/product/publication/credential/destructive/physical choices: legacy `timeout: -1`, block; controller: forbidden. Decisions never end a turn while independent work continues.

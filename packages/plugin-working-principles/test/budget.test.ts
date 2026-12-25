@@ -5,7 +5,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { PromptSection } from '@deepseek-ai/dsh-system-prompt'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { describe, expect, it } from 'vitest'
-import { apply, DEFAULT_ON_PENDING_VARIABLE } from '../lib/index.js'
+import { apply, DEFAULT_ON_PENDING_VARIABLE, GOAL_CREATION_VARIABLE } from '../lib/index.js'
 
 /**
  * The always-on contract is paid on every model step of every session, so its
@@ -64,7 +64,8 @@ function registeredSection(
   const { ctx, prompt } = fakeContext(defaultOnPending, assumptionPolicy, controller)
   apply(ctx)
   const section = prompt.sections[0] as PromptSection
-  const provider = prompt.variables.get(DEFAULT_ON_PENDING_VARIABLE)
+  const pending = prompt.variables.get(DEFAULT_ON_PENDING_VARIABLE)
+  const creation = prompt.variables.get(GOAL_CREATION_VARIABLE)
   return renderPrompt({
     sections: [
       {
@@ -74,7 +75,10 @@ function registeredSection(
       },
     ],
     contexts: [],
-    variables: { [DEFAULT_ON_PENDING_VARIABLE]: provider?.(undefined) ?? 'disabled' },
+    variables: {
+      [DEFAULT_ON_PENDING_VARIABLE]: pending?.(undefined) ?? 'disabled',
+      [GOAL_CREATION_VARIABLE]: creation?.(undefined) ?? 'legacy',
+    },
     tools: [],
   } as never)
 }
@@ -225,16 +229,30 @@ describe('always-on contract budget', () => {
   })
 
   it('makes a multi-step task a goal and exempts single-turn requests', () => {
-    const normalized = contract.replace(/\s+/gu, ' ')
-    expect(normalized).toContain('Multi-step task: goal before first step')
-    expect(normalized).toContain('`continue` checkpoint adopts one')
-    expect(normalized).toContain('`continue` checkpoint adopts one on eligible root turn')
-    expect(normalized).toContain(
+    const legacy = registeredSection(false, undefined, false).replace(/\s+/gu, ' ')
+    expect(legacy).toContain('Multi-step task: goal before first step')
+    expect(legacy).toContain('`continue` checkpoint adopts one')
+    expect(legacy).toContain('`continue` checkpoint adopts one on eligible root turn')
+    expect(legacy).toContain(
       'substantial turn adopts only with configured tool-call minimum, two written path groups, open todo',
     )
-    expect(normalized).toContain('two written path groups')
-    expect(normalized).toContain('worker start alone insufficient')
-    expect(normalized).toContain('Stopped/done/one-line/single-turn requests adopt nothing')
+    expect(legacy).toContain('two written path groups')
+    expect(legacy).toContain('worker start alone insufficient')
+    expect(legacy).toContain('Stopped/done/one-line/single-turn requests adopt nothing')
+    expect(legacy).not.toContain('create the goal yourself')
+
+    const controller = registeredSection(false, undefined, true).replace(/\s+/gu, ' ')
+    expect(controller).toContain(
+      'Multi-step task: create the goal yourself before the first step; pause is a round.',
+    )
+    expect(controller).toContain(
+      'No automatic goal adoption exists in controller mode: the Goal Controller adopts no goal from a substantial turn or `continue` checkpoint, so an omitted goal stays absent.',
+    )
+    expect(controller).toContain(
+      'Single-turn, one-line, or purely informational requests need no goal.',
+    )
+    expect(controller).not.toContain('`continue` checkpoint adopts one')
+    expect(controller).not.toContain('substantial turn adopts only')
   })
 
   it('names the workflow as the review owner while the tools and records remain', () => {
@@ -350,7 +368,7 @@ describe('always-on contract budget', () => {
   it('exempts a one-line fix from the plan and worker rule', () => {
     expect(contract).toContain('one-line fix needs none')
     expect(contract).toContain('Do not edit in plan mode')
-    expect(contract).toContain('Stopped/done/one-line/single-turn requests adopt nothing')
+    expect(contract).toContain('{{goal_creation_policy}}')
   })
 
   it('forbids heuristic authority and requires harness worktree switching for code changes', () => {

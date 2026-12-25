@@ -194,6 +194,7 @@ export interface GoalControllerService {
         readonly technicalWaitUntil?: number;
         readonly goalId?: string;
         readonly revision?: number;
+        readonly attemptId?: string;
         readonly dependency?: DependencyReference;
     }): Promise<void>;
     status(sessionId: string): GoalStatusProjection;
@@ -260,6 +261,8 @@ export declare class GoalControllerRuntime {
     onToolResult(exec: ToolExecution, result: ToolExecutionResult): void;
     /** Observe one session event and route work-relevant transitions to serialized evaluation. */
     onSessionEvent(session: Session, event: SessionEvent): void;
+    /** Keep parent settlement notices from bypassing a managed goal's serialized controller. */
+    onInboxInserted(agent: Agent, message: UserMessage): void;
     onGoalChanged(agent: Agent, change: {
         operation?: string;
         ref?: GoalRef;
@@ -276,6 +279,7 @@ export declare class GoalControllerRuntime {
         readonly technicalWaitUntil?: number;
         readonly goalId?: string;
         readonly revision?: number;
+        readonly attemptId?: string;
         readonly dependency?: DependencyReference;
     }): Promise<void>;
     status(sessionId: string): GoalStatusProjection;
@@ -284,4 +288,16 @@ export declare class GoalControllerRuntime {
     /** Cold-session discovery and automatic restoration for Hosts exposing the Session controller. */
     discoverUnfinishedSessions(services: ColdDiscoveryServices): Promise<number>;
 }
+/**
+ * Decorate the existing `/goal` result with controller execution state.
+ * The command stays owned by the native command-goal plugin; only its
+ * rendered success text gains read-only projection lines.
+ *
+ * shortcut: wraps the public command service's execute method until DSH
+ * exposes a native command-status extension; upgrade when that hook exists.
+ */
+export declare const EVALUATOR_TOOLS: readonly string[];
+/** Restrict every evaluator child to read-only tools before its first step. */
+export declare function installEvaluatorScope(ctx: Context, preset: string): void;
+export declare function installGoalStatusExtension(ctx: Context, runtime: GoalControllerRuntime): void;
 export declare function apply(ctx: Context, config?: Config): void;

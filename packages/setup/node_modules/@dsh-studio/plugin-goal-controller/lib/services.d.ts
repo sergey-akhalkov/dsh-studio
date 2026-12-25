@@ -17,6 +17,7 @@ export interface GoalEvaluatorOptions {
     readonly policy: EvaluatorPolicy;
     readonly timeoutMs: number;
     readonly probes?: readonly OwnerDependencyProbe[];
+    readonly now?: () => number;
     readonly getAgent: (sessionId: string) => unknown;
     readonly getSubagents: () => unknown;
     readonly mechanicalVerify: (input: {
