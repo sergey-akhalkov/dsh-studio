@@ -21286,7 +21286,10 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     releases.shift()?.()
   })
 
-  it('allows a waiting close with eight live reviews and submits no steer', { retry: 3, timeout: 300_000 }, async () => {
+  it('allows a waiting close with eight live reviews and submits no steer', {
+    retry: 3,
+    timeout: 300_000,
+  }, async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const dir = await tempWorkspace()
     const change = join(dir, 'openspec', 'changes', 'auth')

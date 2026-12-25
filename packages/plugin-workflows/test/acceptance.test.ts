@@ -831,7 +831,10 @@ describe('local acceptance: the lane review loop', () => {
     })
   }, 600_000)
 
-  it('holds an integration round after artifact changes behind a new whole-spec PASS', { retry: 3, timeout: 300_000 }, async () => {
+  it('holds an integration round after artifact changes behind a new whole-spec PASS', {
+    retry: 3,
+    timeout: 300_000,
+  }, async () => {
     const workspace = await acceptanceWorkspace()
     const change = join(workspace, 'openspec', 'changes', CHANGE)
     const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
