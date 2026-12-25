@@ -18,10 +18,10 @@ import type { HandlerSpan } from '../../src/host/runtime/contracts.ts'
  * Isolated Host lifecycle for task 3.1: real `apply`, handlers, HMAC run store,
  * journal and admission locks against throwaway workspace/DSH_HOME fixtures.
  *
- * TODO(task 3.1): delayed Git/digest/review-settlement adapters, a held
- * per-run lock on an active review/retro run, shared/protected refusal
- * accounting, and the full turn-bound timeout recovery scenario remain for
- * the existing lifecycle and acceptance suites (task 3.11).
+ * Delayed Git/digest/review-settlement and held review preparation are covered
+ * in live-isolated-matrix.test.ts and handler-cutover-latency.test.ts;
+ * shared/protected refusal accounting and full turn-bound timeout recovery are
+ * covered in host-wiring.test.ts and handler-cutover.test.ts (task 3.11).
  */
 
 type Listener = (...args: unknown[]) => unknown
