@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "fix-workflows-turn-close-progress",
+  "scope": "task",
+  "taskId": "1d93d08491cc739f",
+  "digest": "91d7c357002c1d33dd763b6b9d94dade5f2df9453e21c1952af5f19eebe3d7c6",
+  "worktreeDigest": "fcdeb34ada2c12584e6197bce7605d8dfb342797204793d9df9c520080f55299",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.3-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-25T19:25:14.756Z"
+}
