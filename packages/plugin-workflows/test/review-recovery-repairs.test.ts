@@ -1,13 +1,15 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { acquireFileLock } from '../src/host/admission-lock.ts'
+import { buildConditionContext } from '../src/host/condition.ts'
 import { currentSpecDigest, verifyObligationUnfulfilled } from '../src/host/evidence.ts'
 import { HostAuth } from '../src/host/host-auth.ts'
 import { apply as applyHost } from '../src/host/index.ts'
+import { evaluateIntegrationReadiness } from '../src/host/integration-readiness.ts'
 import { localReviewRecordPath, writeLocalReviewRecord } from '../src/host/review.ts'
 import { cyberPolicyError } from '../src/host/review-policy.ts'
 import {
@@ -15,9 +17,12 @@ import {
   listAuthenticatedRuns,
   readAuthenticatedRun,
   setRunStatus,
+  settleStep,
+  stampReviewPhase,
   type WorkflowRun,
   writeRun,
 } from '../src/host/runs.ts'
+import { sectionRecordId, taskIdOf } from '../src/host/tasks.ts'
 
 const KEY = 'a'.repeat(64)
 const SESSION = 'session-1'
@@ -27,7 +32,14 @@ const cleanups: Array<() => void> = []
 const faults = vi.hoisted(() => ({
   runRenameCount: 0,
   failRunRenameAt: 0,
+  tasksGateSkip: 0,
+  admissionHold: false,
+  admissionAllow: 0,
+  admissionAttempts: 0,
   tasksGate: undefined as
+    | { readonly entered: () => void; readonly release: Promise<void> }
+    | undefined,
+  admissionGate: undefined as
     | { readonly entered: () => void; readonly release: Promise<void> }
     | undefined,
 }))
@@ -40,8 +52,12 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       const path = String(args[0]).replaceAll('\\', '/')
       const gate = faults.tasksGate
       if (gate !== undefined && path.endsWith('/openspec/changes/auth/tasks.md')) {
-        gate.entered()
-        await gate.release
+        if (faults.tasksGateSkip > 0) {
+          faults.tasksGateSkip -= 1
+        } else {
+          gate.entered()
+          await gate.release
+        }
       }
       return actual.readFile(...args)
     }) as typeof actual.readFile,
@@ -53,6 +69,18 @@ vi.mock('node:fs/promises', async (importOriginal) => {
           throw Object.assign(new Error('injected run write EIO'), { code: 'EIO' })
         }
       }
+      const admissionGate = faults.admissionGate
+      if (admissionGate !== undefined && target.endsWith('/locks/admission.lock')) {
+        admissionGate.entered()
+        await admissionGate.release
+      }
+      if (target.endsWith('/locks/admission.lock')) {
+        faults.admissionAttempts += 1
+        if (faults.admissionHold) {
+          if (faults.admissionAllow > 0) faults.admissionAllow -= 1
+          else throw Object.assign(new Error('lock already held'), { code: 'EEXIST' })
+        }
+      }
       return actual.rename(...args)
     }) as typeof actual.rename,
   }
@@ -62,12 +90,18 @@ beforeEach(() => {
   process.env.DSH_WORKFLOWS_HOST_KEY = KEY
   faults.runRenameCount = 0
   faults.failRunRenameAt = 0
+  faults.tasksGateSkip = 0
+  faults.admissionHold = false
+  faults.admissionAllow = 0
+  faults.admissionAttempts = 0
   faults.tasksGate = undefined
+  faults.admissionGate = undefined
 })
 
 afterEach(async () => {
   delete process.env.DSH_WORKFLOWS_HOST_KEY
   faults.tasksGate = undefined
+  faults.admissionGate = undefined
   for (const cleanup of cleanups.splice(0).reverse()) cleanup()
   for (const root of roots.splice(0)) {
     await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 30 }).catch(
@@ -118,6 +152,8 @@ interface HostHarness {
   readonly commands: Array<Record<string, unknown>>
   readonly steers: Array<Record<string, unknown>>
   emit(name: string, ...args: unknown[]): Promise<unknown>
+  triggerFsChange(): void
+  watcherCount(): number
   dispose(): void
   mutationReceipt(
     requestId: string,
@@ -135,6 +171,7 @@ function fakeHost(
   const commands: Array<Record<string, unknown>> = []
   const effectCleanups: Array<() => void> = []
   const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>()
+  const fsWatchers: Array<(error?: Error) => void> = []
   const steers: Array<Record<string, unknown>> = []
   const tools = new Map<string, unknown>([
     ['work_checkpoint', { name: 'work_checkpoint' }],
@@ -162,7 +199,10 @@ function fakeHost(
       if (name === 'fs') {
         return {
           resolve: async (path: string) => ({ targetKey: path }),
-          watch: async () => async () => {},
+          watch: async (_target: unknown, changed: (error?: Error) => void) => {
+            fsWatchers.push(changed)
+            return async () => {}
+          },
         }
       }
       if (name === 'connection') return { fetch: { register: () => () => {} } }
@@ -235,6 +275,10 @@ function fakeHost(
       for (const listener of registered) result = await listener(...args)
       return result
     },
+    triggerFsChange: () => {
+      for (const changed of [...fsWatchers]) changed()
+    },
+    watcherCount: () => fsWatchers.length,
     dispose: () => {
       for (const cleanup of effectCleanups.splice(0).reverse()) {
         try {
@@ -394,6 +438,104 @@ async function waitFor(
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`)
     await new Promise((resolve) => setTimeout(resolve, 10))
   }
+}
+
+function commitAll(workspace: string, message: string): void {
+  const git = (...args: string[]): void => {
+    execFileSync('git', args, { cwd: workspace, stdio: 'ignore' })
+  }
+  git('add', '-A')
+  git('commit', '-m', message)
+}
+
+async function writePortableApproval(
+  workspace: string,
+  taskText: string,
+  overrides: Readonly<Record<string, unknown>> = {},
+): Promise<string> {
+  const taskId = taskIdOf(taskText)
+  const changeDir = join(workspace, 'openspec', 'changes', 'auth')
+  await mkdir(join(changeDir, 'reviews'), { recursive: true })
+  await writeFile(
+    join(changeDir, 'reviews', `${taskId}.json`),
+    `${JSON.stringify({
+      rule: 'task-review',
+      change: 'auth',
+      scope: 'task',
+      taskId,
+      digest: 'a'.repeat(64),
+      verdict: 'PASS',
+      findings: [],
+      target: { provider: 'codex-subagent' },
+      time: '2026-11-19T09:00:00.000Z',
+      ...overrides,
+    })}\n`,
+    'utf8',
+  )
+  return taskId
+}
+
+async function twoTaskReviewWorkspace(): Promise<{
+  readonly workspace: string
+  readonly taskIds: readonly [string, string]
+}> {
+  const workspace = await gitWorkspace()
+  const changeDir = join(workspace, 'openspec', 'changes', 'auth')
+  await writeFile(
+    join(changeDir, 'tasks.md'),
+    '# Tasks\n\n## 1. Engine\n\n- [x] 1.1 First task\n- [x] 1.2 Second task\n',
+    'utf8',
+  )
+  const first = await writePortableApproval(workspace, 'First task')
+  const second = await writePortableApproval(workspace, 'Second task')
+  commitAll(workspace, 'two approved tasks')
+  return { workspace, taskIds: [first, second] }
+}
+
+async function reviewReadyIntegrationWorkspace(): Promise<string> {
+  const workspace = await gitWorkspace()
+  const changeDir = join(workspace, 'openspec', 'changes', 'auth')
+  await writeFile(
+    join(changeDir, 'tasks.md'),
+    '# Tasks\n\n## 1. Lane\n\n- [x] 1.1 Add the engine\n',
+    'utf8',
+  )
+  await writePortableApproval(workspace, 'Add the engine')
+  commitAll(workspace, 'integration-ready change')
+  const digest = await currentSpecDigest(workspace, 'auth')
+  if (digest === undefined) throw new Error('the integration change digest is unavailable')
+  const written = await writeLocalReviewRecord(workspace, {
+    definition: 'spec-review',
+    rule: 'spec-review',
+    change: 'auth',
+    phase: 'spec',
+    scope: 'whole',
+    digest,
+    verdict: 'PASS',
+    findings: [],
+    target: { provider: 'codex-subagent' },
+    reviewer: 'codex',
+    time: '2026-11-19T09:00:00.000Z',
+  })
+  expect(written.ok).toBe(true)
+  return workspace
+}
+
+function gate(): {
+  readonly entered: () => void
+  readonly enteredPromise: Promise<void>
+  readonly release: () => void
+  readonly releasePromise: Promise<void>
+} {
+  let enter!: () => void
+  const enteredPromise = new Promise<void>((resolve) => {
+    enter = resolve
+  })
+  let release!: () => void
+  const releasePromise = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  return { entered: enter, enteredPromise, release, releasePromise }
 }
 
 async function emitPreStep(
@@ -788,6 +930,346 @@ describe('review admission and recovery repairs', () => {
       }, 'crashed run interrupted despite previous attempt FINDINGS')
     } finally {
       host.dispose()
+    }
+  }, 120_000)
+
+  it('uses fresh live coverage when a competing reservation appears during a resumed integration review', async () => {
+    const workspace = await reviewReadyIntegrationWorkspace()
+    const host = fakeHost(workspace)
+    applyHost(host.ctx as never, {
+      reviewers: { codex: { provider: 'codex-subagent' } },
+    })
+    try {
+      const candidate = setRunStatus(
+        createRun({
+          definition: { id: 'integration-review', name: 'Integration review', version: 1 },
+          trigger: 'turn.stopping',
+          session: SESSION,
+          workspace,
+          context: { name: 'auth' },
+          steps: ['review'],
+          now: 1_000,
+          reviewKey: 'review:auth:whole:integration',
+        }),
+        'interrupted',
+        2_000,
+        'the host restarted',
+      )
+      await writeRun(workspace, candidate, auth())
+      const g = gate()
+      faults.tasksGateSkip = 1
+      faults.tasksGate = { entered: g.entered, release: g.releasePromise }
+      const started = startWorkflows(host, {
+        action: 'start',
+        definitionId: 'integration-review',
+        change: 'auth',
+      })
+      await g.enteredPromise
+      const competitor = stampReviewPhase(
+        createRun({
+          definition: { id: 'integration-review', name: 'Integration review', version: 1 },
+          trigger: 'turn.stopping',
+          session: SESSION,
+          workspace,
+          context: { name: 'auth' },
+          steps: ['review'],
+          now: 3_000,
+          reviewKey: 'review:auth:whole:integration',
+        }),
+        'review',
+        { requestedAt: 3_100, admittedAt: 3_200 },
+      )
+      await writeRun(workspace, competitor, auth())
+      g.release()
+      const receipt = await started
+      faults.tasksGate = undefined
+      expect(receipt.runId).toBe(competitor.id)
+      expect((await readAuthenticatedRun(workspace, candidate.id, auth()))?.status).toBe(
+        'interrupted',
+      )
+    } finally {
+      faults.tasksGate = undefined
+    }
+  }, 120_000)
+
+  it('does not complete a recovered task review after another task approval changes before publish', async () => {
+    const { workspace, taskIds } = await twoTaskReviewWorkspace()
+    const run = createRun({
+      definition: 'task-review',
+      trigger: 'fs.change',
+      session: SESSION,
+      workspace,
+      context: {
+        name: 'auth',
+        taskId: sectionRecordId('1'),
+        section: '1',
+        sectionTitle: 'Engine',
+        taskIds: [...taskIds],
+      },
+      steps: ['review', 'complete-review'],
+      now: 1_000,
+      reviewKey: 'review:auth:section:1',
+    })
+    await writeRun(workspace, run, auth())
+    await writeRun(workspace, settleStep(run, 'review', 'done', { at: 1_100 }), auth())
+    const g = gate()
+    faults.admissionGate = { entered: g.entered, release: g.releasePromise }
+    applyHost(fakeHost(workspace).ctx as never, {
+      reviewers: { codex: { provider: 'codex-subagent' } },
+    })
+    try {
+      await g.enteredPromise
+      const secondPath = join(
+        workspace,
+        'openspec',
+        'changes',
+        'auth',
+        'reviews',
+        `${taskIds[1]}.json`,
+      )
+      await writeFile(
+        secondPath,
+        `${JSON.stringify({
+          rule: 'task-review',
+          change: 'auth',
+          scope: 'task',
+          taskId: taskIds[1],
+          digest: 'a'.repeat(64),
+          verdict: 'FINDINGS',
+          findings: [
+            {
+              severity: 'P0',
+              class: 'state-persistence',
+              title: 'changed approval',
+              evidence: 'changed after preparation',
+              fix: 're-review',
+            },
+          ],
+          target: { provider: 'codex-subagent' },
+          time: '2026-11-19T09:00:00.000Z',
+        })}\n`,
+        'utf8',
+      )
+      g.release()
+      faults.admissionGate = undefined
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      const stored = await readAuthenticatedRun(workspace, run.id, auth())
+      expect(stored?.status).not.toBe('completed')
+      expect(stored?.steps.find((step) => step.id === 'complete-review')?.state).not.toBe('done')
+    } finally {
+      faults.admissionGate = undefined
+    }
+  }, 120_000)
+
+  it('does not complete a recovered task review after its local review record changes before publish', async () => {
+    const { workspace, taskIds } = await twoTaskReviewWorkspace()
+    const run = createRun({
+      definition: 'task-review',
+      trigger: 'fs.change',
+      session: SESSION,
+      workspace,
+      context: {
+        name: 'auth',
+        taskId: sectionRecordId('1'),
+        section: '1',
+        sectionTitle: 'Engine',
+        taskIds: [...taskIds],
+      },
+      steps: ['review', 'complete-review'],
+      now: 1_000,
+      reviewKey: 'review:auth:section:1',
+    })
+    await writeRun(workspace, run, auth())
+    await writeRun(workspace, settleStep(run, 'review', 'done', { at: 1_100 }), auth())
+    const recordPath = join(
+      workspace,
+      '.dsh',
+      'workflows',
+      'records',
+      'task-review',
+      'auth',
+      'tasks',
+      `${sectionRecordId('1')}.json`,
+    )
+    await mkdir(dirname(recordPath), { recursive: true })
+    const localRecord = (digest: string): string =>
+      `${JSON.stringify({
+        definition: 'task-review',
+        rule: 'task-review',
+        change: 'auth',
+        phase: 'task',
+        scope: 'task',
+        taskId: sectionRecordId('1'),
+        taskIds: [...taskIds],
+        digest,
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'codex-subagent' },
+        reviewer: 'codex',
+        runId: run.id,
+        time: '2026-11-19T09:00:00.000Z',
+      })}\n`
+    await writeFile(recordPath, localRecord('b'.repeat(64)), 'utf8')
+    const g = gate()
+    faults.admissionGate = { entered: g.entered, release: g.releasePromise }
+    applyHost(fakeHost(workspace).ctx as never, {
+      reviewers: { codex: { provider: 'codex-subagent' } },
+    })
+    try {
+      await g.enteredPromise
+      await writeFile(recordPath, localRecord('c'.repeat(64)), 'utf8')
+      g.release()
+      faults.admissionGate = undefined
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      const stored = await readAuthenticatedRun(workspace, run.id, auth())
+      expect(stored?.status).not.toBe('completed')
+      expect(stored?.steps.find((step) => step.id === 'complete-review')?.state).not.toBe('done')
+    } finally {
+      faults.admissionGate = undefined
+    }
+  }, 120_000)
+
+  it('prepares automatic task selection outside workspace admission', async () => {
+    const workspace = await gitWorkspace()
+    const host = fakeHost(workspace)
+    applyHost(host.ctx as never)
+    try {
+      await waitFor(() => host.watcherCount() > 0, 'workspace watcher attached')
+      await writeFile(
+        join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+        '# Tasks\n\n## 1. Engine\n\n- [x] 1.1 Only task\n- [x] 1.2 Second task\n',
+        'utf8',
+      )
+      const g = gate()
+      // The first async plan read hashes the fs-change snapshot; the second is
+      // reviewUnits selecting units for the event.
+      faults.tasksGateSkip = 1
+      faults.tasksGate = { entered: g.entered, release: g.releasePromise }
+      host.triggerFsChange()
+      await g.enteredPromise
+      const releaseLock = await acquireFileLock(workspace, 'admission', {
+        timeoutMs: 1_000,
+        pollMs: 5,
+      })
+      await releaseLock()
+      g.release()
+      faults.tasksGate = undefined
+      await waitFor(async () => {
+        const text = await readFile(
+          join(workspace, '.dsh', 'workflows', 'events', `${SESSION}.jsonl`),
+          'utf8',
+        ).catch(() => '')
+        return text.includes('"kind":"fs.change"')
+      }, 'fs.change event applied')
+    } finally {
+      faults.tasksGate = undefined
+    }
+  }, 120_000)
+
+  it('computes the spec digest once across integration readiness and the condition context', async () => {
+    const workspace = await reviewReadyIntegrationWorkspace()
+    const digest = await currentSpecDigest(workspace, 'auth')
+    expect(digest).toBeDefined()
+    const readiness = await evaluateIntegrationReadiness({ workspace, change: 'auth' })
+    expect(readiness.ready).toBe(true)
+    expect(readiness.specDigest).toBe(digest)
+    const provided = 'f'.repeat(64)
+    const conditionContext = await buildConditionContext({
+      workspace,
+      change: 'auth',
+      event: { kind: 'fs.change', path: 'openspec/changes/auth/proposal.md' },
+      specDigest: provided,
+      involved: true,
+    })
+    expect(conditionContext.digests.spec).toBe(provided)
+  }, 120_000)
+
+  it('releases admission while checking a stored policy refusal for an explicit start', async () => {
+    const workspace = await gitWorkspace()
+    const host = fakeHost(workspace)
+    applyHost(host.ctx as never, {
+      reviewers: { codex: { provider: 'codex-subagent' } },
+    })
+    try {
+      const publisher = publishingSpecRun(workspace)
+      await writeRun(workspace, publisher, auth())
+      await writeSpecPolicyRefusal(workspace, publisher.id)
+      const pending = interruptedExplicitSpec(workspace)
+      await writeRun(workspace, pending, auth())
+      const g = gate()
+      faults.tasksGateSkip = 0
+      faults.tasksGate = { entered: g.entered, release: g.releasePromise }
+      const started = startWorkflows(host, {
+        action: 'start',
+        definitionId: 'spec-review',
+        change: 'auth',
+      })
+      await g.enteredPromise
+      const releaseLock = await acquireFileLock(workspace, 'admission', {
+        timeoutMs: 1_000,
+        pollMs: 5,
+      })
+      await releaseLock()
+      g.release()
+      const receipt = await started
+      faults.tasksGate = undefined
+      expect(receipt.status).toBe('failed')
+      expect(receipt.reason).toContain('CYBER_POLICY')
+    } finally {
+      faults.tasksGate = undefined
+    }
+  }, 120_000)
+
+  it('cancels a recovered-run reclaim admission wait when the close attempt stops', async () => {
+    const { workspace, taskIds } = await twoTaskReviewWorkspace()
+    const host = fakeHost(workspace)
+    applyHost(host.ctx as never, {
+      reviewers: { codex: { provider: 'codex-subagent' } },
+    })
+    try {
+      await waitFor(() => host.watcherCount() > 0, 'workspace watcher attached')
+      const reclaimRun = createRun({
+        definition: 'task-review',
+        trigger: 'fs.change',
+        session: 'session-crashed',
+        workspace,
+        context: {
+          name: 'auth',
+          taskId: sectionRecordId('1'),
+          section: '1',
+          sectionTitle: 'Engine',
+          taskIds: [...taskIds],
+        },
+        steps: ['review', 'complete-review'],
+        now: 1_000,
+        reviewKey: 'review:auth:section:1',
+      })
+      await writeRun(workspace, reclaimRun, auth())
+      await writeRun(workspace, settleStep(reclaimRun, 'review', 'done', { at: 1_100 }), auth())
+      // Two admissions complete the stop observation's own application; the
+      // next admission attempt belongs to reclaimRecoveredRuns.
+      faults.admissionHold = true
+      faults.admissionAllow = 2
+      faults.admissionAttempts = 0
+      const stop = new AbortController()
+      await host.emit('agent/turn-stopping', {
+        agent: host.agent,
+        turn: 1,
+        signal: stop.signal,
+      })
+      await waitFor(
+        () => faults.admissionAttempts > 2,
+        'reclaimRecoveredRuns waiting for admission',
+        8_000,
+      )
+      stop.abort()
+      await new Promise((resolve) => setTimeout(resolve, 120))
+      const afterAbort = faults.admissionAttempts
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      expect(faults.admissionAttempts).toBe(afterAbort)
+      expect((await readAuthenticatedRun(workspace, reclaimRun.id, auth()))?.status).toBe('running')
+    } finally {
+      faults.admissionHold = false
     }
   }, 120_000)
 })
