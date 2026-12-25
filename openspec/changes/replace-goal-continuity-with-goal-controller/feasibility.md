@@ -269,8 +269,11 @@ mode.
   queue rejection, worker-event technical wait, owner Stop/edit races during
   retry/recovery/verification with restart, installed blocker refusal, and the
   downgrade rehearsal where the restored prior supervisor acts automatically.
-  Full `pnpm check` on the final tree passed: 483 test files, 10,448 tests
-  passed, 17 skipped; `pnpm gen:check` and `pnpm validate:repo` also passed.
+  Full `pnpm check` passed on the prior repair commit (`de5688ed2`): 483 test
+  files, 10,448 tests passed, 17 skipped. On the final repair tree
+  `pnpm verify:changed` passed: 236 test files, 4,740 tests passed, 6 skipped;
+  `pnpm gen:check`, `pnpm validate:repo`, and the strict OpenSpec validation
+  also passed.
 - **Acceptance result**: full isolated suite on DSH 0.2.2-rc.2, 2026-12-25:
   **27/27 scenarios passed**, including `reachable_completion`,
   `independent_semantic_verification`, `stress_100_and_50`,
