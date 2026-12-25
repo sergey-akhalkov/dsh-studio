@@ -4636,6 +4636,7 @@ export class ContinuousExecutionManager implements ExecutionService {
               await controller.notify(liveRecipient, {
                 kind: 'worker-event',
                 detail: message.content[0]?.text ?? 'workflows worker event',
+                independentWork: true,
                 ...(controller.attemptId === undefined ? {} : { attemptId: controller.attemptId }),
               })
             } else {

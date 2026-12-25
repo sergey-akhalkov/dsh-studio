@@ -136,6 +136,35 @@ export function apply(ctx) {
     const stateFile = process.env.GC_STATE_FILE
     let sessionId = process.env.GC_SESSION_ID
     let fresh = false
+    if (process.env.GC_NO_DRIVER_RESUME === '1') {
+      log('AUTO_DISCOVERY_WAIT')
+      log(
+        `AUTO_DISCOVERY_SERVICES sessionController=${String(ctx.get('sessionController') !== undefined)} sessionQuery=${String(ctx.get('sessionQuery') !== undefined)}`,
+      )
+      let finished = false
+      ctx.on('session/event', (_session, event) => {
+        if (event.type === 'user/message' && event.data.source?.kind === 'goal') {
+          log(`AUTO_DISCOVERY_ROUND round=${String(event.data.source.round)}`)
+        }
+        if (event.type === 'goal/change' && event.data.goal?.phase === 'complete' && !finished) {
+          finished = true
+          setTimeout(() => {
+            log('DRIVER_DONE auto-discovery')
+            process.exit(0)
+          }, 400)
+        }
+      })
+      setTimeout(
+        () => {
+          if (!finished) {
+            log('DRIVER_TIMEOUT auto-discovery')
+            process.exit(5)
+          }
+        },
+        Number(process.env.GC_TIMEOUT_MS ?? '30000'),
+      )
+      return
+    }
     if (!sessionId && stateFile && existsSync(stateFile)) {
       try {
         sessionId = JSON.parse(readFileSync(stateFile, 'utf8')).sessionId

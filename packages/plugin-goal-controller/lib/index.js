@@ -399,6 +399,7 @@ function analyzeRound(agent, goalMessageIndex, knownEvents) {
     const failed = [];
     const confirmedEffects = [];
     const verifiedResources = new Set();
+    const lastModifiedResources = new Map();
     for (let index = Math.max(0, goalMessageIndex); index < events.length; index += 1) {
         const event = events[index];
         if (event === undefined)
@@ -430,8 +431,15 @@ function analyzeRound(agent, goalMessageIndex, knownEvents) {
             else if (call !== undefined) {
                 confirmedEffects.push(`${call.name}(${call.effect.resource ?? 'ok'})`);
                 if (SAFE_REPLAY_TOOLS.has(call.name)) {
-                    if (call.effect.resource !== undefined)
-                        verifiedResources.add(call.effect.resource);
+                    if (call.effect.resource !== undefined) {
+                        const lastModified = lastModifiedResources.get(call.effect.resource);
+                        if (lastModified === undefined || index > lastModified)
+                            verifiedResources.add(call.effect.resource);
+                    }
+                }
+                else if (call.effect.resource !== undefined) {
+                    verifiedResources.delete(call.effect.resource);
+                    lastModifiedResources.set(call.effect.resource, index);
                 }
             }
         }
@@ -944,14 +952,41 @@ function scanOwnerResume(events) {
                 data.source?.kind === 'user' &&
                 typeof data.args === 'string' &&
                 data.args.trim().split(/\s+/u)[0] === 'resume') {
-                runs.set(data.commandId, { start: index, resumes: [] });
+                // A newer explicit owner resume command supersedes older interrupted runs.
+                runs.clear();
+                runs.set(data.commandId, { id: data.commandId, resumes: [] });
             }
         }
         else if (type === 'goal/change') {
-            const operation = event.data.operation;
+            const data = event.data;
+            const operation = data.operation;
+            const goalId = typeof data.goal?.id === 'string'
+                ? data.goal.id
+                : typeof data.ref?.id === 'string'
+                    ? data.ref.id
+                    : undefined;
             if (operation === 'resume') {
-                for (const run of runs.values())
-                    run.resumes.push(index);
+                const run = [...runs.values()].at(-1);
+                if (run !== undefined && (run.targetGoalId === undefined || run.targetGoalId === goalId)) {
+                    run.resumes.push({ index, ...(goalId === undefined ? {} : { goalId }) });
+                    if (goalId !== undefined)
+                        run.targetGoalId = goalId;
+                }
+            }
+            else if (operation === 'clear') {
+                for (const [id, run] of runs) {
+                    if (run.targetGoalId === undefined || goalId === undefined || run.targetGoalId === goalId)
+                        runs.delete(id);
+                }
+            }
+            else if (operation === 'complete' || operation === 'create') {
+                for (const [id, run] of runs) {
+                    if (run.targetGoalId === undefined
+                        ? operation === 'complete'
+                        : goalId !== undefined && run.targetGoalId !== goalId) {
+                        runs.delete(id);
+                    }
+                }
             }
         }
         else if (type === 'command/done') {
@@ -963,13 +998,13 @@ function scanOwnerResume(events) {
                 continue;
             runs.delete(data.commandId);
             if (data.kind === 'success')
-                for (const at of run.resumes)
-                    confirmed.add(at);
+                for (const resume of run.resumes)
+                    confirmed.add(resume.index);
         }
     }
     for (const run of runs.values())
-        for (const at of run.resumes)
-            pending.add(at);
+        for (const resume of run.resumes)
+            pending.add(resume.index);
     const indexes = new Set([...confirmed, ...pending]);
     let goalPresent = false;
     let turnHasGoalRound = false;
@@ -998,10 +1033,11 @@ function scanOwnerResume(events) {
             const data = event.data;
             if (data.operation === 'clear' || data.goal?.phase === 'complete') {
                 goalPresent = false;
+                lastBoundary = index;
             }
             else {
                 goalPresent = data.goal?.phase !== 'complete';
-                if (data.operation === 'pause')
+                if (data.operation === 'pause' || data.operation === 'create')
                     lastBoundary = index;
             }
         }
@@ -1019,6 +1055,24 @@ function scanOwnerResume(events) {
         confirmed: lastConfirmed > lastBoundary && lastPending === -1,
         pending: lastPending > lastBoundary && lastPending > lastConfirmed,
     };
+}
+/** Whether a completed command was an explicit owner `/goal resume`. */
+function isOwnerResumeCommand(events, commandId) {
+    if (commandId === undefined)
+        return false;
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+        const event = events[index];
+        if (event === undefined || event.type !== 'command/run')
+            continue;
+        const data = event.data;
+        if (data.commandId !== commandId)
+            continue;
+        return (data.name === 'goal' &&
+            data.source?.kind === 'user' &&
+            typeof data.args === 'string' &&
+            data.args.trim().split(/\s+/u)[0] === 'resume');
+    }
+    return false;
 }
 /** Goal resume events bracketed by an explicit owner `/goal resume` command. */
 function explicitOwnerResumeIndexes(events) {
@@ -1209,8 +1263,6 @@ export async function verifyMechanicalEvidence(input) {
             const record = parsed;
             if (record.verdict !== 'PASS')
                 return false;
-            if (!Array.isArray(record.findings) || record.findings.length !== 0)
-                return false;
             const rule = typeof record.rule === 'string' && record.rule.trim().length > 0
                 ? record.rule.trim()
                 : typeof record.definition === 'string' && record.definition.trim().length > 0
@@ -1220,6 +1272,31 @@ export async function verifyMechanicalEvidence(input) {
                 ? record.change.trim()
                 : undefined;
             if (rule === undefined || change === undefined)
+                return false;
+            if (typeof record.digest !== 'string' ||
+                !/^[0-9a-f]{64}$/iu.test(record.digest) ||
+                typeof record.time !== 'string' ||
+                record.time.trim().length === 0 ||
+                typeof record.target !== 'object' ||
+                record.target === null ||
+                Array.isArray(record.target) ||
+                typeof record.target.provider !== 'string' ||
+                record.target.provider.trim().length === 0)
+                return false;
+            if (!Array.isArray(record.findings))
+                return false;
+            for (const finding of record.findings) {
+                if (typeof finding !== 'object' || finding === null || Array.isArray(finding))
+                    return false;
+                const entry = finding;
+                if (entry.severity !== 'P1' || entry.class === 'spec-conformance')
+                    return false;
+            }
+            if (rule !== 'task-review' &&
+                Array.isArray(record.conformance) &&
+                record.conformance.some((entry) => typeof entry !== 'object' ||
+                    entry === null ||
+                    entry.status !== 'met'))
                 return false;
             const parts = relativePath.split('/');
             const taskIds = Array.isArray(record.taskIds)
@@ -1270,7 +1347,10 @@ export async function verifyMechanicalEvidence(input) {
                         : undefined;
                 if (local.verdict !== 'PASS' ||
                     !Array.isArray(local.findings) ||
-                    local.findings.length !== 0 ||
+                    local.findings.some((entry) => typeof entry !== 'object' ||
+                        entry === null ||
+                        entry.severity !== 'P1' ||
+                        entry.class === 'spec-conformance') ||
                     localRule !== rule ||
                     local.change !== change ||
                     local.scope !== 'task' ||
@@ -1293,6 +1373,14 @@ export async function verifyMechanicalEvidence(input) {
                 return false;
             const criterionText = criterion.toLowerCase();
             if (!criterionText.includes(change.toLowerCase()))
+                return false;
+            if (!criterionText.includes(rule.toLowerCase()))
+                return false;
+            const mentionedIds = criterionText.match(/[0-9a-f]{16}/gu) ?? [];
+            const allowedTaskIds = new Set([explicitTaskId, ...taskIds].filter((entry) => typeof entry === 'string'));
+            if (rule === 'task-review' &&
+                mentionedIds.length > 0 &&
+                !mentionedIds.some((entry) => allowedTaskIds.has(entry)))
                 return false;
             return true;
         }
@@ -1708,9 +1796,35 @@ export class GoalControllerRuntime {
                 }
             }
         }
+        const ownerBlockStale = (() => {
+            if (goal === undefined ||
+                eventHistory === undefined ||
+                goal.phase !== 'blocked' ||
+                goal.blockedReason?.code !== 'owner-action-required') {
+                return false;
+            }
+            for (let index = events.length - 1; index >= 0; index -= 1) {
+                const event = events[index];
+                if (event?.type !== 'goal/change')
+                    continue;
+                const data = event.data;
+                if (data.operation !== 'block' || data.goal?.phase !== 'blocked')
+                    continue;
+                const blockGoalId = typeof data.goal?.id === 'string'
+                    ? data.goal.id
+                    : typeof data.ref?.id === 'string'
+                        ? data.ref.id
+                        : undefined;
+                const blockObjective = typeof data.goal?.objective === 'string' ? data.goal.objective : undefined;
+                return ((blockGoalId !== undefined && blockGoalId !== goal.id) ||
+                    (blockObjective !== undefined && blockObjective !== goal.objective));
+            }
+            return false;
+        })();
         if (goal !== undefined &&
             goal.phase === 'blocked' &&
             goal.blockedReason?.code === 'owner-action-required' &&
+            !ownerBlockStale &&
             (previousRecord === undefined || previousRecord.blocker === undefined)) {
             const base = previousRecord ??
                 createRecord(agent.id, goalLike(goal), now, historyUnavailable ? undefined : detectExplicitRoundLimit(events));
@@ -1829,6 +1943,7 @@ export class GoalControllerRuntime {
             agentRunning: agent.status === 'running',
             ownerResumeConfirmed: resumeScan.confirmed,
             ownerResumePending: resumeScan.pending,
+            ...(ownerBlockStale ? { ownerBlockStale: true } : {}),
             ...(blockerResolved === undefined ? {} : { blockerResolved }),
             ...(blockerCheck === undefined ? {} : { blockerCheck }),
             ...(trigger.options?.technicalWaitUntil === undefined
@@ -2051,8 +2166,20 @@ export class GoalControllerRuntime {
                         updated = mutate(() => this.host.goals.pause(agent, goalRef(goal)));
                     }
                     catch {
-                        const active = mutate(() => this.host.goals.resume(agent, goalRef(goal)));
-                        updated = mutate(() => this.host.goals.pause(agent, goalRef(active)));
+                        let target = goal;
+                        let temporaryCap;
+                        if (target.roundsStarted >= target.maxGoalRounds) {
+                            temporaryCap = target.roundsStarted + 1;
+                            target = mutate(() => this.host.goals.edit(agent, goalRef(target), { maxGoalRounds: temporaryCap }));
+                        }
+                        const active = mutate(() => this.host.goals.resume(agent, goalRef(target)));
+                        let paused = mutate(() => this.host.goals.pause(agent, goalRef(active)));
+                        if (temporaryCap !== undefined && goal.maxGoalRounds !== temporaryCap) {
+                            paused = mutate(() => this.host.goals.edit(agent, goalRef(paused), {
+                                maxGoalRounds: goal.maxGoalRounds,
+                            }));
+                        }
+                        updated = paused;
                     }
                     if (agent.status === 'running')
                         this.cancelAgent(agent, 'user');
@@ -2105,7 +2232,15 @@ export class GoalControllerRuntime {
             }
             else if (action.kind === 'resume') {
                 if (goal.phase === 'blocked' || goal.phase === 'paused') {
-                    updated = mutate(() => this.host.goals.resume(agent, goalRef(goal)));
+                    let target = goal;
+                    if (target.phase === 'blocked' &&
+                        target.roundsStarted >= target.maxGoalRounds &&
+                        record.explicitRoundLimit === undefined) {
+                        target = mutate(() => this.host.goals.edit(agent, goalRef(target), {
+                            maxGoalRounds: target.maxGoalRounds + this.config.roundCeilingIncrement,
+                        }));
+                    }
+                    updated = mutate(() => this.host.goals.resume(agent, goalRef(target)));
                 }
             }
             else if (action.kind === 'edit-cap') {
@@ -2113,6 +2248,9 @@ export class GoalControllerRuntime {
                     updated = mutate(() => this.host.goals.edit(agent, goalRef(goal), {
                         maxGoalRounds: action.maxGoalRounds,
                     }));
+                    if (updated.phase === 'blocked' && updated.roundsStarted < updated.maxGoalRounds) {
+                        updated = mutate(() => this.host.goals.resume(agent, goalRef(updated)));
+                    }
                 }
             }
             if (updated === undefined)
@@ -2160,9 +2298,10 @@ export class GoalControllerRuntime {
                     attempt: undefined,
                     nextDueAt: this.now(),
                     blocker: undefined,
-                    nextAction: action.kind === 'edit-cap'
-                        ? record.nextAction
-                        : 'Resume after owner dependency cleared and continue eligible work.',
+                    nextAction: record.nextAction ??
+                        (action.kind === 'edit-cap'
+                            ? undefined
+                            : 'Continue eligible work toward the current objective.'),
                     lastDecision: action.kind === 'edit-cap'
                         ? {
                             at: this.now(),
@@ -2333,7 +2472,7 @@ export class GoalControllerRuntime {
                 record?.state === 'COMPLETED' ||
                 goal.phase === 'paused' ||
                 goal.phase === 'complete') {
-                return { kind: 'reject' };
+                return next();
             }
             if (state.turnHasGoalRound && record?.attempt?.status === 'admitted')
                 return next();
@@ -2475,6 +2614,7 @@ export class GoalControllerRuntime {
                         if (record === undefined) {
                             record = recovered;
                             guardState.record = record;
+                            guardState.persistPending = true;
                         }
                         else {
                             const merged = [...(record.uncertainEffects ?? [])];
@@ -2486,6 +2626,7 @@ export class GoalControllerRuntime {
                             if (merged.length > 0) {
                                 record = { ...record, uncertainEffects: merged };
                                 guardState.record = record;
+                                guardState.persistPending = true;
                             }
                         }
                     }
@@ -2498,6 +2639,7 @@ export class GoalControllerRuntime {
                     if (settled !== undefined) {
                         record = settled;
                         guardState.record = settled;
+                        guardState.persistPending = true;
                     }
                 }
             }
@@ -2805,7 +2947,12 @@ export class GoalControllerRuntime {
             return;
         }
         if (event.type === 'command/done') {
-            this.enqueue(state, { event: { kind: 'reconcile' } });
+            const commandId = event.data.commandId;
+            const history = trySessionEvents(state.agent);
+            if (history !== undefined &&
+                isOwnerResumeCommand(history, typeof commandId === 'string' ? commandId : undefined)) {
+                this.enqueue(state, { event: { kind: 'reconcile' } });
+            }
             return;
         }
         if (event.type === 'goal/change') {
@@ -2838,6 +2985,13 @@ export class GoalControllerRuntime {
         const goal = this.readGoal(agent);
         if (goal === undefined)
             return;
+        const currentRecord = state.record;
+        if (currentRecord?.state === 'PAUSED' ||
+            currentRecord?.state === 'COMPLETED' ||
+            goal.phase === 'paused' ||
+            goal.phase === 'complete') {
+            return;
+        }
         if (state.record?.attempt?.status === 'admitted' &&
             (state.turnHasGoalRound || agent.status === 'running')) {
             return;
@@ -2854,13 +3008,6 @@ export class GoalControllerRuntime {
             inbox.remove?.(message.id);
         }
         catch {
-            return;
-        }
-        const record = state.record;
-        if (record?.state === 'PAUSED' ||
-            record?.state === 'COMPLETED' ||
-            goal.phase === 'paused' ||
-            goal.phase === 'complete') {
             return;
         }
         const notice = subagentSettlementMessage(message);
@@ -2903,6 +3050,7 @@ export class GoalControllerRuntime {
             ...(event.goalId === undefined ? {} : { goalId: event.goalId }),
             ...(event.revision === undefined ? {} : { revision: event.revision }),
             ...(event.attemptId === undefined ? {} : { attemptId: event.attemptId }),
+            ...(event.independentWork === undefined ? {} : { independentWork: event.independentWork }),
             ...(event.dependency === undefined ? {} : { dependency: event.dependency }),
         };
         if (event.kind === 'dependency-cleared') {

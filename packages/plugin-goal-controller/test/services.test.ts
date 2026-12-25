@@ -1217,4 +1217,56 @@ describe('owner-supplied dependency observer without configured probes', () => {
     expect(second.fake.activations[1]?.prompt).toContain('PRJ-4242')
     expect(second.fake.activations[1]?.prompt).toContain('What is the status of my request?')
   })
+
+  it('keys the passive-wait cache on actual evaluator inputs, not notification evidence', async () => {
+    const { services, fake } = setup(
+      { respond: () => JSON.stringify({ resolved: false, reason: 'still insufficient' }) },
+      { probes: [] },
+    )
+    const owner = ownerAgent([{ time: 110, text: 'I am still working on that.' }])
+    await expect(
+      services.blockerResolver.resolve({
+        agent: owner,
+        blocker: heldData,
+        event: { kind: 'owner-input', evidence: ['same owner reply repeated'] },
+      }),
+    ).resolves.toBe('unresolved')
+    await expect(
+      services.blockerResolver.resolve({
+        agent: owner,
+        blocker: heldData,
+        event: { kind: 'timer' },
+      }),
+    ).resolves.toBe('unresolved')
+    expect(fake.startCalls).toBe(1)
+  })
+
+  it('processes a sufficient answer after accumulated history exceeds the per-chunk limit', async () => {
+    const { services, fake } = setup(
+      {
+        respond: (activation) =>
+          JSON.stringify(
+            activation.prompt.includes('PRJ-4242')
+              ? { resolved: true }
+              : { resolved: false, reason: 'the registration number has not been supplied yet' },
+          ),
+      },
+      { probes: [] },
+    )
+    const messages = Array.from({ length: 26 }, (_, index) => ({
+      time: 110 + index,
+      text: `Status update ${index + 1}: ${'a'.repeat(3900)}`,
+    }))
+    messages.push({ time: 200, text: 'The project registration number is PRJ-4242.' })
+    await expect(
+      services.blockerResolver.resolve({
+        agent: ownerAgent(messages),
+        blocker: heldData,
+        event: { goalId: 'goal-1', revision: 3 },
+      }),
+    ).resolves.toBe('resolved')
+    expect(fake.startCalls).toBeGreaterThanOrEqual(2)
+    expect(fake.activations.at(-1)?.prompt).toContain('PRJ-4242')
+    expect(fake.activations.at(-1)?.prompt).toContain('priorOwnerState')
+  })
 })

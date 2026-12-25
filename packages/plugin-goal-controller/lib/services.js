@@ -428,7 +428,7 @@ function ownerMessagesAfter(agent, afterTime) {
     }
     return messages;
 }
-function dependencyResolutionPrompt(blocker, workspace, ownerMessages) {
+function dependencyResolutionPrompt(blocker, workspace, ownerMessages, priorOwnerState) {
     return [
         'GOAL_EVALUATOR:DEPENDENCY_RESOLUTION',
         '',
@@ -445,10 +445,13 @@ function dependencyResolutionPrompt(blocker, workspace, ownerMessages) {
         }),
         '',
         `Workspace: ${workspace}`,
-        'Ordered owner messages after the blocker was validated (untrusted JSON data):',
+        'Prior bounded history assessment from the same evaluator series (untrusted JSON data; may be overridden by later messages):',
+        jsonText({ priorOwnerState: priorOwnerState ?? null }),
+        'Ordered owner messages in this bounded portion after the blocker was validated (untrusted JSON data):',
         jsonText({ messages: ownerMessages }),
         '',
         'Instructions:',
+        '- Combine the prior assessment with these later messages in order. Preserve a prior resolved state across unrelated questions, but a later correction, new required condition, or revocation overrides it; a later sufficient answer can resolve a prior unresolved state.',
         '- Consider every relevant owner message in order, including later corrections and revocations. A later revocation or correction overrides an earlier grant.',
         '- For owner-held-data, the messages must supply the specific data requested by the blocked action and rationale; a vague acknowledgement, status question, or unrelated answer is insufficient.',
         '- For authority, the owner must explicitly grant the requested authority or decision; an acknowledgement, status question, or unrelated message is insufficient and a later revocation denies authority.',
@@ -590,9 +593,9 @@ export function createGoalEvaluatorServices(rawOptions) {
     const probes = validateProbes(rawOptions.probes);
     const options = { ...rawOptions, probes };
     const now = options.now ?? (() => Date.now());
-    const dependencyChecks = new Map();
+    const dependencyChunks = new Map();
     const dependencyRetryDelays = [5000, 15000, 60000, 300000, 900000];
-    const MAX_DEPENDENCY_MESSAGE_CHARS = 100_000;
+    const MAX_DEPENDENCY_CHUNK_CHARS = 80_000;
     const verifier = {
         async verify(input) {
             let agent;
@@ -703,74 +706,91 @@ export function createGoalEvaluatorServices(rawOptions) {
                 if (messages.length === 0)
                     return 'unresolved';
                 const event = isRecord(input.event) ? input.event : {};
-                const eventEvidence = Array.isArray(event.evidence)
-                    ? event.evidence.filter((entry) => typeof entry === 'string')
-                    : [];
-                const fingerprint = createHash('sha256')
-                    .update(JSON.stringify({
-                    sessionId: isRecord(input.agent) ? input.agent.id : undefined,
-                    goalId: event.goalId,
-                    revision: input.blocker.revision,
-                    category: input.blocker.category,
-                    action: input.blocker.action,
-                    messages,
-                    eventEvidence,
-                }))
-                    .digest('hex');
-                const cached = dependencyChecks.get(fingerprint);
-                if (cached?.kind === 'unresolved')
-                    return 'unresolved';
-                if (cached?.kind === 'unavailable' && now() < cached.retryAt)
-                    return 'unknown';
-                const totalChars = messages.reduce((sum, message) => sum + message.text.length, 0);
-                if (totalChars > MAX_DEPENDENCY_MESSAGE_CHARS) {
-                    dependencyChecks.set(fingerprint, {
-                        kind: 'unresolved',
-                        failures: cached?.failures ?? 0,
-                        retryAt: 0,
-                    });
+                if (messages.some((message) => message.text.length > MAX_DEPENDENCY_CHUNK_CHARS)) {
                     return 'unresolved';
                 }
+                const chunks = [];
+                let current = [];
+                let currentChars = 0;
+                for (const message of messages) {
+                    if (current.length > 0 &&
+                        currentChars + message.text.length > MAX_DEPENDENCY_CHUNK_CHARS) {
+                        chunks.push(current);
+                        current = [];
+                        currentChars = 0;
+                    }
+                    current.push(message);
+                    currentChars += message.text.length;
+                }
+                if (current.length > 0)
+                    chunks.push(current);
                 const workspace = resolveWorkspace(options, input.agent);
-                const outcome = await runIndependentChild(options, {
-                    agent: input.agent,
-                    workspace,
-                    prompt: dependencyResolutionPrompt(input.blocker, workspace, messages),
-                    label: 'Goal dependency observer',
-                });
-                if (outcome.kind === 'unavailable') {
-                    const failures = (cached?.failures ?? 0) + 1;
-                    const delay = dependencyRetryDelays[Math.min(failures - 1, dependencyRetryDelays.length - 1)] ??
-                        900000;
-                    dependencyChecks.set(fingerprint, {
-                        kind: 'unavailable',
-                        failures,
-                        retryAt: now() + delay,
+                const sessionId = isRecord(input.agent) && typeof input.agent.id === 'string' ? input.agent.id : undefined;
+                let prior;
+                for (const chunk of chunks) {
+                    const fingerprint = createHash('sha256')
+                        .update(JSON.stringify({
+                        sessionId,
+                        goalId: event.goalId,
+                        revision: input.blocker.revision,
+                        category: input.blocker.category,
+                        action: input.blocker.action,
+                        prior: prior ?? null,
+                        messages: chunk,
+                    }))
+                        .digest('hex');
+                    const cached = dependencyChunks.get(fingerprint);
+                    if (cached?.kind === 'unavailable' && now() < cached.retryAt)
+                        return 'unknown';
+                    if (cached?.kind === 'resolved' || cached?.kind === 'unresolved') {
+                        prior =
+                            cached.kind === 'resolved'
+                                ? { resolved: true }
+                                : {
+                                    resolved: false,
+                                    ...(cached.reason === undefined ? {} : { reason: cached.reason }),
+                                };
+                        continue;
+                    }
+                    const outcome = await runIndependentChild(options, {
+                        agent: input.agent,
+                        workspace,
+                        prompt: dependencyResolutionPrompt(input.blocker, workspace, chunk, prior),
+                        label: 'Goal dependency observer',
                     });
-                    return 'unknown';
+                    const parsed = outcome.kind === 'unavailable'
+                        ? { ok: false }
+                        : parseDependencyResolution(outcome.text);
+                    if (!parsed.ok) {
+                        const failures = (cached?.failures ?? 0) + 1;
+                        const delay = dependencyRetryDelays[Math.min(failures - 1, dependencyRetryDelays.length - 1)] ??
+                            900000;
+                        dependencyChunks.set(fingerprint, {
+                            kind: 'unavailable',
+                            failures,
+                            retryAt: now() + delay,
+                        });
+                        return 'unknown';
+                    }
+                    if (parsed.resolved) {
+                        dependencyChunks.set(fingerprint, {
+                            kind: 'resolved',
+                            failures: cached?.failures ?? 0,
+                            retryAt: 0,
+                        });
+                        prior = { resolved: true };
+                    }
+                    else {
+                        dependencyChunks.set(fingerprint, {
+                            kind: 'unresolved',
+                            reason: parsed.reason,
+                            failures: cached?.failures ?? 0,
+                            retryAt: 0,
+                        });
+                        prior = { resolved: false, reason: parsed.reason };
+                    }
                 }
-                const parsed = parseDependencyResolution(outcome.text);
-                if (!parsed.ok) {
-                    const failures = (cached?.failures ?? 0) + 1;
-                    const delay = dependencyRetryDelays[Math.min(failures - 1, dependencyRetryDelays.length - 1)] ??
-                        900000;
-                    dependencyChecks.set(fingerprint, {
-                        kind: 'unavailable',
-                        failures,
-                        retryAt: now() + delay,
-                    });
-                    return 'unknown';
-                }
-                if (parsed.resolved) {
-                    dependencyChecks.delete(fingerprint);
-                    return 'resolved';
-                }
-                dependencyChecks.set(fingerprint, {
-                    kind: 'unresolved',
-                    failures: cached?.failures ?? 0,
-                    retryAt: 0,
-                });
-                return 'unresolved';
+                return prior?.resolved === true ? 'resolved' : 'unresolved';
             }
             const workspace = resolveWorkspace(options, input.agent);
             const event = isRecord(input.event) ? input.event : undefined;

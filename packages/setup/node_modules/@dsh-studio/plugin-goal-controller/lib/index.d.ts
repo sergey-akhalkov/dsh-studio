@@ -195,6 +195,7 @@ export interface GoalControllerService {
         readonly goalId?: string;
         readonly revision?: number;
         readonly attemptId?: string;
+        readonly independentWork?: boolean;
         readonly dependency?: DependencyReference;
     }): Promise<void>;
     status(sessionId: string): GoalStatusProjection;
@@ -280,6 +281,7 @@ export declare class GoalControllerRuntime {
         readonly goalId?: string;
         readonly revision?: number;
         readonly attemptId?: string;
+        readonly independentWork?: boolean;
         readonly dependency?: DependencyReference;
     }): Promise<void>;
     status(sessionId: string): GoalStatusProjection;

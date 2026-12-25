@@ -107,6 +107,7 @@ function createHarness(
     resolveBlocker?: (input: unknown) => unknown
     blockerCheck?: (input: unknown) => unknown
     failEdit?: number
+    strictTransitions?: boolean
     config?: Partial<ResolvedConfig>
     goal?: Partial<GoalView>
   } = {},
@@ -160,14 +161,26 @@ function createHarness(
     },
     pause: (_agent: FakeAgent, _ref: unknown) => {
       calls.push({ op: 'pause' })
+      if (options.strictTransitions === true && goal?.phase !== 'active') {
+        throw new Error('goal pause requires an active goal')
+      }
       return update({ phase: 'paused' })
     },
     resume: (_agent: FakeAgent, _ref: unknown) => {
       calls.push({ op: 'resume' })
+      if (options.strictTransitions === true) {
+        if (goal === undefined || goal.phase === 'complete')
+          throw new Error('goal resume requires a resumable goal')
+        if (goal.roundsStarted >= goal.maxGoalRounds)
+          throw new Error('goal resume refused: exhausted maxGoalRounds')
+      }
       return update({ phase: 'active' })
     },
     block: (_agent: FakeAgent, _ref: unknown, reason: { code: string; message: string }) => {
       calls.push({ op: 'block', request: reason })
+      if (options.strictTransitions === true && goal?.phase !== 'active') {
+        throw new Error('goal block requires an active goal')
+      }
       return update({ phase: 'blocked', blockedReason: reason })
     },
     complete: (_agent: FakeAgent, _ref: unknown) => {
@@ -1615,6 +1628,10 @@ describe('goal-controller helpers', () => {
       const wrongTreeId = '1111111111111111'
       const wrongTreeRecord = `.dsh/workflows/records/task-review/alpha/tasks/${wrongTreeId}.json`
       const failRecord = `.dsh/workflows/records/task-review/alpha/tasks/2222222222222222.json`
+      const p1Record = `.dsh/workflows/records/task-review/alpha/tasks/3333333333333333.json`
+      const p0Record = `.dsh/workflows/records/task-review/alpha/tasks/4444444444444444.json`
+      const conformanceP1Record =
+        '.dsh/workflows/records/task-review/alpha/tasks/5555555555555555.json'
       for (const file of [
         alphaRecord,
         betaRecord,
@@ -1622,6 +1639,9 @@ describe('goal-controller helpers', () => {
         incompleteRecord,
         wrongTreeRecord,
         failRecord,
+        p1Record,
+        p0Record,
+        conformanceP1Record,
       ]) {
         mkdirSync(join(workspace, file, '..'), { recursive: true })
       }
@@ -1668,6 +1688,39 @@ describe('goal-controller helpers', () => {
         ),
         'utf8',
       )
+      writeFileSync(
+        join(workspace, p1Record),
+        JSON.stringify(
+          workflowRecord({
+            taskId: '3333333333333333',
+            taskIds: ['3333333333333333'],
+            findings: [{ severity: 'P1', class: 'other', title: 'minor observation' }],
+          }),
+        ),
+        'utf8',
+      )
+      writeFileSync(
+        join(workspace, p0Record),
+        JSON.stringify(
+          workflowRecord({
+            taskId: '4444444444444444',
+            taskIds: ['4444444444444444'],
+            findings: [{ severity: 'P0', class: 'other', title: 'blocking finding' }],
+          }),
+        ),
+        'utf8',
+      )
+      writeFileSync(
+        join(workspace, conformanceP1Record),
+        JSON.stringify(
+          workflowRecord({
+            taskId: '5555555555555555',
+            taskIds: ['5555555555555555'],
+            findings: [{ severity: 'P1', class: 'spec-conformance', title: 'conformance gap' }],
+          }),
+        ),
+        'utf8',
+      )
       const portableAlpha = `openspec/changes/alpha/reviews/${taskId}.json`
       const portableBeta = `openspec/changes/beta/reviews/${taskId}.json`
       mkdirSync(join(workspace, 'openspec', 'changes', 'alpha', 'reviews'), { recursive: true })
@@ -1704,7 +1757,7 @@ describe('goal-controller helpers', () => {
           ],
         }),
       ).toEqual({ verified: true })
-      for (const ref of [alphaRecord, portableAlpha]) {
+      for (const ref of [alphaRecord, portableAlpha, p1Record]) {
         expect(
           await verifyMechanicalEvidence({
             workspace,
@@ -1729,6 +1782,8 @@ describe('goal-controller helpers', () => {
         incompleteRecord,
         wrongTreeRecord,
         failRecord,
+        p0Record,
+        conformanceP1Record,
       ]) {
         const result = await verifyMechanicalEvidence({
           workspace,
@@ -1746,6 +1801,45 @@ describe('goal-controller helpers', () => {
         })
         expect(result.verified, ref).toBe(false)
         expect(result.missing, ref).toEqual([criterion])
+      }
+      const unboundCriterion: GoalView = createGoal({
+        objective: 'Run the acceptance tests for alpha and publish alpha',
+      })
+      const onlyReview = await verifyMechanicalEvidence({
+        workspace,
+        goal: unboundCriterion,
+        criteria: ['Run task-review for alpha', 'publish alpha'],
+        evidence: [
+          {
+            criterion: 'Run task-review for alpha',
+            evidence: 'current task-review PASS for alpha',
+            kind: 'workflow',
+            ref: alphaRecord,
+            current: true,
+          },
+        ],
+      })
+      expect(onlyReview.verified).toBe(false)
+      expect(onlyReview.missing).toEqual(['publish alpha'])
+      for (const criterionText of [
+        'Run the acceptance tests for alpha',
+        'Run task-review for beta with artifact.txt',
+      ]) {
+        const result = await verifyMechanicalEvidence({
+          workspace,
+          goal: createGoal({ objective: criterionText }),
+          criteria: [criterionText],
+          evidence: [
+            {
+              criterion: criterionText,
+              evidence: 'workflow review evidence',
+              kind: 'workflow',
+              ref: alphaRecord,
+              current: true,
+            },
+          ],
+        })
+        expect(result.verified, criterionText).toBe(false)
       }
       for (const evidence of [
         [
@@ -3749,6 +3843,7 @@ describe('goal-controller review repair runtime regressions', () => {
     const blockedRevision = h.goal.revision
     await h.runtime.notify(h.agent.id, {
       kind: 'worker-event',
+      independentWork: true,
       detail: 'local test failure is independently fixable without the protected release API',
     })
     await h.flush()
@@ -4145,6 +4240,600 @@ describe('goal-controller review repair runtime regressions', () => {
     }
     expect(h.runtime.record(h.agent.id)?.state).toBe('WAITING_USER')
     expect(activations).toBe(1)
+  })
+
+  it('does not let a read before a write clear restored max-tokens uncertainty', async () => {
+    const h = createHarness({ goal: { roundsStarted: 1 } })
+    const events = h.agent.session.events
+    events.push(
+      { type: 'turn/start', seq: events.length, time: T0, data: { turn: 1 } },
+      {
+        type: 'user/message',
+        seq: events.length,
+        time: T0,
+        data: {
+          id: 'goal-round-1',
+          role: 'user',
+          content: [{ type: 'text', text: 'goal round' }],
+          source: { kind: 'goal', goalId: 'goal-1', revision: 1, round: 1 },
+        },
+      },
+      {
+        type: 'tool/call',
+        seq: events.length,
+        time: T0 + 1,
+        data: {
+          callId: 'read-before',
+          name: 'read',
+          arguments: JSON.stringify({ file_path: 'a.txt' }),
+        },
+      },
+      {
+        type: 'tool/result',
+        seq: events.length,
+        time: T0 + 2,
+        data: { message: { toolCallId: 'read-before', isError: false, content: [] } },
+      },
+      {
+        type: 'tool/call',
+        seq: events.length,
+        time: T0 + 3,
+        data: {
+          callId: 'write-after',
+          name: 'write',
+          arguments: JSON.stringify({ file_path: 'a.txt', content: 'changed' }),
+        },
+      },
+      {
+        type: 'tool/result',
+        seq: events.length,
+        time: T0 + 4,
+        data: { message: { toolCallId: 'write-after', isError: false, content: [] } },
+      },
+      {
+        type: 'turn/end',
+        seq: events.length,
+        time: T0 + 5,
+        data: { turn: 1, reason: { kind: 'max-tokens' } },
+      },
+    )
+    h.setNow(T0 + 10)
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    const record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.uncertainEffects).toEqual([
+      expect.objectContaining({ tool: 'write', resource: 'a.txt' }),
+    ])
+    const repeat = await h.runtime.preTool(
+      {
+        name: 'write',
+        agent: h.agent as never,
+        arguments: { file_path: 'a.txt', content: 'again' },
+      } as never,
+      async () => ({ kind: 'allow' }),
+    )
+    expect(repeat.kind).toBe('deny')
+  })
+
+  it('restores the full structured blocker action instead of truncating at sentence punctuation', async () => {
+    const h = createHarness({
+      blockerCheck: () => ({ ok: true }),
+      resolveBlocker: () => 'unresolved',
+    })
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    await h.admit(1)
+    const action = 'Approve the login prompt. Use only request 1234'
+    const proposal = {
+      category: 'mfa',
+      action,
+      ownerOnlyReason: 'Only the owner controls the MFA device. Use the registered phone.',
+      alternativesChecked: ['no authorized local bypass exists'],
+      dependentWork: ['submit the protected request'],
+      evidence: ['portal returned HTTP 403 mfa_required'],
+      independentWorkRemaining: false,
+      revision: 1,
+    }
+    await h.runtime.preTool(
+      {
+        name: 'update_goal',
+        agent: h.agent as never,
+        arguments: {
+          goal_id: 'goal-1',
+          revision: 1,
+          action: 'blocked',
+          blocked_reason: JSON.stringify(proposal),
+        },
+      } as never,
+      async () => ({ kind: 'allow' }),
+    )
+    await h.flush()
+    expect(h.runtime.record(h.agent.id)?.state).toBe('WAITING_USER')
+    const blockedGoal = JSON.parse(JSON.stringify(h.goal)) as GoalView
+    const seen: Array<{ action: string; category: string }> = []
+    const restarted = createHarness({
+      goal: blockedGoal,
+      resolveBlocker: (input: unknown) => {
+        const request = input as { blocker: { action: string; category: string } }
+        seen.push({ action: request.blocker.action, category: request.blocker.category })
+        return request.blocker.action === action && request.blocker.category === 'mfa'
+          ? 'resolved'
+          : 'unresolved'
+      },
+    })
+    restarted.agent.session.events.push(...h.agent.session.events)
+    await restarted.runtime.attach(restarted.agent as never)
+    await restarted.flush()
+    expect(seen).toContainEqual({ action, category: 'mfa' })
+    expect(seen.every((entry) => entry.action === action)).toBe(true)
+    const record = restarted.runtime.record(restarted.agent.id) as ExecutionRecord
+    expect(record.state).toBe('RUNNING')
+    expect(record.blocker).toBeUndefined()
+  })
+
+  it('scopes an unfinished owner resume to its goal and lets a later successful resume win', async () => {
+    const goal = createGoal({ phase: 'paused', revision: 2 })
+    const store = new MemoryRecordStore()
+    await store.put({
+      ...createRecord('session-1', goal, T0 - 10),
+      state: 'PAUSED',
+      pausedAt: T0 - 10,
+      stoppedAt: T0 - 10,
+      nextAction: undefined,
+      lastDecision: { at: T0 - 10, code: 'owner-stop', reason: 'owner stopped goal execution' },
+    })
+    const h = createHarness({ store, goal: { phase: 'paused', revision: 2 } })
+    const events = h.agent.session.events
+    events.push(
+      {
+        type: 'goal/change',
+        seq: events.length,
+        time: T0 - 30,
+        data: {
+          operation: 'create',
+          goal: {
+            id: 'goal-1',
+            revision: 1,
+            phase: 'active',
+            objective: 'Reach verified completion',
+          },
+        },
+      },
+      { type: 'turn/start', seq: events.length, time: T0 - 29, data: { turn: 1 } },
+      {
+        type: 'user/message',
+        seq: events.length,
+        time: T0 - 28,
+        data: { source: { kind: 'goal', goalId: 'goal-1', revision: 1, round: 1 } },
+      },
+      {
+        type: 'turn/end',
+        seq: events.length,
+        time: T0 - 27,
+        data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } },
+      },
+      {
+        type: 'goal/change',
+        seq: events.length,
+        time: T0 - 26,
+        data: { operation: 'pause', goal: { id: 'goal-1', revision: 2, phase: 'paused' } },
+      },
+    )
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    const push = (event: Record<string, unknown>) => {
+      const full = { ...event, seq: events.length, time: T0 }
+      events.push(full)
+      h.runtime.onSessionEvent(h.agent.session as never, full as never)
+    }
+    push({
+      type: 'command/run',
+      data: { commandId: 'cmd-old', name: 'goal', args: ' resume', source: { kind: 'user' } },
+    })
+    const rev3 = createGoal({ revision: 3 })
+    h.setGoal(rev3)
+    push({ type: 'goal/change', data: { operation: 'resume', goal: rev3 } })
+    await h.flush()
+    expect(h.runtime.record(h.agent.id)?.state).toBe('PAUSED')
+    expect(h.agent.messages).toHaveLength(0)
+    push({
+      type: 'command/run',
+      data: { commandId: 'cmd-new', name: 'goal', args: ' resume', source: { kind: 'user' } },
+    })
+    const rev4 = createGoal({ revision: 4 })
+    h.setGoal(rev4)
+    push({ type: 'goal/change', data: { operation: 'resume', goal: rev4 } })
+    await h.flush()
+    expect(h.runtime.record(h.agent.id)?.state).toBe('PAUSED')
+    expect(h.agent.messages).toHaveLength(0)
+    push({ type: 'command/done', data: { commandId: 'cmd-new', kind: 'success' } })
+    await h.flush()
+    const record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('RUNNING')
+    expect(h.agent.messages).toHaveLength(1)
+    expect(h.calls.some((call) => call.op === 'pause')).toBe(false)
+  })
+
+  it('ends an interrupted resume scope on clear and starts the replacement goal', async () => {
+    const h = createHarness({ goal: { revision: 1, phase: 'active' } })
+    const events = h.agent.session.events
+    const goalA = createGoal({ id: 'goal-a', revision: 1, phase: 'active' })
+    const activeA = createGoal({ id: 'goal-a', revision: 3, phase: 'active' })
+    const goalB = createGoal({ id: 'goal-b', revision: 1, phase: 'active' })
+    events.push(
+      { type: 'goal/change', seq: 0, time: T0 - 20, data: { operation: 'create', goal: goalA } },
+      {
+        type: 'command/run',
+        seq: 1,
+        time: T0 - 19,
+        data: { commandId: 'cmd-a', name: 'goal', args: ' resume', source: { kind: 'user' } },
+      },
+      {
+        type: 'goal/change',
+        seq: 2,
+        time: T0 - 18,
+        data: { operation: 'resume', goal: activeA },
+      },
+      {
+        type: 'goal/change',
+        seq: 3,
+        time: T0 - 17,
+        data: { operation: 'clear', cleared: { id: 'goal-a', revision: 4 } },
+      },
+      { type: 'goal/change', seq: 4, time: T0 - 16, data: { operation: 'create', goal: goalB } },
+    )
+    h.setGoal(goalB)
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    const record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.goalId).toBe('goal-b')
+    expect(record.state).toBe('RUNNING')
+    expect(h.agent.messages).toHaveLength(1)
+    expect(h.agent.messages[0]?.source.goalId).toBe('goal-b')
+  })
+
+  it('keeps read-only /goal status free of observer calls, mutations, or goal rounds', async () => {
+    let resolution: 'unresolved' | 'resolved' = 'unresolved'
+    const h = createHarness({
+      blockerCheck: () => ({ ok: true }),
+      resolveBlocker: () => resolution,
+    })
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    await h.admit(1)
+    const proposal = {
+      category: 'mfa',
+      action: 'Approve the MFA prompt',
+      ownerOnlyReason: 'Only the owner can approve MFA',
+      alternativesChecked: ['no authorized bypass exists'],
+      dependentWork: ['call the protected API'],
+      evidence: ['HTTP 403 mfa_required'],
+      independentWorkRemaining: false,
+      revision: 1,
+    }
+    await h.runtime.preTool(
+      {
+        name: 'update_goal',
+        agent: h.agent as never,
+        arguments: {
+          goal_id: 'goal-1',
+          revision: 1,
+          action: 'blocked',
+          blocked_reason: JSON.stringify(proposal),
+        },
+      } as never,
+      async () => ({ kind: 'allow' }),
+    )
+    await h.flush()
+    expect(h.runtime.record(h.agent.id)?.state).toBe('WAITING_USER')
+    resolution = 'resolved'
+    const before = JSON.stringify(h.runtime.record(h.agent.id))
+    const writesBefore = h.putOrder.filter((entry) => entry === 'put').length
+    const callsBefore = h.calls.length
+    const messagesBefore = h.agent.messages.length
+    const runEvent = {
+      type: 'command/run',
+      seq: h.agent.session.events.length,
+      time: T0 + 100,
+      data: { commandId: 'cmd-status', name: 'goal', args: '', source: { kind: 'user' } },
+    }
+    const doneEvent = {
+      type: 'command/done',
+      seq: h.agent.session.events.length + 1,
+      time: T0 + 101,
+      data: { commandId: 'cmd-status', kind: 'success' },
+    }
+    h.agent.session.events.push(runEvent, doneEvent)
+    h.runtime.onSessionEvent(h.agent.session as never, runEvent as never)
+    h.runtime.onSessionEvent(h.agent.session as never, doneEvent as never)
+    await h.flush()
+    expect(JSON.stringify(h.runtime.record(h.agent.id))).toBe(before)
+    expect(h.putOrder.filter((entry) => entry === 'put').length).toBe(writesBefore)
+    expect(h.calls.length).toBe(callsBefore)
+    expect(h.agent.messages).toHaveLength(messagesBefore)
+  })
+
+  it('invalidates a stale owner-action block after objective edit when recovering without a record', async () => {
+    const edited = createGoal({
+      revision: 3,
+      objective: 'Write a local summary only',
+      phase: 'blocked',
+      blockedReason: {
+        code: 'owner-action-required',
+        message:
+          'Owner action required (mfa): Confirm login. Only the owner can confirm login. Evidence: mfa_required.',
+      },
+      roundsStarted: 1,
+      maxGoalRounds: 10,
+    })
+    const h = createHarness({ goal: edited })
+    const events = h.agent.session.events
+    events.push(
+      {
+        type: 'goal/change',
+        seq: 0,
+        time: T0 - 30,
+        data: {
+          operation: 'create',
+          goal: { id: 'goal-1', revision: 1, phase: 'active', objective: 'Publish release' },
+        },
+      },
+      {
+        type: 'goal/change',
+        seq: 1,
+        time: T0 - 20,
+        data: {
+          operation: 'block',
+          goal: {
+            id: 'goal-1',
+            revision: 2,
+            phase: 'blocked',
+            objective: 'Publish release',
+            blockedReason: edited.blockedReason,
+          },
+        },
+      },
+      {
+        type: 'goal/change',
+        seq: 2,
+        time: T0 - 10,
+        data: {
+          operation: 'edit',
+          goal: {
+            id: 'goal-1',
+            revision: 3,
+            phase: 'blocked',
+            objective: edited.objective,
+            blockedReason: edited.blockedReason,
+          },
+        },
+      },
+    )
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    const record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('RUNNING')
+    expect(record.blocker).toBeUndefined()
+    expect(h.goal.phase).toBe('active')
+    expect(JSON.stringify(h.agent.messages[0]?.content)).toContain('Write a local summary only')
+  })
+
+  it('projects owner Stop on a blocked exhausted goal to paused using real Goal Service transitions', async () => {
+    const blocked = createGoal({
+      phase: 'blocked',
+      revision: 2,
+      roundsStarted: 1,
+      maxGoalRounds: 1,
+      blockedReason: {
+        code: 'owner-action-required',
+        message:
+          'Owner action required (mfa): Approve MFA. Only the owner can approve MFA. Evidence: mfa_required.',
+      },
+    })
+    const h = createHarness({
+      goal: blocked,
+      strictTransitions: true,
+      resolveBlocker: () => 'unresolved',
+    })
+    const events = h.agent.session.events
+    events.push(
+      {
+        type: 'goal/change',
+        seq: 0,
+        time: T0 - 20,
+        data: {
+          operation: 'create',
+          goal: { id: 'goal-1', revision: 1, phase: 'active', objective: blocked.objective },
+        },
+      },
+      { type: 'turn/start', seq: 1, time: T0 - 19, data: { turn: 1 } },
+      {
+        type: 'user/message',
+        seq: 2,
+        time: T0 - 18,
+        data: { source: { kind: 'goal', goalId: 'goal-1', revision: 1, round: 1 } },
+      },
+      {
+        type: 'turn/end',
+        seq: 3,
+        time: T0 - 17,
+        data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } },
+      },
+      {
+        type: 'goal/change',
+        seq: 4,
+        time: T0 - 16,
+        data: { operation: 'block', goal: blocked },
+      },
+    )
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    const record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('PAUSED')
+    expect(h.goal.phase).toBe('paused')
+    expect(h.goal.maxGoalRounds).toBe(1)
+    expect(h.agent.messages).toHaveLength(0)
+  })
+
+  it('raises the technical ceiling and resumes automatically when MFA resolves on an exhausted goal', async () => {
+    const blocked = createGoal({
+      phase: 'blocked',
+      revision: 2,
+      roundsStarted: 1,
+      maxGoalRounds: 1,
+      blockedReason: {
+        code: 'owner-action-required',
+        message:
+          'Owner action required (mfa): Approve MFA. Only the owner can approve MFA. Evidence: mfa_required.',
+      },
+    })
+    const h = createHarness({
+      goal: blocked,
+      strictTransitions: true,
+      resolveBlocker: () => 'resolved',
+    })
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    const record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('RUNNING')
+    expect(record.attempt?.round).toBe(2)
+    expect(record.blocker).toBeUndefined()
+    expect(h.goal.phase).toBe('active')
+    expect(h.goal.maxGoalRounds).toBe(1001)
+    expect(h.agent.messages).toHaveLength(1)
+  })
+
+  it('persists a quota retry recovered through preTool before the deferred startup runs', async () => {
+    const h = createHarness({ goal: { roundsStarted: 1 } })
+    const events = h.agent.session.events
+    events.push(
+      { type: 'turn/start', seq: events.length, time: T0, data: { turn: 1 } },
+      {
+        type: 'user/message',
+        seq: events.length,
+        time: T0,
+        data: {
+          id: 'recovered-round',
+          role: 'user',
+          content: [{ type: 'text', text: 'goal round' }],
+          source: { kind: 'goal', goalId: 'goal-1', revision: 1, round: 1 },
+        },
+      },
+      {
+        type: 'turn/end',
+        seq: events.length,
+        time: T0,
+        data: {
+          turn: 1,
+          reason: {
+            kind: 'error',
+            error: { code: 'RATE_LIMIT', message: 'slow down', providerRetryAfterMs: 60000 },
+          },
+        },
+      },
+    )
+    h.setNow(T0 + 30000)
+    await h.runtime.attach(h.agent as never)
+    const decision = await h.runtime.preTool(
+      {
+        name: 'read',
+        agent: h.agent as never,
+        arguments: { file_path: 'read-only.txt' },
+      } as never,
+      async () => ({ kind: 'allow' }),
+    )
+    expect(decision).toEqual({ kind: 'allow' })
+    await h.flush()
+    const persisted = h.store.get(h.agent.id)
+    expect(persisted?.state).toBe('RETRY_WAIT')
+    expect(persisted?.nextDueAt).toBe(T0 + 60000)
+  })
+
+  it('preserves ordinary parent settlement delivery after the controlled goal is completed', async () => {
+    const h = createHarness({ goal: { phase: 'complete', revision: 2 } })
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    expect(h.runtime.record(h.agent.id)?.state).toBe('COMPLETED')
+    const notice = {
+      id: 'completed-child-notice',
+      role: 'user',
+      content: [{ type: 'text', text: 'ordinary follow-up result after completed goal' }],
+      source: {
+        kind: 'subagent-settled',
+        form: 'notice',
+        senderSessionId: 'child-after-complete',
+        summary: 'Background subagent finished',
+        stopReason: 'completed',
+      },
+    }
+    h.agent.inbox.nextTurn.push({ id: notice.id })
+    h.runtime.onInboxInserted(h.agent as never, notice as never)
+    expect(h.agent.inbox.nextTurn.some((entry) => entry.id === notice.id)).toBe(true)
+    let nextCalled = 0
+    const delivered = await h.runtime.preStep(
+      { agent: h.agent as never, messages: [notice as never] },
+      async () => {
+        nextCalled += 1
+        return { kind: 'enter', messages: [notice as never] }
+      },
+    )
+    expect(delivered).toMatchObject({ kind: 'enter' })
+    expect(nextCalled).toBe(1)
+    expect(h.runtime.record(h.agent.id)?.progress).toEqual([])
+  })
+
+  it('keeps WAITING_USER when a parent subagent result reports no independent work', async () => {
+    const h = createHarness({ blockerCheck: () => ({ ok: true }) })
+    await h.runtime.attach(h.agent as never)
+    await h.flush()
+    await h.admit(1)
+    await h.runtime.preTool(
+      {
+        name: 'update_goal',
+        agent: h.agent as never,
+        arguments: {
+          goal_id: 'goal-1',
+          revision: 1,
+          action: 'blocked',
+          blocked_reason: JSON.stringify({
+            category: 'mfa',
+            action: 'Approve the MFA prompt',
+            ownerOnlyReason: 'Only the owner can approve the MFA prompt',
+            alternativesChecked: ['no authorized bypass exists'],
+            dependentWork: ['publish the protected release'],
+            evidence: ['portal returned mfa_required'],
+            independentWorkRemaining: false,
+            revision: 1,
+          }),
+        },
+      } as never,
+      async () => ({ kind: 'allow' }),
+    )
+    await h.flush()
+    expect(h.runtime.record(h.agent.id)?.state).toBe('WAITING_USER')
+    const notice = {
+      id: 'blocked-child-notice',
+      role: 'user',
+      content: [
+        { type: 'text', text: 'Still blocked on the same MFA. No independent work remains.' },
+      ],
+      source: {
+        kind: 'subagent-settled',
+        form: 'notice',
+        senderSessionId: 'blocked-child',
+        summary: 'Background subagent finished',
+        stopReason: 'completed',
+      },
+    }
+    h.agent.inbox.nextTurn.push({ id: notice.id })
+    h.runtime.onInboxInserted(h.agent as never, notice as never)
+    await h.flush()
+    const record = h.runtime.record(h.agent.id) as ExecutionRecord
+    expect(record.state).toBe('WAITING_USER')
+    expect(record.blocker?.category).toBe('mfa')
+    expect(record.progress.join(' ')).toContain('No independent work remains')
+    expect(h.agent.messages).toHaveLength(1)
+    expect(h.calls.some((call) => call.op === 'resume')).toBe(false)
   })
 })
 

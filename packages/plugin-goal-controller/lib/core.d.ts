@@ -149,6 +149,7 @@ export interface ControllerEventBase {
     readonly goalId?: string;
     readonly revision?: number;
     readonly attemptId?: string;
+    readonly independentWork?: boolean;
     /** Optional binding for a dependency-resolution proof. */
     readonly dependency?: DependencyReference;
 }
@@ -233,6 +234,7 @@ export interface DecisionOptions {
     readonly reconcileIntervalMs?: number;
     readonly ownerResumeConfirmed?: boolean;
     readonly ownerResumePending?: boolean;
+    readonly ownerBlockStale?: boolean;
     readonly historyUnavailable?: boolean;
 }
 export type GoalAction = {

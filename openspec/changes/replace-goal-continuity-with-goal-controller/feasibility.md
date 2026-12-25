@@ -52,7 +52,7 @@ blocker.
 | 1.1 | Pass | Dump-config proved the stock driver disabled while goal, command-goal, tool-goal, and agent-loop remained enabled. Real headless probe created a goal through `create_goal` and executed attributed goal rounds, and the added `goal_command_dispatcher` probe invokes `/goal` through the real DSH command dispatcher (`ctx.commands.execute`, `command/run`/`command/done` journaled, `Goal created`) with `goal-round-driver` disabled and the legacy supervisor absent; the controller executed one attributed round and completed with verified evidence. This row records the isolated exclusive-startup probe; the shipped setup now activates the same target composition (see 6.1 and Closure status), while the earlier baseline composition is retained only for the downgrade rehearsal. |
 | 1.2 | Pass | Headless probe journaled `goal/change create`, then controller `user/message` with source `{kind:"goal", goalId, revision, round:1}`; DSH counted round 1. Model `update_goal complete` hit `tools/pre-execute` and was denied with "Completion is a proposal for Goal Controller verification"; it was not committed. In the isolated web host, round 2 failed default verification, round 3's structured login/MFA-style blocker was accepted, `goal/change block` advanced to phase `blocked` revision 2 with `blockedReason.code=owner-action-required`, and the persisted record ended `WAITING_USER` with the validated blocker at revision 2. |
 | 1.3 | Pass | After headless exit, an isolated `dsh web --no-open --port 0` Host started on the same temporary `DSH_HOME`; cold discovery found the unfinished persisted session, restored it through `sessionController.resolveAgent`, and ran round 2 and then round 3 with no owner message. Log excerpts: `user/message goal ... round:2`, `turn/end {"kind":"completed"}`, `user/message goal ... round:3`, then `event goal/change block phase=blocked rev=2`. |
-| 1.4 | Pass | Real isolated DSH 0.2.2-rc.2 runs via `scripts/goal-controller-acceptance.ts`: `crash_before_admission` persists a queued claim, kills the process before admission, and restart admits round 1 exactly once; `crash_after_admission_missing_ack` journals the admitted goal message, kills the process, strips the persisted `admitted` acknowledgement to simulate a crash before ack, and restart reconciles admission from session history without resubmitting round 1 (recovery continues at round 2); `durable_owner_stop_restart` persists PAUSED from UI Stop and keeps it across restart and an ordinary message with no new goal round. Deterministic runtime tests additionally cover queue/pre-step rejection, expired claims, and stale duplicate messages. |
+| 1.4 | Pass | Real isolated DSH 0.2.2-rc.2 runs via `scripts/goal-controller-acceptance.ts`: `crash_before_admission` persists a queued claim, kills the process before admission, and restart admits round 1 exactly once; `crash_after_admission_missing_ack` journals the admitted goal message, kills the process, reconstructs the exact pre-acknowledgement persisted record (`queued`, no admission markers, `attempt-claimed`) bound to that journaled message id, and restart reconciles admission without resubmitting round 1 (recovery continues at round 2 with a distinct message id); `durable_owner_stop_restart` persists PAUSED from UI Stop and keeps it across restart and an ordinary message with no new goal round. Deterministic runtime tests additionally cover queue/pre-step rejection, expired claims, and stale duplicate messages. |
 | 1.5 | Pass | `stress_100_and_50` runs in one live isolated profile with `goal.defaultMaxGoalRounds: 5` and `roundCeilingIncrement: 1000`: the controller emits live `goal/change edit` edits for ceilings `5 -> 1005 -> 2005 -> 3005 -> 4005 -> 5005`, then continues in the same Host through 5002 single-admission rounds (50 transient provider failures, 4951 intermediate answers, verified completion) in about 290 seconds. No process restart or manual extension crosses the former absolute 5000-round ceiling. |
 | 1.6 | Pass | Isolated crash/restart, ceiling continuation, fault-injection, verification and end-to-end acceptance evidence is recorded below on DSH 0.2.2-rc.2. Production `goalControllerVerifier`, `goalControllerBlockerVerifier`, and `goalControllerBlockerResolver` services are mounted by the shipped controller, the evaluator child is restricted read-only before its first step, the read-only `goal-evaluator` preset is in the target composition, the native `/goal` result carries the read-only execution projection, and `installed_setup_owner_mfa` plus `installed_setup_blocker_refused` prove the packed installed setup. `pnpm validate:composition` passes in target mode. Test-only providers remain injectable only with `mountProviders: false` for package fault tests. |
 
@@ -160,7 +160,7 @@ labels; temp artifacts are deleted on success and kept under the OS temp
 directory on failure. Historical reruns recorded 12/12 (2026-12-19), 13/13
 (2026-12-21), 16/16 and 17/17 (2026-12-25 production-closure iterations). The
 final review-repair closure run on 2026-12-25 with DSH `0.2.2-rc.2` CLI:
-**26/26 scenarios passed**, and `pnpm validate:composition` passed in target
+**27/27 scenarios passed**, and `pnpm validate:composition` passed in target
 mode.
 
 | Scenario | Gate tasks | Observed outcome |
@@ -172,7 +172,8 @@ mode.
 | `worker_event_technical_wait` | 7.2 | A standalone worker `notify(worker-event, technicalWaitUntil)` observably changed the live record (`technical-wait`, `nextDueAt`, preserved attempt, no competing wake) without an independent provider failure; the scenario fails when `notify` is a no-op. |
 | `repeated_blocker_checks` | 4.1, 4.7, 7.1 | Four production independent blocker-verifier checks on one goal: all proposals refused, no `WAITING_USER` or blocked phase, diagnosis rounds continued, and the goal completed verified. |
 | `crash_before_admission` | 1.4, 7.3 | Process exited 137 with a persisted `RUNNING` claim `queued` and zero admitted goal messages; restart removed the stale queued message, claimed once, and completed with round 1 admitted exactly once. |
-| `crash_after_admission_missing_ack` | 1.4, 7.3 | Process exited 137 after the goal round was journaled and streamed; test rewrote persisted attempt status back to `queued` and removed `admittedAt`/`turn`; restart reconstructed admission from session history, did not duplicate round 1, reconciled the uncertain outcome with diagnosis, continued at round 2 and completed. |
+| `crash_after_admission_missing_ack` | 1.4, 7.3 | Process exited 137 after the goal round was journaled and streamed; the persisted record was reconstructed as the exact pre-acknowledgement state (`queued`, no `admittedAt`/`turn`, `lastDecision.code=attempt-claimed`) while the journal retained the admitted round-1 message id. Assertions bound attempt id/messageId/goalId/revision to that journaled message; restart reconstructed admission without duplicating round 1, kept the original id, used a distinct id for round 2, continued with diagnosis, and completed. |
+| `cold_discovery_restart` | 1.3 | First process left an active persisted goal at `RETRY_WAIT`. The second isolated Host (`dsh web` profile, no driver create/resume call and no owner message) used its real `sessionController` discovery to attach the unloaded session, automatically dispatched and admitted round 2, verified the existing artifact, and reached `COMPLETED`; driver logged only `AUTO_DISCOVERY_WAIT`/`ROUND`/`DRIVER_DONE auto-discovery`. |
 | `crash_after_side_effect` | 7.3 | Real `write` tool created `side-effect.txt`; process exited 137 before turn end; restart wake contained `diagnose=true inspect=true` and unknown-outcome next action; next round inspected the existing file, did not repeat the write, and verified completion using that artifact. File content remained one recorded effect; round 1 still admitted once. |
 | `restart_before_retry_dispatch` | 7.3 | Provider failure left durable `RETRY_WAIT` with a future due time; process stopped; restart after due time dispatched the retry automatically and completed, with rounds 1 and 2 each admitted once. No lost obligation. |
 | `owner_pause_during_retry_wait_restart` | 4.6, 7.4 | Owner pause raced a durable retry wait; the old due timer and Host restart produced no wake or model round and the paused goal stayed durable. |
@@ -252,8 +253,18 @@ mode.
   Workflows completion-guard regressions cover `WORKER_DEGRADED` and pending
   owner-intake refusals through `workflowsGoalGuard`; Loop Guard/Workflows/
   working-principles tests cover controller-mode non-competing behavior.
-  Goal Controller package suites: 193 tests passed; specified focused
-  integration suites: 87 tests passed. Full isolated acceptance `26/26` passed,
+  Second-wave repairs also cover read-before-write ordering for restored
+  uncertainty, structured blocker markers preserving punctuated actions,
+  scoped/superseded resume commands, stale blocked-reason invalidation after
+  objective edit, read-only `/goal` status without observer/mutation/dispatch,
+  chunked owner history with cached bounded decisions and structured
+  independent-work confirmation, complete Workflows PASS eligibility (only
+  non-blocking P1 observations; no P0/spec-conformance) bound to the required
+  review action/criterion/change, preserved ordinary parent results after
+  completion, and real Goal Service transitions for Stop on a blocked exhausted
+  goal plus technical-ceiling renewal on dependency resolution.
+  Goal Controller package suites: 212 tests passed; specified focused
+  integration suites: 109 tests passed. Full isolated acceptance `27/27` passed,
   including 5002 real rounds, four independent blocker checks on one goal,
   queue rejection, worker-event technical wait, owner Stop/edit races during
   retry/recovery/verification with restart, installed blocker refusal, and the
@@ -261,10 +272,10 @@ mode.
   Full `pnpm check` on the final tree passed: 483 test files, 10,448 tests
   passed, 17 skipped; `pnpm gen:check` and `pnpm validate:repo` also passed.
 - **Acceptance result**: full isolated suite on DSH 0.2.2-rc.2, 2026-12-25:
-  **26/26 scenarios passed**, including `reachable_completion`,
+  **27/27 scenarios passed**, including `reachable_completion`,
   `independent_semantic_verification`, `stress_100_and_50`,
   `fault_injection_real_loop`, `queue_rejected_real_loop`,
-  `worker_event_technical_wait`, `repeated_blocker_checks`, crash/restart
+  `worker_event_technical_wait`, `repeated_blocker_checks`, `cold_discovery_restart`, crash/restart
   scenarios, owner Stop/edit races during retry/recovery/pending verification,
   `durable_owner_stop_restart`, `objective_edit_race`,
   `restart_during_verification`, `synthetic_local_owner_mfa`,

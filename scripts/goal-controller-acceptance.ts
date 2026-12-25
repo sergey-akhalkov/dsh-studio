@@ -333,10 +333,12 @@ function runScenario(
   env: ScenarioEnv,
   extra: Record<string, string>,
   timeoutMs = 60000,
+  options: { readonly web?: boolean } = {},
 ): RunOutcome {
-  const args = [`--profile`, env.profile ?? 'headless', `--patch`, `"${env.patch}"`, `start`].join(
-    ' ',
-  )
+  const args =
+    options.web === true
+      ? ['web', '--patch', `"${env.patch}"`, '--no-open', '--port', '0'].join(' ')
+      : [`--profile`, env.profile ?? 'headless', `--patch`, `"${env.patch}"`, 'start'].join(' ')
   const cli = env.cli.replace(/^"|"$/g, '')
   // Quote only an executable path: cmd treats a quoted multi-word command such as the `pnpm dlx` default as one path.
   const cliPath = /^[A-Za-z]:[\\/]/u.test(cli) || cli.includes('\\') || /^\.{0,2}[\\/]/u.test(cli)
@@ -563,16 +565,6 @@ function readRecord(env: ScenarioEnv): JsonObject | undefined {
   if (file === undefined) return undefined
   const parsed = JSON.parse(readFileSync(file, 'utf8')) as { record?: JsonObject }
   return parsed.record
-}
-
-function overrideRecord(env: ScenarioEnv, mutate: (record: JsonObject) => void): boolean {
-  const file = recordFile(env)
-  if (file === undefined) return false
-  const parsed = JSON.parse(readFileSync(file, 'utf8')) as { record?: JsonObject }
-  if (parsed.record === undefined) return false
-  mutate(parsed.record)
-  writeFileSync(file, JSON.stringify(parsed, null, 2), 'utf8')
-  return true
 }
 
 function seedPriorContinuityState(env: ScenarioEnv, sessionId: string): string {
@@ -1165,26 +1157,60 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
         }),
         30000,
       )
+      const state = JSON.parse(readFileSync(env.stateFile, 'utf8')) as { sessionId?: string }
+      if (typeof state.sessionId !== 'string') throw new Error('crash session id missing')
+      const recordPath = recordFile(env)
+      if (recordPath === undefined) throw new Error('crashed record file missing')
+      const storedRecordFile = JSON.parse(readFileSync(recordPath, 'utf8')) as {
+        record?: JsonObject
+      }
+      const originalRecord = storedRecordFile.record
+      const originalAttempt = originalRecord?.attempt as JsonObject | undefined
+      if (storedRecordFile.record === undefined || originalAttempt === undefined) {
+        throw new Error('crashed record lacks an attempt')
+      }
+      originalAttempt.status = 'queued'
+      delete originalAttempt.admittedAt
+      delete originalAttempt.turn
+      storedRecordFile.record.lastDecision = {
+        at: Number(originalAttempt.claimedAt),
+        code: 'attempt-claimed',
+        reason: `attempt ${String(originalAttempt.id)} claimed for goal round 1`,
+      }
+      writeFileSync(recordPath, JSON.stringify(storedRecordFile, null, 2), 'utf8')
+      const preRecord = storedRecordFile.record
+      const beforeJournal = readSessionJournal(env.home, state.sessionId)
+      const roundOne = beforeJournal.find((event) => {
+        if (event.type !== 'user/message') return false
+        const data = event.data as JsonObject | undefined
+        const source = data?.source as JsonObject | undefined
+        return source?.kind === 'goal' && Number(source.round) === 1
+      })
       const checks: ScenarioResult['checks'] = []
       check(
         checks,
-        'goal round was admitted and journaled before crash',
+        'process crashed after admission was journaled but before the controller acknowledged it',
         regexCount(first.log, /MOCK GOAL_MSG round=1 /g) === 1 &&
-          first.log.includes('CRASH after-admit'),
+          first.log.includes('CRASH after-admit') &&
+          first.status !== 0,
         `status=${String(first.status)}`,
       )
-      const patched = overrideRecord(env, (record) => {
-        const attempt = record.attempt as JsonObject | undefined
-        if (attempt !== undefined) {
-          attempt.status = 'queued'
-          delete attempt.admittedAt
-          delete attempt.turn
-        }
-      })
+      const queuedAttempt = preRecord?.attempt as JsonObject | undefined
+      const roundOneData = roundOne?.data as JsonObject | undefined
+      const roundOneSource = roundOneData?.source as JsonObject | undefined
       check(
         checks,
-        'persisted admission acknowledgement was removed to simulate crash before ack',
-        patched,
+        'persisted record is a complete queued claim bound to the journaled round message without admission acknowledgement',
+        preRecord?.state === 'RUNNING' &&
+          queuedAttempt?.status === 'queued' &&
+          queuedAttempt?.admittedAt === undefined &&
+          queuedAttempt?.turn === undefined &&
+          (preRecord?.lastDecision as JsonObject | undefined)?.code === 'attempt-claimed' &&
+          queuedAttempt?.messageId === roundOneData?.id &&
+          queuedAttempt?.goalId === roundOneSource?.goalId &&
+          queuedAttempt?.revision === roundOneSource?.revision &&
+          queuedAttempt?.round === 1,
+        JSON.stringify({ record: preRecord, roundOne: roundOneData }),
       )
       const second = runScenario(
         env,
@@ -1214,7 +1240,106 @@ const scenarios: Array<{ name: string; run: () => ScenarioResult }> = [
         'recovery continued with a new round',
         regexCount(combined, /MOCK GOAL_MSG round=2 /g) === 1,
       )
+      const afterJournal = readSessionJournal(env.home, state.sessionId)
+      const goalMessages = afterJournal.filter((event) => {
+        if (event.type !== 'user/message') return false
+        const source = (event.data as JsonObject | undefined)?.source as JsonObject | undefined
+        return source?.kind === 'goal'
+      })
+      const ids = goalMessages.map((event) => String((event.data as JsonObject).id))
+      const rounds = goalMessages.map((event) => {
+        const source = (event.data as JsonObject).source as JsonObject
+        return Number(source.round)
+      })
+      check(
+        checks,
+        'the admitted round kept its message identity and the next round used a distinct id',
+        ids.length === 2 &&
+          new Set(ids).size === 2 &&
+          ids[0] === queuedAttempt?.messageId &&
+          ids[1] !== queuedAttempt?.messageId &&
+          JSON.stringify(rounds) === JSON.stringify([1, 2]),
+        JSON.stringify({ ids, rounds, queuedAttempt }),
+      )
       return finish('crash_after_admission_missing_ack', checks)
+    },
+  },
+  {
+    name: 'cold_discovery_restart',
+    run: () => {
+      const env = makeEnv('cold_discovery_restart', {
+        retryDelaysMs: [1500, 3000, 6000, 12000, 24000],
+        reconcileIntervalMs: 500,
+      })
+      const first = runScenario(
+        env,
+        base({
+          GC_GOAL_COMMAND: 'Acceptance objective: write goal-artifact.txt',
+          GC_SEND_TASK: '0',
+          GC_SCENARIO: 'retry_once',
+          GC_EXIT_ON: 'retry',
+          GC_TIMEOUT_MS: '30000',
+        }),
+        20000,
+      )
+      const firstRecord = readRecord(env)
+      const state = JSON.parse(readFileSync(env.stateFile, 'utf8')) as { sessionId?: string }
+      if (typeof state.sessionId !== 'string') throw new Error('cold discovery session id missing')
+      const checks: ScenarioResult['checks'] = []
+      check(
+        checks,
+        'first process left a persisted unfinished retry-wait session without an owner message',
+        first.status === 0 &&
+          first.log.includes('DRIVER_DONE retry') &&
+          firstRecord?.state === 'RETRY_WAIT' &&
+          regexCount(first.log, /MOCK GOAL_MSG round=1 /g) === 1,
+        `status=${String(first.status)}`,
+      )
+      writeFileSync(
+        join(env.workspace, 'goal-artifact.txt'),
+        'pre-existing artifact for the cold-discovery continuation\n',
+        'utf8',
+      )
+      const second = runScenario(
+        env,
+        base({
+          GC_SCENARIO: 'basic',
+          GC_NO_DRIVER_RESUME: '1',
+          GC_SEND_TASK: '0',
+          GC_TIMEOUT_MS: '45000',
+        }),
+        60000,
+        { web: true },
+      )
+      const afterFirst = second.log.slice(first.log.length)
+      const record = readRecord(env)
+      const goalMessages = readSessionJournal(env.home, state.sessionId).filter((event) => {
+        if (event.type !== 'user/message') return false
+        const source = (event.data as JsonObject | undefined)?.source as JsonObject | undefined
+        return source?.kind === 'goal'
+      })
+      check(
+        checks,
+        'second Host attached no driver-created or driver-resumed agent and sent no owner message',
+        second.status === 0 &&
+          afterFirst.includes('AUTO_DISCOVERY_WAIT') &&
+          !afterFirst.includes('ATTACHED') &&
+          !afterFirst.includes('CREATE_GOAL') &&
+          !afterFirst.includes('DRIVER_ERROR'),
+        `status=${String(second.status)}`,
+      )
+      check(
+        checks,
+        'Host cold discovery restored the unloaded session and automatically ran the next round to verified completion',
+        afterFirst.includes('AUTO_DISCOVERY_ROUND round=2') &&
+          afterFirst.includes('DRIVER_DONE auto-discovery') &&
+          record?.state === 'COMPLETED' &&
+          regexCount(second.log, /MOCK GOAL_MSG round=1 /g) === 1 &&
+          regexCount(second.log, /MOCK GOAL_MSG round=2 /g) === 1 &&
+          goalMessages.length === 2,
+        `record=${JSON.stringify(record)} logTail=${afterFirst.slice(-500)}`,
+      )
+      return finish('cold_discovery_restart', checks)
     },
   },
   {
