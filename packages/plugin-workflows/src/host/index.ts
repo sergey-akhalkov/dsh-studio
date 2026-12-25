@@ -4561,6 +4561,7 @@ export function apply(
       ? (turnSteps.get(obligation.session) ?? facts?.steps ?? 0)
       : (facts?.steps ?? 0)
     if (obligation.definition.id === 'retro') {
+      if (current === undefined) return true
       const state = timeoutRetroState(
         obligation.workspace,
         obligation.session,
@@ -8617,10 +8618,8 @@ export function apply(
           )
         : undefined
     let taskReviewUnits =
-      preparedTaskSelection !== undefined &&
-      preparedTaskSelection.delta.length > 0 &&
-      changedName !== undefined
-        ? await reviewUnits(workspace, changedName)
+      preparedTaskSelection !== undefined && changedName !== undefined
+        ? await reviewUnits(workspace, changedName).catch(() => undefined)
         : undefined
     if (stopped()) return false
     let releaseAdmission = async (): Promise<void> => undefined
@@ -8691,9 +8690,7 @@ export function apply(
           taskPlanCreated,
         )
         taskReviewUnits =
-          preparedTaskSelection.delta.length > 0
-            ? await reviewUnits(workspace, changedName)
-            : undefined
+          await reviewUnits(workspace, changedName).catch(() => undefined)
         if (stopped()) return false
       }
     }
@@ -8759,8 +8756,7 @@ export function apply(
         /(?:^|\/)tasks\.md$/u.test(event.subject) &&
         storedAuth !== undefined
       ) {
-        const reconciledUnits =
-          taskReviewUnits ?? (await reviewUnits(workspace, changedName).catch(() => undefined))
+        const reconciledUnits = taskReviewUnits
         if (stopped()) return false
         if (reconciledUnits !== undefined) {
           const title =
