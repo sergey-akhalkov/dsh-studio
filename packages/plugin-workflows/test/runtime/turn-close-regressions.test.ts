@@ -780,10 +780,12 @@ describe('turn-close regressions', () => {
         closeWarning?: {
           timeoutMs?: number
           reason?: string
+          queueWaitMs?: number
           blockingTicket?: { ticket?: number; kind?: string; ageMs?: number } | null
         }
       }
       expect(health.closeWarning?.timeoutMs).toBe(30_000)
+      expect(health.closeWarning?.queueWaitMs).toBeGreaterThan(0)
       expect(health.closeWarning?.reason).toContain('30 seconds')
       expect(health.closeWarning?.reason).not.toContain('120 seconds')
       expect(String(health.closeWarning?.reason).length).toBeLessThanOrEqual(300)
@@ -945,6 +947,13 @@ describe('turn-close regressions', () => {
         // The fourth call happens only after expiry: retro becomes applicable
         // and must join the retained outcome without another warning or deadline.
         await emitToolResult(host, 'read', 'post-expiry-read', { file_path: 'notes.md' })
+        await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1, signal: stop.signal })
+        expect(pendingSteers(steerTexts(host.steers))).toHaveLength(1)
+        expect(
+          steerTexts(host.steers).filter((text) =>
+            text.includes('workflows close preparation timeout'),
+          ),
+        ).toHaveLength(1)
       } finally {
         await release().catch(() => undefined)
         release = undefined

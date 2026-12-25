@@ -11503,6 +11503,7 @@ window.__ModuleLoader__.load({
       "health.healthy": "Listener healthy and matching events observed",
       "health.listeners": "listeners",
       "health.triggers": "triggers",
+      "health.journalWritable": "journal writable",
       "health.lastEvent": "last event",
       "health.lastCheck": "last check",
       "health.lastError": "last error",
@@ -16886,6 +16887,7 @@ window.__ModuleLoader__.load({
       const parts = [
         `${String(health.listenerCount)} ${t("health.listeners")}`,
         `${String(health.triggerCount)} ${t("health.triggers")}`,
+        `${t("health.journalWritable")}: ${health.journalWritable ? "yes" : "no"}`,
         `${t("health.lastEvent")}: ${formatTime(health.lastEventAt, t)}`,
         `${t("health.lastCheck")}: ${formatTime(health.lastCheckAt, t)}`
       ];
@@ -17168,7 +17170,7 @@ window.__ModuleLoader__.load({
                     size: "sm",
                     "data-run": runId,
                     onClick: () => props.onOpenRun(runId),
-                    children: t("events.openRun")
+                    children: `${t("events.openRun")} ${runId}`
                   }
                 )
               ]

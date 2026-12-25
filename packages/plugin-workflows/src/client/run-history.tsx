@@ -85,6 +85,7 @@ export function statusDetails(health: HealthView, t: Translate): string {
   const parts = [
     `${String(health.listenerCount)} ${t('health.listeners')}`,
     `${String(health.triggerCount)} ${t('health.triggers')}`,
+    `${t('health.journalWritable')}: ${health.journalWritable ? 'yes' : 'no'}`,
     `${t('health.lastEvent')}: ${formatTime(health.lastEventAt, t)}`,
     `${t('health.lastCheck')}: ${formatTime(health.lastCheckAt, t)}`,
   ]

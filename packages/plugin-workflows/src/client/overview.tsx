@@ -356,7 +356,7 @@ export function DefinitionHistory(props: {
                       data-run={runId}
                       onClick={() => props.onOpenRun(runId)}
                     >
-                      {t('events.openRun')}
+                      {`${t('events.openRun')} ${runId}`}
                     </Button>
                   )}
                 </li>

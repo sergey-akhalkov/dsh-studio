@@ -21473,6 +21473,8 @@ export function apply(ctx, config = {}, observers) {
                 : { lastAskOutcome: metrics.lastAskOutcome }),
             written: metrics?.written ?? 0,
             workers: metrics?.workers ?? 0,
+            minToolCalls: checkpointApplicability.minToolCalls,
+            requireWrite: checkpointApplicability.requireWrite,
         });
         return `${closeCoreRevision(workspace, sessionId, turn)}|${checkpointApplicable ? '1' : '0'}`;
     };
@@ -21798,6 +21800,9 @@ export function apply(ctx, config = {}, observers) {
                     prepared.timedOut = true;
                     retireClosePreparation(prepared, 'failed');
                     const elapsedMs = Date.now() - startedAt;
+                    if (prepared.phase === 'record-wait' && prepared.queueWaitMs <= 0) {
+                        prepared.queueWaitMs = elapsedMs;
+                    }
                     const blockingTicket = oldestPendingSignificantRecord(sessionId, Date.now());
                     const ticketDetail = blockingTicket === undefined
                         ? 'no incomplete significant record ticket is attributable'

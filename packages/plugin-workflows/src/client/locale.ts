@@ -17,6 +17,7 @@ export const EN: Record<string, string> = {
   'health.healthy': 'Listener healthy and matching events observed',
   'health.listeners': 'listeners',
   'health.triggers': 'triggers',
+  'health.journalWritable': 'journal writable',
   'health.lastEvent': 'last event',
   'health.lastCheck': 'last check',
   'health.lastError': 'last error',
