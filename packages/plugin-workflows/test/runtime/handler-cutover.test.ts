@@ -139,6 +139,20 @@ function steerTexts(steers: readonly unknown[]): string[] {
   )
 }
 
+function shellValue(workspace: string, exitCode = 0): Record<string, unknown> {
+  return {
+    kind: 'foreground',
+    cwd: workspace,
+    exitCode,
+    signal: null,
+    timedOut: false,
+    aborted: false,
+    timeoutMs: 120_000,
+    stdout: { text: '', truncated: false },
+    stderr: { text: '', truncated: false },
+  }
+}
+
 function closeBoundaries(): TurnCloseBoundaries {
   return {
     sessionGeneration: 1,
@@ -221,7 +235,9 @@ describe('handler zero-latency cutover', () => {
           agent: host.agent,
           turn: 1,
           step: 1,
-          messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+          messages: [
+            { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] },
+          ],
           signal: stop.signal,
         },
         async () => ({ kind: 'continue' }),
@@ -345,7 +361,13 @@ describe('handler zero-latency cutover', () => {
           agent: host.agent,
           turn: 1,
           step: 1,
-          messages: [{ role: 'user', content: [{ type: 'text', text: 'do work' }] }],
+          messages: [
+            {
+              role: 'user',
+              source: { kind: 'user' },
+              content: [{ type: 'text', text: 'do work' }],
+            },
+          ],
           signal: stop.signal,
         },
         async () => ({ kind: 'continue' }),
@@ -392,7 +414,9 @@ describe('handler zero-latency cutover', () => {
             agent: host.agent,
             turn: 2,
             step: 1,
-            messages: [{ role: 'user', content: [{ type: 'text', text: 'next' }] }],
+            messages: [
+              { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'next' }] },
+            ],
             signal: new AbortController().signal,
           },
           async () => ({ kind: 'continue' }),
@@ -438,6 +462,241 @@ describe('handler zero-latency cutover', () => {
     }
   })
 
+  it('lets a successful post-expiry check satisfy verify before the next turn finalizes', async () => {
+    const realSetTimeout = globalThis.setTimeout
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never, { verify: { commands: ['pnpm check'] } })
+    const stop = new AbortController()
+    try {
+      await host.emit('agent/created', { agent: host.agent, source: 'fresh' })
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 1,
+          step: 1,
+          messages: [
+            {
+              role: 'user',
+              source: { kind: 'user' },
+              content: [{ type: 'text', text: 'do work' }],
+            },
+          ],
+          signal: stop.signal,
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      for (let index = 0; index < 4; index += 1) {
+        await host.emit(
+          'tools/result',
+          {
+            agent: host.agent,
+            callId: `call-${String(index)}`,
+            name: index === 0 ? 'write' : 'read',
+            arguments:
+              index === 0 ? { file_path: 'src/app.ts', content: 'x' } : { file_path: 'notes.md' },
+          },
+          { isError: false, content: [{ type: 'text', text: 'ok' }] },
+        )
+      }
+      await new Promise((resolve) => realSetTimeout(resolve, 100))
+      const release = await acquireFileLock(workspace, 'admission', { timeoutMs: 5_000, pollMs: 5 })
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+      })
+      try {
+        const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
+        turnStopping?.({ agent: host.agent, turn: 1, signal: stop.signal })
+        await vi.advanceTimersByTimeAsync(30_500)
+        await new Promise((resolve) => realSetTimeout(resolve, 100))
+        expect(
+          steerTexts(host.steers).some((text) => text.includes('close preparation timeout')),
+        ).toBe(true)
+        await host.emit(
+          'tools/result',
+          {
+            agent: host.agent,
+            callId: 'late-check',
+            name: 'pwsh',
+            arguments: { command: 'pnpm check' },
+          },
+          {
+            isError: false,
+            content: [{ type: 'text', text: 'ok' }],
+            value: shellValue(workspace, 0),
+          },
+        )
+        await vi.advanceTimersByTimeAsync(1_000)
+        await host.emit(
+          'agent/pre-step',
+          {
+            agent: host.agent,
+            turn: 2,
+            step: 1,
+            messages: [
+              {
+                role: 'user',
+                source: { kind: 'user' },
+                content: [{ type: 'text', text: 'next' }],
+              },
+            ],
+            signal: new AbortController().signal,
+          },
+          async () => ({ kind: 'continue' }),
+        )
+        await vi.advanceTimersByTimeAsync(100)
+      } finally {
+        await release().catch(() => undefined)
+        vi.useRealTimers()
+      }
+      await new Promise((resolve) => realSetTimeout(resolve, 500))
+      const runsDirectory = join(workspace, '.dsh', 'workflows', 'runs')
+      const files = await readdir(runsDirectory).catch(() => [] as string[])
+      const runs = await Promise.all(
+        files
+          .filter((file) => file.endsWith('.json'))
+          .map(
+            async (file) =>
+              JSON.parse(await readFile(join(runsDirectory, file), 'utf8')) as {
+                definition: { id: string }
+                status: string
+                reason?: string
+              },
+          ),
+      )
+      const failed = runs.filter(
+        (run) =>
+          run.status === 'failed' && run.reason === 'unfulfilled (close preparation timeout)',
+      )
+      expect(failed.map((run) => run.definition.id)).toEqual(['retro'])
+    } finally {
+      vi.useRealTimers()
+      host.dispose()
+    }
+  })
+
+  it('reloads durable queued timeout outcomes after a host restart while admission is held', async () => {
+    const realSetTimeout = globalThis.setTimeout
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never, { verify: { commands: ['pnpm check'] } })
+    const stop = new AbortController()
+    let release: (() => Promise<void>) | undefined
+    let restarted: ReturnType<typeof fakeHost> | undefined
+    try {
+      await host.emit('agent/created', { agent: host.agent, source: 'fresh' })
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 1,
+          step: 1,
+          messages: [
+            {
+              role: 'user',
+              source: { kind: 'user' },
+              content: [{ type: 'text', text: 'do work' }],
+            },
+          ],
+          signal: stop.signal,
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      for (let index = 0; index < 4; index += 1) {
+        await host.emit(
+          'tools/result',
+          {
+            agent: host.agent,
+            callId: `call-${String(index)}`,
+            name: index === 0 ? 'write' : 'read',
+            arguments:
+              index === 0 ? { file_path: 'src/app.ts', content: 'x' } : { file_path: 'notes.md' },
+          },
+          { isError: false, content: [{ type: 'text', text: 'ok' }] },
+        )
+      }
+      await new Promise((resolve) => realSetTimeout(resolve, 100))
+      release = await acquireFileLock(workspace, 'admission', { timeoutMs: 5_000, pollMs: 5 })
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+      })
+      try {
+        const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
+        turnStopping?.({ agent: host.agent, turn: 1, signal: stop.signal })
+        await vi.advanceTimersByTimeAsync(30_500)
+        await new Promise((resolve) => realSetTimeout(resolve, 100))
+        expect(
+          steerTexts(host.steers).some((text) => text.includes('close preparation timeout')),
+        ).toBe(true)
+        // End turn 1 while admission remains held, then wait for the durable
+        // queued outcomes to be written independently of run storage.
+        await host.emit(
+          'agent/pre-step',
+          {
+            agent: host.agent,
+            turn: 2,
+            step: 1,
+            messages: [
+              {
+                role: 'user',
+                source: { kind: 'user' },
+                content: [{ type: 'text', text: 'next' }],
+              },
+            ],
+            signal: new AbortController().signal,
+          },
+          async () => ({ kind: 'continue' }),
+        )
+        await vi.advanceTimersByTimeAsync(100)
+        await new Promise((resolve) => realSetTimeout(resolve, 250))
+        const queued = await readdir(
+          join(workspace, '.dsh', 'workflows', 'timeout-outcomes'),
+        ).catch(() => [] as string[])
+        expect(queued.filter((file) => file.endsWith('.json')).length).toBeGreaterThanOrEqual(2)
+      } finally {
+        vi.useRealTimers()
+      }
+      host.dispose()
+      restarted = fakeHost(workspace)
+      apply(restarted.ctx as never, { verify: { commands: ['pnpm check'] } })
+      await restarted.emit('agent/created', { agent: restarted.agent, source: 'fresh' })
+      await new Promise((resolve) => realSetTimeout(resolve, 100))
+      await release()
+      release = undefined
+      const runsDirectory = join(workspace, '.dsh', 'workflows', 'runs')
+      const deadline = Date.now() + 5_000
+      let failed: Array<{ definition: { id: string }; status: string; reason?: string }> = []
+      while (Date.now() < deadline) {
+        const files = await readdir(runsDirectory).catch(() => [] as string[])
+        const runs = await Promise.all(
+          files
+            .filter((file) => file.endsWith('.json'))
+            .map(
+              async (file) =>
+                JSON.parse(await readFile(join(runsDirectory, file), 'utf8')) as {
+                  definition: { id: string }
+                  status: string
+                  reason?: string
+                },
+            ),
+        )
+        failed = runs.filter(
+          (run) =>
+            run.status === 'failed' && run.reason === 'unfulfilled (close preparation timeout)',
+        )
+        if (failed.length >= 2) break
+        await new Promise((resolve) => realSetTimeout(resolve, 25))
+      }
+      expect(failed.map((run) => run.definition.id).sort()).toEqual(['retro', 'verify'])
+    } finally {
+      if (release !== undefined) await release().catch(() => undefined)
+      vi.useRealTimers()
+      restarted?.dispose()
+      host.dispose()
+    }
+  })
+
   it('does not turn pending probes into timeout failures before the deadline', async () => {
     const realSetTimeout = globalThis.setTimeout
     const workspace = await tempWorkspace()
@@ -452,7 +711,13 @@ describe('handler zero-latency cutover', () => {
           agent: host.agent,
           turn: 1,
           step: 1,
-          messages: [{ role: 'user', content: [{ type: 'text', text: 'do work' }] }],
+          messages: [
+            {
+              role: 'user',
+              source: { kind: 'user' },
+              content: [{ type: 'text', text: 'do work' }],
+            },
+          ],
           signal: stop.signal,
         },
         async () => ({ kind: 'continue' }),
@@ -484,7 +749,9 @@ describe('handler zero-latency cutover', () => {
             agent: host.agent,
             turn: 2,
             step: 1,
-            messages: [{ role: 'user', content: [{ type: 'text', text: 'next' }] }],
+            messages: [
+              { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'next' }] },
+            ],
             signal: new AbortController().signal,
           },
           async () => ({ kind: 'continue' }),
@@ -538,7 +805,9 @@ describe('handler zero-latency cutover', () => {
           agent: host.agent,
           turn: 1,
           step: 1,
-          messages: [{ role: 'user', content: [{ type: 'text', text: 'work' }] }],
+          messages: [
+            { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'work' }] },
+          ],
           signal: stop.signal,
         },
         async () => ({ kind: 'continue' }),
@@ -618,6 +887,17 @@ describe('handler zero-latency cutover', () => {
         'workflows state is being prepared automatically; close preparation is automatic and no action is needed. Continue any already-authorized repair work or finish your response. Concrete repair or operator guidance comes from the settled review disposition.',
       ])
       await new Promise((resolve) => realSetTimeout(resolve, 100))
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 1,
+          step: 2,
+          messages: [host.steers.at(-1)],
+          signal: stop.signal,
+        },
+        async () => ({ kind: 'continue' }),
+      )
       await host.emit(
         'tools/result',
         {

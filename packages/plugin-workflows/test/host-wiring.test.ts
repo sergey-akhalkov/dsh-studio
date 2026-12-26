@@ -1006,6 +1006,124 @@ describe('managed merge host services', () => {
   })
 })
 
+describe('fs.change evaluation reduction', () => {
+  it('evaluates the full catalog once per event and only matching conditionals per involved change', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const changes = ['auth', 'billing', 'cache']
+    for (const change of changes) {
+      const directory = join(workspace, 'openspec', 'changes', change)
+      await mkdir(directory, { recursive: true })
+      await writeFile(join(directory, 'tasks.md'), '- [ ] Pending task\n', 'utf8')
+      await writeFile(join(directory, 'proposal.md'), '# Proposal\n', 'utf8')
+    }
+    const involvement = join(workspace, '.dsh', 'workflows', 'involvement')
+    await mkdir(involvement, { recursive: true })
+    await writeFile(
+      join(involvement, 'session-1.json'),
+      `${JSON.stringify({ changes, at: 1 })}\n`,
+      'utf8',
+    )
+    const definition = (
+      id: string,
+      options: { readonly conditional?: boolean; readonly mismatch?: boolean } = {},
+    ): Record<string, unknown> => ({
+      v: 1,
+      id,
+      name: id,
+      version: 1,
+      trigger: {
+        kind: 'fs.change',
+        match: {
+          path: options.mismatch
+            ? 'openspec/changes/{name}/not-tasks.md'
+            : 'openspec/changes/{name}/tasks.md',
+        },
+        mode: 'shadow',
+        dedupe: 'turn',
+        ...(options.conditional === true
+          ? { condition: { '==': [{ var: 'session.involved' }, true] } }
+          : {}),
+      },
+      settings: {
+        allowModelStart: true,
+        risk: 'low',
+        gateOwnership: 'own',
+        maxBlocks: 3,
+        allowIntent: false,
+      },
+      steps: [
+        {
+          id: 'confirm',
+          title: 'Confirm',
+          executor: 'main',
+          prompt: 'Confirm.',
+          evidence: { kind: 'file', path: 'openspec/changes/{name}/proposal.md' },
+          next: 'end',
+          blockTurnClose: true,
+        },
+      ],
+    })
+    const definitions = [
+      ...Array.from({ length: 5 }, (_unused, index) =>
+        definition(`fs-reduction-unconditional-${String(index)}`),
+      ),
+      ...Array.from({ length: 3 }, (_unused, index) =>
+        definition(`fs-reduction-conditional-${String(index)}`, { conditional: true }),
+      ),
+      definition('fs-reduction-mismatch', { mismatch: true }),
+    ]
+    const unregister = registerTestDefinition({
+      source: 'host-wiring-fs-reduction',
+      definitions,
+    })
+    try {
+      const evaluations: Array<{ id: string; reason?: string }> = []
+      const host = fakeHost(workspace)
+      apply(
+        host.ctx as never,
+        {},
+        {
+          journalAppended: (_workspace, record, rows) => {
+            if (record.kind !== 'fs.change') return
+            for (const row of rows) {
+              if (row.id.startsWith('definition:fs-reduction-')) evaluations.push(row)
+            }
+          },
+        },
+      )
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      await writeFile(
+        join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+        '- [x] Changed task\n',
+        'utf8',
+      )
+      host.fireFs()
+      await waitFor(() => evaluations.length > 0, 10_000)
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      const counts = new Map<string, number>()
+      for (const row of evaluations) counts.set(row.id, (counts.get(row.id) ?? 0) + 1)
+      for (let index = 0; index < 5; index += 1) {
+        expect(counts.get(`definition:fs-reduction-unconditional-${String(index)}`)).toBe(1)
+      }
+      for (let index = 0; index < 3; index += 1) {
+        expect(counts.get(`definition:fs-reduction-conditional-${String(index)}`)).toBe(3)
+      }
+      expect(counts.get('definition:fs-reduction-mismatch')).toBe(1)
+      expect(
+        evaluations.filter(
+          (row) =>
+            row.id === 'definition:fs-reduction-mismatch' && row.reason === 'filter-mismatch',
+        ),
+      ).toHaveLength(1)
+      expect(evaluations).toHaveLength(15)
+      host.dispose()
+    } finally {
+      unregister()
+    }
+  })
+})
+
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import { auditActive } from '../../../scripts/reviews-check.ts'
 import { type Definition, validateDefinition } from '../src/host/definitions.ts'
@@ -9460,7 +9578,11 @@ describe('intent production path', () => {
         turn: 3,
         step: 2,
         messages: [
-          { role: 'user', content: [{ type: 'text', text: 'Please start a new change for auth' }] },
+          {
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'Please start a new change for auth' }],
+          },
         ],
         signal: new AbortController().signal,
         modelSelection: { provider: 'p', model: 'm' },
@@ -9602,7 +9724,11 @@ describe('intent production path', () => {
         turn: 6,
         step: 1,
         messages: [
-          { role: 'user', content: [{ type: 'text', text: 'Please start a new change for auth' }] },
+          {
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'Please start a new change for auth' }],
+          },
         ],
         signal: new AbortController().signal,
         modelSelection: { provider: 'p', model: 'm' },
@@ -9749,7 +9875,11 @@ describe('intent engine opt-in', () => {
         turn: 4,
         step: 2,
         messages: [
-          { role: 'user', content: [{ type: 'text', text: 'Please start a new change for auth' }] },
+          {
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'Please start a new change for auth' }],
+          },
         ],
         signal: new AbortController().signal,
         modelSelection: { provider: 'p', model: 'm' },
@@ -23570,7 +23700,11 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
               turn: 1,
               step: 1,
               messages: [
-                { role: 'user', content: [{ type: 'text', text: 'repair the findings' }] },
+                {
+                  role: 'user',
+                  source: { kind: 'user' },
+                  content: [{ type: 'text', text: 'repair the findings' }],
+                },
               ],
               signal: stop.signal,
             },

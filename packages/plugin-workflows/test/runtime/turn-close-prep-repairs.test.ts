@@ -247,7 +247,7 @@ async function readJournal(workspace: string): Promise<Array<Record<string, unkn
 }
 
 function userMessage(text: string): Record<string, unknown> {
-  return { role: 'user', content: [{ type: 'text', text }] }
+  return { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] }
 }
 
 async function emitPreStep(
@@ -812,7 +812,7 @@ describe('turn-close preparation repairs', () => {
     }
   }, 20_000)
 
-  it('measures shared-wait and shared-hold separately for one admission acquisition', async () => {
+  it('keeps a filter-mismatched tool result in the diagnostic fast lane while admission is held', async () => {
     const workspace = await tempWorkspace()
     const unregister = definitionsRegistry.register({
       source: 'prep-repairs-admission',
@@ -830,47 +830,33 @@ describe('turn-close preparation repairs', () => {
     apply(host.ctx as never, { reviewAutostart: false })
     let release: (() => Promise<void>) | undefined
     try {
-      await emitPreStep(host, 1, 1, [])
+      await emitPreStep(host, 1, 1, [userMessage('work')])
       release = await acquireFileLock(workspace, 'admission', { timeoutMs: 5_000, pollMs: 5 })
       await emitToolResult(host, 'read', 'admission-read', { file_path: 'notes.md' })
-      await new Promise((resolve) => realSetTimeout(resolve, 800))
+      // The result matches no active trigger after filter evaluation, so it must
+      // reach the journal with its callId and filter-mismatch diagnostic before
+      // the held admission lock is released.
+      await waitUntil(async () => {
+        const records = await readJournal(workspace)
+        return (
+          records.some((record) => record.callId === 'admission-read') &&
+          records.some((record) => {
+            const triggers = record.triggers
+            return (
+              Array.isArray(triggers) &&
+              triggers.some(
+                (entry) =>
+                  typeof entry === 'object' &&
+                  entry !== null &&
+                  (entry as { id?: unknown }).id === 'definition:admission-measure' &&
+                  (entry as { reason?: unknown }).reason === 'filter-mismatch',
+              )
+            )
+          })
+        )
+      }, 'admission-held filtered tool result and filter-mismatch diagnostic')
       await release()
       release = undefined
-      await waitUntil(
-        async () =>
-          (await readJournal(workspace)).some((record) => record.callId === 'admission-read'),
-        'admission-held tool result',
-      )
-      await emitPreStep(host, 1, 2, [])
-      let phases: Array<{ phase?: string; start?: number; end?: number }> | undefined
-      await waitUntil(async () => {
-        const records = (await readJournal(workspace)).filter(
-          (entry) => entry.kind === 'agent/step-phases',
-        )
-        const spans = records.flatMap(
-          (record) =>
-            (record.phases as Array<{ phase?: string; start?: number; end?: number }>) ?? [],
-        )
-        phases = spans
-        return (
-          spans.some((span) => span.phase === 'shared-wait') &&
-          spans.some((span) => span.phase === 'shared-hold')
-        )
-      }, 'step phase record')
-      const spans = phases ?? []
-      const waits = spans.filter((span) => span.phase === 'shared-wait')
-      const holds = spans.filter((span) => span.phase === 'shared-hold')
-      expect(waits.length).toBeGreaterThanOrEqual(1)
-      expect(holds.length).toBeGreaterThanOrEqual(1)
-      for (const span of [...waits, ...holds]) {
-        expect(typeof span.start).toBe('number')
-        expect(typeof span.end).toBe('number')
-        expect(span.end).toBeGreaterThanOrEqual(span.start ?? 0)
-      }
-      const waitMs = (waits[0]?.end ?? 0) - (waits[0]?.start ?? 0)
-      const holdMs = (holds[0]?.end ?? 0) - (holds[0]?.start ?? 0)
-      expect(waitMs).toBeGreaterThanOrEqual(60)
-      expect(holdMs).toBeLessThan(waitMs)
     } finally {
       if (release !== undefined) await release().catch(() => undefined)
       host.dispose()

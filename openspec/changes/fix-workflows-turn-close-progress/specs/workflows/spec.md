@@ -100,9 +100,69 @@ Gate decisions SHALL be prepared in memory with explicit evaluatedThrough, defin
 - **THEN** the operation receives immediate PENDING or DENY with a reason and no protected mutation occurs
 - **AND** a subsequent operation requires its own current authorization after recovery
 
+### Requirement: Run lifecycle
+
+A run SHALL be persisted atomically under `.dsh/workflows/runs/<runId>.json` with definition, trigger,
+session, workspace, status, steps, and evidence. Status SHALL be `running`, `blocked`, `completed`,
+`failed`, `cancelled`, or `interrupted`. On startup, a run left `running` or `blocked` by a previous
+process SHALL be marked `interrupted` and MUST NOT be auto-completed. When the session that owns a run
+ends (its agent is disposed), its `running` or `blocked` runs SHALL be marked `interrupted` with a
+bounded reason; that path MUST NOT complete a run and MUST NOT change its step states. An advancement
+that was in flight when the session ended MUST NOT persist a non-interrupted state for that run: the
+engine records the ended run identity and re-checks it before and after persisting, replacing a stale
+advance with the interrupted state.
+
+The ordinary interruption rule has one narrow exception: a run whose deterministic obligation identity
+has been frozen by an actually expired close preparation and finalized as unfulfilled SHALL follow the
+terminal historical failure rule instead of ordinary interruption, including when its queued failure
+has not yet been persisted. Disposal MUST NOT overwrite that frozen obligation as `interrupted` or
+make it resumable; the authenticated historical failure with reason
+`unfulfilled (close preparation timeout)` takes precedence and is persisted exactly once. Ordinary
+runs not covered by such a frozen obligation retain interruption, resumability and all existing
+lifecycle behavior.
+
+#### Scenario: Run is durable
+
+- **WHEN** a step settles
+- **THEN** the run file is atomically replaced with the new state and remains readable after a restart
+
+#### Scenario: Restart marks unfinished runs
+
+- **WHEN** the plugin loads and finds a run left `running` by an earlier process
+- **THEN** it is marked `interrupted` with a bounded reason and is not completed automatically
+
+#### Scenario: Session end marks its runs interrupted
+
+- **WHEN** the session owning a `running` or `blocked` run is disposed
+- **THEN** the run is marked `interrupted` and stays resumable by id
+
+#### Scenario: Disposal after expiry preserves the historical failure
+
+- **WHEN** an actual close-preparation expiry froze an existing blocked `verify` run as unfulfilled and
+  the session is then disposed before the queued failure is persisted
+- **THEN** the frozen historical obligation takes precedence over ordinary interruption, the run is
+  not kept resumable as `interrupted`, and exactly one authenticated failure with reason
+  `unfulfilled (close preparation timeout)` is persisted
+- **AND** an unrelated blocked run in the same disposed session is still marked `interrupted` and
+  remains resumable
+
+#### Scenario: Cancellation is recorded
+
+- **WHEN** the user cancels a run
+- **THEN** its status becomes `cancelled` and the open step is recorded as cancelled
+
 ### Requirement: Run resume
 
 An `interrupted`, `blocked`, or `failed` run SHALL be resumable by run id at its pending step, except a run whose persisted failure reason is the historical close-preparation timeout `unfulfilled (close preparation timeout)`: resuming such a run MUST be refused without changing its status, reason, evidence, or step state, and the refusal names that terminal historical failure. Resuming a resumable run MUST NOT recreate a change directory, restart a resolved step, or start a second run; it SHALL re-evaluate only the pending step from durable state. A failed step SHALL be reopened with its failure evidence, reason, failure class, and attempt count cleared.
+
+Resuming a review step directly by run id SHALL pass through the same two-phase admission contract as
+review starts: authenticated history, readiness, conflict identity and coverage facts are prepared
+outside workspace admission and the run lock; admission is then used to revalidate currency,
+ownership, cancellation and live coverage before the authoritative resume commits. A live run that
+completely covers the requested review unit MUST be reused or named in the refusal instead of
+starting a duplicate; a partial live overlap MUST be refused naming the covering run id. Direct
+resume MUST NOT weaken the review guard, lose fixed run identity, or perform `integrationReadinessOf`
+inside the run lock.
 
 #### Scenario: Interrupted run resumes at its pending step
 
@@ -123,6 +183,15 @@ An `interrupted`, `blocked`, or `failed` run SHALL be resumable by run id at its
 
 - **WHEN** an interrupted intake is resumed after `create-change`
 - **THEN** the existing change directory is left in place and the pending `spec` step is re-evaluated
+
+#### Scenario: Direct resume respects live review coverage
+
+- **WHEN** an interrupted spec-review run R is resumed by id while a running spec-review run S covers
+  the same unit, or a live task review partially overlaps R's selected task ids
+- **THEN** direct resume prepares authenticated history, readiness and coverage outside admission and
+  the run lock, then under admission does not resume R
+- **AND** complete coverage names or reuses S, partial overlap refuses naming the covering run id,
+  and no stale or duplicate reviewer run is started
 
 ### Requirement: Model interface
 
@@ -223,7 +292,7 @@ fails it.
 
 ### Requirement: Immediate turn-close decision
 
-Workflows SHALL return a current close decision or an immediate bounded pending diagnostic for a live root turn within p95 5 ms and maximum 15 ms. The handler MUST NOT wait for background readiness or probe filesystem locks. Earlier preparation MAY collect reusable facts, but close-triggered runs and obligation application SHALL require an actual close observation.
+Workflows SHALL return a current close decision or an immediate bounded pending diagnostic for a live root turn within p95 5 ms and maximum 15 ms. The handler MUST NOT wait for background readiness or probe filesystem locks. Earlier preparation MAY collect reusable facts, but close-triggered runs and obligation application SHALL require an actual close observation. In the combined load scenario, the actual sequential return time of ordinary listeners SHALL also meet p95 2 ms and maximum 10 ms alongside close p95 5 ms and maximum 15 ms; measuring handler own work alone is insufficient.
 
 #### Scenario: Cold close under contention
 
@@ -275,6 +344,19 @@ Workflows SHALL maintain at most one current close preparation per workspace, se
 - **WHEN** the user stops the turn, the plugin is disposed or the session generation changes during preparation
 - **THEN** Workflows immediately revokes the affected preparation and unclaimed gate messages and signals cancellation to waiting and executing work
 - **AND** no late completion starts a reviewer, persists a gate outcome or resumes the stopped turn
+- **AND** Git, digest, settlement-readiness and review-diagnostic persistence operations tied to the attempt stop at cancellation, perform no later read or write, and never persist review mode or a preparation phase after cancellation
+
+#### Scenario: Another session's user message does not extend this close
+
+- **WHEN** session A has an unresolved close preparation and session B receives a genuine user message without changing workspace files or run state
+- **THEN** session A's preparation attempt and original deadline remain unchanged
+- **AND** session B's own session activity revision advances without reusing or cancelling session A's attempt
+
+#### Scenario: Nonmatching active trigger keeps an ordinary result in the diagnostic fast lane
+
+- **WHEN** an ordinary read result matches no active trigger after filter evaluation and workspace admission is held
+- **THEN** the result is journaled promptly with its `callId` without waiting for significant application admission
+- **AND** the nonmatching active definition still records its `filter-mismatch` evaluation
 
 ### Requirement: Limited turn-close preparation timeout
 
@@ -313,11 +395,30 @@ Workflows SHALL limit close preparation to 30 seconds including queue and admiss
 
 - **WHEN** the timed-out turn ends with applicable `retro` and `verify` obligations still unfulfilled and admission or the store remains unavailable
 - **THEN** Workflows queues each terminal outcome idempotently by deterministic obligation identity and allows the turn to finish without waiting for storage
+- **AND** before waiting for admission, Workflows durably persists each finalized terminal outcome in a host-authenticated queue independent of any run record, so a Host restart reloads the same outcomes
 - **AND** consuming the timeout warning or replacing the preparation cannot discard the queued outcomes
 - **AND** when admission is released and the store becomes writable, Workflows SHALL persist exactly one visible authenticated run and step failure per applicable obligation without requiring another event or a new trigger evaluation
 - **AND** each existing run is transitioned once or, if no run existed, its historical record is written directly in the existing terminal failure states with reason `unfulfilled (close preparation timeout)`
 - **AND** the records preserve the originating session, turn, identity, applicability context, evidence and prior violation history
 - **AND** the timeout produces no `PASS`, `VIOLATION`, cancellation, `completed` or `not-applicable` outcome
+
+#### Scenario: Host restart before admission release preserves queued outcomes
+
+- **WHEN** a timed-out code-writing turn ends with applicable unfulfilled `retro` and `verify` outcomes and the Host restarts while admission remains held and neither run exists
+- **THEN** the durable authenticated queue survives the restart and reloads both outcomes without another event
+- **AND** after admission is released, the restarted Host persists exactly one visible authenticated failure for each obligation, with no duplicate, approval, `PASS` or `VIOLATION`
+
+#### Scenario: Queued historical writes prepare history outside admission
+
+- **WHEN** queued timeout outcomes are ready to persist while authenticated history verification is slow or a run lock is held
+- **THEN** history and its revision proof are prepared before workspace admission
+- **AND** admission is held only to revalidate currency, recheck obligation identity and record state, and persist under the run lock, allowing an unrelated review start to proceed during preparation
+
+#### Scenario: A later successful verification satisfies an expired obligation
+
+- **WHEN** close preparation expires with an unfulfilled `verify` obligation and, before the originating turn actually ends, a foreground configured check succeeds after the last code write
+- **THEN** the latest originating-turn evidence is captured before metrics change, so the obligation is no longer unfulfilled when the turn ends
+- **AND** no historical timeout failure is queued for that satisfied obligation and the next turn starts without a stale timeout failure
 
 #### Scenario: Delayed observations cannot reactivate expired obligations
 
@@ -417,6 +518,12 @@ Workflows SHALL identify its synthetic pending-close and timeout continuations b
 - **WHEN** a `retro` run is cancelled during a logical close and an unchanged synthetic retry follows
 - **THEN** the existing checkpoint obligation identity is preserved and no replacement `retro` run starts solely from the retry
 
+#### Scenario: Cancelled retro is not restarted after trigger-key release
+
+- **WHEN** an activated `retro` obligation of a logical close is cancelled, its general trigger key is released, and a Workflows-owned pending continuation then produces an unchanged synthetic close for that turn
+- **THEN** the logical close retains the activated obligation identity separately from the general seen map and starts no replacement `retro` run
+- **AND** genuine new activity or a new logical close can still create a fresh obligation, and explicit review retries remain eligible
+
 #### Scenario: Genuine work follows a pending steer
 
 - **WHEN** a real user message, workspace mutation or actual run transition changes close inputs, even if its text resembles the pending diagnostic
@@ -479,6 +586,12 @@ Explicit and automatic review starts SHALL prepare authenticated history, readin
 - **THEN** each acquisition reports its queue wait and actual hold separately
 - **AND** preparation performed between acquisitions contributes to neither hold duration
 
+#### Scenario: Automatic work outside an open step records standalone admission timing
+
+- **WHEN** an automatic `fs.change` observation for an idle session acquires admission without an open step trace, including a retried `tasks.md` capture or a failed wait
+- **THEN** a bounded standalone trace records separate `shared-wait` and `shared-hold` spans for each acquisition
+- **AND** unrelated acquisitions continue to measure their own wait and hold without inheriting another operation's hold
+
 ### Requirement: Passive pending close diagnostic
 
 The pending readiness diagnostic SHALL be a passive notification, not a task. It MUST state that close preparation is automatic and MUST NOT say `retry close`, name `workflows start` as a closing remedy or require a tool call. It MAY tell the model to continue already-permitted repair work or finish its response. The diagnostic spends no refusal budget and creates no approval.
@@ -497,7 +610,7 @@ The pending readiness diagnostic SHALL be a passive notification, not a task. It
 
 ### Requirement: No-progress close activity
 
-Read-only/status steps and an all-suppressed `workflows start all:true` batch SHALL NOT count as genuine close activity. They MUST NOT advance external activity, invalidate the current preparation or open a new 30-second logical close. Only real user input, a workspace mutation or an actual run creation/transition starts fresh preparation.
+Read-only/status steps and an all-suppressed `workflows start all:true` batch SHALL NOT count as genuine close activity. They MUST NOT advance external activity, invalidate the current preparation or open a new 30-second logical close. Only real user input (a message whose producer source is `user` or `user-question-reply`), a workspace mutation or an actual run creation/transition starts fresh preparation. Service notifications and injected context from other producers MUST NOT renew close preparation. A confirmed successful Git commit changes close inputs and starts fresh preparation; `git status` and other read-only Git commands, failed commits and dry runs do not.
 
 #### Scenario: All-suppressed batch does not renew close preparation
 
@@ -511,6 +624,24 @@ Read-only/status steps and an all-suppressed `workflows start all:true` batch SH
 - **WHEN** the model answers a pending readiness diagnostic only with read-only or status tool calls
 - **THEN** Workflows keeps the same preparation attempt and original deadline
 - **AND** a later real workspace mutation still invalidates the stale preparation and starts fresh preparation for the new inputs
+
+#### Scenario: Service notification does not renew close preparation
+
+- **WHEN** a periodic service notification with a non-user producer source arrives between unchanged close attempts without a workspace mutation or run transition
+- **THEN** it is not treated as genuine user input and neither invalidates the preparation nor extends its original 30-second deadline
+- **AND** a real user message or `user-question-reply` in the same turn still counts as genuine user input
+
+#### Scenario: Arithmetic computation is not a workspace mutation
+
+- **WHEN** a shell command only evaluates a Bash arithmetic comparison such as `echo $(( 2 > 1 ))` under a held admission lock
+- **THEN** it is not recognized as a confirmed write, does not advance external activity, and does not start a new preparation attempt or extend the original deadline
+- **AND** a real output redirection or actual file write in a supported shell form is still recognized
+
+#### Scenario: Confirmed Git commit refreshes close preparation
+
+- **WHEN** a prepared source change is committed successfully after a timeout or during a pending close, changing the repository revision without another `git status` or file event
+- **THEN** the confirmed commit advances close inputs and starts fresh preparation for the new revision
+- **AND** a read-only Git command, a failed commit or a dry run does not refresh preparation
 
 #### Scenario: Read-only step makes checkpoint verification applicable inside one logical close
 
@@ -545,3 +676,9 @@ The timeout warning, health details and API SHALL render one actual 30-second de
 - **THEN** the warning and health/API details name the oldest incomplete significant ticket's event kind and age, with its identity only when bounded and redacted, or state explicitly that none is attributable
 - **AND** every warning/health/API field and message reports the actual 30-second deadline consistently and never pairs `30s` with `120 seconds`
 - **AND** the timeout message does not tell the model to call tools or retry closing
+
+#### Scenario: Suspicious blocking identity cannot erase timeout diagnostics
+
+- **WHEN** the pending significant record's identity resembles secret or credential material and would trigger journal payload redaction if embedded verbatim
+- **THEN** Workflows omits or replaces that identity with a safe marker before forming the warning
+- **AND** the persisted journal summary and health/API details retain the timeout deadline, phase, counters, event kind and age of the blocking ticket without turning the whole summary into a redacted payload

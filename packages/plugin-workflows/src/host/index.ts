@@ -277,7 +277,7 @@ import { readLocalReviewRecords } from './projection.js'
 import { registerActiveRunsContext, renderActiveRunsContext } from './prompt.js'
 import { readPendingPublications } from './publication-journal.js'
 import { issueCompletionReceipt, listReceipts } from './receipts.js'
-import { redactText } from './redact.js'
+import { redactPayload, redactText } from './redact.js'
 import { definitionsRegistry, type WorkflowsDefinitionsService } from './registry.js'
 import {
   cancelRun,
@@ -502,6 +502,12 @@ import {
   taskSections,
 } from './tasks.js'
 import {
+  listTimeoutOutcomes,
+  persistTimeoutOutcome,
+  removeTimeoutOutcome,
+  type TimeoutObligation,
+} from './timeout-outcomes.js'
+import {
   type DueReviewStart,
   executeWorkflowsTool,
   type ReviewLiveness,
@@ -527,6 +533,7 @@ import {
 } from './triggers.js'
 import {
   attributedChangeNames,
+  confirmedGitCommit,
   confirmedShellWritePaths,
   shellWritePaths,
 } from './write-attribution.js'
@@ -4178,6 +4185,8 @@ export function apply(
   }
   /** Turns whose active step is a Workflows-owned close continuation. */
   const syntheticCloseTurns = new Set<string>()
+  /** Obligations already activated by one logical close, independent of the general seen map. */
+  const logicalCloseObligations = new Map<string, Set<string>>()
   const closeStepEpochKey = (workspace: string, sessionId: string, turn: number): string =>
     `${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(turn)}`
   const clearSyntheticCloseTurnsForWorkspace = (workspace: string): void => {
@@ -4185,6 +4194,57 @@ export function apply(
     for (const key of [...syntheticCloseTurns]) {
       if (key.startsWith(prefix)) syntheticCloseTurns.delete(key)
     }
+    for (const key of [...logicalCloseObligations.keys()]) {
+      if (key.startsWith(prefix)) logicalCloseObligations.delete(key)
+    }
+  }
+  const logicalObligationKeyOf = (
+    definition: Definition,
+    event: DefinitionEvent,
+    capture?: string,
+  ): string | undefined => {
+    if (
+      definition.trigger.mode !== 'active' ||
+      definition.trigger.kind !== 'turn.stopping' ||
+      (definition.trigger.applicability !== 'checkpoint-required' &&
+        definition.trigger.applicability !== 'code-write')
+    ) {
+      return undefined
+    }
+    return obligationDedupeKey(definition.id, definition.trigger, event, capture)
+  }
+  const markLogicalCloseObligation = (
+    workspace: string,
+    event: DefinitionEvent,
+    definition: Definition,
+    capture?: string,
+    explicitKey?: string,
+  ): void => {
+    if (event.session === undefined || event.turn === undefined) return
+    const key = explicitKey ?? logicalObligationKeyOf(definition, event, capture)
+    if (key === undefined) return
+    const turnKey = closeStepEpochKey(workspace, event.session, event.turn)
+    let keys = logicalCloseObligations.get(turnKey)
+    if (keys === undefined) {
+      keys = new Set<string>()
+      logicalCloseObligations.set(turnKey, keys)
+      if (logicalCloseObligations.size > 1024) {
+        const oldest = logicalCloseObligations.keys().next().value
+        if (oldest !== undefined) logicalCloseObligations.delete(oldest)
+      }
+    }
+    keys.add(key)
+  }
+  const logicalCloseObligationActive = (
+    workspace: string,
+    session: string,
+    turn: number | undefined,
+    key: string | undefined,
+  ): boolean => {
+    if (turn === undefined || key === undefined) return false
+    return (
+      logicalCloseObligations.get(closeStepEpochKey(workspace, session, turn))?.has(key) === true
+    )
   }
   const bumpReviewState = (workspace: string): void => {
     if (inOwnClosePreparation()) return
@@ -4223,18 +4283,24 @@ export function apply(
       (workspaceExternalActivityEpochs.get(workspaceKey) ?? 0) + 1,
     )
   }
-  const bumpExternalActivity = (workspace: string, sessionId: string): void => {
+  const bumpSessionExternalActivity = (workspace: string, sessionId: string): void => {
     externalActivityEpochs.set(sessionId, (externalActivityEpochs.get(sessionId) ?? 0) + 1)
-    bumpWorkspaceExternalActivity(workspace)
     healthFor(workspace).clearCloseWarning(sessionId)
   }
+  const bumpExternalActivity = (workspace: string, sessionId: string): void => {
+    bumpSessionExternalActivity(workspace, sessionId)
+    bumpWorkspaceExternalActivity(workspace)
+  }
+  const GENUINE_USER_INPUT_SOURCES = new Set(['user', 'user-question-reply'])
   const hasGenuineUserInput = (messages: unknown): boolean =>
     Array.isArray(messages) &&
     messages.some(
       (message) =>
         isRecord(message) &&
         message.role === 'user' &&
-        !(isRecord(message.source) && message.source.kind === 'workflows-gate'),
+        isRecord(message.source) &&
+        typeof message.source.kind === 'string' &&
+        GENUINE_USER_INPUT_SOURCES.has(message.source.kind),
     )
   const recordedTurnStopPayloads = new WeakSet<object>()
   /** Synthetic close observations recorded through the normal event queue. */
@@ -4322,16 +4388,6 @@ export function apply(
     return undefined
   }
   const TIMEOUT_OBLIGATION_REASON = 'unfulfilled (close preparation timeout)'
-  interface TimeoutObligation {
-    readonly workspace: string
-    readonly session: string
-    readonly turn: number
-    readonly definition: { readonly id: string; readonly name: string; readonly version: number }
-    readonly steps: readonly string[]
-    readonly dedupeKey: string
-    readonly context: Readonly<Record<string, unknown>>
-    readonly capturedAt: number
-  }
   /** Applicability observed during a close attempt, before any deadline. */
   const capturedTimeoutObligations = new Map<string, TimeoutObligation[]>()
   /** Full checkpoint evaluation options and verdict observed for one turn. */
@@ -4412,6 +4468,7 @@ export function apply(
     }
   }
   const timeoutOutcomeQueue = new Map<string, TimeoutObligation>()
+  const durableTimeoutOutcomes = new Set<string>()
   const closedTimeoutOutcomes = new Map<string, TimeoutObligation>()
   let timeoutDrainTimer: ReturnType<typeof setInterval> | undefined
   let timeoutDraining = false
@@ -4585,11 +4642,7 @@ export function apply(
     }
     if (expired) {
       capturedTimeoutObligations.delete(turnKey)
-      const merged = new Map(
-        (expiredTimeoutObligations.get(turnKey) ?? []).map((entry) => [entry.dedupeKey, entry]),
-      )
-      for (const obligation of obligations) merged.set(obligation.dedupeKey, obligation)
-      if (merged.size > 0) expiredTimeoutObligations.set(turnKey, [...merged.values()])
+      if (obligations.length > 0) expiredTimeoutObligations.set(turnKey, obligations)
       else expiredTimeoutObligations.delete(turnKey)
       return
     }
@@ -4645,14 +4698,19 @@ export function apply(
     if (obligation.definition.id === 'verify') {
       const writeAt =
         (liveSameTurn ? metrics?.lastWriteAt : undefined) ??
+        facts?.lastWriteAt ??
         lastCodeWriteAt(calls, obligation.workspace) ??
         (obligation.context.applicability as { lastWriteAt?: number } | undefined)?.lastWriteAt
       const evidence = obligation.context.evidence as { lastCheckAt?: unknown } | undefined
-      const lastCheckAt = liveSameTurn
-        ? metrics?.lastCheckAt
-        : typeof evidence?.lastCheckAt === 'number'
-          ? evidence.lastCheckAt
-          : undefined
+      const storedCheckAt =
+        typeof evidence?.lastCheckAt === 'number' ? evidence.lastCheckAt : undefined
+      const latestCheckAt = [
+        liveSameTurn ? metrics?.lastCheckAt : undefined,
+        facts?.lastCheckAt,
+        storedCheckAt,
+      ].filter((value): value is number => typeof value === 'number')
+      const lastCheckAt =
+        latestCheckAt.length === 0 ? undefined : Math.max(...latestCheckAt)
       return verifyObligationUnfulfilled(verifySettings.commands, writeAt, lastCheckAt)
     }
     return false
@@ -4805,6 +4863,43 @@ export function apply(
         ) {
           continue
         }
+        if (!durableTimeoutOutcomes.has(queueKey)) {
+          if (await persistTimeoutOutcome(obligation.workspace, obligation, auth)) {
+            durableTimeoutOutcomes.add(queueKey)
+          }
+        }
+        const matchesObligation = (run: WorkflowRun): boolean =>
+          run.definition.id === obligation.definition.id &&
+          run.session === obligation.session &&
+          (run.dedupeKey === obligation.dedupeKey ||
+            run.triggerKeys?.includes(obligation.dedupeKey) === true)
+        const alreadyFailed = (run: WorkflowRun | undefined): boolean =>
+          run !== undefined &&
+          run.status === 'failed' &&
+          run.reason === TIMEOUT_OBLIGATION_REASON
+        const settleQueuedOutcome = async (): Promise<void> => {
+          timeoutOutcomeQueue.delete(queueKey)
+          durableTimeoutOutcomes.delete(queueKey)
+          await removeTimeoutOutcome(obligation.workspace, obligation)
+        }
+        // Prepare the complete authenticated history and its revision proof
+        // outside workspace admission and the run lock.
+        let listing: Awaited<ReturnType<typeof listAuthenticatedRunsReporting>>
+        try {
+          listing = await listAuthenticatedRunsReporting(obligation.workspace, auth, {
+            stopped: () => pluginDisposed,
+          })
+        } catch {
+          continue
+        }
+        // A partial or unproven read cannot prove a run is absent: keep the
+        // obligation queued and retry after the store is readable again.
+        if (!listing.complete || listing.revision === undefined) continue
+        const preparedExisting = listing.runs.find(matchesObligation)
+        if (alreadyFailed(preparedExisting)) {
+          await settleQueuedOutcome()
+          continue
+        }
         let release: (() => Promise<void>) | undefined
         try {
           // Historical outcomes belong to an ended turn; acquire real shared
@@ -4815,30 +4910,20 @@ export function apply(
         }
         try {
           if (pluginDisposed) return
-          let listing: Awaited<ReturnType<typeof listAuthenticatedRunsReporting>>
-          try {
-            listing = await listAuthenticatedRunsReporting(obligation.workspace, auth, {
-              stopped: () => pluginDisposed,
-            })
-          } catch {
-            continue
-          }
-          // A partial or unproven read cannot prove a run is absent: keep the
-          // obligation queued and retry after the store is readable again.
-          if (!listing.complete || listing.revision === undefined) continue
-          const existing = listing.runs.find(
-            (run) =>
-              run.definition.id === obligation.definition.id &&
-              run.session === obligation.session &&
-              (run.dedupeKey === obligation.dedupeKey ||
-                run.triggerKeys?.includes(obligation.dedupeKey) === true),
+          // Revalidate currency under admission with metadata-only work.
+          const proof = await readRunStoreProof(obligation.workspace, () => pluginDisposed).catch(
+            () => undefined,
           )
           if (
-            existing !== undefined &&
-            existing.status === 'failed' &&
-            existing.reason === TIMEOUT_OBLIGATION_REASON
+            proof === undefined ||
+            !proof.complete ||
+            proof.revision !== listing.revision
           ) {
-            timeoutOutcomeQueue.delete(queueKey)
+            continue
+          }
+          const existing = preparedExisting
+          if (alreadyFailed(existing)) {
+            await settleQueuedOutcome()
             continue
           }
           let written = false
@@ -4847,8 +4932,13 @@ export function apply(
             runId = existing.id
             written = await withRunLock(obligation.workspace, existing.id, async () => {
               if (pluginDisposed) return false
-              const current = await readAuthenticatedRun(obligation.workspace, existing.id, auth)
+              const current = await readAuthenticatedRun(
+                obligation.workspace,
+                existing.id,
+                auth,
+              ).catch(() => undefined)
               if (current === undefined) return false
+              if (!matchesObligation(current)) return false
               if (current.status === 'failed' && current.reason === TIMEOUT_OBLIGATION_REASON) {
                 return true
               }
@@ -4888,7 +4978,7 @@ export function apply(
             written = await writeCommit(obligation.workspace, run, auth, () => pluginDisposed)
           }
           if (written && runId !== undefined) {
-            timeoutOutcomeQueue.delete(queueKey)
+            await settleQueuedOutcome()
             bumpRunGeneration(runId)
             void refreshPromptRuns(obligation.workspace).catch(() => undefined)
           }
@@ -4917,7 +5007,7 @@ export function apply(
     workspace: string,
     sessionId: string,
     endedTurn: number,
-  ): void => {
+  ): Promise<void> => {
     const turnKey = timeoutTurnKey(workspace, sessionId, endedTurn)
     const expired = expiredTimeoutObligations.get(turnKey)
     const facts = closeTurnFacts.get(turnKey)
@@ -4926,32 +5016,42 @@ export function apply(
     // real deadline expiry may become historical failures.
     capturedTimeoutObligations.delete(turnKey)
     closeTurnFacts.delete(turnKey)
-    if (expired === undefined) return
+    if (expired === undefined) return Promise.resolve()
     expiredTimeoutObligations.delete(turnKey)
     const obligations = new Map<string, TimeoutObligation>()
     for (const obligation of expired) obligations.set(obligation.dedupeKey, obligation)
-    void (async () => {
+    return (async () => {
       for (const obligation of obligations.values()) {
-        // Let the synchronous turn-end handler return before any checkpoint read.
-        await Promise.resolve()
-        let unfulfilled: boolean
-        if (obligation.definition.id === 'retro') {
-          const verdict = await timeoutRetroUnfulfilled(obligation, facts)
-          unfulfilled = verdict
-        } else {
-          unfulfilled = timeoutObligationStillUnfulfilled(obligation, facts)
+        try {
+          // Let the synchronous turn-end handler return before any checkpoint read.
+          await Promise.resolve()
+          let unfulfilled: boolean
+          if (obligation.definition.id === 'retro') {
+            const verdict = await timeoutRetroUnfulfilled(obligation, facts)
+            unfulfilled = verdict
+          } else {
+            unfulfilled = timeoutObligationStillUnfulfilled(obligation, facts)
+          }
+          if (!unfulfilled) continue
+          const outcomeKey = timeoutOutcomeKey(workspace, obligation.dedupeKey)
+          if (closedTimeoutOutcomes.has(outcomeKey)) continue
+          closedTimeoutOutcomes.set(outcomeKey, obligation)
+          if (closedTimeoutOutcomes.size > 1024) {
+            const oldest = closedTimeoutOutcomes.keys().next().value
+            if (oldest !== undefined) closedTimeoutOutcomes.delete(oldest)
+          }
+          timeoutOutcomeQueue.set(outcomeKey, obligation)
+          const auth = storedAuth ?? (await ensureAuth())
+          if (auth !== undefined && !durableTimeoutOutcomes.has(outcomeKey)) {
+            if (await persistTimeoutOutcome(obligation.workspace, obligation, auth)) {
+              durableTimeoutOutcomes.add(outcomeKey)
+            }
+          }
+        } catch {
+          // Keep the remaining obligations and let a later bounded retry drain them.
         }
-        if (!unfulfilled) continue
-        const outcomeKey = timeoutOutcomeKey(workspace, obligation.dedupeKey)
-        if (closedTimeoutOutcomes.has(outcomeKey)) continue
-        closedTimeoutOutcomes.set(outcomeKey, obligation)
-        if (closedTimeoutOutcomes.size > 1024) {
-          const oldest = closedTimeoutOutcomes.keys().next().value
-          if (oldest !== undefined) closedTimeoutOutcomes.delete(oldest)
-        }
-        timeoutOutcomeQueue.set(outcomeKey, obligation)
       }
-      ensureTimeoutDrain()
+      if (!pluginDisposed) ensureTimeoutDrain()
     })()
   }
   /** Load the host key; a failed load is reported and retried on the next call. */
@@ -7087,13 +7187,40 @@ export function apply(
   // Runs whose recovery write failed: a retry pass touches only these ids, so a
   // run that resumed since the failure is never re-interrupted.
   const failedRecoveries = new Map<string, Set<string>>()
+  const recoverDurableTimeoutOutcomes = async (
+    workspace: string,
+    auth: HostAuth,
+  ): Promise<void> => {
+    const outcomes = await listTimeoutOutcomes(workspace, auth).catch(() => [])
+    let loaded = 0
+    for (const obligation of outcomes) {
+      if (!sameWorkspace(obligation.workspace, workspace)) continue
+      const outcomeKey = timeoutOutcomeKey(workspace, obligation.dedupeKey)
+      if (!closedTimeoutOutcomes.has(outcomeKey)) {
+        closedTimeoutOutcomes.set(outcomeKey, obligation)
+        if (closedTimeoutOutcomes.size > 1024) {
+          const oldest = closedTimeoutOutcomes.keys().next().value
+          if (oldest !== undefined) closedTimeoutOutcomes.delete(oldest)
+        }
+      }
+      timeoutOutcomeQueue.set(outcomeKey, obligation)
+      durableTimeoutOutcomes.add(outcomeKey)
+      loaded += 1
+    }
+    if (loaded > 0 && !pluginDisposed) ensureTimeoutDrain()
+  }
   /** One startup recovery per workspace; later agents must not re-interrupt live runs. */
   const recoverIfNeeded = (workspace: string): Promise<void> => {
     const existing = recoveries.get(workspace)
     if (existing !== undefined) return existing
     const promise = (async () => {
       try {
-        if ((await storedRuns(workspace)).length === 0 || pluginDisposed) {
+        const stored = await storedRuns(workspace)
+        const auth = await ensureAuth()
+        if (auth !== undefined && !pluginDisposed) {
+          await recoverDurableTimeoutOutcomes(workspace, auth)
+        }
+        if (stored.length === 0 || pluginDisposed) {
           if (!pluginDisposed) {
             recoveriesSettled.add(workspace)
             const observer = observers?.recoverySettled
@@ -7101,7 +7228,6 @@ export function apply(
           }
           return
         }
-        const auth = await ensureAuth()
         if (auth === undefined || pluginDisposed) return
         const retry = failedRecoveries.get(workspace)
         const result = await recoverRuns(
@@ -8573,6 +8699,19 @@ export function apply(
     // the caller's signal before a trigger may create or persist a run.
     const stopped = (): boolean => cancelled?.() === true || attemptSignal?.aborted === true
     const syntheticStop = syntheticStopEvents.has(event)
+    // Cancellation signals also abort at a preparation deadline; shared facts
+    // stay reusable on that expiry. Only a real stop/cancellation aborts this
+    // derived signal, which is passed into Git and settlement reads.
+    const stopOnlySignal = (() => {
+      if (attemptSignal === undefined) return undefined
+      const controller = new AbortController()
+      const abortIfStopped = (): void => {
+        if (cancelled?.() === true) controller.abort()
+      }
+      if (attemptSignal.aborted) abortIfStopped()
+      else attemptSignal.addEventListener('abort', abortIfStopped, { once: true })
+      return controller.signal
+    })()
     const eventRequestedAt = requestedAt ?? journal.time()
     const health = healthFor(workspace)
     activeSession.set(workspace, input.session)
@@ -8688,17 +8827,17 @@ export function apply(
     await loadDefinitions(workspace)
     const workspaceDefinitions = definitionsByWorkspace.get(workspace) ?? []
     const definitionEvents = precomputedDefinitionEvents ?? definitionEventsOf(input, event, workspace)
-    const activeTriggerKinds = new Set(
-      workspaceDefinitions
-        .filter((definition) => definition.trigger.mode === 'active')
-        .map((definition) => definition.trigger.kind),
+    const activeDefinitions = workspaceDefinitions.filter(
+      (definition) => definition.trigger.mode === 'active',
     )
     // Observational fast lane: events that cannot match any active definition
     // never pay recovery, history verification or workspace admission. They
     // still evaluate shadow triggers, attribute writes and journal the event.
     const observational =
       event.kind !== 'fs.change' &&
-      definitionEvents.every((definitionEvent) => !activeTriggerKinds.has(definitionEvent.kind))
+      definitionEvents.every((definitionEvent) =>
+        activeDefinitions.every((definition) => !triggerEventMatches(definition, definitionEvent)),
+      )
     if (observational) {
       if (stopped()) return false
       const sessionSeen = seen.get(input.session) ?? new Map<string, number>()
@@ -8872,7 +9011,7 @@ export function apply(
             session: input.session,
             ...(input.turn === undefined ? {} : { turn: input.turn }),
             ...(attemptSignal === undefined ? {} : { signal: attemptSignal }),
-            diagnostic: event.kind === 'agent.turn-stop',
+            diagnostic: true,
           })
         } catch (error) {
           lastError = error
@@ -9100,8 +9239,14 @@ export function apply(
         )
         let worktree: string | undefined
         if (needsWorktree) {
-          eventWorktreePromise ??= worktreeDigest(workspace, defaultGit).catch(() => undefined)
+          eventWorktreePromise ??= worktreeDigest(workspace, defaultGit, stopOnlySignal).catch(
+            (error: unknown) => {
+              if (isAborted(stopOnlySignal)) throw error
+              return undefined
+            },
+          )
           worktree = await eventWorktreePromise
+          throwIfAbortedSignal(stopOnlySignal)
         }
         // The shared readiness reads Git and the review stores, so only a
         // matching integration condition pays that cost.
@@ -9121,6 +9266,7 @@ export function apply(
             undefined,
             attemptSignal,
           ).catch(() => undefined)
+          throwIfAbortedSignal(stopOnlySignal)
           readinessByChange.set(conditionChange, {
             ready: readiness?.ready === true,
             ...(readiness?.specDigest === undefined ? {} : { specDigest: readiness.specDigest }),
@@ -9211,7 +9357,9 @@ export function apply(
               suppressedStep,
               suppressedChange,
               reviewTimeoutMs(),
+              stopOnlySignal,
             )
+            throwIfAbortedSignal(stopOnlySignal)
             if (settled !== undefined) {
               // A matching PASS or older verdict suppresses the event start,
               // but an unconsumed explicit retry of this session still owns its
@@ -9274,11 +9422,18 @@ export function apply(
                   ? true
                   : definition?.id === 'task-review' && taskReviewTaskIds.length > 0
                     ? false
-                    : sessionSeen.has(
-                        definition?.trigger.condition !== undefined && currentChange !== undefined
-                          ? `${key}\0${currentChange}`
-                          : key,
-                      ),
+                    : logicalCloseObligationActive(
+                          workspace,
+                          input.session,
+                          input.turn,
+                          key,
+                        ) ||
+                        sessionSeen.has(
+                          definition?.trigger.condition !== undefined &&
+                            currentChange !== undefined
+                            ? `${key}\0${currentChange}`
+                            : key,
+                        ),
               ...(syntheticStop
                 ? {
                     suppressSyntheticRepeat: (definition: Definition) =>
@@ -9338,6 +9493,7 @@ export function apply(
                   if (!outcome.ok || outcome.runId === undefined) {
                     throw new Error(outcome.reason ?? 'the run was not started')
                   }
+                  markLogicalCloseObligation(workspace, matched, definition, capture)
                   const auth = storedAuth
                   const created =
                     auth === undefined
@@ -9955,8 +10111,11 @@ export function apply(
     return state
   }
   const boundedRecordTicketIdentity = (value: string): string | undefined => {
-    const identity = redactText(value).replace(/\s+/gu, ' ').trim().slice(0, 120)
-    return identity === '' ? undefined : identity
+    const candidate = value.replace(/\s+/gu, ' ').trim().slice(0, 120)
+    if (candidate === '' || !/^[A-Za-z0-9._@/\\-]+$/u.test(candidate)) return undefined
+    if (redactText(candidate) !== candidate || redactPayload(candidate) !== candidate)
+      return undefined
+    return candidate
   }
   const oldestPendingSignificantRecord = (
     session: string,
@@ -10262,13 +10421,11 @@ export function apply(
     if (event.kind !== 'tool.result') return true
     try {
       await loadDefinitions(workspace)
-      const activeTriggerKinds = new Set(
-        (definitionsByWorkspace.get(workspace) ?? [])
-          .filter((definition) => definition.trigger.mode === 'active')
-          .map((definition) => definition.trigger.kind),
+      const activeDefinitions = (definitionsByWorkspace.get(workspace) ?? []).filter(
+        (definition) => definition.trigger.mode === 'active',
       )
       return definitionEvents.some((definitionEvent) =>
-        activeTriggerKinds.has(definitionEvent.kind),
+        activeDefinitions.some((definition) => triggerEventMatches(definition, definitionEvent)),
       )
     } catch {
       return true
@@ -10693,8 +10850,11 @@ export function apply(
         const ownerWasRunning = services.agents.get(session)?.status === 'running'
         const turn = liveTurn ?? (await journalTurnOf(workspace, session))
         if (turn !== undefined && liveTurn === undefined) recoveredTurns.set(session, turn)
-        if (turn !== undefined)
-          syntheticCloseTurns.delete(closeStepEpochKey(workspace, session, turn))
+        if (turn !== undefined) {
+          const changedTurnKey = closeStepEpochKey(workspace, session, turn)
+          syntheticCloseTurns.delete(changedTurnKey)
+          logicalCloseObligations.delete(changedTurnKey)
+        }
         const summary = `${event.change} ${event.path}`
         record(
           workspace,
@@ -10856,6 +11016,7 @@ export function apply(
           } else if (genuineUserInput || continuation !== undefined) {
             // A real user step or a stale/unmatched gate continuation ends the synthetic turn.
             syntheticCloseTurns.delete(syntheticKey)
+            if (genuineUserInput) logicalCloseObligations.delete(syntheticKey)
           }
           const warningHealth = healthFor(activeWorkspace)
           const closeWarning = warningHealth.closeWarningFor(sessionId)
@@ -10865,7 +11026,7 @@ export function apply(
           ) {
             warningHealth.clearCloseWarning(sessionId)
           }
-          if (genuineUserInput) bumpExternalActivity(activeWorkspace, sessionId)
+          if (genuineUserInput) bumpSessionExternalActivity(activeWorkspace, sessionId)
           recoveredTurns.delete(sessionId)
           turnSteps.set(sessionId, payload.step)
           metricsFor(sessionId, payload.turn)
@@ -11819,17 +11980,26 @@ export function apply(
         })
         const confirmedWrite = writeIntent !== undefined && confirmedFileWriteResult(result)
         const confirmedShellWrite = shellIntent.paths.length > 0 && shellOutcome.ok
-        if (confirmedWrite || confirmedShellWrite) {
-          invalidatePreparedReviewInputs(workspace)
-          invalidateHostReviewPreparation(workspace)
-          mutationEpochs.set(workspace, (mutationEpochs.get(workspace) ?? 0) + 1)
+        const confirmedGitRevision =
+          shellOutcome.ok &&
+          confirmedGitCommit({ name: exec.name, arguments: exec.arguments })
+        if (confirmedWrite || confirmedShellWrite || confirmedGitRevision) {
+          if (confirmedWrite || confirmedShellWrite) {
+            invalidatePreparedReviewInputs(workspace)
+            invalidateHostReviewPreparation(workspace)
+            mutationEpochs.set(workspace, (mutationEpochs.get(workspace) ?? 0) + 1)
+          }
           if (!ownedCalls.has(String(exec.callId))) {
             bumpExternalActivity(workspace, String(session.id))
           }
           if (activeResultTurn !== undefined) {
-            syntheticCloseTurns.delete(
-              closeStepEpochKey(workspace, String(session.id), activeResultTurn),
+            const resultTurnKey = closeStepEpochKey(
+              workspace,
+              String(session.id),
+              activeResultTurn,
             )
+            syntheticCloseTurns.delete(resultTurnKey)
+            logicalCloseObligations.delete(resultTurnKey)
           }
         }
         const resultBaseline = implementationBaseline.get(String(session.id))
@@ -12248,9 +12418,6 @@ export function apply(
         if (observed.length > 100) observed.shift()
         sessionToolCalls.set(sessionId, observed)
         const timeoutTurn = turns.get(sessionId) ?? recoveredTurns.get(sessionId)
-        if (timeoutTurn !== undefined) {
-          rememberCloseTurnFacts(workspace, sessionId, timeoutTurn)
-        }
         if (exec.name === 'work_checkpoint' && observation.ok && timeoutTurn !== undefined) {
           checkpointVerdictByTurn.delete(timeoutTurnKey(workspace, sessionId, timeoutTurn))
           const checkpointTurn = timeoutTurn
@@ -12269,16 +12436,6 @@ export function apply(
               .catch(() => undefined)
           }, 0)
           checkpointTimer.unref?.()
-        }
-        if (timeoutTurn !== undefined) {
-          const timeoutKey = timeoutTurnKey(workspace, sessionId, timeoutTurn)
-          if (expiredTimeoutObligations.has(timeoutKey) || timeoutWarningsDelivered.has(timeoutKey)) {
-            // After a real expiry, later no-progress calls may make a new
-            // obligation applicable: retain it in the frozen outcome without
-            // opening another preparation, deadline or warning.
-            rememberCloseTurnFacts(workspace, sessionId, timeoutTurn)
-            captureTimeoutObligations(workspace, sessionId, timeoutTurn, true)
-          }
         }
         pendingCallSeq.delete(String(exec.callId))
         if (
@@ -12317,6 +12474,15 @@ export function apply(
           verifySettings.commands.some((configured) => commandMatches(configured, command))
         ) {
           metrics.lastCheckAt = journal.time()
+        }
+        if (timeoutTurn !== undefined) {
+          // Capture the originating turn's facts only after the check and write
+          // counters above reflect this result, before a next turn can replace them.
+          rememberCloseTurnFacts(workspace, sessionId, timeoutTurn)
+          const timeoutKey = timeoutTurnKey(workspace, sessionId, timeoutTurn)
+          if (expiredTimeoutObligations.has(timeoutKey) || timeoutWarningsDelivered.has(timeoutKey)) {
+            captureTimeoutObligations(workspace, sessionId, timeoutTurn, true)
+          }
         }
         // A background or unreadable shell result cannot satisfy a check.
         if (command !== undefined && shellOutcome.background !== true) {
@@ -12921,6 +13087,12 @@ export function apply(
     for (const run of observed) {
       if (run.session !== sessionId) continue
       if (run.status !== 'running' && run.status !== 'blocked') continue
+      if (
+        timeoutOutcomeBlocks(workspace, run.dedupeKey) ||
+        run.triggerKeys?.some((key) => timeoutOutcomeBlocks(workspace, key)) === true
+      ) {
+        continue
+      }
       // A run created after the disposal event belongs to the replacement
       // agent and must survive this batch.
       if ((runCreationOrder.get(run.id) ?? 0) > disposalSeq) continue
@@ -12963,6 +13135,7 @@ export function apply(
       revokePreparedProtected({ session: String(agent.session.id) }, 'the session was disposed')
       cancelSessionMutations(String(agent.session.id), 'the session was disposed')
       const disposedWorkspace = workspaceFor(services, agent.session)
+      let timeoutFinalization: Promise<void> = Promise.resolve()
       if (disposedWorkspace !== undefined) {
         const disposedTurn = turns.get(String(agent.session.id))
         if (disposedTurn !== undefined) {
@@ -12971,7 +13144,11 @@ export function apply(
             String(agent.session.id),
             disposedTurn,
           )
-          finalizeTimeoutObligations(disposedWorkspace, String(agent.session.id), disposedTurn)
+          timeoutFinalization = finalizeTimeoutObligations(
+            disposedWorkspace,
+            String(agent.session.id),
+            disposedTurn,
+          )
         }
         heavyTasks.fence(disposedWorkspace)
         if (executionService.sessionReviewEnabled) {
@@ -13000,12 +13177,17 @@ export function apply(
       try {
         const workspace = disposedWorkspace
         if (workspace === undefined) return undefined
-        void markSessionRunsInterrupted(
-          String(agent.session.id),
-          workspace,
-          expectedGenerations,
-          disposalSeq,
-        ).catch((error: unknown) => publishListenerError(workspace, error))
+        void timeoutFinalization
+          .catch(() => undefined)
+          .then(() =>
+            markSessionRunsInterrupted(
+              String(agent.session.id),
+              workspace,
+              expectedGenerations,
+              disposalSeq,
+            ),
+          )
+          .catch((error: unknown) => publishListenerError(workspace, error))
       } catch (error) {
         publishListenerError(workspaceFor(services, agent.session), error)
       }
@@ -14089,15 +14271,16 @@ export function apply(
     stepId: string,
     reviewMode: ReviewMode,
     fallbackReason?: SnapshotFallbackCategory,
+    guard?: () => boolean,
   ): Promise<void> => {
-    if (pluginDisposed) return
+    if (pluginDisposed || guard?.() === false) return
     const auth = storedAuth
     if (auth === undefined) return
     try {
       await withRunLock(workspace, runId, async () => {
-        if (pluginDisposed) return
+        if (pluginDisposed || guard?.() === false) return
         const stored = await readAuthenticatedRun(workspace, runId, auth)
-        if (stored === undefined) return
+        if (stored === undefined || guard?.() === false) return
         // A completed run is terminal: a losing advance resuming after the
         // winner committed never republishes diagnostics onto its state.
         if (stored.status === 'completed') return
@@ -14118,7 +14301,7 @@ export function apply(
           ...stored,
           steps: stored.steps.map((candidate) => (candidate.id === stepId ? step : candidate)),
         }
-        await writeCommit(workspace, stamped, auth)
+        await writeCommit(workspace, stamped, auth, guard)
         void refreshPromptRuns(workspace)
       })
     } catch {
@@ -14138,15 +14321,16 @@ export function apply(
     replaceAttempt = false,
     replaceActivation = false,
     confirm?: (stored: WorkflowRun) => boolean,
+    guard?: () => boolean,
   ): Promise<void> => {
-    if (pluginDisposed) return
+    if (pluginDisposed || guard?.() === false) return
     const auth = storedAuth
     if (auth === undefined) return
     try {
       await withRunLock(workspace, runId, async () => {
-        if (pluginDisposed) return
+        if (pluginDisposed || guard?.() === false) return
         const stored = await readAuthenticatedRun(workspace, runId, auth)
-        if (stored === undefined) return
+        if (stored === undefined || guard?.() === false) return
         if (stored.status === 'completed') return
         if (confirm !== undefined && !confirm(stored)) return
         const base = replaceAttempt
@@ -14158,7 +14342,8 @@ export function apply(
         const before = stored.steps.find((step) => step.id === stepId)?.phases
         const after = stamped.steps.find((step) => step.id === stepId)?.phases
         if (JSON.stringify(before) === JSON.stringify(after)) return
-        const written = await writeCommit(workspace, stamped, auth).catch(() => false)
+        if (guard?.() === false) return
+        const written = await writeCommit(workspace, stamped, auth, guard).catch(() => false)
         if (written) {
           void refreshPromptRuns(workspace)
           if (phases.snapshotPreparedAt !== undefined) {
@@ -14205,9 +14390,10 @@ export function apply(
     auth: HostAuth,
     entryGeneration: number,
     cancelled?: () => boolean,
+    coverageVerified = false,
   ): Promise<{ readonly run: WorkflowRun; readonly stepId: string } | undefined> => {
     if (cancelled?.() === true) return undefined
-    if (prior !== undefined) {
+    if (prior !== undefined && !coverageVerified) {
       const definition = (await definitionsFor(workspace)).find(
         (entry) => entry.id === prior.definition.id,
       )
@@ -16958,6 +17144,11 @@ export function apply(
               reason: error instanceof Error ? error.message : String(error),
             })
           }
+          const reviewWriteAllowed = (): boolean =>
+            !aborted() &&
+            !lifecycleStopped() &&
+            runGeneration(reviewRun.id) === generation &&
+            sessionGeneration(String(agent.session.id)) === sessionGenerationAtStart
           if (aborted()) {
             // A prepared checkout has not been admitted: release it and stop its
             // renewing lease instead of leaking it to the stale sweep.
@@ -16973,6 +17164,7 @@ export function apply(
             step.id,
             selectedMode,
             selectedMode === 'live' ? fallbackCategory : undefined,
+            reviewWriteAllowed,
           )
           // The preparation boundary: the frozen snapshot or guarded live
           // input set is ready before the reviewer is admitted.
@@ -16984,6 +17176,9 @@ export function apply(
               snapshotPreparedAt: journal.time(),
             },
             true,
+            false,
+            undefined,
+            reviewWriteAllowed,
           )
           // A queued entry re-checks the live source set when a slot frees; one
           // re-preparation replaces the identity atomically before the start.
@@ -17058,6 +17253,7 @@ export function apply(
               step.id,
               replacedMode,
               replacedMode === 'live' ? fallbackCategory : undefined,
+              reviewWriteAllowed,
             )
             // The replacement attempt prepared new inputs: its own preparation
             // and activation facts replace the superseded attempt's.
@@ -17067,6 +17263,9 @@ export function apply(
               step.id,
               { snapshotPreparedAt: journal.time() },
               true,
+              false,
+              undefined,
+              reviewWriteAllowed,
             )
             return {
               kind: 'replaced',
@@ -19594,6 +19793,7 @@ export function apply(
     workspace: string,
     prior: WorkflowRun,
     auth: HostAuth,
+    locked = true,
   ): Promise<string | undefined> => {
     await loadDefinitions(workspace)
     const definitions = definitionsByWorkspace.get(workspace) ?? []
@@ -19629,7 +19829,8 @@ export function apply(
         readRuns: async () => listAuthenticatedRuns(workspace, auth),
       }).catch(() => undefined)
       if (refusal?.blocked === true) {
-        await retirePolicyPendingLocked(workspace, prior.id, auth)
+        if (locked) await retirePolicyPendingLocked(workspace, prior.id, auth)
+        else await retirePolicyPending(workspace, prior.id, auth)
         return policyRefusalGuidance(refusal.record, refusal.recordPath)
       }
     }
@@ -19656,6 +19857,202 @@ export function apply(
       return `integration review for "${change}" covers another conflict resolution; start a fresh integration review`
     }
     return undefined
+  }
+
+  type DirectReviewResumeResult =
+    | { readonly kind: 'resumed'; readonly run: WorkflowRun; readonly stepId: string }
+    | { readonly kind: 'refused'; readonly reason: string }
+    | { readonly kind: 'stopped' }
+
+  /**
+   * Resume a review run by id through the same prepared-facts/current-decision
+   * split as review starts: history, readiness, readiness conflict and coverage
+   * facts are prepared outside admission and the run lock; admission serializes
+   * the currency recheck, live coverage decision and authoritative resume commit.
+   */
+  const directResumeReview = async (input: {
+    readonly workspace: string
+    readonly sessionId: string
+    readonly auth: HostAuth
+    readonly runId: string
+    readonly prior: WorkflowRun
+    readonly definition: Definition
+    readonly step: Step
+    readonly signal?: AbortSignal
+    readonly cancelled?: () => boolean
+    readonly entryGeneration: number
+  }): Promise<DirectReviewResumeResult> => {
+    const stopped = (): boolean =>
+      input.signal?.aborted === true ||
+      input.cancelled?.() === true ||
+      pluginDisposed ||
+      sessionGeneration(input.sessionId) !== input.entryGeneration
+    const refuse = (reason: string): DirectReviewResumeResult => ({ kind: 'refused', reason })
+    if (stopped()) return { kind: 'stopped' }
+    const change = input.prior.context.name
+    const stepId = resumableStep(input.prior)
+    if (
+      typeof change !== 'string' ||
+      !CHANGE_NAME.test(change) ||
+      stepId !== input.step.id ||
+      input.step.executor !== 'review'
+    ) {
+      return refuse('the run is not at a resumable review step')
+    }
+    const reviewKey = reviewKeyOfContext(input.step, input.prior.context)
+    if (reviewKey === undefined) return refuse('the review run names no review unit')
+    const ids = coveredIdsOf(input.prior.context)
+    const section = input.prior.context.section !== undefined
+    // Policy/readiness/conflict checks and expensive whole-scope facts run
+    // outside admission and the per-run lock.
+    const integrationRefusal = await integrationResumeRefusal(
+      input.workspace,
+      input.prior,
+      input.auth,
+      false,
+    ).catch(() => undefined)
+    if (stopped()) return { kind: 'stopped' }
+    if (integrationRefusal !== undefined) return refuse(integrationRefusal)
+    let wholeFacts:
+      | {
+          readonly digest: string | undefined
+          readonly conflictAt: MergeConflictIdentity | undefined
+        }
+      | undefined
+    if (input.step.review?.scope !== 'task') {
+      const digest = await currentWholeScopeDigest(
+        input.workspace,
+        input.step,
+        change,
+        reviewTimeoutMs(),
+      ).catch(() => undefined)
+      if (stopped()) return { kind: 'stopped' }
+      const conflictAt =
+        input.step.review?.phase === 'integration'
+          ? await currentConflictAt(input.workspace, change).catch(() => undefined)
+          : undefined
+      if (stopped()) return { kind: 'stopped' }
+      wholeFacts = { digest, conflictAt }
+    }
+    let listing: Awaited<ReturnType<typeof listAuthenticatedRunsReporting>>
+    try {
+      listing = await listAuthenticatedRunsReporting(input.workspace, input.auth, {
+        stopped,
+      })
+    } catch {
+      return refuse('the review run history could not be read completely; retry the resume')
+    }
+    if (stopped()) return { kind: 'stopped' }
+    if (!listing.complete || listing.revision === undefined) {
+      return refuse('the review run history could not be proven current; retry the resume')
+    }
+    let release: (() => Promise<void>) | undefined
+    try {
+      release = await acquireAdmission(input.workspace, {
+        session: input.sessionId,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+    } catch {
+      return refuse('workspace admission was unavailable for the review resume; retry')
+    }
+    try {
+      if (stopped()) return { kind: 'stopped' }
+      const proof = await readRunStoreProof(input.workspace, stopped).catch(() => undefined)
+      if (stopped()) return { kind: 'stopped' }
+      if (proof === undefined || !proof.complete || proof.revision !== listing.revision) {
+        return refuse('the review run history moved while preparing the resume; retry')
+      }
+      const current = await readAuthenticatedRun(input.workspace, input.runId, input.auth).catch(
+        () => undefined,
+      )
+      if (stopped()) return { kind: 'stopped' }
+      if (current === undefined) return refuse('the review run is not authenticated')
+      if (
+        current.status !== 'interrupted' &&
+        current.status !== 'blocked' &&
+        current.status !== 'failed'
+      ) {
+        return refuse(`the review run "${input.runId}" is not resumable in its current state`)
+      }
+      if (
+        current.reason === TIMEOUT_OBLIGATION_REASON ||
+        timeoutOutcomeBlocks(input.workspace, current.dedupeKey) ||
+        current.triggerKeys?.some((key) => timeoutOutcomeBlocks(input.workspace, key)) === true
+      ) {
+        return refuse('the review run is a terminal historical close-preparation timeout failure')
+      }
+      if (resumableStep(current) !== input.step.id) {
+        return refuse('the review run changed its pending step; retry the resume')
+      }
+      if (reviewLive(current) || reviewStarting.has(current.id)) {
+        return refuse(`the review run "${current.id}" is already live`)
+      }
+      const coverage = await liveReviewCoverage({
+        workspace: input.workspace,
+        auth: input.auth,
+        definition: input.definition,
+        step: input.step,
+        change,
+        reviewKey,
+        ids,
+        section,
+        session: input.sessionId,
+        runs: listing.runs.filter((run) => run.id !== input.runId),
+        ...(wholeFacts === undefined ? {} : { wholeFacts }),
+      })
+      if (stopped()) return { kind: 'stopped' }
+      const complete =
+        coverage.complete?.id === input.runId && !reviewLive(coverage.complete)
+          ? undefined
+          : coverage.complete
+      const partial =
+        coverage.partial?.id === input.runId && !reviewLive(coverage.partial)
+          ? undefined
+          : coverage.partial
+      if (complete !== undefined) {
+        return refuse(
+          `the live review run "${complete.id}" already covers this review unit; no second reviewer was resumed`,
+        )
+      }
+      if (partial !== undefined) return refuse(overlapRefusal(partial, section))
+      const committed = await withRunLock(input.workspace, input.runId, async () => {
+        if (stopped()) return undefined
+        const latest = await readAuthenticatedRun(input.workspace, input.runId, input.auth).catch(
+          () => undefined,
+        )
+        if (latest === undefined || stopped()) return undefined
+        if (latest.status !== current.status || latest.updatedAt !== current.updatedAt) {
+          return undefined
+        }
+        const resumed = await resumeRun(
+          input.workspace,
+          input.runId,
+          input.auth,
+          Date.now(),
+          input.sessionId,
+          false,
+        )
+        if (stopped()) return undefined
+        return await commitResume(
+          input.workspace,
+          resumed,
+          latest,
+          input.sessionId,
+          input.auth,
+          input.entryGeneration,
+          stopped,
+          true,
+        )
+      }).catch(() => undefined)
+      if (committed === undefined) {
+        return stopped()
+          ? { kind: 'stopped' }
+          : refuse('the review resume could not be committed; retry')
+      }
+      return { kind: 'resumed', run: committed.run, stepId: committed.stepId }
+    } finally {
+      await release().catch(() => undefined)
+    }
   }
 
   const seeding = new Map<string, Promise<void>>()
@@ -27648,7 +28045,13 @@ export function apply(
                       definition.trigger,
                       lateEvent,
                     )
-                    if (lateKey !== undefined && lateSeen.has(lateKey)) continue
+                    if (
+                      lateKey !== undefined &&
+                      (lateSeen.has(lateKey) ||
+                        logicalCloseObligationActive(workspace, sessionId, turn, lateKey))
+                    ) {
+                      continue
+                    }
                     if (definition.trigger.applicability === 'checkpoint-required') {
                       if (definition.id !== 'retro') continue
                       const retroState = timeoutRetroState(
@@ -27706,6 +28109,13 @@ export function apply(
                       )
                       if (lateOutcome.ok && lateKey !== undefined) {
                         lateSeen.set(lateKey, journal.time())
+                        markLogicalCloseObligation(
+                          workspace,
+                          lateEvent,
+                          definition,
+                          undefined,
+                          lateKey,
+                        )
                         lateStarted = true
                       } else if (!lateOutcome.ok) {
                         lateBlocked = true
@@ -29000,6 +29410,41 @@ export function apply(
         await recoverIfNeeded(workspace)
         if (stopped()) throw new Error('the run resume was stopped before it was committed')
         const entryGeneration = sessionGenerationAtEntry
+        const initial = await readAuthenticatedRun(workspace, runId, auth).catch(() => undefined)
+        if (stopped()) throw new Error('the run resume was stopped before it was committed')
+        if (initial !== undefined) {
+          const definitions = await definitionsFor(workspace).catch(() => [])
+          const definition = definitions.find((entry) => entry.id === initial.definition.id)
+          const stepId = resumableStep(initial)
+          const step = definition?.steps.find((entry) => entry.id === stepId)
+          if (definition !== undefined && step?.executor === 'review') {
+            const result = await directResumeReview({
+              workspace,
+              sessionId,
+              auth,
+              runId,
+              prior: initial,
+              definition,
+              step,
+              signal: admission?.signal,
+              cancelled: entryStopped,
+              entryGeneration,
+            })
+            if (result.kind === 'stopped') {
+              throw new Error('the run resume was stopped before it was committed')
+            }
+            if (result.kind === 'refused') throw new Error(result.reason)
+            if (admission?.requestId !== undefined) {
+              linkMutationRun(
+                { workspace, session: sessionId },
+                admission.requestId,
+                result.run.id,
+              )
+            }
+            void refreshPromptRuns(workspace)
+            return { run: result.run, stepId: result.stepId }
+          }
+        }
         let refusal: string | undefined
         // The transition is read, validated and committed inside the lock; a
         // disposal that lands while it waits makes the commit fail.
@@ -29675,6 +30120,36 @@ export function apply(
                 resume: async (runId) => {
                   await recoverIfNeeded(workspace)
                   const entryGeneration = sessionGeneration(sessionId)
+                  const initial = await readAuthenticatedRun(workspace, runId, auth).catch(
+                    () => undefined,
+                  )
+                  if (initial !== undefined) {
+                    const definitions = await definitionsFor(workspace).catch(() => [])
+                    const definition = definitions.find(
+                      (entry) => entry.id === initial.definition.id,
+                    )
+                    const stepId = resumableStep(initial)
+                    const step = definition?.steps.find((entry) => entry.id === stepId)
+                    if (definition !== undefined && step?.executor === 'review') {
+                      const result = await directResumeReview({
+                        workspace,
+                        sessionId,
+                        auth,
+                        runId,
+                        prior: initial,
+                        definition,
+                        step,
+                        entryGeneration,
+                      })
+                      if (result.kind === 'stopped') {
+                        throw new Error('the run resume was stopped before it was committed')
+                      }
+                      if (result.kind === 'refused') throw new Error(result.reason)
+                      void refreshPromptRuns(workspace)
+                      await steerPending(invocation.agent, runId)
+                      return { stepId: result.stepId }
+                    }
+                  }
                   let refusal: string | undefined
                   const committed = await withRunLock(workspace, runId, async () => {
                     try {

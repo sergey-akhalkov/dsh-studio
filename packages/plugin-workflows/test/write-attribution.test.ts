@@ -3,6 +3,8 @@ import {
   attributedChangeName,
   attributedChangeNames,
   attributedSpecWrite,
+  confirmedGitCommit,
+  confirmedShellWritePaths,
   normalizedWorkspacePath,
   shellWritePaths,
 } from '../src/host/write-attribution.ts'
@@ -1511,5 +1513,41 @@ describe('writer with output redirection', () => {
         1,
       ),
     ).toEqual([])
+  })
+})
+
+describe('confirmed shell writes and Git revisions', () => {
+  it('masks Bash arithmetic expansions without hiding real redirections', () => {
+    expect(
+      confirmedShellWritePaths(WORKSPACE, {
+        name: 'bash',
+        arguments: { command: 'echo $(( 2 > 1 ))' },
+      }),
+    ).toEqual({ paths: [], escaped: false })
+    expect(
+      confirmedShellWritePaths(WORKSPACE, {
+        name: 'bash',
+        arguments: { command: 'echo $(( 2 > 1 )) > out.txt' },
+      }),
+    ).toMatchObject({ paths: ['out.txt'], escaped: false })
+  })
+
+  it('recognizes only real Git commits and excludes status and dry-run commands', () => {
+    expect(
+      confirmedGitCommit({ name: 'pwsh', arguments: { command: 'git commit -m "repair"' } }),
+    ).toBe(true)
+    expect(
+      confirmedGitCommit({
+        name: 'bash',
+        arguments: { command: 'rtk git -C repo commit -m "repair"' },
+      }),
+    ).toBe(true)
+    expect(confirmedGitCommit({ name: 'pwsh', arguments: { command: 'git status' } })).toBe(false)
+    expect(
+      confirmedGitCommit({
+        name: 'pwsh',
+        arguments: { command: 'git commit --dry-run -m "repair"' },
+      }),
+    ).toBe(false)
   })
 })

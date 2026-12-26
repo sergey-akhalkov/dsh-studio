@@ -88,6 +88,7 @@ function fakeHost(ws: string, sessionIds: readonly string[]) {
   const tools = new Map<string, unknown>()
   const steers: Steer[] = []
   const removed: string[] = []
+  const ordinaryReturns: number[] = []
   const add = (name: string, listener: Listener): (() => void) => {
     const list = listeners.get(name) ?? []
     list.push(listener)
@@ -172,6 +173,7 @@ function fakeHost(ws: string, sessionIds: readonly string[]) {
     },
   }
   const emit = async (name: string, ...args: unknown[]): Promise<unknown> => {
+    const startedAt = performance.now()
     const registered = [...(listeners.get(name) ?? [])]
     if (WATERFALL_EVENTS.has(name)) {
       const payload = args[0]
@@ -180,17 +182,20 @@ function fakeHost(ws: string, sessionIds: readonly string[]) {
         const following = next
         next = () => listener(payload, following)
       }
-      return await next()
+      const result = await next()
+      if (ORDINARY_HANDLERS.includes(name)) ordinaryReturns.push(performance.now() - startedAt)
+      return result
     }
     let result: unknown
     for (const listener of registered) result = await listener(...args)
+    if (ORDINARY_HANDLERS.includes(name)) ordinaryReturns.push(performance.now() - startedAt)
     return result
   }
   const dispose = (): void => {
     for (const cleanup of disposers.splice(0).reverse()) cleanup()
     listeners.clear()
   }
-  const host = { ctx, agents, listeners, steers, removed, emit, dispose }
+  const host = { ctx, agents, listeners, steers, removed, ordinaryReturns, emit, dispose }
   HOSTS.push(host)
   return host
 }
@@ -241,7 +246,13 @@ async function driveSession(
       agent,
       turn,
       step: 1,
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'Implement the hotfix' }] }],
+      messages: [
+        {
+          role: 'user',
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: 'Implement the hotfix' }],
+        },
+      ],
       signal,
     },
     async () => ({ kind: 'continue' }),
@@ -434,6 +445,8 @@ describe('isolated turn-close Host lifecycle', () => {
       await writeSignedRunStore(workspace)
       return seedLargeJournal(workspace, 'session-a')
     })()
+    await seedInvolvement(workspace, 'session-a', 18)
+    await seedInvolvement(workspace, 'session-b', 15)
     expect(workspaceBytes).toBeGreaterThan(2_000_000)
     const spans: HandlerSpan[] = []
     const closeEvents: Array<{ session: string; turn: number; state: CloseState }> = []
@@ -478,6 +491,7 @@ describe('isolated turn-close Host lifecycle', () => {
     appended.length = 0
     persisted.length = 0
     closeEvents.length = 0
+    host.ordinaryReturns.length = 0
     await Promise.all([
       driveSession(host, 'session-a', 'call-write-a', { writePath: 'src/app.ts' }),
       driveSession(host, 'session-b', 'call-read-b'),
@@ -650,6 +664,12 @@ describe('isolated turn-close Host lifecycle', () => {
     expect(Math.max(...closeOwn), JSON.stringify(closeValues)).toBeLessThanOrEqual(15)
     expect(percentile(closeReturns, 0.95), JSON.stringify(closeValues)).toBeLessThanOrEqual(5)
     expect(Math.max(...closeReturns), JSON.stringify(closeValues)).toBeLessThanOrEqual(15)
+    // Actual sequential ordinary listener returns across pre-step and the full
+    // pre-execute -> execute -> result lifecycle under the same combined load.
+    const ordinaryReturns = host.ordinaryReturns
+    expect(ordinaryReturns.length).toBeGreaterThan(0)
+    expect(percentile(ordinaryReturns, 0.95)).toBeLessThanOrEqual(2)
+    expect(Math.max(...ordinaryReturns)).toBeLessThanOrEqual(10)
   })
 
   it('measures every sequential turn-stopping listener including two awaited async delays', async () => {
@@ -689,6 +709,82 @@ describe('isolated turn-close Host lifecycle', () => {
     expect(elapsed).toBeGreaterThan(15)
   })
 
+  it("keeps another session's genuine user message from extending this close deadline", async () => {
+    const host = fakeHost(workspace, ['session-a', 'session-b'])
+    const closeEvents: Array<{ session: string; turn: number; state: CloseState }> = []
+    apply(
+      host.ctx as never,
+      {},
+      {
+        turnClosePrepared: (_workspace, observedSession, turn, state) =>
+          closeEvents.push({ session: observedSession, turn, state: state as CloseState }),
+      },
+    )
+    const a = agentOf(host, 'session-a')
+    const b = agentOf(host, 'session-b')
+    const stopA = new AbortController()
+    const userMessage = (text: string): Record<string, unknown> => ({
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text }],
+    })
+    await host.emit('agent/created', { agent: a, source: 'fresh' })
+    await host.emit('agent/created', { agent: b, source: 'fresh' })
+    await host.emit(
+      'agent/pre-step',
+      { agent: a, turn: 1, step: 1, messages: [userMessage('work A')], signal: stopA.signal },
+      async () => ({ kind: 'continue' }),
+    )
+    await host.emit(
+      'agent/pre-step',
+      {
+        agent: b,
+        turn: 1,
+        step: 1,
+        messages: [userMessage('work B')],
+        signal: new AbortController().signal,
+      },
+      async () => ({ kind: 'continue' }),
+    )
+    const release = await acquireFileLock(workspace, 'admission', { timeoutMs: 10_000, pollMs: 5 })
+    try {
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+      })
+      try {
+        await host.emit('agent/turn-stopping', { agent: a, turn: 1, signal: stopA.signal })
+        expect(
+          closeStatesObserved(closeEvents, 'session-a', 1).filter((s) => s === 'started'),
+        ).toHaveLength(1)
+        await vi.advanceTimersByTimeAsync(29_000)
+        // Session B receives a real user message at 29s without a workspace or
+        // run change; session A's preparation must keep its original deadline.
+        await host.emit(
+          'agent/pre-step',
+          {
+            agent: b,
+            turn: 1,
+            step: 2,
+            messages: [userMessage('independent message')],
+            signal: new AbortController().signal,
+          },
+          async () => ({ kind: 'continue' }),
+        )
+        await vi.advanceTimersByTimeAsync(2_000)
+        await sleep(50)
+        const statesA = closeStatesObserved(closeEvents, 'session-a', 1)
+        expect(statesA.filter((state) => state === 'started')).toHaveLength(1)
+        expect(statesA.filter((state) => state === 'failed')).toHaveLength(1)
+        expect(statesA).not.toContain('superseded')
+      } finally {
+        await release().catch(() => undefined)
+        vi.useRealTimers()
+      }
+    } finally {
+      host.dispose()
+    }
+  }, 20_000)
+
   it('times out an 18-involved-change close under held admission with one warning and releases without reload', async () => {
     const session = 'session-1'
     await seedInvolvement(workspace, session, 18)
@@ -715,7 +811,13 @@ describe('isolated turn-close Host lifecycle', () => {
         agent,
         turn: 1,
         step: 1,
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'implement' }] }],
+        messages: [
+          {
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'implement' }],
+          },
+        ],
         signal: stop.signal,
       },
       async () => ({ kind: 'continue' }),
@@ -864,7 +966,13 @@ describe('isolated turn-close Host lifecycle', () => {
         agent,
         turn: 1,
         step: 1,
-        messages: [{ role: 'user', content: [{ type: 'text', text: 'implement' }] }],
+        messages: [
+          {
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'implement' }],
+          },
+        ],
         signal: stop.signal,
       },
       async () => ({ kind: 'continue' }),

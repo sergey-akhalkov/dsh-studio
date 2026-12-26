@@ -510,6 +510,50 @@ function maskBashExpressions(text: string): string {
       output += char
       continue
     }
+    if (char === '$' && text[index + 1] === '(' && text[index + 2] === '(') {
+      let depth = 0
+      let cursor = index + 3
+      let innerQuote: string | undefined
+      let closed = false
+      let hasSubstitution = false
+      for (; cursor < text.length; cursor += 1) {
+        const current = text[cursor] ?? ''
+        if (current === '`' || (current === '$' && text[cursor + 1] === '(')) {
+          hasSubstitution = true
+        }
+        if (isEscape(text, cursor, innerQuote, false)) {
+          cursor += 1
+          continue
+        }
+        if (innerQuote !== undefined) {
+          if (current === innerQuote) innerQuote = undefined
+          continue
+        }
+        if (current === '"' || current === "'") {
+          innerQuote = current
+          continue
+        }
+        if (current === '(') {
+          depth += 1
+          continue
+        }
+        if (current === ')') {
+          if (depth === 0 && text[cursor + 1] === ')') {
+            cursor += 1
+            closed = true
+            break
+          }
+          if (depth > 0) depth -= 1
+        }
+      }
+      if (closed && !hasSubstitution) {
+        output += ' '.repeat(Math.max(0, cursor - index + 1))
+        index = cursor
+        continue
+      }
+      output += char
+      continue
+    }
     const conditional = char === '[' && text[index + 1] === '['
     const arithmetic = char === '(' && text[index + 1] === '('
     if (!conditional && !arithmetic) {
@@ -604,6 +648,68 @@ export function confirmedShellWritePaths(
     ...exec,
     arguments: { ...args, command: kept.join('; ') },
   })
+}
+
+/** Whether one command segment is a successful Git commit rather than a read or dry run. */
+function segmentIsGitCommit(segment: string): boolean {
+  const tokens = segment
+    .trim()
+    .split(/\s+/u)
+    .filter((token) => token !== '')
+  if (tokens.length === 0) return false
+  let index = tokens[0] === '&' ? 1 : 0
+  const command = (tokens[index] ?? '')
+    .replace(/^.*[\\/]/u, '')
+    .replace(/\.(?:cmd|exe)$/iu, '')
+    .toLowerCase()
+  if (command !== 'git') return false
+  index += 1
+  while (index < tokens.length) {
+    const token = tokens[index] ?? ''
+    if (token === 'commit') {
+      const rest = tokens.slice(index + 1).join(' ')
+      return !/(?:^|\s)(?:--dry-run|--help|-h)(?=\s|$)/u.test(rest)
+    }
+    if (
+      token === '-C' ||
+      token === '-c' ||
+      token === '--git-dir' ||
+      token === '--work-tree' ||
+      token === '--namespace'
+    ) {
+      index += 2
+      continue
+    }
+    if (token.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/u.test(token)) {
+      index += 1
+      continue
+    }
+    return false
+  }
+  return false
+}
+
+/** Whether a successful foreground shell result confirmed a new Git revision. */
+export function confirmedGitCommit(exec: {
+  readonly name: string
+  readonly arguments?: unknown
+}): boolean {
+  if (typeof exec.arguments !== 'object' || exec.arguments === null) return false
+  const command = (exec.arguments as Record<string, unknown>).command
+  if (typeof command !== 'string') return false
+  const powershell = exec.name === 'pwsh'
+  const normalized = command.replace(/^(?:(?:rtk|pnpm exec)\s+)+/u, '').trim()
+  const executable = powershell
+    ? stripComments(normalized, powershell)
+    : maskBashExpressions(stripComments(normalized, powershell))
+  for (const segment of splitSegments(executable, powershell)) {
+    if (segment.skipped) continue
+    const raw = stripComments(segment.text, powershell)
+    const executed = executedText(raw, powershell).trim()
+    if (executed === '') continue
+    if (segmentIsGitCommit(executed)) return true
+  }
+  return false
 }
 
 /**

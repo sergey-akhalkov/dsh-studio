@@ -1889,7 +1889,7 @@ describe('step phase timing', { timeout: 300_000 }, () => {
     })
     apply(host.ctx as never)
     const journal = new Journal()
-    const messages = [{ role: 'user', content: 'please create a new change for the bench' }]
+    const messages = [{ role: 'user', source: { kind: 'user' }, content: 'please create a new change for the bench' }]
     let secondListenerCalls = 0
     host.listeners.get('agent/pre-step')?.push((_payload, next) => {
       secondListenerCalls += 1
@@ -2022,7 +2022,7 @@ describe('step phase timing', { timeout: 300_000 }, () => {
     const host = createHost(workspace)
     apply(host.ctx as never)
     const journal = new Journal()
-    const messages = [{ role: 'user', content: 'plain task' }]
+    const messages = [{ role: 'user', source: { kind: 'user' }, content: 'plain task' }]
     let nextStarted = 0
     let nextReturned = 0
     const first = host.emit(
