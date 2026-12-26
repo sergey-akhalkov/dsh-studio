@@ -350,7 +350,11 @@ function Resolve-TelegramMeshProvision {
   if (-not (Test-HasProperty $cluster 'schema') -or [int]$cluster.schema -ne 1) {
     throw 'Telegram mesh bundle has an unsupported cluster.json schema.'
   }
-  if (-not (Test-HasProperty $cluster 'telegram') -or -not (Test-HasProperty $cluster 'nodes') -or -not (Test-HasProperty $cluster 'defaults')) {
+  if (
+    -not (Test-HasProperty $cluster 'telegram') -or
+    -not (Test-HasProperty $cluster 'nodes') -or
+    -not (Test-HasProperty $cluster 'defaults')
+  ) {
     throw 'Telegram mesh bundle cluster.json is incomplete.'
   }
   $token = [string](Get-OptionalProperty $cluster.telegram 'token')
@@ -359,6 +363,8 @@ function Resolve-TelegramMeshProvision {
   }
   $ownerId = [int64](Get-OptionalProperty $cluster.telegram 'ownerId')
   $chatId = [int64](Get-OptionalProperty $cluster.telegram 'chatId')
+  if ($ownerId -le 0) { throw 'Telegram mesh bundle has invalid telegram.ownerId.' }
+  if ($chatId -eq 0) { throw 'Telegram mesh bundle has invalid telegram.chatId.' }
   $listenHost = [string](Get-OptionalProperty $cluster.defaults 'listenHost')
   $listenPort = [int](Get-OptionalProperty $cluster.defaults 'listenPort')
   if ($listenPort -lt 1 -or $listenPort -gt 65535 -or [string]::IsNullOrWhiteSpace($listenHost)) {
@@ -495,7 +501,7 @@ function Install-TelegramMeshProfile($Provision) {
   try {
     [System.IO.File]::WriteAllText($temporary, $combined, $utf8)
     if (Test-Path -LiteralPath $patchPath) {
-      [System.IO.File]::Copy($temporary, $patchPath, $true)
+      [System.IO.File]::Replace($temporary, $patchPath, [NullString]::Value)
     } else {
       Move-Item -LiteralPath $temporary -Destination $patchPath
     }
