@@ -16,7 +16,6 @@
     "@deepseek-ai/dsh-experimental-inspector-profile",
     "@deepseek-ai/dsh-timeline",
     "@deepseek-ai/dsh-session-auto-resume",
-    "@deepseek-ai/dsh-subagent-codex",
     "huashu-design",
     "answer-me-with-html",
     "dsh-notify-me",
