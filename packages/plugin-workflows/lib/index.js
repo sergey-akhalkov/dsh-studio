@@ -3419,6 +3419,31 @@ export function apply(ctx, config = {}, observers) {
             fresh: true,
             ...(lastCheckpoint.at === undefined ? {} : { checkpointAt: lastCheckpoint.at }),
             enforceParallel: checkpointApplicability.enforceParallel,
+            ...(() => {
+                const continuity = optionalService('goalContinuityStatus');
+                if (continuity === undefined)
+                    return {};
+                const agent = (optionalService('agents')?.get?.(obligation.session) ?? undefined);
+                const epoch = continuity.epochFor?.(agent);
+                const reaskLinks = continuity.reaskLinksFor?.(agent);
+                return {
+                    defaultOnPending: continuity.defaultOnPending === true,
+                    ...(epoch === undefined ? {} : { epoch: epoch }),
+                    ...(reaskLinks === undefined ? {} : { reaskLinks: reaskLinks }),
+                    ...(typeof continuity.assumptionActiveFor === 'function'
+                        ? {
+                            assumptionActive: (askCallId, askCallIdKey, legacy) => {
+                                try {
+                                    return (continuity.assumptionActiveFor?.(agent, askCallId, askCallIdKey, legacy) === true);
+                                }
+                                catch {
+                                    return false;
+                                }
+                            },
+                        }
+                        : {}),
+                };
+            })(),
         });
         const verdict = issue !== undefined;
         checkpointVerdictByTurn.set(turnKey, verdict);

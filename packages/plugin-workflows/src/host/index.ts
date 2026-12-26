@@ -4709,6 +4709,54 @@ export function apply(
         fresh: true,
         ...(lastCheckpoint.at === undefined ? {} : { checkpointAt: lastCheckpoint.at }),
         enforceParallel: checkpointApplicability.enforceParallel,
+        ...(() => {
+          const continuity = optionalService<{
+            defaultOnPending?: unknown
+            epochFor?: (agent: unknown) => unknown
+            reaskLinksFor?: (agent: unknown) => unknown
+            assumptionActiveFor?: (
+              agent: unknown,
+              askCallId: string,
+              askCallIdKey: string | undefined,
+              legacy: boolean,
+            ) => unknown
+          }>('goalContinuityStatus')
+          if (continuity === undefined) return {}
+          const agent = (
+            optionalService<{ get?: (session: string) => unknown }>('agents')?.get?.(
+              obligation.session,
+            ) ?? undefined
+          )
+          const epoch = continuity.epochFor?.(agent)
+          const reaskLinks = continuity.reaskLinksFor?.(agent)
+          return {
+            defaultOnPending: continuity.defaultOnPending === true,
+            ...(epoch === undefined ? {} : { epoch: epoch as never }),
+            ...(reaskLinks === undefined ? {} : { reaskLinks: reaskLinks as never }),
+            ...(typeof continuity.assumptionActiveFor === 'function'
+              ? {
+                  assumptionActive: (
+                    askCallId: string,
+                    askCallIdKey: string | undefined,
+                    legacy: boolean,
+                  ): boolean => {
+                    try {
+                      return (
+                        continuity.assumptionActiveFor?.(
+                          agent,
+                          askCallId,
+                          askCallIdKey,
+                          legacy,
+                        ) === true
+                      )
+                    } catch {
+                      return false
+                    }
+                  },
+                }
+              : {}),
+          }
+        })(),
       },
     )
     const verdict = issue !== undefined
