@@ -20,8 +20,8 @@
     "@deepseek-ai/dsh-subagent-codex",
     "huashu-design",
     "answer-me-with-html",
-    "@dsh-studio/setup",
-    "dsh-notify-me"
+    "dsh-notify-me",
+    "@dsh-studio/setup"
   ],
   "plugins": {
     "dsh-studio-admin-indicator": true,
