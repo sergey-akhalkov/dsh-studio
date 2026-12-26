@@ -1,6 +1,6 @@
 {
   "name": "dsh-studio",
-  "version": "11.0.0-rc17",
+  "version": "11.0.0-rc19",
   "private": true,
   "type": "module",
   "description": "A portable, installable DeepSeek Harness setup: plugin bundles, agent presets, and a static plugin market index",
@@ -49,9 +49,9 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.3",
-    "@deepseek-ai/cordis": "4.2.1",
-    "@deepseek-ai/dsh-error": "0.3.0-rc.5",
-    "@deepseek-ai/dsh-plugin-market-index": "0.3.0-rc.5",
+    "@deepseek-ai/cordis": "4.3.0",
+    "@deepseek-ai/dsh-error": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-plugin-market-index": "0.4.0-rc.1",
     "@modelcontextprotocol/client": "2.2.0",
     "@types/node": "24.19.2",
     "@types/react": "19.3.0",

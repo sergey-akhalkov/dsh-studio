@@ -159,7 +159,6 @@ These are optional bundles shipped with DSH versions inside the supported `engin
 installer selects them; the setup bundle does not duplicate their rows or add them itself.
 
 - **Tool worktree** — `@deepseek-ai/dsh-experimental-tool-worktree`
-- **Ralph** — `@deepseek-ai/dsh-experimental-ralph-bundle`
 - **Custom plugin markets** — `@deepseek-ai/dsh-experimental-plugin-market-bundle`
 - **Session search** — `@deepseek-ai/dsh-experimental-session-search`
 - **Terminal** — `@deepseek-ai/dsh-experimental-terminal-bundle`
@@ -570,6 +569,8 @@ id. The setup never rewrites the profile patch:
 - `dsh-setup-worktrees` and `dsh-studio-worktrees` were removed with the Worktrees plugin. Both ids
   are inert without that package. Remove any leftover override for the removed row; the former
   scheduled sweep and sidebar no longer ship. Existing sweep reports remain on disk.
+- `dsh-studio-live-jobs` was removed with the live background jobs plugin. The id is inert without
+  that package. Remove any leftover override for the removed row.
 - `dsh-setup-verification-gate` and `dsh-studio-verification-gate` are the removed verification-gate
   row. Both load as no-ops. Verification is configured on the `dsh-studio-workflows` row with
   `verify.commands` and `verify.maxBlocks`; a profile that selected the standalone

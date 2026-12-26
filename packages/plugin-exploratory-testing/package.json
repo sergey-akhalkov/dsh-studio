@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-exploratory-testing",
-  "version": "11.0.0-rc17",
+  "version": "11.0.0-rc19",
   "description": "Opt-in exploratory testing: state-driven focus selection, a read-only cycle change, and an outcome change for classified findings, regression tests, spec corrections, and knowledge capture",
   "license": "MIT",
   "icon": "./icon.svg",
@@ -29,14 +29,14 @@
     "assets/exploratory-testing/templates.md"
   ],
   "engines": {
-    "dsh": ">=0.3.0-rc.5"
+    "dsh": ">=0.4.0-rc.1"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.2.1"
+    "@deepseek-ai/cordis": "~4.3.0"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.2.1",
-    "@deepseek-ai/dsh-skill": "0.3.0-rc.5"
+    "@deepseek-ai/cordis": "4.3.0",
+    "@deepseek-ai/dsh-skill": "0.4.0-rc.1"
   },
   "dsh": {
     "bundle": {

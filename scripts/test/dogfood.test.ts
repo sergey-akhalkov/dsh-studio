@@ -411,6 +411,14 @@ describe('checkOwnerRowsPreserved retired owner rows', () => {
     expect(checkOwnerRowsPreserved(ids, '', '', new Set(), RETIRED_OWNER_ROWS)).toEqual([])
   })
 
+  it('accepts the retired live-jobs row when it disappears or stays absent', () => {
+    const ids = ['dsh-studio-live-jobs']
+    const liveJobsRow =
+      "- id: dsh-studio-live-jobs\n  name: '@dsh-studio/plugin-live-jobs'\n  disabled: true\n"
+    expect(checkOwnerRowsPreserved(ids, liveJobsRow, '', new Set(), RETIRED_OWNER_ROWS)).toEqual([])
+    expect(checkOwnerRowsPreserved(ids, '', '', new Set(), RETIRED_OWNER_ROWS)).toEqual([])
+  })
+
   it('still fails when a non-retired owner-patched row disappears', () => {
     expect(checkOwnerRowsPreserved(['ui-theme'], DUMP, '', undefined, RETIRED_OWNER_ROWS)).toEqual([
       'owner row "ui-theme" disappeared after installation',

@@ -39,9 +39,9 @@ Run in the same worktree with `DSH_SKIP_UPDATE=1` after implementing
 | Command | Result |
 |---|---|
 | `pnpm install --offline` | lockfile includes the new workspace package |
-| `pnpm build` | `26` workspace packages built against DSH `0.3.0-rc.5` |
-| `pnpm gen` / `pnpm gen:check` | `1095` generated files match, `26` plugins |
-| `pnpm validate:repo` | `26` plugin packages, no problems |
+| `pnpm build` | `25` workspace packages built against DSH `0.4.0-rc.1` after merging `origin/main` rc19 |
+| `pnpm gen` / `pnpm gen:check` | `1086` generated files match, `25` plugins |
+| `pnpm validate:repo` | `2709` files scanned, `25` plugin packages, no problems |
 | `pnpm typecheck` | passed |
 | `pnpm lint` | no errors; repository warnings/infos remain |
 | `pnpm exec vitest run packages/plugin-weekly-git-cleanup/test` | `52` passed across config/prompt, packaging, reconciliation, and lifecycle suites |
@@ -61,7 +61,8 @@ copy.
 ### Throwaway DSH Host verification
 
 Fresh temporary `DSH_HOME` directories under the worktree `.tmp/` were booted with the installed
-DSH `0.3.0-rc.5` Web host (`--profile wgc-test --no-open --port 0`) and the linked rebuilt plugin
+DSH `0.3.0-rc.5` Web host (`--profile wgc-test --no-open --port 0`) before the rc19 merge, using
+the same plugin sources now built against DSH `0.4.0-rc.1`; the linked rebuilt plugin
 bundle. The live Desktop profile and its data were not touched. The binding root used
 `DSH_SETUP_WEEKLY_GIT_CLEANUP_STATE_ROOT` and the grace used
 `DSH_SETUP_WEEKLY_GIT_CLEANUP_REMOVAL_GRACE_MS` inside those throwaway environments.
@@ -107,3 +108,7 @@ manual cleanup. A live update whose network install phase outlasts the five-minu
 the old task and creates a fresh one when the replacement finally activates. A hard process crash
 during a pending removal can lose its timer; if the bundle is already gone on restart no companion
 runs and the paused task awaits manual cleanup.
+
+The active `add-backlog-automation` change still contains planning statements that assume the
+removed Worktrees plugin owns cleanup. Its owner must amend those artifacts before archiving that
+change; this change updates the shipped `docs/backlog-automation.md` only.

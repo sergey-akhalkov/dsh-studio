@@ -57,6 +57,8 @@ export const RETIRED_OWNER_ROWS: ReadonlySet<string> = new Set([
   // The Worktrees plugin was removed; overrides for its row are inert.
   'dsh-setup-worktrees',
   'dsh-studio-worktrees',
+  // The live background jobs plugin was removed; overrides for its row are inert.
+  'dsh-studio-live-jobs',
 ])
 
 /** The pre-rebrand goal-continuity row id, accepted as retired without config migration. */

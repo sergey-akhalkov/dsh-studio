@@ -98,6 +98,55 @@ describe('host subagent adapter', () => {
     expect(captured.disposed).toBe(0)
   })
 
+  it('requests JSON for a schema and parses it from the final text on DSH 0.4', async () => {
+    const captured: Captured = { spec: {}, disposed: 0 }
+    const runner = hostSubagentRunner(
+      fakeRuntime(
+        captured,
+        Promise.resolve({
+          stopReason: 'completed',
+          output: [{ type: 'text', text: '```json\n{"verdict":"PASS"}\n```' }],
+        }),
+      ),
+      agent,
+    )
+    const result = await runner.run({
+      provider: 'spawn',
+      prompt: 'prompt',
+      schema: { type: 'object', required: ['verdict'] },
+    })
+    const prompt = (captured.spec.prompt as Array<{ type: string; text: string }>)[0]?.text
+    expect(prompt).toContain('JSON Schema')
+    expect(prompt).toContain('"required":["verdict"]')
+    expect(captured.spec.outputSchema).toBeUndefined()
+    expect(result.result).toEqual({ verdict: 'PASS' })
+  })
+
+  it('rejects ambiguous multiple JSON containers for a schema result', async () => {
+    const captured: Captured = { spec: {}, disposed: 0 }
+    const runner = hostSubagentRunner(
+      fakeRuntime(
+        captured,
+        Promise.resolve({
+          stopReason: 'completed',
+          output: [
+            {
+              type: 'text',
+              text: 'Example: [{"verdict":"PASS"}]\nFinal result: {"verdict":"FAIL"}',
+            },
+          ],
+        }),
+      ),
+      agent,
+    )
+    const result = await runner.run({
+      provider: 'spawn',
+      prompt: 'prompt',
+      schema: { type: 'object', required: ['verdict'] },
+    })
+    expect(result.result).toBeUndefined()
+  })
+
   it('forwards trusted provider thread metadata when the activation exposes it', async () => {
     const captured: Captured = { spec: {}, disposed: 0 }
     const runner = hostSubagentRunner(
