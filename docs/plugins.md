@@ -2243,29 +2243,48 @@ exact record shape, refusal matrix, and file semantics are in
 
 ## Development loop
 
-One command owns a dedicated `dev` profile, the build watcher, and the Web host it starts:
+One command owns a dedicated development Harness home, the build watcher, and the Web host it starts:
 
 ```sh
 pnpm dev                            # the whole setup, linked from packages/setup
 pnpm dev --plugin plugin-openspec   # one workspace plugin, linked from its package
+pnpm dev --refresh                  # recreate the development profile, keeping its sessions
 ```
 
 The command resolves the Harness CLI in one order (`DSH_CLI`, then an installed Harness command line,
 then `pnpm dlx @deepseek-ai/dsh@<runtime>`), prints that line together with the version the command
-reports (which can differ from the `dsh.json` runtime the download fallback would install), creates
-`profiles/dev` from the shipped `web` template when it is absent (or on `--refresh`), reconciles the
-managed selection it installed earlier, links the requested package, and prints the page URL. On a
-machine with a Desktop profile it also mirrors that profile's bundle selection, its non-managed
-dependencies, and — while the development patch has no entries of its own — its owner patch (read-only),
-so the first start mounts the same plugins and uses the same settings; afterwards the development patch
-is kept, so settings the running page writes there (the chosen UI language, an acknowledged notice)
-survive every start. Without a Desktop profile it keeps the shipped `web` template. It writes only the
-development profile: the empty-root `hmr` patch entry and the recomposition trigger it owns. The
-`desktop` profile is never written.
+reports (which can differ from the `dsh.json` runtime the download fallback would install), and prints
+the page URL. It starts the Web host with `DSH_HOME` set to a dedicated development home, never the
+live home: by default the resolved live home path plus `-dev` (`~/.dsh-dev` when the live home is
+`~/.dsh`), or the path in `DSH_DEV_HOME`. A development home equal to, inside, or containing the live
+home is refused. Generated CLI shims also go in the development home, so the live home is read-only to
+the runner while it prepares the development profile and copies settings. The inherited
+`DSH_PROFILE` and `DSH_PROFILE_DIR` are removed from the host environment.
 
-Before the host starts, the command runs the installer's Hindsight-only phase on Windows, so the local
-memory runtime gets the same setup prompts as `install.ps1`: a healthy runtime is skipped without a
-prompt, and a non-interactive run prints the command instead of prompting.
+Every start refreshes the development copy from the live home: `.credentials.yaml`, `.env`,
+`AGENTS.md`, the home-level `cordis.patch.yml`, and user-level `skills/`; the Desktop profile's
+top-level configuration files other than `package.json`, `cordis.patch.yml`, and `pnpm-lock.yaml`;
+and the Desktop profile's current bundle selection, non-managed dependencies, and complete owner
+patch. The requested workspace package is then linked from this checkout, last. The development
+profile is created from the shipped `web` template when it is absent (or on `--refresh`), reconciled
+when reused, and its `hmr` entry is the only patch entry the runner owns. Without a Desktop profile
+the existing development profile or `web` template is the fallback. Settings the Web page writes are
+not written back: the next start replaces them with the current Desktop copy.
+
+Session and runtime state is never copied. `sessions/`, `storages/`, `attachments/`, `cache/`,
+`logs/`, `llm-deepseek/`, `.dsh-studio-backups/`, `.anonymous-user-id`, `.dsh-setup-telegram.json`,
+`hindsight-export.json`, and the Desktop profile's `node_modules/`, `.plugin-manager/`, and
+`pnpm-lock.yaml` stay in the live home. The Web host has no Desktop sessions; its own sessions,
+storages, attachments, caches, and logs are created in the development home and persist across
+`pnpm dev` launches. An older `~/.dsh/profiles/dev` from a previous version is not reused.
+
+Before the host starts, the command runs the installer's Hindsight-only phase on Windows. Hindsight
+is a machine-level daemon, so this phase still targets the live home and skips when the runtime is
+already healthy; a non-interactive run prints the command instead of prompting. File isolation also
+does not separate external single-consumer services: for example, a Telegram bridge enabled in
+Desktop would poll the same bot from a copied Web profile. Keep such an integration disabled for the
+development host or test it with `--plugin` and a separate account. `~/.agents` stays shared unless
+`DSH_AGENTS_HOME` points elsewhere.
 
 Observed behavior on DSH 0.2.2-rc.5 (installed Desktop CLI, throwaway `DSH_HOME`, live verification
 2026-11-23):
@@ -2298,7 +2317,8 @@ the update pending and never applies stale output.
 A failed Host replacement stays inactive until the next successful rebuild; the host keeps running and
 does not print the failure itself, so watch the page, fix the error, and let the next rebuild recover it.
 A Client swap drops the plugin's React state. Interrupting the command stops its host and watcher trees;
-remove the profile with `Remove-Item ~/.dsh/profiles/dev` (or wherever `DSH_HOME` pointed).
+to reset the development sandbox, close it and rename the development home (for example
+`Rename-Item ~/.dsh-dev ~/.dsh-dev.bak-<timestamp>`). Never delete the live `~/.dsh`.
 
 ### Performance evidence round-four/five hardening
 

@@ -9,10 +9,10 @@ host it starts.
 
 ### Requirement: Development host command
 
-The repository SHALL provide one development command that prepares a dedicated profile, starts the Web
-host for it, and runs the existing build watcher alongside it, so a saved source file reaches a running
-page without a manual install step. The command MUST print the page URL and keep running until it is
-interrupted or the host exits.
+The repository SHALL provide one development command that prepares a dedicated profile under a
+dedicated development Harness home, starts the Web host for it, and runs the existing build watcher
+alongside it, so a saved source file reaches a running page without a manual install step. The
+command MUST print the page URL and keep running until it is interrupted or the host exits.
 
 #### Scenario: Setup mode by default
 
@@ -56,36 +56,69 @@ interrupted or the host exits.
 
 ### Requirement: Development profile isolation
 
-The command SHALL write only the development profile under the Harness home selected by the environment,
-and MUST NOT write the `desktop` profile, whose lifecycle belongs to the Desktop application. It MAY read
-that profile's manifest and patch to mirror its selection, which is read-only. The Harness home MUST be
-`$DSH_HOME` when set and the user's default Harness home otherwise.
+The command SHALL run the development host in a dedicated Harness home selected independently from
+the live home. Without an override the development home MUST be the resolved live home with a `-dev`
+suffix; a non-empty `DSH_DEV_HOME` MUST select it explicitly. The command MUST refuse a development
+home equal to the live home, inside the live home, or containing the live home.
 
-#### Scenario: Desktop profile untouched
+The runner MUST NOT write the live Harness home or the `desktop` profile while preparing the
+development profile; it MAY read the live home and Desktop profile to copy settings into the
+development home. The separate Windows Hindsight-only provisioning phase keeps its existing
+machine-level live-home target and skips when the runtime is already healthy. A host child MUST
+receive `DSH_HOME` pointing at the development home and MUST NOT inherit `DSH_PROFILE` or
+`DSH_PROFILE_DIR` from the caller. A generated CLI command-line shim MUST live under the development
+home, never the live home.
 
-- **WHEN** the command runs while a Desktop application profile exists
-- **THEN** that profile's manifest, patch, and installed dependencies are unchanged
+#### Scenario: Live home untouched
 
-#### Scenario: Selection mirrors the desktop profile
+- **WHEN** the command runs while a live Harness home and Desktop profile exist
+- **THEN** the live home's files, the Desktop profile manifest, patch, and dependencies are unchanged,
+  and only the development home is written by the runner
 
-- **WHEN** the machine has a desktop profile and the development profile's patch holds no entries of its
-  own
-- **THEN** the development profile records that profile's bundle selection without the setup bundle, the
-  same non-managed dependencies, and its patch followed by the development entry the command owns, so the
-  Web host mounts the same bundles on first use
+#### Scenario: Default development home
 
-#### Scenario: Page-written settings survive a restart
+- **WHEN** `DSH_HOME` is set to a live home and `DSH_DEV_HOME` is unset or blank
+- **THEN** the development host runs with `DSH_HOME` set to the resolved live home path plus `-dev`
 
-- **WHEN** the development profile's patch already holds entries of its own, including the settings the
-  running page writes there (the chosen locale, an acknowledged notice version)
-- **THEN** the command rewrites only the entry it owns and keeps every existing entry, so those settings
-  survive the next start
+#### Scenario: Explicit development home
 
-#### Scenario: Module-watch override location
+- **WHEN** `DSH_DEV_HOME` holds a non-empty path
+- **THEN** the development host runs with that resolved path as `DSH_HOME`
 
-- **WHEN** the development profile enables module watching for the linked package's build output
-- **THEN** that setting exists only in the development profile's own patch file, and no tracked
-  repository file carries a machine path
+#### Scenario: Unsafe development home
+
+- **WHEN** the chosen development home equals the live home, lies inside the live home, or contains
+  the live home
+- **THEN** the command fails before starting the host or watcher and changes no profile
+
+#### Scenario: Caller profile markers do not leak
+
+- **WHEN** the caller environment contains `DSH_PROFILE` or `DSH_PROFILE_DIR` from a running Desktop
+  or other profile
+- **THEN** the host child receives the development home and no inherited profile name or directory
+
+#### Scenario: Live home settings are copied every start
+
+- **WHEN** the live home has root settings, skills, a Desktop profile, or a Desktop patch that changed
+  since the previous launch
+- **THEN** the current root settings and profile configuration are copied into the development home,
+  the Desktop bundle selection and non-managed dependencies are mirrored into the development
+  profile, and the Desktop patch is the base of the development patch after removing or adding only
+  the owned `hmr` entry
+
+#### Scenario: No session or runtime state is copied
+
+- **WHEN** the live home contains sessions, storages, attachments, caches, logs, plugin state files,
+  or profile `node_modules` and `.plugin-manager` directories
+- **THEN** none of those entries are copied into the development home, the Desktop sessions do not
+  appear in the Web page, and state the development host creates under its own home persists across
+  later `pnpm dev` launches
+
+#### Scenario: Old development profile is not reused
+
+- **WHEN** an earlier version left a `dev` profile in the live home
+- **THEN** the new command uses its dedicated development home, leaves the old profile untouched, and
+  imports none of its session data
 
 ### Requirement: Live apply of a linked package
 
@@ -202,50 +235,64 @@ process that holds the page port.
 
 ### Requirement: Legacy row targets refused in the development profile
 
-The development command SHALL inspect the effective development patch before it writes the patch or starts the host, using its own `cordis.patch.yml` or the Desktop patch it would seed from. A `dsh-setup-*` row id with a current `dsh-studio-*` counterpart MUST stop the command before the host or watcher starts and name each stale id and retarget. The command MUST NOT rewrite the Desktop patch or remove user entries. A retired id with no counterpart stays a no-op.
+The development command SHALL inspect the patch it would write before it writes it or starts the host.
+When a Desktop profile exists, that source is the Desktop profile's current patch (or an empty patch
+when the file is absent); otherwise it is the existing development patch or shipped template. A
+`dsh-setup-*` row id with a current `dsh-studio-*` counterpart MUST stop the command before the host or
+watcher starts and name each stale id and retarget. The command MUST NOT rewrite the Desktop patch or
+remove user entries from it. A retired id with no counterpart stays a no-op.
 
-#### Scenario: Empty profile seeded from a legacy Desktop
+#### Scenario: Stale Desktop patch
 
-- **WHEN** the development profile's patch is empty and the Desktop patch it would be seeded from contains a `dsh-setup-hindsight` entry that disables Hindsight
-- **THEN** the command stops before writing the patch or starting the host, names the stale id and the `dsh-studio-hindsight` retarget, and leaves the Desktop files unchanged
+- **WHEN** the Desktop patch contains a `dsh-setup-hindsight` entry that disables Hindsight
+- **THEN** the command stops before writing the development patch or starting the host, names the
+  stale id and the `dsh-studio-hindsight` retarget, and leaves the Desktop files unchanged
 
-#### Scenario: Reused profile with a stale opt-out
+#### Scenario: Reused development patch is replaced
 
-- **WHEN** a reused development profile's own patch carries a first-party `dsh-setup-*` row id with a current counterpart, including a disabled Hindsight entry
-- **THEN** the command stops with the same retarget instruction and preserves the profile's other user entries
+- **WHEN** a reused development patch carries a legacy row target while the Desktop patch is clean
+- **THEN** the command replaces the development patch from the clean Desktop source, starts the host,
+  and the stale development-only entry is absent
+
+#### Scenario: Fallback without a Desktop profile
+
+- **WHEN** no Desktop profile exists and the existing development patch or template carries a stale
+  first-party row id with a current counterpart
+- **THEN** the command stops with the same retarget instruction and preserves the source patch
 
 #### Scenario: Retired id does not block
 
-- **WHEN** the effective patch carries only retired ids with no current counterpart, such as `dsh-setup-serena` or a removed desktop automation guidance id
-- **THEN** the command proceeds, preserves those patch entries, and reports no retarget for them
+- **WHEN** the effective patch carries only retired ids with no current counterpart, such as
+  `dsh-setup-serena` or a removed desktop automation guidance id
+- **THEN** the command proceeds, copies those patch entries verbatim, and reports no retarget for them
 
 #### Scenario: Clean profile unchanged
 
 - **WHEN** the effective patch carries no stale first-party row id
-- **THEN** the command keeps the existing reconcile, mirror, and page-written-settings behavior
+- **THEN** the command keeps the reconcile, mirror, and settings-copy behavior
 
 ### Requirement: Retired first-party packages are managed
 
-The development command SHALL manage the retired `@dsh-setup/plugin-delegation-rules` package and both scope identities of the retired desktop automation guidance package. Reconciliation MUST remove their dependencies and selections from a reused development profile. The read-only Desktop mirror MUST omit them. Unrelated user bundles and dependencies MUST be preserved, and no retired plugin runtime may mount.
+The development command SHALL manage the retired `@dsh-setup/plugin-delegation-rules` package and both scope identities of the retired desktop automation guidance package. Reconciliation MUST remove their dependencies and selections from a reused development profile. The Desktop mirror MUST omit them. Unrelated user bundles and dependencies from Desktop MUST be preserved, and no retired plugin runtime may mount.
 
 #### Scenario: Reused dev profile with the retired plugin
 
 - **WHEN** a reused development profile selects or depends on `@dsh-setup/plugin-delegation-rules`
-- **THEN** the command removes it, keeps the unrelated user bundles, and links the requested development selection
+- **THEN** the command removes it, keeps the unrelated Desktop bundles and dependencies, and links the requested development selection
 
 #### Scenario: Legacy Desktop with the retired plugin
 
 - **WHEN** the Desktop mirror contains `@dsh-setup/plugin-delegation-rules` and unrelated user bundles
-- **THEN** the mirrored selection omits the retired plugin and keeps the unrelated bundles
+- **THEN** the mirrored selection omits the retired plugin and keeps the unrelated user bundles
 
 #### Scenario: Reused profile with retired desktop guidance
 
 - **WHEN** a reused development profile records the retired desktop automation guidance package under `@dsh-studio/`, `@dsh-setup/`, or both, as a dependency, a bundle selection, or both
-- **THEN** reconciliation removes every recorded retired package identity, preserves unrelated dependencies and selections, and links the requested development package
+- **THEN** reconciliation removes every recorded retired package identity, preserves unrelated Desktop dependencies and selections, and links the requested development package
 
 #### Scenario: Desktop mirror with retired desktop guidance
 
-- **WHEN** the Desktop manifest or existing local development selection contains either identity of the retired desktop automation guidance package
+- **WHEN** the Desktop manifest or the reused development selection contains either identity of the retired desktop automation guidance package
 - **THEN** the mirror omits both identities from its installation plan and bundle selection, preserves unrelated bundles including any independently selected Computer use bundle, and leaves Desktop unchanged
 
 #### Scenario: Retired guidance requested directly

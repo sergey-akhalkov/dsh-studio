@@ -38,38 +38,39 @@ rebuild (`git diff --exit-code` after `pnpm build`, plus `pnpm gen:check`).
 
 ## Commands reference
 
-| Command                                       | Effect                                                                                                                                | Run after                                                                             |
-| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `pnpm gen`                                    | Rewrites per-plugin `cordis.patch.yml`, `packages/setup/{package.json,cordis.patch.yml}`, vendored tree; removes stale vendored files | fragment, plugin manifest/`files`, `defaults.yml`, or `dsh.json` engines change       |
-| `pnpm gen:check`                              | Byte-compares generated files and reports missing/changed/unexpected; exits 1 on drift                                                | before committing                                                                     |
-| `pnpm ponytail:update --version X.Y.Z`        | Refreshes the vendored Ponytail prompt and lock from a pinned upstream release                                                        | updating the vendored prompt                                                          |
-| `pnpm openspec:update --version X.Y.Z`        | Regenerates the vendored OpenSpec core skills and lock from a pinned upstream release                                                 | updating the vendored skills                                                          |
-| `pnpm build`                                  | `tsc -b` Host output + esbuild Client bundles                                                                                         | any `src/**` change                                                                   |
-| `pnpm build:watch`                            | Rebuild Host (tsc watch) and Client bundles on change                                                                                 | plugin development loop                                                               |
-| `pnpm dev`                                    | Run the development host: a `dev` profile plus the build watcher and the Web host it owns (`--plugin <name>` links one package)       | plugin development loop                                                               |
-| `pnpm typecheck`                              | `tsc -p tsconfig.check.json` (packages src+test, scripts, DOM/react libs)                                                             | any TS change                                                                         |
-| `pnpm lint` / `pnpm lint:fix` / `pnpm format` | Biome check / autofix / format                                                                                                        | before commit                                                                         |
-| `pnpm test`                                   | Vitest (all `packages/*/test/**` and `scripts/test/**`)                                                                               | inside the integration-batch `pnpm check`                                             |
-| `pnpm exec vitest run <file>`                 | One test file                                                                                                                         | focused work                                                                          |
-| `pnpm exec vitest run <file> -t "<name>"`     | One test by name in one file                                                                                                          | focused work                                                                          |
-| `pnpm check`                                  | The full local suite: `typecheck` -> `lint` -> `build` -> `test` for every package                                                    | shared root configuration changes or an explicit full run                             |
-| `pnpm validate`                               | `check` -> `gen:check` -> `validate:repo`; the two standalone compatibility validators stay explicit                                  | explicit full validation                                                              |
-| `pnpm verify:changed`                         | Repository-wide `typecheck`/`lint`/`build`/`gen:check`/`validate:repo`, plus Vitest only for modules changed since `origin/main`      | every release, and an integration batch with changed modules                          |
-| `pnpm test:runtime <file>`                    | Per-file Vitest runtime, slowest first, against the configured budget (the package script lands with this change)                     | a change touching a dominant suite                                                    |
-| `pnpm validate:repo`                          | Static manifests, fragments, defaults, installer metadata copy, machine-path/secret scan, `AGENTS.md` budget                          | before commit                                                                         |
-| `pnpm validate:composition`                   | Installs `packages/setup` into a throwaway `ci` profile with the published DSH CLI and checks the composed `--dump-config`            | setup/plugin composition change                                                       |
-| `pnpm validate:installer`                     | Runs `install.ps1` against a throwaway profile (Windows only; skipped elsewhere)                                                      | installer or composition change                                                       |
-| `pnpm dogfood`                                | Runs `install.ps1` against a throwaway copy of the live `desktop` profile and proves the live profile is unchanged (Windows only)     | every release before the live rollout; installer/composition changes; manual installs |
-| `pnpm generate:market`                        | Builds the gitignored `market/` artifact from HEAD (or `--commit`/`--timestamp`); needs a git commit                                  | verifying release output                                                              |
-| `pnpm release:prepare --version X.Y.Z`        | Sets one version in root, every plugin, setup, pinned workspace deps and lockfile importers, then runs `pnpm gen` + `verify:changed`  | starting a release                                                                    |
-| `pnpm reviews:check --change <name>`          | Audits one change's checked tasks against the committed `reviews/` PASS records                                                       | before archiving a change                                                             |
-| `pnpm reviews:check --all`                    | Audits every archived change against the marker cutoff, the v0.12.0 exception, and the pre-cutoff baseline                            | before release; CI                                                                    |
-| `pnpm reviews:check --push`                   | Audits the archived changes the push adds (reads the pre-push refs from stdin)                                                        | automatically from the pre-push hook                                                  |
+| Command                                       | Effect                                                                                                                                      | Run after                                                                             |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `pnpm gen`                                    | Rewrites per-plugin `cordis.patch.yml`, `packages/setup/{package.json,cordis.patch.yml}`, vendored tree; removes stale vendored files       | fragment, plugin manifest/`files`, `defaults.yml`, or `dsh.json` engines change       |
+| `pnpm gen:check`                              | Byte-compares generated files and reports missing/changed/unexpected; exits 1 on drift                                                      | before committing                                                                     |
+| `pnpm ponytail:update --version X.Y.Z`        | Refreshes the vendored Ponytail prompt and lock from a pinned upstream release                                                              | updating the vendored prompt                                                          |
+| `pnpm openspec:update --version X.Y.Z`        | Regenerates the vendored OpenSpec core skills and lock from a pinned upstream release                                                       | updating the vendored skills                                                          |
+| `pnpm build`                                  | `tsc -b` Host output + esbuild Client bundles                                                                                               | any `src/**` change                                                                   |
+| `pnpm build:watch`                            | Rebuild Host (tsc watch) and Client bundles on change                                                                                       | plugin development loop                                                               |
+| `pnpm dev`                                    | Run the Web development host in an isolated `${DSH_HOME}-dev` home with a fresh Desktop settings copy (`--plugin <name>` links one package) | plugin development loop                                                               |
+| `pnpm typecheck`                              | `tsc -p tsconfig.check.json` (packages src+test, scripts, DOM/react libs)                                                                   | any TS change                                                                         |
+| `pnpm lint` / `pnpm lint:fix` / `pnpm format` | Biome check / autofix / format                                                                                                              | before commit                                                                         |
+| `pnpm test`                                   | Vitest (all `packages/*/test/**` and `scripts/test/**`)                                                                                     | inside the integration-batch `pnpm check`                                             |
+| `pnpm exec vitest run <file>`                 | One test file                                                                                                                               | focused work                                                                          |
+| `pnpm exec vitest run <file> -t "<name>"`     | One test by name in one file                                                                                                                | focused work                                                                          |
+| `pnpm check`                                  | The full local suite: `typecheck` -> `lint` -> `build` -> `test` for every package                                                          | shared root configuration changes or an explicit full run                             |
+| `pnpm validate`                               | `check` -> `gen:check` -> `validate:repo`; the two standalone compatibility validators stay explicit                                        | explicit full validation                                                              |
+| `pnpm verify:changed`                         | Repository-wide `typecheck`/`lint`/`build`/`gen:check`/`validate:repo`, plus Vitest only for modules changed since `origin/main`            | every release, and an integration batch with changed modules                          |
+| `pnpm test:runtime <file>`                    | Per-file Vitest runtime, slowest first, against the configured budget (the package script lands with this change)                           | a change touching a dominant suite                                                    |
+| `pnpm validate:repo`                          | Static manifests, fragments, defaults, installer metadata copy, machine-path/secret scan, `AGENTS.md` budget                                | before commit                                                                         |
+| `pnpm validate:composition`                   | Installs `packages/setup` into a throwaway `ci` profile with the published DSH CLI and checks the composed `--dump-config`                  | setup/plugin composition change                                                       |
+| `pnpm validate:installer`                     | Runs `install.ps1` against a throwaway profile (Windows only; skipped elsewhere)                                                            | installer or composition change                                                       |
+| `pnpm dogfood`                                | Runs `install.ps1` against a throwaway copy of the live `desktop` profile and proves the live profile is unchanged (Windows only)           | every release before the live rollout; installer/composition changes; manual installs |
+| `pnpm generate:market`                        | Builds the gitignored `market/` artifact from HEAD (or `--commit`/`--timestamp`); needs a git commit                                        | verifying release output                                                              |
+| `pnpm release:prepare --version X.Y.Z`        | Sets one version in root, every plugin, setup, pinned workspace deps and lockfile importers, then runs `pnpm gen` + `verify:changed`        | starting a release                                                                    |
+| `pnpm reviews:check --change <name>`          | Audits one change's checked tasks against the committed `reviews/` PASS records                                                             | before archiving a change                                                             |
+| `pnpm reviews:check --all`                    | Audits every archived change against the marker cutoff, the v0.12.0 exception, and the pre-cutoff baseline                                  | before release; CI                                                                    |
+| `pnpm reviews:check --push`                   | Audits the archived changes the push adds (reads the pre-push refs from stdin)                                                              | automatically from the pre-push hook                                                  |
 
 Useful environment variables: `DSH_CLI` (CLI command to use instead of `pnpm dlx @deepseek-ai/dsh@<runtime>`),
 `DSH_KEEP=1` (keep throwaway Harness homes), `DSH_VERSION` (`validate:installer` DSH version),
-`DSH_HOME`/`DSH_PROFILE` (owner profile `pnpm dogfood` copies), `PWSH` (PowerShell executable for
-`validate:installer` and `dogfood`), `MARKET_INDEX_URL` (`fetch-previous-index.ts`).
+`DSH_HOME`/`DSH_PROFILE` (owner profile `pnpm dogfood` copies), `DSH_DEV_HOME` (the dedicated `pnpm dev`
+home; defaults to `${DSH_HOME}-dev` and must be outside the live home), `PWSH` (PowerShell executable
+for `validate:installer` and `dogfood`), `MARKET_INDEX_URL` (`fetch-previous-index.ts`).
 
 ### Verification cadence and measured baseline
 
@@ -349,16 +350,30 @@ pnpm dev                            # the whole setup, linked from packages/setu
 pnpm dev --plugin plugin-openspec   # one workspace plugin, linked from its package
 ```
 
-The command owns the `dev` profile, the build watcher, and the Web host; it prints the resolved Harness
-CLI line and the page URL, reconciles a reused profile, and writes only its own empty-root `hmr` entry
-and recomposition trigger. Before a Host rebuild it reads `.dsh/workflows/runs` in the checkout and
-defers the update while any `task-review`, `spec-review`, or `integration-review` run there is `running`
-or `blocked` — any session, including the review and owner-approval steps of a `change-intake` run. It
-logs `host rebuild deferred`, keeps Client output flowing (including the Client half of a mixed
-rebuild), then applies the latest Host output once and logs `deferred host rebuild applied` when the
-last review settles. These records are a scheduling signal, never approval evidence. On Windows it also
-runs the installer's Hindsight-only phase before the host starts, so local memory gets the same setup
-prompts as `install.ps1`; a healthy runtime is skipped and a non-interactive run prints the command.
+The command owns a dedicated development Harness home (the resolved live home plus `-dev`, overridden
+by `DSH_DEV_HOME`), the build watcher, and the Web host. It prints the resolved Harness CLI line and
+the page URL, links the requested workspace package, and writes only its own empty-root `hmr` entry and
+recomposition trigger in the development profile. The live home and its `desktop` profile are read
+only for the settings copy and never written by the runner; the host receives the development home as
+`DSH_HOME` without the caller's profile markers. Every start refreshes the development copy from the
+Desktop profile's bundle selection, non-managed dependencies, complete owner patch and profile
+configuration files, plus the live root credentials, `.env`, `AGENTS.md`, home patch, and user-level
+`skills/`. It never copies sessions, storages, attachments, caches, logs, workspace state, or profile
+dependency directories, so Web sessions persist only in the development home and never appear in
+Desktop. Settings written in the Web page are replaced by the next launch's Desktop copy.
+
+Before a Host rebuild the runner reads `.dsh/workflows/runs` in the checkout and defers the update
+while any `task-review`, `spec-review`, or `integration-review` run there is `running` or `blocked` —
+any session, including the review and owner-approval steps of a `change-intake` run. It logs
+`host rebuild deferred`, keeps Client output flowing (including the Client half of a mixed rebuild),
+then applies the latest Host output once and logs `deferred host rebuild applied` when the last review
+settles. These records are a scheduling signal, never approval evidence. On Windows it also runs the
+installer's Hindsight-only phase before the host starts; Hindsight is machine-level, so that phase
+still targets the live home and a healthy runtime is skipped. A non-interactive run prints the command
+instead of prompting. A single-consumer external integration enabled in Desktop (for example the
+Telegram bridge) still needs to be disabled for the development run or tested with a separate account;
+file isolation does not separate external services or the shared `~/.agents` root.
+
 Observed on DSH 0.2.2-rc.5 (live verification, documented in [plugins.md](plugins.md)): a Client edit
 swaps the page through `/plugins/events` without a reload (0.23 s plugin mode, 2.31 s setup mode), and a
 Host edit applies in place through a profile recomposition (3.67 s, 5.90 s in setup mode) with the
@@ -368,11 +383,11 @@ appears before that fallback still defers it.
 The development reconciliation manages the exact retired standalone packages
 `@dsh-setup/plugin-delegation-rules`, `@dsh-studio/plugin-nuphus-mcp`, and
 `@dsh-setup/plugin-nuphus-mcp`: it removes their dependencies and bundle selections from a reused
-development profile and omits them from the read-only Desktop mirror, while preserving unrelated
+development profile and omits them from the Desktop mirror, while preserving unrelated Desktop
 dependencies and bundles including an independently selected `@deepseek-ai/dsh-cua-bundle`. Retired
-patch entries with no current counterpart stay inert and are not rewritten. The removed plugin is not
-a development target: `--plugin plugin-nuphus-mcp` and either retired full package name are rejected
-as unknown before the host or watcher starts.
+patch entries with no current counterpart stay inert when copied from the Desktop patch. The removed
+plugin is not a development target: `--plugin plugin-nuphus-mcp` and either retired full package name
+are rejected as unknown before the host or watcher starts.
 
 **Applying a change to the live profile.** Check the profile's `dependencies."@dsh-studio/setup"` in
 the Harness home (`profiles/<name>/package.json`). A `link:` spec means the app reads this checkout:
