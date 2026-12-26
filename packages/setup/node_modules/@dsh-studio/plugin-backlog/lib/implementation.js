@@ -1513,7 +1513,7 @@ export async function dispatchLanes(input) {
             fail(`the direct plan of "${input.change}" must carry one standalone Fixes #<n> line for every authorized issue (${wantedIssues.join(', ')})`);
         }
         if (input.reviews === undefined) {
-            fail('the workflows review status service is unavailable; enable the dsh-studio-workflows row and start a fresh session');
+            fail('the workflows review status service is unavailable; the Workflows plugin is not installed');
         }
         const summaries = await input.reviews.summaries(workspace, [input.change]);
         const summary = summaries[input.change];
@@ -1854,7 +1854,7 @@ async function startedReviewRun(input) {
 export async function laneReviews(input) {
     const assignmentStatus = input.reviews.assignmentStatus;
     if (assignmentStatus === undefined) {
-        fail('the workflows review status service cannot report assignment-bound verdicts; update the dsh-studio-workflows row and start a fresh session');
+        fail('the workflows review status service cannot report assignment-bound verdicts; the installed Workflows plugin is incompatible or unavailable');
     }
     const initialAssignment = await readStateJson(laneAssignmentFile(input.root, input.change));
     if (initialAssignment === undefined ||
@@ -2507,7 +2507,7 @@ function pullRequestNumber(url) {
 async function verifyIntegratedReviews(input) {
     const assignmentStatus = input.reviews.assignmentStatus;
     if (assignmentStatus === undefined) {
-        fail('the workflows review status service cannot report assignment-bound verdicts; update the dsh-studio-workflows row and start a fresh session');
+        fail('the workflows review status service cannot report assignment-bound verdicts; the installed Workflows plugin is incompatible or unavailable');
     }
     const journal = await readJournal(input.root);
     let assignment = input.assignment;
@@ -3880,7 +3880,7 @@ async function requireIntegrationPass(input) {
     if (reviews.integrationPass === undefined) {
         return {
             ok: false,
-            reason: 'the workflows integration review status is unavailable; enable the dsh-studio-workflows row and start a fresh session',
+            reason: 'the workflows integration review status is unavailable; the Workflows plugin is not installed',
         };
     }
     const workspace = await resolveChangeWorkspace({
@@ -5668,14 +5668,14 @@ const MUTATING_ACTIONS = new Set([
 function requireReceipts(deps) {
     const receipts = deps.receipts();
     if (receipts === undefined) {
-        fail('the workflows automation receipt service is unavailable; enable the dsh-studio-workflows row and start a fresh session');
+        fail('the workflows automation receipt service is unavailable; the Workflows plugin is not installed');
     }
     return receipts;
 }
 function requireReviews(deps) {
     const reviews = deps.reviews();
     if (reviews === undefined) {
-        fail('the workflows review status service is unavailable; enable the dsh-studio-workflows row and start a fresh session');
+        fail('the workflows review status service is unavailable; the Workflows plugin is not installed');
     }
     return reviews;
 }

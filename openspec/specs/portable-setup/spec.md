@@ -722,12 +722,12 @@ observability override copied from the shipped map.
 
 ### Requirement: Retired identity ids
 
-An id with no current counterpart MUST keep its original spelling in migration instructions. The documentation SHALL route the removed `dsh-setup-delegation-rules` intent to the workflows `reviewers` map and shipped definitions, describe retired adapter and desktop guidance rows as no-ops only while the installed composition contains no such row, and explain that an independently selected standalone bundle still provides its row until the user removes it.
+An id with no current counterpart MUST keep its original spelling in migration instructions. The documentation SHALL describe the removed `dsh-setup-delegation-rules` row as inert without a replacement plugin, describe retired adapter and desktop guidance rows as no-ops only while the installed composition contains no such row, and explain that an independently selected standalone bundle still provides its row until the user removes it.
 
-#### Scenario: Delegation-rules migration documented
+#### Scenario: Delegation-rules retirement documented
 
 - **WHEN** the installation documentation is read
-- **THEN** it names the workflows `reviewers` map and definitions as the removed row's replacement and offers no renamed plugin package
+- **THEN** it names no replacement plugin for the removed row
 
 #### Scenario: Retired adapter opt-out documented
 
@@ -931,8 +931,3 @@ Windows desktop control SHALL remain a profile-owned DSH capability. The setup M
 
 - **WHEN** a machine has a separately installed automation runtime or the profile patch defines its own MCP server
 - **THEN** the setup update performs no global package installation or removal for that runtime and leaves the profile patch byte-identical
-
-#### Scenario: Workflows view acceptance guidance
-
-- **WHEN** a contributor follows the Windows live-acceptance instructions
-- **THEN** the instructions use built-in DSH Computer use to inspect the accessibility tree of a Chromium window displaying the Workflows view on a throwaway Web host and require no third-party desktop automation server

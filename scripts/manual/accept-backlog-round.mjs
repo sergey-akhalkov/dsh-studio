@@ -148,20 +148,6 @@ try {
     {},
     { env },
   )
-  record(
-    'workflows acceptance and S7 evidence suites',
-    process.execPath,
-    [
-      ...vitest,
-      'packages/plugin-workflows/test/acceptance.test.ts',
-      'packages/plugin-workflows/test/automation-receipt.test.ts',
-      'packages/plugin-workflows/test/archive-authorization.test.ts',
-      'packages/plugin-workflows/test/review-status.test.ts',
-      'packages/plugin-workflows/test/tasks.test.ts',
-    ],
-    {},
-    { env },
-  )
   const pnpmCommand = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'
   record(
     'generated drift',

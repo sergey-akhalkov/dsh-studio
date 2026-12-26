@@ -171,8 +171,7 @@ The installer also installs and enables the official `@deepseek-ai/dsh-subagent-
 bundle at the running DSH version (declared under `installBundles.registry` in [`dsh.json`](../dsh.json)).
 It registers the `subagent-codex` row, the native `codex` subagent provider, and the
 `subagent_codex` tool, and supplies its own pinned Codex CLI payload; native Codex login and
-settings remain authoritative. The shipped workflow `codex` reviewer uses this provider, and the
-OpenSpec change-delegation guidance calls `subagent_codex`. The setup bundle does not depend on or
+settings remain authoritative. The OpenSpec change-delegation guidance calls `subagent_codex`. The setup bundle does not depend on or
 vendor the native plugin, so a standalone setup install enables **Codex subagent** separately from
 the Plugins page (or `dsh plugin add @deepseek-ai/dsh-subagent-codex@<dshVersion>`). Installing it
 does not enable the optional full-access profile override documented in
@@ -531,7 +530,6 @@ id not listed here in its old spelling.
 | `dsh-setup-rtk`                 | `dsh-studio-rtk`                 |
 | `dsh-setup-rust`                | `dsh-studio-rust`                |
 | `dsh-setup-telegram`            | `dsh-studio-telegram`            |
-| `dsh-setup-workflows`           | `dsh-studio-workflows`           |
 | `dsh-setup-working-principles`  | `dsh-studio-working-principles`  |
 
 If the patch copies the shipped observability map, also replace its three `mounted.section` values:
@@ -555,14 +553,11 @@ id. The setup never rewrites the profile patch:
   independently selected standalone package still provides its guidance row, that row remains until
   the user removes the standalone selection and dependency as described under
   [Retired Nuphus integration](#retired-nuphus-integration).
-- `dsh-setup-delegation-rules` was removed without a replacement plugin. Move its intent to the
-  workflows `reviewers` map and the shipped review definitions in
-  [workflows.md](workflows.md#migration-and-rollback); the composed profile ignores the old entry.
+- `dsh-setup-delegation-rules` was removed without a replacement plugin. The composed profile
+  ignores the old entry.
 - `dsh-setup-codex-subagent` and `dsh-studio-codex-subagent` were removed with the custom Codex
-  subagent plugin. Both ids are inert without that package. Remove any override for them; the shipped
-  `dsh-studio-workflows` row now configures its `codex` reviewer through the native `codex` provider
-  from `@deepseek-ai/dsh-subagent-codex`, with `flash` as fallback, and a profile can configure any
-  installed provider in `reviewers`.
+  subagent plugin. Both ids are inert without that package. Remove any override for them; the native
+  `codex` provider comes from `@deepseek-ai/dsh-subagent-codex`.
 - `dsh-setup-settings` and `dsh-studio-settings` were removed with the `DSH setup` settings page
   plugin. Both ids are inert without that package. Plugin settings live in the profile patch: remove
   any leftover override for the removed page and edit the affected plugin row there instead.
@@ -571,25 +566,12 @@ id. The setup never rewrites the profile patch:
   scheduled sweep and sidebar no longer ship. Existing sweep reports remain on disk.
 - `dsh-studio-live-jobs` was removed with the live background jobs plugin. The id is inert without
   that package. Remove any leftover override for the removed row.
+- `dsh-setup-workflows` and `dsh-studio-workflows` were removed with the Workflows plugin. Both ids
+  are inert without that package. Remove any leftover override for the removed row.
 - `dsh-setup-verification-gate` and `dsh-studio-verification-gate` are the removed verification-gate
-  row. Both load as no-ops. Verification is configured on the `dsh-studio-workflows` row with
-  `verify.commands` and `verify.maxBlocks`; a profile that selected the standalone
-  `@dsh-studio/plugin-verification-gate` bundle also removes that bundle from
-  `dsh.profile.bundles` and its profile dependency, selects `@dsh-studio/plugin-workflows` or
-  `@dsh-studio/setup` first if that row is not present, and then moves the configured command and cap
-  to those settings. Rollback is a version downgrade. See
-  [workflows.md](workflows.md#migration-and-rollback).
-
-A reviewer override is not retargeted either: an entry that still names the removed
-`codex-subagent` or `codex-subagent-write` provider, or the removed custom `codex-cli` route, must
-switch to the installed native `codex` provider or another installed provider such as `spawn`, or
-be removed; the old route is gone. The review otherwise fails at run time naming the target and the
-provider. The native provider accepts no `agentOptions`, model, or effort override, so remove those
-fields from a native `reviewers.codex` entry and set the model on the `subagent-codex` row or in
-native Codex settings. A configuration patch replaces the whole workflows `config` object, so a
-retained override must carry a working `reviewers.codex` entry (the shipped definitions target
-`codex`) plus `reviewers.flash` when it relies on the fallback, or remove the workflows override to
-restore the shipped default. Historical review approvals that name `codex-subagent` stay valid.
+  row. Both load as no-ops. A profile that selected the standalone `@dsh-studio/plugin-verification-gate`
+  bundle removes that bundle from `dsh.profile.bundles` and its profile dependency. Remove any
+  leftover override for the removed row. Rollback is a version downgrade.
 
 ### Re-add the market source and install
 

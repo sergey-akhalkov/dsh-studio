@@ -224,8 +224,7 @@ its own red-test-first change, and a refactor change declares `skip_specs: true`
 an enforceable rule actually changes — the spec-less support comes from the
 [`plugin-exploratory-testing`](../packages/plugin-exploratory-testing) platform work, so this bundle
 adds no platform edit and no fake delta. Evidence is the host project's own git, compiler, test, lint,
-and dependency tools; no tool is installed without approval. Acceptance evidence:
-[refactoring-method-acceptance.md](refactoring-method-acceptance.md).
+and dependency tools; no tool is installed without approval.
 
 ## Issue triage
 
@@ -1043,7 +1042,7 @@ plugin comparison is an association, not causal proof.
 The shipped signal map lives in `packages/setup/defaults.yml` and maps each shipped plugin's tools,
 message kinds, aborts, and commands to its own row; its test fails when a tool is renamed, a plugin is
 removed, a row loses its goal, eligibility appears on a guidance row, or a declared section or skill is
-no longer registered. The `workflows` row covers the `workflows` tool and `workflows-gate` messages.
+no longer registered.
 The shipped configuration also carries one hypothesis (goal continuity on steps per human message)
 over the fixed metric catalog.
 
@@ -1090,204 +1089,6 @@ shipped map in `packages/setup/defaults.yml`:
     minEpisodes: 10
     hypotheses: []
 ```
-
-## Workflows view
-
-[`packages/plugin-workflows`](../packages/plugin-workflows) adds a **Workflows** conversation view
-(order 30, directly after Observability), a **Workflow design** page in the right sidebar (opened from
-the Start guide card when the sidebar services exist), and a read-only Host recorder. The session tab
-has two segments, `Workflows` and `Runs`. `Workflows` groups the installed definitions by trigger kind
-with each definition's own mode and filter, the group's firing count (`matched/total` summed over the
-bound definitions' own evaluations) and each workflow's `completed / total` runs with separate
-`failed`, `running`, `cancelled` and `interrupted` counts; selecting a workflow opens its page with the
-definition's description, a read-only node canvas of its ordered steps and a run-overlay selector, the
-ordered step table as the fallback, its trigger binding, its runs and its evaluation history. `Runs` is
-the session's all-runs feed with one run's detail page. The design page is a workbench: a left rail
-with the workflow list and the engine's building blocks, the editor canvas, the inspector, and a
-secondary `Diagnostics` disclosure for the trigger catalog and the receipts. Neither surface steers,
-injects, blocks, or runs a workflow. The overview renders each engine-owned gate (work-progress, lane
-assignment, goal completion, and archive) as a read-only contract card with its trigger condition,
-evidence, record path, and steer payload, and the workflow page renders each review step's contract
-card with its instruction, scope and phase, digest scope, verdict schema, reuse policy, and record
-path; neither kind is drawn as a definition. **Breaking:** the `Journal` segment is removed; its
-content moved to the workflow page's evaluation history.
-
-The Host records `agent/pre-step`, `agent/turn-stopping`, `tools/result`, `subagent/start` and
-`subagent/end` events as one bounded JSONL record per event under
-`.dsh/workflows/events/<sessionId>.jsonl`. A record is capped at 4 KB with a 600-character summary;
-secret-shaped keys, bearer tokens and private-key blocks are redacted, and the append is atomic. The
-workspace keeps at most 30 days and 50 MB total, pruning the oldest sessions first. A session file
-rotates to `<sessionId>.jsonl.1` at 5 MiB and the rotation is retained beside the current file until a
-later write prunes it; a failed write leaves the previous records intact. The shipped shadow catalog
-lives in
-`packages/plugin-workflows/assets/triggers/` (turn start/stop, subagent start/end)
-and the OpenSpec plugin contributes the four OpenSpec entries from its `assets/workflows/` (below);
-both are evaluated by a pure function whose reasons are exactly `would-fire`, `event-mismatch`,
-`filter-mismatch`, `dedupe`,
-`disabled`, `not-ready` and `error`. `matched` means the trigger would have fired in shadow mode; it
-does not mean anything acted.
-
-The pre-step recorder also appends one bounded `agent/step-phases` record per measured step with
-paired timestamps on the journal clock. The Workflows overview renders the newest five measured
-steps as a read-only `Step preparation` section and `GET /api/workflows/phases?session=<id>` serves
-the same sanitized pairs without prompt text, merging compatible DSH session marks when the host
-supplies them: `step/phase` start/end marks are paired by `executionId` within one turn and step
-(already-paired `step/phases` records are accepted too), and only allow-listed timing fields are
-kept. Its plugin boundaries are: `queue-wait` waits
-behind earlier plugin-recorded events of the same session; `history-seeding` restores trigger
-identities; `history-verification` reads and authenticates run history; `shared-wait` and
-`shared-hold` span cross-process admission wait and hold; `intent` classifies or prepares an
-intent action in the background on its originating step without holding pre-step; `fingerprint`
-wraps root first-step implementation fingerprinting; the
-`listener:agent/pre-step:workflows:before` and `...:after` pairs cover Workflows' own listener
-work on each side of `next()` (legacy `listener:agent/pre-step:before|after` records stay
-readable); and `recorder` covers work inside the recorder from entry to return. DSH-owned phases
-accepted from a compatible host are `turn-start-to-first-step`, `tool-permission`, `tools-resolve`,
-`prompt-assembly`, `after-recorder`, and `request-to-first-chunk`; per-listener marks use
-`listener:<event>:<listenerId>:before|after`, with DSH event dispatch owning every other listener's
-chain. A missing or unpaired mark shows `Not measured`, while a measured zero stays a duration.
-Reading the surface writes nothing and starts no work. The isolated history bench
-`scripts/manual/bench-session-responsiveness.mjs` measures plugin-owned cold and warm verification
-and revision proofs at small and large fixtures. With a compatible DSH build, captured client/server
-samples are supplied per history size with `--dsh-measurements`; the bench checks per-size p95
-thresholds (100 ms per button, 1 s Open-to-ready, 5 s first step) so any exceeding group fails
-acceptance, keeps old or incompatible builds' DSH intervals explicitly unavailable, and reports
-request-to-first-chunk external model latency separately.
-
-The view projects existing records without copying them: checkpoints from
-`.dsh/work-checkpoints/<sha256(session) first 16 hex>/<turn>.json`, native review
-records from `.dsh/workflows/records/`, and portable `openspec/changes/*/reviews/<taskId>.json`
-approvals, merged into one time-ordered run timeline with explicit session attribution
-(`unattributed` when no session resolves). Legacy `.dsh/delegation/**` scratch is not read.
-Those files are read, never modified. Engine runs project a title composed from the
-recorded definition name and the recorded subject (change, checkpoint turn, or task), expose the
-recorded trigger and, once terminal, the latest settlement time of their recorded steps. A run row shows
-the title, trigger (or legacy source), relative start time with the absolute time on hover, status and
-duration; selecting it replaces the list with the detail page, and its back control restores the scroll
-position and focus. The workflow page's evaluation history renders only that definition's
-evaluations (`definition:<id>`) beside their events, with the event time, matched state and plain
-reason, and links only an evaluation that carries a run id.
-
-The read API is carrier-neutral and GET-only: `GET /api/workflows/events?session=<id>`,
-`GET /api/workflows/runs?session=<id>`, `GET /api/workflows/triggers?session=<id>`,
-`GET /api/workflows/health?session=<id>`, `GET /api/workflows/phases?session=<id>` and
-`GET /api/workflows/evidence?session=<id>&path=<relative>` for redacted record links. Every trigger
-entry carries `counts: { matched, total }` for the requesting session (`0/0` when it never
-evaluated), and the `runs` route accepts `stats=1`, which skips paging and returns
-`{ session, stats: { definitions: { <id>: { completed, failed, cancelled, interrupted, running,
-blocked, total } } } }` so the overview reads one per-definition summary instead of every run. Each
-projected run also carries an additive `lifecycle` field with the stored status behind the lossy
-displayed one. Both extensions add reads only: every route resolves the workspace from the session,
-scopes reads to it, refuses a path outside the workspace, and returns a bounded error body; a non-GET
-method is 405. The `events` and `runs` routes accept `limit` (default 50, max 200) and a `cursor`;
-`runs` also accepts `order=newest` (reverse after the source and definition filters, before paging)
-and `run=<id>` (one attributed run, resolved after session attribution). `triggers`, `health` and
-`evidence` return one unpaginated response. A host without the connection fetch registry registers no
-API. The view performs only GET requests and writes nothing.
-
-`health.json` beside the journal carries the listener count (5 expected), last event time, journal
-writability, trigger count and last error. A 60-second self-check writes it, and the status line
-distinguishes `healthy`, `waiting` (no event yet), `listener-down` (heartbeat older than 10 minutes) and
-`journal-readonly`, with the counts and the error available in its tooltip, so silence is never mistaken
-for success. The session tab loads on open, on demand and when the window becomes visible again; a
-re-read follows the pages already loaded and resolves the open run by id, and only a confirmed lookup
-miss says the run is no longer recorded. The plugin is inert when the conversation, resources, locale or
-filesystem services are absent; without the right-sidebar services it registers the session view alone
-and attempts no design page. It writes only under `.dsh/workflows/`, never steers a turn and never
-changes `openspec/`; disabling the `dsh-studio-workflows` row removes both surfaces and the recorder
-together.
-
-## Workflow engine
-
-The same bundle also hosts the obligation engine added by `add-workflow-obligations`. It stores JSON
-definitions, runs them from a durable run store, evaluates deterministic triggers through the same
-journal, executes `main`, `subagent`, `tool`, `human`, `branch`, `loop` and `review` steps, verifies
-file, record, tool, check, human and recursive `all` evidence, and enforces the turn-close and
-pre-execute gates. A trigger may declare a bounded JSONLogic `condition` over the event, the change's
-tasks and lanes, the current records and digests, and the session's involvement; it is evaluated at
-every turn close and a false condition starts no run. Every action comes from an owned or explicitly
-deferred definition step; shadow triggers never steer. A local definition or override is active only
-with a host-signed approval in `.dsh/workflows/approved.json`; the host key is held outside `.dsh` and
-gives tamper-evidence against model-mediated writes, while a hostile same-user shell is outside the
-threat model. Completed intake and adoption write authenticated receipts under
-`.dsh/workflows/receipts/`. The engine ships `spec-review`, `task-review`, `integration-review`,
-`retro`, and `verify`: the three review definitions and `verify` are `own` with no legacy source,
-while `retro` keeps its `goal-continuity` checkpoint source reference. The three review
-definitions run on the `review` executor, and the OpenSpec plugin contributes `change-intake`
-(active, see [OpenSpec workflow contribution](#openspec-workflow-contribution)).
-The review executor resolves a reviewer from the workflows row's `reviewers` map, starts its provider
-with the configured model, effort, and `agentOptions`, accepts one fenced JSON verdict that echoes the
-prepared digest, and writes the local record and the portable task approval under
-`.dsh/workflows/records/` and `openspec/changes/<change>/reviews/` (see
-[workflows](workflows.md#review-executor)). The shipped `codex` reviewer uses the native `codex`
-subagent provider from the stock `@deepseek-ai/dsh-subagent-codex` bundle, with `flash` as its
-fallback; each review round is a fresh one-shot native Codex activation with no local child or
-continuation. A continuable provider, such as the fallback's `spawn`, can keep one reviewer child per
-unit across rounds. No refusal
-budget ever releases a close for a due review: it delivers at most `maxBlocks` review refusals per
-turn, then lets the turn end with the run and completion still open and the archive still blocked,
-while an unrelated obligation still applies its own rule. The engine also
-owns the work-progress, lane-assignment, goal-complete, and archive gates, each rendered as a
-read-only contract card in the Workflows overview rather than a definition; `workflows` is the only
-review and gate owner, and the archive gate keeps its intake, open-step, and whole-spec checks. The
-`workflows` tool exposes list, start, resume, status, evidence, cancel, adopt and note;
-`adopt` asks the user in the question UI and writes the host-authenticated receipt only after a yes.
-The `/workflows` command family covers run, resume, install, adopt and status; `/workflows` itself
-names the Workflows tab as the session entry and the `Workflow design` card as the editor entry and
-opens nothing. The design page holds the definition list, the editor, the trigger catalog with its
-last evaluation and the receipts; the session tab keeps the run detail with step state, evidence,
-failure class and violations, and renders the engine gate cards and each review step's contract card.
-The bundle also contributes a bounded `workflows-active-runs` system-prompt context (at most five
-lines, and no section when none). The engine is inert without its host services. Its configuration
-includes `checkpointApplicability` (`minToolCalls` default 4, `requireWrite` default true) for the
-`retro` definition — the operator must mirror the installed `goal-continuity` checkpoint settings
-because one plugin row cannot read another's config — plus `reviewers` (the shipped native `codex`
-provider with its `flash` fallback, and the `flash` child route), `reviewQueue` (admission retry and the off
-switch; `concurrency`, `maxQueued`, and `waitTimeoutMs` are retired and ignored), and
-`timeouts.review` (plugin default 600000 ms; the setup default row
-raises it to 1800000 ms). Reviews are admitted immediately and due lane reviews start in parallel;
-a provider's active-child limit, where it has one, is the only remaining bound. The setup default row is `- id: dsh-studio-workflows`. The full definition schema, evidence contract, gates, and
-intake/adoption flow are documented in [workflows](workflows.md).
-
-### Editor and Workflow design page
-
-The editor lives in the right-sidebar **Workflow design** page, opened from its Start guide-card entry:
-a three-pane workbench with a left column (the installed workflows as compact rows with their
-description, trigger kind, source, step count and latest run, plus the trigger and executor bricks
-with their shipped icons), a React Flow canvas bundled into the single client artifact, an inspector
-beside the canvas, an equivalent List form editor (the narrow panel's default surface, below the
-shipped 720 px threshold, with the rail stacked above it and the inspector inline), templates and
-local definitions opened through the revision-checked host write API, a layout sidecar, and the run
-overlay (the latest run per definition with step state, structured evidence references, failure class,
-violations, and an orphan badge; the recorded definition name/version, evidence, failure class and
-violations stay readable after the definition changes or is deleted). The page opens the selected or
-first installed workflow, and shows a blank start surface with the rail when none is installed. A
-step brick adds a step on click or drops it at the canvas position; a trigger brick sets the trigger
-kind as a single choice. The rail and the inspector are resizable by dragging (or with the arrow keys)
-their splitters, with the widths remembered in browser storage and a double-click reset; the canvas
-keeps at least 360 px. The inspector follows the selection: the third column at a pane width of
-at least 980 px, an overlay drawer between the 720 px threshold and that width, and inline under the list
-below it. It edits the workflow-level name, description and settings plus the selected node's fields,
-ordered by importance: title, executor, prompt and id first; ownership and flag checkboxes next;
-connections and evidence after that; the raw JSON records and the workflow-wide fields behind
-disclosures; delete last. Booleans use the shipped themed checkbox, and the definition view shows the
-workflow and its settings as separate cards. The header has one primary `Save`, the
-definition name with trigger and source tags, the dirty state and version, the run overlay as a popup
-menu (the latest runs with status and version, or an explicit no-run entry),
-and an overflow menu holding `New definition`, templates, drafts, reload, the list/canvas switch, and
-delete (confirmed in an in-page banner). The trigger catalog and receipts are behind a
-closed-by-default `Diagnostics` disclosure, not on the default surface. The tab type is kept mounted,
-so hiding the sidebar or switching tabs does not discard a draft; an explicit tab close with unsaved
-edits asks first through the sidebar's close-handler seam, and a declined prompt keeps the tab open.
-The graph stays a projection of the definition: create is create-only, updates and deletes send the
-revision from the last read, a mismatch returns 409 and leaves the file unchanged (reload or
-save-as-copy), and every save goes through the host-signed install/approve path, so an editor save is
-an authorized install. The session workflow page renders the same canvas read-only with the
-deterministic auto-layout and the selected run's overlay, while the ordered step table remains the
-accessible fallback; opening that page writes no definition or layout. Keyboard editing, the brick
-buttons, focus order, a screen-reader summary, and the List fallback cover the canvas; the editor is
-inert without the host write API, and the page is not registered when the right-sidebar services are
-absent.
 
 ## OpenSpec apply picker
 
@@ -1366,9 +1167,8 @@ its reason on the control. An active row states no commit fact — the change de
 and draws no progress bar: the readiness percent is the progress fact. An archived card wears the same
 skeleton — the gutter, the two-line purpose, the neutral `archived` dot and label, and the artifact
 entries as text buttons — with its last commit where the actions sit, and shows no review state. The
-line reads the workflows engine's `workflowsReviewStatus` service: a profile
-without the engine, or a failed read, renders the card from the change list alone, and a commit-backed
-audit of the approvals stays with `pnpm reviews:check`. While a review of one of the workspace's
+line reads the optional `workflowsReviewStatus` service when a profile provides one: a profile
+without it, or a failed read, renders the card from the change list alone. While a review of one of the workspace's
 changes is live, the facts row replaces that unit with its own label beside the shipped loading
 spinner (`AI spec review running · N`, `AI task review · <unit>`, `AI code review · N`, or `Waiting
 for the AI reviewer`), truncated to one line with the full label in its tooltip. The panel reads the
@@ -1596,18 +1396,7 @@ context measured p95 3,934.7 ms, missing its 3.5 s target (median 2,245.9 ms; 2 
 owner accepted the documented cold-open p95 exception on 2026-12-18 while the 3.5 s target remains
 recorded as missed, not a claimed pass.
 
-## OpenSpec workflow contribution
-
-[`packages/plugin-openspec`](../packages/plugin-openspec) also contributes the `change-intake` workflow
-definition and the four OpenSpec shadow triggers (`openspec-tasks-checked`, `openspec-review-recorded`,
-`openspec-change-created`, `openspec-change-archived`) from its own read-only `assets/workflows/`. The
-engine dependency is optional: the host half waits for the `workflowsDefinitions` host service through
-`ctx.inject` and registers `{ source: '@dsh-studio/plugin-openspec', definitions, triggers }`; the
-design page lists them with the source `plugin:@dsh-studio/plugin-openspec`. There is no bundle or
-package dependency on the workflows engine, and a profile without it registers nothing while the
-picker, panel and six skills keep working. The assets are read-only: editing the definition creates a
-workspace-local copy through the engine's editor and approval flow, the plugin asset stays unchanged,
-and the plugin never writes `.dsh/workflows/`.
+## OpenSpec guidance and mockups
 
 The packaged `openspec-propose`, `openspec-update-change`, and `openspec-apply-change` skills append
 the plugin-owned task-lane guidance from `assets/guidance/task-lanes.md`. Besides lane planning, the
@@ -1616,9 +1405,7 @@ compare the delivered tree with proposal goals, design decisions, and every delt
 and scenario; record concrete code and test/check evidence; and fix every discrepancy before closing.
 Spec-less changes (`skip_specs: true`) still need that final task. The rule lives outside
 `assets/openspec`, needs no project-local `openspec/config.yaml` entry, and remains in place across
-pinned OpenSpec asset refreshes. The contributed `change-intake` definition keeps its read-only
-seven steps, and its `spec` step prompt requires generated `tasks.md` to include the final serial
-conformance task, including for `skip_specs: true`.
+pinned OpenSpec asset refreshes.
 
 The bundle also registers the always-on `dsh-studio:change-delegation` section (order 130, bounded at
 400 estimated tokens) for OpenSpec change work only: research, proposals, designs, delta specs, and
@@ -1628,9 +1415,7 @@ replaced with a synthetic marker (the lead names the redacted value), a facts-on
 child's read-only boundary; the lead writes the returned text verbatim and adds no idea of its own.
 When the Codex child fails, is not signed in, names an unknown model, hits a limit or timeout, or
 returns no usable answer, the lead does that stage itself, states the fallback, and may analyze and
-propose a design preserving the stated requirements and facts. Reviews stay on `workflows`: a
-retryable reviewer failure hands the round to the configured fallback, while a terminal ERROR such
-as invalid output is reported and stays unapproved. The rule names no model: the model is the
+propose a design preserving the stated requirements and facts. The rule names no model: the model is the
 native `subagent-codex` row or native Codex configuration, not the rule. Because the native tool
 executes one task per call, a substantive follow-up starts a fresh `subagent_codex` call carrying
 the prior answer and the new request; it does not resume a local child. `alwaysOn: false` drops
@@ -1638,7 +1423,7 @@ only this section and keeps the six skills. The registered text measures 1,594 b
 tokens), checked by the package budget test; say `stop change delegation` or `normal mode` to
 suspend it.
 
-The intake also captures an owner-approved design mockup. The change-intake interface draft
+The repository also validates an owner-approved design mockup. The interface draft
 (`.dsh/workflows/drafts/<name>/interface.md`) records `mockup: <path>` or `mockup: none`, and that draft
 decides whether a capture is required: a path must have the tracked
 `openspec/changes/<name>/mockups/README.md` machine lines `mockup: mockups/<tracked file>` (required) and
@@ -1656,13 +1441,10 @@ visual task directly binds the implementation and the exact copy path in one com
 (`compare (the )?implementation with|against` or `verify (that )?(the )?implementation matches`, with `implemented`
 allowed as plain prose), counts `implementation`/`implemented` only as plain prose, and names all widths from the
 contract. A change without `mockups/README.md` passes only when no mockup is recorded.
-The spec step's evidence requires `pnpm design:mockups:check <name>` for every change. The definition keeps its
-seven steps and its review-executor-owned `spec-review` step.
+The mockup check requires `pnpm design:mockups:check <name>` for every change.
 
-The validator is the repository script, not a tool the plugin installs, and the spec step's evidence
-still requires a `pnpm design:mockups:check <name>` result. A project that installs the plugin without
-providing that repository command therefore cannot complete the step. Moving the validator into the
-plugin, or making the spec-step evidence project-conditional, is deferred to a follow-up issue.
+The validator is the repository script, not a tool the plugin installs; a project that installs the
+plugin without providing that repository command cannot complete the mockup check.
 
 ## Removed worktrees plugin
 

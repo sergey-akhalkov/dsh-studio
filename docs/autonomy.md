@@ -49,7 +49,7 @@ Stop, clear, edit, and explicit round limits. The default technical ceiling is 1
 
 Both old plugins, `work_checkpoint`, independent completion and blocker evaluators, blocker
 categories, grants, assumptions, OS probes, durable execution records, and legacy state are gone.
-Quality review stays with tests and Workflows.
+Quality review stays with tests and independent review.
 
 ## Limits
 

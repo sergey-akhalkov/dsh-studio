@@ -62,9 +62,6 @@ rebuild (`git diff --exit-code` after `pnpm build`, plus `pnpm gen:check`).
 | `pnpm dogfood`                                | Runs `install.ps1` against a throwaway copy of the live `desktop` profile and proves the live profile is unchanged (Windows only)                                        | every release before the live rollout; installer/composition changes; manual installs |
 | `pnpm generate:market`                        | Builds the gitignored `market/` artifact from HEAD (or `--commit`/`--timestamp`); needs a git commit                                                                     | verifying release output                                                              |
 | `pnpm release:prepare --version X.Y.Z`        | Sets one version in root, every plugin, setup, pinned workspace deps and lockfile importers, then runs `pnpm gen` + `verify:changed` (or `verify:changed:static` for rc) | starting a release                                                                    |
-| `pnpm reviews:check --change <name>`          | Audits one change's checked tasks against the committed `reviews/` PASS records                                                                                          | before archiving a change                                                             |
-| `pnpm reviews:check --all`                    | Audits every archived change against the marker cutoff, the v0.12.0 exception, and the pre-cutoff baseline                                                               | before release; CI                                                                    |
-| `pnpm reviews:check --push`                   | Audits the archived changes the push adds (reads the pre-push refs from stdin)                                                                                           | automatically from the pre-push hook                                                  |
 
 Useful environment variables: `DSH_CLI` (CLI command to use instead of the newest-compatible `pnpm dlx @deepseek-ai/dsh@<version>` fallback),
 `DSH_KEEP=1` (keep throwaway Harness homes), `DSH_VERSION` (`validate:installer` DSH version),
@@ -114,21 +111,7 @@ regression from an interaction, fix the suite, and do not lower the worker cap.
 
 `pnpm test:runtime <file>` is the per-file Vitest runtime reporter: it prints seconds per file, slowest
 first, and succeeds only when Vitest exited 0, every requested file was measured, and every file is
-under the configured budget (the package script lands with this change). It is the narrow check for a
-change touching `packages/plugin-workflows/test/host-wiring.test.ts` or
-`packages/plugin-goal-continuity/test/lane-gate.test.ts`.
-
-Measured on one Windows session, not a promise on other hardware: one review run ~2 min; one fix
-handoff p50 ~19 min (p90 1 h 23 min); the session that motivated the change saw `git.test.ts` at
-979 s with `host-wiring.test.ts` and `lane-gate.test.ts` at 5-10 min each.
-
-The reporter's paired pre-optimization baseline, measured twice with the same full-process clock:
-`host-wiring.test.ts` 240.0/246.0 s, `git.test.ts` 75.5/74.1 s, `lane-gate.test.ts` 27.7/27.0 s. The
-246-second maximum plus 25 % gives 308 s, rounded up to the 360-second default: 46 % headroom over
-the slowest paired run, still below the 600-second tool timeout. The optimized revision measures
-`host-wiring.test.ts` 227.8/224.3 s, `git.test.ts` 71.4/57.7 s, `lane-gate.test.ts` 14.6/16.8 s,
-also inside the documented ±25 % tolerance. An earlier session recorded 310 s, 257 s, and 41 s;
-those figures are historical observations, not the budget basis.
+under the configured budget. It is the narrow check for a change touching a dominant suite.
 
 `pnpm typecheck` keeps its compiler state in the ignored `.tmp/tsconfig.check.tsbuildinfo`, separate
 from the `tsc -b` build metadata: 29.8 s from a cold cache and 7.7 s warm on the loaded host. A warm
@@ -137,82 +120,6 @@ run still reports a newly introduced type error (8.5 s) and passes again after t
 The pinned integration pass on that loaded host took 829.9 s (test phase 794.05 s) for 285 files and
 6125 cases at the configured pool; an earlier pass on a 284-file tree took 1026.5 s, and
 `routes.test.ts` remains the slowest file at 883.7 s under pool contention.
-
-### Workflows execution SLO gate
-
-Zero-latency handler work and low-latency workflow execution are separate acceptance criteria. The
-execution benchmark tracks `trigger-to-actionable-result` (obligation observed through actionable
-gate result, including queueing, retries, recovery and re-preparation) and `SDLC blocked time`, with
-provider queue/TTFT/tokens reported separately but included in user-visible time. The budgets and
-stale/`PENDING`/`DENY` policy live in [workflows.md](workflows.md); the typed phase metrics,
-`evaluateSlo`, baseline regression comparison and incident fixtures (5,901 files/62.8 MB and the
-one-file snapshot with a large dirty tree, 2,149/10,000 runs, cold/warm, retries/recovery) live in
-`packages/plugin-workflows/src/host/runtime/execution-metrics.ts` and
-`packages/plugin-workflows/test/runtime/performance-harness.ts`.
-
-Run the focused gate (it also runs inside the normal `pnpm test`/`pnpm check` release validation):
-
-```sh
-pnpm exec vitest run packages/plugin-workflows/test/runtime/performance.test.ts \
-  packages/plugin-workflows/test/runtime/run-acceleration.test.ts \
-  packages/plugin-workflows/test/runtime/snapshot-performance.test.ts
-```
-
-Execution acceleration is conservative: incremental worktree indexes/digests and content-addressed
-snapshots are verified against the captured generation; predictive prewarm never grants PASS,
-authorization or admission; critical-path priority favors work blocking close/integration/next step;
-review batching keeps one review per existing section; and reviewer context is minimal-sufficient
-with mandatory inputs fail-closed. A faster model or reduced context is admitted only when the fixed
-review-quality suite (P0/PASS/repair/re-review/false-positive/false-negative) proves equivalent
-outcomes (`evaluateCandidate` in `reviewer-efficiency.ts`). Any SLO regression, missing/duplicate
-trigger, partial snapshot, lost evidence or weakened review blocks acceptance; do not add skip
-markers to the gate. At HEAD the incremental worktree index and immutable snapshot cache are
-integrated into the review-preparation helpers and tested on small temporary repositories; the
-dependency-graph/prewarm orchestrator (`review/dependency-preparation.ts`, adapted by
-`review/host-preparation.ts`) is wired into the live review-start path with fallback freshness
-rechecks and awaited cancellation cleanup, and a checked task triggers low-priority prewarm of
-shared index/history only (tasks 6.4–6.7 checked). Integrating the incremental index/digest engine
-and content-addressed snapshot pipeline into review preparation remains open (tasks 6.2, 6.3).
-
-At HEAD the focused gate above is a deterministic simulation: a fake clock, injected phase and
-held-lock delays, synthetic metrics and a synthetic manifest in a temp directory. The real-host
-lifecycle benchmark additionally drives the actual plugin host `apply`, DSH handlers, `HostAuth`
-HMAC signing, run-store writes, admission file lock and plugin journal for 20 lifecycle samples
-with 12 materialized signed runs, including a held admission-lock responsiveness case and a
-two-process scheduler/journal sanity run:
-
-```sh
-pnpm exec vitest run packages/plugin-workflows/test/runtime/real-lifecycle-benchmark.test.ts
-```
-
-That test still keeps the incident tree shape and large run counts as synthetic metadata; it does
-not replay the full 5,901-file/slow-Git/crash/multi-hour matrix. The complete acceptance scenario
-remains open (tasks 1.4, 1.5, 5.1, 5.2, 5.4). Do not cite either harness as full-lifecycle
-evidence. What each executes and what is still missing is recorded in
-[benchmarks/workflows-runtime.md](benchmarks/workflows-runtime.md).
-
-### Zero-latency runtime verification
-
-The runtime contract — handler own-work budgets, the stale/PENDING/DENY matrix, mutation receipts,
-protected two-phase execution and the full-lifecycle acceptance scenario — lives in
-[workflows.md](workflows.md#zero-latency-runtime-contract). The change is complete and archived (48 of 48 tasks; requirements synced into the main workflows spec). The runtime modules, protected execution, durable owner-intake, worker-backed heavy tasks, incremental snapshots and mounted mutation receipts are wired and tested; verification evidence is recorded in docs/openspec-status.md and the archived change. Affected-suite and targeted checks pass on the merged tree, and release validation runs the changed-module gate and CI validate → gate → publish without skip markers.
-
-Focused runtime check (also part of `pnpm test` and `pnpm check`):
-
-```sh
-pnpm exec vitest run packages/plugin-workflows/test/runtime
-```
-
-That directory covers contracts, bounded intake and durable HMAC journal replay, projections and
-prepared decisions, scheduler priorities and bounds, leases and signed projection exchange
-(including multiprocess tests), the worker-thread runtime pool and host bridge, coordinator
-retries, single-flight, owner-intake retry, shadow observation, run-acceleration helpers,
-dependency-graph/prewarm review preparation, reviewer efficiency, mutation receipts, the guarded
-protected executor, incremental worktree digest/snapshot units, the synthetic performance harness
-and the real-host lifecycle benchmark. A change touching Workflows handlers, gates or execution
-still needs the full-lifecycle responsiveness check below: multi-session replay with a large run
-store, held workspace locks, slow journal, storage and Git, and Stop. No single-hook test or
-synthetic metric fixture substitutes for that evidence.
 
 ### Cached Git fixtures in the dominant suites
 
@@ -521,81 +428,6 @@ rebuilt first), then `pnpm gen:check` and `pnpm validate:repo`. Commit the gener
 release the version that carries the pin. A bundled row becomes current only after that release is
 installed; a range row is evaluated from the running runtime and needs no release.
 
-## Review approval and the archive gate
-
-A checked task is approved only by a committed `openspec/changes/<change>/reviews/<taskId>.json`
-task-review PASS whose rule, change, and task id match. The engine computes this coverage from the
-change, independent of which session ticked what: `ERROR`, `FINDINGS`, a missing or malformed record,
-and an unparseable checked line are unapproved; unchecked tasks are reported only. A session whose
-tick makes the task list fully checked must obtain a PASS for every checked task. The `workflows`
-status summary reports `task-review PASS x/y, ERROR z, missing n; archive-ready: yes|no` and names
-each missing task with its exact review call.
-
-The owner's completion definition for this repository is stricter than the panel click: a change is
-done at 100% only when **every** task is checked, every checked task has its committed task-review
-PASS, the current whole-spec PASS covers the plan, **and** the integration review has a current PASS;
-the OpenSpec panel's Archive button then works without a blocker. A green code gate, a spec PASS
-alone, or a fully checked task list alone is not completion. The click remains the owner's final
-authorization, but an agent does not report a change as ready from a subset of that evidence.
-
-Review acceptance is P0-only for ordinary defects on every round and scope: only a reproduced
-in-envelope P0 blocks a unit, a `PASS` may carry non-blocking P1 observations retained in the local
-record, and a focused `PASS` closes every prior P0 with no new P0 while permitting open and new
-non-blocking P1 observations. Integration review also blocks on any blocking conformance gap: a
-demonstrated mismatch with an approved requirement/scenario, proposal goal, or design decision
-forces `FINDINGS` even at P1 severity, is never deferred as an ordinary P1, and requires a complete
-current `conformance` ledger for the delta specs (all `met` on `PASS`, or empty for `skip_specs`).
-A repair round takes the first sufficient in-scope fix in the shared repair order
-([docs/workflows.md](workflows.md#review-severity-rubric)), keeps required validation, error
-handling, and safety checks, adds a regression at the affected boundary, and does not add scenarios
-outside the approved plan. Each review unit gets one initial review plus at most one repair and
-re-review; a P0 or blocking conformance gap that survives sends the work back to design or parks
-the change. The budget grants no approval, engine review eligibility stays uncapped, and only a
-current `PASS` ends the unit.
-
-Only non-blocking P1 observations may be deferred; a blocking conformance gap is never deferred as a
-scheduled observation and remains a repair obligation. Deferring a P1 before archive means retaining
-it in the existing local review record and leaving the reviewed inputs unchanged; never edit the
-active change's `issues.md` or any reviewed file for
-a deferral, because the artifact digest binds it and would invalidate whole-spec and integration
-evidence. Collect unresolved observations through lane handoffs before a record is superseded or a
-worktree retired, and never copy them into portable approvals. The standard archive stays
-byte-identical; after archive and any dependent managed merge complete, consolidate the remaining
-observations into the archived change's `issues.md` as a separate documentation follow-up under the
-existing archive audit rules, preserving entries and avoiding duplicates. A parked or incomplete
-transition keeps the local deferrals.
-
-For task approvals this repository opts in with `openspec/review-approval.json` (`archiveGate:
-true`, `taskRule: task-review`, the `v0.12.0` cutoff, and the grandfathered changes). With the
-marker, the workflows pre-execute archive gate refuses `openspec archive` and `mv`/`Move-Item`/
-`git mv` from `openspec/changes/<change>` into `changes/archive/` before the command runs, lists
-every missing task and the exact `workflows` review calls, and leaves the change active. It fails
-closed on an unreadable `tasks.md`/record or an invalid marker rule and applies to subagents too.
-Without the marker, or with `archiveGate: false`, the marker's task-approval checks do not apply,
-but the separate integration conformance archive gate is always on for a complete non-empty plan:
-the current integration `PASS` must carry an all-`met` `conformance` ledger covering the current
-delta-spec requirement/scenario IDs and bound to the current plan and worktree digest (an empty
-ledger for `skip_specs: true`). A missing, stale, malformed, old-schema, or gap-carrying integration
-record is refused with the fresh integration-review remedy, independently of the marker; active
-changes with an old integration record need one fresh review before an agent archive. The explicit
-user-clicked archive remains the override, and archived history is untouched. The marker pins the
-reviewer identity: new records name `target.provider: "codex"` for the shipped native Codex
-reviewer and `"spawn"` when its `flash` fallback runs; the accepted list also keeps the historical
-`codex-subagent` name so older PASS records stay valid; no history is rewritten.
-
-Before archiving run `pnpm reviews:check --change <name>`; before a release run
-`pnpm reviews:check --all` (it reports the v0.12.0 exception and the pre-cutoff baseline). A local
-`.dsh` record alone cannot become an approval: no command copies it, so start the native task review,
-which writes the committed record directly.
-
-The checked-in `.githooks/pre-push` hook runs `pnpm reviews:check --push` and refuses a push whose
-archived changes lack an approval; install it once per clone with `pnpm hooks:install` (it sets
-`core.hooksPath .githooks`, a local git config action). The hook fails closed when it cannot
-determine the pushed range or find `pnpm`, naming `pnpm reviews:check --all` as the manual fallback.
-Both CI workflows run `pnpm reviews:check --all` on `windows-latest` with full git history and tags,
-so a `--no-verify` push is still caught before merge. See
-[review-approval.md](review-approval.md) for the rule, the evidence, and the known limits.
-
 ## Memory export and restore operations
 
 The durable export lives in `packages/plugin-hindsight` (`src/host/export-*.ts`) and runs behind
@@ -747,8 +579,7 @@ need `pnpm build` first (or `pnpm check`, which builds before testing). Tests th
 fixtures compose them at runtime so `validate:repo` does not flag the test file.
 
 A live acceptance runs locally in a throwaway `DSH_HOME` with a fake change; never ask the owner to
-drive it. Check Workflows in Chromium through built-in DSH Computer use's accessibility tree on a
-throwaway Web host, never reporting it unavailable.
+drive it.
 
 ## CI gate (what blocks a merge)
 
@@ -777,7 +608,7 @@ pnpm validate:installer     # only when setup/composition inputs changed
 The `versions` job classifies the event before validation. A `main` push that changes the shared
 version to an rc prerelease, or a recovery dispatch naming such a release commit, sets
 `skip_tests=true` and the one unit-test step is omitted. Its affected-module detection, build/drift,
-`gen:check`, typecheck, lint, parity, repository validation, review audit, and conditional
+`gen:check`, typecheck, lint, repository validation, and conditional
 composition/installer validators still run. Pull requests, ordinary pushes, manual validation
 dispatches, and stable releases always run the affected-module Vitest step; no commit marker or
 manual skip input can enable the rc exception. A data-only selection snapshot written by the
@@ -798,46 +629,6 @@ lane handoff; `pnpm verify:changed` covers each integration batch on its pinned 
 authorized release's prepared tree: see
 [Verification cadence](#verification-cadence-and-measured-baseline).
 
-Session-handler changes (especially Workflows) also require a full-lifecycle responsiveness check:
-exercise pre-step, tool pre-execute, tool result, next step and turn close across multiple sessions
-with a large run store, a held workspace lock, slow journal/storage and Stop. A narrow hook test or
-an old benchmark is not acceptance evidence. Develop and review Workflows with its live plugin off;
-a plugin-caused session freeze is a P0 requiring architectural review, not another isolated patch.
-The runtime change's complete acceptance scenario (0/2,149/10,000 synthetic incident-shaped runs,
-one-file and large-tree snapshots, slow Git, held locks, multi-session lifecycle, review/recovery
-and the SLO gate) is specified in
-[workflows.md](workflows.md#full-lifecycle-acceptance-scenario); its automated replay and fault
-matrix are still open (tasks 1.4, 1.5, 5.1, 5.2, 5.4), so the synthetic harness and the real-host
-lifecycle benchmark are not accepted in their place.
-
-## Windows Workflows-view acceptance with Computer use
-
-Windows desktop control is supplied by the independent experimental DSH bundle
-`@deepseek-ai/dsh-cua-bundle`, selected by the profile and configured through its existing `ui-cua`
-row. Computer use is external to Chromium: it observes and drives the Chromium window, and its
-window-level accessibility tree is the visual evidence for the Workflows view. The setup and
-installer do not add, select, duplicate, or configure CUA: `dsh.json` and `install.ps1` keep their
-engine range and bundle lists unchanged, and the generated setup manifest and patch contain no CUA
-dependency, selection, or row. A throwaway Web profile needs no setup-provided CUA row.
-
-On Windows after a build, with an unlocked desktop session and built-in DSH Computer use available,
-create a throwaway `DSH_HOME` and a temporary workspace containing a fake OpenSpec change. Start an
-isolated Web host with the supported DSH version from that home, open the Web surface in Chromium,
-and inspect the expectations through `cua.getCapabilities()` and the window-level accessibility
-tree. The Workflows view must show the expected change and review state consistent with its route
-data. Never use, install into, restart, or reload the live Desktop profile or the live dev host for
-acceptance.
-Record only sanitized evidence under the ignored `.tmp/nuphus-removal-acceptance/`: no machine
-paths, session ids, credentials, secrets, or private screenshots. If CUA or the desktop session is
-unavailable, leave the live acceptance task open rather than substituting a screenshot or text-only
-claim.
-
-For preservation, use a separate isolated throwaway profile fixture that already selects
-`@deepseek-ai/dsh-cua-bundle` with its `ui-cua` row. Before and after setup installation, its
-effective CUA config and the single `ui-cua` row must be identical, bundle order must be preserved,
-and the fixture's profile patch must remain byte-identical. This fixture is evidence only; the setup
-does not gain ownership of the bundle.
-
 ## Hard rules and gotchas
 
 - **Protect the Harness home.** An agent command must never delete, move, or wholesale reset
@@ -848,15 +639,11 @@ does not gain ownership of the bundle.
   2026-10-29 and again on 2026-11-25 a careless recursive delete destroyed every session (the second
   with no recoverable snapshot); `docs/hindsight.md` owns the export and restore procedure and
   [docs/session-safety.md](session-safety.md) owns the delete, backup, and recovery protocol.
-- **Live acceptance runs locally, not through the owner.** An agent runs review/acceptance scenarios
+- **Live acceptance runs locally, not through the owner.** An agent runs acceptance scenarios
   itself in a throwaway profile: copy the owner profile with the `pnpm dogfood` path, install the
   built bundles into that `DSH_HOME`, create a fake OpenSpec change in a temp workspace, and drive
-  the scenarios (native task review with record plus committed approval, whole-spec review, a
-  refused close with a missing record, a lane steer) through the composed runtime or the throwaway
-  web host. Verify the records, approvals, and the Workflows route's data; use built-in DSH Computer
-  use to inspect Chromium's accessibility tree for the Workflows view as described under
-  [Windows Workflows-view acceptance with Computer use](#windows-workflows-view-acceptance-with-computer-use).
-  Never install into, reload, or restart the live desktop profile or the live dev host for this, and
+  the scenarios through the composed runtime or the throwaway web host. Never install into, reload,
+  or restart the live desktop profile or the live dev host for this, and
   always delete the temp home after the run.
 - **Never hand-edit generated files** (`packages/*/cordis.patch.yml`, `packages/*/lib/**`,
   `packages/setup/package.json`, `packages/setup/cordis.patch.yml`,
@@ -932,7 +719,7 @@ a GitHub issue in this repository at that moment, not carried in the session. `A
 trigger; this section carries the procedure. `gh` resolves the repository from the checkout, so no
 `-R` is needed and a later rename needs no edit here.
 
-File an issue when you hit a defect in a plugin, row, workflow definition, installer, spec, or doc
+File an issue when you hit a defect in a plugin, row, installer, spec, or doc
 page; when you invent a workaround to finish the task; when you see an improvement that would have
 prevented that workaround; or when the owner says "later" or "remember this". Do not file what is
 being fixed now, an issue that already exists, a change that already exists under
@@ -1010,79 +797,16 @@ Long interactive sessions slow down when the machine is busy. Measured on the ow
 
 ## Where to look
 
-| Need                                                   | File                                                                                                                                                                            |
-| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Add/change a plugin, Client slots, HMR behavior        | [plugins.md](plugins.md), `packages/plugin-rust/**` (package shape)                                                                                                             |
-| How the setup patch/manifest/vendor tree are generated | [setup-composition.md](setup-composition.md), `scripts/lib/generate.ts`, `scripts/lib/fragments.ts`                                                                             |
-| Installer behavior, options, manual install            | [install.md](install.md), `install.ps1`                                                                                                                                         |
-| Owner-profile dogfood without touching the live state  | [install.md](install.md#dogfood-on-the-current-machine), `scripts/dogfood.ts`, `scripts/lib/dogfood.ts`                                                                         |
-| Release, Pages, version accumulation, DSH bump         | [releasing.md](releasing.md), `.github/workflows/release.yml`                                                                                                                   |
-| Requirements and invariants                            | `openspec/specs/*/spec.md`, `openspec/changes/archive/2026-10-26-add-portable-dsh-setup/{proposal,design}.md`                                                                   |
-| Supported versions and installer bundle lists          | `dsh.json`, `install.ps1`                                                                                                                                                       |
-| Build wrapper and client loader contract               | `scripts/build.ts`                                                                                                                                                              |
-| Market schema/pinning/merge                            | `scripts/lib/market.ts`, `scripts/generate-market.ts`                                                                                                                           |
-| Workflow reviews and runtime                           | [workflows.md](workflows.md), [review-approval.md](review-approval.md), `packages/plugin-workflows/**`                                                                          |
-| Workflows runtime contract and benchmark               | [workflows.md](workflows.md#zero-latency-runtime-contract), [benchmarks/workflows-runtime.md](benchmarks/workflows-runtime.md), `packages/plugin-workflows/src/host/runtime/**` |
-| Validation assertions                                  | `scripts/validate-repo.ts`, `scripts/validate-composition.ts`, `scripts/validate-installer.ts`                                                                                  |
-| DSH API types                                          | `node_modules/@deepseek-ai/cordis`, `node_modules/@deepseek-ai/dsh-client-ui-*` (pinned in `packages/plugin-*/package.json`)                                                    |
-
-## Change branches, integration review, and managed merges
-
-Each OpenSpec change integrates in its own change branch and dedicated worktree; lane workers
-continue to review their sections in their own lane worktrees, commit their portable task
-approvals, and deliver their lane heads to the change branch. Readiness uses the persisted lane
-handoff and Git ancestry: every dispatched lane must be included and a lane implemented directly
-by the lead needs no separate merge. Keep one change's local integration evidence in its own
-worktree; `.dsh/workflows/records/` is workspace-local and is never copied to another checkout.
-Local integration PASS does not travel with a merged branch, and portable task approvals never
-authorize a merge.
-
-Run one full exit `integration-review` in the change worktree after all tasks are checked, every
-checked task has a committed matching task-review PASS, task reviews are settled, the whole-spec
-PASS is current, dispatched lanes are merged, and the Git index has no unresolved entries.
-Independent changes can run their exit reviews concurrently under the existing admission rules;
-a matching current PASS is reused without re-review, and `reviewAutostart: false` exposes the
-eligible due row and explicit start without launching a reviewer. After the first full round,
-focused re-review is used when the latest authoritative PASS/FINDINGS baseline covers the same
-frozen plan and the complete comparison from its reviewed tree fits 200 paths, 400 lines, and
-32 KiB (an empty verified diff is eligible for a post-conflict round); otherwise the full prompt
-is used. Focused review uses the same P0-only acceptance: a focused integration PASS must close
-every prior P0, contain no new P0 or blocking conformance gap, and carry the complete current
-conformance ledger; affected rows are re-verified, unaffected rows may retain prior evidence, and a
-dropped, duplicate, unknown, or evidence-free row is invalid output with no PASS. A prior record
-without a valid ledger or a changed expected-ID set selects a full round. Open and new non-blocking
-P1 observations are permitted and recorded, and every open prior finding retains its original
-recorded severity through `FINDINGS` and `PASS`.
-
-Verified clean automatic merges, base updates, and the standard archive preserve the integration
-PASS; unreviewed commits, edits hidden in administrative commits, and unverifiable transitions
-require a fresh round. A conflict is recorded durably as `review-required` with the attempted
-base/branch heads before the failed automatic attempt is aborted, leaving the branch unchanged.
-The obligation survives restart, clean retries, and an identical content digest: resolve the
-conflict on the change branch, run a fresh integration round covering that resolution, and only
-that current PASS clears the obligation. The agent archive gate refuses while integration
-evidence is missing, stale, malformed, old-schema, gap-carrying, or uncovered by a conflict
-resolution, including when a complete plan's conformance ledger is not all `met` for the current
-expected IDs; this conformance requirement is independent of `openspec/review-approval.json`. The
-user-clicked archive is the explicit human override and grants no merge permission; archived
-history stays untouched.
-
-Immediately before a managed change merge, call
-`workflowsMergeGate.authorize({ workspace, change, branch, base })` against the exact pinned
-source and base pair; a clean authorized pair executes immediately (the engine re-reads both
-heads and pins commit identities), while a moved head, missing/stale evidence, conflict without
-covering PASS, unsafe command, or unavailable service executes nothing. Base updates in backlog
-automation use `workflowsMergeGate.baseUpdate`; final implementation PR merges re-read the live
-PR heads and authorize immediately before `gh pr merge`. The integration batch gate and CI still
-run on the merged batch revision to catch semantic incompatibilities. Manual merges performed
-outside the engine bypass this boundary and must be reported as such.
-
-### Overlap heavy commands with independent work
-
-While a build, check, gate or other heavy command runs, launch it in the background and immediately
-advance independent ready work: start due Workflows reviews on ready committed tasks, delegate
-independent checks, or prepare docs/bookkeeping. Never sit idle or just wait on the handle. Never
-start or drive a live review on moving or uncommitted inputs, edit reviewed inputs during a review, or
-run `pnpm build` / `pnpm gen` while a live review runs; observe existing background handles instead of
-polling. Use a separate sibling worktree for build/gate work when the review worktree must stay
-frozen.
+| Need                                                   | File                                                                                                                         |
+| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| Add/change a plugin, Client slots, HMR behavior        | [plugins.md](plugins.md), `packages/plugin-rust/**` (package shape)                                                          |
+| How the setup patch/manifest/vendor tree are generated | [setup-composition.md](setup-composition.md), `scripts/lib/generate.ts`, `scripts/lib/fragments.ts`                          |
+| Installer behavior, options, manual install            | [install.md](install.md), `install.ps1`                                                                                      |
+| Owner-profile dogfood without touching the live state  | [install.md](install.md#dogfood-on-the-current-machine), `scripts/dogfood.ts`, `scripts/lib/dogfood.ts`                      |
+| Release, Pages, version accumulation, DSH bump         | [releasing.md](releasing.md), `.github/workflows/release.yml`                                                                |
+| Requirements and invariants                            | `openspec/specs/*/spec.md`, `openspec/changes/archive/2026-10-26-add-portable-dsh-setup/{proposal,design}.md`                |
+| Supported versions and installer bundle lists          | `dsh.json`, `install.ps1`                                                                                                    |
+| Build wrapper and client loader contract               | `scripts/build.ts`                                                                                                           |
+| Market schema/pinning/merge                            | `scripts/lib/market.ts`, `scripts/generate-market.ts`                                                                        |
+| Validation assertions                                  | `scripts/validate-repo.ts`, `scripts/validate-composition.ts`, `scripts/validate-installer.ts`                               |
+| DSH API types                                          | `node_modules/@deepseek-ai/cordis`, `node_modules/@deepseek-ai/dsh-client-ui-*` (pinned in `packages/plugin-*/package.json`) |

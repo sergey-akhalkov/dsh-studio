@@ -45,7 +45,6 @@ import {
   type WorkspaceChangeList,
   type WorkspaceChangeRow,
 } from './change-list.js'
-import { registerWorkflowsContribution } from './workflows.js'
 import { type VersionedRead, type WorkspaceChangeRows, WorkspaceReads } from './workspace-reads.js'
 
 /**
@@ -278,7 +277,6 @@ export function apply(ctx: Context, config: BundleConfig = {}): void {
   ctx.skills.registerProvider(() => createSkillProvider(lock, guidance, exploreGuidance))
   if (config.alwaysOn !== false) registerDelegationSection(ctx)
   registerChangeRoute(ctx)
-  registerWorkflowsContribution(ctx)
 }
 
 /**

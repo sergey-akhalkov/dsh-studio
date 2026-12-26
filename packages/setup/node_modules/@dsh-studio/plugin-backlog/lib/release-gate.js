@@ -22,7 +22,6 @@ import { acquireCheckoutLock, holdCheckoutLock, releaseCheckoutLock, verifyCheck
 export const RELEASE_GATE_STEPS = [
     'pnpm build',
     'pnpm validate',
-    'pnpm reviews:check --all',
     'pnpm validate:composition',
     'pnpm validate:installer',
     'pnpm dogfood',
@@ -33,7 +32,6 @@ export const RELEASE_GATE_STEPS = [
 export const RELEASE_GATE_COMMANDS = [
     { name: 'pnpm build', args: ['run', 'build'] },
     { name: 'pnpm validate', args: ['run', 'validate'] },
-    { name: 'pnpm reviews:check --all', args: ['run', 'reviews:check', '--', '--all'] },
     { name: 'pnpm validate:composition', args: ['run', 'validate:composition'] },
     { name: 'pnpm validate:installer', args: ['run', 'validate:installer'] },
     { name: 'pnpm dogfood', args: ['run', 'dogfood'] },
@@ -468,7 +466,7 @@ export async function prepareRelease(input) {
         if (reviews === undefined || typeof reviews.live !== 'function') {
             return {
                 ok: false,
-                reason: 'the workflows review status service is unavailable; enable the dsh-studio-workflows row and start a fresh session',
+                reason: 'the workflows review status service is unavailable; the Workflows plugin is not installed',
             };
         }
         let liveReviews;
@@ -478,7 +476,7 @@ export async function prepareRelease(input) {
         catch (error) {
             return {
                 ok: false,
-                reason: `the live review state could not be read (${error instanceof Error ? error.message : String(error)}); enable the dsh-studio-workflows row and retry`,
+                reason: `the live review state could not be read (${error instanceof Error ? error.message : String(error)}); the Workflows plugin is not installed; retry`,
             };
         }
         if (liveReviews.length > 0) {

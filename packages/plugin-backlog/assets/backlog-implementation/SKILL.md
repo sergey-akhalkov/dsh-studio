@@ -31,7 +31,7 @@ the work and stops at the owner's review.
 Run `backlog_config` and confirm the `implementation` job is enabled, the tracker is `github`, and the
 repository resolves. Mint the app installation token through the Host tool paths; never print the app
 private key or a token. If the workflows review-status or automation-receipt service is unavailable,
-stop and name the `dsh-studio-workflows` row as the remedy.
+stop and report that the Workflows plugin is not installed.
 
 ## The tick
 

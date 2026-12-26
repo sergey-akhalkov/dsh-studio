@@ -236,7 +236,6 @@ describe('complete local release gate', () => {
     expect(RELEASE_GATE_STEPS).toEqual([
       'pnpm build',
       'pnpm validate',
-      'pnpm reviews:check --all',
       'pnpm validate:composition',
       'pnpm validate:installer',
       'pnpm dogfood',
@@ -250,10 +249,10 @@ describe('complete local release gate', () => {
       expectedIssues: [7, 8],
     })
     expect(result.ok).toBe(true)
-    expect(result.stages).toHaveLength(8)
+    expect(result.stages).toHaveLength(7)
     expect(result.stages.map((stage) => stage.name)).toEqual([...RELEASE_GATE_STEPS])
     expect(result.closeout).toEqual({ ok: true, issues: [7, 8] })
-    expect(runner.calls).toHaveLength(8)
+    expect(runner.calls).toHaveLength(7)
     expect(runner.calls.every((call) => call.cwd === '/automation')).toBe(true)
     const first = commandInvocation('pnpm', ['run', 'build'])
     expect(runner.calls[0]?.command).toBe(first.command)
@@ -553,7 +552,7 @@ describe('isolated release preparation preflight', () => {
       lockWaitMs: 0,
     })
     expect(result.ok).toBe(false)
-    expect(result.reason).toContain('dsh-studio-workflows')
+    expect(result.reason).toContain('Workflows plugin is not installed')
     expect(git.calls.some((call) => call.args[0] === 'status')).toBe(false)
   })
 

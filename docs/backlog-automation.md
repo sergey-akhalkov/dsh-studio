@@ -10,7 +10,8 @@ explicit owner action.
 The plugin owns the universal job registry, the GitHub App identity, the dedicated automation
 checkout and its lock, the issue publisher, the job skills, the proposal and implementation
 pull-request protocols, the owner board, and the monitor. It writes no review verdict: the `workflows`
-engine decides reviews, and the automation starts and waits.
+engine decides reviews, and the automation starts and waits. The setup no longer ships the Workflows
+plugin; automation paths that rely on its review, receipt, or merge-gate services stop with a remedy.
 
 > **Do not enable this row yet.** The automation flow still carries open defects in its publication
 > journal and its owner-approval binding, tracked in
@@ -44,8 +45,8 @@ engine decides reviews, and the automation starts and waits.
   and never stored.
 - The `gh` CLI authenticated as the owner (the preflight checks `gh auth status`), the `openspec` CLI
   with a root in the automation checkout, and the configured labels created once.
-- The `dsh-studio-workflows` row installed in the same profile: the proposal gate reads the
-  whole-spec review status through its read-only service.
+- The Workflows host services formerly supplied by the removed `dsh-studio-workflows` row: the
+  proposal gate reads the whole-spec review status through its read-only service.
 - For an enabled `retro` job, the `dsh-studio-session-retro` row enabled and a fresh session: its
   evidence tool and bundled publisher tool must be listed. The preflight stops with that row as the
   remedy.
@@ -436,7 +437,7 @@ coordinates them and drafts the English summary. The Host owns every decision an
   worktree changes relative to the planned head, deletes only its own confirmed untracked files, and
   preserves detected foreign edits in approved paths for reconciliation and refusal.
 - **Complete local gate and guarded commit.** After preparation the Host runs, in order:
-  `pnpm build`, `pnpm validate`, `pnpm reviews:check --all`, `pnpm validate:composition`,
+  `pnpm build`, `pnpm validate`, `pnpm validate:composition`,
   `pnpm validate:installer`, `pnpm dogfood`, `pnpm gen:check`, and `pnpm issues:close`. The last
   command is a dry run against the planned baseline tag whose issue set must equal the canonical
   planned set. Preparation and every gate command launch under the 30-minute release command

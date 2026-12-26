@@ -46,9 +46,9 @@ pnpm validate:repo
 pnpm dogfood                 # Windows: verify install.ps1 against a copy of the live desktop profile
 ```
 
-Intermediate commits run narrow checks; `pnpm verify:changed` covers a batch/release at the configured pool, never lowered for timing failures. **Implement and review first; build/test once after PASS**, never between rounds; in the final phase rerun only failures, and rerun only affected reviews if inputs change.
+Intermediate commits run narrow checks; `pnpm verify:changed` covers a batch/release at the configured pool, never lowered for timing failures. **Implement and verify first; build/test once after implementation**, never between rounds; in the final phase rerun only failures, and rerun only affected checks if inputs change.
 
-**Overlap heavy commands with independent work.** Run heavy commands in the background; do ready independent work or start due reviews instead of idle-waiting; never start a live review on moving inputs or build/gen during a live review.
+**Overlap heavy commands with independent work.** Run heavy commands in the background; do ready independent work instead of idle-waiting; never run build/gen against moving inputs.
 
 ## 3. Repository map: handwritten vs generated
 
@@ -80,38 +80,6 @@ tasks) -> **sync** deltas into main specs -> **archive**. Use the packaged OpenS
 `@dsh-studio/plugin-openspec`) when available, otherwise follow the same flow manually. A behavior
 change that touches a documented requirement updates its delta spec and design rationale in the same
 change.
-
-When task review is owned, the unit is the lane: a `tasks.md` level-2 section with any checked task
-lacking a current `PASS` runs over its checked tasks, and
-every due lane starts at once. Only a current `PASS` ends a unit; a spec review binds the plan, and
-`integration-review` is required to archive. On a live worktree, restore snapshots or
-defer writes; a user stop wins over every gate and revokes its messages. Stop mid-task with a
-`workflows` `note`, not a tick; a code-changing
-turn without the record is refused ([docs/workflows.md](docs/workflows.md)).
-
-**Review threshold.** A reproduced in-envelope P0 blocks every round and scope; a demonstrated
-mismatch with an approved requirement/scenario, proposal goal, or design decision is a blocking
-conformance gap, never a deferred P1; other P1s never block `PASS`. One initial review plus at most
-one repair/re-review: fix P0s/conformance gaps in repair order, defer non-blocking P1s, and send a
-surviving blocker to design/park. Only a current `PASS` approves; eligibility is uncapped.
-Deferred P1s move to the archived `issues.md` after archive.
-Rubric and repair order: [docs/workflows.md](docs/workflows.md#review-severity-rubric).
-
-**Review and gate ownership.** `workflows` owns every review and gate close. `goal-loop` owns only
-technical re-arming and independent validation of a model-proposed stop; it has no checkpoint or
-plan protocol. Rollback is a version downgrade ([migration](docs/workflows.md#migration-and-rollback)).
-
-A checked task needs committed `openspec/changes/<change>/reviews/<taskId>.json` PASS; agent archive
-needs a current integration PASS with an all-`met` conformance ledger for plan/worktree (no marker;
-click overrides). Each change has its
-branch/worktree: merge lanes, review tasks in lane worktrees, run `integration-review` once
-tasks, approvals, spec PASS, lanes and index settle. Reassign spare capacity until needed. Clean
-merge/base/archive keeps the PASS; a new conflict needs a fresh PASS.
-Before managed merge call `workflowsMergeGate.authorize({workspace,change,branch,base})` for exact
-pair; stale evidence or moved heads execute nothing; archive click grants no merge permission. Audit
-`pnpm reviews:check --change <name>` / `--all`; hook `pnpm hooks:install`. See
-[docs/review-approval.md](docs/review-approval.md) and
-[docs/contributing.md](docs/contributing.md#review-approval-and-the-archive-gate).
 
 ## 6. Change owner defaults
 
@@ -196,24 +164,20 @@ Any failing step blocks merge or release; a main push with an untagged version a
 - **UI follows the house palette**: copy the nearest shipped control's tokens, sizes, and fonts; invent none.
 - **Do not combine** the setup bundle with an individual plugin bundle for the same plugin.
 - **Concurrent sessions are normal.** Never stash, revert, or commit another session's changes;
-  work on your own branch/worktree. A write that discards a live review: rerun it.
-- **A plugin that freezes ordinary sessions is a P0.** A hang fix must reproduce and re-verify the
-  full tool/turn lifecycle across sessions with a large store and held lock. Workflows changes must be developable and reviewed with its live plugin off, never
-  through its own gates. Detail: [docs/workflows.md](docs/workflows.md).
+  work on your own branch/worktree.
 - **Never bypass release validation.** No skip markers or manual publication: only rc releases skip
   affected-module Vitest automatically; all other required checks run.
 
 ## 12. Where to look
 
-| Need                                    | File                                                                                       |
-| --------------------------------------- | ------------------------------------------------------------------------------------------ |
-| Add/change a plugin, Client slots, HMR  | [docs/plugins.md](docs/plugins.md), `packages/plugin-rust/**` (package shape)              |
-| Setup patch/manifest/vendor generation  | [docs/setup-composition.md](docs/setup-composition.md), `scripts/lib/generate.ts`          |
-| Installer, manual install, dogfood      | [docs/install.md](docs/install.md), `install.ps1`, `scripts/dogfood.ts`                    |
-| Release, Pages, version accumulation    | [docs/releasing.md](docs/releasing.md), `.github/workflows/release.yml`                    |
-| Requirements, history, owner follow-ups | `openspec/specs/*/spec.md`, [docs/openspec-status.md](docs/openspec-status.md)             |
-| Reviews and workflows                   | [docs/workflows.md](docs/workflows.md), [docs/review-approval.md](docs/review-approval.md) |
-| DSH API types                           | `node_modules/@deepseek-ai/cordis`, `node_modules/@deepseek-ai/dsh-client-ui-*`            |
+| Need                                    | File                                                                              |
+| --------------------------------------- | --------------------------------------------------------------------------------- |
+| Add/change a plugin, Client slots, HMR  | [docs/plugins.md](docs/plugins.md), `packages/plugin-rust/**` (package shape)     |
+| Setup patch/manifest/vendor generation  | [docs/setup-composition.md](docs/setup-composition.md), `scripts/lib/generate.ts` |
+| Installer, manual install, dogfood      | [docs/install.md](docs/install.md), `install.ps1`, `scripts/dogfood.ts`           |
+| Release, Pages, version accumulation    | [docs/releasing.md](docs/releasing.md), `.github/workflows/release.yml`           |
+| Requirements, history, owner follow-ups | `openspec/specs/*/spec.md`, [docs/openspec-status.md](docs/openspec-status.md)    |
+| DSH API types                           | `node_modules/@deepseek-ai/cordis`, `node_modules/@deepseek-ai/dsh-client-ui-*`   |
 
 Troubleshooting and reference table:
 [docs/contributing.md](docs/contributing.md#troubleshooting).

@@ -380,7 +380,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "yaml",
       "name": "yaml",
-      "usedBy": "Workflows",
+      "usedBy": "Backlog",
       "group": "bundled",
       "shape": "release",
       "pinned": "2.9.1",
@@ -389,24 +389,24 @@ export const INVENTORY: Inventory = {
         "package": "yaml"
       },
       "owner": {
-        "document": "packages/plugin-workflows/package.json",
+        "document": "packages/plugin-backlog/package.json",
         "field": "dependencies"
       },
       "update": {
         "class": "edit",
-        "command": "Edit the `yaml` pin to {target} in `packages/plugin-workflows/package.json`, then run `pnpm install`",
+        "command": "Edit the `yaml` pin to {target} in `packages/plugin-backlog/package.json`, then run `pnpm install`",
         "followUp": [
           "Set the `yaml` entry in `packages/plugin-dependencies/dependencies.yml` to `{target}` before regenerating.",
           "Run `pnpm build`, `pnpm gen`, and `pnpm validate:repo`.",
-          "Run the workflows suite."
+          "Run the backlog suite."
         ]
       },
-      "risk": "Workflow definitions and patches are parsed with it; a parser change can reject existing files."
+      "risk": "Backlog manifests and records are parsed with it; a parser change can reject existing files."
     },
     {
       "id": "schemastery",
       "name": "Schemastery",
-      "usedBy": "Workflows",
+      "usedBy": "Coordinator",
       "group": "bundled",
       "shape": "release",
       "pinned": "3.18.5",
@@ -416,12 +416,12 @@ export const INVENTORY: Inventory = {
         "package": "@deepseek-ai/schemastery"
       },
       "owner": {
-        "document": "packages/plugin-workflows/package.json",
+        "document": "packages/plugin-coordinator/package.json",
         "field": "dependencies"
       },
       "update": {
         "class": "edit",
-        "command": "Edit the `@deepseek-ai/schemastery` range to `~{target}` in the workflows, goal-continuity, goal-controller, and coordinator plugin manifests, then run `pnpm install`",
+        "command": "Edit the `@deepseek-ai/schemastery` range to `~{target}` in the coordinator plugin manifest, then run `pnpm install`",
         "followUp": [
           "Set the `schemastery` entry in `packages/plugin-dependencies/dependencies.yml` to `{target}` with range `~{target}` before regenerating.",
           "Run `pnpm build`, `pnpm gen`, and `pnpm validate:repo`."

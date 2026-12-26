@@ -590,7 +590,7 @@ const VERIFIES: Readonly<Record<string, ProcedureCommand>> = {
   'hindsight-embed': commandVerify('hindsight-embed', ['--version']),
   fflate: vitestVerify('packages/plugin-hindsight/test/export-zip.test.ts'),
   'mcp-client': vitestVerify('packages/plugin-mcp-lazy/test/lazy-mcp.test.ts'),
-  yaml: vitestVerify('packages/plugin-workflows/test'),
+  yaml: vitestVerify('packages/plugin-backlog/test'),
   schemastery: vitestVerify('packages/plugin-codex-subagent/test'),
   'openai-codex': vitestVerify('packages/plugin-codex-subagent/test'),
   'dsh-engine': commandVerify('pnpm', ['validate:repo']),
@@ -754,7 +754,6 @@ const PROCEDURES: ReadonlyMap<string, Procedure> = new Map(
     {
       row: 'yaml',
       documents: [
-        jsonPin('packages/plugin-workflows/package.json', 'yaml'),
         jsonPin('packages/plugin-backlog/package.json', 'yaml'),
         { ...jsonPin('package.json', 'yaml'), optional: true },
       ],
@@ -765,7 +764,6 @@ const PROCEDURES: ReadonlyMap<string, Procedure> = new Map(
       row: 'schemastery',
       documents: [
         jsonPinAll('packages/plugin-codex-subagent/package.json', '@deepseek-ai/schemastery', '~'),
-        jsonPinAll('packages/plugin-workflows/package.json', '@deepseek-ai/schemastery', '~'),
         jsonPinAll('packages/plugin-goal-continuity/package.json', '@deepseek-ai/schemastery', '~'),
         jsonPinAll('packages/plugin-goal-controller/package.json', '@deepseek-ai/schemastery', '~'),
         jsonPinAll('packages/plugin-coordinator/package.json', '@deepseek-ai/schemastery', '~'),

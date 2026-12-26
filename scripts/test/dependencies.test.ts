@@ -166,7 +166,7 @@ function baseInventory(): Inventory {
         shape: 'release',
         pinned: '2.9.1',
         source: { kind: 'npm', package: 'yaml' },
-        owner: { document: 'packages/plugin-workflows/package.json' },
+        owner: { document: 'packages/plugin-backlog/package.json' },
       }),
       row({
         id: 'mcp-client',
@@ -274,8 +274,8 @@ function baseFiles(): Record<string, string> {
       name: '@dsh-studio/plugin-hindsight',
       dependencies: { fflate: '0.8.3' },
     }),
-    'packages/plugin-workflows/package.json': JSON.stringify({
-      name: '@dsh-studio/plugin-workflows',
+    'packages/plugin-backlog/package.json': JSON.stringify({
+      name: '@dsh-studio/plugin-backlog',
       dependencies: { yaml: '2.9.1' },
     }),
     'packages/plugin-mcp/package.json': JSON.stringify({

@@ -420,26 +420,15 @@ function main(): number {
         if (row.includes('config:')) throw new Error('the setup shipped issue-triage configuration')
       })
 
-      step('ship the workflow review owner and no delegation row', () => {
+      step('ship no removed workflow, delegation, or codex-subagent row', () => {
         if (rowBlock(dump.stdout, 'dsh-setup-delegation-rules') !== '') {
           throw new Error('the removed delegation-rules row is still mounted')
         }
         if (rowBlock(dump.stdout, 'dsh-studio-codex-subagent') !== '') {
           throw new Error('the removed codex-subagent row is still mounted')
         }
-        const row = rowBlock(dump.stdout, 'dsh-studio-workflows')
-        if (row === '') throw new Error('workflows row is missing')
-        for (const expected of [
-          'reviewers:',
-          'codex:',
-          'provider: codex',
-          'fallback: flash',
-          'flash:',
-          'provider: spawn',
-          'model: deepseek-flash',
-          'reasoningEffort: max',
-        ]) {
-          if (!row.includes(expected)) throw new Error(`workflows row lacks "${expected}"`)
+        if (rowBlock(dump.stdout, 'dsh-studio-workflows') !== '') {
+          throw new Error('the removed workflows row is still mounted')
         }
       })
 

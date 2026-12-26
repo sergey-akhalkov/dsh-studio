@@ -46,7 +46,6 @@ const INVENTORY_MODULE = 'packages/plugin-dependencies/src/host/inventory.genera
 
 const HINDSIGHT_MANIFEST = 'packages/plugin-hindsight/package.json'
 const MCP_MANIFEST = 'packages/plugin-mcp-lazy/package.json'
-const WORKFLOWS_MANIFEST = 'packages/plugin-workflows/package.json'
 const CODEX_MANIFEST = 'packages/plugin-codex-subagent/package.json'
 const CODEX_NOTICE = 'packages/plugin-codex-subagent/NOTICE'
 const ROOT_MANIFEST = 'package.json'
@@ -195,18 +194,13 @@ const ROW_CASES: readonly RowCase[] = [
     current: '2.9.1',
     target: '2.10.0',
     fixtures: {
-      [WORKFLOWS_MANIFEST]: `${JSON.stringify(
-        { name: '@dsh-studio/plugin-workflows', dependencies: { yaml: '2.9.1' } },
-        null,
-        2,
-      )}\n`,
       'packages/plugin-backlog/package.json': `${JSON.stringify(
         { name: '@dsh-studio/plugin-backlog', dependencies: { yaml: '2.9.1' } },
         null,
         2,
       )}\n`,
     },
-    changed: [WORKFLOWS_MANIFEST, 'packages/plugin-backlog/package.json', INVENTORY],
+    changed: ['packages/plugin-backlog/package.json', INVENTORY],
     steps: MANIFEST_STEPS,
   },
   {
@@ -216,15 +210,6 @@ const ROW_CASES: readonly RowCase[] = [
     range: '~3.18.5',
     fixtures: {
       [CODEX_MANIFEST]: CODEX_MANIFEST_TEXT,
-      'packages/plugin-workflows/package.json': `${JSON.stringify(
-        {
-          name: '@dsh-studio/plugin-workflows',
-          dependencies: { '@deepseek-ai/schemastery': '~3.18.5' },
-          devDependencies: { '@deepseek-ai/schemastery': '~3.18.5' },
-        },
-        null,
-        2,
-      )}\n`,
       'packages/plugin-goal-continuity/package.json': `${JSON.stringify(
         {
           name: '@dsh-studio/plugin-goal-continuity',
@@ -252,7 +237,6 @@ const ROW_CASES: readonly RowCase[] = [
     },
     changed: [
       CODEX_MANIFEST,
-      'packages/plugin-workflows/package.json',
       'packages/plugin-goal-continuity/package.json',
       'packages/plugin-goal-controller/package.json',
       'packages/plugin-coordinator/package.json',
@@ -966,8 +950,8 @@ describe('dependency check', () => {
     await writeCheckout(root, {
       fixtures: {
         [HINDSIGHT_MANIFEST]: hindsightManifest(),
-        [WORKFLOWS_MANIFEST]: `${JSON.stringify(
-          { name: '@dsh-studio/plugin-workflows', dependencies: { yaml: '2.9.1' } },
+        'packages/plugin-backlog/package.json': `${JSON.stringify(
+          { name: '@dsh-studio/plugin-backlog', dependencies: { yaml: '2.9.1' } },
           null,
           2,
         )}\n`,

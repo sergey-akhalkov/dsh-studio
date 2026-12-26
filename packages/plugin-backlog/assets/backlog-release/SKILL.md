@@ -65,7 +65,7 @@ notes file.
 5. **Prepare.** Call `backlog_release(action: "prepare", runId, summary)`. Under the existing checkout lock the
    Host validates the notes against the planned evidence and the issue-close preview, prepares one
    shared version across the root, packages, generated outputs, and `docs/release-notes/v<V>.md`,
-   runs the complete local release gate (`pnpm build`, `pnpm validate`, `pnpm reviews:check --all`,
+   runs the complete local release gate (`pnpm build`, `pnpm validate`,
    `pnpm validate:composition`, `pnpm validate:installer`, `pnpm dogfood`, `pnpm gen:check`,
    `pnpm issues:close`), and creates one release commit whose sole parent is the planned head. A busy
    lock, a dirty checkout, or a live review defers or refuses without touching the owner's copy. A

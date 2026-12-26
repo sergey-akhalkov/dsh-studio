@@ -805,7 +805,7 @@ SHALL state that the agent archive needs the review. A passed review MUST NOT be
 #### Scenario: Uncommitted approval
 
 - **WHEN** a checked task carries a valid portable PASS that is present in the working tree but not committed
-- **THEN** the row counts it exactly as the archive gate does, and the commit-backed audit remains the separate `pnpm reviews:check` run
+- **THEN** the row counts it exactly as the archive gate does
 
 #### Scenario: Findings or error
 
