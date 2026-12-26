@@ -353,7 +353,11 @@ describe('workflow event recorder', { timeout: 300_000 }, () => {
       )
     })
     const { records } = await journal.read(workspace, 'session-1', 0, 50)
-    expect(records.map((record) => record.kind)).toEqual([
+    const visible = records.filter(
+      (record) =>
+        record.kind !== 'agent/turn-close-phases' && record.kind !== 'agent/admission-phases',
+    )
+    expect(visible.map((record) => record.kind)).toEqual([
       'agent/pre-step',
       'tools/result',
       'agent/step-phases',
@@ -369,20 +373,20 @@ describe('workflow event recorder', { timeout: 300_000 }, () => {
       expect(typeof record.bytes).toBe('number')
       expect(record.truncated).toBe(false)
     }
-    expect(records[0]?.turn).toBe(2)
-    expect(records[0]?.subject).toBe('root')
-    expect(records[0]?.summary).toBe('step 3')
-    expect(records[1]?.subject).toBe('read')
-    expect(records[1]?.callId).toBe('call-1')
-    expect(records[1]?.ok).toBe(true)
-    expect(records[1]?.turn).toBe(2)
-    expect(records[1]?.triggers).toHaveLength(13)
-    expect(records[2]?.step).toBe(3)
-    expect(records[3]?.summary).toContain('stop attempt')
-    expect(records[4]?.subject).toBe('child-9')
-    expect(records[4]?.turn).toBe(2)
-    expect(records[5]?.subject).toBe('child-9')
-    expect(records[5]?.turn).toBe(2)
+    expect(visible[0]?.turn).toBe(2)
+    expect(visible[0]?.subject).toBe('root')
+    expect(visible[0]?.summary).toBe('step 3')
+    expect(visible[1]?.subject).toBe('read')
+    expect(visible[1]?.callId).toBe('call-1')
+    expect(visible[1]?.ok).toBe(true)
+    expect(visible[1]?.turn).toBe(2)
+    expect(visible[1]?.triggers).toHaveLength(13)
+    expect(visible[2]?.step).toBe(3)
+    expect(visible[3]?.summary).toContain('stop attempt')
+    expect(visible[4]?.subject).toBe('child-9')
+    expect(visible[4]?.turn).toBe(2)
+    expect(visible[5]?.subject).toBe('child-9')
+    expect(visible[5]?.turn).toBe(2)
     // Two pre-execute listeners: the engine gate and the lane root guard.
     expect(host.calls()).toEqual({ steers: 0, injects: 0, preExecute: 2 })
     expect(host.steers).toEqual([])
@@ -424,16 +428,20 @@ describe('workflow event recorder', { timeout: 300_000 }, () => {
       )
     })
     const { records } = await journal.read(workspace, 'session-1', 0, 50)
-    expect(records.map((record) => record.kind)).toEqual([
+    const visible = records.filter(
+      (record) =>
+        record.kind !== 'agent/turn-close-phases' && record.kind !== 'agent/admission-phases',
+    )
+    expect(visible.map((record) => record.kind)).toEqual([
       'agent/pre-step',
       'agent/step-phases',
       'agent/turn-stopping',
       'agent/pre-step',
     ])
-    expect(records[0]?.turn).toBe(1)
-    expect(records[1]?.step).toBe(1)
-    expect(records[2]?.summary).toContain('stop attempt')
-    expect(records[3]?.turn).toBe(1)
+    expect(visible[0]?.turn).toBe(1)
+    expect(visible[1]?.step).toBe(1)
+    expect(visible[2]?.summary).toContain('stop attempt')
+    expect(visible[3]?.turn).toBe(1)
     expect(records.some((record) => record.kind.includes('turn/end'))).toBe(false)
     // The recorder never steered; only the fake gate did.
     expect(host.steers).toHaveLength(1)

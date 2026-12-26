@@ -75,6 +75,14 @@ export class PreparedDecisionCache<V> {
     return token
   }
 
+  /** Rebind one live attempt to a freshly rechecked revision without changing ownership. */
+  rebase(key: string, token: number, revision: DecisionRevision): boolean {
+    const pending = this.preparing.get(key)
+    if (pending === undefined || pending.token !== token) return false
+    this.preparing.set(key, { ...revision, token })
+    return true
+  }
+
   owns(key: string, token: number): boolean {
     return this.preparing.get(key)?.token === token
   }

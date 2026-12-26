@@ -81,7 +81,7 @@ import { hostSubagentRunner as buildSubagentRunner, capturedAssignmentIdForChild
 import { checkedTaskIds, checkedTaskIdsOf, findTaskOf, isTaskChecked, numberedTasks, resolveTaskSection, reviewedUnitCurrent, reviewOwnedPaths, sectionCoverage, sectionRecordId, sectionSelectable, sectionSelector, taskLanes, taskOf, taskSections, } from './tasks.js';
 import { executeWorkflowsTool, } from './tools.js';
 import { askResultOutcome, checkpointRequired, classifyIntent, evaluateDefinitions, evaluateDefinitionTrigger, evaluateIntentDefinition, forgetSettledTriggerKey, intentDedupeKey, obligationDedupeKey, triggerCapture, triggerEventMatches, } from './triggers.js';
-import { attributedChangeNames, shellWritePaths } from './write-attribution.js';
+import { attributedChangeNames, confirmedShellWritePaths, shellWritePaths, } from './write-attribution.js';
 /** Workflows: a read-only Host recorder and the Workflows conversation view. */
 export const name = '@dsh-studio/plugin-workflows';
 /**
@@ -3134,6 +3134,9 @@ export function apply(ctx, config = {}, observers) {
     const TIMEOUT_OBLIGATION_REASON = 'unfulfilled (close preparation timeout)';
     /** Applicability observed during a close attempt, before any deadline. */
     const capturedTimeoutObligations = new Map();
+    /** Full checkpoint evaluation options and verdict observed for one turn. */
+    const checkpointOptionsByTurn = new Map();
+    const checkpointVerdictByTurn = new Map();
     /** Turn-bound pending user_decision flag, refreshed asynchronously off handlers. */
     const userDecisionCheckpointFacts = new Map();
     const userDecisionCheckpointKey = (workspace, session, turn) => `${workspaceStoreKey(workspace)}\u0000${session}\u0000${String(turn)}`;
@@ -3218,22 +3221,15 @@ export function apply(ctx, config = {}, observers) {
             steps - (lastCheckpoint.step ?? 0) < checkpointApplicability.stepInterval;
         if (!fresh)
             return { applicable: true, unfulfilled: true };
-        const checkpoint = `.dsh/work-checkpoints/${sessionHash(sessionId)}/${String(turn)}.json`;
-        const observations = calls.map((call) => ({
-            toolName: call.name,
-            arguments: call.arguments,
-            ok: call.ok,
-            ...(call.at === undefined ? {} : { at: call.at }),
-            ...(call.detail === undefined ? {} : { detail: call.detail }),
-            ...(call.seq === undefined ? {} : { seq: call.seq }),
-            ...(call.callId === undefined ? {} : { callId: call.callId }),
-        }));
-        const issue = checkpointGateIssue(workspace, checkpoint, observations, checkpointApplicability.bottleneckAge, {
-            fresh,
-            ...(lastCheckpoint?.at === undefined ? {} : { checkpointAt: lastCheckpoint.at }),
-            enforceParallel: checkpointApplicability.enforceParallel,
-        });
-        return { applicable: true, unfulfilled: issue !== undefined };
+        const turnKey = timeoutTurnKey(workspace, sessionId, turn);
+        const observed = checkpointVerdictByTurn.get(turnKey);
+        if (observed !== undefined)
+            return { applicable: true, unfulfilled: observed };
+        if (lastCheckpoint === undefined)
+            return { applicable: true, unfulfilled: true };
+        // A fresh checkpoint is resolved by the full close evaluation (with goal
+        // epoch, replies and assumptions); never read its file synchronously here.
+        return { applicable: true, unfulfilled: true };
     };
     const captureTimeoutObligations = (workspace, sessionId, turn, expired = false) => {
         if (rootSessions.get(sessionId) !== true)
@@ -7304,7 +7300,10 @@ export function apply(ctx, config = {}, observers) {
                                 // waited falls back to the refreshed section's missing tasks,
                                 // including a task checked during the wait.
                                 const refreshedMissingOf = async (sectionKey, fallback) => {
+                                    await releaseForPreparation();
                                     const refreshed = await reviewUnits(workspace, capture);
+                                    if (!(await reacquireForCommit()))
+                                        return fallback;
                                     return (refreshed?.find((entry) => entry.section?.key === sectionKey)?.missing ??
                                         fallback);
                                 };
@@ -9386,7 +9385,7 @@ export function apply(ctx, config = {}, observers) {
             const activeResultTurn = turns.get(String(session.id)) ?? recoveredTurns.get(String(session.id));
             const shellOutcome = shellOutcomeOf(result);
             const writeIntent = recognizeFileWrite({ name: exec.name, arguments: exec.arguments });
-            const shellIntent = shellWritePaths(workspace, {
+            const shellIntent = confirmedShellWritePaths(workspace, {
                 name: exec.name,
                 arguments: exec.arguments,
             });
@@ -10442,7 +10441,31 @@ export function apply(ctx, config = {}, observers) {
         const stopped = () => stop !== undefined &&
             (turnCancelled(stop.session, stop.turn) || stop.signal?.aborted === true);
         const noop = async () => undefined;
-        const trace = stop?.session === undefined ? undefined : phaseTrace(stop.session);
+        const inherited = stop?.trace ?? (stop?.session === undefined ? undefined : phaseTrace(stop.session));
+        const standaloneSession = inherited === undefined ? stop?.session : undefined;
+        const trace = inherited ?? (standaloneSession === undefined ? undefined : new PhaseTrace(() => journal.time()));
+        let standaloneFlushed = false;
+        const flushStandalone = () => {
+            if (standaloneSession === undefined || trace === undefined || standaloneFlushed)
+                return;
+            standaloneFlushed = true;
+            const { spans, dropped } = trace.snapshot();
+            if (spans.length === 0)
+                return;
+            const summary = 'admission acquisition measured';
+            const { record } = journal.record({
+                at: journal.time(),
+                session: standaloneSession,
+                ...(stop?.turn === undefined ? {} : { turn: stop.turn }),
+                kind: 'agent/admission-phases',
+                subject: 'admission',
+                summary,
+                bytes: Buffer.byteLength(summary, 'utf8'),
+                truncated: dropped,
+                phases: spans,
+            });
+            void journal.append(workspace, record).catch(() => undefined);
+        };
         const waitSpan = trace?.begin('shared-wait');
         let waitEnded = false;
         const endWait = () => {
@@ -10454,6 +10477,7 @@ export function apply(ctx, config = {}, observers) {
         };
         if (stopped()) {
             endWait();
+            flushStandalone();
             return noop;
         }
         let releaseLock;
@@ -10467,6 +10491,7 @@ export function apply(ctx, config = {}, observers) {
         }
         catch (error) {
             endWait();
+            flushStandalone();
             if (stopped() && error instanceof AdmissionLockError)
                 return noop;
             throw error;
@@ -10480,6 +10505,7 @@ export function apply(ctx, config = {}, observers) {
             finally {
                 if (holdSpan !== undefined)
                     trace?.end(holdSpan);
+                flushStandalone();
             }
         };
         if (stopped()) {
@@ -20297,7 +20323,7 @@ export function apply(ctx, config = {}, observers) {
                 const managed = await executionService
                     .checkpointContext(workspace, sessionId, journal.time())
                     .catch(() => undefined);
-                return {
+                const options = {
                     ...checkpointFreshness(sessionId, turn),
                     workerVisible: workerToolVisible(payload.agent),
                     enforceParallel: checkpointApplicability.enforceParallel,
@@ -20347,6 +20373,13 @@ export function apply(ctx, config = {}, observers) {
                     ...(isReaskLinks(reaskLinks) ? { reaskLinks } : {}),
                     ...(managed === undefined ? {} : { managed }),
                 };
+                checkpointOptionsByTurn.set(timeoutTurnKey(workspace, sessionId, turn), options);
+                if (checkpointOptionsByTurn.size > 1024) {
+                    const oldest = checkpointOptionsByTurn.keys().next().value;
+                    if (oldest !== undefined)
+                        checkpointOptionsByTurn.delete(oldest);
+                }
+                return options;
             };
             const checkpointTurnOf = (path) => {
                 const name = path.replaceAll('\\', '/').split('/').at(-1) ?? '';
@@ -20480,6 +20513,7 @@ export function apply(ctx, config = {}, observers) {
                     // runs for one unit. Prepare history outside the hold and prove it
                     // current inside; a store move refreshes outside before dispatch.
                     let prepared = await stableRunsCached(workspace, auth, stopped);
+                    const closeTrace = closeAdmissionTraces.get(`${workspaceStoreKey(workspace)}\u0000${sessionId}\u0000${String(payload.turn)}\u0000${String(expectedGeneration)}`);
                     let releaseAdmission = async () => undefined;
                     let fresh = false;
                     for (let attempt = 0; attempt < 64; attempt += 1) {
@@ -20487,6 +20521,7 @@ export function apply(ctx, config = {}, observers) {
                             session: sessionId,
                             turn: payload.turn,
                             ...(attemptAbortSignal === undefined ? {} : { signal: attemptAbortSignal }),
+                            ...(closeTrace === undefined ? {} : { trace: closeTrace }),
                         });
                         if (stopped()) {
                             await releaseAdmission();
@@ -20532,6 +20567,7 @@ export function apply(ctx, config = {}, observers) {
                                 session: sessionId,
                                 turn: payload.turn,
                                 ...(attemptAbortSignal === undefined ? {} : { signal: attemptAbortSignal }),
+                                ...(closeTrace === undefined ? {} : { trace: closeTrace }),
                             });
                             if (stopped()) {
                                 await nextRelease();
@@ -21119,6 +21155,7 @@ export function apply(ctx, config = {}, observers) {
                         typeof run.context.checkpoint === 'string' &&
                         checkpointTurnOf(run.context.checkpoint) === payload.turn) {
                         const DEBUG_ISSUE = checkpointGateIssue(workspace, run.context.checkpoint, checkpointObservations(sessionId), checkpointApplicability.bottleneckAge, await checkpointOptions(payload.turn));
+                        checkpointVerdictByTurn.set(timeoutTurnKey(workspace, sessionId, payload.turn), DEBUG_ISSUE !== undefined);
                         if (DEBUG_ISSUE !== undefined) {
                             advanced.set(run.id, run);
                             advancedGenerations.set(run.id, generation);
@@ -21346,6 +21383,11 @@ export function apply(ctx, config = {}, observers) {
                     typeof current.context.checkpoint === 'string'
                     ? checkpointGateIssue(workspace, current.context.checkpoint, observations, checkpointApplicability.bottleneckAge, await checkpointOptions(payload.turn))
                     : undefined;
+                if (workflowOwnsCheckpoint &&
+                    definition.id === 'retro' &&
+                    typeof current.context.checkpoint === 'string') {
+                    checkpointVerdictByTurn.set(timeoutTurnKey(workspace, sessionId, payload.turn), checkpointIssue !== undefined);
+                }
                 const closeContext = {
                     workspace,
                     values: current.context,
@@ -21657,6 +21699,7 @@ export function apply(ctx, config = {}, observers) {
                     currentRetro.status !== 'failed' &&
                     typeof currentRetro.context.checkpoint === 'string') {
                     const issue = checkpointGateIssue(workspace, currentRetro.context.checkpoint, checkpointObservations(sessionId), checkpointApplicability.bottleneckAge, await checkpointOptions(payload.turn));
+                    checkpointVerdictByTurn.set(timeoutTurnKey(workspace, sessionId, payload.turn), issue !== undefined);
                     const blocks = currentRetro.turnBlocksTurn === payload.turn ? (currentRetro.turnBlocks ?? 0) : 0;
                     const limit = definitions.find((entry) => entry.id === 'retro')?.settings.maxBlocks ?? 3;
                     const alreadyUnchecked = (currentRetro.violations ?? []).some((violation) => violation.reason?.includes('checkpoint freshness refused') === true);
@@ -21705,6 +21748,8 @@ export function apply(ctx, config = {}, observers) {
     };
     const preparedTurnCloses = new PreparedDecisionCache();
     const closePreparations = new Map();
+    /** Admission acquisition spans for the close that owns each base key. */
+    const closeAdmissionTraces = new Map();
     const rememberClosePreparation = (prepared) => {
         closePreparations.delete(prepared.baseKey);
         closePreparations.set(prepared.baseKey, prepared);
@@ -22222,6 +22267,29 @@ export function apply(ctx, config = {}, observers) {
                 };
                 prepared.watchdog = setTimeout(expire, Math.max(0, deadline - Date.now()));
                 prepared.watchdog.unref?.();
+                const admissionTrace = new PhaseTrace(() => journal.time());
+                closeAdmissionTraces.set(baseKey, admissionTrace);
+                const flushAdmissionTrace = () => {
+                    if (closeAdmissionTraces.get(baseKey) === admissionTrace) {
+                        closeAdmissionTraces.delete(baseKey);
+                    }
+                    const { spans, dropped } = admissionTrace.snapshot();
+                    if (spans.length === 0)
+                        return;
+                    const summary = 'close admission measured';
+                    const { record } = journal.record({
+                        at: journal.time(),
+                        session: sessionId,
+                        turn,
+                        kind: 'agent/turn-close-phases',
+                        subject: 'close',
+                        summary,
+                        bytes: Buffer.byteLength(summary, 'utf8'),
+                        truncated: dropped,
+                        phases: spans,
+                    });
+                    void journal.append(workspace, record).catch(() => undefined);
+                };
                 backgroundTask(workspace, 'turn-close', async () => {
                     const stopped = stoppedNow;
                     try {
@@ -22281,6 +22349,16 @@ export function apply(ctx, config = {}, observers) {
                             }
                             const revisionAtStart = closeExternalRevision(workspace, sessionId, turn);
                             prepared.revision = revisionAtStart;
+                            if (!preparedTurnCloses.rebase(baseKey, token, {
+                                generation,
+                                revision: revisionAtStart,
+                            })) {
+                                if (closePreparations.get(baseKey) === prepared &&
+                                    prepared.state === 'preparing') {
+                                    retireClosePreparation(prepared, 'superseded');
+                                }
+                                return;
+                            }
                             collected.length = 0;
                             sealedSteers = undefined;
                             sealedProposal = undefined;
@@ -22332,6 +22410,13 @@ export function apply(ctx, config = {}, observers) {
                                     expire();
                                     return;
                                 }
+                                if (!preparedTurnCloses.rebase(baseKey, token, { generation, revision: finalExternal })) {
+                                    if (closePreparations.get(baseKey) === prepared &&
+                                        prepared.state === 'preparing') {
+                                        retireClosePreparation(prepared, 'superseded');
+                                    }
+                                    return;
+                                }
                                 continue;
                             }
                             if (Date.now() >= deadline) {
@@ -22358,11 +22443,13 @@ export function apply(ctx, config = {}, observers) {
                         }
                     }
                     finally {
-                        if (prepared.watchdog !== undefined) {
+                        const stillPreparing = closePreparations.get(baseKey) === prepared && prepared.state === 'preparing';
+                        if (!stillPreparing && prepared.watchdog !== undefined) {
                             clearTimeout(prepared.watchdog);
                             prepared.watchdog = undefined;
                         }
                         preparedTurnCloses.finish(baseKey, token);
+                        flushAdmissionTrace();
                     }
                 });
             }
@@ -24112,7 +24199,12 @@ export function apply(ctx, config = {}, observers) {
                                     if (next === undefined || !next.complete || next.revision === undefined) {
                                         return false;
                                     }
-                                    const nextRelease = await acquireAdmission(workspace).catch(() => undefined);
+                                    const nextRelease = await acquireAdmission(workspace, {
+                                        session: sessionId,
+                                        ...(turns.get(sessionId) === undefined
+                                            ? {}
+                                            : { turn: turns.get(sessionId) }),
+                                    }).catch(() => undefined);
                                     if (nextRelease === undefined)
                                         return false;
                                     if (pluginDisposed) {

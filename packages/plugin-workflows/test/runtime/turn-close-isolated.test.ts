@@ -429,9 +429,7 @@ async function callTurnStoppingSequentially(
 }
 
 describe('isolated turn-close Host lifecycle', () => {
-  it('stays responsive across two concurrent sessions with 2,149 signed runs, a large journal and a held admission lock', {
-    retry: 3,
-  }, async () => {
+  it('stays responsive across two concurrent sessions with 2,149 signed runs, a large journal and a held admission lock', async () => {
     const workspaceBytes = await (async () => {
       await writeSignedRunStore(workspace)
       return seedLargeJournal(workspace, 'session-a')
@@ -678,10 +676,7 @@ describe('isolated turn-close Host lifecycle', () => {
     expect(elapsed).toBeGreaterThan(15)
   })
 
-  it('times out an 18-involved-change close under held admission with one warning and releases without reload', {
-    retry: 3,
-    timeout: 30_000,
-  }, async () => {
+  it('times out an 18-involved-change close under held admission with one warning and releases without reload', async () => {
     const session = 'session-1'
     await seedInvolvement(workspace, session, 18)
     const closeEvents: Array<{ session: string; turn: number; state: CloseState }> = []
@@ -832,12 +827,9 @@ describe('isolated turn-close Host lifecycle', () => {
       HostAuth.fromKey(Buffer.from(KEY, 'hex')),
     )
     expect(runs.complete).toBe(true)
-  })
+  }, 30_000)
 
-  it('completes a 15-involved-change close after a held admission lock releases before the deadline', {
-    retry: 3,
-    timeout: 45_000,
-  }, async () => {
+  it('completes a 15-involved-change close after a held admission lock releases before the deadline', async () => {
     const session = 'session-1'
     await seedInvolvement(workspace, session, 15)
     const closeEvents: Array<{ session: string; turn: number; state: CloseState }> = []
@@ -903,7 +895,7 @@ describe('isolated turn-close Host lifecycle', () => {
     } finally {
       await release().catch(() => undefined)
     }
-    await waitForState(closeEvents, session, 1, 'ready', 25_000)
+    await waitForState(closeEvents, session, 1, 'ready', 15_000)
     const finalPending = takePendingCloseSteer(host, session, consumedGateIds)
     if (finalPending !== undefined) {
       await host.emit(
@@ -936,7 +928,7 @@ describe('isolated turn-close Host lifecycle', () => {
       'utf8',
     ).catch(() => '')
     expect(journalText).not.toContain('agent/turn-close-timeout')
-  })
+  }, 30_000)
 
   it('bounds 42- and 76-evaluation journal records while preserving call IDs and run links', () => {
     for (const total of [42, 76] as const) {

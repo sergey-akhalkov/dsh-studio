@@ -462,6 +462,43 @@ export function shellWritePaths(workspace, exec) {
     return { paths: [...paths].sort(), escaped };
 }
 /**
+ * Write destinations a successful foreground shell command actually changed.
+ * Dry-run switches and shell comparison expressions do not confirm a write,
+ * unlike the conservative potential-write view used by protection gates.
+ */
+export function confirmedShellWritePaths(workspace, exec) {
+    if (typeof exec.arguments !== 'object' || exec.arguments === null) {
+        return { paths: [], escaped: false };
+    }
+    const args = exec.arguments;
+    const command = args.command;
+    if (typeof command !== 'string')
+        return { paths: [], escaped: false };
+    const powershell = exec.name === 'pwsh';
+    const normalized = command.replace(/^(?:(?:rtk|pnpm exec)\s+)+/u, '').trim();
+    const executable = stripComments(normalized, powershell);
+    const kept = [];
+    for (const segment of splitSegments(executable, powershell)) {
+        if (segment.skipped)
+            continue;
+        const raw = stripComments(segment.text, powershell);
+        const executed = executedText(raw, powershell).trim();
+        if (executed === '')
+            continue;
+        if (powershell && /(?:^|\s)-WhatIf(?::(?:\$true|true|1))?(?=\s|$)/iu.test(raw))
+            continue;
+        if (!powershell && /^\s*(?:!+\s*)?(?:\[\[|\(\()/u.test(raw))
+            continue;
+        kept.push(raw);
+    }
+    if (kept.length === 0)
+        return { paths: [], escaped: false };
+    return shellWritePaths(workspace, {
+        ...exec,
+        arguments: { ...args, command: kept.join('; ') },
+    });
+}
+/**
  * The change this turn made, from a successful write/edit of its artifacts or
  * the documented successful `openspec new change <name>` creation command. A
  * session that creates a change through the shell is involved too.

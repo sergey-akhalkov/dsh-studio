@@ -122,12 +122,24 @@ function ready(specDigest?: string): IntegrationReadiness {
   }
 }
 
-function incomplete(detail: string, remedy: string): IntegrationReadiness {
-  return { ready: false, state: 'incomplete', detail, remedy }
+function incomplete(detail: string, remedy: string, specDigest?: string): IntegrationReadiness {
+  return {
+    ready: false,
+    state: 'incomplete',
+    detail,
+    remedy,
+    ...(specDigest === undefined ? {} : { specDigest }),
+  }
 }
 
-function unverifiable(detail: string, remedy: string): IntegrationReadiness {
-  return { ready: false, state: 'unverifiable', detail, remedy }
+function unverifiable(detail: string, remedy: string, specDigest?: string): IntegrationReadiness {
+  return {
+    ready: false,
+    state: 'unverifiable',
+    detail,
+    remedy,
+    ...(specDigest === undefined ? {} : { specDigest }),
+  }
 }
 
 function bounded(text: string): string {
@@ -632,6 +644,7 @@ export async function evaluateIntegrationReadiness(
     return incomplete(
       `the whole-spec PASS for "${change}" is stale for the current plan`,
       reviewStart(SPEC_RECORD, change),
+      currentDigest,
     )
   }
   for (const lane of input.lanes ?? []) {
@@ -639,6 +652,7 @@ export async function evaluateIntegrationReadiness(
       return incomplete(
         `dispatched lane "${bounded(lane.lane)}" delivered no head`,
         `merge lane "${bounded(lane.lane)}" into the change branch before integration review`,
+        currentDigest,
       )
     }
     const head = await resolveCommit(workspace, lane.head, runGit, input.signal)
@@ -646,6 +660,7 @@ export async function evaluateIntegrationReadiness(
       return unverifiable(
         `the delivered head of lane "${bounded(lane.lane)}" cannot be resolved`,
         `merge lane "${bounded(lane.lane)}" into the change branch and retry`,
+        currentDigest,
       )
     }
     const included = await isAncestor(workspace, head, branch, runGit, input.signal)
@@ -653,12 +668,14 @@ export async function evaluateIntegrationReadiness(
       return unverifiable(
         `the inclusion of lane "${bounded(lane.lane)}" in branch "${bounded(branchRef)}" cannot be checked`,
         'repair the Git repository and retry',
+        currentDigest,
       )
     }
     if (!included) {
       return incomplete(
         `dispatched lane "${bounded(lane.lane)}" is not included in branch "${bounded(branchRef)}"`,
         `merge lane "${bounded(lane.lane)}" into the change branch first`,
+        currentDigest,
       )
     }
   }
@@ -667,17 +684,23 @@ export async function evaluateIntegrationReadiness(
     return unverifiable(
       'the Git index state of the change worktree cannot be read',
       'repair the Git repository and retry',
+      currentDigest,
     )
   }
   if (unmerged.length > 0) {
     return incomplete(
       `the Git index has unresolved entries: ${unmerged.slice(0, 5).join(', ')}`,
       'complete or abort the unresolved merge, then recheck integration readiness',
+      currentDigest,
     )
   }
   const merge = await readMergeState(workspace, change)
   if (!merge.ok) {
-    return unverifiable(bounded(merge.reason), 'repair the workspace merge state and retry')
+    return unverifiable(
+      bounded(merge.reason),
+      'repair the workspace merge state and retry',
+      currentDigest,
+    )
   }
   if (merge.state?.state === 'review-required') {
     const resolution = await conflictResolution(
@@ -689,18 +712,21 @@ export async function evaluateIntegrationReadiness(
       return unverifiable(
         `the recorded merge conflict for "${change}" cannot be verified`,
         'repair the workspace merge state and the Git repository, then retry',
+        currentDigest,
       )
     }
     if (resolution === 'unresolved') {
       return incomplete(
         `the recorded merge conflict for "${change}" has no completed resolution on the branch`,
         'incorporate the attempted base into the change branch, commit the resolution, then run the integration review',
+        currentDigest,
       )
     }
     if ((await commitIdentity(workspace, branch, runGit, input.signal)) === undefined) {
       return unverifiable(
         `the resolved revision of "${change}" cannot be read`,
         'repair the Git repository and retry',
+        currentDigest,
       )
     }
   }

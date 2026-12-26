@@ -9,6 +9,9 @@ import { definitionsRegistry } from '../../src/host/registry.ts'
 import { listAuthenticatedRuns } from '../../src/host/runs.ts'
 
 const fsReadHook = vi.hoisted(() => ({ onSyncRead: null as null | (() => void) }))
+const fsPromiseReadHook = vi.hoisted(() => ({
+  onRead: null as null | ((path: string) => Promise<void> | void),
+}))
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>()
@@ -17,6 +20,17 @@ vi.mock('node:fs', async (importOriginal) => {
     readFileSync: (...args: Parameters<typeof actual.readFileSync>) => {
       fsReadHook.onSyncRead?.()
       return actual.readFileSync(...args)
+    },
+  }
+})
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  return {
+    ...actual,
+    readFile: async (...args: Parameters<typeof actual.readFile>) => {
+      await fsPromiseReadHook.onRead?.(String(args[0]))
+      return actual.readFile(...args)
     },
   }
 })
@@ -54,6 +68,32 @@ async function tempWorkspace(): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), 'workflows-prep-repairs-'))
   TEMP_DIRECTORIES.push(directory)
   return directory
+}
+
+async function seedInvolvedChange(workspace: string): Promise<void> {
+  await mkdir(join(workspace, 'openspec', 'changes', 'auth'), { recursive: true })
+  await writeFile(
+    join(workspace, 'openspec', 'changes', 'auth', 'tasks.md'),
+    '# Tasks\n\n- [x] 1.1 Done task\n',
+    'utf8',
+  )
+  await mkdir(join(workspace, '.dsh', 'workflows', 'involvement'), { recursive: true })
+  await writeFile(
+    join(workspace, '.dsh', 'workflows', 'involvement', 'session-1.json'),
+    JSON.stringify({ changes: ['auth'], at: 1 }),
+    'utf8',
+  )
+}
+
+function pauseOnTasksRead(
+  path: string,
+  onPause: () => void,
+  gate: Promise<void>,
+): Promise<void> | void {
+  if (path.replaceAll('\\', '/').endsWith('/openspec/changes/auth/tasks.md')) {
+    onPause()
+    return gate
+  }
 }
 
 function auth(): HostAuth {
@@ -363,6 +403,68 @@ describe('turn-close preparation repairs', () => {
     }
   }, 30_000)
 
+  it('reaches ready when a fourth read moves applicability before evaluation completes', async () => {
+    const workspace = await tempWorkspace()
+    await seedInvolvedChange(workspace)
+    const observer = closeObserver()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never, { reviewAutostart: false }, observer.observers)
+    const stop = new AbortController()
+    let resumeRead: (() => void) | undefined
+    try {
+      await host.emit('agent/created', { agent: host.agent, source: 'fresh' })
+      await emitPreStep(host, 1, 1, [userMessage('work')], stop.signal)
+      await emitToolResult(host, 'write', 'seed-write', {
+        file_path: 'src/app.ts',
+        content: 'export const app = 1\n',
+      })
+      await emitToolResult(host, 'read', 'seed-read-1', { file_path: 'notes.md' })
+      await emitToolResult(host, 'read', 'seed-read-2', { file_path: 'notes.md' })
+      await waitUntil(
+        async () =>
+          (await readJournal(workspace)).filter((record) => record.kind === 'tools/result')
+            .length >= 3,
+        'three tool observations',
+      )
+      let paused!: () => void
+      const pausedPromise = new Promise<void>((resolve) => {
+        paused = resolve
+      })
+      let resume!: () => void
+      const gate = new Promise<void>((resolve) => {
+        resume = resolve
+      })
+      resumeRead = resume
+      let pausedOnce = false
+      fsPromiseReadHook.onRead = (path) =>
+        pauseOnTasksRead(
+          path,
+          () => {
+            if (pausedOnce) return
+            pausedOnce = true
+            paused()
+          },
+          gate,
+        )
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1, signal: stop.signal })
+      expect(pendingSteers(steerTexts(host.steers))).toHaveLength(1)
+      await pausedPromise
+      await emitToolResult(host, 'read', 'threshold-read', { file_path: 'notes.md' })
+      resume()
+      await waitUntil(
+        () => observer.count('session-1', 1, 'ready') === 1,
+        'ready close after applicability moved',
+      )
+      expect(observer.count('session-1', 1, 'started')).toBe(1)
+      expect(observer.count('session-1', 1, 'superseded')).toBe(0)
+      expect(warningsOf(steerTexts(host.steers))).toHaveLength(0)
+    } finally {
+      resumeRead?.()
+      fsPromiseReadHook.onRead = null
+      host.dispose()
+    }
+  }, 20_000)
+
   it('supersedes pending close only for confirmed foreground shell writes and actual edits', async () => {
     const workspace = await tempWorkspace()
     const observer = closeObserver()
@@ -433,6 +535,27 @@ describe('turn-close preparation repairs', () => {
       await emitToolResult(
         host,
         'pwsh',
+        'whatif-shell',
+        { command: 'Set-Content -Path src/engine.ts -Value 1 -WhatIf' },
+        { isError: false, content: [], value: shellValue(workspace) },
+      )
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1, signal: stop.signal })
+      expect(observer.count('session-1', 1, 'started')).toBe(2)
+      expect(pendingSteers(steerTexts(host.steers))).toHaveLength(5)
+      await emitToolResult(
+        host,
+        'bash',
+        'comparison-shell',
+        { command: '[[ foo > bar ]]' },
+        { isError: false, content: [], value: shellValue(workspace) },
+      )
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1, signal: stop.signal })
+      expect(observer.count('session-1', 1, 'started')).toBe(2)
+      expect(pendingSteers(steerTexts(host.steers))).toHaveLength(6)
+
+      await emitToolResult(
+        host,
+        'pwsh',
         'shell-write',
         { command: 'Set-Content -Path src/engine.ts -Value 1' },
         { isError: false, content: [], value: shellValue(workspace) },
@@ -481,6 +604,110 @@ describe('turn-close preparation repairs', () => {
       host.dispose()
     }
   }, 30_000)
+
+  it('updates one timeout warning per open turn and warns again in the next turn', async () => {
+    const workspace = await tempWorkspace()
+    const observer = closeObserver()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never, { reviewAutostart: false }, observer.observers)
+    const stop = new AbortController()
+    let release: (() => Promise<void>) | undefined
+    try {
+      await emitPreStep(host, 1, 1, [userMessage('work')], stop.signal)
+      release = await acquireFileLock(workspace, 'admission', { timeoutMs: 5_000, pollMs: 5 })
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+      })
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1, signal: stop.signal })
+      expect(pendingSteers(steerTexts(host.steers))).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(30_500)
+      await new Promise((resolve) => realSetTimeout(resolve, 100))
+      expect(warningsOf(steerTexts(host.steers))).toHaveLength(1)
+      expect(observer.count('session-1', 1, 'failed')).toBe(1)
+
+      await emitToolResult(
+        host,
+        'pwsh',
+        'second-write',
+        { command: 'Set-Content -Path src/engine.ts -Value 1' },
+        { isError: false, content: [], value: shellValue(workspace) },
+      )
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1, signal: stop.signal })
+      expect(observer.count('session-1', 1, 'started')).toBe(2)
+      expect(pendingSteers(steerTexts(host.steers))).toHaveLength(2)
+      await vi.advanceTimersByTimeAsync(30_500)
+      await new Promise((resolve) => realSetTimeout(resolve, 100))
+      expect(warningsOf(steerTexts(host.steers))).toHaveLength(1)
+      expect(observer.count('session-1', 1, 'failed')).toBe(2)
+      await waitUntil(
+        async () =>
+          (await readJournal(workspace)).filter(
+            (record) => record.kind === 'agent/turn-close-timeout',
+          ).length === 2,
+        'two timeout journal records',
+      )
+
+      const nextStop = new AbortController()
+      await emitPreStep(host, 2, 1, [userMessage('next turn')], nextStop.signal)
+      await host.emit('agent/turn-stopping', {
+        agent: host.agent,
+        turn: 2,
+        signal: nextStop.signal,
+      })
+      await vi.advanceTimersByTimeAsync(30_500)
+      await new Promise((resolve) => realSetTimeout(resolve, 100))
+      const warnings = warningsOf(steerTexts(host.steers))
+      expect(warnings).toHaveLength(2)
+      expect(warnings[1]).toContain('turn 2')
+      expect(observer.count('session-1', 2, 'failed')).toBe(1)
+    } finally {
+      if (release !== undefined) await release().catch(() => undefined)
+      vi.useRealTimers()
+      host.dispose()
+    }
+  }, 30_000)
+
+  it('records automatic close admission spans without waiting for another pre-step', async () => {
+    const workspace = await tempWorkspace()
+    await seedInvolvedChange(workspace)
+    const host = fakeHost(workspace)
+    apply(host.ctx as never, { reviewAutostart: false })
+    const stop = new AbortController()
+    let release: (() => Promise<void>) | undefined
+    try {
+      await emitPreStep(host, 1, 1, [userMessage('work')], stop.signal)
+      release = await acquireFileLock(workspace, 'admission', { timeoutMs: 5_000, pollMs: 5 })
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1, signal: stop.signal })
+      await new Promise((resolve) => realSetTimeout(resolve, 500))
+      await release()
+      release = undefined
+      let spans: Array<{ phase?: string; start?: number; end?: number }> = []
+      await waitUntil(async () => {
+        const records = (await readJournal(workspace)).filter(
+          (entry) => entry.kind === 'agent/turn-close-phases',
+        )
+        spans = records.flatMap(
+          (record) =>
+            (record.phases as Array<{ phase?: string; start?: number; end?: number }>) ?? [],
+        )
+        return (
+          spans.some((span) => span.phase === 'shared-wait') &&
+          spans.some((span) => span.phase === 'shared-hold')
+        )
+      }, 'close admission phase record')
+      for (const span of spans) {
+        expect(typeof span.start).toBe('number')
+        expect(typeof span.end).toBe('number')
+        expect(span.end).toBeGreaterThanOrEqual(span.start ?? 0)
+      }
+      const waits = spans.filter((span) => span.phase === 'shared-wait')
+      expect(waits.length).toBeGreaterThanOrEqual(1)
+      expect(spans.filter((span) => span.phase === 'shared-hold').length).toBeGreaterThanOrEqual(1)
+    } finally {
+      if (release !== undefined) await release().catch(() => undefined)
+      host.dispose()
+    }
+  }, 20_000)
 
   it('preserves synthetic continuation identity across a read-only step', async () => {
     const workspace = await tempWorkspace()
@@ -628,8 +855,9 @@ describe('turn-close preparation repairs', () => {
     }
   }, 20_000)
 
-  it('does not attribute a late pre-step ticket outside record-wait', async () => {
+  it('reports no blocking ticket after record-wait when a late pre-step arrives', async () => {
     const workspace = await tempWorkspace()
+    await seedInvolvedChange(workspace)
     const host = fakeHost(workspace)
     apply(host.ctx as never, { reviewAutostart: false })
     const stop = new AbortController()
@@ -640,8 +868,11 @@ describe('turn-close preparation repairs', () => {
       vi.useFakeTimers({
         toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
       })
-      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1, signal: stop.signal })
+      const turnStopping = host.listeners.get('agent/turn-stopping')?.at(-1)
+      expect(turnStopping).toBeDefined()
+      turnStopping?.({ agent: host.agent, turn: 1, signal: stop.signal })
       expect(pendingSteers(steerTexts(host.steers))).toHaveLength(1)
+      await new Promise((resolve) => realSetTimeout(resolve, 150))
       await vi.advanceTimersByTimeAsync(29_900)
       await emitPreStep(host, 1, 2, [], stop.signal)
       await vi.advanceTimersByTimeAsync(200)
@@ -654,18 +885,14 @@ describe('turn-close preparation repairs', () => {
         closeWarning?: {
           phase?: string
           blockingTicket?: { ticket?: number; kind?: string } | null
-          reason?: string
         }
       }
-      if (health.closeWarning?.phase === 'record-wait') {
-        expect(health.closeWarning?.blockingTicket?.kind).toBe('agent/turn-stopping')
-        expect(health.closeWarning?.blockingTicket?.kind).not.toBe('agent/pre-step')
-      } else {
-        expect(health.closeWarning?.blockingTicket).toBeNull()
-        expect(health.closeWarning?.reason).toContain(
-          'no incomplete significant record ticket is attributable',
-        )
-      }
+      expect(health.closeWarning?.phase).not.toBe('record-wait')
+      expect(['preparation', 'dispatch-preparation', 'dispatch']).toContain(
+        health.closeWarning?.phase,
+      )
+      expect(health.closeWarning?.blockingTicket).toBeNull()
+      expect(warning).toContain('no incomplete significant record ticket is attributable')
       expect(warning).toContain('after 30s')
     } finally {
       if (release !== undefined) await release().catch(() => undefined)
@@ -694,6 +921,14 @@ describe('turn-close preparation repairs', () => {
         '{"outcome":"continue","bottleneck":{"id":"q","action":"user_decision"}}',
         'utf8',
       )
+      await emitToolResult(host, 'write', 'seed-write', {
+        file_path: 'src/app.ts',
+        content: 'export const app = 1\n',
+      })
+      for (let index = 0; index < 3; index += 1) {
+        await emitToolResult(host, 'read', `seed-read-${String(index)}`, { file_path: 'notes.md' })
+      }
+      await emitToolResult(host, 'work_checkpoint', 'checkpoint-call', {})
       release = await acquireFileLock(workspace, 'admission', { timeoutMs: 5_000, pollMs: 5 })
       let syncReads = 0
       fsReadHook.onSyncRead = () => {

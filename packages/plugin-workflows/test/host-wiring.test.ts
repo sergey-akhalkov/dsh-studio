@@ -1501,6 +1501,7 @@ function fakeHost(
     readonly arguments: Record<string, unknown>
   }>
   readonly signals: SettlementSignals
+  closeStates(session: string, turn: number): readonly string[]
   emit(name: string, ...args: unknown[]): Promise<unknown>
   emitAgent(name: string, ...args: unknown[]): void
   addChild(id: string, cwd: string): void
@@ -1956,6 +1957,9 @@ function fakeHost(
     removed,
     toolExecutions,
     signals,
+    closeStates(session: string, turn: number): readonly string[] {
+      return [...(closeHistory.get(closeKey(session, turn)) ?? [])]
+    },
     fireFs(error?: Error) {
       for (const changed of fsWatchers) changed(error)
       notifySettlement()
@@ -21286,10 +21290,7 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     releases.shift()?.()
   })
 
-  it('allows a waiting close with eight live reviews and submits no steer', {
-    retry: 3,
-    timeout: 300_000,
-  }, async () => {
+  it('allows a waiting close with eight live reviews and submits no steer', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const dir = await tempWorkspace()
     const change = join(dir, 'openspec', 'changes', 'auth')
@@ -21351,7 +21352,7 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     await waitFor(() => stub.releases.length >= 8, 10_000)
     // The waiting close is silent: eight live reviews, no steer, no step.
     expect(host.steers.length).toBe(before)
-  })
+  }, 120_000)
 
   /**
    * A checked-section workspace with a settled non-PASS record whose digest
@@ -23497,6 +23498,7 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
       let warnings: string[] = []
       let pendingCount = 0
       let afterExpiryPending = 0
+      let closeStatesStart = 0
       const batchTexts: string[] = []
       try {
         release = await acquireFileLock(dir, 'admission', { timeoutMs: 5_000, pollMs: 5 })
@@ -23560,6 +23562,7 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
             )
             await preStep([])
           }
+          closeStatesStart = host.closeStates('session-1', 1).length
           await host.emit(
             'agent/pre-step',
             {
@@ -23653,6 +23656,10 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
       expect(afterReviews.map((entry) => entry.id).sort()).toEqual(beforeIds)
       expect(reviewState(after)).toBe(beforeReviewState)
       expect(activations).toHaveLength(activationsBefore)
+      const closeStates = host.closeStates('session-1', 1).slice(closeStatesStart)
+      expect(closeStates.filter((state) => state === 'started')).toHaveLength(1)
+      expect(closeStates).not.toContain('superseded')
+      expect(closeStates.filter((state) => state === 'failed')).toHaveLength(1)
     } finally {
       host.dispose()
       delete process.env.DSH_WORKFLOWS_HOST_KEY

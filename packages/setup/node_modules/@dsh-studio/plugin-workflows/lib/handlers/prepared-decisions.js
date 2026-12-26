@@ -48,6 +48,14 @@ export class PreparedDecisionCache {
         this.preparing.set(key, { ...revision, token });
         return token;
     }
+    /** Rebind one live attempt to a freshly rechecked revision without changing ownership. */
+    rebase(key, token, revision) {
+        const pending = this.preparing.get(key);
+        if (pending === undefined || pending.token !== token)
+            return false;
+        this.preparing.set(key, { ...revision, token });
+        return true;
+    }
     owns(key, token) {
         return this.preparing.get(key)?.token === token;
     }

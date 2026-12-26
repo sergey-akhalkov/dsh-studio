@@ -28,6 +28,8 @@ export declare class PreparedDecisionCache<V> {
     claim(key: string, revision: DecisionRevision): number | undefined;
     /** Replace any in-flight preparation for a genuinely invalidated revision. */
     supersede(key: string, revision: DecisionRevision): number;
+    /** Rebind one live attempt to a freshly rechecked revision without changing ownership. */
+    rebase(key: string, token: number, revision: DecisionRevision): boolean;
     owns(key: string, token: number): boolean;
     /** Publish only if the evaluation is for the current lifecycle of this key. */
     publish(key: string, revision: DecisionRevision, value: V, token?: number): boolean;
