@@ -51,6 +51,9 @@ export const RETIRED_OWNER_ROWS: ReadonlySet<string> = new Set([
   // The setup settings page plugin was removed; overrides for its row are inert.
   'dsh-setup-settings',
   'dsh-studio-settings',
+  // The in-repo notifications plugin was replaced by dsh-notify-me; overrides for its row are inert.
+  'dsh-setup-notifications',
+  'dsh-studio-notifications',
 ])
 
 /** The pre-rebrand goal-continuity row id, accepted as retired without config migration. */

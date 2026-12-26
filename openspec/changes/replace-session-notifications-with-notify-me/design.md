@@ -32,7 +32,8 @@ A profile that previously selected the standalone `@dsh-studio/plugin-notificati
 remove that selection and dependency itself; the setup installer never edits another bundle's
 selection. A profile patch entry targeting `dsh-studio-notifications` or its legacy
 `dsh-setup-notifications` spelling becomes inert, so the migration table no longer retargets the
-legacy id.
+legacy id. Dogfood accepts both retired row ids so an owner copy carrying such an override still
+verifies the rest of the installation.
 
 ## Runtime and privacy notes
 
