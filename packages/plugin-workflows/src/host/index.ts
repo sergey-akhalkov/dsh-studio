@@ -25671,10 +25671,12 @@ export function apply(
                   fallback: readonly { readonly id: string }[],
                 ): Promise<readonly { readonly id: string }[]> => {
                   if (sectionKey === undefined) return fallback
+                  await releaseForPreparation()
                   const refreshed =
                     settledUnitOf === undefined
                       ? undefined
                       : await reviewUnits(workspace, change, settledUnitOf, factSignal)
+                  if (!(await reacquireForCommit())) return []
                   return (
                     refreshed?.find((entry) => entry.section?.key === sectionKey)?.missing ??
                     fallback

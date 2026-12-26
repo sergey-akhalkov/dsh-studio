@@ -21042,9 +21042,12 @@ export function apply(ctx, config = {}, observers) {
                                 const refreshedMissingOf = async (sectionKey, fallback) => {
                                     if (sectionKey === undefined)
                                         return fallback;
+                                    await releaseForPreparation();
                                     const refreshed = settledUnitOf === undefined
                                         ? undefined
                                         : await reviewUnits(workspace, change, settledUnitOf, factSignal);
+                                    if (!(await reacquireForCommit()))
+                                        return [];
                                     return (refreshed?.find((entry) => entry.section?.key === sectionKey)?.missing ??
                                         fallback);
                                 };
