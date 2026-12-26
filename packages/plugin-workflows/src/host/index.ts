@@ -5568,6 +5568,7 @@ export function apply(
         cancelled === undefined ? {} : { cancelled },
       )
       _lifecycleEpoch += 1
+      if (!fenced) bumpReviewState(workspace)
       void refreshPromptRuns(workspace)
       return { ok: true, runId: run.id }
     } catch (error) {
@@ -12741,6 +12742,10 @@ export function apply(
       try {
         // A new agent generation makes the session live again.
         endedSessionIds.delete(String(agent.session.id))
+        for (const keys of [stoppedTurnKeys, endedTurnKeys]) {
+          const prefix = `${String(agent.session.id)}\u0000`
+          for (const key of [...keys]) if (key.startsWith(prefix)) keys.delete(key)
+        }
         agentCloseGenerations.set(agent, sessionGeneration(String(agent.session.id)))
         // A recreated agent may resume the session's interrupted runs: drop the
         // disposal's run-level fences with the session fence.
