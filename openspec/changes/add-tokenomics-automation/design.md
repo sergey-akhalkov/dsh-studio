@@ -169,9 +169,14 @@ The evidence tool accepts `window`, `root`, and optional `exclude` session ident
 supplied root against the bound main project and reject an unrelated or unresolved root. Never broaden
 a failed project selection to every workspace.
 
-Require the calling session's opening prompt to carry the private backlog task marker for the
-`tokenomics` job, bound registry, and automation checkout. Refuse an ordinary session in the same
-checkout, a disabled job, or a marker belonging to another job before reading any project evidence.
+Require the calling session's opening non-context user message to be a Host-produced DSH schedule
+delivery for the `tokenomics` job: its producer source kind is `schedule`, the one-shot reminder
+carries the schedule task ID and reminder prompt, and that task ID matches the active managed
+tokenomics task recorded in the checkout task binding with the same prompt, registry marker, job,
+and automation checkout. Refuse an ordinary user session even when it copies the textual marker, a
+delivery for another task or job, a disabled job, or a missing or mismatched bound task before
+reading any project evidence or tariff configuration. A prompt marker alone is not proof that the
+scheduler launched the session.
 
 Additional exclusions may only narrow the authorized population. Exclude the current investigation,
 its descendants, and identifiable research sessions from normal workload evidence. Keep retrospective
@@ -860,6 +865,12 @@ A supported improvement stops routine recurrence comments. A remaining verified 
 regression may enter the normal ranking and publication process. An inactive window keeps verification
 pending.
 
+Missed-target and regressed follow-ups obey the same one-public-finding-per-window allowance as
+other publications. When two or more regressions are eligible in one window, ordinary deterministic
+ranking and reconciliation select at most the highest-ranked eligible action; the remaining
+regressions stay privately recorded and eligible for later windows without rewriting their stored
+verdicts or completed decisions.
+
 Persist the verdict in the private window record and pass stored verdicts into existing-work
 reconciliation. Reconcile with the latest confirmed follow-up verdict for the finding identity before
 any merged, archived, or implemented flag: an improved finding reconciles to no public action (no
@@ -1052,8 +1063,9 @@ equivalence of arbitrary tasks, or complete attribution of every engineering act
 The design provides no guaranteed daily finding, guaranteed monetary saving, universal measurement
 coverage, or guaranteed causal conclusion from historical associations.
 
-This is a planning change. It makes no claim that the tokenomics job, shared collector, tariff reader,
-window-decision integration, or proposed acceptance scenario has already been implemented or verified.
+This design defines the tokenomics contract implemented by this change. Its implementation and
+evidence are recorded in the tree and `conformance.md`; the change remains unarchived and unreleased
+until its whole-spec, task, and integration review gates pass and the final repository gate is run.
 The performance investigation is also awaiting implementation.
 
 ### Data integrity and disclosure
@@ -1113,6 +1125,10 @@ The intake interface draft at `.dsh/workflows/drafts/add-tokenomics-automation/i
 Strict validation covers the completed change artifacts and delta scenarios. Synchronization and
 archive remain dependent on the parent `backlog-automation` capability reaching the main specs and
 the existing workflow-owned review gates being satisfied.
+
+Task 5.14 reconciles the delivered tree against the proposal, every design decision, and both delta
+specs, recording concrete evidence in `conformance.md`. Fresh verification evidence replaces the
+earlier gate note after the final build/gen and changed-module gate.
 
 ## Migration / Rollback
 

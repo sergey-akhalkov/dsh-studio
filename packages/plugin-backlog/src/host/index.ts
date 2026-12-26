@@ -55,8 +55,15 @@ import { buildProposalTool } from './proposal.js'
 import { buildPublishTool } from './publisher.js'
 import type { ReleaseReviewService } from './release-gate.js'
 import { buildReleaseTool } from './release-tool.js'
-import type { ScheduleApi } from './schedule.js'
-import { taskBindingFile } from './state.js'
+import {
+  listAllTasks,
+  type ScheduleApi,
+  type ScheduledReminder,
+  type ScheduleTask,
+  scheduledReminderFromEvents,
+  scheduledReminderMatches,
+} from './schedule.js'
+import { readTaskBinding, type TaskBinding, taskBindingFile } from './state.js'
 import { TOKENOMICS_JOB } from './tokenomics-contract.js'
 import {
   buildTokenomicsEvidenceTool,
@@ -387,6 +394,62 @@ function callerPromptOf(exec: ToolRunContext): string {
   } catch {
     return ''
   }
+}
+
+/** The fresh Session's schedule-produced reminder, when its opening message has one. */
+function scheduledReminderOf(exec: ToolRunContext): ScheduledReminder | undefined {
+  const agent = exec.agent as unknown as
+    | { session?: { snapshotEvents?: () => readonly unknown[] } }
+    | undefined
+  try {
+    return scheduledReminderFromEvents(agent?.session?.snapshotEvents?.() ?? [])
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * A tokenomics/performance-style scheduled job tool accepts only the prompt
+ * delivered by the active schedule task bound to that job in this checkout.
+ */
+async function scheduledJobPrompt(
+  exec: ToolRunContext,
+  jobId: string,
+): Promise<string | undefined> {
+  const delivery = scheduledReminderOf(exec)
+  if (delivery === undefined) return undefined
+  const checkoutPath = workspaceOf(exec)
+  let binding: TaskBinding | undefined
+  try {
+    binding = await readTaskBinding(checkoutPath)
+  } catch {
+    return undefined
+  }
+  if (binding === undefined) return undefined
+  let schedule: ScheduleApi | undefined
+  try {
+    schedule = ctx.get('schedule') as ScheduleApi | undefined
+  } catch {
+    schedule = undefined
+  }
+  if (schedule === undefined) return undefined
+  let tasks: readonly ScheduleTask[]
+  try {
+    tasks = await listAllTasks(schedule)
+  } catch {
+    return undefined
+  }
+  const mainRoot = binding.mainRoot ?? checkoutPath
+  return scheduledReminderMatches({
+    delivery,
+    jobId,
+    checkoutPath,
+    mainRoot,
+    binding,
+    tasks,
+  })
+    ? delivery.prompt
+    : undefined
 }
 
 const BACKLOG_TASK_MARKER =
@@ -725,7 +788,7 @@ export function apply(ctx: Context): void {
       resolveRoot: workspaceOf,
       readConfig,
       mainRoot: boundMainRoot,
-      callerPrompt: callerPromptOf,
+      callerPrompt: (exec) => scheduledJobPrompt(exec, TOKENOMICS_JOB),
       callerSessionId: callerSessionIdOf,
       readWindows: (checkoutPath) => readTokenomicsWindowRecords(checkoutPath),
       evidenceService: tokenomicsEvidenceSource,
@@ -736,7 +799,7 @@ export function apply(ctx: Context): void {
       resolveRoot: workspaceOf,
       readConfig,
       mainRoot: boundMainRoot,
-      callerPrompt: callerPromptOf,
+      callerPrompt: (exec) => scheduledJobPrompt(exec, TOKENOMICS_JOB),
       now: () => Date.now(),
       runStart: sessionStartOf,
       callerSessionId: callerSessionIdOf,

@@ -17,9 +17,12 @@ import {
   backlogTaskMarker,
   backlogTaskTitle,
   jobPrompt,
+  parseScheduledReminderText,
   registryIdOf,
   type ScheduleApi,
   type ScheduleTask,
+  scheduledReminderFromEvents,
+  scheduledReminderMatches,
 } from '../src/host/schedule.ts'
 import {
   completeIssueBinding,
@@ -877,6 +880,89 @@ describe('bootstrap and sync', () => {
       schedule.tasks.some((task) => task.title === backlogTaskTitle('dependency-update')),
     ).toBe(false)
     expect((await readTaskBinding(checkout))?.jobs['dependency-update']).toBeUndefined()
+  })
+})
+
+describe('scheduled delivery proof', () => {
+  const mainRoot = '/bound-main'
+  const checkout = '/automation'
+  const jobId = 'tokenomics'
+  const prompt = `Run the tokenomics job. Task marker: ${backlogTaskMarker(jobId, checkout, registryIdOf(mainRoot))}.`
+
+  const reminderText = (taskId: string, text: string): string =>
+    [
+      '[SCHEDULE REMINDER]',
+      'This is a scheduled message from the user',
+      `schedule_id_json: ${JSON.stringify(taskId)}`,
+      'occurrence_at: 2027-01-01T04:00:00Z',
+      `reminder_prompt_json: ${JSON.stringify(text)}`,
+    ].join('\n')
+
+  const message = (text: string, kind = 'schedule'): Record<string, unknown> => ({
+    type: 'user/message',
+    data: { source: { kind }, content: [{ type: 'text', text }] },
+  })
+
+  it('parses only a schedule-produced one-shot reminder and ignores runtime context before it', () => {
+    const events = [
+      message('runtime context', 'runtime-context'),
+      message(reminderText('task-1', prompt)),
+    ]
+    expect(scheduledReminderFromEvents(events)).toEqual({ taskId: 'task-1', prompt })
+    expect(
+      scheduledReminderFromEvents([message(reminderText('task-1', prompt), 'user')]),
+    ).toBeUndefined()
+    expect(
+      scheduledReminderFromEvents([
+        message(`[SCHEDULE REMINDER BATCH]\n${reminderText('task-1', prompt)}`),
+      ]),
+    ).toBeUndefined()
+    expect(scheduledReminderFromEvents([message(`Copied marker: ${prompt}`)])).toBeUndefined()
+    expect(parseScheduledReminderText(reminderText('task-1', prompt))).toEqual({
+      taskId: 'task-1',
+      prompt,
+    })
+  })
+
+  it('requires the active bound managed task whose stored prompt equals the delivered reminder', () => {
+    const delivery = { taskId: 'task-1', prompt }
+    const binding = { checkout, jobs: { [jobId]: 'task-1' } }
+    const task = { id: 'task-1', title: 'Backlog: tokenomics', prompt, status: 'active' }
+    const base = { delivery, jobId, checkoutPath: checkout, mainRoot, binding, tasks: [task] }
+    expect(scheduledReminderMatches(base)).toBe(true)
+    expect(
+      scheduledReminderMatches({ ...base, delivery: { ...delivery, taskId: 'task-other' } }),
+    ).toBe(false)
+    expect(
+      scheduledReminderMatches({
+        ...base,
+        binding: { checkout, jobs: { [jobId]: 'task-other' } },
+      }),
+    ).toBe(false)
+    expect(scheduledReminderMatches({ ...base, tasks: [{ ...task, status: 'paused' }] })).toBe(
+      false,
+    )
+    expect(
+      scheduledReminderMatches({
+        ...base,
+        delivery: { ...delivery, prompt: 'ordinary session with copied marker' },
+      }),
+    ).toBe(false)
+    expect(
+      scheduledReminderMatches({
+        ...base,
+        tasks: [
+          {
+            ...task,
+            prompt: `Run another job. Task marker: ${backlogTaskMarker('performance-tuning', checkout, registryIdOf(mainRoot))}.`,
+          },
+        ],
+        delivery: {
+          taskId: 'task-1',
+          prompt: `Run another job. Task marker: ${backlogTaskMarker('performance-tuning', checkout, registryIdOf(mainRoot))}.`,
+        },
+      }),
+    ).toBe(false)
   })
 })
 

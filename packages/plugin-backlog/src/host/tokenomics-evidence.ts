@@ -1716,7 +1716,7 @@ export interface TokenomicsEvidenceSeams {
   readonly resolveRoot: (exec: ToolRunContext) => string
   readonly readConfig: (root: string) => BacklogConfig
   readonly mainRoot: (exec: ToolRunContext) => string | undefined
-  readonly callerPrompt: (exec: ToolRunContext) => string | undefined
+  readonly callerPrompt: (exec: ToolRunContext) => string | undefined | Promise<string | undefined>
   readonly callerSessionId?: (exec: ToolRunContext) => string | undefined
   readonly now: () => number
   readonly runStart?: (exec: ToolRunContext) => number
@@ -1779,7 +1779,7 @@ export function buildTokenomicsEvidenceTool(seams: TokenomicsEvidenceSeams): Too
             boundRoot,
             automationCheckout: callerRoot,
             config,
-            callerPrompt: seams.callerPrompt(exec) ?? '',
+            callerPrompt: (await seams.callerPrompt(exec)) ?? '',
             ...(callerSessionId === undefined ? {} : { callerSessionId }),
             now: seams.now(),
             ...(seams.runStart === undefined ? {} : { runStart: seams.runStart(exec) }),
