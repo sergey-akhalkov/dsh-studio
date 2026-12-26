@@ -13849,6 +13849,7 @@ export function apply(ctx, config = {}, observers) {
                         now: journal.time(),
                         ...(stop === undefined ? {} : { signal: stop }),
                         cancelled: lifecycleStopped,
+                        attemptCancelled: aborted,
                     };
                     if (!reviewQueue.enabled) {
                         // Release A runs native reviews only through the engine queue; a

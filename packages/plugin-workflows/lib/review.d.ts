@@ -502,6 +502,8 @@ export interface ReviewRunInput {
     readonly baseline?: ReviewRecordBaseline;
     /** True once the run settled completed-soft; a late verdict is discarded. */
     readonly cancelled?: () => boolean;
+    /** True when the originating preparation expired before provider activation. */
+    readonly attemptCancelled?: () => boolean;
     /** Test seams; production writes the real stores. */
     readonly writePortable?: typeof writePortableApproval;
     readonly writeLocal?: typeof writeLocalReviewRecord;

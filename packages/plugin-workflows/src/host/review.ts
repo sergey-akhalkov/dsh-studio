@@ -1813,6 +1813,8 @@ export interface ReviewRunInput {
   readonly baseline?: ReviewRecordBaseline
   /** True once the run settled completed-soft; a late verdict is discarded. */
   readonly cancelled?: () => boolean
+  /** True when the originating preparation expired before provider activation. */
+  readonly attemptCancelled?: () => boolean
   /** Test seams; production writes the real stores. */
   readonly writePortable?: typeof writePortableApproval
   readonly writeLocal?: typeof writeLocalReviewRecord
@@ -4228,7 +4230,11 @@ export async function beginReviewAttempt(input: ReviewRunInput): Promise<ReviewA
   // The asynchronous preparation (prior record, focused diff) can outlive the
   // scheduler's disposal or a fence: a disposed run must not start a reviewer on
   // a checkout that was already released.
-  if (input.cancelled?.() === true || input.signal?.aborted === true) {
+  if (
+    input.attemptCancelled?.() === true ||
+    input.cancelled?.() === true ||
+    input.signal?.aborted === true
+  ) {
     return {
       started: Promise.resolve(undefined),
       result: Promise.resolve(

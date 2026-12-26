@@ -3193,7 +3193,9 @@ export async function beginReviewAttempt(input) {
     // The asynchronous preparation (prior record, focused diff) can outlive the
     // scheduler's disposal or a fence: a disposed run must not start a reviewer on
     // a checkout that was already released.
-    if (input.cancelled?.() === true || input.signal?.aborted === true) {
+    if (input.attemptCancelled?.() === true ||
+        input.cancelled?.() === true ||
+        input.signal?.aborted === true) {
         return {
             started: Promise.resolve(undefined),
             result: Promise.resolve(failureOutcome(prepared.record, 'the run was fenced or the review scheduler disposed while the review prepared; no reviewer started', 'config', false)),
