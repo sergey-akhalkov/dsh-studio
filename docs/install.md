@@ -169,7 +169,10 @@ installer selects them; the setup bundle does not duplicate their rows or add th
 Codex subagents come from the setup bundle's `@dsh-studio/plugin-codex-subagent`: the visible
 `codex_subagent` tool and the shipped `codex` workflow reviewer both start a native local child on the
 package's internal `codex-cli` route, and the package registers no external subagent provider. The
-stock `@deepseek-ai/dsh-subagent-codex` bundle is not selected by the installer.
+stock `@deepseek-ai/dsh-subagent-codex` bundle is not selected by the installer. If you install and
+enable that stock bundle separately from the Plugins page, its opt-in full-access profile fragment is
+kept outside the setup baseline in
+[native-codex-full-access.md](native-codex-full-access.md); the setup never applies it.
 
 The list is the single source in [`dsh.json`](../dsh.json) (`installBundles`); the standalone installer
 contains its own copy, and repository validation fails if the two disagree.
