@@ -6,7 +6,6 @@
     "@deepseek-ai/dsh-web-app",
     "@deepseek-ai/dsh-desktop-host",
     "@deepseek-ai/dsh-experimental-tool-worktree",
-    "@deepseek-ai/dsh-experimental-ralph-bundle",
     "@deepseek-ai/dsh-experimental-plugin-market-bundle",
     "@deepseek-ai/dsh-experimental-session-search",
     "@deepseek-ai/dsh-experimental-terminal-bundle",
