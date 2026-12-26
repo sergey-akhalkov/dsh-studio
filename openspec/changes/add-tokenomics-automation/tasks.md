@@ -62,9 +62,10 @@ owns shared Host registration, package delivery, and generated output.
 
 - [x] 2.1 Implement the bounded `tokenomics_evidence` contract in `tokenomics-evidence.ts` using the
       committed source and window interfaces. Add tests in `tokenomics-evidence.test.ts` for the
-      scheduled-job marker, registry and checkout binding, disabled job, ordinary caller, another job's
-      marker, unrelated root, unavailable required source, unsupported window, and optional exclusions.
-      Assert refusal precedes project and tariff reads.
+      scheduler-origin reminder and bound task proof, registry and checkout binding, disabled job,
+      ordinary caller, a copied marker, another job's marker or task, unrelated root, unavailable
+      required source, unsupported window, and optional exclusions. Assert refusal precedes project
+      and tariff reads.
 - [x] 2.2 Implement the optional `.dsh/tokenomics.json` reader in `tokenomics-tariffs.ts` against the
       bound main checkout. Validate the `tariffs` array, route identifiers, supported billing modes,
       ISO timestamps, currency applicability, finite non-negative rates, subscription amounts, and
@@ -282,9 +283,10 @@ owns shared Host registration, package delivery, and generated output.
       no label is created automatically, and unrelated disabled jobs impose no prerequisites.
 - [x] 5.4 Connect the scheduled prompt and bound main-project context in
       `packages/plugin-backlog/src/host/schedule.ts`. Extend `schedule.test.ts` and `discovery.test.ts`
-      to verify the private marker, fresh-session target, automation checkout, exact recurrence,
-      trusted occurrence derivation, disabled installation, idempotent bootstrap, cadence updates,
-      and removal of only the owned schedule.
+      to verify the private marker, schedule producer source, bound task identity and prompt,
+      fresh-session target, automation checkout, exact recurrence, trusted occurrence derivation,
+      disabled installation, idempotent bootstrap, cadence updates, and removal of only the owned
+      schedule.
 - [x] 5.5 Connect the tokenomics window decision to the registered `backlog_publish` path through
       `packages/plugin-backlog/src/host/tools.ts` and the existing Host registration. Exercise direct
       registered-tool calls in `tools.test.ts` to verify an unsolicited second finding, wrong
@@ -342,6 +344,11 @@ owns shared Host registration, package delivery, and generated output.
       dependency automation, and other overlapping changes without losing existing scenarios. Verify
       that synchronization remains ordered after the parent capability and that no release request,
       version bump, or closure of issue #55 is included.
+- [x] 5.14 Compare the delivered tree with every goal in `proposal.md`, every decision in `design.md`,
+      and every requirement and scenario in both delta specs (`backlog-automation` and `tokenomics`);
+      record concrete code and test/check evidence for each item in
+      `openspec/changes/add-tokenomics-automation/conformance.md` and fix every discrepancy before
+      closing. Refresh the verification evidence after the final gate.
 
 ## Whole-spec review repair notes
 

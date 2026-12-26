@@ -2257,4 +2257,92 @@ describe('follow-up verdict reconciliation and guarded recurrence publication', 
       }),
     ).toMatchObject({ status: 'eligible', action: 'create' })
   })
+
+  it('selects at most one of two regressed follow-ups eligible in the same window', () => {
+    const leader = tokenomicsCandidate({
+      id: 'leader',
+      component: 'Workflows',
+      mechanism: 'avoid repeated context transmission',
+      supportedRange: { lower: 450, upper: 500 },
+    })
+    const next = tokenomicsCandidate({
+      id: 'next',
+      component: 'Observability',
+      mechanism: 'avoid repeated child recomputation',
+      supportedRange: { lower: 300, upper: 400 },
+    })
+    const target = {
+      baselineCost: 100,
+      targetCost: 80,
+      unit: 'tokens',
+      mode: 'resource' as const,
+      guardrails: preservedGuardrails(),
+    }
+    const regressed = verifyTokenomicsFollowUp(
+      { ...target, candidateId: leader.id },
+      {
+        comparable: true,
+        observedCost: 120,
+        samples: 3,
+        unit: 'tokens',
+        mode: 'resource',
+        guardrails: preservedGuardrails(),
+      },
+    )
+    expect(regressed).toMatchObject({ status: 'regressed', stopRecurrence: false })
+    const issueOf = (candidate: typeof leader, number: number) => {
+      const title = canonicalTitleFor({
+        type: 'optimization',
+        component: candidate.component,
+        mechanism: candidate.mechanism,
+      })
+      return {
+        number,
+        title,
+        body: `Canonical recurrence body.\n\n<!-- dsh-studio:backlog job=tokenomics fingerprint=${tokenomicsFingerprint(title)} -->`,
+        appAuthor: true,
+        author: 'synthetic-app[bot]',
+        state: 'OPEN' as const,
+        labels: ['tokenomics'],
+      }
+    }
+    const reconcile = (
+      candidate: typeof leader,
+      number: number,
+      issue: ReturnType<typeof issueOf>,
+    ) =>
+      reconcileExistingWork(candidate, {
+        issues: [issue],
+        followUps: [
+          {
+            candidateId: candidate.id,
+            type: 'optimization',
+            component: candidate.component,
+            mechanism: candidate.mechanism,
+            issue: number,
+            followUp: regressed,
+          },
+        ],
+      })
+    const leaderIssue = issueOf(leader, 100)
+    const nextIssue = issueOf(next, 101)
+    const leaderReconciled = reconcile(leader, 100, leaderIssue)
+    const nextReconciled = reconcile(next, 101, nextIssue)
+    expect(leaderReconciled).toMatchObject({
+      status: 'full',
+      action: 'comment',
+      canonicalIssue: 100,
+    })
+    expect(nextReconciled).toMatchObject({
+      status: 'full',
+      action: 'comment',
+      canonicalIssue: 101,
+    })
+    const ranking = rankCandidates([leader, next])
+    expect(
+      selectNextEligible(ranking, [leader, next], [leaderReconciled, nextReconciled]),
+    ).toMatchObject({ candidate: { id: leader.id }, rank: 1 })
+    // The losing regression remains recorded and eligible for a later window.
+    expect(nextReconciled).toMatchObject({ action: 'comment', canonicalIssue: 101 })
+  })
 })

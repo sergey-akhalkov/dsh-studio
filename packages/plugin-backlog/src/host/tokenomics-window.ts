@@ -990,7 +990,7 @@ export interface TokenomicsWindowSeams {
   readonly resolveRoot: (exec: ToolRunContext) => string
   readonly readConfig: (root: string) => BacklogConfig
   readonly mainRoot: (exec: ToolRunContext) => string | undefined
-  readonly callerPrompt: (exec: ToolRunContext) => string | undefined
+  readonly callerPrompt: (exec: ToolRunContext) => string | undefined | Promise<string | undefined>
   readonly now: () => number
   readonly runStart?: (exec: ToolRunContext) => number
   readonly callerSessionId?: (exec: ToolRunContext) => string | undefined
@@ -1107,7 +1107,7 @@ export function buildTokenomicsWindowTool(seams: TokenomicsWindowSeams): ToolDef
         const context: TokenomicsWindowContext = {
           checkoutPath: callerRoot,
           config,
-          callerPrompt: seams.callerPrompt(exec) ?? '',
+          callerPrompt: (await seams.callerPrompt(exec)) ?? '',
           boundRoot,
           now: seams.now(),
           ...(seams.runStart === undefined ? {} : { runStart: seams.runStart(exec) }),

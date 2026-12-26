@@ -38,6 +38,12 @@ identifiers. It SHALL require a caller bound to the enabled tokenomics job, its 
 automation checkout. It SHALL measure only the bound main project using the shared observability
 collection semantics. Additional exclusions MUST NOT broaden the population.
 
+The binding SHALL be proved by the Host schedule delivery: the calling session's opening non-context
+user message SHALL carry producer source `schedule`, a one-shot reminder with `schedule_id_json` and
+`reminder_prompt_json`, and that schedule id SHALL match the active managed tokenomics task in the
+checkout task binding whose stored prompt carries the matching registry, job, and automation checkout
+marker. A textual prompt marker alone MUST NOT authorize collection.
+
 #### Scenario: Scheduled collection uses the main project
 
 - **WHEN** the authorized job requests evidence from its bound main project while running in the
@@ -47,6 +53,18 @@ collection semantics. Additional exclusions MUST NOT broaden the population.
 #### Scenario: An ordinary session supplies the correct root
 
 - **WHEN** a caller supplies the correct root without the scheduled tokenomics task binding
+- **THEN** collection refuses the call before reading project evidence or tariff configuration
+
+#### Scenario: A textual marker is copied into an ordinary session
+
+- **WHEN** an ordinary user session supplies the bound root and an opening prompt containing the
+  tokenomics task marker text
+- **THEN** collection refuses the call before reading project evidence or tariff configuration
+
+#### Scenario: A scheduled delivery belongs to another task or job
+
+- **WHEN** the opening message is schedule-produced but its schedule id or reminder prompt does not
+  match the active managed tokenomics task bound to this checkout
 - **THEN** collection refuses the call before reading project evidence or tariff configuration
 
 #### Scenario: Another discovery job requests access
@@ -938,6 +956,8 @@ the first public write under `.dsh/backlog/tokenomics/` in the automation checko
 holder SHALL freeze or complete the decision. `quiet`, `published`, and `withheld` SHALL be terminal.
 Only a definitive pre-send sanitizer or commercial disclosure rejection SHALL yield `withheld`.
 An uncertain external write SHALL remain `pending` with the same intent until reconciliation.
+The tokenomics window tools SHALL require the same Host-verified scheduled delivery binding as
+evidence collection; a copied prompt marker alone MUST NOT claim or modify a window.
 
 #### Scenario: Two deliveries compete
 
@@ -1073,6 +1093,12 @@ measurement basis, acceptance criteria, and guardrails. It SHALL distinguish imp
 target, regression, and insufficient follow-up evidence. It MUST NOT infer success from a merge,
 archive, lower token volume, or missing observations, and MUST NOT close issues or grant approval.
 
+Follow-up missed-target and regressed findings SHALL share the one-public-finding-per-window
+allowance with all other tokenomics publications. When two or more follow-up regressions are eligible
+in the same window, only the highest-ranked eligible public action SHALL be taken; the others SHALL
+remain privately recorded and eligible again in a later window without rewriting stored verdicts or
+completed decisions.
+
 #### Scenario: The expected improvement is verified
 
 - **WHEN** comparable subsequent observations establish the expected saving without a guardrail
@@ -1091,6 +1117,14 @@ archive, lower token volume, or missing observations, and MUST NOT close issues 
   material guardrail regression
 - **THEN** the investigation reports the regression and evaluates it under the ordinary finding
   selection requirements
+
+#### Scenario: Two regressions are eligible in one window
+
+- **WHEN** two different canonical tokenomics findings each have a confirmed regressed follow-up
+  verdict and both are eligible for public action in the same fixed window
+- **THEN** ordinary ranking and reconciliation select at most one highest-ranked eligible public
+  action for that window, and the other regression remains privately recorded and eligible for a
+  later window without rewriting either verdict
 
 #### Scenario: Follow-up evidence is insufficient
 

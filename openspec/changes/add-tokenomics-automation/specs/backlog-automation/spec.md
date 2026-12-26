@@ -215,6 +215,33 @@ separate ownership records and MUST NOT require an entry in the configured job r
 - **WHEN** the owner configures a tokenomics new-issue cap above one
 - **THEN** the job still permits at most one public finding per fixed observation window
 
+### Requirement: Job registry default schedules
+
+The default proposal job SHALL run daily at 03:30 UTC, exploratory discovery at 02:00 UTC,
+refactoring discovery at 02:30 UTC, and implementation at 05:00 UTC. The retrospective SHALL default
+to 01:00 UTC daily and remain disabled until enabled by the owner. The monitor SHALL default to every
+30 minutes. The exploratory, refactoring, and retrospective discovery jobs SHALL each default to a
+publication cap of three issues. The tokenomics discovery job SHALL default to a publication cap of
+one issue; the performance-tuning discovery job SHALL also default to one. Each one-finding-per-window
+rule SHALL remain effective independently of the configured new-issue cap.
+
+#### Scenario: Omitted jobs use their default schedules
+
+- **WHEN** the configuration omits a shipped job
+- **THEN** that job retains its default cadence, enabled state, and discovery publication cap
+
+#### Scenario: Tokenomics has its own default schedule and cap
+
+- **WHEN** the registry omits `tokenomics`
+- **THEN** the disabled default has recurrence `DTSTART:20260101T040000Z\nRRULE:FREQ=DAILY`, cap 1,
+  and creates no task until enabled
+
+#### Scenario: A tokenomics cap override does not replace the window rule
+
+- **WHEN** the owner configures a tokenomics new-issue cap above one
+- **THEN** the configured cap applies to new issues while the job still permits at most one public
+  finding per fixed observation window
+
 ### Requirement: Discovery jobs
 
 The exploratory discovery job SHALL run the existing bounded exploration method read-only, record
