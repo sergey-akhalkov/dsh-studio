@@ -26,11 +26,6 @@ export declare function shellWritePaths(workspace: string, exec: {
     readonly paths: readonly string[];
     readonly escaped: boolean;
 };
-/**
- * Write destinations a successful foreground shell command actually changed.
- * Dry-run switches and shell comparison expressions do not confirm a write,
- * unlike the conservative potential-write view used by protection gates.
- */
 export declare function confirmedShellWritePaths(workspace: string, exec: {
     readonly name: string;
     readonly arguments?: unknown;

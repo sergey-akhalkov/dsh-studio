@@ -555,13 +555,47 @@ describe('turn-close preparation repairs', () => {
 
       await emitToolResult(
         host,
+        'bash',
+        'compound-comparison-shell',
+        { command: '[[ -n foo && foo > bar ]]' },
+        { isError: false, content: [], value: shellValue(workspace) },
+      )
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1, signal: stop.signal })
+      expect(observer.count('session-1', 1, 'started')).toBe(2)
+      expect(pendingSteers(steerTexts(host.steers))).toHaveLength(7)
+
+      await emitToolResult(
+        host,
+        'pwsh',
+        'tee-variable-shell',
+        { command: 'git status --short | Tee-Object -Variable changes' },
+        { isError: false, content: [], value: shellValue(workspace) },
+      )
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1, signal: stop.signal })
+      expect(observer.count('session-1', 1, 'started')).toBe(2)
+      expect(pendingSteers(steerTexts(host.steers))).toHaveLength(8)
+
+      await emitToolResult(
+        host,
+        'pwsh',
+        'whatif-literal-shell',
+        { command: "Set-Content -Path src/literal.ts -Value '// -WhatIf example'" },
+        { isError: false, content: [], value: shellValue(workspace) },
+      )
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1, signal: stop.signal })
+      expect(observer.count('session-1', 1, 'started')).toBe(3)
+      expect(pendingSteers(steerTexts(host.steers))).toHaveLength(9)
+
+      await emitToolResult(
+        host,
         'pwsh',
         'shell-write',
         { command: 'Set-Content -Path src/engine.ts -Value 1' },
         { isError: false, content: [], value: shellValue(workspace) },
       )
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1, signal: stop.signal })
-      expect(observer.count('session-1', 1, 'started')).toBe(3)
+      expect(observer.count('session-1', 1, 'started')).toBe(4)
+      expect(pendingSteers(steerTexts(host.steers))).toHaveLength(10)
     } finally {
       if (release !== undefined) await release().catch(() => undefined)
       host.dispose()

@@ -3384,6 +3384,51 @@ export function apply(ctx, config = {}, observers) {
         }
         return false;
     };
+    const timeoutRetroUnfulfilled = async (obligation, facts) => {
+        const turnKey = timeoutTurnKey(obligation.workspace, obligation.session, obligation.turn);
+        const cached = checkpointVerdictByTurn.get(turnKey);
+        if (cached !== undefined)
+            return cached;
+        const metrics = turnMetrics.get(obligation.session);
+        const liveSameTurn = metrics !== undefined && metrics.turn === obligation.turn;
+        const current = liveSameTurn ? metrics : facts;
+        const calls = (sessionToolCalls.get(obligation.session) ?? []).filter((call) => call.turn === undefined || call.turn === obligation.turn);
+        const steps = liveSameTurn
+            ? (turnSteps.get(obligation.session) ?? facts?.steps ?? 0)
+            : (facts?.steps ?? 0);
+        const state = timeoutRetroState(obligation.workspace, obligation.session, obligation.turn, current, calls, steps);
+        if (!state.applicable || !state.unfulfilled)
+            return false;
+        const checkpointCalls = calls.filter((call) => call.name === 'work_checkpoint' && call.ok && call.turn === obligation.turn);
+        const lastCheckpoint = checkpointCalls.at(-1);
+        if (lastCheckpoint === undefined)
+            return true;
+        const checkpoint = typeof obligation.context.checkpoint === 'string'
+            ? obligation.context.checkpoint
+            : `.dsh/work-checkpoints/${sessionHash(obligation.session)}/${String(obligation.turn)}.json`;
+        const observations = calls.map((call) => ({
+            toolName: call.name,
+            arguments: call.arguments,
+            ok: call.ok,
+            ...(call.at === undefined ? {} : { at: call.at }),
+            ...(call.detail === undefined ? {} : { detail: call.detail }),
+            ...(call.seq === undefined ? {} : { seq: call.seq }),
+            ...(call.callId === undefined ? {} : { callId: call.callId }),
+        }));
+        const issue = checkpointGateIssue(obligation.workspace, checkpoint, observations, checkpointApplicability.bottleneckAge, {
+            fresh: true,
+            ...(lastCheckpoint.at === undefined ? {} : { checkpointAt: lastCheckpoint.at }),
+            enforceParallel: checkpointApplicability.enforceParallel,
+        });
+        const verdict = issue !== undefined;
+        checkpointVerdictByTurn.set(turnKey, verdict);
+        if (checkpointVerdictByTurn.size > 1024) {
+            const oldest = checkpointVerdictByTurn.keys().next().value;
+            if (oldest !== undefined)
+                checkpointVerdictByTurn.delete(oldest);
+        }
+        return verdict;
+    };
     const timeoutFailedRun = (existing, obligation, now) => {
         const failed = setRunStatus(existing, 'failed', now, TIMEOUT_OBLIGATION_REASON);
         return {
@@ -3539,21 +3584,33 @@ export function apply(ctx, config = {}, observers) {
         const obligations = new Map();
         for (const obligation of expired)
             obligations.set(obligation.dedupeKey, obligation);
-        for (const obligation of obligations.values()) {
-            if (!timeoutObligationStillUnfulfilled(obligation, facts))
-                continue;
-            const outcomeKey = timeoutOutcomeKey(workspace, obligation.dedupeKey);
-            if (closedTimeoutOutcomes.has(outcomeKey))
-                continue;
-            closedTimeoutOutcomes.set(outcomeKey, obligation);
-            if (closedTimeoutOutcomes.size > 1024) {
-                const oldest = closedTimeoutOutcomes.keys().next().value;
-                if (oldest !== undefined)
-                    closedTimeoutOutcomes.delete(oldest);
+        void (async () => {
+            for (const obligation of obligations.values()) {
+                // Let the synchronous turn-end handler return before any checkpoint read.
+                await Promise.resolve();
+                let unfulfilled;
+                if (obligation.definition.id === 'retro') {
+                    const verdict = await timeoutRetroUnfulfilled(obligation, facts);
+                    unfulfilled = verdict;
+                }
+                else {
+                    unfulfilled = timeoutObligationStillUnfulfilled(obligation, facts);
+                }
+                if (!unfulfilled)
+                    continue;
+                const outcomeKey = timeoutOutcomeKey(workspace, obligation.dedupeKey);
+                if (closedTimeoutOutcomes.has(outcomeKey))
+                    continue;
+                closedTimeoutOutcomes.set(outcomeKey, obligation);
+                if (closedTimeoutOutcomes.size > 1024) {
+                    const oldest = closedTimeoutOutcomes.keys().next().value;
+                    if (oldest !== undefined)
+                        closedTimeoutOutcomes.delete(oldest);
+                }
+                timeoutOutcomeQueue.set(outcomeKey, obligation);
             }
-            timeoutOutcomeQueue.set(outcomeKey, obligation);
-        }
-        ensureTimeoutDrain();
+            ensureTimeoutDrain();
+        })();
     };
     /** Load the host key; a failed load is reported and retried on the next call. */
     const ensureAuth = () => {

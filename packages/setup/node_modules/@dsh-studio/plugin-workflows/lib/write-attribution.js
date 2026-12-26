@@ -208,10 +208,10 @@ function shellDestinations(command, powershell) {
                     skipValue = false;
                     continue;
                 }
-                if (/^-(?:Value|Credential|Encoding|Force|NoNewline|Stream|AsByteStream|ItemType|InputObject|Width|ErrorAction|ErrorVariable|WarningAction|WarningVariable|OutVariable|OutBuffer|PipelineVariable|InformationAction|InformationVariable|Filter|Include|Exclude|NewName|ea|ev|wa|wv|ov|ob|pv|ia|iv)\b/iu.test(token)) {
+                if (/^-(?:Value|Credential|Encoding|Force|NoNewline|Stream|AsByteStream|ItemType|InputObject|Width|Variable|ErrorAction|ErrorVariable|WarningAction|WarningVariable|OutVariable|OutBuffer|PipelineVariable|InformationAction|InformationVariable|Filter|Include|Exclude|NewName|ea|ev|wa|wv|ov|ob|pv|ia|iv)\b/iu.test(token)) {
                     skipValue =
                         !token.includes(':') &&
-                            /^-(?:Value|Credential|Encoding|Stream|ItemType|InputObject|Width|ErrorAction|ErrorVariable|WarningAction|WarningVariable|OutVariable|OutBuffer|PipelineVariable|InformationAction|InformationVariable|Filter|Include|Exclude|NewName|ea|ev|wa|wv|ov|ob|pv|ia|iv)\b/iu.test(token);
+                            /^-(?:Value|Credential|Encoding|Stream|ItemType|InputObject|Width|Variable|ErrorAction|ErrorVariable|WarningAction|WarningVariable|OutVariable|OutBuffer|PipelineVariable|InformationAction|InformationVariable|Filter|Include|Exclude|NewName|ea|ev|wa|wv|ov|ob|pv|ia|iv)\b/iu.test(token);
                     continue;
                 }
                 if (token.startsWith('-'))
@@ -466,6 +466,67 @@ export function shellWritePaths(workspace, exec) {
  * Dry-run switches and shell comparison expressions do not confirm a write,
  * unlike the conservative potential-write view used by protection gates.
  */
+function maskBashExpressions(text) {
+    let output = '';
+    let quote;
+    for (let index = 0; index < text.length; index += 1) {
+        const char = text[index] ?? '';
+        if (isEscape(text, index, quote, false)) {
+            const pair = char + (text[index + 1] ?? '');
+            output += pair;
+            index += 1;
+            continue;
+        }
+        if (quote !== undefined) {
+            output += char;
+            if (char === quote)
+                quote = undefined;
+            continue;
+        }
+        if (char === '"' || char === "'") {
+            quote = char;
+            output += char;
+            continue;
+        }
+        const conditional = char === '[' && text[index + 1] === '[';
+        const arithmetic = char === '(' && text[index + 1] === '(';
+        if (!conditional && !arithmetic) {
+            output += char;
+            continue;
+        }
+        let depth = 2;
+        let innerQuote;
+        let cursor = index + 2;
+        for (; cursor < text.length; cursor += 1) {
+            const current = text[cursor] ?? '';
+            if (isEscape(text, cursor, innerQuote, false)) {
+                cursor += 1;
+                continue;
+            }
+            if (innerQuote !== undefined) {
+                if (current === innerQuote)
+                    innerQuote = undefined;
+                continue;
+            }
+            if (current === '"' || current === "'") {
+                innerQuote = current;
+                continue;
+            }
+            if (arithmetic && current === '(')
+                depth += 1;
+            if (arithmetic && current === ')')
+                depth -= 1;
+            if ((conditional && current === ']' && text[cursor + 1] === ']') ||
+                (arithmetic && depth <= 0)) {
+                cursor += conditional ? 1 : 0;
+                break;
+            }
+        }
+        output += ' '.repeat(Math.max(0, cursor - index + 1));
+        index = cursor;
+    }
+    return output;
+}
 export function confirmedShellWritePaths(workspace, exec) {
     if (typeof exec.arguments !== 'object' || exec.arguments === null) {
         return { paths: [], escaped: false };
@@ -476,7 +537,9 @@ export function confirmedShellWritePaths(workspace, exec) {
         return { paths: [], escaped: false };
     const powershell = exec.name === 'pwsh';
     const normalized = command.replace(/^(?:(?:rtk|pnpm exec)\s+)+/u, '').trim();
-    const executable = stripComments(normalized, powershell);
+    const executable = powershell
+        ? stripComments(normalized, powershell)
+        : maskBashExpressions(stripComments(normalized, powershell));
     const kept = [];
     for (const segment of splitSegments(executable, powershell)) {
         if (segment.skipped)
@@ -485,9 +548,7 @@ export function confirmedShellWritePaths(workspace, exec) {
         const executed = executedText(raw, powershell).trim();
         if (executed === '')
             continue;
-        if (powershell && /(?:^|\s)-WhatIf(?::(?:\$true|true|1))?(?=\s|$)/iu.test(raw))
-            continue;
-        if (!powershell && /^\s*(?:!+\s*)?(?:\[\[|\(\()/u.test(raw))
+        if (powershell && /(?:^|\s)-WhatIf(?::(?:\$true|true|1))?(?=\s|$)/iu.test(executed))
             continue;
         kept.push(raw);
     }
