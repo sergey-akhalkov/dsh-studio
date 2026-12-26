@@ -81,7 +81,7 @@ Every render stays inside the session workspace:
 - CLI data directory: `AM_HOME=<workspace>/.tmp/answers/.am`;
 - `AM_NO_UPDATE_CHECK=1`, `-o <workspace>/.tmp/answers/<slug>.html`, and `--no-open` on every call.
 
-The loaded adapter text makes this flow authoritative over the vendored body, which documents a
+The loaded adapter text makes this flow authoritative over the installed upstream body, which documents a
 stdin heredoc and a `~/.answer-me-with-html` default for other hosts.
 
 The draft is rendered by its file path, never through stdin. The CLI copies a stdin draft into its
@@ -109,12 +109,12 @@ pages leave existing artifacts untouched unless the user explicitly requests a p
 Before writing any requested or automatic report, the agent checks that the resolved
 `answer-me-with-html` skill supplies a compatible offline adapter policy covering offline rendering,
 workspace-confined writes, and the bounded Explore prototype exception. Project and user skills keep
-precedence over the packaged skill. If the skill is missing or the resolved skill lacks that policy,
-the agent respects that skill, does not invoke the packaged renderer directly, writes no report
+precedence over the adapter. If the skill is missing or the resolved skill lacks that policy,
+the agent respects that skill, does not invoke the installed renderer directly, writes no report
 artifacts, preserves the chat answer, states that no report was produced, and omits any missing or
 stale report link or presentation card; a previous report from the same investigation is not
 presented as current. The Explore addendum owns the same fallback, so it applies even when the
-packaged adapter policy never loads.
+adapter policy never loads.
 
 ## Bounded Explore prototypes
 

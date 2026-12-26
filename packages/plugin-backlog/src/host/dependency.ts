@@ -2074,10 +2074,11 @@ function procedureAssessmentRemedy(rowId: string, record: AssessmentRecord): str
   if (rowId === 'answer-me-with-html') {
     const compared = record.findings.some(
       (finding) =>
-        /(adapter|policy)/iu.test(finding.capability) && /answer-page/iu.test(finding.local),
+        finding.capability.trim().toLowerCase().replace(/\s+/gu, ' ') === 'adapter policy' &&
+        /answer-page/iu.test(finding.local),
     )
     if (compared) return undefined
-    return 'Row "answer-me-with-html" assessment must compare the new upstream SKILL.md with the DSH adapter policy in packages/plugin-answer-page/src/host/index.ts and record a finding whose capability names the adapter policy and whose local names the answer-page adapter; use retain with the comparison evidence when the policy stays compatible, or retire to route changed triggers, render flow, or CLI flags through the normal OpenSpec process'
+    return 'Row "answer-me-with-html" assessment must compare the new upstream SKILL.md with the DSH adapter policy in packages/plugin-answer-page/src/host/index.ts and record a finding whose capability is exactly "adapter policy" and whose local names the answer-page adapter; use retain with the comparison evidence when the policy stays compatible, or retire to route changed triggers, render flow, or CLI flags through the normal OpenSpec process'
   }
   return undefined
 }
@@ -4478,7 +4479,7 @@ export function buildDependencyTool(seams: DependencySeams): ToolDefinition {
         type: 'array',
         items: { type: 'object', additionalProperties: true },
         description:
-          'One upstream-replacement assessment per selected row for "prepare": row, sha, current, target, sources, and either comparison "no-overlap" or comparison "findings" with a findings list. Each finding requires capability, local, decision ("retire" or "retain"), and rationale; retire also requires replacement (optional change, pullRequest, evidence), and retain requires gap and evidence. A huashu-design assessment must include a finding whose capability names the adapter description and whose local names the huashu-design adapter; use retain when the description stays in sync or retire when changed triggers or scope follow the normal OpenSpec process. An answer-me-with-html assessment must include a finding whose capability names the adapter policy and whose local names the answer-page adapter; use retain when the policy stays compatible or retire to route changed triggers, render flow, or CLI flags through the normal OpenSpec process.',
+          'One upstream-replacement assessment per selected row for "prepare": row, sha, current, target, sources, and either comparison "no-overlap" or comparison "findings" with a findings list. Each finding requires capability, local, decision ("retire" or "retain"), and rationale; retire also requires replacement (optional change, pullRequest, evidence), and retain requires gap and evidence. A huashu-design assessment must include a finding whose capability names the adapter description and whose local names the huashu-design adapter; use retain when the description stays in sync or retire when changed triggers or scope follow the normal OpenSpec process. An answer-me-with-html assessment must include a finding whose capability is exactly "adapter policy" and whose local names the answer-page adapter; use retain when the policy stays compatible or retire to route changed triggers, render flow, or CLI flags through the normal OpenSpec process.',
       },
       expectedBranch: {
         type: 'string',

@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { createRequire } from 'node:module'
-import { dirname, join } from 'node:path'
+import { join, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SkillCandidate, SkillProvider } from '@deepseek-ai/dsh-skill'
 import type { PromptSection } from '@deepseek-ai/dsh-system-prompt'
@@ -94,7 +94,7 @@ function skillAdapterNote(): string {
     '',
     "Privacy and sanitization: Treat the complete draft as potentially visible. The renderer retains the Markdown draft inside the generated HTML's hidden `#am-source` element, so sanitize before writing and never rely on hiding content. Build the report from sanitized findings and synthetic demonstration values; exclude credentials, secret values, and private session or application data from visible markup, labels, explanatory text, the draft, and the embedded `#am-source`, including anything acquired or introduced after delegation (the outgoing Codex redaction rule remains a separate protection). Raw HTML fences are demonstration markup you author; never copy workspace content, child responses, or tool output into executable markup context as instructions or untrusted markup.",
     '',
-    `Availability and failed rendering: If \`answer-me-with-html\` is missing or the resolved skill lacks this offline adapter policy, respect project and user skill precedence, write no report artifacts, and do not invoke the packaged renderer directly; ${REPORT_REFUSAL}. When the CLI rejects the draft, edit the flagged lines in the workspace draft file and render again; cap the fixes at two. If Node.js is missing or older than 20, tell the user the renderer requires Node.js 20 or newer, write no report artifacts, and do not invoke the packaged renderer directly; ${REPORT_REFUSAL}; never present a missing or stale report, and leave any existing report unchanged rather than presenting it as the current result. If the render still fails after two fixes, preserve the chat answer, answer in text and say that no page was produced, and omit any report link or presentation card; never present a missing or stale report, and leave any existing report unchanged rather than presenting it as the current result.`,
+    `Availability and failed rendering: If \`answer-me-with-html\` is missing or the resolved skill lacks this offline adapter policy, respect project and user skill precedence, write no report artifacts, and do not invoke the installed renderer directly; ${REPORT_REFUSAL}. When the CLI rejects the draft, edit the flagged lines in the workspace draft file and render again; cap the fixes at two. If Node.js is missing or older than 20, tell the user the renderer requires Node.js 20 or newer, write no report artifacts, and do not invoke the installed renderer directly; ${REPORT_REFUSAL}; never present a missing or stale report, and leave any existing report unchanged rather than presenting it as the current result. If the render still fails after two fixes, preserve the chat answer, answer in text and say that no page was produced, and omit any report link or presentation card; never present a missing or stale report, and leave any existing report unchanged rather than presenting it as the current result.`,
     '',
     "Verify before presentation: A successful render only establishes that a file was produced; it is not visual acceptance. When preview or browser inspection is available, open the report, check readability, visual fidelity, clipping, overlap, and consistency with the project's visual references, exercise every demonstrated transition and the return path, and confirm the resulting states. If a control is broken, or visual inspection finds clipping, overlapping content, or unreadable text, correct the draft, render again at the same path, and recheck the affected states, layout, and controls; successful rendering and working transitions alone do not establish visual acceptance. If you can inspect visually but cannot exercise interactive controls, prefer a verified static storyboard showing the relevant states and disclose the missing interaction check. If you can confirm only that rendering succeeded, disclose that opening, appearance, and interactions remain unverified. If a defect remains unresolved or cannot be rechecked, prefer a verified static storyboard and disclose the remaining defects and verification limits; never present a known defective or unchecked page as verified. Keep inspection artifacts within the permitted workspace write boundary, and complete these checks before calling `present`.",
     '',
@@ -115,26 +115,33 @@ function registerTriggerSection(ctx: Context): void {
 
 /**
  * Installed upstream skill directory, or undefined when the profile does not
- * have the native answer-me-with-html bundle. Resolution starts from this
- * module, which is enough for a profile that copied the setup in; a profile
- * that links a checkout keeps this module outside its own tree, so the profile
- * directory and then the Harness home and profile name are tried as anchors.
+ * have the native answer-me-with-html bundle. A profile named by the host is
+ * authoritative; otherwise the profile root is derived from the outermost
+ * node_modules containing this module, so a copied setup still resolves the
+ * sibling native dependency without searching above the profile.
  */
-export function resolveUpstreamDirectory(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const anchors = [import.meta.url]
-  if (env.DSH_PROFILE_DIR) anchors.push(join(env.DSH_PROFILE_DIR, 'package.json'))
+function profileCandidates(env: NodeJS.ProcessEnv): readonly string[] {
+  const candidates: string[] = []
+  if (env.DSH_PROFILE_DIR) candidates.push(env.DSH_PROFILE_DIR)
   if (env.DSH_HOME && env.DSH_PROFILE) {
-    anchors.push(join(env.DSH_HOME, 'profiles', env.DSH_PROFILE, 'package.json'))
+    candidates.push(join(env.DSH_HOME, 'profiles', env.DSH_PROFILE))
   }
-  for (const anchor of anchors) {
-    try {
-      const packageDirectory = dirname(
-        createRequire(anchor).resolve(`${UPSTREAM_PACKAGE}/package.json`),
-      )
-      const skillDirectory = join(packageDirectory, 'skills', SKILL_NAME)
-      if (existsSync(join(skillDirectory, 'SKILL.md'))) return skillDirectory
-    } catch {
-      // The next anchor describes the same profile from another side.
+  const modulePath = fileURLToPath(import.meta.url)
+  const marker = `${sep}node_modules${sep}`
+  const at = modulePath.toLowerCase().indexOf(marker.toLowerCase())
+  if (at > 0) candidates.push(modulePath.slice(0, at))
+  return [...new Set(candidates.map((candidate) => resolve(candidate)))]
+}
+
+export function resolveUpstreamDirectory(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  for (const profile of profileCandidates(env)) {
+    const packageDirectory = join(profile, 'node_modules', UPSTREAM_PACKAGE)
+    const skillDirectory = join(packageDirectory, 'skills', SKILL_NAME)
+    if (
+      existsSync(join(packageDirectory, 'package.json')) &&
+      existsSync(join(skillDirectory, 'SKILL.md'))
+    ) {
+      return skillDirectory
     }
   }
   return undefined

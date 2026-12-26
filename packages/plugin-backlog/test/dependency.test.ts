@@ -3186,6 +3186,18 @@ describe('dependency issue fixes', () => {
       evidence:
         'Compared the new SKILL.md triggers, render flow, and CLI flags with the answer-page adapter policy; they stay compatible',
     }
+    for (const capability of ['adapter description', 'retention policy']) {
+      const unrelatedFinding = await call(tool, {
+        action: 'prepare',
+        runId: 'run-1',
+        assessments: [
+          assessment('answer-me-with-html', oldSha, newSha, [{ ...policyFinding, capability }]),
+        ],
+      })
+      expect(unrelatedFinding).toMatchObject({ ok: false, reason: 'assessment' })
+      expect(String(unrelatedFinding.remedy)).toMatch(/adapter policy/u)
+      expect(changedFiles(before, await snapshot(root))).toEqual([])
+    }
     const prepared = await call(tool, {
       action: 'prepare',
       runId: 'run-1',

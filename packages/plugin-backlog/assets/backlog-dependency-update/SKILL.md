@@ -75,8 +75,8 @@ scope, or behavior changed, route the update through the normal OpenSpec process
 `retire` (or stop the whole package as above) and do not mark the row ready. The Host
 refuses `huashu-design` readiness without this finding.
 
-For `answer-me-with-html`, include one finding with `capability` naming the adapter policy
-(for example `"adapter policy"`) and `local` naming the answer-page adapter, comparing the new
+For `answer-me-with-html`, include one finding with `capability` exactly `"adapter policy"` (case and
+spacing normalized) and `local` naming the answer-page adapter, comparing the new
 upstream `SKILL.md` and renderer flags with the DSH policy in
 `packages/plugin-answer-page/src/host/index.ts`: workspace-only draft and page paths, offline
 flags, stdin avoidance, verification and fallback, Explore prototypes, and the no-always-on
