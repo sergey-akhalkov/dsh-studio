@@ -10371,7 +10371,8 @@ export function apply(
     batchClaims.begin(workspace, event.batch)
     const inputSession = input.session
     const inputTurn = input.turn
-    const isCancelled = (): boolean => cancelled?.() === true || signal?.aborted === true
+    const isCancelled = (): boolean =>
+      pluginDisposed || cancelled?.() === true || signal?.aborted === true
     // Observed to queued: the wait behind earlier events of the same session.
     const trace = phaseTrace(inputSession)
     const queueWait = trace?.begin('queue-wait')
