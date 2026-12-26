@@ -14237,9 +14237,8 @@ export function apply(
           const overlap = live.some((run) => {
             if (
               run.id === prior.id ||
-              run.definition.id !== prior.definition.id ||
               run.context.name !== change ||
-              (run.status !== 'running' && run.status !== 'blocked')
+              !(reviewLive(run) || reviewStarting.has(run.id))
             ) {
               return false
             }
