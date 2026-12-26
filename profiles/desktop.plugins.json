@@ -20,7 +20,8 @@
     "@deepseek-ai/dsh-subagent-codex",
     "huashu-design",
     "answer-me-with-html",
-    "@dsh-studio/setup"
+    "@dsh-studio/setup",
+    "dsh-notify-me"
   ],
   "plugins": {
     "dsh-studio-admin-indicator": true,
@@ -36,7 +37,6 @@
     "dsh-studio-live-jobs": false,
     "dsh-studio-loop-guard": false,
     "dsh-studio-mcp-lazy": false,
-    "dsh-studio-notifications": false,
     "dsh-studio-observability": false,
     "dsh-studio-openspec": false,
     "dsh-studio-ponytail": true,
