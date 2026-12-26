@@ -8675,7 +8675,10 @@ export function apply(ctx, config = {}, observers) {
             const stopKey = `${String(session.id)}\u0000${String(payload.turn)}`;
             const preStepSignal = payload.signal;
             const preStepSessionId = String(session.id);
+            const preStepGeneration = sessionGeneration(preStepSessionId);
             const stopSignalHandler = () => {
+                if (sessionGeneration(preStepSessionId) !== preStepGeneration)
+                    return;
                 markStopped(stopKey);
                 if (workspace !== undefined)
                     stopManagedExecution(workspace, preStepSessionId);
