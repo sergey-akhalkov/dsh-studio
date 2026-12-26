@@ -33,7 +33,7 @@
     "dsh-studio-hindsight": false,
     "dsh-studio-huashu-design": true,
     "dsh-studio-issue-triage": false,
-    "dsh-studio-loop-guard": false,
+    "dsh-studio-loop-guard": true,
     "dsh-studio-mcp-lazy": false,
     "dsh-studio-observability": false,
     "dsh-studio-openspec": false,
@@ -47,6 +47,7 @@
     "dsh-studio-telegram": false,
     "dsh-studio-weekly-git-cleanup": false,
     "dsh-studio-weekly-git-cleanup-lifecycle": true,
+    "dsh-studio-workflows": false,
     "dsh-studio-working-principles": false,
     "preset-goal-validator": true
   }
