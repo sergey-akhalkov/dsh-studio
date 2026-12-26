@@ -1,0 +1,5 @@
+# Generated from cordis.fragment.yml by scripts/generate.ts; do not edit.
+# Bundle layer for @dsh-studio/plugin-weekly-git-cleanup.
+- insert:
+    - id: dsh-studio-weekly-git-cleanup
+      name: "@dsh-studio/plugin-weekly-git-cleanup"

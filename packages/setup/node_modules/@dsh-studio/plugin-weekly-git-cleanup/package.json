@@ -1,0 +1,44 @@
+{
+  "name": "@dsh-studio/plugin-weekly-git-cleanup",
+  "version": "11.0.0-rc17",
+  "description": "Weekly Git cleanup bootstrap: creates one reused-session Automation task for stale worktrees and branches across registered DSH workspaces, with lifecycle-coupled pause and removal",
+  "license": "MIT",
+  "icon": "./icon.svg",
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./cordis.fragment.yml": "./cordis.fragment.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "icon.svg",
+    "locale/*.json",
+    "lib/index.js",
+    "lib/*.d.ts",
+    "cordis.patch.yml",
+    "cordis.fragment.yml",
+    "assets/weekly-cleanup.md"
+  ],
+  "engines": {
+    "dsh": ">=0.3.0-rc.5"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.2.1"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "4.2.1"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

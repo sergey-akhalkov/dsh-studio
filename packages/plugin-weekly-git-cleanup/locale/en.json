@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Weekly Git cleanup",
+    "description": "Opt-in bootstrap for one weekly Automation task that cleans stalled merged worktrees and local branches across every Workspace registered in the current DSH Host, and escalates unmerged work in the same reused Session. The plugin only creates and maintains that task: disabling its row pauses the task and resumes it on re-enable; removing the bundle deletes it."
+  }
+}

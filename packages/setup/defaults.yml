@@ -192,6 +192,10 @@
 # invocation asks the owner to provision the retro labels and the weekly task.
 - id: dsh-studio-session-retro
   disabled: true
+# Weekly Git cleanup is opt-in: enabling the row creates one weekly Automation
+# task that reuses one Session, and removing the bundle deletes that task.
+- id: dsh-studio-weekly-git-cleanup
+  disabled: true
 # The workflows engine owns the checkpoint, review, work-progress, lane and
 # verification closes in this release. The verify definition has no shipped
 # commands until a profile configures them.

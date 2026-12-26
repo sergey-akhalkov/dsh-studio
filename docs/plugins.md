@@ -1671,6 +1671,48 @@ removed. A profile patch entry on that row is inert; a profile that selected the
 removes it with `dsh plugin --profile <name> remove @dsh-studio/plugin-worktrees`. Its sweep reports
 already written under `~/.dsh-setup/worktree-reports/` are retained as history.
 
+## Weekly Git cleanup
+
+[`packages/plugin-weekly-git-cleanup`](../packages/plugin-weekly-git-cleanup) is a Host-only,
+opt-in bootstrap for one Automation task. The setup mounts its `dsh-studio-weekly-git-cleanup` row
+disabled; enabling the row creates one active weekly Schedule task with a reused Session and the
+packaged Russian prompt. The plugin has no Client half, own timer, route, model tool, or Git
+cleanup code.
+
+| Key                     | Default                                       | Meaning                                                                          |
+| ----------------------- | --------------------------------------------- | -------------------------------------------------------------------------------- |
+| `weekday`               | `1` (Monday)                                  | ISO weekday 1-7 of the weekly rule                                               |
+| `time`                  | `"04:00:00"`                                  | Local wall-clock time, `HH:MM` or `HH:MM:SS`                                     |
+| `timeZone`              | `"Europe/Moscow"`                             | IANA time zone of the weekly rule                                                |
+| `cwd`                   | omitted                                       | Directory of the first created Session; omission uses the Host project directory |
+| `agentPreset`           | omitted                                       | Preset of the first created Session; omission uses the Host default              |
+| `workspaceRegistryFile` | effective `$DSH_HOME/storages/workspace.json` | Absolute DSH JSON Workspace registry path rendered into the prompt               |
+
+The task target is `new_once`: the first delivery creates one conversation and every later weekly
+delivery reuses it. The prompt audits every Workspace registered in the current Host, removes only
+confirmed stalled (30 days), merged, clean and unprotected worktrees or local branches with
+`git worktree remove` without `--force` and `git branch -d` without `-D`, and escalates unmerged or
+ambiguous work to the owner in the same conversation with a recommendation to finish or consider
+deleting it. It never force-removes a dirty worktree, never deletes remote branches, and protects
+the primary and current checkouts, locked and detached worktrees, `.dsh/workflows/snapshots/`, and
+`.agents/worktrees/`.
+
+**Ownership and lifecycle.** The plugin records its binding in the machine-local
+`~/.dsh-setup/weekly-git-cleanup/` store. With the live Desktop/Web profile, disabling the plugin
+row pauses the task and marks it `paused-by-plugin`; re-enabling the row resumes the same task and
+its reused Session. Deselecting or removing the bundle, including uninstalling it, deletes the
+bound task and its binding; reinstalling creates a fresh task and Session. Normal Host shutdown
+and HMR/code replacement leave the task alone for the next activation. Deleting the task or editing
+its prompt in Automation tasks is respected: the plugin does not recreate a missing bound task or
+overwrite an owner-edited prompt. A failed removal deletion is retried on the next activation.
+
+The prompt is best-effort model behavior, not a deterministic Git safety gate: a model can make a
+mistake, another process can start work between check and removal, only JSON Workspace storage in
+the current Host is read, and current Session occupancy cannot be proven without a read-only
+helper. If a startup-only profile or its package is edited/removed while no Host is running, no
+plugin code executes to pause or delete the task; it must be paused or deleted in Automation tasks
+manually.
+
 ## Dependencies dashboard
 
 [`packages/plugin-dependencies`](../packages/plugin-dependencies) contributes one right-sidebar tab type

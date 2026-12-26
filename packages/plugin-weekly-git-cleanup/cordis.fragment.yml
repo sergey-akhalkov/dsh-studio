@@ -1,0 +1,5 @@
+# Composition fragment for @dsh-studio/plugin-weekly-git-cleanup.
+#
+# The setup ships this row disabled; an explicit profile override enables it.
+rows:
+  - id: dsh-studio-weekly-git-cleanup

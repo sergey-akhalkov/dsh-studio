@@ -684,9 +684,10 @@ window without moving the cutoff. No second publisher state is created.
 ## Worktree cleanup
 
 The change adds no worktree cleanup job. The former Worktrees plugin, including its safe daily sweep
-over merged and clean lane worktrees, is removed; only its design for a weekly Automation task
-remains in the separate setup change. Because the backlog automation checkout is a plain clone, no
-backlog job touches it.
+over merged and clean lane worktrees, is removed. Scheduled cleanup now belongs to the separate
+opt-in `@dsh-studio/plugin-weekly-git-cleanup` bootstrap, which creates one weekly Automation task
+for stale merged worktrees and branches. Because the backlog automation checkout is a plain clone,
+no backlog job touches it.
 
 ## Rollback and stopping
 

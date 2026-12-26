@@ -62,6 +62,7 @@ Only options needed to create the task are accepted. Defaults work without confi
 | `timeZone` | `"Europe/Moscow"` | IANA zone stored in the weekly rule |
 | `cwd` | omitted | Directory of the first created Session; omission uses the Host project directory. It must already belong to a registered Workspace if the Session is to appear under one |
 | `agentPreset` | omitted | Preset of the first created Session; omission uses the Host default |
+| `workspaceRegistryFile` | effective `$DSH_HOME/storages/workspace.json` | Absolute path rendered into the prompt as the Workspace registry source |
 
 Changing these values after creation does **not** rewrite owner-visible task fields. The owner can
 edit title, schedule, pause/resume, or delete the task in Automation tasks. Re-applying config to a
@@ -78,12 +79,15 @@ The prompt starts with a stable private marker:
 
 `<!-- dsh-studio:weekly-git-cleanup owner=primary template=1 -->`
 
-The plugin stores a small versioned binding in a Host storage domain (for example
-`dshStudioWeeklyGitCleanup`): `taskId`, `templateVersion`, `lastAppliedPrompt`, and a state:
-`bound`, `paused-by-plugin`, `deleting`, or `absent`. It stores no repository data, prompts
-delivered to the model, or secrets.
+The plugin stores a small versioned JSON binding under the machine-local
+`~/.dsh-setup/weekly-git-cleanup/<scope>.json` (override the root only in tests through
+`DSH_SETUP_WEEKLY_GIT_CLEANUP_STATE_ROOT`). `<scope>` is a hash of the Host profile directory, or
+of `DSH_HOME` + `DSH_PROFILE` when no profile context exists. The binding holds `taskId`,
+`templateVersion`, `lastAppliedPrompt`, and a state: `bound`, `paused-by-plugin`, `deleting`, or
+`absent`. It stores no repository data, prompts delivered to the model, or secrets.
 
-Reconciliation on plugin activation, after `schedule` is ready:
+Reconciliation on plugin activation, after `schedule` and the Session creation provider
+(`sessionController`) are ready:
 
 1. With no binding, scan the complete Schedule catalog (all statuses). Exactly one task carrying the
    private marker is adopted. None creates one task with `new_once`. More than one marker task is a
@@ -152,17 +156,16 @@ live Plugin Manager path), disable and remove are applied and cleaned up in the 
 
 ## Prompt contract
 
-The exact prompt is [prompt.md](prompt.md). It is written in Russian because the owner talks to the
-reused Session in Russian. It does not create other tasks or Sessions.
+The exact prompt source is [prompt.md](prompt.md), copied into the package as
+`assets/weekly-cleanup.md`. The plugin replaces its `{{WORKSPACE_REGISTRY_FILE}}` placeholder with
+the effective registry path. It is written in Russian because the owner talks to the reused
+Session in Russian. It does not create other tasks or Sessions.
 
 ### Scope and inventory
 
 - Scope is the current DSH Host only, not every profile, remote Host, or every directory on disk.
-- Read the effective Workspace registry JSON: `$env:DSH_HOME\storages\workspace.json`, falling back
-  to `<home>\.dsh\storages\workspace.json` only when `DSH_HOME` is unset. The implementation must
-  let the packaged prompt name the effective storage path when the profile overrides the default;
-  until that config exists, the default path is explicit and a missing/unexpected file stops
-  deletion.
+- Read the effective Workspace registry JSON rendered from the plugin's `workspaceRegistryFile`
+  option (default `$DSH_HOME/storages/workspace.json`). A missing or unexpected file stops deletion.
 - Validate `unit.name = workspace`, version, initialization, absence of `pendingMutation`, and that
   `global.workspaceIds` agrees with `tables.workspaces[id].path`. Inconsistent or incomplete data
   forbids deletion for the run.

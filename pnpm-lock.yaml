@@ -381,6 +381,12 @@ importers:
         specifier: 4.2.1
         version: 4.2.1
 
+  packages/plugin-weekly-git-cleanup:
+    devDependencies:
+      '@deepseek-ai/cordis':
+        specifier: 4.2.1
+        version: 4.2.1
+
   packages/plugin-workflows:
     dependencies:
       '@deepseek-ai/schemastery':

@@ -24,6 +24,7 @@
     { "path": "./packages/plugin-session-retro" },
     { "path": "./packages/plugin-selection-sync" },
     { "path": "./packages/plugin-telegram" },
+    { "path": "./packages/plugin-weekly-git-cleanup" },
     { "path": "./packages/plugin-workflows" },
     { "path": "./packages/plugin-working-principles" }
   ]
