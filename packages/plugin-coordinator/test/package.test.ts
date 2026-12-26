@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
+import { inject } from '../src/host/index.ts'
 
 /**
  * Manifest and package-shape verification for the coordinator bundle: the
@@ -63,9 +64,9 @@ describe('coordinator package metadata', () => {
   })
 
   it('declares the shared peer and pins every imported DSH package', () => {
-    expect(manifest.peerDependencies).toEqual({ '@deepseek-ai/cordis': '~4.2.1' })
+    expect(manifest.peerDependencies).toEqual({ '@deepseek-ai/cordis': '~4.3.0' })
     const devDependencies = manifest.devDependencies as Record<string, string>
-    expect(devDependencies['@deepseek-ai/cordis']).toBe('4.2.1')
+    expect(devDependencies['@deepseek-ai/cordis']).toBe('4.3.0')
     expect(devDependencies['@deepseek-ai/dsh-client-ui-primitives']).toBe(dsh.runtime)
     expect(devDependencies['@deepseek-ai/dsh-llm']).toBe(dsh.runtime)
     const inventory = readFileSync(
@@ -87,6 +88,11 @@ describe('coordinator package metadata', () => {
       expect(manifest.scripts).toBeUndefined()
       expect((manifest as Record<string, unknown>)[name]).toBeUndefined()
     }
+  })
+
+  it('injects the DSH 0.4 timer service name', () => {
+    expect(inject).toContain('std:timer')
+    expect(inject).not.toContain('timer')
   })
 
   it('declares the globally unique fragment row', () => {
