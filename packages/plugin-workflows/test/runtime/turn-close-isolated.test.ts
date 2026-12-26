@@ -441,7 +441,7 @@ describe('isolated turn-close Host lifecycle', () => {
     const persisted: Array<{ id: string; definition: string; status: string; session: string }> = []
     const observers: WorkflowsObservers = {
       handlerSpan: (span) => spans.push({ ...span }),
-      journalAppended: (_workspace, record) => appended.push(structuredClone(record)),
+      journalAppended: (_workspace, record) => appended.push(record),
       runPersisted: (_workspace, run) =>
         persisted.push({
           id: run.id,
@@ -458,9 +458,15 @@ describe('isolated turn-close Host lifecycle', () => {
     expect(registeredCloseListeners).toBeGreaterThan(0)
     const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
 
-    await driveSession(host, 'warmup', 'call-warmup')
-    await driveSession(host, 'warmup', 'call-warmup-2')
-    await sleep(100)
+    for (let warmup = 0; warmup < 12; warmup += 1) {
+      await driveSession(
+        host,
+        'warmup',
+        `call-warmup-${String(warmup)}`,
+        warmup < 4 ? { writePath: 'src/warmup.ts' } : {},
+      )
+    }
+    await sleep(200)
     spans.length = 0
     appended.length = 0
     persisted.length = 0
@@ -688,7 +694,7 @@ describe('isolated turn-close Host lifecycle', () => {
       {},
       {
         handlerSpan: (span) => spans.push({ ...span }),
-        journalAppended: (_workspace, record) => appended.push(structuredClone(record)),
+        journalAppended: (_workspace, record) => appended.push(record),
         turnClosePrepared: (_workspace, observedSession, turn, state) =>
           closeEvents.push({ session: observedSession, turn, state: state as CloseState }),
       },
