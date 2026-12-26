@@ -41,7 +41,7 @@
     "dsh-studio-question-timeout": false,
     "dsh-studio-refactoring": false,
     "dsh-studio-rtk": true,
-    "dsh-studio-rust": false,
+    "dsh-studio-rust": true,
     "dsh-studio-selection-sync": true,
     "dsh-studio-session-retro": false,
     "dsh-studio-telegram": false,
