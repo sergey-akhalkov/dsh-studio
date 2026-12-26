@@ -1,0 +1,13 @@
+{
+  "rule": "task-review",
+  "change": "update-rust-playbook",
+  "scope": "task",
+  "taskId": "52c4f1e40e5511bc",
+  "digest": "2b3a2088d285ac8da7bbbc3d3fa95282763d556b856427572730875f68412b59",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "codex"
+  },
+  "time": "2026-12-26T18:58:03.958Z"
+}
