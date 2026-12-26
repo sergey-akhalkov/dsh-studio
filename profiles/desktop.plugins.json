@@ -24,7 +24,6 @@
     "dsh-studio-admin-indicator": true,
     "dsh-studio-answer-page": true,
     "dsh-studio-backlog": false,
-    "dsh-studio-codex-subagent": false,
     "dsh-studio-coordinator": false,
     "dsh-studio-dependencies": false,
     "dsh-studio-exploratory-testing": false,
