@@ -213,7 +213,6 @@ function main(): number {
     patch: hashFile(ownerPatchPath),
     cordis: hashFile(ownerCordisPath),
   }
-  const ownerBundles = readBundles(ownerManifest)
   const ownerPatchText = existsSync(ownerPatchPath) ? readFileSync(ownerPatchPath, 'utf8') : ''
   const ownerIds = patchRowIds(ownerPatchText)
   const ownerExplicitDisabled = patchExplicitDisabled(ownerPatchText)
@@ -292,10 +291,17 @@ function main(): number {
 
   let baselineDump: string | undefined
   let installedDump: string | undefined
+  let preInstallManifest: DogfoodProfileManifest | undefined
+  let preInstallManifestBytes: Buffer | undefined
 
   try {
     step('compose the copied owner profile before installation', () => {
       baselineDump = dump()
+      // The runtime drops shipped bundles it no longer provides from the copy
+      // while composing it; the installer's backup must match that copy state.
+      const copiedManifestPath = join(profileDir, 'package.json')
+      preInstallManifest = readJson<DogfoodProfileManifest>(copiedManifestPath)
+      preInstallManifestBytes = readFileSync(copiedManifestPath)
     })
     if (failures.length > 0) throw new Error(failures.join('; '))
 
@@ -328,16 +334,23 @@ function main(): number {
       const backupDir = join(home, '.dsh-studio-backups')
       if (!existsSync(backupDir)) throw new Error('the backup directory is missing')
       const backups = readdirSync(backupDir)
-      const sources = [
-        { name: 'package.json', source: ownerManifestPath },
-        { name: 'cordis.patch.yml', source: ownerPatchPath },
-        { name: 'cordis.yml', source: ownerCordisPath },
-      ].filter((entry) => existsSync(entry.source))
+      if (preInstallManifestBytes === undefined) {
+        throw new Error('the pre-install profile copy is unavailable')
+      }
+      const sources: Array<{ name: string; bytes: Buffer }> = [
+        { name: 'package.json', bytes: preInstallManifestBytes },
+      ]
+      for (const [name, source] of [
+        ['cordis.patch.yml', ownerPatchPath],
+        ['cordis.yml', ownerCordisPath],
+      ] as const) {
+        if (existsSync(source)) sources.push({ name, bytes: readFileSync(source) })
+      }
       for (const entry of sources) {
         const backup = backups.find((name) => name.startsWith(`${entry.name}.`))
         if (backup === undefined) throw new Error(`missing ${entry.name} backup`)
-        if (!readFileSync(join(backupDir, backup)).equals(readFileSync(entry.source))) {
-          throw new Error(`the ${entry.name} backup does not match the live file`)
+        if (!readFileSync(join(backupDir, backup)).equals(entry.bytes)) {
+          throw new Error(`the ${entry.name} backup does not match the pre-install profile`)
         }
       }
     })
@@ -352,6 +365,9 @@ function main(): number {
       installedManifest.dependencies,
     )
     step('the installer enables the documented bundles and keeps the setup bundle last', () => {
+      if (preInstallManifest === undefined) {
+        throw new Error('the pre-install profile copy is unavailable')
+      }
       // The installer selects only the shipped bundles this DSH version
       // provides, every declared registry bundle, and the pinned git bundles,
       // whose package name is the one the profile recorded.
@@ -364,8 +380,8 @@ function main(): number {
         ...gitSelection.names,
       ]
       const problems = [
-        ...checkBundleSelection(ownerBundles, selectedBundles, installerOwned),
-        ...checkOwnerDependenciesPreserved(ownerManifest, installedManifest, installerOwned),
+        ...checkBundleSelection(readBundles(preInstallManifest), selectedBundles, installerOwned),
+        ...checkOwnerDependenciesPreserved(preInstallManifest, installedManifest, installerOwned),
       ]
       for (const spec of gitSelection.missing) {
         problems.push(`git bundle "${spec}" was not installed from its pin`)

@@ -371,6 +371,17 @@ function Get-DependencyNameBySpec($Manifest, [string]$Spec) {
   return $null
 }
 
+function Get-RegistryBundlePin($Manifest, [string]$Name) {
+  if (-not (Test-HasProperty $Manifest 'dependencies')) { return $null }
+  if (-not (Test-HasProperty $Manifest.dependencies $Name)) { return $null }
+  return [string]$Manifest.dependencies.$Name
+}
+
+function Test-RegistryBundlePinCurrent([string]$Name, [string]$Recorded, [string]$Version) {
+  # Real profiles record the resolved version; fixtures may record the full spec.
+  return $Recorded -eq $Version -or $Recorded -eq "$Name@$Version"
+}
+
 function Get-HarnessProcesses {
   $found = @()
   foreach ($process in @(Get-Process -ErrorAction SilentlyContinue)) {
@@ -2543,9 +2554,21 @@ try {
   Write-Host "    setup:   $setupSpec"
   Write-Host "    version: $SetupVersion"
   $existingBundles = @(Get-ProfileBundles $manifest)
-  foreach ($name in @($ShippedBundles + $RegistryBundles)) {
+  foreach ($name in $ShippedBundles) {
     if ($existingBundles -contains $name) { Write-Host "    keep     $name" }
     else { Write-Host "    enable   $name" }
+  }
+  foreach ($name in $RegistryBundles) {
+    $recorded = Get-RegistryBundlePin $manifest $name
+    if ($existingBundles -contains $name -and (Test-RegistryBundlePinCurrent $name $recorded $dshVersion)) {
+      Write-Host "    keep     $name"
+    }
+    elseif ($null -ne $recorded) {
+      Write-Host "    update   $name $recorded -> $dshVersion"
+    }
+    else {
+      Write-Host "    enable   $name"
+    }
   }
   foreach ($spec in $GitBundles) {
     $gitName = Get-DependencyNameBySpec $manifest $spec
@@ -2626,11 +2649,12 @@ try {
   foreach ($name in $RegistryBundles) {
     $manifest = Read-JsonFile $profileManifestPath
     $selected = (@(Get-ProfileBundles $manifest)) -contains $name
-    $installed = (Test-HasProperty $manifest 'dependencies') -and (Test-HasProperty $manifest.dependencies $name)
-    if ($selected -and $installed) {
-      Write-Ok "already installed: $name"
+    $recorded = Get-RegistryBundlePin $manifest $name
+    if ($selected -and (Test-RegistryBundlePinCurrent $name $recorded $dshVersion)) {
+      Write-Ok "already installed: $name@$dshVersion"
       continue
     }
+    $wasRecorded = $null -ne $recorded
     try {
       Invoke-DshPlugin @('add', "$name@$dshVersion")
     } catch {
@@ -2641,9 +2665,9 @@ try {
     # the profile back and append the bundle so a fresh install really enables
     # it and a second run changes nothing.
     $manifest = Read-JsonFile $profileManifestPath
-    $installed = (Test-HasProperty $manifest 'dependencies') -and (Test-HasProperty $manifest.dependencies $name)
-    if (-not $installed) {
-      Write-Warn "optional bundle $name was installed but the profile does not record it; selection skipped"
+    $recorded = Get-RegistryBundlePin $manifest $name
+    if (-not (Test-RegistryBundlePinCurrent $name $recorded $dshVersion)) {
+      Write-Warn "optional bundle $name is not recorded at $dshVersion; selection skipped"
       continue
     }
     $bundles = @(Get-ProfileBundles $manifest)
@@ -2651,7 +2675,8 @@ try {
       $manifest = Set-ProfileBundles $manifest (@($bundles) + $name)
       Save-JsonFile $profileManifestPath $manifest
     }
-    Write-Ok "installed and enabled: $name@$dshVersion"
+    if ($wasRecorded) { Write-Ok "updated and enabled: $name@$dshVersion" }
+    else { Write-Ok "installed and enabled: $name@$dshVersion" }
   }
 
   foreach ($spec in $GitBundles) {

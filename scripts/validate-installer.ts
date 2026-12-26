@@ -275,7 +275,10 @@ function writeStubCli(home: string): string {
       '  }',
       '  if ($packageName -ne "@dsh-studio/setup") {',
       '    if (-not $manifest.PSObject.Properties["dependencies"]) { $manifest | Add-Member -NotePropertyName dependencies -NotePropertyValue ([pscustomobject]@{}) }',
-      '    $manifest.dependencies | Add-Member -NotePropertyName $packageName -NotePropertyValue $spec -Force',
+      '    $recorded = $spec',
+      '    $versionAt = $spec.LastIndexOf("@")',
+      '    if ($versionAt -gt 0) { $recorded = $spec.Substring($versionAt + 1) }',
+      '    $manifest.dependencies | Add-Member -NotePropertyName $packageName -NotePropertyValue $recorded -Force',
       '    $manifest | ConvertTo-Json -Depth 32 | Set-Content -LiteralPath $manifestPath',
       '    exit 0',
       '  }',
@@ -287,7 +290,7 @@ function writeStubCli(home: string): string {
       '  [pscustomobject]@{ name = "@dsh-studio/setup"; version = $env:STUB_INSTALLED_VERSION } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $packageDir "package.json")',
       '  if ($env:STUB_PROFILE_LOCKFILE -eq "1") {',
       '    Push-Location $profileDir',
-      '    $null = & pnpm install --lockfile-only --ignore-scripts 2>&1',
+      '    $null = & pnpm install --lockfile-only --ignore-scripts --config.minimumReleaseAge=0 2>&1',
       '    $lockCode = $LASTEXITCODE',
       '    Pop-Location',
       '    if ($lockCode -ne 0) { [Console]::Error.WriteLine("stub: could not write the profile lockfile"); exit 1 }',
@@ -455,7 +458,14 @@ function reinstallRetainedArchive(options: {
     writeFileSync(join(installFixture, 'pnpm-lock.yaml'), options.lockfile)
     const install = shell(
       'pnpm',
-      ['install', '--frozen-lockfile', '--ignore-scripts', '--store-dir', installStore],
+      [
+        'install',
+        '--frozen-lockfile',
+        '--ignore-scripts',
+        '--config.minimumReleaseAge=0',
+        '--store-dir',
+        installStore,
+      ],
       options.env,
       300_000,
       installFixture,
@@ -2160,7 +2170,7 @@ function main(): number {
       const fixture = makeCaseProfile('installer-packed-', 'packed', {
         dependencies: {
           '@dsh-studio/setup': 'local',
-          '@deepseek-ai/dsh-subagent-codex': '0.2.2-rc.2',
+          '@deepseek-ai/dsh-subagent-codex': dshVersion,
         },
         dsh: {
           profile: { bundles: ['@deepseek-ai/dsh-subagent-codex', '@dsh-studio/setup'] },
@@ -2845,6 +2855,65 @@ function main(): number {
         }
         if (!dropped.output.includes(`bundle ${recordedPackage} is not selected`)) {
           throw new Error(`the dropped selection is not named\n${dropped.output.trim()}`)
+        }
+      },
+    )
+
+    step(
+      'a registry bundle pinned to an older DSH version is updated to the runtime version',
+      () => {
+        const registryName = '@deepseek-ai/dsh-subagent-codex'
+        const fixture = makeCaseProfile('installer-registry-update-', 'registry', {
+          dependencies: { [registryName]: '0.3.0-rc.5' },
+          dsh: { profile: { bundles: [registryName] } },
+        })
+        try {
+          const extra = [
+            '-SetupSpec',
+            setupSpec,
+            '-NoStopApp',
+            '-NoRestart',
+            '-NoDesktopShortcut',
+            '-NoHindsight',
+          ]
+          const envOverrides = { STUB_INSTALLED_VERSION: localSetupVersion }
+          const updated = runInstaller(
+            fixture.caseHome,
+            'registry',
+            fixture.stub,
+            extra,
+            envOverrides,
+          )
+          if (updated.status !== 0) throw fail(updated)
+          const updatedManifest = readJson<ProfileManifest>(
+            join(fixture.caseProfile, 'package.json'),
+          )
+          const recorded = updatedManifest.dependencies?.[registryName]
+          if (recorded !== dshVersion && recorded !== `${registryName}@${dshVersion}`) {
+            throw new Error(`the stale registry pin was not updated: ${String(recorded)}`)
+          }
+          const updatedOutput = `${updated.stdout}\n${updated.stderr}`.trim()
+          if (!updatedOutput.includes(`updated and enabled: ${registryName}@${dshVersion}`)) {
+            throw new Error(`the registry update was not reported\n${updatedOutput}`)
+          }
+          const bundles = updatedManifest.dsh?.profile?.bundles ?? []
+          if (bundles[bundles.length - 1] !== '@dsh-studio/setup') {
+            throw new Error('the setup bundle is not last after a registry update')
+          }
+          const current = runInstaller(
+            fixture.caseHome,
+            'registry',
+            fixture.stub,
+            extra,
+            envOverrides,
+          )
+          if (current.status !== 0) throw fail(current)
+          const currentOutput = `${current.stdout}\n${current.stderr}`.trim()
+          if (!currentOutput.includes(`already installed: ${registryName}@${dshVersion}`)) {
+            throw new Error(`a current registry pin was not skipped\n${currentOutput}`)
+          }
+        } finally {
+          cleanup(fixture.caseHome)
         }
       },
     )

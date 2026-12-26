@@ -173,7 +173,8 @@ It registers the `subagent-codex` row, the native `codex` subagent provider, and
 `subagent_codex` tool, and supplies its own pinned Codex CLI payload; native Codex login and
 settings remain authoritative. The OpenSpec change-delegation guidance calls `subagent_codex`. The setup bundle does not depend on or
 vendor the native plugin, so a standalone setup install enables **Codex subagent** separately from
-the Plugins page (or `dsh plugin add @deepseek-ai/dsh-subagent-codex@<dshVersion>`). Installing it
+the Plugins page (or `dsh plugin add @deepseek-ai/dsh-subagent-codex@<dshVersion>`). A registry
+bundle already pinned to another DSH version is updated to the running runtime version. Installing it
 does not enable the optional full-access profile override documented in
 [native-codex-full-access.md](native-codex-full-access.md). If the registry install fails, the
 installer warns and finishes the rest of the setup; rerun it to retry the Codex bundle.
