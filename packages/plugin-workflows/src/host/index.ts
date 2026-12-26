@@ -6609,6 +6609,37 @@ export function apply(
     for (const proof of prepared.fileProofs) {
       if (recoveredFileFingerprint(workspace, proof.path) !== proof.digest) return undefined
     }
+    const provenPaths = new Set(prepared.fileProofs.map((proof) => proof.path))
+    const provenChanges = new Set<string>()
+    for (const proof of prepared.fileProofs) {
+      const match = /^openspec\/changes\/([^/]+)\//u.exec(proof.path)
+      if (match !== null && CHANGE_NAME.test(match[1] ?? '')) provenChanges.add(match[1] ?? '')
+    }
+    for (const change of provenChanges) {
+      const root = `openspec/changes/${change}`
+      const walkArtifacts = (directory: string): boolean => {
+        try {
+          for (const entry of readdirSync(
+            join(workspace, ...root.split('/'), ...directory.split('/').filter(Boolean)),
+            { withFileTypes: true },
+          )) {
+            const path = directory === '' ? entry.name : `${directory}/${entry.name}`
+            if (path === 'reviews' || path.startsWith('reviews/') || containsHarnessState(path)) {
+              continue
+            }
+            if (entry.isDirectory()) {
+              if (!walkArtifacts(path)) return false
+            } else if (entry.isFile() && !provenPaths.has(`${root}/${path}`)) {
+              return false
+            }
+          }
+        } catch {
+          return false
+        }
+        return true
+      }
+      if (!walkArtifacts('')) return undefined
+    }
     if (prepared.recordProof !== undefined) {
       const proof = prepared.recordProof
       const record = await readUnitReviewRecord(
