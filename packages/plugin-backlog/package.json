@@ -40,19 +40,19 @@
     "assets/backlog-dependency-update/SKILL.md"
   ],
   "engines": {
-    "dsh": ">=0.3.0-rc.5"
+    "dsh": ">=0.4.0-rc.1"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.2.1"
+    "@deepseek-ai/cordis": "~4.3.0"
   },
   "dependencies": {
     "@dsh-studio/plugin-dependencies": "11.0.0-rc18",
     "yaml": "2.9.1"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.2.1",
-    "@deepseek-ai/dsh-skill": "0.3.0-rc.5",
-    "@deepseek-ai/dsh-tools": "0.3.0-rc.5"
+    "@deepseek-ai/cordis": "4.3.0",
+    "@deepseek-ai/dsh-skill": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-tools": "0.4.0-rc.1"
   },
   "dsh": {
     "bundle": {

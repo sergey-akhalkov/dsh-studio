@@ -159,7 +159,6 @@ These are optional bundles shipped with DSH versions inside the supported `engin
 installer selects them; the setup bundle does not duplicate their rows or add them itself.
 
 - **Tool worktree** — `@deepseek-ai/dsh-experimental-tool-worktree`
-- **Ralph** — `@deepseek-ai/dsh-experimental-ralph-bundle`
 - **Custom plugin markets** — `@deepseek-ai/dsh-experimental-plugin-market-bundle`
 - **Session search** — `@deepseek-ai/dsh-experimental-session-search`
 - **Terminal** — `@deepseek-ai/dsh-experimental-terminal-bundle`

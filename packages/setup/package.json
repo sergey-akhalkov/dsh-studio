@@ -11,7 +11,7 @@
     "locale/*.json"
   ],
   "engines": {
-    "dsh": ">=0.3.0-rc.5"
+    "dsh": ">=0.4.0-rc.1"
   },
   "dependencies": {
     "@dsh-studio/plugin-admin-indicator": "11.0.0-rc18",

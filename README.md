@@ -39,7 +39,7 @@ setup or individual plugins for a given plugin, never both, because both mount t
 ![DeepSeek Harness Discover tab showing the dsh-setup market index with the setup bundle and plugin entries](docs/images/discover-market.png)
 
 Installing the **dsh-studio** entry from Discover mounts the setup and its plugin rows, but it does
-not enable the other shipped DSH bundles (tool worktree, Ralph, session search, terminal). Enable
+not enable the other shipped DSH bundles (tool worktree, session search, terminal). Enable
 them in **Plugins**, or use the full-setup command below. See
 [Shipped DSH bundles](#shipped-dsh-bundles).
 
@@ -143,8 +143,6 @@ duplicate their rows:
 
 - **Tool worktree** (`@deepseek-ai/dsh-experimental-tool-worktree`) — per-agent git worktrees, so
   separate agents write without touching the same checkout.
-- **Ralph** (`@deepseek-ai/dsh-experimental-ralph-bundle`) — fresh-agent iteration rounds toward one
-  immutable objective.
 - **Custom plugin markets** (`@deepseek-ai/dsh-experimental-plugin-market-bundle`) — the **Discover**
   tab and external market-index sources.
 - **Session search** (`@deepseek-ai/dsh-experimental-session-search`) — search across prior sessions.

@@ -86,6 +86,69 @@ function threadMetadataOf(value: unknown): {
 }
 
 /**
+ * Structured output moved out of the DSH 0.4 subagent result contract. Keep
+ * accepting the legacy provider field when a runtime supplies it, and recover
+ * the requested JSON from the final assistant text on runtimes that do not.
+ */
+function structuredResultOf(value: unknown): unknown {
+  if (typeof value !== 'object' || value === null) return undefined
+  return (value as { structured?: unknown }).structured
+}
+
+function schemaPrompt(prompt: string, schema: unknown): string {
+  return `${prompt}\n\nReturn the final result as one JSON value that conforms to this JSON Schema. Output only the JSON value, with no Markdown fence or surrounding text.\n${JSON.stringify(schema)}`
+}
+
+function parseStructuredText(text: string | undefined): unknown {
+  if (text === undefined) return undefined
+  let candidate = text.trim()
+  const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/i.exec(candidate)
+  if (fenced?.[1] !== undefined) candidate = fenced[1].trim()
+  try {
+    return JSON.parse(candidate)
+  } catch {
+    // A model may wrap the only JSON value in a short sentence. Try the outer
+    // object or array before reporting that no structured result exists.
+  }
+  const values: unknown[] = []
+  let start = -1
+  let depth = 0
+  let inString = false
+  let escaped = false
+  for (let index = 0; index < candidate.length; index += 1) {
+    const char = candidate[index]
+    if (inString) {
+      if (escaped) escaped = false
+      else if (char === '\\') escaped = true
+      else if (char === '"') inString = false
+      continue
+    }
+    if (depth > 0 && char === '"') {
+      inString = true
+      continue
+    }
+    if (char === '{' || char === '[') {
+      if (depth === 0) start = index
+      depth += 1
+      continue
+    }
+    if ((char === '}' || char === ']') && depth > 0) {
+      depth -= 1
+      if (depth !== 0) continue
+      try {
+        values.push(JSON.parse(candidate.slice(start, index + 1)))
+      } catch {
+        // Ignore prose braces that do not form a JSON container.
+      }
+      start = -1
+    }
+  }
+  // An example followed by a different final value is ambiguous. Never pick
+  // the first object just because it parses.
+  return values.length === 1 ? values[0] : undefined
+}
+
+/**
  * A local provider is continuable under either DSH declaration: the legacy
  * `prepareContinuable()` method or DSH 0.3's `continuable = true` flag.
  */
@@ -763,8 +826,15 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
           // delegate: DSH delivers the settlement notice to the direct parent,
           // which must survive the delegate that happened to start the review.
           parent: role === undefined ? agent : rootAgent,
-          prompt: [{ type: 'text', text: request.prompt }],
-          ...(request.schema === undefined ? {} : { outputSchema: request.schema as never }),
+          prompt: [
+            {
+              type: 'text',
+              text:
+                request.schema === undefined
+                  ? request.prompt
+                  : schemaPrompt(request.prompt, request.schema),
+            },
+          ],
           ...(Object.keys(options).length === 0 ? {} : { agentOptions: options as never }),
           ...(request.cwd === undefined ? {} : { cwd: request.cwd }),
           signal: controller,
@@ -887,11 +957,18 @@ export function hostSubagentRunner(runtime: SubagentRuntime, agent: Agent): Revi
             ...(diagnostic === undefined ? {} : { diagnostic }),
           })
         }
+        const nativeStructured = structuredResultOf(result)
+        const structured =
+          nativeStructured !== undefined
+            ? nativeStructured
+            : request.schema === undefined
+              ? undefined
+              : parseStructuredText(text)
         return {
           childId,
           completed: result.stopReason === 'completed',
           ...(text === '' ? {} : { text }),
-          ...(result.structured === undefined ? {} : { result: result.structured }),
+          ...(structured === undefined ? {} : { result: structured }),
           ...(diagnostic === undefined ? {} : { error: diagnostic }),
           ...threadMetadataOf(result),
         }

@@ -330,7 +330,7 @@ rows:
     group: engine
     shape: range
     runtime: dsh
-    range: ">=0.3.0-rc.5"
+    range: ">=0.4.0-rc.1"
     includePrerelease: true
     source:
       kind: github
@@ -339,8 +339,8 @@ rows:
       document: dsh.json
       field: enginesDsh
     covers:
-      "@deepseek-ai/dsh-brand": 0.3.0-rc.5
-      "@deepseek-ai/dsh-sdk-protocol": 0.3.0-rc.5
+      "@deepseek-ai/dsh-brand": 0.4.0-rc.1
+      "@deepseek-ai/dsh-sdk-protocol": 0.4.0-rc.1
     update:
       class: machine
       command: "Update DeepSeek Harness to a runtime inside {range}"
