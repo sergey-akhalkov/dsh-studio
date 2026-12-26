@@ -432,7 +432,7 @@ describe('checkOwnerRowsPreserved retired owner rows', () => {
     ).toEqual([])
   })
 
-  it('still reports a disappeared active dsh-studio-goal-continuity row', () => {
+  it('accepts the removed goal supervisor rows and presets as retired', () => {
     const current = '- id: dsh-studio-goal-continuity\n  config:\n    autoGoal: substantial\n'
     expect(
       checkOwnerRowsPreserved(
@@ -442,10 +442,17 @@ describe('checkOwnerRowsPreserved retired owner rows', () => {
         undefined,
         RETIRED_OWNER_ROWS,
       ),
-    ).toEqual(['owner row "dsh-studio-goal-continuity" disappeared after installation'])
+    ).toEqual([])
+    for (const row of [
+      'dsh-studio-goal-controller',
+      'preset-goal-reviewer',
+      'preset-goal-evaluator',
+    ]) {
+      expect(checkOwnerRowsPreserved([row], '', '', undefined, RETIRED_OWNER_ROWS)).toEqual([])
+    }
   })
 
-  it('keeps every active owner row required alongside the legacy goal row', () => {
+  it('keeps active owner rows required alongside a retired goal row', () => {
     const baseline = `${DUMP}- id: dsh-studio-goal-continuity\n  config:\n    autoGoal: substantial\n`
     expect(
       checkOwnerRowsPreserved(
@@ -455,10 +462,7 @@ describe('checkOwnerRowsPreserved retired owner rows', () => {
         undefined,
         RETIRED_OWNER_ROWS,
       ),
-    ).toEqual([
-      'owner row "ui-theme" disappeared after installation',
-      'owner row "dsh-studio-goal-continuity" disappeared after installation',
-    ])
+    ).toEqual(['owner row "ui-theme" disappeared after installation'])
   })
 })
 
