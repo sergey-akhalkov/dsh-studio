@@ -210,15 +210,6 @@ importers:
         specifier: 0.3.0-rc.5
         version: 0.3.0-rc.5(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.3.0-rc.5(@deepseek-ai/cordis@4.2.1))(@deepseek-ai/dsh-llm@0.3.0-rc.5(@deepseek-ai/cordis@4.2.1)(@deepseek-ai/dsh-error@0.3.0-rc.5(@deepseek-ai/cordis@4.2.1)))(@deepseek-ai/dsh-scope@0.3.0-rc.5(@deepseek-ai/cordis@4.2.1))
 
-  packages/plugin-live-jobs:
-    devDependencies:
-      '@deepseek-ai/cordis':
-        specifier: 4.2.1
-        version: 4.2.1
-      '@deepseek-ai/dsh-client-ui-primitives':
-        specifier: 0.3.0-rc.5
-        version: 0.3.0-rc.5(@deepseek-ai/cordis@4.2.1)
-
   packages/plugin-loop-guard:
     devDependencies:
       '@deepseek-ai/cordis':

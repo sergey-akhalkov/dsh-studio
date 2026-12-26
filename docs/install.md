@@ -568,6 +568,8 @@ id. The setup never rewrites the profile patch:
 - `dsh-setup-settings` and `dsh-studio-settings` were removed with the `DSH setup` settings page
   plugin. Both ids are inert without that package. Plugin settings live in the profile patch: remove
   any leftover override for the removed page and edit the affected plugin row there instead.
+- `dsh-studio-live-jobs` was removed with the live background jobs plugin. The id is inert without
+  that package. Remove any leftover override for the removed row.
 - `dsh-setup-verification-gate` and `dsh-studio-verification-gate` are the removed verification-gate
   row. Both load as no-ops. Verification is configured on the `dsh-studio-workflows` row with
   `verify.commands` and `verify.maxBlocks`; a profile that selected the standalone
