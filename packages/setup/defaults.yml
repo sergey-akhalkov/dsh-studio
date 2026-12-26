@@ -65,17 +65,6 @@
 - id: dsh-studio-observability
   config:
     rows:
-      - id: workflows
-        label: Workflows
-        kind: signal
-        trigger: a workflow definition runs, a review starts, or an owned gate steers a message
-        goal: one workflow engine owns reviews and gates
-        match:
-          - tool: workflows
-          - sourceKind: workflows-gate
-        eligible:
-          - tool: edit
-          - tool: write
       - id: loop-guard
         label: Loop guard
         kind: signal
@@ -192,52 +181,6 @@
 # invocation asks the owner to provision the retro labels and the weekly task.
 - id: dsh-studio-session-retro
   disabled: true
-# The workflows engine owns the checkpoint, review, work-progress, lane and
-# verification closes in this release. The verify definition has no shipped
-# commands until a profile configures them.
-- id: dsh-studio-workflows
-  config:
-    checkpointApplicability:
-      minToolCalls: 4
-      requireWrite: true
-      bottleneckAge: 2
-      stepInterval: 40
-      enforceParallel: true
-    verify:
-      commands: []
-      maxBlocks: 8
-    reviewers:
-      codex:
-        provider: codex
-        fallback: flash
-      flash:
-        provider: spawn
-        model: deepseek-flash
-        reasoningEffort: max
-    # Reviews start only from an explicit workflows call; the close gate and the
-    # panel still report every due unit. Set true to restore automatic starts.
-    reviewAutostart: false
-    reviewQueue:
-      enabled: true
-      maxAttempts: 3
-      baseDelayMs: 5000
-      maxDelayMs: 60000
-    timeouts:
-      review: 1800000
-    # Continuous execution stays disabled in the shipped setup until isolated
-    # running-Host qualification proves unattended execution capabilities.
-    # The Host refuses enabled: true while that qualification is negative.
-    continuousExecution:
-      enabled: false
-      maxWriteLanes: 8
-      assessmentIntervalSeconds: 900
-    # Session Execution Review is always on setup-wide for ordinary sessions
-    # and subagents at each 30 accumulated active minutes. Rollback disables
-    # this flag and keeps every other Workflows setting and retained records.
-    sessionReview:
-      enabled: true
-      activeIntervalMinutes: 30
-
 # Worktree cleanup: a safe daily sweep over merged and clean lane worktrees.
 # A configuration patch replaces the whole object, so every key is restated.
 - id: dsh-studio-worktrees

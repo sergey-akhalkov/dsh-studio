@@ -49,8 +49,8 @@ skip only the affected-module Vitest step:
   (`typecheck`, `lint`, `build`, `gen:check`, `validate:repo`) instead of `pnpm verify:changed` and
   does not invoke `scripts/affected-tests.ts`;
 - in CI, the policy decided in the `versions` job sets `skip_tests=true`, and the validate job omits
-  `Unit tests (affected modules)`. Build drift, typecheck, lint, the parity check, repository
-  validation, review audit, and the setup/composition validators when affected still run and block
+  `Unit tests (affected modules)`. Build drift, typecheck, lint, repository
+  validation, and the setup/composition validators when affected still run and block
   publication.
 
 Stable releases, pull requests, ordinary pushes carrying an already-bumped rc version, and manual
@@ -126,7 +126,7 @@ issue set, and no competing release pull request or unfinished release.
   command timeout bound (`RELEASE_TIMEOUT_MS`) instead of the two-minute default, covering a full
   `pnpm validate` pass at the configured pool (measured test phase 794 s, whole pass 1026.5 s)
   while preserving caller cancellation and the checkout lock heartbeat. The Host then runs in order
-  `pnpm build`, `pnpm validate`, `pnpm reviews:check --all`, `pnpm validate:composition`,
+  `pnpm build`, `pnpm validate`, `pnpm validate:composition`,
   `pnpm validate:installer`, `pnpm dogfood`, `pnpm gen:check`, and the dry-run `pnpm issues:close`
   against the planned baseline tag, whose issue set must match the plan. A failed or timed-out stage
   creates no commit. The Host stages only

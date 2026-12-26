@@ -56,6 +56,8 @@ export const RETIRED_OWNER_ROWS: ReadonlySet<string> = new Set([
   'dsh-studio-notifications',
   // The live background jobs plugin was removed; overrides for its row are inert.
   'dsh-studio-live-jobs',
+  // The workflows plugin was removed; overrides for its row are inert.
+  'dsh-studio-workflows',
 ])
 
 /** The pre-rebrand goal-continuity row id, accepted as retired without config migration. */

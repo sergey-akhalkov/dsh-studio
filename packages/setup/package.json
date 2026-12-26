@@ -36,7 +36,6 @@
     "@dsh-studio/plugin-selection-sync": "11.0.0-rc18",
     "@dsh-studio/plugin-session-retro": "11.0.0-rc18",
     "@dsh-studio/plugin-telegram": "11.0.0-rc18",
-    "@dsh-studio/plugin-workflows": "11.0.0-rc18",
     "@dsh-studio/plugin-working-principles": "11.0.0-rc18",
     "@dsh-studio/plugin-worktrees": "11.0.0-rc18",
     "@deepseek-ai/schemastery": "~3.18.5",
@@ -68,7 +67,6 @@
     "@dsh-studio/plugin-selection-sync",
     "@dsh-studio/plugin-session-retro",
     "@dsh-studio/plugin-telegram",
-    "@dsh-studio/plugin-workflows",
     "@dsh-studio/plugin-working-principles",
     "@dsh-studio/plugin-worktrees"
   ],

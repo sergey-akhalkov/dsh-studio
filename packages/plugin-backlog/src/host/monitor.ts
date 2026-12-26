@@ -2399,7 +2399,7 @@ function requireReceipts(deps: MonitorToolDeps): AutomationReceiptApi {
   const receipts = deps.receipts()
   if (receipts === undefined) {
     fail(
-      'the workflows automation receipt service is unavailable; enable the dsh-studio-workflows row and start a fresh session',
+      'the workflows automation receipt service is unavailable; the Workflows plugin is not installed',
     )
   }
   return receipts

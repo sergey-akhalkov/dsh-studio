@@ -1815,7 +1815,7 @@ async function readLive(deps, root, repository, token, number, now, signal) {
 function requireReceipts(deps) {
     const receipts = deps.receipts();
     if (receipts === undefined) {
-        fail('the workflows automation receipt service is unavailable; enable the dsh-studio-workflows row and start a fresh session');
+        fail('the workflows automation receipt service is unavailable; the Workflows plugin is not installed');
     }
     return receipts;
 }

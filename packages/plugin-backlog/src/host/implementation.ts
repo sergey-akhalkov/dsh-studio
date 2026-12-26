@@ -2139,7 +2139,7 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
     }
     if (input.reviews === undefined) {
       fail(
-        'the workflows review status service is unavailable; enable the dsh-studio-workflows row and start a fresh session',
+        'the workflows review status service is unavailable; the Workflows plugin is not installed',
       )
     }
     const summaries = await input.reviews.summaries(workspace, [input.change])
@@ -2579,7 +2579,7 @@ export async function laneReviews(input: {
   const assignmentStatus = input.reviews.assignmentStatus
   if (assignmentStatus === undefined) {
     fail(
-      'the workflows review status service cannot report assignment-bound verdicts; update the dsh-studio-workflows row and start a fresh session',
+      'the workflows review status service cannot report assignment-bound verdicts; the installed Workflows plugin is incompatible or unavailable',
     )
   }
   const initialAssignment = await readStateJson<LaneAssignment>(
@@ -3470,7 +3470,7 @@ async function verifyIntegratedReviews(input: {
   const assignmentStatus = input.reviews.assignmentStatus
   if (assignmentStatus === undefined) {
     fail(
-      'the workflows review status service cannot report assignment-bound verdicts; update the dsh-studio-workflows row and start a fresh session',
+      'the workflows review status service cannot report assignment-bound verdicts; the installed Workflows plugin is incompatible or unavailable',
     )
   }
   const journal = await readJournal(input.root)
@@ -5109,7 +5109,7 @@ async function requireIntegrationPass(
     return {
       ok: false,
       reason:
-        'the workflows integration review status is unavailable; enable the dsh-studio-workflows row and start a fresh session',
+        'the workflows integration review status is unavailable; the Workflows plugin is not installed',
     }
   }
   const workspace = await resolveChangeWorkspace({
@@ -7228,7 +7228,7 @@ function requireReceipts(deps: ImplementationToolDeps): AutomationReceiptApi {
   const receipts = deps.receipts()
   if (receipts === undefined) {
     fail(
-      'the workflows automation receipt service is unavailable; enable the dsh-studio-workflows row and start a fresh session',
+      'the workflows automation receipt service is unavailable; the Workflows plugin is not installed',
     )
   }
   return receipts
@@ -7238,7 +7238,7 @@ function requireReviews(deps: ImplementationToolDeps): ReviewStatusApi {
   const reviews = deps.reviews()
   if (reviews === undefined) {
     fail(
-      'the workflows review status service is unavailable; enable the dsh-studio-workflows row and start a fresh session',
+      'the workflows review status service is unavailable; the Workflows plugin is not installed',
     )
   }
   return reviews

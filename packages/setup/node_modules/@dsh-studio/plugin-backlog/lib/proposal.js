@@ -1197,7 +1197,7 @@ export async function openProposal(input) {
         fail(`openspec validate ${name} --strict failed: ${firstLine(validated.stdout || validated.stderr)}`);
     }
     if (input.reviews === undefined) {
-        fail('the workflow review status service is unavailable; enable the dsh-studio-workflows row and start a fresh session');
+        fail('the workflow review status service is unavailable; the Workflows plugin is not installed');
     }
     const summaries = await input.reviews.summaries(input.root, [name]);
     const gate = wholeSpecGate(summaries[name], name);

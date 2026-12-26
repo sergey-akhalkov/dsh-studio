@@ -106,18 +106,6 @@
     - id: dsh-studio-telegram
       name: "@dsh-studio/plugin-telegram"
       disabled: true
-    - id: dsh-studio-workflows
-      name: "@dsh-studio/plugin-workflows"
-      config:
-        checkpointApplicability:
-          minToolCalls: 4
-          requireWrite: true
-          bottleneckAge: 2
-          stepInterval: 40
-          enforceParallel: true
-        verify:
-          commands: []
-          maxBlocks: 8
     - id: dsh-studio-working-principles
       name: "@dsh-studio/plugin-working-principles"
     - id: dsh-studio-worktrees
@@ -158,17 +146,6 @@
 - id: dsh-studio-observability
   config:
     rows:
-      - id: workflows
-        label: Workflows
-        kind: signal
-        trigger: a workflow definition runs, a review starts, or an owned gate steers a message
-        goal: one workflow engine owns reviews and gates
-        match:
-          - tool: workflows
-          - sourceKind: workflows-gate
-        eligible:
-          - tool: edit
-          - tool: write
       - id: loop-guard
         label: Loop guard
         kind: signal
@@ -260,40 +237,6 @@
     timed: true
     timeout: 300
     skillWatchMaxProjects: 4
-- id: dsh-studio-workflows
-  config:
-    checkpointApplicability:
-      minToolCalls: 4
-      requireWrite: true
-      bottleneckAge: 2
-      stepInterval: 40
-      enforceParallel: true
-    verify:
-      commands: []
-      maxBlocks: 8
-    reviewers:
-      codex:
-        provider: codex
-        fallback: flash
-      flash:
-        provider: spawn
-        model: deepseek-flash
-        reasoningEffort: max
-    reviewAutostart: false
-    reviewQueue:
-      enabled: true
-      maxAttempts: 3
-      baseDelayMs: 5000
-      maxDelayMs: 60000
-    timeouts:
-      review: 1800000
-    continuousExecution:
-      enabled: false
-      maxWriteLanes: 8
-      assessmentIntervalSeconds: 900
-    sessionReview:
-      enabled: true
-      activeIntervalMinutes: 30
 - id: dsh-studio-worktrees
   config:
     staleDays: 7

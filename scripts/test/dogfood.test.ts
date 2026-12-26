@@ -409,6 +409,16 @@ describe('checkOwnerRowsPreserved retired owner rows', () => {
     expect(checkOwnerRowsPreserved(ids, '', '', new Set(), RETIRED_OWNER_ROWS)).toEqual([])
   })
 
+  it('accepts the retired workflows row when it disappears or stays absent', () => {
+    const ids = ['dsh-studio-workflows']
+    const workflowsRow =
+      "- id: dsh-studio-workflows\n  name: '@dsh-studio/plugin-workflows'\n  disabled: true\n"
+    expect(checkOwnerRowsPreserved(ids, workflowsRow, '', new Set(), RETIRED_OWNER_ROWS)).toEqual(
+      [],
+    )
+    expect(checkOwnerRowsPreserved(ids, '', '', new Set(), RETIRED_OWNER_ROWS)).toEqual([])
+  })
+
   it('still fails when a non-retired owner-patched row disappears', () => {
     expect(checkOwnerRowsPreserved(['ui-theme'], DUMP, '', undefined, RETIRED_OWNER_ROWS)).toEqual([
       'owner row "ui-theme" disappeared after installation',

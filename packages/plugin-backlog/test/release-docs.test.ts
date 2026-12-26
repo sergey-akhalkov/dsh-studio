@@ -25,7 +25,6 @@ describe('daily release documentation and skills', () => {
       'docs/release-notes/v<V>.md',
       'pnpm build',
       'pnpm validate',
-      'pnpm reviews:check --all',
       'pnpm validate:composition',
       'pnpm validate:installer',
       'pnpm dogfood',

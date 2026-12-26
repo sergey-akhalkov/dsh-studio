@@ -5,7 +5,6 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertReportedCapability, capabilitySpecVersion, limitConcurrency, listWorkspaceCapabilityRows, readCapabilityOverview, readWorkspaceCapability, readWorkspaceCapabilityExtra, readWorkspaceCapabilityHeader, readWorkspaceChange, readWorkspaceChangeBodies, readWorkspaceChangeCommit, readWorkspaceChangeDeltas, readWorkspaceChangeExtra, readWorkspaceChangeHeader, readWorkspaceChangeTasks, UnreportedItemError, unreportedArchivedChangeMessage, unreportedChangeMessage, } from './change-detail.js';
 import { archiveWorkspaceChange, changePhase, enrichActiveChanges, enrichArchivedChanges, listWorkspaceCapabilities, listWorkspaceChanges, NO_LOCAL_ROOT_MESSAGE, readActiveWorkspaceRows, readWorkspaceChangeRows, scanArchiveProducers, } from './change-list.js';
-import { registerWorkflowsContribution } from './workflows.js';
 import { WorkspaceReads } from './workspace-reads.js';
 /**
  * OpenSpec plugin: registers the six generated core skills from a pinned
@@ -196,7 +195,6 @@ export function apply(ctx, config = {}) {
     if (config.alwaysOn !== false)
         registerDelegationSection(ctx);
     registerChangeRoute(ctx);
-    registerWorkflowsContribution(ctx);
 }
 /**
  * Read-only fetch routes the Client picker and panel ask for the session

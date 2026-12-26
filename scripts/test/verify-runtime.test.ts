@@ -88,7 +88,7 @@ describe('cli pre-flight', () => {
     spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8' }).status ?? 1
 
   it('refuses a directory and a missing file before launching Vitest', () => {
-    expect(runCli(['packages/plugin-workflows/test'])).toBe(2)
+    expect(runCli(['packages/plugin-rtk/test'])).toBe(2)
     expect(runCli(['no-such-file.test.ts'])).toBe(2)
   })
 })

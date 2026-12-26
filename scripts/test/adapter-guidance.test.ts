@@ -77,18 +77,16 @@ describe('setup change-delegation defaults', () => {
     readFileSync(join(repoRoot, 'packages', 'setup', 'defaults.yml'), 'utf8'),
   )
 
-  it('pins the native Codex reviewer and mounts the rule on the OpenSpec row', () => {
+  it('ships no Workflows row and mounts the rule on the OpenSpec row', () => {
     const codex = defaults.find((entry) => entry.id === 'dsh-studio-codex-subagent')
     expect(codex).toBeUndefined()
     const workflows = defaults.find((entry) => entry.id === 'dsh-studio-workflows')
-    expect(workflows?.config?.reviewers).toMatchObject({
-      codex: { provider: 'codex', fallback: 'flash' },
-      flash: { provider: 'spawn', model: 'deepseek-flash', reasoningEffort: 'max' },
-    })
+    expect(workflows).toBeUndefined()
     const observability = defaults.find((entry) => entry.id === 'dsh-studio-observability')
     const rows = observability?.config?.rows as
       | Array<{ id: string; mounted?: Record<string, string> }>
       | undefined
+    expect(rows?.find((row) => row.id === 'workflows')).toBeUndefined()
     expect(rows?.find((row) => row.id === 'openspec')?.mounted).toEqual({
       section: 'dsh-studio:change-delegation',
       skill: 'openspec-propose',
