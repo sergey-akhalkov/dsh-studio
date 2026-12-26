@@ -17,8 +17,8 @@
     "@deepseek-ai/dsh-experimental-inspector-profile",
     "@deepseek-ai/dsh-timeline",
     "@deepseek-ai/dsh-session-auto-resume",
-    "@dsh-studio/setup",
-    "@deepseek-ai/dsh-subagent-codex"
+    "@deepseek-ai/dsh-subagent-codex",
+    "@dsh-studio/setup"
   ],
   "plugins": {
     "dsh-studio-admin-indicator": true,
