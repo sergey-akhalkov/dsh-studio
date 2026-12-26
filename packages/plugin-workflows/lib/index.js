@@ -6791,26 +6791,7 @@ export function apply(ctx, config = {}, observers) {
                         });
                     },
                     isDuplicate: (key) => sessionSeen.has(key),
-                    suppressSyntheticRepeat: (definition) => definition.trigger.mode === 'active' &&
-                        definition.trigger.kind === 'turn.stopping' &&
-                        definition.trigger.applicability !== 'checkpoint-required' &&
-                        definition.trigger.applicability !== 'code-write',
-                    startRun: async (definition, matched) => {
-                        if (definition.trigger.applicability !== 'checkpoint-required' &&
-                            definition.trigger.applicability !== 'code-write') {
-                            return { ok: false, reason: 'synthetic repeat is observational only' };
-                        }
-                        if (stopped())
-                            return { ok: false, reason: 'the turn was stopped' };
-                        const extraContext = definition.id === 'retro' &&
-                            matched.turn !== undefined &&
-                            matched.session !== undefined
-                            ? {
-                                checkpoint: `.dsh/work-checkpoints/${sessionHash(String(matched.session))}/${String(matched.turn)}.json`,
-                            }
-                            : {};
-                        return await startDefinitionRun(workspace, definition, definitionEvent, false, extraContext, stopped);
-                    },
+                    suppressSyntheticRepeat: (definition) => definition.trigger.mode === 'active' && definition.trigger.kind === 'turn.stopping',
                     markKey: (key) => sessionSeen.set(key, input.at),
                 });
                 for (const row of rows) {
@@ -8435,18 +8416,23 @@ export function apply(ctx, config = {}, observers) {
                         .then(async () => {
                         let outcome;
                         try {
-                            let attempts = 0;
+                            let blockedByEarlier = false;
                             for (;;) {
                                 const earlier = [
                                     ...(failedRecordApplications.get(inputSession)?.values() ?? []),
                                 ]
                                     .filter((entry) => entry.ticket < ticket && entry.workspace === workspace)
                                     .sort((left, right) => left.ticket - right.ticket);
-                                if (earlier.length === 0 || isCancelled())
+                                if (earlier.length === 0)
                                     break;
+                                if (isCancelled()) {
+                                    blockedByEarlier = true;
+                                    break;
+                                }
                                 for (const entry of earlier) {
                                     const replayOutcome = await entry.replay(signal).catch(() => 'failed');
-                                    if (replayOutcome === 'applied' || replayOutcome === 'skipped') {
+                                    if (!isCancelled() &&
+                                        (replayOutcome === 'applied' || replayOutcome === 'skipped')) {
                                         forgetFailedRecordApplication(inputSession, entry.ticket);
                                     }
                                     else {
@@ -8456,15 +8442,14 @@ export function apply(ctx, config = {}, observers) {
                                 if ([...(failedRecordApplications.get(inputSession)?.values() ?? [])].every((entry) => entry.ticket >= ticket || entry.workspace !== workspace)) {
                                     break;
                                 }
-                                attempts += 1;
-                                if (attempts >= 120)
-                                    break;
                                 await new Promise((resolve) => {
                                     const timer = setTimeout(resolve, 25);
                                     timer.unref?.();
                                 });
                             }
-                            outcome = await runApplication(resolvedInput, deferredStop, signal, isCancelled);
+                            outcome = blockedByEarlier
+                                ? 'skipped'
+                                : await runApplication(resolvedInput, deferredStop, signal, isCancelled);
                         }
                         catch (error) {
                             publishListenerError(workspace, error);

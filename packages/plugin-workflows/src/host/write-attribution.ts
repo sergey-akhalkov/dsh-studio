@@ -512,11 +512,14 @@ function maskBashExpressions(text: string): string {
     }
     const conditional = char === '[' && text[index + 1] === '['
     const arithmetic = char === '(' && text[index + 1] === '('
+    if (!conditional && !arithmetic) {
+      output += char
+      continue
+    }
     const before = text.slice(0, index)
-    const commandStart = /(?:^|[;&|()\n\r]|\b(?:if|elif|while|until|then|else|do)\s+)\s*$/u.test(
-      before,
-    )
-    if ((!conditional && !arithmetic) || !commandStart) {
+    const commandStart =
+      /(?:^|[;&|()\n\r]|\b(?:if|elif|while|until|then|else|do)\s+)\s*(?:!\s*)*$/u.test(before)
+    if (!commandStart) {
       output += char
       continue
     }
