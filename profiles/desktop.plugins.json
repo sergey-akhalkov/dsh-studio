@@ -32,7 +32,7 @@
     "dsh-studio-goal-continuity": false,
     "dsh-studio-goal-controller": false,
     "dsh-studio-hindsight": false,
-    "dsh-studio-huashu-design": false,
+    "dsh-studio-huashu-design": true,
     "dsh-studio-issue-triage": false,
     "dsh-studio-live-jobs": false,
     "dsh-studio-loop-guard": false,
