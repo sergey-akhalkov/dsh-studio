@@ -11547,6 +11547,17 @@ export function apply(ctx, config = {}, observers) {
     const commitResume = async (workspace, resumed, prior, sessionId, auth, entryGeneration, cancelled) => {
         if (cancelled?.() === true)
             return undefined;
+        if (prior !== undefined) {
+            const definition = (await definitionsFor(workspace)).find((entry) => entry.id === prior.definition.id);
+            const reviewStep = definition?.steps.find((step) => step.executor === 'review');
+            const change = typeof prior.context.name === 'string' ? prior.context.name : undefined;
+            if (reviewStep?.review?.scope === 'task' &&
+                change !== undefined &&
+                CHANGE_NAME.test(change) &&
+                !reviewedUnitCurrent(workspace, change, prior.context)) {
+                return undefined;
+            }
+        }
         if (prior?.status === 'failed' && prior.reason === TIMEOUT_OBLIGATION_REASON)
             return undefined;
         if (prior !== undefined &&
