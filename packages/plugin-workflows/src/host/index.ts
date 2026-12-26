@@ -12338,8 +12338,7 @@ export function apply(
             pluginDisposed ||
             exec.signal?.aborted === true ||
             sessionGeneration(resultSession) !== resultGeneration ||
-            (resultTurn !== undefined &&
-              (turnCancelled(resultSession, resultTurn) || turnEnded(resultSession, resultTurn))),
+            (resultTurn !== undefined && turnCancelled(resultSession, resultTurn)),
           false,
           statusRead,
         ).catch((error: unknown) => publishListenerError(workspace, error))
