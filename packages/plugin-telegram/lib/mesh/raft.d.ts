@@ -7,11 +7,22 @@ export declare class RaftError extends Error {
         cause?: unknown;
     });
 }
+export interface RaftPeerEndpoint {
+    readonly host: string;
+    readonly port: number;
+}
+/** Voter set and peer endpoints; `jointWith` marks an in-progress joint consensus change. */
+export interface RaftClusterConfig {
+    readonly voters: readonly string[];
+    readonly jointWith?: readonly string[];
+    readonly endpoints: Readonly<Record<string, RaftPeerEndpoint>>;
+}
 export interface LogEntry {
     readonly index: number;
     readonly term: number;
-    readonly command: unknown;
+    readonly command?: unknown;
     readonly noop?: true;
+    readonly config?: RaftClusterConfig;
 }
 export interface ProposalResult {
     readonly index: number;
@@ -83,6 +94,7 @@ export interface RaftStatus {
     readonly leaderId: string | null;
     readonly voters: readonly string[];
     readonly quorum: number;
+    readonly jointWith?: readonly string[];
     readonly commitIndex: number;
     readonly lastApplied: number;
     readonly lastLogIndex: number;
@@ -95,6 +107,10 @@ export interface RaftStatus {
 export interface RaftOptions<TState> {
     readonly id: string;
     readonly voters: readonly string[];
+    /** Initial endpoints for the constructor voters; static mTLS mode may omit them. */
+    readonly initialEndpoints?: Readonly<Record<string, RaftPeerEndpoint>>;
+    /** A new node that must receive a configuration entry containing itself before campaigning. */
+    readonly learner?: boolean;
     readonly transport: RaftTransport;
     readonly storage: RaftStorage;
     /** Builds the empty replicated state; committed entries are replayed onto it. */
@@ -111,11 +127,12 @@ export interface RaftOptions<TState> {
     readonly maxEntriesPerAppend?: number;
     /** Observes fatal storage/apply/protocol errors; never pass secrets to a logger. */
     readonly onError?: (error: unknown) => void;
+    /** Observes the active or joint configuration after it changes in the log. */
+    readonly onConfigChange?: (config: RaftClusterConfig) => void;
 }
+export declare function validateRaftClusterConfig(value: unknown): RaftClusterConfig;
 export declare class RaftNode<TState> {
     readonly id: string;
-    readonly voters: readonly string[];
-    readonly quorum: number;
     private readonly transport;
     private readonly storage;
     private readonly initialState;
@@ -129,6 +146,14 @@ export declare class RaftNode<TState> {
     private readonly rpcTimeoutMs;
     private readonly maxEntriesPerAppend;
     private readonly onError;
+    private readonly onConfigChange;
+    private readonly initialConfig;
+    private readonly initialLearner;
+    private clusterConfig;
+    private learnerValue;
+    private membershipBusy;
+    private readonly learners;
+    private readonly matchWaiters;
     private roleValue;
     private currentTerm;
     private votedForValue;
@@ -152,6 +177,7 @@ export declare class RaftNode<TState> {
     private electionToken;
     private electionVotes;
     private electedAt;
+    private handoffUntilValue;
     private active;
     private leaseEpoch;
     private activeSince;
@@ -160,6 +186,10 @@ export declare class RaftNode<TState> {
     private readonly pending;
     private readonly rpcCancels;
     constructor(options: RaftOptions<TState>);
+    get voters(): readonly string[];
+    get quorum(): number;
+    get jointWith(): readonly string[] | undefined;
+    get clusterEndpoints(): Readonly<Record<string, RaftPeerEndpoint>>;
     get role(): RaftRole;
     get term(): number;
     get leaderId(): string | null;
@@ -188,6 +218,14 @@ export declare class RaftNode<TState> {
      */
     assertActiveLeader(): LeaderLease;
     status(): RaftStatus;
+    get isLearner(): boolean;
+    /**
+     * Add one voter with a learner catch-up phase followed by joint consensus.
+     * Only an active leader may call this; voters are never removed.
+     */
+    addVoter(voterId: string, endpoint: RaftPeerEndpoint, timeoutMs?: number): Promise<void>;
+    private waitForMatch;
+    private appendConfigEntry;
     /** Inbound authenticated RequestVote handler for Raft peers. */
     handleRequestVote(input: RequestVoteRequest): Promise<RequestVoteResponse>;
     /** Inbound authenticated AppendEntries handler for Raft leaders. */
@@ -202,9 +240,16 @@ export declare class RaftNode<TState> {
     private kickApply;
     private applyLoop;
     private otherVoters;
-    private handoffDelayForCluster;
+    private replicationPeers;
     private termAt;
     private quorumContactAt;
+    private quorumSets;
+    private hasQuorum;
+    private canCampaign;
+    private configEquals;
+    private refreshConfigFromLog;
+    private resolveMatchWaiter;
+    private rejectMatchWaiters;
     private refreshActivity;
     private scheduleLeaseTimer;
     private scheduleHeartbeat;

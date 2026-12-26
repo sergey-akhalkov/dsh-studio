@@ -36,8 +36,8 @@ export declare function resolveMeshConfig(value: unknown, nodeId: string): MeshC
 /** Load PEM files only when this is a voting Hub candidate; files are machine-local. */
 export declare function loadMeshTls(config: MeshConfig): MeshTlsConfig;
 /** Every configured node is both a Connector and a Hub voter. */
-export declare function meshPeers(config: MeshConfig): readonly MeshPeerEndpoint[];
+export declare function meshPeers(config: Pick<MeshConfig, 'peers'>): readonly MeshPeerEndpoint[];
 /** Stable voter set: local node plus every configured peer. */
-export declare function meshVoters(nodeId: string, config: MeshConfig): readonly string[];
+export declare function meshVoters(nodeId: string, config: Pick<MeshConfig, 'peers'>): readonly string[];
 /** Quorum for the fixed voter set. */
 export declare function meshQuorum(voters: readonly string[]): number;

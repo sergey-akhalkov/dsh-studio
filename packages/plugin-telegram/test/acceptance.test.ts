@@ -257,7 +257,7 @@ describe('packaged-host acceptance', () => {
     const patch = parseYaml(readFileSync(join(setupDir, 'cordis.patch.yml'), 'utf8')) as unknown
     const row = setupRow(patch, 'dsh-studio-telegram')
     expect(row).toBeDefined()
-    expect(row?.disabled).toBe(true)
+    expect(row?.disabled).toBe(false)
     const rowConfig =
       typeof row?.config === 'object' && row.config !== null
         ? (row.config as Record<string, unknown>)
@@ -274,6 +274,7 @@ describe('packaged-host acceptance', () => {
         ownerId: 42,
         chatId: -100,
         instanceId: 'instance-a',
+        mesh: false,
       })
       const statePath = join(home, '.dsh-setup-telegram.json')
       const readState = (): Record<string, unknown> => {
@@ -372,6 +373,7 @@ describe('packaged-host acceptance', () => {
         ownerId: 42,
         chatId: -100,
         instanceId: 'instance-a',
+        mesh: false,
       })
       const statePath = join(home, '.dsh-setup-telegram.json')
       const readState = (): Record<string, unknown> => {

@@ -63,6 +63,10 @@ export interface HubOptions {
     readonly proposer: HubProposer;
     readonly peers: HubPeers;
     readonly telegram: HubTelegram;
+    /** Automatic LAN cluster enrollment; absent when only static membership is available. */
+    readonly cluster?: {
+        add(nodeId: string): Promise<string>;
+    };
 }
 /** The Hub runs on every candidate but only does I/O and commits while its lease is Active. */
 export declare class Hub {
@@ -81,6 +85,7 @@ export declare class Hub {
     private readonly retries;
     private readonly topicCreations;
     private readonly activePolls;
+    private readonly offeredCandidates;
     constructor(options: HubOptions);
     private get state();
     private get term();
@@ -106,6 +111,14 @@ export declare class Hub {
     /** Fetch peer status and sessions concurrently; offline machines remain visible as offline. */
     private machineViews;
     private enqueue;
+    /**
+     * Show newly discovered PCs to the owner as buttons. Only the active, bound Hub
+     * offers a candidate, and each candidate is offered once per leadership process.
+     */
+    offerClusterCandidates(candidates: readonly {
+        readonly nodeId: string;
+        readonly label: string;
+    }[]): Promise<readonly string[]>;
     private messageItem;
     private enqueueMessage;
     private registerActions;

@@ -1,18 +1,22 @@
 # Telegram bridge
 
-`@dsh-studio/plugin-telegram` (row `dsh-studio-telegram`) has two modes. The default **local bridge**
-mirrors one Host's DeepSeek Harness sessions into one private Telegram forum group: one topic per
-root session, assistant text messages and error notices (a message over the cap is split into
-ordered parts), inline keyboards for questions and approvals, each direct GUI prompt echoed as a
-quoted message, a General start notice with an **Open** action for each new root session,
-prior-conversation import when a topic is linked from selection, `/new <idea>` starting a root
-session from Telegram, and text typed in a topic going back to that session. It is Host-only and
-outbound-only for Telegram — the bridge long-polls `getUpdates` over HTTPS and never opens a public
-URL. The optional **LAN mesh** keeps every Host as a Connector and elects one active Hub for a shared
-bot and group; see [LAN mesh mode](#lan-mesh-mode).
+`@dsh-studio/plugin-telegram` (row `dsh-studio-telegram`) defaults to **automatic LAN mesh** when a
+Telegram configuration is present. Every configured Host is a Connector, Raft voter and standby Hub;
+one quorum-elected leader serves the shared bot and private forum group. One configured PC discovers
+other PCs with the plugin on the LAN and offers them to the owner as buttons in Telegram; selected
+PCs receive the bot token, owner id, chat id and cluster roster automatically and become full Hub
+candidates. No template, certificate bundle, OpenSSL or profile edit is needed on added PCs.
 
-The setup bundle ships the row **disabled**. It stays inert until the profile patch supplies the bot
-token, owner id, group id, and machine-local `instanceId` and enables it.
+Set `mesh: false` to use the original single-Host **local bridge**: one topic per root session,
+assistant text and error notices, inline keyboards for questions and approvals, quoted GUI prompt
+echoes, a General start notice with an **Open** action, prior-conversation import on selection,
+`/new <idea>`, and topic routing. An explicit `mesh` object selects the advanced static
+certificate-configured cluster documented below.
+
+The setup bundle **enables** the row by default. A profile patch with `token`, `ownerId` and `chatId`
+runs as a mesh member; `instanceId` defaults to the computer name. Without Telegram credentials the
+plugin only announces itself on the LAN as joinable and waits for the owner to add it from a
+configured Hub.
 
 ## Security model
 
@@ -27,12 +31,18 @@ token, owner id, group id, and machine-local `instanceId` and enables it.
   written into fixtures. The instance id is a non-secret machine-local name, persisted in the state
   file. Only the owner inside the bound group is served; other senders and other chats are counted
   without their content.
-- One instance is one bot, one private group, and one `instanceId`. Telegram allows one `getUpdates`
-  consumer per bot: never share a token between machines. A second host on the same token warns,
-  backs off, and keeps polling, and can lose updates, while the audience check cannot detect it —
-  Telegram presents one bot and one owner, so both hosts can pass with two members. Two distinct
-  bots in one group instead make the member count three, which the audience check refuses until one
-  bot is removed. Each machine gets its own bot, its own group, and its own instance id.
+- **Local bridge (`mesh: false`):** one instance is one bot, one private group, and one `instanceId`.
+  Telegram allows one `getUpdates` consumer per bot: never share a token between independent local
+  bridges. A second host on the same token warns, backs off, and keeps polling, and can lose
+  updates, while the audience check cannot detect it — Telegram presents one bot and one owner, so
+  both hosts can pass with two members. Two distinct bots in one group instead make the member count
+  three, which the audience check refuses until one bot is removed. Each local-bridge machine gets
+  its own bot, its own group, and its own instance id.
+- **Automatic and static mesh:** the shared bot token is deliberately present on every voter; only
+  the elected Hub polls Telegram. Automatic enrollment sends the token and owner/chat ids to a PC
+  only after the owner selects it in Telegram. Automatic mesh RPC uses TLS-PSK with a key derived
+  from that token (persistent credentials live in the Harness home), while the static certificate
+  mode uses per-node mutual-TLS identities. See [LAN mesh mode](#lan-mesh-mode).
 
 ## Setup
 
@@ -40,9 +50,9 @@ token, owner id, group id, and machine-local `instanceId` and enables it.
 2. Create a **private** group with topics enabled. The only human member is the owner. Add the bot
    and make it an administrator with the **Manage Topics** right. An administrator bot receives
    ordinary group messages, so no privacy-mode change is needed.
-3. Put the token, the owner's numeric user id, the group's numeric chat id (negative for a
-   supergroup), and a machine-local `instanceId` into the profile's `cordis.patch.yml`, enabling the
-   row:
+3. On the PC that owns the cluster configuration, put the token, the owner's numeric user id, and
+   the group's numeric chat id (negative for a supergroup) into the profile's `cordis.patch.yml`.
+   The row is enabled by default; `instanceId` is optional and defaults to the computer name:
 
    ```yaml
    - id: dsh-studio-telegram
@@ -51,23 +61,23 @@ token, owner id, group id, and machine-local `instanceId` and enables it.
        token: "<bot token from @BotFather>"
        ownerId: 123456789
        chatId: -1001234567890
-       instanceId: "desk"
+       instanceId: "desk" # optional; defaults to the computer name
    ```
 
    A configuration patch replaces the whole config object, so restate any option you change. The
    placeholders above are not values: use the real machine-local numbers, and keep them out of Git.
    The instance id is a non-secret name: 1–64 letters, digits, `.`, `_`, or `-`. It scopes the
    persisted binding.
-4. Start or reload the Harness host, then send `/start` in the group. On a fresh installation
-   `/start` persists the binding before any session content; an existing single-instance state file
-   can be adopted on this first start without `/start` (see Migrating an existing installation). A
-   different chat or instance cannot rebind. Once the audience check verifies the group, typing `/`
-   lists the bot's commands with short descriptions.
+4. Start or reload the Harness host. In automatic mesh mode the configured owner and chat are
+   pre-bound and the audience check verifies the group before any delivery; in local bridge mode
+   send `/start` in the group to persist the binding. Added PCs need no Telegram configuration:
+   install/enable the plugin there and select the PC from the configured Hub in Telegram.
 
 ## Multiple machines
 
-This section describes the default local bridge. In LAN mesh mode below one shared bot and group
-serve a static cluster of machines instead.
+This section describes the local bridge selected with `mesh: false`. The default automatic mesh and
+the advanced static certificate cluster are described under [LAN mesh mode](#lan-mesh-mode); in
+mesh mode one shared bot and group serve all cluster machines instead.
 
 One machine is one instance: exactly one bot token, one private group, and one `instanceId`. Never
 share a bot token between machines. Telegram allows one `getUpdates` consumer per bot, so the second
@@ -97,32 +107,33 @@ Never copy the token or the `.dsh-setup-telegram.json` state file between machin
 
 ## LAN mesh mode
 
-Add a `mesh` object to the same `dsh-studio-telegram` row to switch that Host from the local bridge
-to the symmetric cluster runtime. Every configured node runs a **Connector**, a Raft voter, and a
-hot-standby **Hub**. Only the elected leader with a valid quorum lease polls Telegram and sends
-messages. The others keep their local DSH sessions, report events and relay interactive requests;
-they never poll the shared bot.
+With a Telegram configuration and no explicit `mesh` object, the plugin runs the automatic mesh;
+`mesh: false` selects the local bridge, and a `mesh` object selects the static certificate mode.
+Every mesh node runs a **Connector**, a Raft voter, and a hot-standby **Hub**. Only the elected
+leader with a valid quorum lease polls Telegram and sends messages. The others keep their local DSH
+sessions, report events and relay interactive requests; they never poll the shared bot.
 
 ### Requirements and limits
 
-- Every node needs the same bot token, owner id, private forum chat id, CA and the unique
-  machine-local `instanceId`. The bot token is therefore stored on every candidate. Use OS account
-  and file permissions, and do not enable mesh mode on a machine that should not be able to become
-  Hub. Connector-only nodes without a token are not part of this version.
+- One configured PC starts the cluster with the bot token, owner id, chat id, and an `instanceId`
+  (default: computer name). Automatically joined PCs receive the same credentials from the active
+  Hub after the owner selects them in Telegram; they need no bot token entry. Every voter stores
+  the token. Use OS account and file permissions, and add only machines allowed to become Hub.
+  Connector-only voters without a token are not part of this version.
 - The group remains private with exactly the owner and the bot; the bot must be an administrator
   with **Manage Topics**. `/start` verifies member count, owner membership and bot administrator
   status; a membership update that breaks this rule suspends the binding. Membership and audience
   are rechecked on every new leadership term and at most every 60 seconds while active.
-- The voter set is static: the local `instanceId` plus every `mesh.peers[].id`. With one node the
-  node elects itself. Two nodes need both for quorum and do not fail over when one is down. Three
-  nodes tolerate one failure; five tolerate two. Sleeping laptops still count as voters, so use
-  only always-on machines as voters when possible.
-- Membership is an explicit one-time cluster bundle, not runtime LAN discovery. The bundle generator
-  creates one private CA and one mutual-TLS identity per node with `CN=<instanceId>` and SANs for
-  the configured host/IP; the installer on each PC selects its node, copies only that node's key
-  material and writes the profile automatically. The server requires a trusted client certificate
-  whose CN equals the configured node id, and the client pins the server CN to that peer id. Plain
-  HTTP mode does not exist.
+- Automatic membership starts with the one configured node, which elects itself. The active Hub
+  discovers joinable PCs on the LAN and adds the owner-selected ones through a learner catch-up and
+  joint consensus. With two voters both are needed for quorum; three tolerate one failure; five
+  tolerate two. Membership is add-only: sleeping or retired machines still count as voters. Static
+  mode lists its fixed voter set in every node's `mesh.peers`. Plain HTTP mode does not exist.
+- Automatic mode uses TLS with a 256-bit pre-shared key derived from the shared bot token and a
+  peer id bound into every RPC. Static mode uses the cluster bundle: a private CA, one mutual-TLS
+  identity per node with `CN=<instanceId>` and host/IP SANs, and the installer copies only the
+  local identity and writes the profile. Static mode requires a trusted client certificate whose
+  CN equals the peer id and pins the server CN.
 - The mesh supports text chat, root-session discovery and selection, `/new` with machine, workspace
   and preset selection, `/stop`, `/inbox`, relayed questions (buttons, custom reply for one
   ordinary single-select question, multi-select and multi-question Done batches), and approvals.
@@ -133,13 +144,68 @@ they never poll the shared bot.
   assumes bounded clock drift and process pauses; the runtime enforces a handoff delay of at least
   `max(pollTimeoutSec + 5 s, leaseDurationMs + rpcTimeoutMs + 1 s)`.
 
-### Automatic cluster installation
+### Automatic cluster setup (default)
 
-No manual OpenSSL commands or profile editing are needed on the worker PCs. On one trusted admin
-machine, write a machine-local cluster template outside Git. The template names every computer and
-contains the shared bot credentials. `computerName` is the Windows computer name (`$env:COMPUTERNAME`);
-the installer uses it to choose the local node automatically. `host` is the address peers use to
-reach that node; `ip` is optional when `host` is a DNS name and becomes an additional IP SAN.
+One PC, the **Hub owner**, is configured once with the bot token, `ownerId`, and `chatId` in its
+profile patch. No `mesh` block is needed. On every other PC, install the setup (or the Telegram plugin
+bundle) and enable the plugin; **do not enter the bot token there**. The setup enables the Telegram
+row by default. That PC only advertises itself as joinable on the LAN.
+
+1. Start the configured Hub PC. The plugin binds the configured chat automatically after the audience
+   check and listens on TCP `43170` for mesh RPC and UDP `43171` for discovery.
+2. On each other PC, start the Harness with the Telegram plugin enabled and no Telegram credentials.
+   The plugin listens on TCP `43172` for enrollment and broadcasts a joinable announcement on UDP
+   `43171` every 1.5 seconds.
+3. When the active Hub receives a joinable announcement, it sends the owner a Telegram message:
+   `Found PCs with the Telegram plugin on the LAN` with one button per PC. Tap the PCs you want to
+   add. Nothing is added without that selection.
+4. For each selected PC the Hub encrypts the bot token, `ownerId`, `chatId` and the current cluster
+   roster to that PC's announced X25519 key. The PC decrypts them, saves them under
+   `$DSH_HOME/telegram-mesh/auto/state.json` (owner-only file permissions where supported), starts its
+   mesh runtime and announces itself as a member. The Hub catches the new node up on the Raft log,
+   then adds it through a learner phase and joint consensus. All nodes receive the new voter list
+   and peer addresses in the replicated configuration entry; the new node becomes a full Hub
+   candidate and Connector.
+5. The Hub confirms the addition in Telegram. On later restarts the new PC reads its saved
+   credentials and Raft state and rejoins without profile changes or user input. When the leader
+   leaves, any voter can win the next election and poll Telegram; this is covered by the automatic
+   three-node test.
+
+The same process applies to any later PC that becomes visible while an active Hub is running. An
+announcement is only a hint: membership changes only through the leader and the Raft log.
+
+Requirements and caveats:
+
+- All cluster PCs must be on the same reachable LAN (or broadcast domain) and allow UDP `43171`,
+  TCP `43170`, and TCP `43172` during enrollment through their firewall. Discovery uses IPv4
+  broadcasts; routers that block broadcasts or isolate clients prevent discovery.
+- Automatic mode uses TLS-PSK for peer RPC: the 256-bit key is derived from the shared bot token,
+  and every RPC binds the peer id in the authenticated header. There are no certificate files or
+  OpenSSL command on any PC. Every voter can derive the same key, so a compromised voter can
+  impersonate another peer; the bot token is already shared by every voter. For per-node
+  certificates and CN pinning use the static certificate mode below.
+- Enrollment trusts the joining PC's LAN announcement (address and X25519 public key) and the
+  owner's Telegram selection. A passive LAN observer cannot read the encrypted bundle, but an active
+  attacker on the LAN could race or substitute an announcement. Run automatic enrollment only on a
+  trusted LAN; use static mTLS mode on hostile networks.
+- Membership is add-only and every voter counts, including a sleeping or removed machine. Two
+  voters need both for quorum; three tolerate one failure; five tolerate two. During the short
+  joint-consensus transition an old majority must be reachable, so a leader failure while adding a
+  voter can pause the cluster until that majority returns.
+- Old local-bridge state (`.dsh-setup-telegram.json`, its topic map and binding) is not migrated to
+  the mesh state directory. To stay on the local bridge, set `mesh: false` in the profile patch.
+
+### Advanced: static certificate mesh
+
+An explicit `mesh` object selects the static membership mode with per-node certificates. It needs a
+machine-local template and a generated bundle; none of this is needed for the default automatic
+mode above.
+
+On one trusted admin machine, write a machine-local cluster template outside Git. The template names
+every computer and contains the shared bot credentials. `computerName` is the Windows computer name
+(`$env:COMPUTERNAME`); the installer uses it to choose the local node automatically. `host` is the
+address peers use to reach that node; `ip` is optional when `host` is a DNS name and becomes an
+additional IP SAN.
 
 ```json
 {
@@ -179,9 +245,9 @@ reach that node; `ip` is optional when `host` is a DNS name and becomes an addit
 
 Generate the bundle once. The generator needs Node.js 24 and `openssl` on this admin machine only
 (on Windows the Git for Windows or OpenSSL-Win64 copy is also found in its default location, or
-set `OPENSSL_BIN`). It generates a fresh P-256 cluster CA, one P-256 key and CA-signed certificate per node with
-`CN=<id>`, `extendedKeyUsage=serverAuth,clientAuth` and host/IP SANs. The CA private key stays
-temporary and is never written into the output directory.
+set `OPENSSL_BIN`). It generates a fresh P-256 cluster CA, one P-256 key and CA-signed certificate per
+node with `CN=<id>`, `extendedKeyUsage=serverAuth,clientAuth` and host/IP SANs. The CA private key
+stays temporary and is never written into the output directory.
 
 ```powershell
 node scripts/telegram-mesh-cluster.ts init --config .\telegram-mesh-cluster.json --out <bundle-dir>
@@ -202,8 +268,7 @@ directory, and writes one marked `dsh-studio-telegram` block into the profile's
 idempotent; a manually authored `dsh-studio-telegram` row is never overwritten. Existing profile
 files are backed up first. No CA key is needed on any installed PC.
 
-The original profile patch format is still supported for manual/advanced configuration. The block
-written by the installer for node `desk` has this shape:
+The static block written by the installer for node `desk` has this shape:
 
 ```yaml
 - id: dsh-studio-telegram
@@ -233,21 +298,27 @@ written by the installer for node `desk` has this shape:
 
 Optional timing keys are `heartbeatIntervalMs` (default 250), `electionTimeoutMs` (2000),
 `leaseDurationMs` (1500), `handoffDelayMs` (raised automatically to the Telegram safety minimum),
-`rpcTimeoutMs` (1500 for Raft RPCs), `questionTtlMs` and `approvalWaitMs`. Election timeout must
-be at least the lease duration. `listenPort: 43170` is an example; choose one reachable port and
-allow it through the LAN firewall on every node.
+`rpcTimeoutMs` (1500 for Raft RPCs), `questionTtlMs` and `approvalWaitMs`. Election timeout must be
+at least the lease duration. `listenPort: 43170` is an example; choose one reachable port and allow
+it through the LAN firewall on every node. Static mode still requires `/start` to bind its group
+and uses mutual TLS with certificate CN pinning.
 
-The bundle contains the bot token and the private keys of all not-yet-installed nodes. Keep it on
-an access-controlled share, do not commit it, and delete it after the nodes are installed. To
-verify the generated identities independently, run `node scripts/telegram-mesh-cluster.ts verify
---out <bundle>`. The automated three-node integration test starts three real mesh runtimes over
-mutual TLS, checks that only one Hub polls Telegram, stops that Hub, and verifies that a survivor
-is elected and takes over:
+The bundle contains the bot token and the private keys of all not-yet-installed nodes. Keep it on an
+access-controlled share, do not commit it, and delete it after the nodes are installed. To verify the
+generated identities independently, run `node scripts/telegram-mesh-cluster.ts verify --out <bundle>`.
+The static three-node integration test starts three real mesh runtimes over mutual TLS, checks that
+only one Hub polls Telegram, stops that Hub, and verifies that a survivor is elected and takes over:
 
 ```powershell
 pnpm exec vitest run packages/plugin-telegram/test/mesh-cluster-runtime.test.ts
 ```
 
+The automatic three-node test covers LAN discovery, owner selection, encrypted credential transfer,
+Raft membership growth and failover to a newly joined PC:
+
+```powershell
+pnpm exec vitest run packages/plugin-telegram/test/mesh-auto-runtime.test.ts
+```
 ### Behavior and commands
 
 - **Binding.** Send `/start` in the private group. The active Hub verifies the audience and commits
@@ -490,22 +561,24 @@ an instance. Changing the token (a new bot) or the owner resets routing and also
 
 ## Configuration
 
-| Key              | Default  | Meaning                                                                                                                                    |
-| ---------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `enabled`        | omitted  | Optional mirror switch; omit it. The setup ships the row `disabled: true`, and an explicit `false` keeps the bridge inert                  |
-| `token`          | —        | Bot token from @BotFather; machine-local, never committed                                                                                  |
-| `ownerId`        | —        | Numeric Telegram user id of the only human member                                                                                          |
-| `chatId`         | —        | Numeric private forum group id (negative)                                                                                                  |
-| `instanceId`     | —        | Machine-local instance name, 1–64 letters, digits, `.`, `_`, or `-`; one bot and group per instance                                        |
-| `pollTimeoutSec` | `30`     | `getUpdates` long-poll timeout, capped at 60                                                                                               |
-| `debounceMs`     | `400`    | Reserved; currently unused — typed text is admitted immediately                                                                            |
-| `maxTextChars`   | `3500`   | Per-part visible-text budget in Unicode code points; longer text is split, and each part separately allows up to 4096 visible UTF-16 units |
-| `approvalWaitMs` | `120000` | Bounded approval wait before the fail-closed outcome; clamped to 2147483647 ms                                                             |
-| `questionTtlMs`  | `900000` | How long an actionable question message stays answerable; clamped to 2147483647 ms                                                         |
+| Key              | Default       | Meaning                                                                                                                                    |
+| ---------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `enabled`        | omitted       | Optional mirror switch; omit it. The setup enables the row, and an explicit `false` keeps the plugin inert                                 |
+| `token`          | —             | Bot token from @BotFather; machine-local, never committed                                                                                  |
+| `ownerId`        | —             | Numeric Telegram user id of the only human member                                                                                          |
+| `chatId`         | —             | Numeric private forum group id (negative)                                                                                                  |
+| `instanceId`     | computer name | Machine-local node name, 1–64 letters, digits, `.`, `_`, or `-`; automatic mesh derives it when omitted                                    |
+| `pollTimeoutSec` | `30`          | `getUpdates` long-poll timeout, capped at 60                                                                                               |
+| `debounceMs`     | `400`         | Reserved; currently unused — typed text is admitted immediately                                                                            |
+| `maxTextChars`   | `3500`        | Per-part visible-text budget in Unicode code points; longer text is split, and each part separately allows up to 4096 visible UTF-16 units |
+| `approvalWaitMs` | `120000`      | Bounded approval wait before the fail-closed outcome; clamped to 2147483647 ms                                                             |
+| `questionTtlMs`  | `900000`      | How long an actionable question message stays answerable; clamped to 2147483647 ms                                                         |
 
-Without an instance id, token, owner id, or chat id the bridge logs one informational line and makes
-no Telegram request. The durable routing state is `.dsh-setup-telegram.json` in the Harness home; it
-is derived data, and a missing or unparsable file starts from defaults.
+Without a token, owner id, or chat id an enabled plugin makes no Telegram request: in automatic mode
+it only advertises itself as joinable on the LAN; with `mesh: false` it logs one informational line
+and stays inert. The local bridge routing state is `.dsh-setup-telegram.json` in the Harness home;
+automatic mesh stores its enrollment in `telegram-mesh/auto/state.json` and its Raft/Connector state
+under `telegram-mesh/`.
 
 ## Limits and troubleshooting
 

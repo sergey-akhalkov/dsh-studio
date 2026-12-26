@@ -76,9 +76,11 @@ The script:
 3. Enables the shipped bundles the setup expects by appending their names to `dsh.profile.bundles` —
    exactly the operation behind the **Plugins** toggles. A shipped bundle the installed DSH version no
    longer provides is dropped by the CLI's compose step; the installer warns and continues without it.
-   The profile patch is not touched unless `-TelegramMeshBundle` explicitly provisions the managed
-   Telegram LAN mesh block described in [the Telegram guide](telegram.md#automatic-cluster-installation).
-   It also installs the pinned third-party bundles described below.
+   The profile patch is not touched unless `-TelegramMeshBundle` explicitly provisions the advanced
+   static Telegram LAN mesh block described in [the Telegram guide](telegram.md#advanced-static-certificate-mesh).
+   Automatic Telegram mesh needs no installer option: the setup enables the Telegram plugin, the owner
+   configures the bot once on one PC, and other PCs are added from Telegram. The installer also
+   installs the pinned third-party bundles described below.
 4. Resolves the setup from the pinned release commit with a filtered, sparse Git fetch of just that
    package, then installs the locally packed archive. A slow link therefore never has to download the
    full repository history; the fetched version and archive bytes are verified before anything changes.
@@ -111,8 +113,8 @@ Options apply to the downloaded-file form; the pipeline form runs with the defau
 | `-DshCli <path>`             | CLI to use. Default `dsh` on PATH, else the Desktop CLI.                                                                                                                 |
 | `-SetupVersion <x.y.z>`      | Install that exact release instead of the newest index entry or tag.                                                                                                     |
 | `-SetupSpec <spec>`          | Install an explicit package spec, for example a checkout's `packages/setup` directory.                                                                                   |
-| `-TelegramMeshBundle <path>` | Install this computer's node from an offline Telegram mesh TLS bundle; selects the node by computer name, copies only its identity and writes the managed profile block. |
-| `-TelegramMeshNode <id>`     | Explicit mesh node id when automatic computer-name selection is ambiguous.                                                                                               |
+| `-TelegramMeshBundle <path>` | Advanced static mesh: install this node from an offline Telegram TLS bundle; selects it by computer name, copies only its identity and writes the managed profile block. |
+| `-TelegramMeshNode <id>`     | Explicit static mesh node id when computer-name selection is ambiguous.                                                                                                  |
 | `-NoStopApp`                 | Abort instead of closing a running DeepSeek Harness; quit the app and rerun.                                                                                             |
 | `-NoRestart`                 | Leave DeepSeek Harness closed after installing.                                                                                                                          |
 | `-NoDesktopShortcut`         | Do not create the administrator desktop shortcut.                                                                                                                        |

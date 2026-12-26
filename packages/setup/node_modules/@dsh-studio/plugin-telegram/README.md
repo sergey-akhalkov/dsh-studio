@@ -7,15 +7,19 @@ topic is linked from selection, questions and approvals with inline keyboards, r
 `/stop`, `/sessions`, `/new <idea>` to start a root session from Telegram, and durable journaled
 admission.
 
-Host-only and outbound-only. The bridge long-polls the Bot API over HTTPS and never opens a port or a
-public URL. The row ships **disabled** in the setup bundle and is inert until a machine-local profile
-patch supplies a token, owner id, group id, and instance id.
+Host-only. The local bridge (`mesh: false`) long-polls the Bot API over HTTPS and opens no local
+listener. The setup enables the row: a profile patch with a token, owner id and group id starts
+automatic LAN mesh; without Telegram credentials an enabled plugin only advertises itself as
+joinable on the LAN until the owner adds it from a configured Hub.
 
-The optional **LAN mesh** keeps the same row and bot commands but switches the Host into a symmetric
-Connector + Raft voter + standby Hub runtime. One quorum-elected leader with a renewable lease is the
-only Telegram consumer; every node serves its own DSH sessions and relays questions and approvals.
-See [LAN mesh mode](../../docs/telegram.md#lan-mesh-mode) for mutual-TLS profiles, static quorum
-rules, unified `/machines`, `/sessions`, `/new` wizard, `/stop`, `/inbox`, failover and its limits.
+The default **automatic LAN mesh** keeps the same row and bot commands while running every Host as a
+Connector + Raft voter + standby Hub. One configured Hub discovers enabled PCs on the LAN and offers
+them in Telegram; selected PCs receive the bot token, owner/chat ids and cluster roster encrypted and
+join as full Hub candidates through Raft joint consensus. One quorum-elected leader with a renewable
+lease is the only Telegram consumer. See [LAN mesh mode](../../docs/telegram.md#lan-mesh-mode) for
+firewall ports, enrollment security, unified `/machines`, `/sessions`, `/new` wizard, `/stop`,
+`/inbox`, failover and its limits. An explicit `mesh` object keeps the advanced static mutual-TLS
+mode (`node scripts/telegram-mesh-cluster.ts init` and `install.ps1 -TelegramMeshBundle`).
 
 ## Requirements
 

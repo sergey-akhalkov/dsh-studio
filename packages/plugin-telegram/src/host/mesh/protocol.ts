@@ -164,6 +164,7 @@ export const HUB_METHODS = [
 export type HubAction =
   | { readonly kind: 'select-session'; readonly nodeId: string; readonly sessionId: string }
   | { readonly kind: 'new-machine'; readonly nodeId: string }
+  | { readonly kind: 'cluster-add'; readonly nodeId: string }
   | { readonly kind: 'new-workspace'; readonly nodeId: string; readonly workspaceId?: string }
   | {
       readonly kind: 'new-preset'

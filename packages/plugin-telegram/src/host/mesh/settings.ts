@@ -127,12 +127,12 @@ export function loadMeshTls(config: MeshConfig): MeshTlsConfig {
 }
 
 /** Every configured node is both a Connector and a Hub voter. */
-export function meshPeers(config: MeshConfig): readonly MeshPeerEndpoint[] {
+export function meshPeers(config: Pick<MeshConfig, 'peers'>): readonly MeshPeerEndpoint[] {
   return config.peers.map((peer) => ({ id: peer.id, host: peer.host, port: peer.port }))
 }
 
 /** Stable voter set: local node plus every configured peer. */
-export function meshVoters(nodeId: string, config: MeshConfig): readonly string[] {
+export function meshVoters(nodeId: string, config: Pick<MeshConfig, 'peers'>): readonly string[] {
   return [nodeId, ...config.peers.map((peer) => peer.id)]
 }
 

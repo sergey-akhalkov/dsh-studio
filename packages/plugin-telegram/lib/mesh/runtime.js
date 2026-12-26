@@ -6,7 +6,7 @@ import { Connector } from './connector.js';
 import { Hub, } from './hub.js';
 import { applyHubCommand, HubStateMachine } from './model.js';
 import { emptyHubState } from './protocol.js';
-import { RaftNode } from './raft.js';
+import { RaftNode, } from './raft.js';
 import { createMeshRaftTransport, MeshRpcError, MeshTransport, registerRaftHandlers, } from './raft-transport.js';
 import { loadMeshTls, meshPeers, meshVoters } from './settings.js';
 /** Durable Raft term/vote/log file. Corrupt state fails closed; it is never silently reset. */
@@ -31,31 +31,39 @@ class FileRaftStorage {
 /** Owns transport, Raft, Connector and Hub for one process. */
 export class MeshRuntime {
     nodeId;
-    voters;
     connector;
     hub;
     raft;
     transport;
     hubMachine;
     stateDir;
+    onConfigChange;
     tickTimer;
     started = false;
     stopped = false;
     constructor(options) {
         this.nodeId = options.nodeId;
-        this.voters = meshVoters(options.nodeId, options.mesh);
         this.stateDir = options.stateDir;
+        this.onConfigChange = options.onConfigChange;
         mkdirSync(this.stateDir, { recursive: true });
+        const tls = options.tls ??
+            (options.psk === undefined &&
+                options.mesh.caFile !== undefined &&
+                options.mesh.certFile !== undefined &&
+                options.mesh.keyFile !== undefined
+                ? loadMeshTls(options.mesh)
+                : undefined);
         this.transport = new MeshTransport({
             nodeId: options.nodeId,
             host: options.mesh.listenHost,
             port: options.mesh.listenPort,
-            tls: options.tls ?? loadMeshTls(options.mesh),
-            peers: meshPeers(options.mesh),
+            ...(tls === undefined ? {} : { tls }),
+            ...(options.psk === undefined ? {} : { psk: options.psk }),
+            peers: options.peers ?? meshPeers(options.mesh),
             requestTimeoutMs: Math.max(5000, options.mesh.rpcTimeoutMs ?? 15_000),
         });
-        this.hubMachine = new HubStateMachine();
-        const voters = [...this.voters];
+        this.hubMachine = new HubStateMachine(options.initialHubState ?? emptyHubState());
+        const voters = [...(options.voters ?? meshVoters(options.nodeId, options.mesh))];
         const pollTimeoutSec = Math.min(10, Math.max(1, options.pollTimeoutSec ?? options.mesh.pollTimeoutSec ?? 5));
         const heartbeatIntervalMs = options.mesh.heartbeatIntervalMs ?? 250;
         const leaseDurationMs = options.mesh.leaseDurationMs ?? 1500;
@@ -65,11 +73,15 @@ export class MeshRuntime {
         this.raft = new RaftNode({
             id: options.nodeId,
             voters,
+            ...(options.initialEndpoints === undefined
+                ? {}
+                : { initialEndpoints: options.initialEndpoints }),
+            ...(options.learner === undefined ? {} : { learner: options.learner }),
             transport: createMeshRaftTransport(this.transport, {
                 timeoutMs: rpcTimeoutMs,
             }),
             storage: new FileRaftStorage({ path: join(this.stateDir, `raft-${options.nodeId}.json`) }),
-            initialState: () => emptyHubState(),
+            initialState: () => options.initialHubState ?? emptyHubState(),
             onApply: (state, entry) => {
                 if (entry.noop === true)
                     return state;
@@ -83,6 +95,7 @@ export class MeshRuntime {
             handoffDelayMs,
             rpcTimeoutMs,
             onError: (error) => options.logger?.warn(`telegram mesh Raft error: ${messageOf(error)}`),
+            onConfigChange: (config) => this.applyClusterConfig(config),
         });
         const hubRpc = {
             call: (method, params) => this.callHub(method, params),
@@ -115,7 +128,7 @@ export class MeshRuntime {
         };
         const peers = {
             localNodeId: options.nodeId,
-            nodeIds: () => [...this.voters],
+            nodeIds: () => [...this.raft.voters],
             call: (nodeId, method, params) => this.callConnector(nodeId, method, params),
         };
         this.hub = new Hub({
@@ -135,6 +148,7 @@ export class MeshRuntime {
                     return new TelegramClient({ token: options.token });
                 })(),
             ...(options.logger === undefined ? {} : { logger: options.logger }),
+            ...(options.cluster === undefined ? {} : { cluster: options.cluster }),
         });
         registerRaftHandlers(this.transport, this.raft);
         for (const method of [
@@ -155,6 +169,26 @@ export class MeshRuntime {
         ]) {
             this.transport.register(method, (params, from) => this.hub.handleRpc(from, method, params));
         }
+    }
+    get voters() {
+        return this.raft.voters;
+    }
+    applyClusterConfig(config) {
+        for (const [id, endpoint] of Object.entries(config.endpoints)) {
+            if (id === this.nodeId)
+                continue;
+            this.transport.upsertPeer({ id, host: endpoint.host, port: endpoint.port });
+        }
+        const known = new Set([
+            ...config.voters,
+            ...(config.jointWith ?? []),
+            ...Object.keys(config.endpoints),
+        ]);
+        for (const id of this.transport.peerIds()) {
+            if (id !== this.nodeId && !known.has(id))
+                this.transport.removePeer(id);
+        }
+        this.onConfigChange?.(config);
     }
     async handleConnectorRpc(from, method, params) {
         void from;

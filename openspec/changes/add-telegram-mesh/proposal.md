@@ -22,11 +22,16 @@ retryable prompt block unrelated sessions, and suppressed a concurrent GUI sessi
   `/new` machine/workspace/preset wizard, topic prompts, `/stop` and `/inbox`.
 - Relay user questions and approvals as durable Hub cards while keeping the live request,
   first-answer arbitration and authority on the owning node.
-- Authenticate every peer RPC with mutual TLS and certificate-CN matching. Do not add plaintext
-  LAN mode, dynamic membership, or connector-only tokenless voters.
-- Generate the per-cluster CA and per-node certificates offline from one template, and have
-  `install.ps1 -TelegramMeshBundle` select the local node, install its identity and write the
-  managed profile block automatically on each computer.
+- Authenticate every peer RPC with TLS and peer-id binding (mutual TLS with CN pinning in static
+  mode). Do not add plaintext LAN mode or connector-only tokenless voters.
+- Make automatic LAN mesh the default for a configured Telegram plugin. One configured PC discovers
+  enabled PCs on the LAN, offers them to the owner as Telegram buttons, and encrypts credentials
+  and the cluster roster to the selected PC. The setup enables the Telegram row by default; an
+  enabled PC without credentials only advertises itself as joinable. `mesh: false` keeps the local
+  bridge; an explicit `mesh` object keeps the advanced static certificate mode.
+- Add learners and joint consensus to add owner-selected nodes as full voters, with voter lists and
+  peer endpoints carried in replicated configuration entries. Automatic mode uses token-derived
+  TLS-PSK; static mode keeps offline CA generation and `install.ps1 -TelegramMeshBundle`.
 
 ## Capabilities
 
@@ -44,11 +49,13 @@ retryable prompt block unrelated sessions, and suppressed a concurrent GUI sessi
 
 - Package sources: `packages/plugin-telegram/src/host/mesh/**`, plus the existing bridge, entry,
   config and surfaces.
-- Tests: bridge regressions and mesh model, router, connector, interaction, Hub, Raft, transport
-  and single-node runtime suites.
-- Docs and generated output: Telegram guide, plugin docs and README, locale, build outputs and the
+- Tests: bridge regressions; mesh model, router, connector, interaction, Hub, Raft membership,
+  PSK/mTLS transport, discovery/enrollment and single-node runtime suites; an automatic three-PC
+  integration test covering discovery, owner selection, credential transfer and failover.
+- Docs and generated output: Telegram guide, plugin docs and README, locale, setup defaults, build outputs and the
   vendored setup bundle. The row stays disabled by default and mesh requires a machine-local
-  profile `mesh` object with bot credentials and TLS files; the installer provisions that object
-  from an offline cluster bundle without manual OpenSSL or profile editing.
-- Limitations: the Raft log has no snapshot compaction yet; membership and LAN peer addresses are
-  static; the mesh UI is text-first and does not provide attachments or full GUI parity.
+  profile on the first PC with bot credentials; added PCs receive credentials and membership
+  automatically. Static mode still uses a profile `mesh` object and an offline bundle.
+- Limitations: the Raft log has no snapshot compaction yet; membership is add-only; automatic
+  discovery is IPv4 LAN broadcast and enrollment assumes a trusted LAN; the mesh UI is text-first
+  and does not provide attachments or full GUI parity.

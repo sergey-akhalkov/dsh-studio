@@ -105,7 +105,7 @@
       disabled: true
     - id: dsh-studio-telegram
       name: "@dsh-studio/plugin-telegram"
-      disabled: true
+      disabled: false
     - id: dsh-studio-working-principles
       name: "@dsh-studio/plugin-working-principles"
     - id: dsh-studio-worktrees

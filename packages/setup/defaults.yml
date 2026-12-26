@@ -163,12 +163,11 @@
     timed: true
     timeout: 300
     skillWatchMaxProjects: 4
-# The Telegram bridge is inert until the owner supplies a bot token, owner id,
-# private forum group id, and instance id in the profile patch. The setup mounts
-# the row disabled; the profile override sets `disabled: false` and those four
-# values.
+# The Telegram plugin is enabled so a fresh PC can be found on the LAN by an
+# already configured cluster. Without Telegram credentials it only advertises
+# itself and waits; the owner adds it from the configured Hub in Telegram.
 - id: dsh-studio-telegram
-  disabled: true
+  disabled: false
 # Backlog automation is opt-in and owns scheduled writes: the row mounts
 # disabled so no skill, tool, or task exists until the owner installs the
 # GitHub App, writes the machine-local `.dsh/backlog.json`, and runs the

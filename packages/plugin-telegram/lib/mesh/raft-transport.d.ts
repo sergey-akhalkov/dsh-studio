@@ -13,11 +13,17 @@ import type { AppendEntriesRequest, AppendEntriesResponse, RaftTransport, Reques
 export declare const MESH_RPC_PATH = "/mesh/rpc";
 export declare const RAFT_REQUEST_VOTE_METHOD = "raft.requestVote";
 export declare const RAFT_APPEND_ENTRIES_METHOD = "raft.appendEntries";
+export declare const MESH_PSK_CIPHERS = "ECDHE-PSK-CHACHA20-POLY1305:ECDHE-PSK-AES128-CBC-SHA256:PSK-AES128-GCM-SHA256";
 export type MeshPem = string | Buffer;
 export interface MeshTlsConfig {
     readonly ca: MeshPem | readonly MeshPem[];
     readonly cert: MeshPem;
     readonly key: MeshPem;
+}
+/** Token-derived pre-shared key; the identity is bound to the RPC envelope sender. */
+export interface MeshPskConfig {
+    readonly key: Buffer;
+    readonly identity: string;
 }
 export interface MeshPeerEndpoint {
     readonly id: string;
@@ -40,7 +46,8 @@ export interface MeshTransportOptions {
     readonly nodeId: string;
     readonly host: string;
     readonly port: number;
-    readonly tls: MeshTlsConfig;
+    readonly tls?: MeshTlsConfig;
+    readonly psk?: MeshPskConfig;
     readonly peers: readonly MeshPeerEndpoint[];
     /** Whole-request deadline for an outbound RPC in milliseconds. Default 5000. */
     readonly requestTimeoutMs?: number;
@@ -64,6 +71,8 @@ export declare class MeshTransport {
     private readonly host;
     private readonly configuredPort;
     private readonly tls;
+    private readonly psk;
+    private readonly pskIdentities;
     private readonly peers;
     private readonly handlers;
     private readonly requestTimeoutMs;
@@ -82,6 +91,12 @@ export declare class MeshTransport {
     /** Actual bound port after `start()` (useful when configured with port 0). */
     get port(): number;
     get isListening(): boolean;
+    /** Add or replace an authorized peer after start; used for approved cluster growth. */
+    upsertPeer(peer: MeshPeerEndpoint): void;
+    /** Revoke and forget a peer endpoint. */
+    removePeer(id: string): void;
+    /** Currently authorized peer ids. */
+    peerIds(): readonly string[];
     /** Register an RPC method. Registering the same method again replaces the handler. */
     register(method: string, handler: MeshRpcHandler): void;
     start(): Promise<void>;

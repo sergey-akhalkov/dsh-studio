@@ -5,6 +5,7 @@ import {
   type RaftClock,
   RaftNode,
   type RaftOptions,
+  type RaftPeerEndpoint,
   type RaftPersistedState,
   type RaftStorage,
   type RaftTransport,
@@ -126,6 +127,7 @@ class MemoryStorage implements RaftStorage {
 
 interface ClusterOptions {
   readonly randoms?: Readonly<Record<string, number>>
+  readonly endpoints?: Readonly<Record<string, RaftPeerEndpoint>>
   readonly heartbeatIntervalMs?: number
   readonly electionTimeoutMs?: number
   readonly leaseDurationMs?: number
@@ -140,13 +142,15 @@ class TestCluster {
   readonly storages = new Map<string, MemoryStorage>()
   readonly nodes = new Map<string, RaftNode<TestState>>()
   private readonly randoms: Readonly<Record<string, number>>
-  private readonly timing: Required<Omit<ClusterOptions, 'randoms'>>
+  private readonly endpoints: Readonly<Record<string, RaftPeerEndpoint>>
+  private readonly timing: Required<Omit<ClusterOptions, 'randoms' | 'endpoints'>>
 
   constructor(
     readonly ids: readonly string[],
     options: ClusterOptions = {},
   ) {
-    const { randoms, ...timing } = options
+    const { randoms, endpoints, ...timing } = options
+    this.endpoints = endpoints ?? {}
     this.randoms =
       randoms ??
       Object.fromEntries(
@@ -172,6 +176,7 @@ class TestCluster {
     const node = new RaftNode<TestState>({
       id,
       voters: this.ids,
+      initialEndpoints: this.endpoints,
       transport: this.network.transportFor(id),
       storage,
       initialState: () => ({ applied: [] }),
@@ -197,11 +202,16 @@ class TestCluster {
   }
 
   async stopAll(): Promise<void> {
-    for (const id of this.ids) await this.node(id).stop()
+    for (const id of this.nodes.keys()) await this.node(id).stop()
   }
 
   activeIds(): string[] {
-    return this.ids.filter((id) => this.node(id).isActiveLeader())
+    return [...this.nodes.keys()].filter((id) => this.node(id).isActiveLeader())
+  }
+
+  spawnExtra(id: string, overrides: Partial<RaftOptions<TestState>>): RaftNode<TestState> {
+    this.storages.set(id, new MemoryStorage())
+    return this.spawn(id, overrides)
   }
 
   /** Advances fake time in small steps and asserts no two leaders are active at any checkpoint. */
@@ -847,6 +857,60 @@ describe('RaftNode', () => {
     expect(follower.commitIndex).toBe(2)
     expect(follower.state.applied).toEqual([{ op: 'delayed' }])
     expect(leader.state.applied).toEqual([{ op: 'delayed' }])
+    await cluster.stopAll()
+  })
+
+  it('adds a learner as a voter through joint consensus and lets it lead', async () => {
+    const port = (value: number): RaftPeerEndpoint => ({ host: '127.0.0.1', port: value })
+    const endpoints = { n1: port(1), n2: port(2), n3: port(3) }
+    const cluster = new TestCluster(['n1', 'n2', 'n3'], { endpoints })
+    await cluster.startAll()
+    await cluster.advanceTracked(700)
+    const leader = cluster.node('n1')
+    expect(leader.isActiveLeader()).toBe(true)
+    await expect(leader.propose({ op: 'a' })).resolves.toMatchObject({ index: 2 })
+    await expect(leader.propose({ op: 'b' })).resolves.toMatchObject({ index: 3 })
+    await settle()
+
+    const n4 = cluster.spawnExtra('n4', {
+      voters: ['n4'],
+      initialEndpoints: endpoints,
+      learner: true,
+    })
+    await n4.start()
+    expect(n4.isLearner).toBe(true)
+    await leader.addVoter('n4', port(4), 5000)
+    await settle()
+
+    for (const id of ['n1', 'n2', 'n3', 'n4']) {
+      const node = cluster.node(id)
+      expect(node.voters).toEqual(['n1', 'n2', 'n3', 'n4'])
+      expect(node.quorum).toBe(3)
+      expect(node.status().jointWith).toBeUndefined()
+    }
+    expect(n4.isLearner).toBe(false)
+    expect(n4.state.applied).toEqual([{ op: 'a' }, { op: 'b' }])
+    expect(cluster.node('n2').status().jointWith).toBeUndefined()
+    expect(cluster.node('n2').clusterEndpoints.n4).toEqual(port(4))
+
+    await expect(leader.propose({ op: 'c' })).resolves.toMatchObject({ index: 6 })
+    await settle()
+    expect(n4.state.applied).toEqual([{ op: 'a' }, { op: 'b' }, { op: 'c' }])
+
+    await leader.stop()
+    await cluster.advanceTracked(1000)
+    expect(cluster.activeIds()).toEqual(['n4'])
+    expect(n4.term).toBeGreaterThan(1)
+    await expect(n4.propose({ op: 'after' })).resolves.toMatchObject({ index: 8 })
+    await settle()
+    for (const id of ['n2', 'n3', 'n4']) {
+      expect(cluster.node(id).state.applied).toEqual([
+        { op: 'a' },
+        { op: 'b' },
+        { op: 'c' },
+        { op: 'after' },
+      ])
+    }
     await cluster.stopAll()
   })
 })

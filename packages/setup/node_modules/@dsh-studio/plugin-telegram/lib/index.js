@@ -3,13 +3,15 @@
  * otherwise it wires the Host surfaces, the durable state, the outbound queue,
  * the Telegram client, and starts outbound long polling.
  */
-import { homedir } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { join } from 'node:path';
 import { ApprovalBroker } from './approvals.js';
 import { Bridge } from './bridge.js';
 import { defaultStatePath, resolveConfig } from './config.js';
 import { cutoffOf, HistorySource } from './history.js';
 import { isAbsentSessionError, Journal } from './journal.js';
+import { autoClusterStatePath, defaultNodeId, deriveMeshPsk, readPersistedClusterConfig, } from './mesh/auto-cluster.js';
+import { AUTO_DEFAULT_PORTS, AutoJoinAgent, AutoMeshMember, tryLoadAutoClusterState, } from './mesh/auto-runtime.js';
 import { MeshRuntime } from './mesh/runtime.js';
 import { loadMeshTls, resolveMeshConfig } from './mesh/settings.js';
 import { Outbox } from './outbox.js';
@@ -135,13 +137,17 @@ export function createAnswerLate(deps) {
 /** Wire the bridge into one Harness host. */
 export function apply(ctx, config = {}) {
     const logger = ctx.logger('dsh-studio-telegram');
-    const resolved = resolveConfig(config);
-    if (resolved.kind === 'inert') {
-        logger.info(`telegram bridge is inert: ${resolved.reason}`);
+    const explicitMesh = config.mesh !== undefined && config.mesh !== false;
+    const localBridge = config.mesh === false;
+    const normalizedConfig = config.instanceId === undefined && !explicitMesh && !localBridge
+        ? { ...config, instanceId: defaultNodeId() }
+        : config;
+    const resolved = resolveConfig(normalizedConfig);
+    if (config.enabled === false ||
+        (resolved.kind === 'inert' && resolved.reason === 'disabled by configuration')) {
+        logger.info('telegram bridge is inert: disabled by configuration');
         return;
     }
-    const resolvedConfig = resolved.config;
-    const state = new StateStore(defaultStatePath());
     const sessions = ctx.get('sessions');
     const agents = ctx.get('agents');
     const controller = ctx.get('sessionController');
@@ -157,7 +163,30 @@ export function apply(ctx, config = {}) {
         logger.warn('telegram bridge: required Host services are unavailable; the bridge is inert');
         return;
     }
-    if (config.mesh !== undefined) {
+    const dshHome = process.env.DSH_HOME ?? join(homedir(), '.dsh');
+    const meshDeps = {
+        controller,
+        sessions,
+        sessionTitle,
+        sessionQuery: sessionQuery,
+        workspaceRegistry: workspaceRegistry,
+        agentPresets: ctx.get('agentPresets'),
+        logger: logger,
+    };
+    const wireMeshRuntime = (runtime) => {
+        const connector = runtime.connector;
+        listen(ctx, 'session/event', (session, event) => connector.observeEvent(session, event));
+        listen(ctx, 'session/created', (session) => connector.sessionStarted(session));
+        listen(ctx, 'workspace/session-archived', ({ sessionId }) => connector.sessionArchived(sessionId));
+        listen(ctx, 'user-questions/request', (request, next) => connector.onQuestion(request, next), { prepend: true });
+        listen(ctx, 'approval/request', (request, next) => connector.onApproval(request, next), { prepend: true });
+    };
+    if (explicitMesh) {
+        if (resolved.kind === 'inert') {
+            logger.info(`telegram bridge is inert: ${resolved.reason}`);
+            return;
+        }
+        const resolvedConfig = resolved.config;
         const meshConfig = resolveMeshConfig(config.mesh, resolvedConfig.instanceId);
         if (meshConfig.kind === 'invalid') {
             logger.warn(`telegram mesh is inert: ${meshConfig.reason}`);
@@ -171,7 +200,6 @@ export function apply(ctx, config = {}) {
             logger.warn(`telegram mesh is inert: cannot read TLS files (${errorMessageOf(error)})`);
             return;
         }
-        const dshHome = process.env.DSH_HOME ?? join(homedir(), '.dsh');
         const stateDir = meshConfig.config.stateDir ?? join(dshHome, 'telegram-mesh');
         const agentPresets = ctx.get('agentPresets');
         const runtime = new MeshRuntime({
@@ -194,12 +222,7 @@ export function apply(ctx, config = {}) {
             approvalWaitMs: resolvedConfig.approvalWaitMs,
             logger: logger,
         });
-        const connector = runtime.connector;
-        listen(ctx, 'session/event', (session, event) => connector.observeEvent(session, event));
-        listen(ctx, 'session/created', (session) => connector.sessionStarted(session));
-        listen(ctx, 'workspace/session-archived', ({ sessionId }) => connector.sessionArchived(sessionId));
-        listen(ctx, 'user-questions/request', (request, next) => connector.onQuestion(request, next), { prepend: true });
-        listen(ctx, 'approval/request', (request, next) => connector.onApproval(request, next), { prepend: true });
+        wireMeshRuntime(runtime);
         ctx.effect(() => {
             void runtime.start().catch((error) => {
                 logger.warn(`telegram mesh failed to start: ${errorMessageOf(error)}`);
@@ -212,6 +235,120 @@ export function apply(ctx, config = {}) {
         }, 'telegram mesh lifecycle');
         return;
     }
+    if (!localBridge) {
+        // Automatic mesh: a configured profile node is a member; an enabled but
+        // unconfigured node joins after the owner selects it in Telegram.
+        const stateDir = join(dshHome, 'telegram-mesh');
+        const statePath = autoClusterStatePath(dshHome);
+        const meshPort = envPort('DSH_TELEGRAM_MESH_PORT', AUTO_DEFAULT_PORTS.mesh);
+        const discoveryPort = envPort('DSH_TELEGRAM_MESH_DISCOVERY_PORT', AUTO_DEFAULT_PORTS.discovery);
+        let joinedMember;
+        ctx.effect(() => {
+            return () => {
+                void joinedMember?.stop();
+            };
+        }, 'telegram auto mesh joined lifecycle');
+        const startMember = (nodeId, label, credentials) => {
+            const member = new AutoMeshMember({
+                nodeId,
+                label,
+                token: credentials.token,
+                ownerId: credentials.ownerId,
+                chatId: credentials.chatId,
+                meshPort: credentials.meshPort,
+                discoveryPort,
+                psk: deriveMeshPsk(credentials.token),
+                stateDir,
+                persistedConfig: readPersistedClusterConfig(stateDir, nodeId),
+                ...(credentials.seed === undefined ? {} : { seed: credentials.seed }),
+                deps: meshDeps,
+            });
+            wireMeshRuntime(member.runtime);
+            return member;
+        };
+        if (resolved.kind === 'active') {
+            const resolvedConfig = resolved.config;
+            const label = hostname() || resolvedConfig.instanceId;
+            const member = startMember(resolvedConfig.instanceId, label, {
+                token: resolvedConfig.token,
+                ownerId: resolvedConfig.ownerId,
+                chatId: resolvedConfig.chatId,
+                meshPort,
+            });
+            ctx.effect(() => {
+                void member.start().catch((error) => {
+                    logger.warn(`telegram mesh failed to start: ${errorMessageOf(error)}`);
+                });
+                return () => {
+                    void member.stop().catch((error) => {
+                        logger.warn(`telegram mesh failed to stop cleanly: ${errorMessageOf(error)}`);
+                    });
+                };
+            }, 'telegram auto mesh lifecycle');
+            return;
+        }
+        const autoState = tryLoadAutoClusterState(statePath, logger);
+        if (autoState !== null) {
+            const member = startMember(autoState.nodeId, autoState.label, {
+                token: autoState.token,
+                ownerId: autoState.ownerId,
+                chatId: autoState.chatId,
+                meshPort: autoState.meshPort,
+                seed: autoState.seed,
+            });
+            joinedMember = member;
+            ctx.effect(() => {
+                void member.start().catch((error) => {
+                    logger.warn(`telegram mesh failed to start: ${errorMessageOf(error)}`);
+                });
+                return () => {
+                    void member.stop().catch((error) => {
+                        logger.warn(`telegram mesh failed to stop cleanly: ${errorMessageOf(error)}`);
+                    });
+                };
+            }, 'telegram auto mesh enrolled lifecycle');
+            return;
+        }
+        const nodeId = defaultNodeId();
+        const label = hostname() || nodeId;
+        const joinAgent = new AutoJoinAgent({
+            nodeId,
+            label,
+            statePath,
+            meshPort,
+            discoveryPort,
+            joinPort: envPort('DSH_TELEGRAM_MESH_JOIN_PORT', AUTO_DEFAULT_PORTS.join),
+            onEnroll: async (state) => {
+                const member = startMember(state.nodeId, state.label, {
+                    token: state.token,
+                    ownerId: state.ownerId,
+                    chatId: state.chatId,
+                    meshPort: state.meshPort,
+                    seed: state.seed,
+                });
+                joinedMember = member;
+                await member.start();
+            },
+            logger: logger,
+        });
+        ctx.effect(() => {
+            void joinAgent.start().catch((error) => {
+                logger.warn(`telegram mesh join agent failed to start: ${errorMessageOf(error)}`);
+            });
+            return () => {
+                void joinAgent.stop().catch((error) => {
+                    logger.warn(`telegram mesh join agent failed to stop cleanly: ${errorMessageOf(error)}`);
+                });
+            };
+        }, 'telegram auto mesh join lifecycle');
+        return;
+    }
+    if (resolved.kind !== 'active') {
+        logger.info(`telegram bridge is inert: ${resolved.reason}`);
+        return;
+    }
+    const resolvedConfig = resolved.config;
+    const state = new StateStore(defaultStatePath());
     const titleFor = (sessionId) => {
         const session = sessions.get(sessionId);
         return session === undefined ? undefined : sessionTitle.get(session)?.title;
@@ -406,4 +543,11 @@ function isMissingStoredSession(error) {
         return true;
     const message = error.message;
     return typeof message === 'string' && message.includes('SESSION_QUERY_SESSION_NOT_FOUND');
+}
+function envPort(name, fallback) {
+    const raw = process.env[name];
+    if (raw === undefined || raw.trim() === '')
+        return fallback;
+    const value = Number(raw);
+    return Number.isSafeInteger(value) && value >= 1 && value <= 65535 ? value : fallback;
 }
