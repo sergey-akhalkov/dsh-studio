@@ -1,0 +1,434 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, expect, it } from 'vitest'
+import { Connector } from '../src/host/mesh/connector.js'
+import type { HubRpc } from '../src/host/mesh/connector-interactions.js'
+import type { ConnectorEvent, InteractionView } from '../src/host/mesh/protocol.js'
+import type {
+  SessionControllerLike,
+  SessionEventLike,
+  SessionLike,
+  SessionSummaryLike,
+  SessionsLike,
+  SessionTitleLike,
+} from '../src/host/surfaces.js'
+
+class FakeSession implements SessionLike {
+  readonly header: SessionLike['header']
+  readonly events: SessionEventLike[]
+  constructor(
+    readonly id: string,
+    options: {
+      readonly origin?: 'subagent'
+      readonly title?: string
+      readonly seeded?: boolean
+    } = {},
+  ) {
+    this.header = {
+      ...(options.origin === undefined ? {} : { origin: options.origin }),
+      ...(options.seeded === undefined ? {} : { isSeeded: options.seeded }),
+    }
+    this.events = []
+  }
+  snapshotEvents(): readonly SessionEventLike[] {
+    return this.events
+  }
+}
+
+class FakeSessions implements SessionsLike {
+  readonly map = new Map<string, FakeSession>()
+  flushResult = true
+  flushes = 0
+  get(sessionId: string): SessionLike | undefined {
+    return this.map.get(sessionId)
+  }
+  async flush(_session: SessionLike): Promise<boolean> {
+    this.flushes += 1
+    return this.flushResult
+  }
+}
+
+class FakeController implements SessionControllerLike {
+  rows: SessionSummaryLike[] = []
+  created: {
+    requestId?: string
+    sessionId?: string
+    workspaceId?: string
+    cwd?: string
+    agentPreset?: string
+  }[] = []
+  prompts: { requestId: string; sessionId: string; text: string }[] = []
+  cancels: string[] = []
+  createCalls = 0
+  createShouldFailAfterCreate = false
+  cancelShouldFail = false
+  failCancelAfterSuccess = false
+  failCancelBefore = false
+  constructor(
+    private readonly sessions: FakeSessions,
+    private readonly titles: Map<string, string>,
+  ) {}
+  async list(): Promise<{ items: SessionSummaryLike[] }> {
+    return { items: this.rows }
+  }
+  async prompt(request: {
+    requestId: string
+    sessionId: string
+    mode: 'queue'
+    content: readonly { type: 'text'; text: string }[]
+  }): Promise<{ accepted: true }> {
+    if (!this.prompts.some((item) => item.requestId === request.requestId)) {
+      this.prompts.push({
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        text: request.content[0]?.text ?? '',
+      })
+    }
+    return { accepted: true }
+  }
+  cancel(request: { sessionId: string }): { accepted: true } {
+    if (this.failCancelBefore) {
+      this.failCancelBefore = false
+      throw new Error('transport unavailable before cancel')
+    }
+    if (this.cancelShouldFail || !this.sessions.map.has(request.sessionId)) {
+      throw { code: 'session/not-found', message: 'session not found (not attached)' }
+    }
+    if (!this.cancels.includes(request.sessionId)) this.cancels.push(request.sessionId)
+    if (this.failCancelAfterSuccess) {
+      this.failCancelAfterSuccess = false
+      throw new Error('lost cancel response')
+    }
+    return { accepted: true }
+  }
+  async resolveAgent() {
+    return { error: { code: 'session/not-found' } }
+  }
+  async create(request: {
+    sessionId?: string
+    workspaceId?: string
+    cwd?: string
+    agentPreset?: string
+  }) {
+    this.createCalls += 1
+    const sessionId = request.sessionId ?? `generated-${this.createCalls}`
+    this.created.push({ ...request, sessionId })
+    const session = new FakeSession(sessionId)
+    this.sessions.map.set(sessionId, session)
+    this.titles.set(sessionId, 'Created session')
+    this.rows.push({ sessionId, running: false, updatedAt: 1 })
+    if (this.createShouldFailAfterCreate) {
+      this.createShouldFailAfterCreate = false
+      throw new Error('connection lost after create')
+    }
+    return { sessionId }
+  }
+}
+
+function setup() {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-mesh-connector-'))
+  const sessions = new FakeSessions()
+  const titles = new Map<string, string>()
+  const controller = new FakeController(sessions, titles)
+  const live = new FakeSession('live-1')
+  sessions.map.set(live.id, live)
+  titles.set(live.id, 'Live task')
+  controller.rows.push({ sessionId: live.id, running: true, updatedAt: 2 })
+  const cold = new FakeSession('cold-1')
+  titles.set(cold.id, 'Old task')
+  controller.rows.push({ sessionId: cold.id, running: false, updatedAt: 1 })
+  const coldChild = new FakeSession('cold-child', { origin: 'subagent' })
+  const query = {
+    async readSession(sessionId: string) {
+      if (sessionId === cold.id)
+        return { session: { id: cold.id, isSeeded: false }, events: cold.events }
+      if (sessionId === coldChild.id)
+        return {
+          session: { id: coldChild.id, origin: 'subagent' as const, isSeeded: false },
+          events: [],
+        }
+      throw { code: 'SESSION_QUERY_SESSION_NOT_FOUND', message: 'not found' }
+    },
+    async readTitle(sessionId: string) {
+      const title = titles.get(sessionId)
+      return title === undefined ? undefined : { title }
+    },
+  }
+  const calls: { method: string; params: unknown }[] = []
+  const hub: HubRpc = {
+    async call<T>(method: string, params: unknown): Promise<T> {
+      calls.push({ method, params })
+      if (method === 'hub.events') {
+        const p = params as { events: ConnectorEvent[] }
+        return { accepted: p.events.map((event) => event.id) } as T
+      }
+      if (method === 'hub.interactionReport' || method === 'hub.interactionPoll') {
+        return { state: 'open', copyId: 'abcdef' } as InteractionView as T
+      }
+      if (method === 'hub.interactionClose')
+        return { state: 'closed', copyId: 'abcdef' } as InteractionView as T
+      throw new Error(`unexpected ${method}`)
+    },
+  }
+  const statePath = join(dir, 'connector.json')
+  const titlesService: SessionTitleLike = {
+    get: (session) => ({ title: titles.get(session.id) ?? '' }),
+  }
+  const make = () =>
+    new Connector({
+      nodeId: 'desk',
+      label: 'Desk PC',
+      statePath,
+      hub,
+      controller,
+      sessions,
+      sessionTitle: titlesService,
+      sessionQuery: query,
+      workspaceRegistry: {
+        archivedSessionIds: [],
+        list: () => [{ id: 'w1', title: 'Project', path: 'project' }],
+      },
+      agentPresets: {
+        list: async () => [{ id: 'standard' }, { id: 'broken', broken: 'bad preset' }],
+      },
+      now: () => 1000,
+    })
+  return { dir, sessions, titles, controller, live, cold, coldChild, calls, statePath, make, query }
+}
+
+describe('mesh Connector', () => {
+  it('lists live and cold root sessions through readSession and advertises capabilities', async () => {
+    const { make, controller, coldChild } = setup()
+    controller.rows.push({ sessionId: coldChild.id, running: false, updatedAt: 0 })
+    const connector = make()
+    await expect(connector.statusAsync()).resolves.toEqual({
+      nodeId: 'desk',
+      label: 'Desk PC',
+      workspaces: [{ id: 'w1', title: 'Project', path: 'project' }],
+      presets: ['standard'],
+    })
+    await expect(connector.listSessions()).resolves.toEqual([
+      { sessionId: 'live-1', title: 'Live task', running: true, archived: false },
+      { sessionId: 'cold-1', title: 'Old task', running: false, archived: false },
+    ])
+  })
+
+  it('does not publish a cold session as root when its stored log cannot be read', async () => {
+    const { make, controller, query, live, cold } = setup()
+    let failure = false
+    const original = query.readSession
+    query.readSession = async (sessionId: string) => {
+      if (failure) throw new Error('storage unavailable')
+      return await original(sessionId)
+    }
+    const connector = make()
+    await expect(connector.listSessions()).resolves.toEqual(
+      expect.arrayContaining([expect.objectContaining({ sessionId: cold.id })]),
+    )
+    failure = true
+    const rows = await connector.listSessions()
+    expect(rows.map((row) => row.sessionId)).toEqual([live.id])
+    void controller
+  })
+
+  it('creates once per requestId even after a lost response, using the durable ledger', async () => {
+    const { make, controller, statePath } = setup()
+    const connector = make()
+    controller.createShouldFailAfterCreate = true
+    await expect(
+      connector.create({ requestId: 'create-1', workspaceId: 'w1', agentPreset: 'standard' }),
+    ).rejects.toThrow('connection lost')
+    expect(controller.createCalls).toBe(1)
+    const persisted = JSON.parse(readFileSync(statePath, 'utf8')) as {
+      commands: Record<string, { status: string }>
+    }
+    expect(Object.values(persisted.commands).some((item) => item.status === 'attempted')).toBe(true)
+    const retry = make()
+    const created = await retry.create({
+      requestId: 'create-1',
+      workspaceId: 'w1',
+      agentPreset: 'standard',
+    })
+    expect(controller.createCalls).toBe(1)
+    expect(created.sessionId).toBe(controller.created[0]?.sessionId)
+    expect(controller.created[0]).toMatchObject({
+      workspaceId: 'w1',
+      agentPreset: 'standard',
+      sessionId: created.sessionId,
+    })
+    await expect(
+      retry.create({ requestId: 'create-1', workspaceId: 'w1', agentPreset: 'standard' }),
+    ).resolves.toEqual(created)
+    expect(controller.createCalls).toBe(1)
+  })
+
+  it('admits a prompt idempotently only after a true durable flush', async () => {
+    const { make, controller, sessions } = setup()
+    const connector = make()
+    sessions.flushResult = false
+    await expect(
+      connector.prompt({ requestId: 'prompt-1', sessionId: 'live-1', text: 'continue' }),
+    ).rejects.toThrow('flush did not commit')
+    expect(controller.prompts).toHaveLength(1)
+    sessions.flushResult = true
+    await expect(
+      connector.prompt({ requestId: 'prompt-1', sessionId: 'live-1', text: 'continue' }),
+    ).resolves.toEqual({ accepted: true, outcome: 'delivered' })
+    await expect(
+      connector.prompt({ requestId: 'prompt-1', sessionId: 'live-1', text: 'continue' }),
+    ).resolves.toEqual({ accepted: true, outcome: 'delivered' })
+    expect(controller.prompts).toHaveLength(1)
+    await expect(
+      connector.prompt({ requestId: 'prompt-2', sessionId: 'missing', text: 'hello' }),
+    ).resolves.toMatchObject({ outcome: 'rejected' })
+  })
+
+  it('stops the current turn once per requestId and keeps the controller inbox', async () => {
+    const { make, controller, sessions } = setup()
+    const connector = make()
+    await expect(
+      connector.stopRun({ requestId: 'stop-1', sessionId: 'live-1' }),
+    ).resolves.toMatchObject({ stopped: true })
+    await expect(
+      connector.stopRun({ requestId: 'stop-1', sessionId: 'live-1' }),
+    ).resolves.toMatchObject({ stopped: true })
+    expect(controller.cancels).toEqual(['live-1'])
+    sessions.map.delete('live-1')
+    await expect(
+      connector.stopRun({ requestId: 'stop-2', sessionId: 'live-1' }),
+    ).resolves.toMatchObject({ stopped: false })
+  })
+
+  it('does not cancel a newer turn when a stop retry follows a lost response', async () => {
+    const { make, controller, live } = setup()
+    const connector = make()
+    live.events.push({ type: 'turn/start', seq: 1, time: 1, data: { turn: 1 } })
+    controller.failCancelAfterSuccess = true
+    await expect(
+      connector.stopRun({ requestId: 'stop-lost', sessionId: 'live-1' }),
+    ).rejects.toThrow('lost cancel response')
+    expect(controller.cancels).toEqual(['live-1'])
+    live.events.push(
+      { type: 'turn/end', seq: 2, time: 2, data: { turn: 1, reason: { kind: 'cancelled' } } },
+      { type: 'turn/start', seq: 3, time: 3, data: { turn: 2 } },
+    )
+    await expect(
+      connector.stopRun({ requestId: 'stop-lost', sessionId: 'live-1' }),
+    ).resolves.toMatchObject({
+      stopped: true,
+      notice: 'Stop was already applied to the earlier turn.',
+    })
+    expect(controller.cancels).toEqual(['live-1'])
+  })
+
+  it('does not cancel a turn that began after a failed stop observed no live turn', async () => {
+    const { make, controller, live } = setup()
+    const connector = make()
+    controller.failCancelBefore = true
+    await expect(
+      connector.stopRun({ requestId: 'stop-no-turn', sessionId: 'live-1' }),
+    ).rejects.toThrow('transport unavailable before cancel')
+    live.events.push({ type: 'turn/start', seq: 1, time: 1, data: { turn: 1 } })
+    await expect(
+      connector.stopRun({ requestId: 'stop-no-turn', sessionId: 'live-1' }),
+    ).resolves.toMatchObject({
+      stopped: false,
+      notice: 'The earlier stop request observed no live turn.',
+    })
+    expect(controller.cancels).toEqual([])
+  })
+
+  it('rolls back the in-memory attempted create when the command ledger cannot be written', async () => {
+    const { make, controller, statePath } = setup()
+    const connector = make()
+    rmSync(statePath, { force: true })
+    mkdirSync(statePath)
+    await expect(connector.create({ requestId: 'create-ledger-down' })).rejects.toThrow()
+    expect(controller.createCalls).toBe(0)
+    rmSync(statePath, { recursive: true, force: true })
+    const created = await connector.create({ requestId: 'create-ledger-down' })
+    expect(created.sessionId).toBeDefined()
+    expect(controller.createCalls).toBe(1)
+  })
+
+  it('captures streamed assistant text, errors and a fallback only for an empty turn', () => {
+    const { make, live, sessions } = setup()
+    const connector = make()
+    const assistant = {
+      type: 'assistant/message',
+      seq: 1,
+      time: 10,
+      data: {
+        turn: 1,
+        message: { id: 'm1', content: [{ type: 'text', text: 'Hello from desk' }] },
+      },
+    }
+    live.events.push(assistant)
+    connector.observeEvent(live, assistant)
+    connector.observeEvent(live, {
+      type: 'turn/end',
+      seq: 2,
+      time: 11,
+      data: { turn: 1, reason: { kind: 'completed' } },
+    })
+    connector.observeEvent(live, {
+      type: 'turn/end',
+      seq: 3,
+      time: 12,
+      data: { turn: 2, reason: { kind: 'completed' } },
+    })
+    connector.observeEvent(live, {
+      type: 'turn/end',
+      seq: 4,
+      time: 13,
+      data: { turn: 3, reason: { kind: 'error', error: { message: 'boom' } } },
+    })
+    const subagent = new FakeSession('child', { origin: 'subagent' })
+    connector.observeEvent(subagent, assistant)
+    connector.sessionStarted(live)
+    const privateEvents = (connector as unknown as { store: { events: ConnectorEvent[] } }).store
+      .events
+    expect(privateEvents.map((event) => event.kind)).toEqual([
+      'assistant',
+      'turn-end',
+      'error',
+      'session-created',
+    ])
+    expect(privateEvents[0]?.text).toBe('Hello from desk')
+    expect(privateEvents[1]?.text).toBe('Turn completed.')
+    expect(privateEvents[2]?.text).toBe('boom')
+    expect(privateEvents.some((event) => event.nodeId !== 'desk')).toBe(false)
+    void sessions
+  })
+
+  it('flushes durable events to the Hub and removes only acknowledged ids', async () => {
+    const { make, live, calls } = setup()
+    const connector = make()
+    connector.sessionStarted(live)
+    connector.sessionArchived(live.id)
+    await connector.tick()
+    expect(calls.filter((call) => call.method === 'hub.events')).toHaveLength(1)
+    const sent = calls.filter((call) => call.method === 'hub.events')[0]?.params as {
+      events: ConnectorEvent[]
+    }
+    expect(sent.events.map((event) => event.kind)).toEqual(['session-created', 'session-archived'])
+    expect((connector as unknown as { store: { events: ConnectorEvent[] } }).store.events).toEqual(
+      [],
+    )
+  })
+
+  it('starts no Telegram work and delegates relayed offers to the local interaction authority', async () => {
+    const { make } = setup()
+    const connector = make()
+    const downstream = Promise.resolve({ answers: [{ id: 'q', selected: ['A'] }] })
+    await expect(
+      connector.onQuestion(
+        { questions: [{ id: 'q', question: 'Pick', options: [{ label: 'A' }] }], agent: undefined },
+        () => downstream,
+      ),
+    ).resolves.toEqual({
+      answers: [{ id: 'q', selected: ['A'] }],
+    })
+  })
+})

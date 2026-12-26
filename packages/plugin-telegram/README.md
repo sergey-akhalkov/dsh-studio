@@ -11,6 +11,12 @@ Host-only and outbound-only. The bridge long-polls the Bot API over HTTPS and ne
 public URL. The row ships **disabled** in the setup bundle and is inert until a machine-local profile
 patch supplies a token, owner id, group id, and instance id.
 
+The optional **LAN mesh** keeps the same row and bot commands but switches the Host into a symmetric
+Connector + Raft voter + standby Hub runtime. One quorum-elected leader with a renewable lease is the
+only Telegram consumer; every node serves its own DSH sessions and relays questions and approvals.
+See [LAN mesh mode](../../docs/telegram.md#lan-mesh-mode) for mutual-TLS profiles, static quorum
+rules, unified `/machines`, `/sessions`, `/new` wizard, `/stop`, `/inbox`, failover and its limits.
+
 ## Requirements
 
 - A bot from [@BotFather](https://t.me/BotFather) and its token.

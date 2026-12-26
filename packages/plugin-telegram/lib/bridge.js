@@ -9,7 +9,7 @@ import { PollLoop, UPDATE_RETENTION_MS } from './poll.js';
 import { QuestionAnswerDeferredError } from './questions.js';
 import { classifyCallback, classifyMessage, parseCallbackCallRef, renderPanel, SERVED_COMMANDS, } from './router.js';
 import { entryKey, isPromptBearing, UPDATE_CURSOR_RESET_MS, } from './state.js';
-import { isRootSession, openTurnOf, requestInEvents } from './surfaces.js';
+import { coldSessionOf, isRootSession, openTurnOf, requestInEvents } from './surfaces.js';
 import { TelegramError, UPDATE_PAGE_LIMIT, } from './telegram-client.js';
 import { displayTitle } from './title.js';
 /** The command menu Telegram shows for the served group; names come from the router. */
@@ -64,10 +64,14 @@ export class Bridge {
     deferredThisDrain = new Set();
     /** Actions already handled in this drain; a blocked prefix must not loop them. */
     processedThisDrain = new Set();
+    /** Sessions with an earlier prompt still unadmitted this drain; later prompts wait. */
+    blockedSessionsThisDrain = new Set();
     /** Sessions announced in General during this process; a restart never replays. */
     announced = new Set();
-    /** Set while the bridge itself creates a `/new` session: no start notice. */
-    creatingNewSession = false;
+    /** Sessions created by this bridge's `/new`: their start notice stays silent. */
+    newSessionIds = new Set();
+    /** Start notices observed while a `/new` create is pending its returned identity. */
+    pendingStartNotices;
     constructor(options) {
         this.options = options;
         this.now = options.now ?? Date.now;
@@ -88,7 +92,21 @@ export class Bridge {
      */
     async sessionStarted(session) {
         const sessionId = session.id;
-        if (this.creatingNewSession || this.announced.has(sessionId))
+        if (this.newSessionIds.has(sessionId) || this.announced.has(sessionId))
+            return;
+        // A `/new` create is in flight and its returned identity is not known yet:
+        // hold every observed session until the call returns, then correlate.
+        if (this.pendingStartNotices !== undefined) {
+            if (!this.pendingStartNotices.has(sessionId))
+                this.pendingStartNotices.set(sessionId, session);
+            return;
+        }
+        await this.announceSessionStart(session);
+    }
+    /** Announce one root session unless it is a `/new` session or already handled. */
+    async announceSessionStart(session) {
+        const sessionId = session.id;
+        if (this.newSessionIds.has(sessionId) || this.announced.has(sessionId))
             return;
         if (!isRootSession(session))
             return;
@@ -117,6 +135,32 @@ export class Bridge {
         catch (error) {
             this.options.logger.warn(`telegram start notice failed: ${messageOf(error)}`);
         }
+    }
+    /**
+     * Correlate the start notices observed during one `/new` create with its
+     * returned identity: only that session stays silent; every other observed
+     * session is announced. Without a returned identity nothing can be correlated.
+     */
+    releaseStartNotices(pending, createdSessionId) {
+        if (createdSessionId !== undefined) {
+            this.newSessionIds.add(createdSessionId);
+            pending.delete(createdSessionId);
+        }
+        // New observations after this point must not join the released batch.
+        if (this.pendingStartNotices === pending)
+            this.pendingStartNotices = undefined;
+        if (pending.size === 0)
+            return;
+        void (async () => {
+            for (const session of pending.values()) {
+                try {
+                    await this.announceSessionStart(session);
+                }
+                catch (error) {
+                    this.options.logger.warn(`telegram start notice failed: ${messageOf(error)}`);
+                }
+            }
+        })();
     }
     /** Report a 403 from an outbound call: group rights were lost. */
     onForbidden() {
@@ -306,7 +350,7 @@ export class Bridge {
         this.options.logger.warn('telegram bridge: a full page is stalled; membership monitoring is rechecked quietly');
         await this.refreshStalledMonitoring();
     }
-    /** Drain staged actions in update-id order; a retryable prompt stops the drain. */
+    /** Drain staged actions in update-id order; a retryable prompt defers only its session. */
     async drain() {
         if (this.draining) {
             this.drainAgain = true;
@@ -315,6 +359,7 @@ export class Bridge {
         this.draining = true;
         this.deferredThisDrain.clear();
         this.processedThisDrain.clear();
+        this.blockedSessionsThisDrain.clear();
         try {
             do {
                 this.drainAgain = false;
@@ -336,28 +381,39 @@ export class Bridge {
                 !this.processedThisDrain.has(entryKey(entry.stream, entry.updateId)));
             if (first === undefined)
                 return;
-            this.processedThisDrain.add(entryKey(first.stream, first.updateId));
+            const key = entryKey(first.stream, first.updateId);
             if (first.stream === state.stream && first.updateId < state.offset) {
                 // A restored current-stream action below the committed cursor already ran.
+                this.processedThisDrain.add(key);
                 this.options.state.save((current) => {
                     current.inbox = current.inbox.filter((entry) => entry.stream !== current.stream || entry.updateId >= current.offset);
                 });
                 continue;
             }
             if (first.status === 'settled') {
+                this.processedThisDrain.add(key);
                 this.options.state.advance();
                 continue;
             }
+            // An unadmitted earlier prompt keeps its session's later prompts in order
+            // for this drain; interactive controls and other sessions still run.
+            if (first.sessionId !== undefined &&
+                this.blockedSessionsThisDrain.has(first.sessionId) &&
+                isPromptBearing(first)) {
+                this.deferredThisDrain.add(key);
+                continue;
+            }
+            this.processedThisDrain.add(key);
             if (first.kind === 'prompt') {
                 if (!(await this.admitPrompt(first)))
-                    return;
+                    this.deferPrompt(first);
                 continue;
             }
             // `/new` owns its create/topic/admission/confirmation phases and settles
             // skipped or delivered itself; the execute path always means delivered.
             if (first.kind === 'command' && first.command === 'new') {
                 if (!(await this.runStagedNew(first)))
-                    return;
+                    this.deferPrompt(first);
                 continue;
             }
             if (this.bindingOnlyBlocks(first)) {
@@ -400,7 +456,7 @@ export class Bridge {
             }
         }
     }
-    /** Try one staged prompt; `false` stops the drain without settling anything. */
+    /** Try one staged prompt; `false` keeps it staged for a later drain. */
     async admitPrompt(entry) {
         if (this.isArchived(entry.sessionId)) {
             return await this.settleArchivedPrompt(entry);
@@ -451,17 +507,11 @@ export class Bridge {
         this.options.state.advance();
         return false;
     }
-    /** Keep one unverified prompt staged but behind later actions this drain. */
+    /** Keep one prompt staged and hold its session's later prompts for this drain. */
     deferPrompt(entry) {
         this.deferredThisDrain.add(entryKey(entry.stream, entry.updateId));
-        this.options.state.save((state) => {
-            const index = state.inbox.findIndex((item) => item.stream === entry.stream && item.updateId === entry.updateId);
-            if (index < 0)
-                return;
-            const [deferred] = state.inbox.splice(index, 1);
-            if (deferred !== undefined)
-                state.inbox.push(deferred);
-        });
+        if (entry.sessionId !== undefined)
+            this.blockedSessionsThisDrain.add(entry.sessionId);
     }
     /**
      * Retire an archived prompt from durable evidence: delivered when the request
@@ -630,11 +680,11 @@ export class Bridge {
         let created;
         let createError;
         let createFailed = false;
-        // The Host emits `session/created` during this call: its confirmation is the
-        // only new-session message, so the General start notice stays silent. The
-        // guard covers only this call; a notice sent afterwards must not suppress an
-        // unrelated session created meanwhile.
-        this.creatingNewSession = true;
+        // The Host emits `session/created` during this call for every new root
+        // session. Hold those notices until the returned identity names ours; only
+        // that session stays silent and every other observed session is announced.
+        const pendingStartNotices = new Map();
+        this.pendingStartNotices = pendingStartNotices;
         try {
             created = await create.call(controller, {});
         }
@@ -642,9 +692,10 @@ export class Bridge {
             createError = error;
             createFailed = true;
         }
-        finally {
-            this.creatingNewSession = false;
-        }
+        const sessionId = !createFailed && typeof created?.sessionId === 'string' && created.sessionId !== ''
+            ? created.sessionId
+            : undefined;
+        this.releaseStartNotices(pendingStartNotices, sessionId);
         if (createFailed) {
             if (isCreateOutcomeUnknown(createError)) {
                 this.setNewArgs(entry, { creation: 'ambiguous' });
@@ -657,9 +708,6 @@ export class Bridge {
             await this.notifyNewOnce(entry, OUTCOME.newCreateFailed);
             return { outcome: 'skipped', notice: 'session creation failed' };
         }
-        const sessionId = typeof created?.sessionId === 'string' && created.sessionId !== ''
-            ? created.sessionId
-            : undefined;
         if (sessionId === undefined) {
             this.setNewArgs(entry, { creation: 'ambiguous' });
             await this.notifyNewOnce(entry, OUTCOME.newCreateRecovery);
@@ -854,7 +902,8 @@ export class Bridge {
             return 'unverified';
         let found;
         try {
-            found = await query.inspectSession(sessionId, (session) => requestInEvents(session.snapshotEvents(), requestId));
+            const snapshot = await query.readSession(sessionId);
+            found = requestInEvents(snapshot.events, requestId);
         }
         catch (error) {
             // A definitively missing stored session is terminal absence, not a retry.
@@ -1922,23 +1971,31 @@ export class Bridge {
             if (live !== undefined && !isRootSession(live))
                 continue;
             // A cold summary may lack the fork marker and the title; read the stored
-            // header and the session-title service through the cold inspection.
+            // header and the session-title service through the cold snapshot.
             let coldTitle;
             if (live === undefined && this.options.sessionQuery !== undefined) {
-                let cold;
+                const query = this.options.sessionQuery;
+                let session;
                 try {
-                    cold = await this.options.sessionQuery.inspectSession(item.sessionId, (session) => {
-                        const title = this.options.sessionTitle?.get(session)?.title;
-                        return { root: isRootSession(session), ...(title === undefined ? {} : { title }) };
-                    });
+                    session = coldSessionOf(await query.readSession(item.sessionId));
                 }
                 catch {
                     // No positive root evidence: do not create a topic for a cold fork.
                     continue;
                 }
-                if (!cold.root)
+                if (!isRootSession(session))
                     continue;
-                coldTitle = cold.title;
+                if (query.readTitle !== undefined) {
+                    try {
+                        coldTitle = (await query.readTitle(item.sessionId))?.title;
+                    }
+                    catch (error) {
+                        this.options.logger.warn(`telegram bridge: cold session title read failed for ${item.sessionId.slice(0, 8)}: ${messageOf(error)}`);
+                    }
+                }
+                else {
+                    coldTitle = this.options.sessionTitle?.get(session)?.title;
+                }
             }
             const topic = this.options.topics.record(item.sessionId);
             const title = displayTitle((live === undefined ? coldTitle : this.options.sessionTitle?.get(live)?.title) ??

@@ -3,12 +3,17 @@
  * otherwise it wires the Host surfaces, the durable state, the outbound queue,
  * the Telegram client, and starts outbound long polling.
  */
+
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { ApprovalBroker } from './approvals.js'
 import { Bridge } from './bridge.js'
 import { type Config, defaultStatePath, resolveConfig } from './config.js'
 import { cutoffOf, HistorySource } from './history.js'
 import { isAbsentSessionError, Journal } from './journal.js'
+import { MeshRuntime, type MeshRuntimeOptions } from './mesh/runtime.js'
+import { loadMeshTls, resolveMeshConfig } from './mesh/settings.js'
 import { Outbox } from './outbox.js'
 import { QuestionBroker } from './questions.js'
 import { SessionObserver } from './session-observer.js'
@@ -88,9 +93,9 @@ export function createAnswerLate(
 ) => Promise<'answered' | 'closed' | 'error'> {
   /**
    * Read the durable user-questions projection for one exact call. The exact
-   * service projection wins; a cold session is inspected from its stored log
-   * (never the cached list row), and only positive continued evidence lets a
-   * late answer resume the session.
+   * service projection wins; a cold session is read from its stored log through
+   * `session-query.readSession` (never the cached list row), and only positive
+   * continued evidence lets a late answer resume the session.
    */
   const readQuestionState = async (
     sessionId: string,
@@ -136,7 +141,8 @@ export function createAnswerLate(
     const query = deps.sessionQuery
     if (query !== undefined) {
       try {
-        return await query.inspectSession(sessionId, (session) => derive(session.snapshotEvents()))
+        const snapshot = await query.readSession(sessionId)
+        return derive(snapshot.events)
       } catch (error) {
         // A definitively missing stored session is terminal; a read failure is not.
         return isMissingStoredSession(error) ? 'closed' : 'indeterminate'
@@ -200,6 +206,76 @@ export function apply(ctx: Context, config: Config = {}): void {
     sessionTitle === undefined
   ) {
     logger.warn('telegram bridge: required Host services are unavailable; the bridge is inert')
+    return
+  }
+  if (config.mesh !== undefined) {
+    const meshConfig = resolveMeshConfig(config.mesh, resolvedConfig.instanceId)
+    if (meshConfig.kind === 'invalid') {
+      logger.warn(`telegram mesh is inert: ${meshConfig.reason}`)
+      return
+    }
+    let tls: ReturnType<typeof loadMeshTls>
+    try {
+      tls = loadMeshTls(meshConfig.config)
+    } catch (error) {
+      logger.warn(`telegram mesh is inert: cannot read TLS files (${errorMessageOf(error)})`)
+      return
+    }
+    const dshHome = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+    const stateDir = meshConfig.config.stateDir ?? join(dshHome, 'telegram-mesh')
+    const agentPresets = ctx.get('agentPresets') as MeshRuntimeOptions['agentPresets']
+    const runtime = new MeshRuntime({
+      nodeId: resolvedConfig.instanceId,
+      label: meshConfig.config.label ?? resolvedConfig.instanceId,
+      ownerId: resolvedConfig.ownerId,
+      chatId: resolvedConfig.chatId,
+      token: resolvedConfig.token,
+      mesh: meshConfig.config,
+      stateDir,
+      tls,
+      controller,
+      sessions,
+      sessionTitle,
+      sessionQuery: sessionQuery as MeshRuntimeOptions['sessionQuery'],
+      workspaceRegistry: workspaceRegistry as MeshRuntimeOptions['workspaceRegistry'],
+      agentPresets,
+      pollTimeoutSec: resolvedConfig.pollTimeoutSec,
+      questionTtlMs: resolvedConfig.questionTtlMs,
+      approvalWaitMs: resolvedConfig.approvalWaitMs,
+      logger: logger as BridgeLogger,
+    })
+    const connector = runtime.connector
+    listen(ctx, 'session/event', (session: SessionLike, event: SessionEventLike) =>
+      connector.observeEvent(session, event),
+    )
+    listen(ctx, 'session/created', (session: SessionLike) => connector.sessionStarted(session))
+    listen(ctx, 'workspace/session-archived', ({ sessionId }: { sessionId: string }) =>
+      connector.sessionArchived(sessionId),
+    )
+    listen(
+      ctx,
+      'user-questions/request',
+      (request: AskUserQuestionRequestLike, next: () => Promise<AskUserQuestionAnswerLike>) =>
+        connector.onQuestion(request, next),
+      { prepend: true },
+    )
+    listen(
+      ctx,
+      'approval/request',
+      (request: ApprovalRequestLike, next: () => Promise<ApprovalOutcomeLike>) =>
+        connector.onApproval(request, next),
+      { prepend: true },
+    )
+    ctx.effect(() => {
+      void runtime.start().catch((error: unknown) => {
+        logger.warn(`telegram mesh failed to start: ${errorMessageOf(error)}`)
+      })
+      return () => {
+        void runtime.stop().catch((error: unknown) => {
+          logger.warn(`telegram mesh failed to stop cleanly: ${errorMessageOf(error)}`)
+        })
+      }
+    }, 'telegram mesh lifecycle')
     return
   }
   const titleFor = (sessionId: string): string | undefined => {

@@ -1,7 +1,7 @@
 {
   "name": "@dsh-studio/plugin-telegram",
   "version": "11.0.0-rc18",
-  "description": "Telegram bridge: one private forum group with a topic per root session, streamed assistant messages and error notices, questions and approvals with inline keyboards, remote prompts, /stop, and durable journaled admission",
+  "description": "Telegram bridge for one Host plus an optional LAN mesh where every Host is a Connector and Hub candidate with elected quorum leadership, unified sessions, questions and approvals",
   "license": "MIT",
   "icon": "./icon.svg",
   "type": "module",
@@ -25,6 +25,7 @@
     "lib/index.d.ts",
     "lib/*.js",
     "lib/*.d.ts",
+    "lib/mesh/*.js",
     "cordis.patch.yml",
     "cordis.fragment.yml",
     "README.md"

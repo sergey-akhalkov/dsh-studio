@@ -9,7 +9,7 @@ import {
 } from '../src/host/journal.js'
 import { OUTCOME } from '../src/host/outcome.js'
 import { UPDATE_RETENTION_MS } from '../src/host/poll.js'
-import { parseNewIdea, renderPanel } from '../src/host/router.js'
+import { parseActionMarker, parseNewIdea, renderPanel } from '../src/host/router.js'
 import { type InboxEntry, StateStore, UPDATE_CURSOR_RESET_MS } from '../src/host/state.js'
 import { questionStateFrom, requestInEvents } from '../src/host/surfaces.js'
 import { TelegramError } from '../src/host/telegram-client.js'
@@ -26,6 +26,7 @@ import {
   messageUpdate,
   networkError,
   questionReply,
+  snapshotOf,
   turnEnd,
   turnStart,
   userPrompt,
@@ -1527,7 +1528,7 @@ describe('audience and admission recovery', () => {
     const harness = createHarness()
     await harness.bridge.start()
     harness.workspace.archivedSessionIds = ['session-a']
-    harness.sessionQuery.inspectSession = async (sessionId, read) => {
+    harness.sessionQuery.readSession = async (sessionId) => {
       const attached = harness.sessions.add(
         new FakeSession(sessionId, {
           events: [
@@ -1538,7 +1539,7 @@ describe('audience and admission recovery', () => {
           ],
         }),
       )
-      return read(attached)
+      return snapshotOf(attached)
     }
     harness.sessions.flushResult = false
     harness.state.stage([
@@ -1574,7 +1575,7 @@ describe('audience and admission recovery', () => {
     const harness = createHarness()
     await harness.bridge.start()
     harness.workspace.archivedSessionIds = ['missing-session']
-    harness.sessionQuery.inspectSession = () =>
+    harness.sessionQuery.readSession = () =>
       Promise.reject({ code: 'SESSION_QUERY_SESSION_NOT_FOUND', message: 'not found' })
     harness.state.stage([
       {
@@ -1645,10 +1646,10 @@ describe('audience and admission recovery', () => {
     const harness = createHarness({ chatId: -200, boundChatId: -100 })
     await harness.bridge.start()
     let failing = true
-    harness.sessionQuery.inspectSession = (() => {
+    harness.sessionQuery.readSession = (() => {
       if (failing) return Promise.reject(new Error('storage unavailable'))
-      return Promise.resolve(false)
-    }) as typeof harness.sessionQuery.inspectSession
+      return Promise.resolve(snapshotOf(new FakeSession('missing-session')))
+    }) as typeof harness.sessionQuery.readSession
     harness.state.stage([
       {
         stream: 0,
@@ -1798,7 +1799,7 @@ describe('audience and admission recovery', () => {
     const harness = createHarness()
     await harness.bridge.start()
     harness.controller.items = [{ sessionId: 'cold-fork' }]
-    harness.sessionQuery.inspectSession = () => Promise.reject(new Error('storage unavailable'))
+    harness.sessionQuery.readSession = () => Promise.reject(new Error('storage unavailable'))
     await harness.bridge.handleUpdates([callbackUpdate(1, 'sel:cold-fork')])
     expect(harness.state.state.topics['cold-fork']).toBeUndefined()
     expect(harness.telegram.sent.some((message) => message.text.includes('not found'))).toBe(true)
@@ -1809,12 +1810,9 @@ describe('audience and admission recovery', () => {
     await harness.bridge.start()
     harness.controller.items = [{ sessionId: 'cold-race' }]
     let release: (() => void) | undefined
-    harness.sessionQuery.inspectSession = <T>(
-      sessionId: string,
-      read: (session: import('../src/host/surfaces.js').SessionLike) => T,
-    ) =>
-      new Promise<T>((resolve) => {
-        release = () => resolve(read(new FakeSession(sessionId)))
+    harness.sessionQuery.readSession = (sessionId) =>
+      new Promise((resolve) => {
+        release = () => resolve(snapshotOf(new FakeSession(sessionId)))
       })
     const handling = harness.bridge.handleUpdates([callbackUpdate(2, 'sel:cold-race')])
     await waitForCondition(() => release !== undefined)
@@ -1871,10 +1869,10 @@ describe('audience and admission recovery', () => {
     const harness = createHarness({ chatId: -200, boundChatId: -100 })
     await harness.bridge.start()
     let readable = false
-    harness.sessionQuery.inspectSession = (() => {
+    harness.sessionQuery.readSession = (() => {
       if (!readable) return Promise.reject(new Error('storage unavailable'))
-      return Promise.resolve(false)
-    }) as typeof harness.sessionQuery.inspectSession
+      return Promise.resolve(snapshotOf(new FakeSession('old-session')))
+    }) as typeof harness.sessionQuery.readSession
     harness.state.stage([
       {
         stream: 0,
@@ -2092,9 +2090,9 @@ describe('audience and admission recovery', () => {
   it('counts a recovered archived delivery behind a blocked prefix', async () => {
     const harness = createHarness()
     harness.workspace.archivedSessionIds = ['session-a']
-    harness.sessionQuery.inspectSession = async (sessionId, read) => {
-      if (sessionId !== 'session-a') return read(new FakeSession(sessionId))
-      return read(
+    harness.sessionQuery.readSession = async (sessionId) => {
+      if (sessionId !== 'session-a') return snapshotOf(new FakeSession(sessionId))
+      return snapshotOf(
         new FakeSession('session-a', {
           events: [
             event('user/message', {
@@ -2810,10 +2808,9 @@ describe('additional security regressions', () => {
     const harness = createHarness()
     let inspections = 0
     const cold = new FakeSession('session-a', { events: [questionReply('call-open')] })
-    harness.sessionQuery.inspectSession = async (sessionId, read) => {
+    harness.sessionQuery.readSession = async () => {
       inspections += 1
-      void sessionId
-      return read(cold)
+      return snapshotOf(cold)
     }
     harness.controller.items = []
     harness.state.save((state) => {
@@ -2853,9 +2850,9 @@ describe('additional security regressions', () => {
     harness.userQuestions.pendingCalls.set('call-open', true)
     const open = new FakeSession('session-a')
     const closed = new FakeSession('session-a', { events: [questionReply('call-open')] })
-    harness.sessionQuery.inspectSession = async (_sessionId, read) => {
+    harness.sessionQuery.readSession = async () => {
       inspections += 1
-      return read(inspections === 1 ? open : closed)
+      return snapshotOf(inspections === 1 ? open : closed)
     }
     const attached = { id: 'session-a', session: new FakeSession('session-a') }
     harness.controller.agents.set('session-a', attached)
@@ -2977,8 +2974,8 @@ describe('additional security regressions', () => {
     const total = 105
     const ids = Array.from({ length: total }, (_value, index) => `s-${String(index)}`)
     harness.workspace.archivedSessionIds = ids
-    harness.sessionQuery.inspectSession = async (sessionId, read) =>
-      read(
+    harness.sessionQuery.readSession = async (sessionId) =>
+      snapshotOf(
         new FakeSession(sessionId, {
           events: [
             event('user/message', {
@@ -3868,5 +3865,231 @@ describe('new session from Telegram', () => {
     const receipt = harness.state.state.receipts.find((entry) => entry.updateId === 7)
     expect(receipt?.outcome).toBe('delivered')
     expect(harness.controller.prompts).toEqual([])
+  })
+})
+
+describe('cold session query contract', () => {
+  it('lists and imports a cold root session through readSession only', async () => {
+    const harness = createHarness()
+    await harness.bridge.start()
+    harness.sessionQuery.add(
+      new FakeSession('cold-root', {
+        events: [userPrompt('cold question', 1), assistant(1, 'cold answer', 2)],
+      }),
+    )
+    harness.titles.titles.set('cold-root', 'Cold root')
+    harness.controller.items = [{ sessionId: 'cold-root' }]
+    expect('inspectSession' in harness.sessionQuery).toBe(false)
+
+    await harness.bridge.handleUpdates([
+      messageUpdate(1, { text: '/sessions', chatId: harness.chatId }),
+    ])
+    expect(harness.sessionQuery.reads).toContain('cold-root')
+    expect(harness.sessionQuery.titleReads).toContain('cold-root')
+    const panel = harness.telegram.sent.find((message) =>
+      message.keyboard?.some((row) =>
+        row.some((button) => button.callback_data === 'sel:cold-root'),
+      ),
+    )
+    expect(panel).toBeDefined()
+    expect(panel?.text).toContain('Cold root')
+
+    const readsBeforeSelect = harness.sessionQuery.reads.length
+    await harness.bridge.handleUpdates([callbackUpdate(2, 'sel:cold-root')])
+    await harness.observer.idle()
+    await harness.outbox.idle()
+    expect(harness.sessionQuery.reads.length).toBeGreaterThan(readsBeforeSelect)
+    expect(
+      harness.sessionQuery.reads.slice(readsBeforeSelect).every((id) => id === 'cold-root'),
+    ).toBe(true)
+    const threadId = harness.state.state.topics['cold-root']?.threadId
+    expect(threadId).not.toBeNull()
+    const texts = harness.telegram.sent
+      .filter((message) => message.threadId === threadId)
+      .map((message) => message.text)
+    expect(texts).toEqual([
+      OUTCOME.selectionLinked,
+      '<blockquote>You: cold question</blockquote>',
+      'cold answer',
+    ])
+  })
+})
+
+describe('drain scheduling', () => {
+  it('keeps interactive controls running while a retryable prompt holds its session order', async () => {
+    const harness = createHarness()
+    await harness.bridge.start()
+    const threadA = await readyTopic(harness, 'session-a', 'Session A')
+    const threadB = await readyTopic(harness, 'session-b', 'Session B')
+    const sessionB = harness.sessions.get('session-b') as FakeSession
+    harness.controller.agents.set('session-b', { id: 'session-b', session: sessionB })
+    sessionB.push(turnStart(1))
+    harness.observer.observe(sessionB, turnStart(1))
+    await harness.observer.idle()
+    const approvalPending = harness.approvals.onRequest(
+      {
+        agent: { id: 'session-b', session: sessionB },
+        toolName: 'pwsh',
+        reason: 'approve the test command',
+      },
+      () => new Promise(() => undefined),
+    )
+    await waitForCondition(() =>
+      harness.telegram.sent.some((message) => message.text.includes('pwsh')),
+    )
+    const marker = parseActionMarker(harness.telegram.sent.at(-1)?.text)
+    expect(marker).toBeDefined()
+    harness.controller.promptErrors.push(promptFailure('session/agent-busy'))
+    await harness.bridge.handleUpdates([
+      messageUpdate(1, { text: 'first A', threadId: threadA, chatId: harness.chatId }),
+      callbackUpdate(2, `a:${marker?.callRef ?? ''}:${marker?.copyId ?? ''}:allow`, {
+        threadId: threadB,
+      }),
+      messageUpdate(3, { text: '/stop', threadId: threadB, chatId: harness.chatId }),
+      messageUpdate(4, { text: 'second A', threadId: threadA, chatId: harness.chatId }),
+    ])
+    await expect(approvalPending).resolves.toBe('allowed-once')
+    expect(harness.controller.cancelled).toEqual(['session-b'])
+    expect(harness.controller.prompts).toEqual([])
+    expect(harness.state.state.offset).toBe(1)
+    expect(
+      harness.state.state.inbox
+        .filter((entry) => entry.status === 'staged')
+        .map((entry) => entry.updateId),
+    ).toEqual([1, 4])
+
+    await harness.bridge.drain()
+    expect(
+      harness.controller.prompts.map((prompt) => ({
+        sessionId: prompt.sessionId,
+        text: prompt.text,
+      })),
+    ).toEqual([
+      { sessionId: 'session-a', text: 'first A' },
+      { sessionId: 'session-a', text: 'second A' },
+    ])
+    expect(harness.state.state.offset).toBe(5)
+    expect(harness.state.state.inbox).toEqual([])
+  })
+})
+
+describe('new session start notice correlation', () => {
+  async function started(): Promise<Harness> {
+    const harness = createHarness()
+    await harness.bridge.start()
+    return harness
+  }
+
+  it('announces a concurrent foreign session and suppresses only the /new session', async () => {
+    const harness = await started()
+    const foreign = harness.sessions.add(new FakeSession('foreign-1'))
+    harness.titles.titles.set('foreign-1', 'Foreign session')
+    const originalOnCreate = harness.controller.onCreate
+    let sentDuringCreate: number | undefined
+    let createdId: string | undefined
+    harness.controller.onCreate = (sessionId) => {
+      originalOnCreate?.(sessionId)
+      createdId = sessionId
+      harness.titles.titles.set(sessionId, 'Created session')
+      const created = harness.sessions.get(sessionId)
+      // The Host emits both `session/created` events before `create` returns.
+      void harness.bridge.sessionStarted(foreign)
+      if (created !== undefined) void harness.bridge.sessionStarted(created)
+      sentDuringCreate = harness.telegram.sent.length
+    }
+    await harness.bridge.handleUpdates([
+      messageUpdate(1, { text: '/new Build the parser', chatId: harness.chatId }),
+    ])
+    await waitForCondition(() =>
+      harness.telegram.sent.some((message) => message.text.includes('Foreign session')),
+    )
+    await harness.outbox.idle()
+    expect(sentDuringCreate).toBe(0)
+    const notices = harness.telegram.sent.filter((message) =>
+      message.text.includes(OUTCOME.newSession),
+    )
+    expect(notices).toHaveLength(1)
+    expect(notices[0]?.text).toContain('Foreign session')
+    expect(notices[0]?.threadId).toBeUndefined()
+    expect(
+      notices[0]?.keyboard?.flat().some((button) => button.callback_data === 'sel:foreign-1'),
+    ).toBe(true)
+    expect(harness.telegram.sent.some((message) => message.text.includes('Created session'))).toBe(
+      false,
+    )
+    expect(
+      harness.telegram.sent.filter((message) => message.text === OUTCOME.newConfirmed),
+    ).toHaveLength(1)
+
+    // A late `session/created` for the returned identity never announces it either.
+    const created = createdId === undefined ? undefined : harness.sessions.get(createdId)
+    expect(created).toBeDefined()
+    if (created !== undefined) await harness.bridge.sessionStarted(created)
+    await harness.outbox.idle()
+    expect(
+      harness.telegram.sent.filter((message) => message.text.includes(OUTCOME.newSession)),
+    ).toHaveLength(1)
+  })
+
+  it('releases foreign start notices for failed and id-less /new creates', async () => {
+    const cases: {
+      readonly name: string
+      readonly create: (
+        harness: Harness,
+        foreign: FakeSession,
+      ) => Promise<{ readonly sessionId: string }>
+    }[] = [
+      {
+        name: 'definite failure',
+        create: async (harness, foreign) => {
+          await harness.bridge.sessionStarted(foreign)
+          throw { code: 'request/invalid', message: 'create rejected' }
+        },
+      },
+      {
+        name: 'ambiguous failure',
+        create: async (harness, foreign) => {
+          await harness.bridge.sessionStarted(foreign)
+          throw { code: 'network', message: 'create response lost' }
+        },
+      },
+      {
+        name: 'missing session id',
+        create: async (harness, foreign) => {
+          await harness.bridge.sessionStarted(foreign)
+          return {} as { readonly sessionId: string }
+        },
+      },
+      {
+        name: 'empty session id',
+        create: async (harness, foreign) => {
+          await harness.bridge.sessionStarted(foreign)
+          return { sessionId: '' }
+        },
+      },
+    ]
+    for (const testCase of cases) {
+      const harness = await started()
+      const foreign = harness.sessions.add(new FakeSession('foreign-1'))
+      harness.titles.titles.set('foreign-1', 'Foreign session')
+      harness.controller.create = async () => testCase.create(harness, foreign)
+      await harness.bridge.handleUpdates([
+        messageUpdate(1, { text: '/new Build the parser', chatId: harness.chatId }),
+      ])
+      await waitForCondition(() =>
+        harness.telegram.sent.some(
+          (message) =>
+            message.text.includes(OUTCOME.newSession) && message.text.includes('Foreign session'),
+        ),
+      )
+      const notice = harness.telegram.sent.find((message) =>
+        message.text.includes(OUTCOME.newSession),
+      )
+      expect(notice?.text, testCase.name).toContain('Foreign session')
+      expect(
+        notice?.keyboard?.flat().some((button) => button.callback_data === 'sel:foreign-1'),
+        testCase.name,
+      ).toBe(true)
+    }
   })
 })

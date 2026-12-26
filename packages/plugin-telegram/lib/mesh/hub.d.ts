@@ -1,0 +1,149 @@
+/** Active elected Hub: single Telegram poller, replicated state driver and outbox sender. */
+import type { BridgeLogger } from '../surfaces.js';
+import { type InlineKeyboard, type TelegramChatMember, type TelegramMessage, type TelegramUpdate } from '../telegram-client.js';
+import { type HubStateMachine } from './model.js';
+import { type HubCommand, type InteractionDecision } from './protocol.js';
+/** Raised when this process no longer owns a valid leader lease. */
+export declare class LeaderFencedError extends Error {
+    constructor(message?: string);
+}
+/** Minimal leader-lease surface supplied by the consensus runtime. */
+export interface HubLeadership {
+    isActiveLeader(): boolean;
+    /** Current fencing lease; a changed epoch or term invalidates earlier I/O. */
+    activeLease(): {
+        readonly term: number;
+        readonly epoch: number;
+    } | undefined;
+    term(): number;
+}
+/** Commit a deterministic Hub command through Raft. */
+export interface HubProposer {
+    propose(command: HubCommand): Promise<unknown>;
+}
+/** Authenticated peer RPC; calls to the local node are routed in-process by the runtime. */
+export interface HubPeers {
+    call<T>(nodeId: string, method: string, params: unknown): Promise<T>;
+    nodeIds(): readonly string[];
+    readonly localNodeId: string;
+}
+/** Narrow Telegram client surface used by the Hub. */
+export interface HubTelegram {
+    getMe(): Promise<{
+        readonly id: number;
+        readonly username?: string;
+    }>;
+    getChatMemberCount(chatId: number): Promise<number>;
+    getChatMember(chatId: number, userId: number): Promise<TelegramChatMember>;
+    getUpdates(offset: number | undefined, timeoutSec: number, signal?: AbortSignal): Promise<TelegramUpdate[]>;
+    sendMessage(chatId: number, text: string, options?: {
+        readonly threadId?: number;
+        readonly replyMarkup?: InlineKeyboard | null;
+    }): Promise<TelegramMessage>;
+    editMessageText(chatId: number, messageId: number, text: string, options?: {
+        readonly replyMarkup?: InlineKeyboard | null;
+    }): Promise<boolean>;
+    answerCallbackQuery(callbackQueryId: string, text?: string): Promise<boolean>;
+    createForumTopic(chatId: number, name: string): Promise<{
+        readonly message_thread_id: number;
+    }>;
+    editForumTopic(chatId: number, threadId: number, name: string): Promise<boolean>;
+}
+/** Hub configuration shared by every candidate through the replicated state. */
+export interface HubOptions {
+    readonly nodeId: string;
+    readonly ownerId: number;
+    readonly chatId: number;
+    readonly pollTimeoutSec?: number;
+    readonly now?: () => number;
+    readonly sleep?: (ms: number) => Promise<void>;
+    readonly logger?: BridgeLogger;
+    readonly state: HubStateMachine;
+    readonly leadership: HubLeadership;
+    readonly proposer: HubProposer;
+    readonly peers: HubPeers;
+    readonly telegram: HubTelegram;
+}
+/** The Hub runs on every candidate but only does I/O and commits while its lease is Active. */
+export declare class Hub {
+    private readonly options;
+    private readonly now;
+    private readonly sleep;
+    private readonly pollTimeoutSec;
+    private running;
+    private stopping;
+    private botId;
+    private botUsername;
+    private verifiedAudienceTerm;
+    private verifiedAudienceAt;
+    private recoveredToken;
+    private botCheckedTerm;
+    private readonly retries;
+    private readonly topicCreations;
+    private readonly activePolls;
+    constructor(options: HubOptions);
+    private get state();
+    private get term();
+    private active;
+    private assertActive;
+    /** Run one Telegram call only with a valid lease before AND after it. */
+    private gated;
+    private propose;
+    /** Start the poll/work loops; the process may be a follower for any time. */
+    start(): void;
+    /** Fence all in-flight Telegram requests and stop the loops. */
+    stop(): void;
+    private pollLoop;
+    private workLoop;
+    private recoverNewTerm;
+    private ensureBotIdentity;
+    /** Verify private two-member audience; transient failures keep delivery closed. */
+    private verifyAudience;
+    private prepareAudience;
+    private sendDirect;
+    private answerCallback;
+    private connectorCall;
+    /** Fetch peer status and sessions concurrently; offline machines remain visible as offline. */
+    private machineViews;
+    private enqueue;
+    private messageItem;
+    private enqueueMessage;
+    private registerActions;
+    private ensureTopic;
+    private helperContext;
+    private classifyUpdate;
+    private targetOf;
+    /** Process one pending update; returns false when none is ready. */
+    private processOneUpdate;
+    private failUpdate;
+    private processUpdate;
+    private handleStart;
+    private processMembership;
+    private sendMachinesPanel;
+    private sendSessionsPanel;
+    private sendInboxPanel;
+    private setDraft;
+    private sendNewWorkspaces;
+    private handleNew;
+    private handleGeneralText;
+    private completeCreation;
+    private handlePrompt;
+    private handleStop;
+    private handleReply;
+    private assertInteractionCopy;
+    private processCallback;
+    private runAction;
+    private sessionRow;
+    private processInteractionCallback;
+    private processOneEvent;
+    private deliverEvent;
+    private expireInteractions;
+    private resolveOutboxMessageId;
+    /** Claim and execute at most one pending outbox item while the lease is valid. */
+    private flushOneOutbox;
+    private interactionView;
+    /** RPC dispatch for connector-to-Hub calls; every call is authenticated by the transport's `from` id. */
+    handleRpc(from: string, method: string, params: unknown): Promise<unknown>;
+}
+/** Describe one decision for Telegram final text. */
+export declare function hubOutcomeText(decision: InteractionDecision): string;

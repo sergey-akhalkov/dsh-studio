@@ -14,6 +14,7 @@ import type {
   AgentLike,
   AskUserQuestionAnswerLike,
   BridgeLogger,
+  ColdSessionLogLike,
   SessionControllerLike,
   SessionEventLike,
   SessionLike,
@@ -496,23 +497,40 @@ export class FakeUserQuestions implements UserQuestionsLike {
 /** Reads a cold stored session log; a missing entry reads as an empty session. */
 export class FakeSessionQuery implements SessionQueryLike {
   readonly cold = new Map<string, FakeSession>()
+  /** Cold titles are folded from the stored log in DSH; tests may seed this lookup. */
+  titleLookup?: (sessionId: string) => string | undefined
   /** Sessions reported as definitively missing instead of empty. */
   readonly missing = new Set<string>()
+  /** Session ids requested through the real `readSession` contract, in call order. */
+  readonly reads: string[] = []
+  readonly titleReads: string[] = []
 
   add(session: FakeSession): FakeSession {
     this.cold.set(session.id, session)
     return session
   }
 
-  async inspectSession<T>(
-    sessionId: string,
-    read: (session: SessionLike) => T,
-    _signal?: AbortSignal,
-  ): Promise<T> {
+  async readSession(sessionId: string): Promise<ColdSessionLogLike> {
+    this.reads.push(sessionId)
     if (this.missing.has(sessionId)) {
       throw { code: 'SESSION_QUERY_SESSION_NOT_FOUND', message: 'not found' }
     }
-    return read(this.cold.get(sessionId) ?? new FakeSession(sessionId))
+    return snapshotOf(this.cold.get(sessionId) ?? new FakeSession(sessionId))
+  }
+
+  async readTitle(sessionId: string): Promise<{ readonly title: string } | undefined> {
+    this.titleReads.push(sessionId)
+    const title = this.titleLookup?.(sessionId)
+    return title === undefined ? undefined : { title }
+  }
+}
+
+/** Build the cold log snapshot the real `session-query.readSession` returns. */
+export function snapshotOf(session: FakeSession): ColdSessionLogLike {
+  return {
+    session: { id: session.id, ...session.header },
+    events: [...session.snapshotEvents()],
+    inheritedEventCount: 0,
   }
 }
 
@@ -661,6 +679,7 @@ export function createHarness(
   const workspace = new FakeWorkspace()
   const titles = new FakeTitles()
   const sessionQuery = new FakeSessionQuery()
+  sessionQuery.titleLookup = (sessionId) => titles.titles.get(sessionId)
   const warnings: string[] = []
   const history = new HistorySource({
     sessions,

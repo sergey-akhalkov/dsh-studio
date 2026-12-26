@@ -1,3 +1,4 @@
+import type { MeshConfig } from './mesh/settings.js';
 /** The state file name inside the Harness home. */
 export declare const STATE_FILE = ".dsh-setup-telegram.json";
 /** Row configuration. Secrets arrive only from the machine-local profile patch. */
@@ -22,6 +23,8 @@ export interface Config {
     approvalWaitMs?: number;
     /** How long a question message stays answerable (default 900000 ms). */
     questionTtlMs?: number;
+    /** Optional LAN mesh mode. All candidates run Connector, Raft voter and standby Hub. */
+    mesh?: MeshConfig;
 }
 /** Resolved values with defaults applied. */
 export interface ResolvedConfig {

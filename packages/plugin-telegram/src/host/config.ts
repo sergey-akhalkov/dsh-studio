@@ -1,6 +1,7 @@
 /** Machine-local bridge configuration, its documented defaults, and the inert startup decision. */
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import type { MeshConfig } from './mesh/settings.js'
 
 /** The state file name inside the Harness home. */
 export const STATE_FILE = '.dsh-setup-telegram.json'
@@ -27,6 +28,8 @@ export interface Config {
   approvalWaitMs?: number
   /** How long a question message stays answerable (default 900000 ms). */
   questionTtlMs?: number
+  /** Optional LAN mesh mode. All candidates run Connector, Raft voter and standby Hub. */
+  mesh?: MeshConfig
 }
 
 /** Resolved values with defaults applied. */

@@ -1,0 +1,106 @@
+import { type ApprovalOutcomeLike, type ApprovalRequestLike, type AskUserQuestionAnswerLike, type AskUserQuestionRequestLike, type BridgeLogger, type SessionControllerLike, type SessionEventLike, type SessionLike, type SessionsLike, type SessionTitleLike } from '../surfaces.js';
+import { ConnectorInteractions, type HubRpc } from './connector-interactions.js';
+import type { ConnectorCreateRequest, ConnectorCreateResult, ConnectorPromptResult, ConnectorStatus, ConnectorStopResult, MeshSessionRow } from './protocol.js';
+interface ColdSnapshot {
+    readonly session: {
+        readonly id?: string;
+        readonly origin?: 'subagent' | 'side' | 'rewind';
+        readonly isSeeded?: boolean;
+        readonly parentSession?: string;
+    };
+    readonly events: readonly SessionEventLike[];
+}
+/** Cold-session reader supplied by the installed DSH session-query service. */
+export interface ConnectorSessionQuery {
+    readSession(sessionId: string): Promise<ColdSnapshot>;
+    readTitle?(sessionId: string): Promise<{
+        readonly title: string;
+    } | undefined>;
+}
+/** Workspace/archive surface used by a Connector. */
+export interface ConnectorWorkspaceRegistry {
+    readonly archivedSessionIds: readonly string[];
+    list?(): readonly {
+        readonly id: string;
+        readonly title: string;
+        readonly path?: string;
+    }[];
+}
+/** Agent-preset registry surface used by a Connector. */
+export interface ConnectorPresetRegistry {
+    list(): Promise<readonly {
+        readonly id: string;
+        readonly broken?: string;
+    }[]>;
+}
+/** Connector options supplied by the mesh plugin entry. */
+export interface ConnectorOptions {
+    readonly nodeId: string;
+    readonly label?: string;
+    readonly statePath: string;
+    readonly hub: HubRpc;
+    readonly controller?: SessionControllerLike | undefined;
+    readonly sessions?: SessionsLike | undefined;
+    readonly sessionTitle?: SessionTitleLike | undefined;
+    readonly sessionQuery?: ConnectorSessionQuery | undefined;
+    readonly workspaceRegistry?: ConnectorWorkspaceRegistry | undefined;
+    readonly agentPresets?: ConnectorPresetRegistry | undefined;
+    readonly questionTtlMs?: number;
+    readonly approvalWaitMs?: number;
+    readonly now?: () => number;
+    readonly logger?: BridgeLogger;
+    readonly interactions?: ConnectorInteractions;
+}
+/** Every machine runs this service; it never calls Telegram and never decides a relayed prompt itself. */
+export declare class Connector {
+    private readonly options;
+    readonly nodeId: string;
+    readonly label: string;
+    readonly interactions: ConnectorInteractions;
+    private store;
+    private ticking;
+    private stopped;
+    constructor(options: ConnectorOptions);
+    private save;
+    /** A command whose ledger record was not persisted must not run. */
+    private saveCommand;
+    /** Stage one command record; roll the in-memory change back when its durable write fails. */
+    private commitCommand;
+    /** Current local capabilities advertised to the Hub picker. */
+    status(): ConnectorStatus;
+    /** Async capabilities include the preset roster when the Host exposes it. */
+    statusAsync(): Promise<ConnectorStatus>;
+    private titleOf;
+    private coldSession;
+    /** List local root sessions, including cold persisted sessions through the real DSH query API. */
+    listSessions(): Promise<readonly MeshSessionRow[]>;
+    private sessionExists;
+    /** Create a session idempotently by requestId; the deterministic id is recorded before the call. */
+    create(request: ConnectorCreateRequest): Promise<ConnectorCreateResult>;
+    /** Admit one text prompt to a local session, requiring a true durable flush. */
+    prompt(request: {
+        readonly requestId: string;
+        readonly sessionId: string;
+        readonly text: string;
+    }): Promise<ConnectorPromptResult>;
+    /** Stop the current turn once per requestId; the DSH controller keeps the queued inbox. */
+    stopRun(request: {
+        readonly requestId: string;
+        readonly sessionId: string;
+    }): Promise<ConnectorStopResult>;
+    private enqueue;
+    /** Capture root-session assistant output, errors, empty-turn completions and creation notices. */
+    observeEvent(session: SessionLike, event: SessionEventLike): void;
+    /** Announce a newly created root session once; restored sessions are not re-announced. */
+    sessionStarted(session: SessionLike): void;
+    /** Mark a topic archived for its mapping without touching local data. */
+    sessionArchived(sessionId: string): void;
+    /** Flush events and interaction updates to the active Hub. */
+    tick(): Promise<void>;
+    onQuestion(request: AskUserQuestionRequestLike, next: () => Promise<AskUserQuestionAnswerLike>): Promise<AskUserQuestionAnswerLike>;
+    onApproval(request: ApprovalRequestLike, next: () => Promise<ApprovalOutcomeLike>): Promise<ApprovalOutcomeLike>;
+    /** RPC entry point for local connector operations. */
+    handle(method: string, params: unknown): Promise<unknown>;
+    stop(): void;
+}
+export {};

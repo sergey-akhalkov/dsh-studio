@@ -1,0 +1,269 @@
+/** Symmetric runtime: every node runs a Connector, a Raft voter and a hot-standby Hub. */
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import type {
+  BridgeLogger,
+  SessionControllerLike,
+  SessionsLike,
+  SessionTitleLike,
+} from '../surfaces.js'
+import { TelegramClient } from '../telegram-client.js'
+import { Connector } from './connector.js'
+import type { HubRpc } from './connector-interactions.js'
+import {
+  Hub,
+  type HubLeadership,
+  type HubPeers,
+  type HubProposer,
+  type HubTelegram,
+} from './hub.js'
+import { applyHubCommand, HubStateMachine } from './model.js'
+import { emptyHubState, type HubCommand, type HubState } from './protocol.js'
+import { type LogEntry, RaftNode, type RaftPersistedState, type RaftStorage } from './raft.js'
+import {
+  createMeshRaftTransport,
+  MeshRpcError,
+  type MeshTlsConfig,
+  MeshTransport,
+  registerRaftHandlers,
+} from './raft-transport.js'
+import { loadMeshTls, type MeshConfig, meshPeers, meshVoters } from './settings.js'
+
+interface FileRaftStorageOptions {
+  readonly path: string
+}
+
+/** Durable Raft term/vote/log file. Corrupt state fails closed; it is never silently reset. */
+class FileRaftStorage implements RaftStorage {
+  constructor(private readonly options: FileRaftStorageOptions) {}
+
+  load(): RaftPersistedState | null {
+    if (!existsSync(this.options.path)) return null
+    const raw: unknown = JSON.parse(readFileSync(this.options.path, 'utf8'))
+    return raw as RaftPersistedState
+  }
+
+  save(state: RaftPersistedState): void {
+    mkdirSync(dirname(this.options.path), { recursive: true })
+    const temp = `${this.options.path}.${process.pid}.tmp`
+    writeFileSync(temp, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+    renameSync(temp, this.options.path)
+  }
+}
+
+/** Services and credentials supplied by the Host plugin entry. */
+export interface MeshRuntimeOptions {
+  readonly nodeId: string
+  readonly label: string
+  readonly ownerId: number
+  readonly chatId: number
+  readonly token?: string
+  readonly mesh: MeshConfig
+  readonly stateDir: string
+  readonly tls?: MeshTlsConfig
+  readonly telegram?: HubTelegram
+  readonly controller?: SessionControllerLike | undefined
+  readonly sessions?: SessionsLike | undefined
+  readonly sessionTitle?: SessionTitleLike | undefined
+  readonly sessionQuery?: ConstructorParameters<typeof Connector>[0]['sessionQuery']
+  readonly workspaceRegistry?: ConstructorParameters<typeof Connector>[0]['workspaceRegistry']
+  readonly agentPresets?: ConstructorParameters<typeof Connector>[0]['agentPresets']
+  readonly pollTimeoutSec?: number
+  readonly questionTtlMs?: number
+  readonly approvalWaitMs?: number
+  readonly logger?: BridgeLogger
+}
+
+/** Owns transport, Raft, Connector and Hub for one process. */
+export class MeshRuntime {
+  readonly nodeId: string
+  readonly voters: readonly string[]
+  readonly connector: Connector
+  readonly hub: Hub
+  readonly raft: RaftNode<HubState>
+  readonly transport: MeshTransport
+  private readonly hubMachine: HubStateMachine
+  private readonly stateDir: string
+  private tickTimer: ReturnType<typeof setInterval> | undefined
+  private started = false
+  private stopped = false
+
+  constructor(options: MeshRuntimeOptions) {
+    this.nodeId = options.nodeId
+    this.voters = meshVoters(options.nodeId, options.mesh)
+    this.stateDir = options.stateDir
+    mkdirSync(this.stateDir, { recursive: true })
+    this.transport = new MeshTransport({
+      nodeId: options.nodeId,
+      host: options.mesh.listenHost,
+      port: options.mesh.listenPort,
+      tls: options.tls ?? loadMeshTls(options.mesh),
+      peers: meshPeers(options.mesh),
+      requestTimeoutMs: Math.max(5000, options.mesh.rpcTimeoutMs ?? 15_000),
+    })
+    this.hubMachine = new HubStateMachine()
+    const voters = [...this.voters]
+    const pollTimeoutSec = Math.min(
+      10,
+      Math.max(1, options.pollTimeoutSec ?? options.mesh.pollTimeoutSec ?? 5),
+    )
+    const heartbeatIntervalMs = options.mesh.heartbeatIntervalMs ?? 250
+    const leaseDurationMs = options.mesh.leaseDurationMs ?? 1500
+    const rpcTimeoutMs = options.mesh.rpcTimeoutMs ?? 1500
+    const electionTimeoutMs = Math.max(options.mesh.electionTimeoutMs ?? 2000, leaseDurationMs)
+    const handoffDelayMs = Math.max(
+      options.mesh.handoffDelayMs ?? 0,
+      (pollTimeoutSec + 5) * 1000,
+      leaseDurationMs + rpcTimeoutMs + 1000,
+    )
+    this.raft = new RaftNode<HubState>({
+      id: options.nodeId,
+      voters,
+      transport: createMeshRaftTransport(this.transport, {
+        timeoutMs: rpcTimeoutMs,
+      }),
+      storage: new FileRaftStorage({ path: join(this.stateDir, `raft-${options.nodeId}.json`) }),
+      initialState: () => emptyHubState(),
+      onApply: (state, entry: LogEntry) => {
+        if (entry.noop === true) return state
+        const next = applyHubCommand(state, entry.command as HubCommand)
+        this.hubMachine.reset(next)
+        return next
+      },
+      heartbeatIntervalMs,
+      electionTimeoutMs,
+      leaseDurationMs,
+      handoffDelayMs,
+      rpcTimeoutMs,
+      onError: (error) => options.logger?.warn(`telegram mesh Raft error: ${messageOf(error)}`),
+    })
+    const hubRpc: HubRpc = {
+      call: <T>(method: string, params: unknown): Promise<T> => this.callHub<T>(method, params),
+    }
+    this.connector = new Connector({
+      nodeId: options.nodeId,
+      label: options.label,
+      statePath: join(this.stateDir, `connector-${options.nodeId}.json`),
+      hub: hubRpc,
+      controller: options.controller,
+      sessions: options.sessions,
+      sessionTitle: options.sessionTitle,
+      sessionQuery: options.sessionQuery,
+      workspaceRegistry: options.workspaceRegistry,
+      agentPresets: options.agentPresets,
+      ...(options.questionTtlMs === undefined ? {} : { questionTtlMs: options.questionTtlMs }),
+      ...(options.approvalWaitMs === undefined ? {} : { approvalWaitMs: options.approvalWaitMs }),
+      ...(options.logger === undefined ? {} : { logger: options.logger }),
+    })
+    const leadership: HubLeadership = {
+      isActiveLeader: () => this.raft.isActiveLeader(),
+      activeLease: () => {
+        const lease = this.raft.activeLease()
+        return lease === null ? undefined : { term: lease.term, epoch: lease.epoch }
+      },
+      term: () => this.raft.term,
+    }
+    const proposer: HubProposer = {
+      propose: (command: HubCommand) => this.raft.propose(command),
+    }
+    const peers: HubPeers = {
+      localNodeId: options.nodeId,
+      nodeIds: () => [...this.voters],
+      call: <T>(nodeId: string, method: string, params: unknown): Promise<T> =>
+        this.callConnector<T>(nodeId, method, params),
+    }
+    this.hub = new Hub({
+      nodeId: options.nodeId,
+      ownerId: options.ownerId,
+      chatId: options.chatId,
+      pollTimeoutSec,
+      state: this.hubMachine,
+      leadership,
+      proposer,
+      peers,
+      telegram:
+        options.telegram ??
+        (() => {
+          if (options.token === undefined || options.token.trim() === '') {
+            throw new MeshRpcError(
+              'invalid-config',
+              'mesh mode requires the configured bot token on every candidate',
+            )
+          }
+          return new TelegramClient({ token: options.token })
+        })(),
+      ...(options.logger === undefined ? {} : { logger: options.logger }),
+    })
+    registerRaftHandlers(this.transport, this.raft)
+    for (const method of [
+      'connector.status',
+      'connector.list',
+      'connector.create',
+      'connector.prompt',
+      'connector.stop',
+    ] as const) {
+      this.transport.register(method, (params, from) =>
+        this.handleConnectorRpc(from, method, params),
+      )
+    }
+    for (const method of [
+      'hub.events',
+      'hub.interactionReport',
+      'hub.interactionPoll',
+      'hub.interactionClose',
+      'hub.heartbeat',
+    ] as const) {
+      this.transport.register(method, (params, from) => this.hub.handleRpc(from, method, params))
+    }
+  }
+
+  private async handleConnectorRpc(
+    from: string,
+    method: string,
+    params: unknown,
+  ): Promise<unknown> {
+    void from
+    return await this.connector.handle(method, params)
+  }
+
+  private async callConnector<T>(nodeId: string, method: string, params: unknown): Promise<T> {
+    if (nodeId === this.nodeId)
+      return (await this.handleConnectorRpc(this.nodeId, method, params)) as T
+    return await this.transport.request<T>(nodeId, method, params)
+  }
+
+  private async callHub<T>(method: string, params: unknown): Promise<T> {
+    const leader = this.raft.leaderId
+    if (leader === null) throw new MeshRpcError('no-leader', 'no active Hub leader is known yet')
+    if (leader === this.nodeId) return (await this.hub.handleRpc(this.nodeId, method, params)) as T
+    return await this.transport.request<T>(leader, method, params)
+  }
+
+  /** Start listening before Raft starts sending; begin connector ticks and the Hub loops. */
+  async start(): Promise<void> {
+    if (this.started) return
+    this.started = true
+    await this.transport.start()
+    await this.raft.start()
+    this.hub.start()
+    this.tickTimer = setInterval(() => {
+      void this.connector.tick()
+    }, 250)
+    this.tickTimer.unref?.()
+    void this.connector.tick()
+  }
+
+  /** Stop all loops, fence Telegram, then close Raft and the TLS listener. */
+  async stop(): Promise<void> {
+    if (this.stopped) return
+    this.stopped = true
+    if (this.tickTimer !== undefined) clearInterval(this.tickTimer)
+    this.hub.stop()
+    this.connector.stop()
+    await Promise.allSettled([this.raft.stop(), this.transport.stop()])
+  }
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : 'unknown error'
+}

@@ -1,13 +1,15 @@
 # Telegram bridge
 
-`@dsh-studio/plugin-telegram` (row `dsh-studio-telegram`) mirrors DeepSeek Harness sessions into one
-private Telegram forum group: one topic per root session, assistant text messages and error notices
-in it (a message over the cap is split into ordered parts), inline keyboards for questions and
-approvals, each direct GUI prompt echoed as a quoted message, a General start notice with an **Open**
-action for each new root session, prior-conversation import when a topic is linked from selection,
-`/new <idea>` starting a root session from Telegram, and text typed in a topic going back to that
-session. It is Host-only and outbound-only — the bridge long-polls `getUpdates` over HTTPS and never
-opens a port or a public URL.
+`@dsh-studio/plugin-telegram` (row `dsh-studio-telegram`) has two modes. The default **local bridge**
+mirrors one Host's DeepSeek Harness sessions into one private Telegram forum group: one topic per
+root session, assistant text messages and error notices (a message over the cap is split into
+ordered parts), inline keyboards for questions and approvals, each direct GUI prompt echoed as a
+quoted message, a General start notice with an **Open** action for each new root session,
+prior-conversation import when a topic is linked from selection, `/new <idea>` starting a root
+session from Telegram, and text typed in a topic going back to that session. It is Host-only and
+outbound-only for Telegram — the bridge long-polls `getUpdates` over HTTPS and never opens a public
+URL. The optional **LAN mesh** keeps every Host as a Connector and elects one active Hub for a shared
+bot and group; see [LAN mesh mode](#lan-mesh-mode).
 
 The setup bundle ships the row **disabled**. It stays inert until the profile patch supplies the bot
 token, owner id, group id, and machine-local `instanceId` and enables it.
@@ -64,6 +66,9 @@ token, owner id, group id, and machine-local `instanceId` and enables it.
 
 ## Multiple machines
 
+This section describes the default local bridge. In LAN mesh mode below one shared bot and group
+serve a static cluster of machines instead.
+
 One machine is one instance: exactly one bot token, one private group, and one `instanceId`. Never
 share a bot token between machines. Telegram allows one `getUpdates` consumer per bot, so the second
 host warns, backs off, and keeps polling, and can lose updates; Telegram also presents one bot and
@@ -89,6 +94,152 @@ the whole `config` object, so restate every value:
 ```
 
 Never copy the token or the `.dsh-setup-telegram.json` state file between machines.
+
+## LAN mesh mode
+
+Add a `mesh` object to the same `dsh-studio-telegram` row to switch that Host from the local bridge
+to the symmetric cluster runtime. Every configured node runs a **Connector**, a Raft voter, and a
+hot-standby **Hub**. Only the elected leader with a valid quorum lease polls Telegram and sends
+messages. The others keep their local DSH sessions, report events and relay interactive requests;
+they never poll the shared bot.
+
+### Requirements and limits
+
+- Every node needs the same bot token, owner id, private forum chat id, CA and the unique
+  machine-local `instanceId`. The bot token is therefore stored on every candidate. Use OS account
+  and file permissions, and do not enable mesh mode on a machine that should not be able to become
+  Hub. Connector-only nodes without a token are not part of this version.
+- The group remains private with exactly the owner and the bot; the bot must be an administrator
+  with **Manage Topics**. `/start` verifies member count, owner membership and bot administrator
+  status; a membership update that breaks this rule suspends the binding. Membership and audience
+  are rechecked on every new leadership term and at most every 60 seconds while active.
+- The voter set is static: the local `instanceId` plus every `mesh.peers[].id`. With one node the
+  node elects itself. Two nodes need both for quorum and do not fail over when one is down. Three
+  nodes tolerate one failure; five tolerate two. Sleeping laptops still count as voters, so use
+  only always-on machines as voters when possible.
+- There is no LAN discovery: list every peer explicitly in every node's profile and give each node
+  its own certificate. TLS is mutual: the server requires a trusted client certificate, and both
+  sides require the certificate CN to equal the configured node id. SANs must match the configured
+  host/IP. Plain HTTP mode does not exist.
+- The mesh supports text chat, root-session discovery and selection, `/new` with machine, workspace
+  and preset selection, `/stop`, `/inbox`, relayed questions (buttons, custom reply for one
+  ordinary single-select question, multi-select and multi-question Done batches), and approvals.
+  Attachments, voice, tool-call/reasoning display, model switching, queue editing, unarchive,
+  fork/rename and rich formatting are not part of the mesh interface.
+- The Raft log is durable but currently unbounded: it is not compacted or snapshotted. Back up the
+  mesh state directory and add compaction before high-volume long-term use. Raft safety also
+  assumes bounded clock drift and process pauses; the runtime enforces a handoff delay of at least
+  `max(pollTimeoutSec + 5 s, leaseDurationMs + rpcTimeoutMs + 1 s)`.
+
+### Profile example
+
+Each node has its own `stateDir` on local disk, its own certificate/key, and peer entries for all
+other nodes. The following example is for node `desk`; `laptop` lists `desk` and `studio` instead,
+and so on. Keep tokens, key paths and state directories out of Git.
+
+```yaml
+- id: dsh-studio-telegram
+  disabled: false
+  config:
+    token: "<shared bot token>"
+    ownerId: 123456789
+    chatId: -1001234567890
+    instanceId: "desk"
+    pollTimeoutSec: 5
+    mesh:
+      label: "Desk PC"
+      listenHost: "0.0.0.0"
+      listenPort: 43170
+      caFile: "<local path>/mesh-ca.crt"
+      certFile: "<local path>/desk.crt"
+      keyFile: "<local path>/desk.key"
+      stateDir: "<local path>/telegram-mesh-state"
+      peers:
+        - id: "laptop"
+          host: "laptop.lan"
+          port: 43170
+        - id: "studio"
+          host: "studio.lan"
+          port: 43170
+```
+
+Optional timing keys are `heartbeatIntervalMs` (default 250), `electionTimeoutMs` (2000),
+`leaseDurationMs` (1500), `handoffDelayMs` (raised automatically to the Telegram safety minimum),
+`rpcTimeoutMs` (1500 for Raft RPCs), `questionTtlMs` and `approvalWaitMs`. Election timeout must
+be at least the lease duration. `listenPort: 43170` is an example; choose one reachable port and
+allow it through the LAN firewall on every node.
+
+### TLS setup
+
+Use a private CA for the cluster. The following OpenSSL sketch creates one CA and one leaf per
+node. Run it once on a trusted machine; copy only the CA certificate and each node's own
+certificate/key to that node. Never commit the CA key or node keys.
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+  -keyout mesh-ca.key -out mesh-ca.crt -subj "/CN=dsh-mesh-ca" \
+  -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -keyout desk.key -out desk.csr -subj "/CN=desk" \
+  -addext "subjectAltName=DNS:desk.lan,IP:192.168.1.10"
+openssl x509 -req -in desk.csr -CA mesh-ca.crt -CAkey mesh-ca.key -CAcreateserial \
+  -out desk.crt -days 825 -sha256 \
+  -extfile <(printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=DNS:desk.lan,IP:192.168.1.10\n")
+```
+
+Repeat the leaf request/sign steps for each peer with `CN` equal to its `instanceId` and SANs
+matching its configured `host` and IP. The `<(...)` process substitution is Bash syntax; on
+Windows write the extension lines to a small local file and pass it with `-extfile`. The certificate
+must be valid for both server and client authentication.
+
+### Behavior and commands
+
+- **Binding.** Send `/start` in the private group. The active Hub verifies the audience and commits
+  the binding to replicated state. Before binding, only `/start` and audience membership updates
+  are acted on; other updates are consumed without content routing.
+- **Machines and sessions.** `/machines` queries every configured peer's Connector for online
+  status and lists its projects/presets counts. `/sessions` queries all online peers, groups root
+  sessions by machine and pages eight at a time. Cold sessions are read through the installed DSH
+  0.3.0-rc.5 `sessionQuery.readSession` API; archived rows are shown but are read-only.
+- **New session.** Bare `/new` opens a three-step picker: machine → workspace or host default
+  directory → agent preset or host default. The next plain text message in the chat is the idea.
+  `/new @machine <idea>` and `/new <idea>` create immediately using host defaults; `/new <idea>`
+  targets the current Hub's own machine. Creation uses a deterministic per-request session id and a
+  durable Connector command ledger, so a repeated request after a lost response returns the same
+  session instead of creating another.
+- **Topic routing.** Selecting a session creates one forum topic for `(machineId, sessionId)`.
+  Text in that topic is admitted only to that machine and session. `/stop` sends a per-request
+  idempotent cancellation to the same machine; DSH keeps the queued inbox, so `/stop` cancels only
+  the current turn. An archived session rejects new prompts.
+- **Questions and approvals.** A question or approval remains authoritative on its node. The node
+  reports it to the Hub and polls for a decision; the owner presses a button or quotes the card with
+  a custom reply. Single-select resolves immediately. Multi-select and multi-question forms toggle
+  and finish on **Done** only when every question has a selection. Free text is refused for
+  approval cards and approval-intent questions, and can answer only one ordinary single-select
+  question. The first substantive answer from the local GUI or Telegram wins. Expiry closes the
+  card; approvals fail closed. If the node process dies, its approval cannot be granted and times
+  out; if only the Hub leader changes, the node reconnects and the new leader continues the card.
+- **Inbox.** `/inbox` lists unresolved questions, approvals, session errors and delivery outcomes
+  marked unknown/failed. An outgoing message whose Telegram send outcome was lost after a leader
+  change is not retried automatically; this trades a possible missing message for not posting it
+  twice.
+
+### Leader safety and failover
+
+The Raft core persists term, vote, log and commit index before use, elects one leader per majority
+quorum, and exposes an active leader lease only after winning the election, waiting the handoff
+delay, and maintaining recent majority contact. Every Telegram call passes through one gate that
+captures the lease term/epoch before the call and requires the same lease after it. A lease change,
+quorum loss or unload aborts the in-flight long poll and blocks sends, edits and callback answers.
+
+Incoming Telegram pages are first committed to Raft with the next fetch offset; the fetch offset is
+advanced only by that committed entry. A new leader polls from the committed offset. Connector
+commands carry a stable `requestId` and are deduplicated locally. Outbox items are claimed in the
+replicated state before sending; a later leader marks old `sending` items as unknown and reports
+them in `/inbox` rather than resending. A new leader waits at least the old poll window before
+becoming active. Two nodes do not form a failover quorum; no majority means no active Hub and the
+phone cannot control the cluster until quorum returns.
 
 ## Migrating an existing installation
 
