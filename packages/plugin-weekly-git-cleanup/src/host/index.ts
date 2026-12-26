@@ -5,8 +5,10 @@ import type { Context } from '@deepseek-ai/cordis'
 import { type Config, resolveConfig } from './config.js'
 import { renderPrompt } from './prompt.js'
 import {
+  attachLifecycle,
   classifyDisposal,
   type LoaderEntryLike,
+  type RootLifecycleContext,
   reconcile,
   type ScheduleApi,
   teardown,
@@ -23,6 +25,24 @@ const PROMPT_URL = new URL('../assets/weekly-cleanup.md', import.meta.url)
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+function isRootLifecycleContext(value: unknown): value is RootLifecycleContext {
+  if (typeof value !== 'object' || value === null) return false
+  const candidate = value as { on?: unknown; effect?: unknown }
+  return typeof candidate.on === 'function' && typeof candidate.effect === 'function'
+}
+
+function rootLifecycleContext(ctx: Context): RootLifecycleContext | undefined {
+  const candidate = ctx as unknown as { [key: symbol]: unknown; root?: unknown }
+  const symbolic = candidate[Symbol.for('cordis.root')]
+  if (isRootLifecycleContext(symbolic)) return symbolic
+  try {
+    if (isRootLifecycleContext(candidate.root)) return candidate.root
+  } catch {
+    // Cordis 4.2+ rejects the legacy root property read.
+  }
+  return undefined
 }
 
 /**
@@ -51,6 +71,7 @@ export function apply(ctx: Context, rawConfig: Config = {}): void {
     console.error(`[${name}] ${message}`)
   }
   const entry = (ctx.fiber as unknown as { readonly entry?: LoaderEntryLike }).entry
+  attachLifecycle(rootLifecycleContext(ctx), entry, { schedule, bindingFile, log })
   let activation: Promise<void> = Promise.resolve()
 
   ctx.effect(() => {

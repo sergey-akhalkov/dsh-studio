@@ -27,8 +27,10 @@ best-effort model work, not a deterministic Git safety gate.
   and keeps its packaged prompt current without recreating an owner-deleted task or changing the
   reused Session.
 - Couple the task to the plugin lifecycle: disabling its row pauses the task and re-enabling
-  resumes the same reused Session; deselecting, removing, or uninstalling the bundle deletes the
-  task. Host shutdown and HMR replacement keep the task for the next activation.
+  resumes the same reused Session. Deselecting, removing, or uninstalling the bundle pauses the
+  task immediately and deletes it after a grace window unless the bundle returns; a live Plugin
+  Manager update reattaches to the same task, Session, history, and owner settings. Host shutdown
+  and HMR code replacement keep the task for the next activation.
 - Add the Russian Automation-task prompt `prompt.md`. It enumerates all Workspaces registered in the
   current Host, removes only confirmed stale, merged, clean, unprotected worktrees/branches without
   force, and asks the owner to finish or delete unmerged stalled work in the same reused session.

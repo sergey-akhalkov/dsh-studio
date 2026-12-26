@@ -1,11 +1,15 @@
-export type BindingState = 'bound' | 'paused-by-plugin' | 'deleting' | 'absent';
+export type BindingState = 'bound' | 'paused-by-plugin' | 'removing' | 'deleting' | 'absent';
 /** Durable ownership record for the one task this plugin installation manages. */
 export interface Binding {
     readonly version: 1;
     readonly taskId: string;
     readonly templateVersion: number;
     readonly lastAppliedPrompt: string;
+    /** True only when the plugin created or previously updated this exact prompt. */
+    readonly promptOwned: boolean;
     readonly state: BindingState;
+    /** Present while `removing`: the plugin paused an active task and should resume it on reattach. */
+    readonly removalPaused?: boolean;
 }
 /** Read the binding; a missing file means this installation has no binding yet. */
 export declare function readBinding(file: string): Binding | undefined;
@@ -24,3 +28,9 @@ export declare function scopeIdFor(input?: {
 }): string;
 /** Absolute binding file for one Host scope under the machine-local state root. */
 export declare function bindingFilePath(root: string, scopeId: string): string;
+/**
+ * Serialize reconciliation and lifecycle changes for one binding file inside
+ * this Host process. The registry is process-global so HMR module eviction
+ * cannot create a second lock table for the same scope.
+ */
+export declare function withScopeLock<T>(key: string, task: () => Promise<T>): Promise<T>;

@@ -18,5 +18,7 @@ export function renderPrompt(template: string, workspaceRegistryFile: string): s
   if (workspaceRegistryFile.trim() === '') {
     throw new Error('weekly-git-cleanup: workspace registry path is empty')
   }
-  return template.replaceAll(REGISTRY_PLACEHOLDER, workspaceRegistryFile)
+  // Schedule stores trimmed prompt text; render the same canonical form so
+  // creation can be recognized as plugin-owned on the next activation.
+  return template.replaceAll(REGISTRY_PLACEHOLDER, workspaceRegistryFile).trim()
 }

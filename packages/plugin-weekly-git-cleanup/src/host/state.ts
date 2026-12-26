@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
-export type BindingState = 'bound' | 'paused-by-plugin' | 'deleting' | 'absent'
+export type BindingState = 'bound' | 'paused-by-plugin' | 'removing' | 'deleting' | 'absent'
 
 /** Durable ownership record for the one task this plugin installation manages. */
 export interface Binding {
@@ -11,10 +11,20 @@ export interface Binding {
   readonly taskId: string
   readonly templateVersion: number
   readonly lastAppliedPrompt: string
+  /** True only when the plugin created or previously updated this exact prompt. */
+  readonly promptOwned: boolean
   readonly state: BindingState
+  /** Present while `removing`: the plugin paused an active task and should resume it on reattach. */
+  readonly removalPaused?: boolean
 }
 
-const STATES: ReadonlySet<string> = new Set(['bound', 'paused-by-plugin', 'deleting', 'absent'])
+const STATES: ReadonlySet<string> = new Set([
+  'bound',
+  'paused-by-plugin',
+  'removing',
+  'deleting',
+  'absent',
+])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -31,8 +41,10 @@ function parseBinding(value: unknown, file: string): Binding {
     value.templateVersion < 1 ||
     typeof value.lastAppliedPrompt !== 'string' ||
     value.lastAppliedPrompt.trim() === '' ||
+    typeof value.promptOwned !== 'boolean' ||
     typeof value.state !== 'string' ||
-    !STATES.has(value.state)
+    !STATES.has(value.state) ||
+    (value.removalPaused !== undefined && typeof value.removalPaused !== 'boolean')
   ) {
     throw new Error(`weekly-git-cleanup: invalid binding in ${file}`)
   }
@@ -41,7 +53,9 @@ function parseBinding(value: unknown, file: string): Binding {
     taskId: value.taskId,
     templateVersion: value.templateVersion,
     lastAppliedPrompt: value.lastAppliedPrompt,
+    promptOwned: value.promptOwned,
     state: value.state as BindingState,
+    ...(value.removalPaused === undefined ? {} : { removalPaused: value.removalPaused }),
   }
 }
 
@@ -86,7 +100,7 @@ export function defaultStateRoot(
   env: NodeJS.ProcessEnv = process.env,
   home: string = homedir(),
 ): string {
-  const override = env.DSH_SETUP_WEEKLY_CLEANUP_STATE_ROOT?.trim()
+  const override = env.DSH_SETUP_WEEKLY_GIT_CLEANUP_STATE_ROOT?.trim()
   return override !== undefined && override !== ''
     ? resolve(override)
     : join(home, '.dsh-setup', 'weekly-git-cleanup')
@@ -120,4 +134,37 @@ export function scopeIdFor(
 /** Absolute binding file for one Host scope under the machine-local state root. */
 export function bindingFilePath(root: string, scopeId: string): string {
   return join(root, `${scopeId}.json`)
+}
+
+const LOCKS_KEY = Symbol.for('dsh-studio.weekly-git-cleanup.locks.v1')
+
+function scopeLocks(): Map<string, Promise<void>> {
+  const store = globalThis as unknown as Record<symbol, Map<string, Promise<void>> | undefined>
+  let locks = store[LOCKS_KEY]
+  if (locks === undefined) {
+    locks = new Map()
+    store[LOCKS_KEY] = locks
+  }
+  return locks
+}
+
+/**
+ * Serialize reconciliation and lifecycle changes for one binding file inside
+ * this Host process. The registry is process-global so HMR module eviction
+ * cannot create a second lock table for the same scope.
+ */
+export async function withScopeLock<T>(key: string, task: () => Promise<T>): Promise<T> {
+  const locks = scopeLocks()
+  const previous = locks.get(key) ?? Promise.resolve()
+  const run = previous.catch(() => undefined).then(task)
+  const settled = run.then(
+    () => undefined,
+    () => undefined,
+  )
+  locks.set(key, settled)
+  try {
+    return await run
+  } finally {
+    if (locks.get(key) === settled) locks.delete(key)
+  }
 }

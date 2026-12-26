@@ -1,5 +1,5 @@
 import { TASK_MARKER, TEMPLATE_VERSION } from './prompt.js';
-import { clearBinding, readBinding, writeBinding } from './state.js';
+import { clearBinding, readBinding, withScopeLock, writeBinding, } from './state.js';
 /** Stable title of the one Automation task owned by the plugin. */
 export const TASK_TITLE = 'Еженедельная очистка Git worktrees и веток';
 function isRecord(value) {
@@ -132,13 +132,39 @@ async function deleteTaskIfPresent(schedule, taskId, log) {
     log(`task ${taskId} deletion still conflicts after a fresh read`);
     return false;
 }
-/**
- * Ensure the one marked task matches this installation's binding and template.
- * A missing owner-deleted task is recorded absent and never recreated. A
- * `deleting` binding first retries removal; only a confirmed delete clears the
- * binding for a fresh task.
- */
-export async function reconcile(input) {
+function withState(binding, state) {
+    return {
+        version: 1,
+        taskId: binding.taskId,
+        templateVersion: binding.templateVersion,
+        lastAppliedPrompt: binding.lastAppliedPrompt,
+        promptOwned: binding.promptOwned,
+        state,
+    };
+}
+async function resumeTask(input, current, task, log, actions) {
+    if (task.status !== 'paused') {
+        // The owner resumed or ended it while the plugin was inactive.
+        const next = withState(current, 'bound');
+        writeBinding(input.bindingFile, next);
+        return { binding: next, task };
+    }
+    const resumed = await updateTaskIf(input.schedule, current.taskId, (fresh) => (fresh.status === 'paused' ? { active: true } : undefined), log);
+    if (resumed.kind === 'missing') {
+        writeBinding(input.bindingFile, withState(current, 'absent'));
+        return undefined;
+    }
+    if (resumed.kind === 'failed') {
+        actions.push('resume-failed');
+        return undefined;
+    }
+    const next = withState(current, 'bound');
+    writeBinding(input.bindingFile, next);
+    if (resumed.kind === 'updated')
+        actions.push('resumed');
+    return { binding: next, task: resumed.task };
+}
+async function reconcileLocked(input) {
     const log = input.log ?? (() => undefined);
     const actions = [];
     let binding = readBinding(input.bindingFile);
@@ -161,6 +187,7 @@ export async function reconcile(input) {
             return { actions: ['conflict'] };
         }
         let task = owned[0];
+        const created = task === undefined;
         if (task === undefined) {
             task = await input.schedule.create(createRequest(input.options, input.prompt));
             actions.push('created');
@@ -173,6 +200,8 @@ export async function reconcile(input) {
             taskId: task.id,
             templateVersion: TEMPLATE_VERSION,
             lastAppliedPrompt: task.prompt,
+            // Creation proves authorship; adoption only when the text already matches.
+            promptOwned: created || task.prompt === input.prompt,
             state: 'bound',
         };
         writeBinding(input.bindingFile, adopted);
@@ -187,42 +216,53 @@ export async function reconcile(input) {
         return { actions: ['read-failed'], taskId: binding.taskId };
     }
     if (task === undefined) {
-        writeBinding(input.bindingFile, { ...binding, state: 'absent' });
+        writeBinding(input.bindingFile, withState(binding, 'absent'));
         return { actions: [...actions, 'absent'], taskId: binding.taskId };
     }
     let current = binding;
-    if (current.state === 'paused-by-plugin') {
-        if (task.status === 'paused') {
-            const resumed = await updateTaskIf(input.schedule, current.taskId, (fresh) => (fresh.status === 'paused' ? { active: true } : undefined), log);
-            if (resumed.kind === 'missing') {
-                writeBinding(input.bindingFile, { ...current, state: 'absent' });
-                return { actions: [...actions, 'absent'], taskId: current.taskId };
+    if (current.state === 'removing') {
+        clearPendingRemovalTimer(input.bindingFile);
+        if (current.removalPaused === true) {
+            const resumed = await resumeTask(input, current, task, log, actions);
+            if (resumed === undefined) {
+                return {
+                    actions: actions.includes('resume-failed') ? actions : [...actions, 'absent'],
+                    taskId: current.taskId,
+                };
             }
-            if (resumed.kind === 'failed') {
-                return { actions: [...actions, 'resume-failed'], taskId: current.taskId };
-            }
+            current = resumed.binding;
             task = resumed.task;
-            current = { ...current, state: 'bound' };
-            writeBinding(input.bindingFile, current);
-            if (resumed.kind === 'updated')
-                actions.push('resumed');
         }
         else {
-            // The owner resumed it manually (or ended it) while the plugin was off.
-            current = { ...current, state: 'bound' };
-            writeBinding(input.bindingFile, current);
+            const next = withState(current, 'bound');
+            writeBinding(input.bindingFile, next);
+            current = next;
         }
+        actions.push('reattached');
+    }
+    else if (current.state === 'paused-by-plugin') {
+        const resumed = await resumeTask(input, current, task, log, actions);
+        if (resumed === undefined) {
+            return {
+                actions: actions.includes('resume-failed') ? actions : [...actions, 'absent'],
+                taskId: current.taskId,
+            };
+        }
+        current = resumed.binding;
+        task = resumed.task;
     }
     if (task.status !== 'ended' &&
+        current.promptOwned &&
         task.prompt === current.lastAppliedPrompt &&
         task.prompt !== input.prompt) {
         const updated = await updateTaskIf(input.schedule, current.taskId, (fresh) => fresh.status !== 'ended' &&
+            current.promptOwned &&
             fresh.prompt === current.lastAppliedPrompt &&
             fresh.prompt !== input.prompt
             ? { prompt: input.prompt }
             : undefined, log);
         if (updated.kind === 'missing') {
-            writeBinding(input.bindingFile, { ...current, state: 'absent' });
+            writeBinding(input.bindingFile, withState(current, 'absent'));
             return { actions: [...actions, 'absent'], taskId: current.taskId };
         }
         if (updated.kind === 'failed') {
@@ -234,6 +274,7 @@ export async function reconcile(input) {
                 ...current,
                 lastAppliedPrompt: input.prompt,
                 templateVersion: TEMPLATE_VERSION,
+                promptOwned: true,
             };
             writeBinding(input.bindingFile, current);
             actions.push('prompt-updated');
@@ -245,10 +286,21 @@ export async function reconcile(input) {
             }
         }
     }
-    else if (task.prompt !== current.lastAppliedPrompt && task.prompt !== input.prompt) {
+    else if (current.promptOwned &&
+        task.prompt !== current.lastAppliedPrompt &&
+        task.prompt !== input.prompt) {
         actions.push('owner-edited');
     }
     return { actions, taskId: current.taskId };
+}
+/**
+ * Ensure the one marked task matches this installation's binding and template.
+ * A missing owner-deleted task is recorded absent and never recreated. A
+ * `deleting` binding first retries removal; only a confirmed delete clears the
+ * binding for a fresh task. Concurrent calls for one scope serialize.
+ */
+export async function reconcile(input) {
+    return withScopeLock(input.bindingFile, () => reconcileLocked(input));
 }
 /**
  * Distinguish a live row disable and bundle removal from Host shutdown or HMR
@@ -269,63 +321,241 @@ export function classifyDisposal(entry) {
     }
     return 'bundle-removed';
 }
-async function deleteForRemoval(input, log) {
-    let binding;
-    try {
-        binding = readBinding(input.bindingFile);
+const TIMERS_KEY = Symbol.for('dsh-studio.weekly-git-cleanup.timers.v1');
+const COORDINATORS_KEY = Symbol.for('dsh-studio.weekly-git-cleanup.coordinators.v1');
+const DEFAULT_REMOVAL_GRACE_MS = 5 * 60 * 1000;
+function pendingRemovals() {
+    const store = globalThis;
+    let timers = store[TIMERS_KEY];
+    if (timers === undefined) {
+        timers = new Map();
+        store[TIMERS_KEY] = timers;
     }
-    catch (error) {
-        log(`binding could not be read during removal: ${errorText(error)}`);
-        return;
-    }
-    if (binding === undefined)
-        return;
-    if (binding.state === 'absent') {
-        clearBinding(input.bindingFile);
-        return;
-    }
-    const deleting = { ...binding, state: 'deleting' };
-    writeBinding(input.bindingFile, deleting);
-    const removed = await deleteTaskIfPresent(input.schedule, binding.taskId, log);
-    if (removed) {
-        clearBinding(input.bindingFile);
-    }
-    else {
-        log(`task ${binding.taskId} was not deleted; the binding is kept for retry`);
-    }
+    return timers;
 }
-async function pauseForDisable(input, log) {
-    let binding;
-    try {
-        binding = readBinding(input.bindingFile);
-    }
-    catch (error) {
-        log(`binding could not be read during disable: ${errorText(error)}`);
+function clearPendingRemovalTimer(bindingFile) {
+    const timers = pendingRemovals();
+    const pending = timers.get(bindingFile);
+    if (pending === undefined)
         return;
-    }
-    if (binding === undefined || binding.state === 'absent')
-        return;
-    if (binding.state === 'deleting') {
-        await deleteForRemoval(input, log);
-        return;
-    }
-    const outcome = await updateTaskIf(input.schedule, binding.taskId, (task) => (task.status === 'active' ? { active: false } : undefined), log);
-    if (outcome.kind === 'updated') {
-        writeBinding(input.bindingFile, { ...binding, state: 'paused-by-plugin' });
-        return;
-    }
-    if (outcome.kind === 'missing') {
-        writeBinding(input.bindingFile, { ...binding, state: 'absent' });
-    }
+    clearTimeout(pending.timer);
+    timers.delete(bindingFile);
+}
+/** Grace before a removed bundle's task is deleted; lets a Plugin Manager update reattach. */
+export function removalGraceMs(env = process.env) {
+    const raw = env.DSH_SETUP_WEEKLY_GIT_CLEANUP_REMOVAL_GRACE_MS?.trim();
+    if (raw === undefined || raw === '')
+        return DEFAULT_REMOVAL_GRACE_MS;
+    const value = Number(raw);
+    return Number.isFinite(value) && value >= 0 ? value : DEFAULT_REMOVAL_GRACE_MS;
+}
+async function finalizePendingRemoval(bindingFile) {
+    const timers = pendingRemovals();
+    const pending = timers.get(bindingFile);
+    if (pending === undefined)
+        return false;
+    clearTimeout(pending.timer);
+    timers.delete(bindingFile);
+    const { schedule, log } = pending.scope;
+    return withScopeLock(bindingFile, async () => {
+        let binding;
+        try {
+            binding = readBinding(bindingFile);
+        }
+        catch (error) {
+            log(`binding could not be read during removal: ${errorText(error)}`);
+            return false;
+        }
+        if (binding === undefined)
+            return true;
+        if (binding.state === 'absent') {
+            clearBinding(bindingFile);
+            return true;
+        }
+        if (binding.state !== 'removing' && binding.state !== 'deleting')
+            return true;
+        writeBinding(bindingFile, withState(binding, 'deleting'));
+        const removed = await deleteTaskIfPresent(schedule, binding.taskId, log);
+        if (removed) {
+            clearBinding(bindingFile);
+        }
+        else {
+            log(`task ${binding.taskId} was not deleted; the binding is kept for retry`);
+        }
+        return removed;
+    });
+}
+/** Complete every pending removal immediately; used by tests and Host shutdown. */
+export async function flushPendingRemovals() {
+    const files = [...pendingRemovals().keys()];
+    await Promise.all(files.map((file) => finalizePendingRemoval(file)));
 }
 /**
- * Couple task lifetime to the plugin: a live row disable pauses it; live
- * bundle removal deletes it. Shutdown and HMR replacement never call this.
+ * Begin a graceful bundle removal: pause an active task immediately, record
+ * `removing`, and delete it after the grace window unless the plugin
+ * reactivates first. A Plugin Manager update is remove+install, so the fresh
+ * activation cancels this pending deletion and keeps the same task and Session.
+ */
+export async function beginRemoval(input) {
+    return withScopeLock(input.bindingFile, async () => {
+        const log = input.log;
+        let binding;
+        try {
+            binding = readBinding(input.bindingFile);
+        }
+        catch (error) {
+            log(`binding could not be read during removal: ${errorText(error)}`);
+            return 'none';
+        }
+        if (binding === undefined)
+            return 'none';
+        if (binding.state === 'absent') {
+            clearBinding(input.bindingFile);
+            return 'none';
+        }
+        if (binding.state === 'deleting') {
+            const removed = await deleteTaskIfPresent(input.schedule, binding.taskId, log);
+            if (removed)
+                clearBinding(input.bindingFile);
+            return 'none';
+        }
+        const timers = pendingRemovals();
+        if (timers.has(input.bindingFile) && binding.state === 'removing')
+            return 'already';
+        let task;
+        try {
+            task = await findTask(input.schedule, binding.taskId);
+        }
+        catch (error) {
+            log(`task ${binding.taskId} could not be read before removal: ${errorText(error)}`);
+            return 'none';
+        }
+        if (task === undefined) {
+            clearBinding(input.bindingFile);
+            return 'none';
+        }
+        let removalPaused = binding.removalPaused === true;
+        if (task.status === 'active') {
+            const paused = await updateTaskIf(input.schedule, binding.taskId, (fresh) => (fresh.status === 'active' ? { active: false } : undefined), log);
+            removalPaused = paused.kind === 'updated';
+        }
+        else if (task.status === 'paused') {
+            removalPaused = binding.state === 'paused-by-plugin' || removalPaused;
+        }
+        else {
+            removalPaused = false;
+        }
+        if (binding.state !== 'removing') {
+            writeBinding(input.bindingFile, {
+                ...withState(binding, 'removing'),
+                removalPaused,
+            });
+        }
+        const grace = input.graceMs ?? removalGraceMs();
+        const timer = setTimeout(() => {
+            void finalizePendingRemoval(input.bindingFile).catch((error) => {
+                log(`pending removal failed: ${errorText(error)}`);
+            });
+        }, grace);
+        timer.unref?.();
+        timers.set(input.bindingFile, {
+            timer,
+            scope: { schedule: input.schedule, bindingFile: input.bindingFile, log },
+        });
+        return 'scheduled';
+    });
+}
+async function pauseForDisable(input, log) {
+    return withScopeLock(input.bindingFile, async () => {
+        let binding;
+        try {
+            binding = readBinding(input.bindingFile);
+        }
+        catch (error) {
+            log(`binding could not be read during disable: ${errorText(error)}`);
+            return;
+        }
+        if (binding === undefined || binding.state === 'absent')
+            return;
+        if (binding.state === 'removing') {
+            clearPendingRemovalTimer(input.bindingFile);
+            const paused = await updateTaskIf(input.schedule, binding.taskId, (task) => (task.status === 'active' ? { active: false } : undefined), log);
+            if (paused.kind === 'missing') {
+                writeBinding(input.bindingFile, withState(binding, 'absent'));
+            }
+            else {
+                writeBinding(input.bindingFile, withState(binding, 'paused-by-plugin'));
+            }
+            return;
+        }
+        if (binding.state === 'deleting') {
+            const removed = await deleteTaskIfPresent(input.schedule, binding.taskId, log);
+            if (removed)
+                clearBinding(input.bindingFile);
+            return;
+        }
+        const outcome = await updateTaskIf(input.schedule, binding.taskId, (task) => (task.status === 'active' ? { active: false } : undefined), log);
+        if (outcome.kind === 'updated') {
+            writeBinding(input.bindingFile, withState(binding, 'paused-by-plugin'));
+            return;
+        }
+        if (outcome.kind === 'missing') {
+            writeBinding(input.bindingFile, withState(binding, 'absent'));
+        }
+    });
+}
+/**
+ * A live row disable pauses immediately. Bundle removal starts the graceful
+ * removal path; Host shutdown and HMR replacement never call this.
  */
 export async function teardown(input) {
     const log = input.log ?? (() => undefined);
     if (input.kind === 'row-disabled')
         await pauseForDisable(input, log);
     else
-        await deleteForRemoval(input, log);
+        await beginRemoval({ schedule: input.schedule, bindingFile: input.bindingFile, log });
+}
+function coordinators() {
+    const store = globalThis;
+    let map = store[COORDINATORS_KEY];
+    if (map === undefined) {
+        map = new WeakMap();
+        store[COORDINATORS_KEY] = map;
+    }
+    return map;
+}
+/**
+ * Install one root-scoped observer for this Host. It survives plugin fiber
+ * disable so removing an already-disabled bundle still starts its deletion.
+ * A Loader removal event on a live tree is the same signal for active bundles.
+ */
+export function attachLifecycle(root, entry, scope) {
+    if (root === undefined || entry === undefined)
+        return;
+    const map = coordinators();
+    let coordinator = map.get(root);
+    if (coordinator === undefined) {
+        coordinator = { entries: new WeakMap(), attached: false };
+        map.set(root, coordinator);
+    }
+    coordinator.entries.set(entry, scope);
+    if (coordinator.attached)
+        return;
+    coordinator.attached = true;
+    const owner = coordinator;
+    root.on('loader/partial-dispose', (removed, _legacy, active) => {
+        if (active !== false || typeof removed !== 'object' || removed === null)
+            return;
+        const mapped = owner.entries.get(removed);
+        if (mapped === undefined)
+            return;
+        if (classifyDisposal(removed) === 'shutdown')
+            return;
+        void beginRemoval(mapped).catch((error) => {
+            mapped.log(`removal scheduling failed: ${errorText(error)}`);
+        });
+    }, { global: true });
+    root.effect(() => async () => {
+        await flushPendingRemovals();
+    });
 }

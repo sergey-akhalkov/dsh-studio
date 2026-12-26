@@ -21,7 +21,7 @@
   "files": [
     "icon.svg",
     "locale/*.json",
-    "lib/index.js",
+    "lib/*.js",
     "lib/*.d.ts",
     "cordis.patch.yml",
     "cordis.fragment.yml",

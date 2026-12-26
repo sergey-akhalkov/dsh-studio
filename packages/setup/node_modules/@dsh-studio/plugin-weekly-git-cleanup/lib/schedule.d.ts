@@ -81,7 +81,7 @@ export interface ReconcileResult {
  * Ensure the one marked task matches this installation's binding and template.
  * A missing owner-deleted task is recorded absent and never recreated. A
  * `deleting` binding first retries removal; only a confirmed delete clears the
- * binding for a fresh task.
+ * binding for a fresh task. Concurrent calls for one scope serialize.
  */
 export declare function reconcile(input: ReconcileInput): Promise<ReconcileResult>;
 /** How a live Loader entry looked during the plugin finalizer. */
@@ -120,8 +120,37 @@ export interface TeardownInput {
     readonly bindingFile: string;
     readonly log?: Logger;
 }
+export interface RemovalScope {
+    readonly schedule: ScheduleApi;
+    readonly bindingFile: string;
+    readonly log: Logger;
+}
+/** Grace before a removed bundle's task is deleted; lets a Plugin Manager update reattach. */
+export declare function removalGraceMs(env?: NodeJS.ProcessEnv): number;
+/** Complete every pending removal immediately; used by tests and Host shutdown. */
+export declare function flushPendingRemovals(): Promise<void>;
 /**
- * Couple task lifetime to the plugin: a live row disable pauses it; live
- * bundle removal deletes it. Shutdown and HMR replacement never call this.
+ * Begin a graceful bundle removal: pause an active task immediately, record
+ * `removing`, and delete it after the grace window unless the plugin
+ * reactivates first. A Plugin Manager update is remove+install, so the fresh
+ * activation cancels this pending deletion and keeps the same task and Session.
+ */
+export declare function beginRemoval(input: RemovalScope & {
+    readonly graceMs?: number;
+}): Promise<'scheduled' | 'already' | 'none'>;
+/**
+ * A live row disable pauses immediately. Bundle removal starts the graceful
+ * removal path; Host shutdown and HMR replacement never call this.
  */
 export declare function teardown(input: TeardownInput): Promise<void>;
+/** Root Cordis context surface needed for the independent removal observer. */
+export interface RootLifecycleContext {
+    on(event: string, listener: (...args: any[]) => void, options?: unknown): unknown;
+    effect(execute: () => (() => unknown) | void): unknown;
+}
+/**
+ * Install one root-scoped observer for this Host. It survives plugin fiber
+ * disable so removing an already-disabled bundle still starts its deletion.
+ * A Loader removal event on a live tree is the same signal for active bundles.
+ */
+export declare function attachLifecycle(root: RootLifecycleContext | undefined, entry: LoaderEntryLike | undefined, scope: RemovalScope): void;

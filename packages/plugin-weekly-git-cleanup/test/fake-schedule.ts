@@ -4,6 +4,7 @@ import type {
   ScheduleEditRequest,
   ScheduleTask,
   ScheduleUpdatePatch,
+  WeeklyTiming,
 } from '../lib/schedule.js'
 
 /**
@@ -14,7 +15,9 @@ export class FakeSchedule implements ScheduleApi {
   readonly tasks: ScheduleTask[] = []
   readonly creates: ScheduleCreateRequest[] = []
   readonly edits: ScheduleEditRequest[] = []
+  readonly timingByTask = new Map<string, WeeklyTiming>()
   failEdits = 0
+  conflictEdits = 0
   private nextId = 1
   private clock = Date.parse('2026-12-26T00:00:00.000Z')
 
@@ -35,7 +38,7 @@ export class FakeSchedule implements ScheduleApi {
     const task: ScheduleTask = {
       id,
       title: request.title,
-      prompt: request.prompt,
+      prompt: request.prompt.trim(),
       status: 'active',
       updatedAt: this.stamp(),
       target:
@@ -46,6 +49,7 @@ export class FakeSchedule implements ScheduleApi {
             : { kind: 'session', sessionId: request.target.sessionId },
     }
     this.tasks.push(task)
+    this.timingByTask.set(id, request.timing)
     return { ...task }
   }
 
@@ -55,6 +59,10 @@ export class FakeSchedule implements ScheduleApi {
 
   async edit(request: ScheduleEditRequest): Promise<unknown> {
     this.edits.push(request)
+    if (this.conflictEdits > 0) {
+      this.conflictEdits -= 1
+      return { id: request.id, code: 'schedule_conflict' }
+    }
     if (this.failEdits > 0) {
       this.failEdits -= 1
       throw new Error('injected Schedule edit failure')
@@ -72,7 +80,7 @@ export class FakeSchedule implements ScheduleApi {
     const updated: ScheduleTask = {
       ...task,
       ...(patch.title === undefined ? {} : { title: patch.title }),
-      ...(patch.prompt === undefined ? {} : { prompt: patch.prompt }),
+      ...(patch.prompt === undefined ? {} : { prompt: patch.prompt.trim() }),
       ...(patch.active === undefined
         ? {}
         : { status: patch.active ? ('active' as const) : ('paused' as const) }),

@@ -46,7 +46,7 @@ function options() {
 }
 
 function prompt(version = 'v1'): string {
-  return `${TASK_MARKER}\n\nPrompt ${version}.\n`
+  return `${TASK_MARKER}\n\nPrompt ${version}.`
 }
 
 function binding(taskId: string, overrides: Partial<Binding> = {}): Binding {
@@ -55,6 +55,7 @@ function binding(taskId: string, overrides: Partial<Binding> = {}): Binding {
     taskId,
     templateVersion: 1,
     lastAppliedPrompt: prompt(),
+    promptOwned: true,
     state: 'bound',
     ...overrides,
   }
@@ -86,11 +87,16 @@ describe('weekly-git-cleanup reconciliation', () => {
       },
     })
     expect(result.taskId).toBe('task-1')
+    expect(schedule.timingByTask.get('task-1')).toEqual({
+      kind: 'weekly',
+      weekly: { weekdays: [3], time: '05:30:00', time_zone: 'UTC' },
+    })
     expect(readBinding(file)).toEqual({
       version: 1,
       taskId: 'task-1',
       templateVersion: 1,
       lastAppliedPrompt: prompt(),
+      promptOwned: true,
       state: 'bound',
     })
 
@@ -115,7 +121,27 @@ describe('weekly-git-cleanup reconciliation', () => {
     })
   })
 
-  it('adopts one existing marked task without creating or overwriting it', async () => {
+  it('considers a created task prompt-owned even when Schedule trims surrounding whitespace', async () => {
+    const schedule = new FakeSchedule()
+    const file = bindingFile('trimmed-create')
+    const rawPrompt = `${prompt('v1')}\n\n`
+    await reconcile({ schedule, bindingFile: file, prompt: rawPrompt, options: options() })
+    expect(schedule.tasks[0]?.prompt).toBe(prompt('v1'))
+    expect(readBinding(file)).toMatchObject({
+      lastAppliedPrompt: prompt('v1'),
+      promptOwned: true,
+    })
+    const upgraded = await reconcile({
+      schedule,
+      bindingFile: file,
+      prompt: prompt('v2'),
+      options: options(),
+    })
+    expect(upgraded.actions).toEqual(['prompt-updated'])
+    expect(schedule.tasks[0]?.prompt).toBe(prompt('v2'))
+  })
+
+  it('adopts one marked task without creating it or claiming ownership of its custom prompt', async () => {
     const schedule = new FakeSchedule()
     const existing = await schedule.create(createRequest(options(), prompt('adopted')))
     await schedule.edit({
@@ -138,8 +164,20 @@ describe('weekly-git-cleanup reconciliation', () => {
     expect(readBinding(file)).toMatchObject({
       taskId: existing.id,
       lastAppliedPrompt: prompt('adopted'),
+      promptOwned: false,
       state: 'bound',
     })
+
+    const next = await reconcile({
+      schedule,
+      bindingFile: file,
+      prompt: prompt('new-template'),
+      options: options(),
+    })
+    expect(next.actions).toEqual([])
+    expect(schedule.edits).toHaveLength(editsBefore)
+    expect(schedule.tasks[0]?.prompt).toBe(prompt('adopted'))
+    expect(schedule.creates).toHaveLength(1)
   })
 
   it('reports duplicate marked tasks and changes nothing', async () => {
@@ -160,6 +198,19 @@ describe('weekly-git-cleanup reconciliation', () => {
     expect(schedule.tasks).toHaveLength(2)
     expect(schedule.edits).toHaveLength(0)
     expect(logs[0]).toContain('found 2 marked tasks')
+  })
+
+  it('serializes concurrent reconciliations for one binding scope', async () => {
+    const schedule = new FakeSchedule()
+    const file = bindingFile('concurrent')
+    const input = { schedule, bindingFile: file, prompt: prompt(), options: options() }
+    const [first, second] = await Promise.all([reconcile(input), reconcile(input)])
+    expect(schedule.creates).toHaveLength(1)
+    expect(schedule.tasks).toHaveLength(1)
+    const actions = [...first.actions, ...second.actions]
+    expect(actions).toContain('created')
+    expect(actions.filter((action) => action === 'created')).toHaveLength(1)
+    expect(readBinding(file)?.taskId).toBe(schedule.tasks[0]?.id)
   })
 
   it('marks a missing bound task absent and never recreates it', async () => {
@@ -240,6 +291,24 @@ describe('weekly-git-cleanup reconciliation', () => {
       lastAppliedPrompt: prompt('plugin-v2'),
       state: 'bound',
     })
+  })
+
+  it('retries a prompt update after a compare-and-swap conflict against a fresh read', async () => {
+    const schedule = new FakeSchedule()
+    const created = await schedule.create(createRequest(options(), prompt('plugin-v1')))
+    const file = bindingFile('cas-conflict')
+    writeBinding(file, binding(created.id, { lastAppliedPrompt: prompt('plugin-v1') }))
+    schedule.conflictEdits = 1
+    const result = await reconcile({
+      schedule,
+      bindingFile: file,
+      prompt: prompt('plugin-v2'),
+      options: options(),
+    })
+    expect(result.actions).toEqual(['prompt-updated'])
+    expect(schedule.edits).toHaveLength(2)
+    expect(schedule.tasks[0]?.prompt).toBe(prompt('plugin-v2'))
+    expect(readBinding(file)?.lastAppliedPrompt).toBe(prompt('plugin-v2'))
   })
 
   it('respects an independent owner pause during a template upgrade', async () => {
@@ -337,7 +406,7 @@ describe('weekly-git-cleanup reconciliation', () => {
       join(root, 'state-root', `${first}.json`),
     )
     expect(
-      defaultStateRoot({ DSH_SETUP_WEEKLY_CLEANUP_STATE_ROOT: join(root, 'state') }, root),
+      defaultStateRoot({ DSH_SETUP_WEEKLY_GIT_CLEANUP_STATE_ROOT: join(root, 'state') }, root),
     ).toBe(join(root, 'state'))
     expect(defaultStateRoot({}, root)).toBe(join(root, '.dsh-setup', 'weekly-git-cleanup'))
   })

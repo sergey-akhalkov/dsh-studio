@@ -18,12 +18,18 @@ timer, tool, route, or Git cleanup implementation.
 #### Scenario: Existing marker task is adopted
 
 - **WHEN** the plugin has no binding and the catalog contains exactly one task with its marker
-- **THEN** it adopts that task id without creating another task or replacing its Session
+- **THEN** it adopts that task id without creating another task or replacing its Session, and
+  records prompt ownership only when the text already equals the packaged prompt
 
 #### Scenario: Duplicate marker tasks are not resolved destructively
 
 - **WHEN** the catalog contains more than one task with the plugin's marker
 - **THEN** the plugin reports the conflict and creates, updates, and deletes no task
+
+#### Scenario: Concurrent activations share one scope lock
+
+- **WHEN** two reconciliations for the same binding scope run concurrently in one Host
+- **THEN** they serialize and create at most one marked task
 
 ### Requirement: Reused Session and immutable ownership fields
 
@@ -46,9 +52,10 @@ effect.
 
 ### Requirement: Coupled disable and removal lifecycle
 
-The plugin SHALL pause its bound task when its row is disabled in a running Host. It SHALL delete
-the task when its bundle is deselected or removed. Host shutdown and HMR replacement SHALL leave
-the task for the next activation. Re-enabling a row SHALL resume the same task and Session.
+The plugin SHALL pause its bound task when its row is disabled in a running Host. Bundle
+deselection or removal SHALL pause immediately and delete after a grace window unless a new
+activation reattaches. Host shutdown and HMR replacement SHALL leave the task for the next
+activation.
 
 #### Scenario: Plugin row is disabled and re-enabled
 
@@ -59,8 +66,20 @@ the task for the next activation. Re-enabling a row SHALL resume the same task a
 #### Scenario: Bundle is deselected or uninstalled
 
 - **WHEN** the bundle layer is removed from the live composition
-- **THEN** the finalizer deletes the bound task, clears its binding, and a later installation
-  creates a fresh task and Session
+- **THEN** the plugin immediately pauses an active task, persists `removing`, and after the grace
+  window deletes the task and binding; a later installation creates a fresh task and Session
+
+#### Scenario: Plugin Manager update reattaches within the grace window
+
+- **WHEN** a live update removes the bundle and installs its replacement before the grace expires
+- **THEN** the replacement activation cancels removal and keeps the same task id, reused Session,
+  delivery history, and owner settings while applying a newer packaged prompt by compare-and-swap
+
+#### Scenario: Removed bundle was already disabled
+
+- **WHEN** the row was disabled first and the bundle is removed afterwards in the running Host
+- **THEN** a root-scoped Loader removal observer, not the disposed plugin fiber, starts the grace
+  removal so the paused task and binding are still deleted
 
 #### Scenario: Host shutdown or HMR replacement
 
@@ -71,7 +90,8 @@ the task for the next activation. Re-enabling a row SHALL resume the same task a
 
 The plugin SHALL record a durable binding before treating a task as its own. If the bound task
 disappears, the plugin SHALL mark it `absent` and SHALL NOT recreate it. The plugin SHALL NOT
-overwrite an owner-edited prompt or an independent owner pause.
+overwrite an owner-edited prompt, a prompt adopted without proof of plugin authorship, or an
+independent owner pause.
 
 #### Scenario: Owner deletes the task
 
@@ -82,6 +102,12 @@ overwrite an owner-edited prompt or an independent owner pause.
 
 - **WHEN** the stored prompt differs from the last prompt the plugin applied
 - **THEN** a template upgrade leaves the owner's prompt unchanged
+
+#### Scenario: Adopted custom prompt survives later activations
+
+- **WHEN** the plugin adopts a marked task whose prompt differs from the packaged prompt
+- **THEN** later activations keep that custom prompt unchanged because adoption alone does not
+  mark the text as plugin-owned
 
 #### Scenario: Owner paused the task independently
 
