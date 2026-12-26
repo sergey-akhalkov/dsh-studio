@@ -43,7 +43,7 @@
     "dsh-studio-ponytail": true,
     "dsh-studio-question-timeout": false,
     "dsh-studio-refactoring": false,
-    "dsh-studio-rtk": false,
+    "dsh-studio-rtk": true,
     "dsh-studio-rust": false,
     "dsh-studio-selection-sync": true,
     "dsh-studio-serena-guidance": false,
