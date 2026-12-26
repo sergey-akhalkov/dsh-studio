@@ -3809,70 +3809,69 @@ An external review activation SHALL use caller delivery in quiet display, which 
 - **WHEN** an in-process review starts after an external review already ran in quiet display
 - **THEN** the local child is still cataloged under the delegating session and the external review leaves no catalog entry
 
-### Requirement: Shipped review execution is a subagent
+### Requirement: Shipped review execution uses native Codex
 
 With the shipped setup, every shipped review step (including the change-intake `spec-review`) SHALL
-execute its `codex` reviewer as a native local subagent child on `spawn` with
-`agentOptions.provider: codex-cli`. The execution SHALL be cataloged in the Subagents list with
-status, transcript, usage when reported, and Stop, and the review panel MUST NOT be the execution
-surface.
+execute its `codex` reviewer through the native `codex` subagent provider supplied by the stock
+`@deepseek-ai/dsh-subagent-codex` bundle. Each round starts one native Codex activation; no local
+DSH child Session is created, and the review panel MUST NOT be the execution surface.
 
-#### Scenario: Review child is a subagent
+#### Scenario: Review uses the native Codex provider
 
 - **WHEN** a shipped review step starts with the shipped setup
-- **THEN** the Subagents list carries a native child row with running/completed status and the row opens the transcript
+- **THEN** the engine starts the native Codex activation through provider `codex`
 
-#### Scenario: Intake review is a subagent
+#### Scenario: Intake review uses native Codex
 
 - **WHEN** the change-intake `spec-review` step starts on a change with the shipped setup
-- **THEN** it runs the same native child path as a change spec review, not a panel-only execution
+- **THEN** it runs the same native Codex path as a change spec review, not a panel-only execution
 
-#### Scenario: Unit child is reused
+#### Scenario: Native Codex activation is one-shot
 
-- **WHEN** a later round of the same review unit starts
-- **THEN** the engine continues that unit's child Session and the Subagents list gains a turn for it, not a new row
+- **WHEN** a later round of the same review unit starts on the native Codex provider
+- **THEN** the engine starts a fresh native Codex activation and attempts no child or thread continuation
 
 #### Scenario: One notice per round
 
-- **WHEN** a role child round completes
+- **WHEN** a native reviewer activation completes
 - **THEN** exactly one native settlement notice reaches the parent and the engine parses the verdict from that same settlement
 
 #### Scenario: Profile override keeps its provider
 
 - **WHEN** a profile overrides `reviewers.codex` or the configured fallback reviewer runs
-- **THEN** that reviewer's configured provider is used and the shipped-subagent rule does not apply
+- **THEN** that reviewer's configured provider is used and the shipped native Codex rule does not apply
 
-#### Scenario: Live review can be stopped from the child
+#### Scenario: Live review can be cancelled
 
-- **WHEN** a live review's child row is stopped
+- **WHEN** a live native Codex review is cancelled
 - **THEN** the activation is interrupted and the review settles by the existing cancellation rules
 
 #### Scenario: Panel stays the state surface
 
 - **WHEN** an operator opens the review panel
-- **THEN** it reports review due/live/verdict state while the execution remains the subagent child
+- **THEN** it reports review due/live/verdict state while the execution remains the native Codex activation
 
-### Requirement: Shipped strong reviewer defaults
+### Requirement: Shipped Codex reviewer defaults
 
-The `reviewers.codex` entry SHALL select the shipped strong Codex model with `xhigh` reasoning effort
-through the `spawn` provider with `agentOptions.provider: codex-cli`, and a review step naming `codex`
-SHALL start a native local child with that route, model, and effort; a profile may override the entry
-but the shipped default MUST NOT be the weaker model and MUST NOT name a removed external provider.
+The `reviewers.codex` entry SHALL select the native `codex` subagent provider and `flash` as its
+fallback. A review step naming `codex` SHALL start a native Codex activation; a profile may override
+the entry, but the shipped default MUST NOT name the removed custom `codex-cli` route or the removed
+`codex-subagent` and `codex-subagent-write` providers.
 
 #### Scenario: Shipped reviewer defaults
 
 - **WHEN** a review step names the `codex` reviewer with the shipped setup
-- **THEN** the reviewer starts on `spawn` with the `codex-cli` route, the strong model, and `xhigh` effort
+- **THEN** the reviewer starts the native `codex` provider and `flash` is its configured fallback
 
-#### Scenario: Shipped review is a visible native child
+#### Scenario: Native provider owns model selection
 
-- **WHEN** the shipped review starts
-- **THEN** its subagent-list row is a cataloged native child with running/completed status, active-turn duration, and token usage when reported
+- **WHEN** the shipped reviewer config omits model and reasoning effort
+- **THEN** the native `subagent-codex` row's configuration and Codex settings select the model, and the workflow reviewer passes no unsupported model or effort option
 
 #### Scenario: Profile override
 
 - **WHEN** a profile overrides `reviewers.codex`
-- **THEN** its provider, route, model, and effort replace the shipped values for that reviewer
+- **THEN** its provider and supported options replace the shipped values for that reviewer
 
 ### Requirement: Surviving checkpoint ownership
 
@@ -3936,17 +3935,17 @@ unreadable plan keeps the per-task unit.
 
 ### Requirement: Review unit thread continuity
 
-The engine SHALL persist one native reviewer child per review unit, reviewer identity, and owning root session. The unit key identifies the change and whole phase, task id, or section key. Later rounds of that unit SHALL serialize on its usable child, resume its `codex-cli` thread, and add a turn to its catalog row. Different units MAY run in parallel. Full and focused integration rounds SHALL use the same continuity rules.
+When the configured reviewer provider supports continuation, the engine SHALL persist one native reviewer child per review unit, reviewer identity, and owning root session. The unit key identifies the change and whole phase, task id, or section key. Later rounds of that unit SHALL serialize on its usable child, continue that child, and add a turn to its catalog row. Different units MAY run in parallel. Full and focused integration rounds SHALL use the same continuity rules. External providers that do not support continuation, including the shipped native Codex provider, SHALL execute each round as a fresh one-shot activation and retain no reviewer child or thread mapping.
 
-#### Scenario: Same unit resumes the thread
+#### Scenario: Same unit continues its child
 
 - **WHEN** a unit is reviewed again after `FINDINGS` and its unit child is usable
-- **THEN** the engine continues the same child, the prompt carries the unit key, and the provider resumes the prior thread
+- **THEN** the engine continues the same child, the prompt carries the unit key, and the child keeps its prior context
 
-#### Scenario: Different unit starts a thread
+#### Scenario: Different unit starts a child
 
 - **WHEN** the review unit key differs
-- **THEN** a different child and thread are used and no other unit's conversation is resumed
+- **THEN** a different child is used and no other unit's conversation is resumed
 
 #### Scenario: Task round returns the fixes
 
@@ -3961,39 +3960,39 @@ The engine SHALL persist one native reviewer child per review unit, reviewer ide
 #### Scenario: Focused integration continues the unit
 
 - **WHEN** an integration round has an eligible focused comparison and its unit child is usable
-- **THEN** the engine delivers the diff prompt to that child and resumes its thread
+- **THEN** the engine delivers the diff prompt to that child
 
-#### Scenario: Missing entry starts a fresh thread
+#### Scenario: Missing entry starts a fresh child
 
 - **WHEN** a unit's role store entry is absent or unusable
-- **THEN** a fresh thread starts for the unit and root, the engine adds or replaces the entry, and the round does not claim the prior conversation
+- **THEN** a fresh child starts for the unit and root, the engine adds or replaces the entry, and the round does not claim the prior conversation
 - **AND** recovery reuses the matching catalog child or allocates an unused child name to avoid a durable catalog-name collision
 
-#### Scenario: Shipped reviewer starts a fresh thread
+#### Scenario: Native Codex starts a fresh activation
 
 - **WHEN** the first shipped review round of a unit runs
-- **THEN** it creates the unit child and its thread, and later rounds resume them
+- **THEN** it starts a native Codex activation; a later round starts another fresh activation with no child or thread continuity
 
 #### Scenario: Settled attempt names its thread
 
 - **WHEN** a review attempt settles with role-child or thread evidence
 - **THEN** the local record may name it and the portable approval is unchanged
 
-#### Scenario: Thread entry is durable at settlement
+#### Scenario: Child role entry is durable at settlement
 
 - **WHEN** a review unit child is created or continued and the attempt settles
-- **THEN** its store entry, including the validated child-to-thread mapping, is merged into `.dsh/workflows/review-roles.json` before the snapshot is discarded
-- **AND** the workspace-local store contains only the child id, name, cwd, owning root, reviewer fingerprint, and validated thread entry, with no prompt text or credentials
+- **THEN** for a continuable provider its store entry, including any validated thread mapping, is merged into `.dsh/workflows/review-roles.json` before the snapshot is discarded
+- **AND** the workspace-local store contains only the child id, name, cwd, owning root, reviewer fingerprint, and any validated thread entry, with no prompt text or credentials
 
 #### Scenario: Second round reuses one child
 
 - **WHEN** the same review unit reviews again in a later round
 - **THEN** the child Session id is unchanged and no new subagent row is created
 
-#### Scenario: Snapshot cleanup keeps the thread
+#### Scenario: Snapshot cleanup keeps the role
 
 - **WHEN** a round settles and its disposable checkout is removed
-- **THEN** the next round for that unit restores the stored thread entry into its checkout and resumes the same Codex thread
+- **THEN** the next round for that continuable unit restores the stored role and any provider thread entry into its checkout and continues the same child
 
 #### Scenario: Reviewer change starts a fresh child
 

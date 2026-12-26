@@ -768,6 +768,8 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
     expect(checkDependencies(inventory, createFileRepo(rootDir))).toEqual([])
     expect(inventory.rows.map((entry) => entry.id)).not.toContain('nuphus-mcp')
     expect(inventory.prerequisiteCoverage.map((entry) => entry.id)).not.toContain('nuphus-mcp')
+    expect(inventory.rows.map((entry) => entry.id)).not.toContain('openai-codex')
+    expect(inventory.rows.map((entry) => entry.id)).not.toContain('codex-fork')
   })
 
   it('rejects a row with a blank usedBy', () => {

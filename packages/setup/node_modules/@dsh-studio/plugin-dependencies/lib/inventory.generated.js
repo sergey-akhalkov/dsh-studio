@@ -378,7 +378,7 @@ export const INVENTORY = {
         {
             "id": "schemastery",
             "name": "Schemastery",
-            "usedBy": "Codex subagent",
+            "usedBy": "Workflows",
             "group": "bundled",
             "shape": "release",
             "pinned": "3.18.5",
@@ -388,81 +388,18 @@ export const INVENTORY = {
                 "package": "@deepseek-ai/schemastery"
             },
             "owner": {
-                "document": "packages/plugin-codex-subagent/package.json",
+                "document": "packages/plugin-workflows/package.json",
                 "field": "dependencies"
             },
             "update": {
                 "class": "edit",
-                "command": "Edit the `@deepseek-ai/schemastery` range to `~{target}` in `packages/plugin-codex-subagent/package.json`, then run `pnpm install`",
+                "command": "Edit the `@deepseek-ai/schemastery` range to `~{target}` in the workflows, worktrees, goal-continuity, goal-controller, and coordinator plugin manifests, then run `pnpm install`",
                 "followUp": [
                     "Set the `schemastery` entry in `packages/plugin-dependencies/dependencies.yml` to `{target}` with range `~{target}` before regenerating.",
                     "Run `pnpm build`, `pnpm gen`, and `pnpm validate:repo`."
                 ]
             },
-            "risk": "The window follows the vendor's minor series; a widening needs a review of the fork's schema use."
-        },
-        {
-            "id": "openai-codex",
-            "name": "Codex CLI",
-            "usedBy": "Codex subagent",
-            "group": "bundled",
-            "shape": "release",
-            "pinned": "0.177.3",
-            "source": {
-                "kind": "npm",
-                "package": "@openai/codex"
-            },
-            "owner": {
-                "document": "packages/plugin-codex-subagent/package.json",
-                "field": "dependencies"
-            },
-            "update": {
-                "class": "edit",
-                "command": "Edit the `@openai/codex` pin to {target} in `packages/plugin-codex-subagent/package.json` and `NOTICE`, then run `pnpm install`",
-                "followUp": [
-                    "Set the `openai-codex` entry in `packages/plugin-dependencies/dependencies.yml` to `{target}` before regenerating.",
-                    "Set the bundled `@openai/codex` version of the `codex-fork` row and its NOTICE to `{target}`.",
-                    "Run `pnpm build`, `pnpm gen`, and `pnpm validate:repo`.",
-                    "Verify the bundled platform binary runs the fork provider."
-                ]
-            },
-            "risk": "The fork runs the bundled binary; a CLI protocol change can break the subagent provider."
-        },
-        {
-            "id": "codex-fork",
-            "name": "subagent-codex fork",
-            "usedBy": "Codex subagent",
-            "group": "bundled",
-            "shape": "fork",
-            "pinned": "0.2.1-rc.3",
-            "source": {
-                "kind": "npm",
-                "package": "@deepseek-ai/dsh-subagent-codex"
-            },
-            "owner": {
-                "document": "packages/plugin-codex-subagent/NOTICE",
-                "field": "fork version"
-            },
-            "update": {
-                "class": "edit",
-                "command": "Rebase `packages/plugin-codex-subagent` onto `@deepseek-ai/dsh-subagent-codex` {target} with the fork README procedure",
-                "followUp": [
-                    "Set the `codex-fork` entry in `packages/plugin-dependencies/dependencies.yml` to `{target}` before regenerating.",
-                    "Update `NOTICE` and the bundled `@openai/codex` pin together.",
-                    "Run the fork tests, then `pnpm build`, `pnpm gen`, and `pnpm validate:repo`."
-                ]
-            },
-            "risk": "The fork carries local binary-resolution patches; a rebase can lose them silently.",
-            "fork": {
-                "upstream": "@deepseek-ai/dsh-subagent-codex",
-                "notice": "packages/plugin-codex-subagent/NOTICE",
-                "bundled": [
-                    {
-                        "package": "@openai/codex",
-                        "version": "0.177.3"
-                    }
-                ]
-            }
+            "risk": "The window follows the vendor's minor series; a widening needs a review of the schema use."
         },
         {
             "id": "serena-agent",

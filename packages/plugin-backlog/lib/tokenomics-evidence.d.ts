@@ -304,7 +304,7 @@ export interface TokenomicsEvidenceSeams {
     readonly resolveRoot: (exec: ToolRunContext) => string;
     readonly readConfig: (root: string) => BacklogConfig;
     readonly mainRoot: (exec: ToolRunContext) => string | undefined;
-    readonly callerPrompt: (exec: ToolRunContext) => string | undefined;
+    readonly callerPrompt: (exec: ToolRunContext) => string | undefined | Promise<string | undefined>;
     readonly callerSessionId?: (exec: ToolRunContext) => string | undefined;
     readonly now: () => number;
     readonly runStart?: (exec: ToolRunContext) => number;

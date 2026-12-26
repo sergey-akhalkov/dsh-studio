@@ -1061,7 +1061,7 @@ available.
 ### Requirement: Credential redaction
 
 The section SHALL direct the lead to replace credentials, tokens, keys, and secret values in the
-user's request and the gathered facts with a synthetic marker before starting `codex_subagent`, and
+user's request and the gathered facts with a synthetic marker before starting `subagent_codex`, and
 to tell the user which value was redacted. The request SHALL be otherwise verbatim.
 
 #### Scenario: Request carries a token
@@ -1072,7 +1072,7 @@ to tell the user which value was redacted. The request SHALL be otherwise verbat
 
 ### Requirement: Change-delegation prompt contract
 
-The section SHALL direct the lead to gather facts and start `codex_subagent` with four parts: the
+The section SHALL direct the lead to gather facts and start `subagent_codex` with four parts: the
 user's request in its own language (verbatim after credential redaction), a facts-only context pack,
 the exact deliverable, and the Codex read-only boundary. For research the deliverable is the answer
 in chat; for an agreed create or update it is the artifact text with its OpenSpec path and format.
@@ -1144,12 +1144,12 @@ a report instead of a self-approval.
 
 ### Requirement: Change-delegation model stays configuration
 
-The section SHALL NOT name a model. It SHALL say that the model is the one configured for the Codex
-route, so changing the model does not edit the rule.
+The section SHALL NOT name a model. It SHALL say that the model is the one configured for the native
+Codex route, so changing the native `subagent-codex` row or Codex settings does not edit the rule.
 
 #### Scenario: Model swap
 
-- **WHEN** the Codex route model changes in the setup defaults or a profile patch
+- **WHEN** the native Codex model changes in the `subagent-codex` row configuration or native Codex settings
 - **THEN** the rule text is unchanged and the next delegation uses the new model
 
 ### Requirement: Always-on batch review dispatch

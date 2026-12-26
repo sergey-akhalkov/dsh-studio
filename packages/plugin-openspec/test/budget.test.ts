@@ -37,7 +37,7 @@ describe('always-on change-delegation rule budget', () => {
     expect(text).toContain('synthetic marker')
     expect(text).toContain('name the redacted value to the user')
     expect(text).toContain('verbatim in its own language')
-    expect(text).toContain('Start `codex_subagent` with four parts')
+    expect(text).toContain('Start `subagent_codex` with four parts')
     expect(text).toContain('facts-only pack')
     expect(text).toContain('chat answer for research')
     expect(text).toContain('OpenSpec path and format')

@@ -162,9 +162,14 @@ describe('setup change-delegation defaults', () => {
     readFileSync(join(repoRoot, 'packages', 'setup', 'defaults.yml'), 'utf8'),
   )
 
-  it('pins the Codex route and mounts the rule on the OpenSpec row', () => {
+  it('pins the native Codex reviewer and mounts the rule on the OpenSpec row', () => {
     const codex = defaults.find((entry) => entry.id === 'dsh-studio-codex-subagent')
-    expect(codex?.config).toMatchObject({ model: 'gpt-6.3-astra', reasoningEffort: 'xhigh' })
+    expect(codex).toBeUndefined()
+    const workflows = defaults.find((entry) => entry.id === 'dsh-studio-workflows')
+    expect(workflows?.config?.reviewers).toMatchObject({
+      codex: { provider: 'codex', fallback: 'flash' },
+      flash: { provider: 'spawn', model: 'deepseek-flash', reasoningEffort: 'max' },
+    })
     const observability = defaults.find((entry) => entry.id === 'dsh-studio-observability')
     const rows = observability?.config?.rows as
       | Array<{ id: string; mounted?: Record<string, string> }>

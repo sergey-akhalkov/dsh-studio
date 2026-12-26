@@ -585,7 +585,8 @@ procedure: repository pin and owning-document edits (packages, `package.json`, `
 `dsh.json`, `install.ps1`, `defaults.yml`, docs, and the lockfile only where that row manages it),
 the linked OpenSpec asset/CLI rows and `pnpm ponytail:update` / `pnpm answer-page:update` scripts,
 the machine-effect commands (`openspec-cli` npm global install and `pnpm` npm global install) only
-for a confirmed allowed target, and the `huashu-design` and `codex-fork` repository procedures. The
+for a confirmed allowed target, and the `huashu-design` and configured fork-row repository
+procedures. The
 OpenSpec updater stages and validates the complete generated asset set and lock before atomically
 replacing the live pair, preserves user and unrelated files, and keeps the previous set on any
 preparation failure. The running DeepSeek Harness application, the `hindsight-embed` installer, and
@@ -1435,9 +1436,11 @@ The review executor resolves a reviewer from the workflows row's `reviewers` map
 with the configured model, effort, and `agentOptions`, accepts one fenced JSON verdict that echoes the
 prepared digest, and writes the local record and the portable task approval under
 `.dsh/workflows/records/` and `openspec/changes/<change>/reviews/` (see
-[workflows](workflows.md#review-executor)). The shipped `codex` reviewer is `spawn` with the internal
-`codex-cli` route, so each review round runs a native reviewer child: one review unit keeps and
-continues that child across rounds, and different units run in parallel with their own children. No refusal
+[workflows](workflows.md#review-executor)). The shipped `codex` reviewer uses the native `codex`
+subagent provider from the stock `@deepseek-ai/dsh-subagent-codex` bundle, with `flash` as its
+fallback; each review round is a fresh one-shot native Codex activation with no local child or
+continuation. A continuable provider, such as the fallback's `spawn`, can keep one reviewer child per
+unit across rounds. No refusal
 budget ever releases a close for a due review: it delivers at most `maxBlocks` review refusals per
 turn, then lets the turn end with the run and completion still open and the archive still blocked,
 while an unrelated obligation still applies its own rule. The engine also
@@ -1455,8 +1458,8 @@ The bundle also contributes a bounded `workflows-active-runs` system-prompt cont
 lines, and no section when none). The engine is inert without its host services. Its configuration
 includes `checkpointApplicability` (`minToolCalls` default 4, `requireWrite` default true) for the
 `retro` definition — the operator must mirror the installed `goal-continuity` checkpoint settings
-because one plugin row cannot read another's config — plus `reviewers` (the shipped `codex`
-provider, route, model, effort, and `flash` fallback), `reviewQueue` (admission retry and the off
+because one plugin row cannot read another's config — plus `reviewers` (the shipped native `codex`
+provider with its `flash` fallback, and the `flash` child route), `reviewQueue` (admission retry and the off
 switch; `concurrency`, `maxQueued`, and `waitTimeoutMs` are retired and ignored), and
 `timeouts.review` (plugin default 600000 ms; the setup default row
 raises it to 1800000 ms). Reviews are admitted immediately and due lane reviews start in parallel;
@@ -1836,19 +1839,21 @@ conformance task, including for `skip_specs: true`.
 
 The bundle also registers the always-on `dsh-studio:change-delegation` section (order 130, bounded at
 400 estimated tokens) for OpenSpec change work only: research, proposals, designs, delta specs, and
-tasks go to the Codex route, while implementing a change's tasks stays with the lead. The section
-requires credentials, tokens, keys, and secret values to be replaced with a synthetic marker (the
-lead names the redacted value), a facts-only pack, and the child's read-only boundary; the lead writes
-the returned text verbatim and adds no idea of its own. When the child fails, is not signed in, names
-an unknown model, hits a limit or timeout, or returns no usable answer, the lead does that stage
-itself, states the fallback, and may analyze and propose a design preserving the stated requirements
-and facts. Reviews stay on `workflows`: a retryable reviewer failure hands the round to the configured
-fallback, while a terminal ERROR such as invalid output is reported and stays unapproved. The rule
-names no model: the setup owner defaults pin `dsh-studio-codex-subagent` to `gpt-6.3-astra` at
-`xhigh`, the same model and effort as the `dsh-studio-workflows` reviewer (fallback `flash`), and a
-profile patch overrides either row. `alwaysOn: false` drops only this section and keeps the six
-skills. The registered text measures 1,594 bytes (398 estimated tokens), checked by the package
-budget test; say `stop change delegation` or `normal mode` to suspend it.
+tasks go to the native Codex subagent through `subagent_codex`, while implementing a change's tasks
+stays with the lead. The section requires credentials, tokens, keys, and secret values to be
+replaced with a synthetic marker (the lead names the redacted value), a facts-only pack, and the
+child's read-only boundary; the lead writes the returned text verbatim and adds no idea of its own.
+When the Codex child fails, is not signed in, names an unknown model, hits a limit or timeout, or
+returns no usable answer, the lead does that stage itself, states the fallback, and may analyze and
+propose a design preserving the stated requirements and facts. Reviews stay on `workflows`: a
+retryable reviewer failure hands the round to the configured fallback, while a terminal ERROR such
+as invalid output is reported and stays unapproved. The rule names no model: the model is the
+native `subagent-codex` row or native Codex configuration, not the rule. Because the native tool
+executes one task per call, a substantive follow-up starts a fresh `subagent_codex` call carrying
+the prior answer and the new request; it does not resume a local child. `alwaysOn: false` drops
+only this section and keeps the six skills. The registered text measures 1,594 bytes (398 estimated
+tokens), checked by the package budget test; say `stop change delegation` or `normal mode` to
+suspend it.
 
 The intake also captures an owner-approved design mockup. The change-intake interface draft
 (`.dsh/workflows/drafts/<name>/interface.md`) records `mockup: <path>` or `mockup: none`, and that draft

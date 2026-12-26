@@ -47,7 +47,7 @@ the user has suspended delegation, it overrides "The Stance" and "Planning a Cha
 substantive answer; every other explore guardrail still applies, so explore still never implements.
 
 - A pure fact lookup is answered directly.
-- A substantive question starts a read-only, text-only `codex_subagent` with the redacted request
+- A substantive question starts a read-only, text-only `subagent_codex` with the redacted request
   verbatim in its original language plus an evidence pack. `Facts` holds workspace-verifiable claims
   anchored to `path:line-line`, a command with its observable output, or a quote; `Constraints` is
   sourced; `Open questions` holds questions only. Unverifiable claims, analysis, recommendations,
@@ -55,8 +55,9 @@ substantive answer; every other explore guardrail still applies, so explore stil
   nothing.
 - The returned Codex answer appears verbatim under one line naming Codex, followed by separately
   identified lead commentary and the report link. The 2-3 line limit applies only to that lead
-  commentary and link, not to the quotation or its attribution. Follow-ups continue in the same
-  child through `send_message`, so Codex keeps the conversation context.
+  commentary and link, not to the quotation or its attribution. Follow-ups start a fresh
+  `subagent_codex` call carrying the prior answer and the new request, because the native Codex tool
+  executes one task per call and has no continuation.
 - While answer pages are active, the lead produces one self-contained HTML report with
   `answer-me-with-html` for each substantive investigation, including when the reply contains
   delegated research. An explicit page or visual explanation request overrides automatic exclusions.
@@ -67,8 +68,8 @@ substantive answer; every other explore guardrail still applies, so explore stil
 - Every message to the child replaces credentials, tokens, keys, and other secrets with synthetic
   markers, including a secret first supplied in a follow-up; the selected model names each redaction
   without repeating the value (raw exposure to the child is disclosure).
-- `stop change delegation` or `normal mode` ends `codex_subagent` and `send_message` use for the
-  session; the report policy still applies. `stop answer pages` independently suspends automatic
+- `stop change delegation` or `normal mode` ends `subagent_codex` use for the session; the report
+  policy still applies. `stop answer pages` independently suspends automatic
   pages — including new Explore investigations and updates to existing reports — for the rest of the
   session; an explicit one-off page request still renders that reply without resuming automatic
   pages. If Codex fails or is unavailable, the lead reports the failure in one line and answers as

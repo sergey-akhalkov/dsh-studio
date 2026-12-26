@@ -5160,18 +5160,29 @@ describe('dependency R3 repair regressions', () => {
       expect(yaml).toContain('range: ">=0.2.3 <0.3.0"')
       expect(yaml).toContain('"@deepseek-ai/dsh-brand": 0.2.3')
       expect(yaml).toContain('"@deepseek-ai/dsh-sdk-protocol": 0.2.3')
-      const codex = JSON.parse(
-        await readFile(join(root, 'packages/plugin-codex-subagent/package.json'), 'utf8'),
-      ) as {
-        engines: { dsh: string }
-        dependencies: Record<string, string>
-        devDependencies: Record<string, string>
-        peerDependencies: Record<string, string>
-      }
-      expect(codex.engines.dsh).toBe('>=0.2.3 <0.3.0')
-      for (const section of [codex.dependencies, codex.devDependencies, codex.peerDependencies]) {
-        for (const [name, value] of Object.entries(section)) {
-          if (name.startsWith('@deepseek-ai/dsh-')) expect(value).toBe('0.2.3')
+      const plugins = (await readdir(join(root, 'packages'), { withFileTypes: true })).filter(
+        (entry) => entry.isDirectory() && entry.name.startsWith('plugin-'),
+      )
+      expect(plugins.length).toBeGreaterThan(0)
+      for (const plugin of plugins) {
+        const manifest = JSON.parse(
+          await readFile(join(root, 'packages', plugin.name, 'package.json'), 'utf8'),
+        ) as {
+          engines: { dsh: string }
+          dependencies?: Record<string, string>
+          devDependencies?: Record<string, string>
+          peerDependencies?: Record<string, string>
+        }
+        expect(manifest.engines.dsh, plugin.name).toBe('>=0.2.3 <0.3.0')
+        for (const section of [
+          manifest.dependencies ?? {},
+          manifest.devDependencies ?? {},
+          manifest.peerDependencies ?? {},
+        ]) {
+          for (const [name, value] of Object.entries(section)) {
+            if (name.startsWith('@deepseek-ai/dsh-'))
+              expect(value, `${plugin.name} ${name}`).toBe('0.2.3')
+          }
         }
       }
       const setupPath = join(root, 'packages/setup/package.json')

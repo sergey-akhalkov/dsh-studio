@@ -300,7 +300,7 @@ export function resolveAssessmentRoute(
           recovery: {
             action: 'configure_reviewers_flash',
             message:
-              'Configure reviewers.flash for bounded read-only assessment; do not substitute the lead or Codex reviewer.',
+              'Configure reviewers.flash for bounded read-only assessment; do not substitute the lead or another reviewer.',
             maxAttempts: ASSESSMENT_BOUNDS.maxAttempts,
             retryAfterMs: ASSESSMENT_RECONCILE_AFTER_MS,
           },

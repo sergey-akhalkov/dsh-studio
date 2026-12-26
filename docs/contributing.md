@@ -17,7 +17,6 @@ existing page) rather than in `AGENTS.md`.
 | `packages/plugin-*/cordis.patch.yml`                        | Generated bundle patch                                                                    | **no** (`pnpm gen`)                                     |
 | `packages/plugin-*/lib/index.js`, `lib/index.d.ts`          | Generated Host runtime (tsc)                                                              | **no** (`pnpm build`)                                   |
 | `packages/plugin-*/lib/client.js`                           | Generated Client bundle (esbuild + loader wrapper)                                        | **no** (`pnpm build`)                                   |
-| `packages/plugin-codex-subagent/lib/**`                     | Vendored forked provider runtime (upstream MIT + local patch)                             | only via the fork README patch/rebase; not `pnpm build` |
 | `packages/plugin-ponytail/assets/**`, `ponytail.lock.json`  | Vendored upstream prompt, license, and provenance lock                                    | **no** (`pnpm ponytail:update`)                         |
 | `packages/plugin-openspec/assets/**`, `openspec.lock.json`  | Generated OpenSpec core skills, license, and provenance lock                              | **no** (`pnpm openspec:update`)                         |
 | `packages/setup/defaults.yml`, `locale/en.json`, `icon.svg` | Owner defaults and setup card metadata                                                    | yes                                                     |
@@ -454,8 +453,7 @@ Refresh each shape with its row's action, then set the row's `pinned` value in
   `machine` only for a global install. `<target>` is the release the check reported. A vendored
   OpenSpec release also moves the `openspec-cli` row, its `prerequisiteCoverage` command, and the
   documented install command in `docs/install.md`; moving only the CLI row must move the vendored
-  assets and lock too. A Codex CLI release names the `codex-fork` row's bundled `@openai/codex`
-  version and NOTICE. The installer-owned Hindsight row moves `$ToolVersion` and `$ApiVersion` in
+  assets and lock too. The installer-owned Hindsight row moves `$ToolVersion` and `$ApiVersion` in
   `install.ps1` together.
 - `commit`: edit both owners of the pin, `dsh.json` -> `installBundles.git` and the `$GitBundles`
   entry in `install.ps1`, to the target commit.
@@ -554,10 +552,9 @@ ledger for `skip_specs: true`). A missing, stale, malformed, old-schema, or gap-
 record is refused with the fresh integration-review remedy, independently of the marker; active
 changes with an old integration record need one fresh review before an agent archive. The explicit
 user-clicked archive remains the override, and archived history is untouched. The marker pins the
-reviewer identity: new records name `target.provider: "spawn"` (the shipped Codex reviewer's
-provider, running the internal `codex-cli` route), and the accepted list keeps the historical
-`codex-subagent` name so PASS records committed before the single-path change stay valid; no
-history is rewritten.
+reviewer identity: new records name `target.provider: "codex"` for the shipped native Codex
+reviewer and `"spawn"` when its `flash` fallback runs; the accepted list also keeps the historical
+`codex-subagent` name so older PASS records stay valid; no history is rewritten.
 
 Before archiving run `pnpm reviews:check --change <name>`; before a release run
 `pnpm reviews:check --all` (it reports the v0.12.0 exception and the pre-cutoff baseline). A local
@@ -811,9 +808,6 @@ does not gain ownership of the bundle.
   `packages/setup/package.json`, `packages/setup/cordis.patch.yml`,
   `packages/setup/node_modules/**`). Run `pnpm gen` and/or `pnpm build`, then commit the result.
   `pnpm check` alone does not run `gen:check`; use `pnpm validate` or run `gen:check` explicitly.
-  The one vendored exception is `packages/plugin-codex-subagent/lib/**`: it is the upstream MIT
-  provider plus the documented local patch. Change it only through the fork README patch/rebase
-  procedure, not with `pnpm gen`/`pnpm build`.
 - **Vendored Ponytail assets are generated** (`packages/plugin-ponytail/assets/**`,
   `ponytail.lock.json`). Refresh them with `pnpm ponytail:update` and never by hand; the offline
   provenance test pins their sizes and SHA-256, and Biome ignores them so hashes stay stable.
@@ -974,7 +968,7 @@ Long interactive sessions slow down when the machine is busy. Measured on the ow
 | Supported versions and installer bundle lists          | `dsh.json`, `install.ps1`                                                                                                                                                       |
 | Build wrapper and client loader contract               | `scripts/build.ts`                                                                                                                                                              |
 | Market schema/pinning/merge                            | `scripts/lib/market.ts`, `scripts/generate-market.ts`                                                                                                                           |
-| Workflow reviews and installed-Codex fork              | [workflows.md](workflows.md), [codex-subagent.md](codex-subagent.md), `packages/plugin-workflows/**`, `packages/plugin-codex-subagent/**`                                       |
+| Workflow reviews and runtime                           | [workflows.md](workflows.md), [review-approval.md](review-approval.md), `packages/plugin-workflows/**`                                                                          |
 | Workflows runtime contract and benchmark               | [workflows.md](workflows.md#zero-latency-runtime-contract), [benchmarks/workflows-runtime.md](benchmarks/workflows-runtime.md), `packages/plugin-workflows/src/host/runtime/**` |
 | Validation assertions                                  | `scripts/validate-repo.ts`, `scripts/validate-composition.ts`, `scripts/validate-installer.ts`                                                                                  |
 | DSH API types                                          | `node_modules/@deepseek-ai/cordis`, `node_modules/@deepseek-ai/dsh-client-ui-*` (pinned in `packages/plugin-*/package.json`)                                                    |

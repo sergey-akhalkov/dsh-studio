@@ -44,18 +44,27 @@ describe('setup release composition', () => {
     const workflows = await configFor('dsh-studio-workflows')
     expect(workflows.reviewers).toMatchObject({
       codex: {
-        provider: 'spawn',
-        agentOptions: { provider: 'codex-cli' },
-        model: 'gpt-6.3-astra',
-        reasoningEffort: 'xhigh',
+        provider: 'codex',
         fallback: 'flash',
       },
+      flash: {
+        provider: 'spawn',
+        model: 'deepseek-flash',
+        reasoningEffort: 'max',
+      },
     })
+    expect(
+      (workflows.reviewers as Record<string, Record<string, unknown>>).codex,
+    ).not.toHaveProperty('agentOptions')
+    expect(
+      (workflows.reviewers as Record<string, Record<string, unknown>>).codex,
+    ).not.toHaveProperty('model')
     const shipped = loadShippedDefinitions()
     const reviewSteps = shipped.flatMap((definition) =>
       definition.steps.filter((step) => step.executor === 'review'),
     )
     expect(reviewSteps.map((step) => step.review?.scope).sort()).toEqual(['task', 'whole', 'whole'])
+    expect(reviewSteps.every((step) => step.review?.target === 'codex')).toBe(true)
     const identities = shipped
       .map((definition) => definition.settings.gateIdentity)
       .filter((identity): identity is string => identity !== undefined)
@@ -106,7 +115,10 @@ describe('setup release composition', () => {
     })
     const workflows = await configFor('dsh-studio-workflows')
     expect(workflows.checkpointApplicability).toMatchObject({ minToolCalls: 4, requireWrite: true })
-    expect(workflows.reviewers).toMatchObject({ codex: { model: 'gpt-6.3-astra' } })
+    expect(workflows.reviewers).toMatchObject({
+      codex: { provider: 'codex', fallback: 'flash' },
+      flash: { provider: 'spawn', model: 'deepseek-flash', reasoningEffort: 'max' },
+    })
     expect(rows.find((row) => row.id === 'dsh-studio-workflows')?.disabled).not.toBe(true)
   })
 

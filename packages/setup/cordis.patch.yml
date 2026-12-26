@@ -13,8 +13,6 @@
     - id: dsh-studio-backlog
       name: "@dsh-studio/plugin-backlog"
       disabled: true
-    - id: dsh-studio-codex-subagent
-      name: "@dsh-studio/plugin-codex-subagent"
     - id: dsh-studio-coordinator
       name: "@dsh-studio/plugin-coordinator"
     - id: dsh-studio-dependencies
@@ -229,10 +227,6 @@
   config:
     defaultEnabled: true
     maxTasks: 256
-- id: dsh-studio-codex-subagent
-  config:
-    model: gpt-6.3-astra
-    reasoningEffort: xhigh
 - id: dsh-studio-mcp-lazy
   config:
     servers:
@@ -272,13 +266,6 @@
         match:
           - tool: mcp_tools
           - tool: mcp_call
-      - id: codex-subagent
-        label: Codex subagent
-        kind: signal
-        trigger: the Codex subagent status is inspected
-        goal: an independent reviewer or worker answers a question
-        match:
-          - tool: codex_subagent_status
       - id: goal-continuity
         label: Goal continuity
         kind: signal
@@ -413,11 +400,7 @@
       maxBlocks: 8
     reviewers:
       codex:
-        provider: spawn
-        agentOptions:
-          provider: codex-cli
-        model: gpt-6.3-astra
-        reasoningEffort: xhigh
+        provider: codex
         fallback: flash
       flash:
         provider: spawn

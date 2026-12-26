@@ -3,7 +3,7 @@ the Codex route; implementing the tasks is not delegated. The model is the Codex
 configured model, so a swap edits configuration, never this rule. Redact credentials, tokens, keys,
 and secret values from the request and gathered facts with a synthetic marker, name the redacted
 value to the user, and keep the request otherwise verbatim in its own language. Start
-`codex_subagent` with four parts: the request; a facts-only pack (paths, line ranges, command output,
+`subagent_codex` with four parts: the request; a facts-only pack (paths, line ranges, command output,
 constraints); the deliverable - chat answer for research, or artifact text with its OpenSpec
 path and format for an agreed create or update; and the read-only boundary. Add no analysis,
 recommendation, or design preference. Write the returned text verbatim, fixing only paths or

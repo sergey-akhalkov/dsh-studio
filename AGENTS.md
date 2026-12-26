@@ -164,7 +164,7 @@ Any failing step blocks merge or release; a main push with an untagged version a
   [docs/contributing.md](docs/contributing.md#capture-out-of-scope-bugs-and-ideas).
 - **Never hand-edit generated files** (`packages/*/cordis.patch.yml`, `packages/*/lib/**`,
   `packages/setup/{package.json,cordis.patch.yml,node_modules/**}`): run `pnpm gen`/`pnpm build` and
-  commit; exception: `plugin-codex-subagent/lib/**` follows its fork patch/rebase.
+  commit.
 - **Vendored Ponytail/OpenSpec assets are generated** (`packages/plugin-{ponytail,openspec}/assets/**`,
   `*.lock.json`): refresh with `pnpm ponytail:update` / `pnpm openspec:update --version X.Y.Z`.
 - **`packages/setup` is outside the pnpm workspace on purpose**: never add it or run installs inside
@@ -208,15 +208,15 @@ Any failing step blocks merge or release; a main push with an untagged version a
 
 ## 12. Where to look
 
-| Need                                    | File                                                                                     |
-| --------------------------------------- | ---------------------------------------------------------------------------------------- |
-| Add/change a plugin, Client slots, HMR  | [docs/plugins.md](docs/plugins.md), `packages/plugin-rust/**` (package shape)            |
-| Setup patch/manifest/vendor generation  | [docs/setup-composition.md](docs/setup-composition.md), `scripts/lib/generate.ts`        |
-| Installer, manual install, dogfood      | [docs/install.md](docs/install.md), `install.ps1`, `scripts/dogfood.ts`                  |
-| Release, Pages, version accumulation    | [docs/releasing.md](docs/releasing.md), `.github/workflows/release.yml`                  |
-| Requirements, history, owner follow-ups | `openspec/specs/*/spec.md`, [docs/openspec-status.md](docs/openspec-status.md)           |
-| Reviews, Codex fork                     | [docs/workflows.md](docs/workflows.md), [docs/codex-subagent.md](docs/codex-subagent.md) |
-| DSH API types                           | `node_modules/@deepseek-ai/cordis`, `node_modules/@deepseek-ai/dsh-client-ui-*`          |
+| Need                                    | File                                                                                       |
+| --------------------------------------- | ------------------------------------------------------------------------------------------ |
+| Add/change a plugin, Client slots, HMR  | [docs/plugins.md](docs/plugins.md), `packages/plugin-rust/**` (package shape)              |
+| Setup patch/manifest/vendor generation  | [docs/setup-composition.md](docs/setup-composition.md), `scripts/lib/generate.ts`          |
+| Installer, manual install, dogfood      | [docs/install.md](docs/install.md), `install.ps1`, `scripts/dogfood.ts`                    |
+| Release, Pages, version accumulation    | [docs/releasing.md](docs/releasing.md), `.github/workflows/release.yml`                    |
+| Requirements, history, owner follow-ups | `openspec/specs/*/spec.md`, [docs/openspec-status.md](docs/openspec-status.md)             |
+| Reviews and workflows                   | [docs/workflows.md](docs/workflows.md), [docs/review-approval.md](docs/review-approval.md) |
+| DSH API types                           | `node_modules/@deepseek-ai/cordis`, `node_modules/@deepseek-ai/dsh-client-ui-*`            |
 
 Troubleshooting and reference table:
 [docs/contributing.md](docs/contributing.md#troubleshooting).

@@ -235,7 +235,9 @@ async function writeCodeTurn(
       agent: host.agent,
       turn: 1,
       step: 1,
-      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'write code' }] }],
+      messages: [
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'write code' }] },
+      ],
       signal,
     },
     async () => ({ kind: 'continue' }),

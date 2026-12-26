@@ -413,6 +413,7 @@ function scheduledReminderOf(exec: ToolRunContext): ScheduledReminder | undefine
  * delivered by the active schedule task bound to that job in this checkout.
  */
 async function scheduledJobPrompt(
+  ctx: Context,
   exec: ToolRunContext,
   jobId: string,
 ): Promise<string | undefined> {
@@ -788,7 +789,7 @@ export function apply(ctx: Context): void {
       resolveRoot: workspaceOf,
       readConfig,
       mainRoot: boundMainRoot,
-      callerPrompt: (exec) => scheduledJobPrompt(exec, TOKENOMICS_JOB),
+      callerPrompt: (exec) => scheduledJobPrompt(ctx, exec, TOKENOMICS_JOB),
       callerSessionId: callerSessionIdOf,
       readWindows: (checkoutPath) => readTokenomicsWindowRecords(checkoutPath),
       evidenceService: tokenomicsEvidenceSource,
@@ -799,7 +800,7 @@ export function apply(ctx: Context): void {
       resolveRoot: workspaceOf,
       readConfig,
       mainRoot: boundMainRoot,
-      callerPrompt: (exec) => scheduledJobPrompt(exec, TOKENOMICS_JOB),
+      callerPrompt: (exec) => scheduledJobPrompt(ctx, exec, TOKENOMICS_JOB),
       now: () => Date.now(),
       runStart: sessionStartOf,
       callerSessionId: callerSessionIdOf,

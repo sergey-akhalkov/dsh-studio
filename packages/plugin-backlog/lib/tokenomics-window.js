@@ -823,7 +823,7 @@ export function buildTokenomicsWindowTool(seams) {
                 const context = {
                     checkoutPath: callerRoot,
                     config,
-                    callerPrompt: seams.callerPrompt(exec) ?? '',
+                    callerPrompt: (await seams.callerPrompt(exec)) ?? '',
                     boundRoot,
                     now: seams.now(),
                     ...(seams.runStart === undefined ? {} : { runStart: seams.runStart(exec) }),

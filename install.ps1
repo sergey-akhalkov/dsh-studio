@@ -157,7 +157,7 @@ $ShippedBundles = @(
   '@deepseek-ai/dsh-experimental-forge-bundle',
   '@deepseek-ai/dsh-experimental-session-titles-bundle'
 )
-$RegistryBundles = @()
+$RegistryBundles = @('@deepseek-ai/dsh-subagent-codex')
 # Third-party bundles installed from an explicit pnpm spec. The spec pins a
 # commit, so a pin bump reinstalls; the package name comes from the profile
 # after the install, never from the spec.
@@ -2633,10 +2633,25 @@ try {
     }
     try {
       Invoke-DshPlugin @('add', "$name@$dshVersion")
-      Write-Ok "installed and enabled: $name@$dshVersion"
     } catch {
       Write-Warn "optional bundle $name could not be installed: $($_.Exception.Message)"
+      continue
     }
+    # The CLI can install the dependency without selecting its bundle. Read
+    # the profile back and append the bundle so a fresh install really enables
+    # it and a second run changes nothing.
+    $manifest = Read-JsonFile $profileManifestPath
+    $installed = (Test-HasProperty $manifest 'dependencies') -and (Test-HasProperty $manifest.dependencies $name)
+    if (-not $installed) {
+      Write-Warn "optional bundle $name was installed but the profile does not record it; selection skipped"
+      continue
+    }
+    $bundles = @(Get-ProfileBundles $manifest)
+    if ($bundles -notcontains $name) {
+      $manifest = Set-ProfileBundles $manifest (@($bundles) + $name)
+      Save-JsonFile $profileManifestPath $manifest
+    }
+    Write-Ok "installed and enabled: $name@$dshVersion"
   }
 
   foreach ($spec in $GitBundles) {

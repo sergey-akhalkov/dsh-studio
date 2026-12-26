@@ -40,11 +40,11 @@ dependencies: pnpm installs the bundled copies directly, no registry or second f
 Each plugin therefore stays independently installable, while the setup bundle remains one
 self-contained package.
 
-A plugin may itself have runtime dependencies — the vendored Codex provider depends on
-`@openai/codex` for its bundled binary. pnpm does not install a bundled dependency's own
-dependencies, so the generator hoists every plugin's runtime `dependencies` into the setup
-manifest's regular `dependencies` (outside `bundleDependencies`). The profile install then fetches
-them, including the platform-specific Codex package, from the registry.
+A plugin may itself have runtime dependencies — the lazy MCP bundle depends on
+`@modelcontextprotocol/client`. pnpm does not install a bundled dependency's own dependencies, so
+the generator hoists every plugin's runtime `dependencies` into the setup manifest's regular
+`dependencies` (outside `bundleDependencies`). The profile install then fetches them, including
+the MCP client SDK tree, from the registry.
 
 A linked checkout skips that profile install, so its vendored copy resolves a registry-only runtime
 dependency from the checkout's own root install instead. The repository therefore declares

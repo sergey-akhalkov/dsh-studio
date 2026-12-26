@@ -252,8 +252,6 @@ function checkProjectReferences(problems: string[]): void {
     return
   }
   for (const pkg of listPluginPackages()) {
-    // A package without its own tsconfig (the hand-maintained Codex fork) has no build to reference.
-    if (!existsSync(join(rootDir, pkg.relativeDir, 'tsconfig.json'))) continue
     if (!referenced.has(pkg.relativeDir)) {
       problems.push(`tsconfig.json: project references are missing ${pkg.relativeDir}`)
     }

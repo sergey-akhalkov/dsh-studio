@@ -730,7 +730,11 @@ describe('review admission and recovery repairs', () => {
       })
       try {
         await emitPreStep(host, 1, 1, [
-          { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'implement' }] },
+          {
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'implement' }],
+          },
         ])
         for (const callId of ['read-1', 'read-2', 'read-3']) {
           await emitToolResult(host, callId, 'read', { file_path: 'notes.md' })
@@ -799,7 +803,11 @@ describe('review admission and recovery repairs', () => {
       })
       try {
         await emitPreStep(host, 1, 1, [
-          { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'implement' }] },
+          {
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'implement' }],
+          },
         ])
         for (const callId of ['read-1', 'read-2', 'read-3']) {
           await emitToolResult(host, callId, 'read', { file_path: 'notes.md' })
@@ -852,7 +860,11 @@ describe('review admission and recovery repairs', () => {
       })
       try {
         await emitPreStep(host, 1, 1, [
-          { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'implement' }] },
+          {
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'implement' }],
+          },
         ])
         for (const callId of ['read-1', 'read-2', 'read-3']) {
           await emitToolResult(host, callId, 'read', { file_path: 'notes.md' })
@@ -902,7 +914,11 @@ describe('review admission and recovery repairs', () => {
       })
       try {
         await emitPreStep(host, 1, 1, [
-          { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'implement' }] },
+          {
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'implement' }],
+          },
         ])
         await emitToolResult(host, 'write-1', 'write', { file_path: 'src/app.ts' })
         await host.emit('agent/turn-stopping', {

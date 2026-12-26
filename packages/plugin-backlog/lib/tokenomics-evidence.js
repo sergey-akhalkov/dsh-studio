@@ -1292,7 +1292,7 @@ export function buildTokenomicsEvidenceTool(seams) {
                     boundRoot,
                     automationCheckout: callerRoot,
                     config,
-                    callerPrompt: seams.callerPrompt(exec) ?? '',
+                    callerPrompt: (await seams.callerPrompt(exec)) ?? '',
                     ...(callerSessionId === undefined ? {} : { callerSessionId }),
                     now: seams.now(),
                     ...(seams.runStart === undefined ? {} : { runStart: seams.runStart(exec) }),
