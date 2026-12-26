@@ -1,5 +1,5 @@
+import { createSocket } from 'node:dgram'
 import { mkdtempSync, rmSync } from 'node:fs'
-import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -16,18 +16,13 @@ import {
   startEnrollmentServer,
 } from '../src/host/mesh/auto-cluster.js'
 
-async function freePort(): Promise<number> {
+async function freeUdpPort(): Promise<number> {
   return await new Promise<number>((resolve, reject) => {
-    const server = createServer()
-    server.once('error', reject)
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address()
-      if (address === null || typeof address === 'string') {
-        reject(new Error('no free port'))
-        return
-      }
-      const port = address.port
-      server.close(() => resolve(port))
+    const socket = createSocket('udp4')
+    socket.once('error', reject)
+    socket.bind(0, '0.0.0.0', () => {
+      const port = socket.address().port
+      socket.close(() => resolve(port))
     })
   })
 }
@@ -104,8 +99,8 @@ describe('Telegram mesh auto cluster bootstrap', () => {
   })
 
   it('discovers joinable PCs and accepts only token-authenticated members', async () => {
-    const memberPort = await freePort()
-    const candidatePort = await freePort()
+    const memberPort = await freeUdpPort()
+    const candidatePort = await freeUdpPort()
     const psk = deriveMeshPsk('shared-token')
     const candidates: DiscoveredCandidate[] = []
     const members: string[] = []
