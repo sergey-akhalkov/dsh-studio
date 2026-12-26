@@ -9909,6 +9909,7 @@ export function apply(ctx, config = {}, observers) {
             }
             const resultSession = String(session.id);
             const resultTurn = turns.get(resultSession);
+            const resultGeneration = sessionGeneration(resultSession);
             const baseRecord = {
                 at: journal.time(),
                 session: resultSession,
@@ -9930,7 +9931,11 @@ export function apply(ctx, config = {}, observers) {
                         bytes: toolResultByteLength(result),
                     })),
                 };
-            const observationWork = record(workspace, recordInput, { kind: 'tool.result', subject: exec.name, tool: exec.name }, undefined, false, statusRead).catch((error) => publishListenerError(workspace, error));
+            const observationWork = record(workspace, recordInput, { kind: 'tool.result', subject: exec.name, tool: exec.name }, () => pluginDisposed ||
+                exec.signal?.aborted === true ||
+                sessionGeneration(resultSession) !== resultGeneration ||
+                (resultTurn !== undefined &&
+                    (turnCancelled(resultSession, resultTurn) || turnEnded(resultSession, resultTurn))), false, statusRead).catch((error) => publishListenerError(workspace, error));
             trackObservation(workspace, sessionId, observationWork);
             // A mid-turn reload can make this tool result the owner's first live
             // event: the same bounded adoption pass runs here. The turn comes from

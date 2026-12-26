@@ -12219,6 +12219,7 @@ export function apply(
         }
         const resultSession = String(session.id)
         const resultTurn = turns.get(resultSession)
+        const resultGeneration = sessionGeneration(resultSession)
         const baseRecord = {
           at: journal.time(),
           session: resultSession,
@@ -12252,7 +12253,12 @@ export function apply(
           workspace,
           recordInput,
           { kind: 'tool.result', subject: exec.name, tool: exec.name },
-          undefined,
+          () =>
+            pluginDisposed ||
+            exec.signal?.aborted === true ||
+            sessionGeneration(resultSession) !== resultGeneration ||
+            (resultTurn !== undefined &&
+              (turnCancelled(resultSession, resultTurn) || turnEnded(resultSession, resultTurn))),
           false,
           statusRead,
         ).catch((error: unknown) => publishListenerError(workspace, error))
