@@ -85,6 +85,57 @@ Every peer RPC SHALL use mutual TLS with a configured CA, certificate and key. T
 - **WHEN** a request exceeds the body bound or its deadline
 - **THEN** the transport rejects or times out without invoking the wrong peer or leaking secrets in the error
 
+### Requirement: Automatic cluster PKI generation
+
+The repository SHALL provide an offline command that reads a machine-local cluster template and writes a self-contained bundle with one private CA, one key and certificate per node, and `cluster.json`. Each node certificate SHALL carry `CN=<node id>` and SANs for its configured host and optional IP, and SHALL be valid for server and client authentication. The CA private key SHALL NOT be retained in the bundle.
+
+#### Scenario: Generate a three-node bundle
+
+- **WHEN** an administrator runs `init` with a valid template naming three machines
+- **THEN** the bundle contains `ca.crt`, `cluster.json`, and `nodes/<id>/node.crt` and `node.key` for every node, with CN equal to the node id
+
+#### Scenario: Refuse to overwrite
+
+- **WHEN** the output directory already contains files
+- **THEN** `init` fails without modifying the existing bundle
+
+### Requirement: Cluster bundle verification
+
+The offline command SHALL verify a bundle without contacting any machine. Verification SHALL check each certificate's CN against its node id, its chain and signature against the bundled CA, the match between its private key and certificate, and the SAN entries for the configured host and IP. An unmodified generated bundle SHALL verify successfully.
+
+#### Scenario: Tampered identity
+
+- **WHEN** a node's private key or certificate does not match the rest of the bundle
+- **THEN** verification fails with a non-zero exit and names the problem without printing key material
+
+### Requirement: Automatic node provisioning by the installer
+
+The Windows installer SHALL accept an optional Telegram mesh bundle path. With it, the installer SHALL resolve the local node by explicit node id or by matching the computer name against the bundle before changing any file. It SHALL copy only that node's CA, certificate and key into the Harness home, create its state directory, and write a managed block into the profile's `cordis.patch.yml`.
+
+#### Scenario: Unattended node installation
+
+- **WHEN** an administrator runs the installer with the same bundle on each computer and no node id
+- **THEN** each computer selects its own node by computer name and its profile configures its unique instance id, identity paths and the remaining peers
+
+#### Scenario: Ambiguous or missing node
+
+- **WHEN** the computer name matches no node or several nodes and no explicit node id was passed
+- **THEN** the installer fails before changing any identity or profile file
+
+### Requirement: Idempotent managed mesh profile block
+
+The installer-managed Telegram mesh block SHALL be delimited by explicit begin and end markers. Re-running the installer with the same bundle SHALL replace that block in place, leaving one block with identical content and preserving unrelated profile patch content. A manual `dsh-studio-telegram` row without the managed markers SHALL be refused without changing the profile patch.
+
+#### Scenario: Repeated installation
+
+- **WHEN** the installer runs twice with the same bundle on one computer
+- **THEN** the managed profile block appears once with the same content and the profile patch hash reflects only that block
+
+#### Scenario: Manual row is present
+
+- **WHEN** the profile already contains a `dsh-studio-telegram` row without the managed markers
+- **THEN** installation stops with an error and leaves the profile patch unchanged
+
 ### Requirement: Unified machine and session discovery
 
 The active Hub SHALL expose `/machines` with live Connector status and `/sessions` grouped by machine, including live and cold root sessions. Cold session reads SHALL use the installed DSH `sessionQuery.readSession` API. Archived rows SHALL be visible but read-only. Unreachable machines SHALL remain visible as offline without blocking other machines' panels.
@@ -162,7 +213,7 @@ Approval-intent questions and approval cards SHALL refuse free text. An expired 
 
 ### Requirement: Deliberate coverage limits
 
-Mesh mode SHALL document that it is text-first, uses static membership and explicit peer addresses, and stores the shared bot token on every voting candidate. It SHALL NOT claim attachments, voice, tool-call or reasoning display, model switching, queue editing, unarchive, fork, rename or automatic live-session migration.
+Mesh mode SHALL document that it is text-first, uses static membership from an explicit one-time cluster bundle and configured peer addresses, and stores the shared bot token on every voting candidate. It SHALL NOT claim runtime LAN discovery, attachments, voice, tool-call or reasoning display, model switching, queue editing, unarchive, fork, rename or automatic live-session migration.
 
 #### Scenario: Unsupported content
 

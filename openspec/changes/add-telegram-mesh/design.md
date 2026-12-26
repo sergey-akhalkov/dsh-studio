@@ -23,6 +23,22 @@ on a LAN port with mutual TLS. Server verification checks the chain and the cert
 the configured peer id; clients pin the server CN to that peer id. No discovery or plaintext mode
 is included.
 
+## Automatic cluster provisioning
+
+TLS identities are generated offline once per cluster by `scripts/telegram-mesh-cluster.ts`. The
+generator creates a temporary private CA, one P-256 key and certificate per node with `CN=<id>`
+and SANs for the configured host/IP, and writes `ca.crt`, `cluster.json` and `nodes/<id>/` to a
+bundle directory. The CA key is deleted with the temporary workspace, so adding a machine requires
+regenerating the bundle and reinstalling the nodes; that shortcut fits a small fixed cluster.
+
+`install.ps1 -TelegramMeshBundle <dir>` resolves the local node by explicit `-TelegramMeshNode` or
+by matching `COMPUTERNAME` against the template's `computerName` (or node id) before changing any
+file. It copies only that node's certificate, key and the CA into the Harness home, creates the
+state directory and writes one marked block into the profile's `cordis.patch.yml`. Re-runs replace
+the block in place; a manual `dsh-studio-telegram` row without the markers is refused instead of
+being merged or overwritten. All bundle files contain secrets (the bot token and every node's
+private key), so the bundle must stay on trusted storage and be deleted after installation.
+
 ## Hub state
 
 `HubState` contains the binding, committed Telegram fetch offset, unconsumed Telegram pages,
@@ -90,8 +106,8 @@ them.
 - `raft.ts` marks a `shortcut`: the log is never compacted or snapshotted. Restart replay and state
   files grow with use. The reducer and persisted shape are the extension points for snapshot
   install.
-- No dynamic membership, discovery, tokenless connector-only voter, automatic certificate
-  issuance, or migration of live sessions between machines.
+- No dynamic membership, runtime LAN discovery, tokenless connector-only voter, online certificate
+  renewal, or migration of live sessions between machines.
 - Mesh is text-first. It does not support attachments, voice, model switching, queue editing,
   unarchive, fork/rename or the local bridge's rich HTML formatting and audience/channel echo
   details.

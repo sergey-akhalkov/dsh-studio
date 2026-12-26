@@ -27,3 +27,10 @@
 
 - [x] 5.1 Run the Telegram package suite, repository static checks and validators; record exact results and any environment-only limits.
 - [x] 5.2 Run an independent review against these requirements and fix blocking findings; do not claim live Telegram calibration or a real multi-PC deployment without running it.
+
+## 6. Automatic TLS and profile provisioning
+
+- [x] 6.1 Add an offline cluster PKI generator: normalize the cluster template, create one CA and per-node certificates with CN equal to the node id and host/IP SANs, write `cluster.json`, never retain the CA key, and verify CN, chain, key match and SANs; cover generation, tampering and template validation in tests.
+- [x] 6.2 Automate node installation in `install.ps1`: accept `-TelegramMeshBundle` and `-TelegramMeshNode`, resolve the local node by computer name, validate the bundle before changing files, copy only the local identity, create its state directory, write one idempotent managed profile block, refuse an unmanaged manual row, and cover selection, idempotency and generated YAML with a test.
+- [x] 6.3 Add a three-node integration test that provisions a loopback bundle, starts three real mesh runtimes over mutual TLS, verifies one active Hub, binds the chat and verifies failover after the leader stops.
+- [x] 6.4 Document the one-time bundle workflow and run typecheck, the full Telegram and installer suites, build, `generate`, `gen:check`, `validate-repo`, Biome and `openspec validate --strict`.

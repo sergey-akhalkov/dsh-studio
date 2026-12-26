@@ -76,7 +76,9 @@ The script:
 3. Enables the shipped bundles the setup expects by appending their names to `dsh.profile.bundles` —
    exactly the operation behind the **Plugins** toggles. A shipped bundle the installed DSH version no
    longer provides is dropped by the CLI's compose step; the installer warns and continues without it.
-   The profile patch is not touched. It also installs the pinned third-party bundles described below.
+   The profile patch is not touched unless `-TelegramMeshBundle` explicitly provisions the managed
+   Telegram LAN mesh block described in [the Telegram guide](telegram.md#automatic-cluster-installation).
+   It also installs the pinned third-party bundles described below.
 4. Resolves the setup from the pinned release commit with a filtered, sparse Git fetch of just that
    package, then installs the locally packed archive. A slow link therefore never has to download the
    full repository history; the fetched version and archive bytes are verified before anything changes.
@@ -101,28 +103,30 @@ resolved one, and skips the Hindsight phase when the runtime is already configur
 
 Options apply to the downloaded-file form; the pipeline form runs with the defaults.
 
-| Option                  | Meaning                                                                                |
-| ----------------------- | -------------------------------------------------------------------------------------- |
-| `-DryRun`               | Print the plan and change nothing.                                                     |
-| `-Profile <name>`       | Profile to install into. Default `desktop`.                                            |
-| `-DshHome <path>`       | Harness home. Default `$env:DSH_HOME`, else `~/.dsh`.                                  |
-| `-DshCli <path>`        | CLI to use. Default `dsh` on PATH, else the Desktop CLI.                               |
-| `-SetupVersion <x.y.z>` | Install that exact release instead of the newest index entry or tag.                   |
-| `-SetupSpec <spec>`     | Install an explicit package spec, for example a checkout's `packages/setup` directory. |
-| `-NoStopApp`            | Abort instead of closing a running DeepSeek Harness; quit the app and rerun.           |
-| `-NoRestart`            | Leave DeepSeek Harness closed after installing.                                        |
-| `-NoDesktopShortcut`    | Do not create the administrator desktop shortcut.                                      |
-| `-IndexUrl <url>`       | Market index used to pin the release. Default: the published Pages index.              |
-| `-NoHindsight`          | Install or update the profile only; skip the Hindsight phase.                          |
-| `-HindsightOnly`        | Run only the Hindsight phase; no DSH profile is read, written, or restarted.           |
-| `-RepairHindsight`      | Run the Hindsight phase even when the runtime is already configured and healthy.       |
-| `-DeepSeekApiKey <key>` | Hindsight key for scripted runs; prefer `DEEPSEEK_API_KEY` or the key file.            |
-| `-ExportDir <path>`     | Hindsight export directory (a local folder or an existing Git repository).             |
-| `-ExportRemote <url>`   | Private export remote; `-` removes it and keeps the export local.                      |
-| `-ApiPort <port>`       | Local Hindsight API port. Default `8888`.                                              |
-| `-Model <name>`         | DeepSeek model for Hindsight extraction. Default `deepseek-chat`.                      |
-| `-NoLogonTask`          | Do not register the Hindsight logon task.                                              |
-| `-SkipVerify`           | Skip the Hindsight key, push-access, and retain/recall checks.                         |
+| Option                       | Meaning                                                                                                                                                                  |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `-DryRun`                    | Print the plan and change nothing.                                                                                                                                       |
+| `-Profile <name>`            | Profile to install into. Default `desktop`.                                                                                                                              |
+| `-DshHome <path>`            | Harness home. Default `$env:DSH_HOME`, else `~/.dsh`.                                                                                                                    |
+| `-DshCli <path>`             | CLI to use. Default `dsh` on PATH, else the Desktop CLI.                                                                                                                 |
+| `-SetupVersion <x.y.z>`      | Install that exact release instead of the newest index entry or tag.                                                                                                     |
+| `-SetupSpec <spec>`          | Install an explicit package spec, for example a checkout's `packages/setup` directory.                                                                                   |
+| `-TelegramMeshBundle <path>` | Install this computer's node from an offline Telegram mesh TLS bundle; selects the node by computer name, copies only its identity and writes the managed profile block. |
+| `-TelegramMeshNode <id>`     | Explicit mesh node id when automatic computer-name selection is ambiguous.                                                                                               |
+| `-NoStopApp`                 | Abort instead of closing a running DeepSeek Harness; quit the app and rerun.                                                                                             |
+| `-NoRestart`                 | Leave DeepSeek Harness closed after installing.                                                                                                                          |
+| `-NoDesktopShortcut`         | Do not create the administrator desktop shortcut.                                                                                                                        |
+| `-IndexUrl <url>`            | Market index used to pin the release. Default: the published Pages index.                                                                                                |
+| `-NoHindsight`               | Install or update the profile only; skip the Hindsight phase.                                                                                                            |
+| `-HindsightOnly`             | Run only the Hindsight phase; no DSH profile is read, written, or restarted.                                                                                             |
+| `-RepairHindsight`           | Run the Hindsight phase even when the runtime is already configured and healthy.                                                                                         |
+| `-DeepSeekApiKey <key>`      | Hindsight key for scripted runs; prefer `DEEPSEEK_API_KEY` or the key file.                                                                                              |
+| `-ExportDir <path>`          | Hindsight export directory (a local folder or an existing Git repository).                                                                                               |
+| `-ExportRemote <url>`        | Private export remote; `-` removes it and keeps the export local.                                                                                                        |
+| `-ApiPort <port>`            | Local Hindsight API port. Default `8888`.                                                                                                                                |
+| `-Model <name>`              | DeepSeek model for Hindsight extraction. Default `deepseek-chat`.                                                                                                        |
+| `-NoLogonTask`               | Do not register the Hindsight logon task.                                                                                                                                |
+| `-SkipVerify`                | Skip the Hindsight key, push-access, and retain/recall checks.                                                                                                           |
 
 When the script is inside a full checkout of this repository it installs that checkout's
 `packages/setup`; pass `-SetupVersion` or `-SetupSpec` to install a released bundle instead.

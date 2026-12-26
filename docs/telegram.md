@@ -117,10 +117,12 @@ they never poll the shared bot.
   node elects itself. Two nodes need both for quorum and do not fail over when one is down. Three
   nodes tolerate one failure; five tolerate two. Sleeping laptops still count as voters, so use
   only always-on machines as voters when possible.
-- There is no LAN discovery: list every peer explicitly in every node's profile and give each node
-  its own certificate. TLS is mutual: the server requires a trusted client certificate, and both
-  sides require the certificate CN to equal the configured node id. SANs must match the configured
-  host/IP. Plain HTTP mode does not exist.
+- Membership is an explicit one-time cluster bundle, not runtime LAN discovery. The bundle generator
+  creates one private CA and one mutual-TLS identity per node with `CN=<instanceId>` and SANs for
+  the configured host/IP; the installer on each PC selects its node, copies only that node's key
+  material and writes the profile automatically. The server requires a trusted client certificate
+  whose CN equals the configured node id, and the client pins the server CN to that peer id. Plain
+  HTTP mode does not exist.
 - The mesh supports text chat, root-session discovery and selection, `/new` with machine, workspace
   and preset selection, `/stop`, `/inbox`, relayed questions (buttons, custom reply for one
   ordinary single-select question, multi-select and multi-question Done batches), and approvals.
@@ -131,11 +133,77 @@ they never poll the shared bot.
   assumes bounded clock drift and process pauses; the runtime enforces a handoff delay of at least
   `max(pollTimeoutSec + 5 s, leaseDurationMs + rpcTimeoutMs + 1 s)`.
 
-### Profile example
+### Automatic cluster installation
 
-Each node has its own `stateDir` on local disk, its own certificate/key, and peer entries for all
-other nodes. The following example is for node `desk`; `laptop` lists `desk` and `studio` instead,
-and so on. Keep tokens, key paths and state directories out of Git.
+No manual OpenSSL commands or profile editing are needed on the worker PCs. On one trusted admin
+machine, write a machine-local cluster template outside Git. The template names every computer and
+contains the shared bot credentials. `computerName` is the Windows computer name (`$env:COMPUTERNAME`);
+the installer uses it to choose the local node automatically. `host` is the address peers use to
+reach that node; `ip` is optional when `host` is a DNS name and becomes an additional IP SAN.
+
+```json
+{
+  "schema": 1,
+  "clusterId": "home-lab",
+  "telegram": {
+    "token": "<shared bot token>",
+    "ownerId": 123456789,
+    "chatId": -1001234567890
+  },
+  "defaults": { "listenHost": "0.0.0.0", "listenPort": 43170, "pollTimeoutSec": 5 },
+  "nodes": [
+    {
+      "id": "desk",
+      "host": "desk.lan",
+      "ip": "192.168.1.10",
+      "computerName": "DESKTOP-AAA",
+      "label": "Desk PC"
+    },
+    {
+      "id": "laptop",
+      "host": "laptop.lan",
+      "ip": "192.168.1.11",
+      "computerName": "LAPTOP-BBB",
+      "label": "Laptop"
+    },
+    {
+      "id": "studio",
+      "host": "studio.lan",
+      "ip": "192.168.1.12",
+      "computerName": "STUDIO-CCC",
+      "label": "Studio"
+    }
+  ]
+}
+```
+
+Generate the bundle once. The generator needs Node.js 24 and `openssl` on this admin machine only
+(on Windows the Git for Windows or OpenSSL-Win64 copy is also found in its default location, or
+set `OPENSSL_BIN`). It generates a fresh P-256 cluster CA, one P-256 key and CA-signed certificate per node with
+`CN=<id>`, `extendedKeyUsage=serverAuth,clientAuth` and host/IP SANs. The CA private key stays
+temporary and is never written into the output directory.
+
+```powershell
+node scripts/telegram-mesh-cluster.ts init --config .\telegram-mesh-cluster.json --out <bundle-dir>
+node scripts/telegram-mesh-cluster.ts verify --out <bundle-dir>
+```
+
+Then run the normal setup installer on every PC with the same bundle directory:
+
+```powershell
+.\install.ps1 -TelegramMeshBundle <bundle-dir>
+```
+
+The installer matches `$env:COMPUTERNAME` against each node's `id` or `computerName`. If several
+names match or none matches, pass `-TelegramMeshNode <id>`. It copies only `ca.crt`, that node's
+`node.crt` and `node.key` into `$DshHome\telegram-mesh\identity\<id>`, creates a per-node state
+directory, and writes one marked `dsh-studio-telegram` block into the profile's
+`cordis.patch.yml`. Re-running the installer replaces that managed block in place and is
+idempotent; a manually authored `dsh-studio-telegram` row is never overwritten. Existing profile
+files are backed up first. No CA key is needed on any installed PC.
+
+The original profile patch format is still supported for manual/advanced configuration. The block
+written by the installer for node `desk` has this shape:
 
 ```yaml
 - id: dsh-studio-telegram
@@ -169,29 +237,16 @@ Optional timing keys are `heartbeatIntervalMs` (default 250), `electionTimeoutMs
 be at least the lease duration. `listenPort: 43170` is an example; choose one reachable port and
 allow it through the LAN firewall on every node.
 
-### TLS setup
+The bundle contains the bot token and the private keys of all not-yet-installed nodes. Keep it on
+an access-controlled share, do not commit it, and delete it after the nodes are installed. To
+verify the generated identities independently, run `node scripts/telegram-mesh-cluster.ts verify
+--out <bundle>`. The automated three-node integration test starts three real mesh runtimes over
+mutual TLS, checks that only one Hub polls Telegram, stops that Hub, and verifies that a survivor
+is elected and takes over:
 
-Use a private CA for the cluster. The following OpenSSL sketch creates one CA and one leaf per
-node. Run it once on a trusted machine; copy only the CA certificate and each node's own
-certificate/key to that node. Never commit the CA key or node keys.
-
-```sh
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
-  -keyout mesh-ca.key -out mesh-ca.crt -subj "/CN=dsh-mesh-ca" \
-  -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
-
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
-  -keyout desk.key -out desk.csr -subj "/CN=desk" \
-  -addext "subjectAltName=DNS:desk.lan,IP:192.168.1.10"
-openssl x509 -req -in desk.csr -CA mesh-ca.crt -CAkey mesh-ca.key -CAcreateserial \
-  -out desk.crt -days 825 -sha256 \
-  -extfile <(printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=DNS:desk.lan,IP:192.168.1.10\n")
+```powershell
+pnpm exec vitest run packages/plugin-telegram/test/mesh-cluster-runtime.test.ts
 ```
-
-Repeat the leaf request/sign steps for each peer with `CN` equal to its `instanceId` and SANs
-matching its configured `host` and IP. The `<(...)` process substitution is Bash syntax; on
-Windows write the extension lines to a small local file and pass it with `-extfile`. The certificate
-must be valid for both server and client authentication.
 
 ### Behavior and commands
 
