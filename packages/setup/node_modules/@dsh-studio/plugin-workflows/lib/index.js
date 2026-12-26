@@ -6791,7 +6791,26 @@ export function apply(ctx, config = {}, observers) {
                         });
                     },
                     isDuplicate: (key) => sessionSeen.has(key),
-                    suppressSyntheticRepeat: (definition) => definition.trigger.mode === 'active' && definition.trigger.kind === 'turn.stopping',
+                    suppressSyntheticRepeat: (definition) => definition.trigger.mode === 'active' &&
+                        definition.trigger.kind === 'turn.stopping' &&
+                        definition.trigger.applicability !== 'checkpoint-required' &&
+                        definition.trigger.applicability !== 'code-write',
+                    startRun: async (definition, matched) => {
+                        if (definition.trigger.applicability !== 'checkpoint-required' &&
+                            definition.trigger.applicability !== 'code-write') {
+                            return { ok: false, reason: 'synthetic repeat is observational only' };
+                        }
+                        if (stopped())
+                            return { ok: false, reason: 'the turn was stopped' };
+                        const extraContext = definition.id === 'retro' &&
+                            matched.turn !== undefined &&
+                            matched.session !== undefined
+                            ? {
+                                checkpoint: `.dsh/work-checkpoints/${sessionHash(String(matched.session))}/${String(matched.turn)}.json`,
+                            }
+                            : {};
+                        return await startDefinitionRun(workspace, definition, definitionEvent, false, extraContext, stopped);
+                    },
                     markKey: (key) => sessionSeen.set(key, input.at),
                 });
                 for (const row of rows) {
