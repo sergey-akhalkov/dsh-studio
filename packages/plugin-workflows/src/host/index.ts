@@ -9203,7 +9203,9 @@ export function apply(
                 ? {
                     suppressSyntheticRepeat: (definition: Definition) =>
                       definition.trigger.mode === 'active' &&
-                      definition.trigger.kind === 'turn.stopping',
+                      definition.trigger.kind === 'turn.stopping' &&
+                      definition.trigger.applicability !== 'checkpoint-required' &&
+                      definition.trigger.applicability !== 'code-write',
                   }
                 : {}),
               markKey: (key, definition) =>

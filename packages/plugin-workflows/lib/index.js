@@ -7267,7 +7267,9 @@ export function apply(ctx, config = {}, observers) {
                         ...(syntheticStop
                             ? {
                                 suppressSyntheticRepeat: (definition) => definition.trigger.mode === 'active' &&
-                                    definition.trigger.kind === 'turn.stopping',
+                                    definition.trigger.kind === 'turn.stopping' &&
+                                    definition.trigger.applicability !== 'checkpoint-required' &&
+                                    definition.trigger.applicability !== 'code-write',
                             }
                             : {}),
                         markKey: (key, definition) => sessionSeen.set(definition.trigger.condition !== undefined && currentChange !== undefined
