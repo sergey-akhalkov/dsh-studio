@@ -811,6 +811,8 @@ export type ReviewAttemptResult = {
 /** One executed attempt, unpublished: the scheduler decides whether it settles. */
 export interface ReviewAttemptOutcome {
     readonly record?: ReviewRecordBase;
+    /** True when preparation expired before the provider was activated. */
+    readonly discardedBeforeActivation?: true;
     /** Trusted provider thread evidence from this attempt, when it was exposed. */
     readonly thread?: {
         readonly id: string;

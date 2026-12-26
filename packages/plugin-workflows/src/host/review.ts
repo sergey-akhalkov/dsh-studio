@@ -3498,6 +3498,8 @@ export type ReviewAttemptResult =
 /** One executed attempt, unpublished: the scheduler decides whether it settles. */
 export interface ReviewAttemptOutcome {
   readonly record?: ReviewRecordBase
+  /** True when preparation expired before the provider was activated. */
+  readonly discardedBeforeActivation?: true
   /** Trusted provider thread evidence from this attempt, when it was exposed. */
   readonly thread?: {
     readonly id: string
@@ -4230,11 +4232,22 @@ export async function beginReviewAttempt(input: ReviewRunInput): Promise<ReviewA
   // The asynchronous preparation (prior record, focused diff) can outlive the
   // scheduler's disposal or a fence: a disposed run must not start a reviewer on
   // a checkout that was already released.
-  if (
-    input.attemptCancelled?.() === true ||
-    input.cancelled?.() === true ||
-    input.signal?.aborted === true
-  ) {
+  if (input.attemptCancelled?.() === true) {
+    return {
+      started: Promise.resolve(undefined),
+      result: Promise.resolve({
+        ...failureOutcome(
+          prepared.record,
+          'the close preparation expired before the reviewer activated; no record was published',
+          'config',
+          false,
+        ),
+        discardedBeforeActivation: true as const,
+      }),
+      now,
+    }
+  }
+  if (input.cancelled?.() === true || input.signal?.aborted === true) {
     return {
       started: Promise.resolve(undefined),
       result: Promise.resolve(
@@ -4399,6 +4412,9 @@ export async function publishReviewOutcome(
       }),
       discarded: true,
     }
+  }
+  if (outcome.discardedBeforeActivation === true) {
+    return { run: input.run, discarded: true }
   }
   const record = outcome.record
   const result = outcome.result
