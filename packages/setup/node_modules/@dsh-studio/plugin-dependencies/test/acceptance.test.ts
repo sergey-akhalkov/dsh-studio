@@ -75,13 +75,6 @@ describe('dated acceptance replay', () => {
       latestPrerelease: false,
       usedBy: 'huashu-design',
     })
-    expect(byId.get('codex-fork')).toMatchObject({
-      shape: 'fork',
-      state: 'update',
-      target: '0.3.0',
-      latest: '0.3.0',
-      usedBy: 'Codex subagent',
-    })
     expect(byId.get('pnpm')).toMatchObject({
       shape: 'release',
       state: 'update',
@@ -121,31 +114,20 @@ describe('dated acceptance replay', () => {
     expect(hindsight?.owner.field).toContain('$ApiVersion')
 
     const selection = defaultSelection(rows)
-    expect([...selection].sort()).toEqual([
-      'codex-fork',
-      'huashu-design',
-      'openspec-assets',
-      'pnpm',
-    ])
+    expect([...selection].sort()).toEqual(['huashu-design', 'openspec-assets', 'pnpm'])
     // Range and presence rows live in the Environment, never in the selection.
     expect(selection.has('node')).toBe(false)
     expect(selection.has('uv')).toBe(false)
 
     const prompt = explorePrompt(rows, selection)
-    expect(prompt.count).toBe(4)
-    expect(prompt.text.split('\n').slice(1, 5)).toEqual(fixture.promptLines)
+    expect(prompt.count).toBe(3)
+    expect(prompt.text.split('\n').slice(1, 1 + fixture.promptLines.length)).toEqual(
+      fixture.promptLines,
+    )
     expect(prompt.text).toContain('— used by OpenSpec')
     expect(prompt.text).toContain('— used by Workspace')
     expect(prompt.text.endsWith('do not edit files or create a change yet.')).toBe(true)
-    expect(network.calls).toHaveLength(9)
-  })
-
-  it('names the codex-fork bundled pin in the Codex CLI recipe', () => {
-    const codex = INVENTORY.rows.find((row) => row.id === 'openai-codex')
-    const steps = codex?.update.followUp.join('\n') ?? ''
-    expect(steps).toContain('codex-fork')
-    expect(steps).toContain('`@openai/codex`')
-    expect(steps).toContain('{target}')
+    expect(network.calls).toHaveLength(8)
   })
 
   it('builds the prompt for the CLI row on its own', () => {

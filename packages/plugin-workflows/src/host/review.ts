@@ -1265,7 +1265,7 @@ function promptKeyToken(value: string): string {
 /**
  * The stable review key: `review:<change>:section:<key>` for a section unit,
  * `:task:<id>` for a per-task unit, or `:whole:<phase>` for a whole-scope
- * review. The prompt line is the Codex provider's thread key, so the same unit
+ * review. The prompt line is the reviewer thread key, so the same unit
  * resumes the same reviewer conversation and a different unit never does.
  */
 export function reviewUnitKey(input: {

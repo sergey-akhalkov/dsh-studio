@@ -164,6 +164,15 @@ describe('affected module selection', () => {
     const docs = selectAffected(root, ['docs/releasing.md', 'AGENTS.md'], files({}), files({}))
     expect(docs.full).toBe(false)
     expect(docs.tests).toEqual([])
+    const snapshots = selectAffected(
+      root,
+      ['profiles/desktop.plugins.json', 'profiles/work.plugins.json'],
+      files({}),
+      files({}),
+    )
+    expect(snapshots.full).toBe(false)
+    expect(snapshots.setup).toBe(false)
+    expect(snapshots.tests).toEqual([])
     const scriptsOnly = selectAffected(
       root,
       ['package.json'],

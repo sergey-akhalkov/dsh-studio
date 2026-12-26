@@ -267,6 +267,18 @@ function writeStubCli(home: string): string {
       '    exit 0',
       '  }',
       '  $manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json',
+      '  $packageName = "@dsh-studio/setup"',
+      '  if ($spec.StartsWith("@")) {',
+      '    $packageName = $spec',
+      '    $versionAt = $spec.LastIndexOf("@")',
+      '    if ($versionAt -gt 0) { $packageName = $spec.Substring(0, $versionAt) }',
+      '  }',
+      '  if ($packageName -ne "@dsh-studio/setup") {',
+      '    if (-not $manifest.PSObject.Properties["dependencies"]) { $manifest | Add-Member -NotePropertyName dependencies -NotePropertyValue ([pscustomobject]@{}) }',
+      '    $manifest.dependencies | Add-Member -NotePropertyName $packageName -NotePropertyValue $spec -Force',
+      '    $manifest | ConvertTo-Json -Depth 32 | Set-Content -LiteralPath $manifestPath',
+      '    exit 0',
+      '  }',
       '  $manifest.dependencies | Add-Member -NotePropertyName "@dsh-studio/setup" -NotePropertyValue $spec -Force',
       '  if ($env:STUB_GIT_MODE -eq "drop") { $manifest.dsh.profile.bundles = @() }',
       '  $manifest | ConvertTo-Json -Depth 32 | Set-Content -LiteralPath $manifestPath',
@@ -2146,8 +2158,13 @@ function main(): number {
       const archiveB = packSetupArchive({ version: '2.0.0', marker: 'b' })
       const archiveC = packSetupArchive({ version: '2.0.0', marker: 'c' })
       const fixture = makeCaseProfile('installer-packed-', 'packed', {
-        dependencies: { '@dsh-studio/setup': 'local' },
-        dsh: { profile: { bundles: ['@dsh-studio/setup'] } },
+        dependencies: {
+          '@dsh-studio/setup': 'local',
+          '@deepseek-ai/dsh-subagent-codex': '0.2.2-rc.2',
+        },
+        dsh: {
+          profile: { bundles: ['@deepseek-ai/dsh-subagent-codex', '@dsh-studio/setup'] },
+        },
       })
       const server = serveFixtures(fixture.caseHome, {
         index: { plugins: [] },
@@ -3092,7 +3109,7 @@ function main(): number {
         ...versions.installBundles.registry,
         ...gitBundles,
         'dsh-studio-ponytail',
-        'reasoningEffort: xhigh',
+        'provider: codex',
         'preference: dark',
         'selectedDefault: cordis',
       ]

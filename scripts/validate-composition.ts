@@ -103,17 +103,6 @@ function rowConfig(row: string): Record<string, unknown> {
   return config as Record<string, unknown>
 }
 
-/** The Codex route model shared by change delegation and the shipped reviewer. */
-export function assertCodexRouteDefaults(row: string, label: string): void {
-  const config = rowConfig(row)
-  if (config.model !== 'gpt-6.3-astra') {
-    throw new Error(`${label}: config.model must be gpt-6.3-astra`)
-  }
-  if (config.reasoningEffort !== 'xhigh') {
-    throw new Error(`${label}: config.reasoningEffort must be xhigh`)
-  }
-}
-
 /** The nested recovery policy, which a row line check cannot prove. */
 export function assertGoalContinuityDefaults(row: string, label: string): void {
   const recovery = rowConfig(row).recovery
@@ -560,7 +549,7 @@ function main(): number {
           'dsh-studio-goal-continuity',
           'preset-goal-reviewer',
           'preset-goal-evaluator',
-          'reasoningEffort: xhigh',
+          'provider: codex',
           'preference: dark',
           'selectedDefault: cordis',
         ]) {
@@ -691,24 +680,23 @@ function main(): number {
         if (rowBlock(dump.stdout, 'dsh-setup-delegation-rules') !== '') {
           throw new Error('the removed delegation-rules row is still mounted')
         }
+        if (rowBlock(dump.stdout, 'dsh-studio-codex-subagent') !== '') {
+          throw new Error('the removed codex-subagent row is still mounted')
+        }
         const row = rowBlock(dump.stdout, 'dsh-studio-workflows')
         if (row === '') throw new Error('workflows row is missing')
         for (const expected of [
           'reviewers:',
           'codex:',
+          'provider: codex',
+          'fallback: flash',
+          'flash:',
           'provider: spawn',
-          'provider: codex-cli',
-          'model: gpt-6.3-astra',
-          'reasoningEffort: xhigh',
+          'model: deepseek-flash',
+          'reasoningEffort: max',
         ]) {
           if (!row.includes(expected)) throw new Error(`workflows row lacks "${expected}"`)
         }
-      })
-
-      step('compose the Codex route model for change delegation', () => {
-        const row = rowBlock(dump.stdout, 'dsh-studio-codex-subagent')
-        if (row === '') throw new Error('codex-subagent row is missing')
-        assertCodexRouteDefaults(row, 'dsh-studio-codex-subagent')
       })
 
       step('ship only serena with enabled guidance and no static adapter', () => {
@@ -720,36 +708,6 @@ function main(): number {
         writeFileSync(path, text, 'utf8')
         return path
       }
-      const codexModelOverride = run(
-        base,
-        [
-          '--profile',
-          'ci',
-          '--patch',
-          overlay(
-            'codex-model.yml',
-            [
-              '- id: dsh-studio-codex-subagent',
-              '  config:',
-              '    model: gpt-6.2-alt',
-              '    reasoningEffort: high',
-              '',
-            ].join('\n'),
-          ),
-          '--dump-config',
-        ],
-        env,
-      )
-      step('let a profile patch override the Codex route model', () => {
-        if (codexModelOverride.status !== 0) throw failure(codexModelOverride)
-        const row = rowBlock(codexModelOverride.stdout, 'dsh-studio-codex-subagent')
-        if (!rowHasLine(row, 'model: gpt-6.2-alt')) {
-          throw new Error('the profile model did not win on the codex-subagent row')
-        }
-        if (!rowHasLine(row, 'reasoningEffort: high')) {
-          throw new Error('the profile reasoning effort did not win on the codex-subagent row')
-        }
-      })
       const staleEnable = run(
         base,
         [

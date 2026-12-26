@@ -4,7 +4,6 @@
   "rowIds": [
     "openspec-assets",
     "huashu-design",
-    "codex-fork",
     "pnpm",
     "serena-agent",
     "node",
@@ -14,7 +13,6 @@
   "inventoryPins": {
     "openspec-assets": "1.15.0",
     "huashu-design": "937113133ae446a69ea19d4ceed6cbd2ed3c7735",
-    "codex-fork": "0.2.1-rc.3",
     "pnpm": "11.28.5",
     "serena-agent": "1.7.0",
     "node": null,
@@ -24,7 +22,6 @@
   "latestPrerelease": {
     "openspec-assets": false,
     "huashu-design": false,
-    "codex-fork": false,
     "pnpm": false,
     "serena-agent": false,
     "node": false,
@@ -38,7 +35,6 @@
   "promptLines": [
     "- OpenSpec assets 1.15.0 -> 1.17.0 — used by OpenSpec",
     "- huashu-design bundle commit 9371131 -> commit ccccccc (latest v2.0.0) — used by huashu-design",
-    "- subagent-codex fork 0.2.1-rc.3 -> 0.3.0 — used by Codex subagent",
     "- pnpm 11.28.5 -> 11.28.6 — used by Workspace"
   ],
   "responses": {
@@ -63,12 +59,6 @@
     },
     "https://api.github.com/repos/alchaincyf/huashu-design/compare/937113133ae446a69ea19d4ceed6cbd2ed3c7735...cccccccccccccccccccccccccccccccccccccccc": {
       "status": "ahead"
-    },
-    "https://registry.npmjs.org/@deepseek-ai%2Fdsh-subagent-codex": {
-      "versions": {
-        "0.2.1-rc.3": {},
-        "0.3.0": {}
-      }
     },
     "https://registry.npmjs.org/pnpm": {
       "versions": {

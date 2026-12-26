@@ -1,6 +1,6 @@
 {
   "name": "dsh-studio",
-  "version": "11.0.0-rc3",
+  "version": "11.0.0-rc6",
   "private": true,
   "type": "module",
   "description": "A portable, installable DeepSeek Harness setup: plugin bundles, agent presets, and a static plugin market index",
@@ -36,7 +36,6 @@
     "dogfood": "node scripts/dogfood.ts",
     "ponytail:update": "node scripts/update-ponytail.ts",
     "openspec:update": "node scripts/update-openspec.ts",
-    "codex-fork:rebase": "node scripts/update-codex-fork.ts",
     "validate:repo": "node scripts/validate-repo.ts",
     "design:mockups:check": "node scripts/check-design-mockups.ts",
     "validate:composition": "node scripts/validate-composition.ts",
@@ -55,7 +54,6 @@
     "@deepseek-ai/dsh-error": "0.3.0-rc.5",
     "@deepseek-ai/dsh-plugin-market-index": "0.3.0-rc.5",
     "@modelcontextprotocol/client": "2.2.0",
-    "@openai/codex": "0.177.3",
     "@types/node": "24.19.2",
     "@types/react": "19.3.0",
     "@types/semver": "7.8.0",

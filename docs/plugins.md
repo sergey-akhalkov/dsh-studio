@@ -587,7 +587,8 @@ procedure: repository pin and owning-document edits (packages, `package.json`, `
 `dsh.json`, `install.ps1`, `defaults.yml`, docs, and the lockfile only where that row manages it),
 the linked OpenSpec asset/CLI rows and `pnpm ponytail:update` script,
 the machine-effect commands (`openspec-cli` npm global install and `pnpm` npm global install) only
-for a confirmed allowed target, and the `huashu-design` and `codex-fork` repository procedures. The
+for a confirmed allowed target, and the `huashu-design` and configured fork-row repository
+procedures. The
 OpenSpec updater stages and validates the complete generated asset set and lock before atomically
 replacing the live pair, preserves user and unrelated files, and keeps the previous set on any
 preparation failure. The running DeepSeek Harness application, the `hindsight-embed` installer, and
@@ -1437,9 +1438,11 @@ The review executor resolves a reviewer from the workflows row's `reviewers` map
 with the configured model, effort, and `agentOptions`, accepts one fenced JSON verdict that echoes the
 prepared digest, and writes the local record and the portable task approval under
 `.dsh/workflows/records/` and `openspec/changes/<change>/reviews/` (see
-[workflows](workflows.md#review-executor)). The shipped `codex` reviewer is `spawn` with the internal
-`codex-cli` route, so each review round runs a native reviewer child: one review unit keeps and
-continues that child across rounds, and different units run in parallel with their own children. No refusal
+[workflows](workflows.md#review-executor)). The shipped `codex` reviewer uses the native `codex`
+subagent provider from the stock `@deepseek-ai/dsh-subagent-codex` bundle, with `flash` as its
+fallback; each review round is a fresh one-shot native Codex activation with no local child or
+continuation. A continuable provider, such as the fallback's `spawn`, can keep one reviewer child per
+unit across rounds. No refusal
 budget ever releases a close for a due review: it delivers at most `maxBlocks` review refusals per
 turn, then lets the turn end with the run and completion still open and the archive still blocked,
 while an unrelated obligation still applies its own rule. The engine also
@@ -1457,8 +1460,8 @@ The bundle also contributes a bounded `workflows-active-runs` system-prompt cont
 lines, and no section when none). The engine is inert without its host services. Its configuration
 includes `checkpointApplicability` (`minToolCalls` default 4, `requireWrite` default true) for the
 `retro` definition — the operator must mirror the installed `goal-continuity` checkpoint settings
-because one plugin row cannot read another's config — plus `reviewers` (the shipped `codex`
-provider, route, model, effort, and `flash` fallback), `reviewQueue` (admission retry and the off
+because one plugin row cannot read another's config — plus `reviewers` (the shipped native `codex`
+provider with its `flash` fallback, and the `flash` child route), `reviewQueue` (admission retry and the off
 switch; `concurrency`, `maxQueued`, and `waitTimeoutMs` are retired and ignored), and
 `timeouts.review` (plugin default 600000 ms; the setup default row
 raises it to 1800000 ms). Reviews are admitted immediately and due lane reviews start in parallel;
@@ -1838,19 +1841,21 @@ conformance task, including for `skip_specs: true`.
 
 The bundle also registers the always-on `dsh-studio:change-delegation` section (order 130, bounded at
 400 estimated tokens) for OpenSpec change work only: research, proposals, designs, delta specs, and
-tasks go to the Codex route, while implementing a change's tasks stays with the lead. The section
-requires credentials, tokens, keys, and secret values to be replaced with a synthetic marker (the
-lead names the redacted value), a facts-only pack, and the child's read-only boundary; the lead writes
-the returned text verbatim and adds no idea of its own. When the child fails, is not signed in, names
-an unknown model, hits a limit or timeout, or returns no usable answer, the lead does that stage
-itself, states the fallback, and may analyze and propose a design preserving the stated requirements
-and facts. Reviews stay on `workflows`: a retryable reviewer failure hands the round to the configured
-fallback, while a terminal ERROR such as invalid output is reported and stays unapproved. The rule
-names no model: the setup owner defaults pin `dsh-studio-codex-subagent` to `gpt-6.3-astra` at
-`xhigh`, the same model and effort as the `dsh-studio-workflows` reviewer (fallback `flash`), and a
-profile patch overrides either row. `alwaysOn: false` drops only this section and keeps the six
-skills. The registered text measures 1,594 bytes (398 estimated tokens), checked by the package
-budget test; say `stop change delegation` or `normal mode` to suspend it.
+tasks go to the native Codex subagent through `subagent_codex`, while implementing a change's tasks
+stays with the lead. The section requires credentials, tokens, keys, and secret values to be
+replaced with a synthetic marker (the lead names the redacted value), a facts-only pack, and the
+child's read-only boundary; the lead writes the returned text verbatim and adds no idea of its own.
+When the Codex child fails, is not signed in, names an unknown model, hits a limit or timeout, or
+returns no usable answer, the lead does that stage itself, states the fallback, and may analyze and
+propose a design preserving the stated requirements and facts. Reviews stay on `workflows`: a
+retryable reviewer failure hands the round to the configured fallback, while a terminal ERROR such
+as invalid output is reported and stays unapproved. The rule names no model: the model is the
+native `subagent-codex` row or native Codex configuration, not the rule. Because the native tool
+executes one task per call, a substantive follow-up starts a fresh `subagent_codex` call carrying
+the prior answer and the new request; it does not resume a local child. `alwaysOn: false` drops
+only this section and keeps the six skills. The registered text measures 1,594 bytes (398 estimated
+tokens), checked by the package budget test; say `stop change delegation` or `normal mode` to
+suspend it.
 
 The intake also captures an owner-approved design mockup. The change-intake interface draft
 (`.dsh/workflows/drafts/<name>/interface.md`) records `mockup: <path>` or `mockup: none`, and that draft
@@ -2223,6 +2228,51 @@ Disabling the row or downgrading the set turns the page off while written values
 exact record shape, refusal matrix, and file semantics are in
 [packages/plugin-settings/docs/DETAIL.md](../packages/plugin-settings/docs/DETAIL.md).
 
+## Profile plugin selection sync
+
+[`packages/plugin-selection-sync`](../packages/plugin-selection-sync) keeps the Desktop profile's
+saved plugin selection in Git. It is opt-in per machine: without a `repository` in the row's
+profile configuration the plugin is inert, and the generated setup defaults ship no path.
+
+```yaml
+- id: dsh-studio-selection-sync
+  config:
+    repository: <absolute path of a local dsh-studio checkout>
+```
+
+The checkout's `origin` remote and `main` branch are the defaults (`remote`, `branch`, and
+`stateFile` override them). Only the configured profile, `desktop` by default, is synchronised;
+the mirrored `dev` profile stays inert even though it copies the row configuration.
+
+On startup and after each `plugin-manager/changed` event the plugin reads the saved profile files,
+never the runtime status or plugin configuration. It writes a deterministic
+`profiles/desktop.plugins.json` to the remote branch:
+
+```json
+{
+  "schemaVersion": 1,
+  "profile": "desktop",
+  "bundles": ["@deepseek-ai/dsh-base", "@dsh-studio/setup"],
+  "plugins": {
+    "dsh-studio-admin-indicator": true,
+    "dsh-studio-ponytail": true
+  }
+}
+```
+
+`bundles` is the profile's ordered selection. `plugins` contains every row inserted by the
+installed setup bundle, with shipped defaults and then the profile's literal `disabled` toggles
+applied in order. Expressions, unrelated rows, option values, credentials, and machine paths never
+enter the tracked document. A removed toggle falls back to the shipped state just as it does on
+restart.
+
+The plugin publishes through Git plumbing: it fetches the remote branch, builds a commit containing
+only the snapshot file, and pushes that commit to the branch tip. It does not touch the checkout's
+working tree, index, or local branch. An identical remote file is a no-op; a rejected push refetches
+the new tip and retries, preserving concurrent commits. Push and fetch failures are logged and never
+block plugin management. The configured remote branch therefore receives each changed selection
+automatically, without interleaving unrelated local edits or moving the local checkout.
+
 ## Adding a package
 
 1. Copy the closest existing package shape (`packages/plugin-rust` for a Host-only bundle,
@@ -2274,8 +2324,11 @@ and the Desktop profile's current bundle selection, non-managed dependencies, an
 patch. The requested workspace package is then linked from this checkout, last. The development
 profile is created from the shipped `web` template when it is absent (or on `--refresh`), reconciled
 when reused, and its `hmr` entry is the only patch entry the runner owns. Without a Desktop profile
-the existing development profile or `web` template is the fallback. Settings the Web page writes are
-not written back: the next start replaces them with the current Desktop copy.
+the existing development profile or `web` template is the fallback. The Desktop patch remains the
+base and an explicit Desktop value wins. The Web page's own language preference and preview-notice
+acknowledgement are retained from the previous development patch when the Desktop copy has no value
+for them, because the native Desktop shell does not expose those two Web settings. Other
+development-only patch entries are replaced by the current Desktop copy.
 
 The runner also installs and selects every commit-pinned third-party bundle declared in
 [`dsh.json`](../dsh.json) under `installBundles.git` in the development profile, even when Desktop is

@@ -25,14 +25,16 @@ It contains only the `subagent-codex` row override:
 ## Not applied automatically
 
 The preset is not referenced by `install.ps1`, `packages/setup/defaults.yml`, `pnpm gen`, any
-bundle patch, or the `@dsh-studio/setup` package. Installing or updating dsh-studio on another PC
-does not read, import, install, or enable it. That PC keeps the native plugin default `never` until
-the owner explicitly applies this fragment (or otherwise writes the profile override) there.
+bundle patch, or the `@dsh-studio/setup` package. The installer installs and enables the stock
+`@deepseek-ai/dsh-subagent-codex` registry bundle, but it does not apply this full-access fragment.
+Installing or updating dsh-studio on another PC therefore keeps the native plugin default `never`
+until the owner explicitly applies this fragment (or otherwise writes the profile override) there.
 
 ## Apply on one PC
 
-1. Install and enable **Codex subagent** (`@deepseek-ai/dsh-subagent-codex`) from the **Plugins**
-   page. The native plugin is independent of the dsh-studio setup bundle.
+1. Install and enable **Codex subagent** (`@deepseek-ai/dsh-subagent-codex`). The one-command
+   installer does this; on a manually installed profile, enable it from the **Plugins** page. The
+   native plugin is independent of the dsh-studio setup bundle.
 2. Open the target profile's `cordis.patch.yml` (for the default desktop profile,
    `%USERPROFILE%\.dsh\profiles\desktop\cordis.patch.yml`) and add the `- id: subagent-codex`
    entry above. If that file already overrides `subagent-codex`, add

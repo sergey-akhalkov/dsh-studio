@@ -6,7 +6,6 @@ import { parse as parseYaml } from 'yaml'
 import { rootDir } from '../lib/workspace.ts'
 import {
   assertBaselineGoalComposition,
-  assertCodexRouteDefaults,
   assertGoalComposition,
   assertGoalContinuityDefaults,
   assertLazyOptOutComposition,
@@ -30,7 +29,6 @@ const inventory = parseYaml(
 const serenaPin = inventory?.rows?.find((entry) => entry.id === 'serena-agent')?.pinned
 if (typeof serenaPin !== 'string') throw new Error('serena-agent inventory pin is missing')
 const row = rowBlock(defaults, 'dsh-studio-goal-continuity')
-const codexRow = rowBlock(defaults, 'dsh-studio-codex-subagent')
 
 describe('setup goal-continuity defaults', () => {
   it('ships the reversible policy and the bounded recovery default', () => {
@@ -158,22 +156,6 @@ describe('goal execution composition validation modes', () => {
     expect(() => assertTargetGoalComposition(noEvaluator, 'fixture')).toThrow(
       /goal-evaluator preset row is missing/u,
     )
-  })
-})
-
-describe('setup Codex route defaults', () => {
-  it('ships the model and reasoning effort used for change delegation', () => {
-    expect(codexRow).not.toBe('')
-    expect(() => assertCodexRouteDefaults(codexRow, 'defaults.yml')).not.toThrow()
-  })
-
-  it('rejects another model or reasoning effort as the shipped default', () => {
-    const wrongModel = codexRow.replace('model: gpt-6.3-astra', 'model: gpt-6.2-alt')
-    expect(wrongModel).not.toBe(codexRow)
-    expect(() => assertCodexRouteDefaults(wrongModel, 'defaults.yml')).toThrow(/model/u)
-    const wrongEffort = codexRow.replace('reasoningEffort: xhigh', 'reasoningEffort: high')
-    expect(wrongEffort).not.toBe(codexRow)
-    expect(() => assertCodexRouteDefaults(wrongEffort, 'defaults.yml')).toThrow(/reasoningEffort/u)
   })
 })
 

@@ -211,7 +211,7 @@ describe('openspec plugin', () => {
     expect(text).toContain('this overrides "The Stance" and "Planning a Change"')
     expect(text).toContain('other guardrails apply, explore never implements')
     expect(text).toContain('Answer fact lookups directly')
-    expect(text).toContain('Start read-only, text-only `codex_subagent`')
+    expect(text).toContain('Start read-only, text-only `subagent_codex`')
     expect(text).toContain(
       'with the redacted verbatim request in its original language and evidence pack',
     )
@@ -225,12 +225,14 @@ describe('openspec plugin', () => {
       'exclude unverifiable claims, analysis, recommendations, preferences, rankings, option comparisons, proposed designs',
     )
     expect(text).toContain('Put complete Codex text verbatim under one line naming Codex')
-    expect(text).toContain('Use `send_message` with the same child for context')
+    expect(text).toContain(
+      'For context, start a fresh `subagent_codex` with the prior answer and request',
+    )
     const suspensionStart = text.indexOf('`stop change delegation`')
     expect(suspensionStart).toBeGreaterThanOrEqual(0)
     const suspension = text.slice(suspensionStart, suspensionStart + 400)
     expect(suspension).toContain('`normal mode`')
-    expect(suspension).toContain('ends `codex_subagent`/`send_message`')
+    expect(suspension).toContain('ends `subagent_codex`')
     expect(suspension).toContain('`stop answer pages`')
     expect(suspension).toContain('suspends automatic pages for the rest of this session')
     expect(suspension).toContain('including new investigations and updates')
@@ -242,7 +244,7 @@ describe('openspec plugin', () => {
       "If Codex fails/unusable, report it in one line and answer yourself in the user's language",
     )
     expect(text).toContain('never attribute answer/report to Codex')
-    expect(text).toContain('Before each `codex_subagent` call/`send_message`')
+    expect(text).toContain('Before each `subagent_codex` call')
     expect(text).toContain(
       'replace credentials, tokens, keys, and secrets, including follow-ups, with synthetic markers',
     )
@@ -375,7 +377,7 @@ describe('openspec plugin', () => {
     expect(candidates).toHaveLength(6)
     const catalog = candidates.map((candidate) => candidate.description).join(' ')
     expect(catalog).not.toContain('Explore handoff')
-    expect(catalog).not.toContain('codex_subagent')
+    expect(catalog).not.toContain('subagent_codex')
     expect(sections.map((section) => section.name)).toEqual(['dsh-studio:change-delegation'])
     for (const section of sections) {
       expect(section.text).not.toContain('## Explore handoff (dsh-studio guidance)')

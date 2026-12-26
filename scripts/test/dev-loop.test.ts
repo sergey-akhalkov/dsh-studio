@@ -919,8 +919,17 @@ describe('patchText', () => {
 
 describe('patchBaseText', () => {
   const DESKTOP = '- id: ui-chat\n  name: "@deepseek-ai/dsh-client-ui-chat"\n'
-  const OWN =
-    '- id: locale\n  name: "@deepseek-ai/dsh-client-locale"\n  config:\n    preference: en\n'
+  const OWN = [
+    '- id: locale',
+    '  name: "@deepseek-ai/dsh-client-locale"',
+    '  config:',
+    '    preference: en',
+    '- id: ui-settings-general',
+    '  name: "@deepseek-ai/dsh-client-ui-settings-general"',
+    '  config:',
+    '    welcomeNoticeVersion: 2026-09-28.1',
+    '',
+  ].join('\n')
 
   it('seeds a development patch with no entries of its own from the desktop patch', () => {
     expect(patchBaseText('# template\n[]\n', DESKTOP)).toBe(DESKTOP)
@@ -929,11 +938,73 @@ describe('patchBaseText', () => {
     expect(patchBaseText('[] # local overrides\n', DESKTOP)).toBe(DESKTOP)
   })
 
-  it('replaces a development patch that holds entries with the current Desktop patch', () => {
+  it('keeps browser-owned language and notice acknowledgement beside the current Desktop patch', () => {
     const existing = `${DESKTOP}${OWN}`
     const currentDesktop = `${DESKTOP}- id: later\n  name: y\n`
-    expect(patchBaseText(existing, currentDesktop)).toBe(currentDesktop)
-    expect(patchBaseText(existing, '[]\n')).toBe('[]\n')
+    const merged = entries(patchBaseText(existing, currentDesktop) ?? '')
+    expect(merged).toContainEqual({ id: 'later', name: 'y' })
+    expect(merged).toContainEqual({
+      id: 'locale',
+      name: '@deepseek-ai/dsh-client-locale',
+      config: { preference: 'en' },
+    })
+    expect(merged).toContainEqual({
+      id: 'ui-settings-general',
+      name: '@deepseek-ai/dsh-client-ui-settings-general',
+      config: { welcomeNoticeVersion: '2026-09-28.1' },
+    })
+  })
+
+  it('fills missing browser-owned settings into an empty Desktop copy', () => {
+    const merged = entries(patchBaseText(OWN, '[]\n') ?? '')
+    expect(merged).toEqual(entries(OWN))
+  })
+
+  it('lets an explicit Desktop value win over the old development value', () => {
+    const desktop = [
+      '- id: locale',
+      '  name: "@deepseek-ai/dsh-client-locale"',
+      '  config:',
+      '    preference: ru',
+      '',
+    ].join('\n')
+    const merged = entries(patchBaseText(OWN, desktop) ?? '')
+    expect(merged.filter((row) => row.id === 'locale')).toEqual([
+      {
+        id: 'locale',
+        name: '@deepseek-ai/dsh-client-locale',
+        config: { preference: 'ru' },
+      },
+    ])
+  })
+
+  it('keeps other Desktop fields while filling only the missing browser-owned field', () => {
+    const desktop = [
+      '- id: ui-settings-general',
+      '  name: "@deepseek-ai/dsh-client-ui-settings-general"',
+      '  config:',
+      '    other: keep',
+      '',
+    ].join('\n')
+    const merged = entries(patchBaseText(OWN, desktop) ?? '')
+    expect(merged).toContainEqual({
+      id: 'ui-settings-general',
+      name: '@deepseek-ai/dsh-client-ui-settings-general',
+      config: { other: 'keep', welcomeNoticeVersion: '2026-09-28.1' },
+    })
+  })
+
+  it('does not carry unrelated development entries into the Desktop copy', () => {
+    const existing = [
+      DESKTOP,
+      '- id: ui-theme',
+      '  name: "@deepseek-ai/dsh-client-ui-theme"',
+      '  config:',
+      '    preference: light',
+      '',
+    ].join('\n')
+    const merged = entries(patchBaseText(existing, DESKTOP) ?? '')
+    expect(merged).toEqual(entries(DESKTOP))
   })
 
   it('falls back to the existing text without a desktop profile', () => {

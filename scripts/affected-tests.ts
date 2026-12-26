@@ -24,6 +24,8 @@ const SETUP_TESTS = [
 ] as const
 
 const DOC_PATHS = /^(?:docs\/|openspec\/|\.dsh\/design\/|README\.md$|AGENTS\.md$|LICENSE$)/
+/** Tracked profile selections are runtime data written by plugin-selection-sync, never executable inputs. */
+const PROFILE_SNAPSHOT = /^profiles\/[^/]+\.plugins\.json$/u
 const PLUGIN_PACKAGE = /^packages\/(plugin-[^/]+)\/(.+)$/u
 const SHARED_ROOT =
   /^(?:pnpm-workspace\.yaml|biome\.json|tsconfig[^/]*\.json|vitest\.config\.[^/]+|\.githooks\/|\.github\/(?!workflows\/))/
@@ -212,7 +214,7 @@ export function selectAffected(
       full = true
       continue
     }
-    if (DOC_PATHS.test(path)) continue
+    if (DOC_PATHS.test(path) || PROFILE_SNAPSHOT.test(path)) continue
     if (path.startsWith('packages/')) {
       const plugin = PLUGIN_PACKAGE.exec(path)
       if (plugin !== null) {

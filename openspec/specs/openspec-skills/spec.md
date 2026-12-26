@@ -268,7 +268,7 @@ The bundle SHALL ship the guidance as `assets/guidance/explore-handoff.md`, outs
 
 ### Requirement: Delegate the first substantive explore answer
 
-Unless the user has suspended delegation, the addendum SHALL direct the selected model to gather evidence and start `codex_subagent` for the first substantive answer, passing the user’s request verbatim in its original language subject to secret redaction, together with the evidence pack. It SHALL request a read-only chat answer in the user’s language. For this handoff it SHALL override “The Stance” and “Planning a Change” and preserve every other explore guardrail.
+Unless the user has suspended delegation, the addendum SHALL direct the selected model to gather evidence and start `subagent_codex` for the first substantive answer, passing the user’s request verbatim in its original language subject to secret redaction, together with the evidence pack. It SHALL request a read-only chat answer in the user’s language. For this handoff it SHALL override “The Stance” and “Planning a Change” and preserve every other explore guardrail.
 
 #### Scenario: A user asks for a preliminary solution
 
@@ -310,30 +310,30 @@ The addendum SHALL direct the selected model to present the returned Codex answe
 - **WHEN** the Codex child fails
 - **THEN** the selected model reports the failure in one line and gives its own answer in the user’s language without attributing it to Codex
 
-### Requirement: Continue substantive explore follow-ups in the same child
+### Requirement: Continue substantive explore follow-ups with a fresh Codex call
 
-Unless the user has suspended delegation, the addendum SHALL direct the selected model to use `send_message` with the same Codex child for a substantive follow-up to a delegated answer. After `stop change delegation` or `normal mode`, it SHALL direct the selected model to answer for the rest of the session without calling `codex_subagent` or `send_message`.
+Unless the user has suspended delegation, the addendum SHALL direct the selected model to start a fresh `subagent_codex` call with the prior answer and the new request for a substantive follow-up to a delegated answer, because the native Codex tool executes one task per call and accepts no continuation. After `stop change delegation` or `normal mode`, it SHALL direct the selected model to answer for the rest of the session without calling `subagent_codex`.
 
 #### Scenario: The user asks Codex to revise its answer
 
 - **WHEN** the user supplies a new constraint and asks how it changes the preliminary solution without suspending delegation
-- **THEN** the selected model sends the follow-up through `send_message` to the child that produced the answer
+- **THEN** the selected model starts a fresh `subagent_codex` call carrying the prior answer and the new request
 
 #### Scenario: The user suspends delegation after the first Codex answer
 
 - **GIVEN** Codex has returned the first substantive answer
 - **WHEN** the user says `stop change delegation` or `normal mode` and then asks a substantive follow-up
-- **THEN** the selected model gives its own answer without sending the follow-up to the existing child or starting another child
+- **THEN** the selected model gives its own answer without starting another `subagent_codex` call
 
 ### Requirement: Redact secrets on every explore handoff message
 
-The addendum SHALL require redaction before every message to the Codex child, including the initial `codex_subagent` prompt and every `send_message` follow-up. The selected model MUST replace credentials, tokens, keys, and secret values with synthetic markers wherever they occur in the outgoing message and identify each redaction to the user without revealing the value.
+The addendum SHALL require redaction before every `subagent_codex` call, including the initial prompt and every fresh follow-up call. The selected model MUST replace credentials, tokens, keys, and secret values with synthetic markers wherever they occur in the outgoing message and identify each redaction to the user without revealing the value.
 
 #### Scenario: A token first appears in a follow-up
 
 - **GIVEN** the initial handoff contained no token
 - **WHEN** the user includes an API token for the first time in a substantive follow-up and delegation has not been suspended
-- **THEN** the `send_message` sent to the same child contains a synthetic marker in place of every occurrence of the token and otherwise preserves the user’s wording
+- **THEN** the fresh `subagent_codex` call contains a synthetic marker in place of every occurrence of the token and otherwise preserves the user’s wording
 - **AND** the selected model tells the user that it redacted the API token without repeating its value
 
 ### Requirement: Final implementation-conformance task in packaged guidance

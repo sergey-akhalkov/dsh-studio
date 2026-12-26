@@ -30,12 +30,6 @@
   config:
     defaultEnabled: true
     maxTasks: 256
-# The Codex route serves change-delegation authoring and the shipped review
-# executor; a profile patch still wins on either row.
-- id: dsh-studio-codex-subagent
-  config:
-    model: gpt-6.3-astra
-    reasoningEffort: xhigh
 # The shipped Serena server is dormant behind the lazy proxy; the setup mounts no
 # static adapter row. A profile that wants a static adapter adds its own
 # `@deepseek-ai/dsh-mcp-client` row and empties the lazy `servers` list (see
@@ -94,13 +88,6 @@
         match:
           - tool: mcp_tools
           - tool: mcp_call
-      - id: codex-subagent
-        label: Codex subagent
-        kind: signal
-        trigger: the Codex subagent status is inspected
-        goal: an independent reviewer or worker answers a question
-        match:
-          - tool: codex_subagent_status
       - id: goal-continuity
         label: Goal continuity
         kind: signal
@@ -263,11 +250,7 @@
       maxBlocks: 8
     reviewers:
       codex:
-        provider: spawn
-        agentOptions:
-          provider: codex-cli
-        model: gpt-6.3-astra
-        reasoningEffort: xhigh
+        provider: codex
         fallback: flash
       flash:
         provider: spawn

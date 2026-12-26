@@ -166,13 +166,19 @@ installer selects them; the setup bundle does not duplicate their rows or add th
 - **Change requests & worktrees** — `@deepseek-ai/dsh-experimental-forge-bundle`
 - **Conversation-following titles** — `@deepseek-ai/dsh-experimental-session-titles-bundle`
 
-Codex subagents come from the setup bundle's `@dsh-studio/plugin-codex-subagent`: the visible
-`codex_subagent` tool and the shipped `codex` workflow reviewer both start a native local child on the
-package's internal `codex-cli` route, and the package registers no external subagent provider. The
-stock `@deepseek-ai/dsh-subagent-codex` bundle is not selected by the installer. If you install and
-enable that stock bundle separately from the Plugins page, its opt-in full-access profile fragment is
-kept outside the setup baseline in
-[native-codex-full-access.md](native-codex-full-access.md); the setup never applies it.
+### Native Codex bundle
+
+The installer also installs and enables the official `@deepseek-ai/dsh-subagent-codex` registry
+bundle at the running DSH version (declared under `installBundles.registry` in [`dsh.json`](../dsh.json)).
+It registers the `subagent-codex` row, the native `codex` subagent provider, and the
+`subagent_codex` tool, and supplies its own pinned Codex CLI payload; native Codex login and
+settings remain authoritative. The shipped workflow `codex` reviewer uses this provider, and the
+OpenSpec change-delegation guidance calls `subagent_codex`. The setup bundle does not depend on or
+vendor the native plugin, so a standalone setup install enables **Codex subagent** separately from
+the Plugins page (or `dsh plugin add @deepseek-ai/dsh-subagent-codex@<dshVersion>`). Installing it
+does not enable the optional full-access profile override documented in
+[native-codex-full-access.md](native-codex-full-access.md). If the registry install fails, the
+installer warns and finishes the rest of the setup; rerun it to retry the Codex bundle.
 
 The list is the single source in [`dsh.json`](../dsh.json) (`installBundles`); the standalone installer
 contains its own copy, and repository validation fails if the two disagree.
@@ -502,7 +508,6 @@ id not listed here in its old spelling.
 | ------------------------------- | -------------------------------- |
 | `dsh-setup-admin-indicator`     | `dsh-studio-admin-indicator`     |
 | `dsh-setup-answer-page`         | `dsh-studio-answer-page`         |
-| `dsh-setup-codex-subagent`      | `dsh-studio-codex-subagent`      |
 | `dsh-setup-dependencies`        | `dsh-studio-dependencies`        |
 | `dsh-setup-exploratory-testing` | `dsh-studio-exploratory-testing` |
 | `dsh-setup-goal-continuity`     | `dsh-studio-goal-continuity`     |
@@ -551,6 +556,11 @@ id. The setup never rewrites the profile patch:
 - `dsh-setup-delegation-rules` was removed without a replacement plugin. Move its intent to the
   workflows `reviewers` map and the shipped review definitions in
   [workflows.md](workflows.md#migration-and-rollback); the composed profile ignores the old entry.
+- `dsh-setup-codex-subagent` and `dsh-studio-codex-subagent` were removed with the custom Codex
+  subagent plugin. Both ids are inert without that package. Remove any override for them; the shipped
+  `dsh-studio-workflows` row now configures its `codex` reviewer through the native `codex` provider
+  from `@deepseek-ai/dsh-subagent-codex`, with `flash` as fallback, and a profile can configure any
+  installed provider in `reviewers`.
 - `dsh-setup-verification-gate` and `dsh-studio-verification-gate` are the removed verification-gate
   row. Both load as no-ops. Verification is configured on the `dsh-studio-workflows` row with
   `verify.commands` and `verify.maxBlocks`; a profile that selected the standalone
@@ -561,13 +571,15 @@ id. The setup never rewrites the profile patch:
   [workflows.md](workflows.md#migration-and-rollback).
 
 A reviewer override is not retargeted either: an entry that still names the removed
-`codex-subagent` or `codex-subagent-write` provider must become `provider: spawn` with
-`agentOptions: { provider: codex-cli }`. The review otherwise fails at run time naming the target and
-the provider. A configuration patch replaces the whole workflows `config` object, so a profile that
-keeps any other workflows override must carry that updated `reviewers.codex` entry; deleting only the
-entry from a retained override leaves `codex` unconfigured, while removing the whole workflows
-override restores the shipped default. Historical review approvals that name `codex-subagent` stay
-valid.
+`codex-subagent` or `codex-subagent-write` provider, or the removed custom `codex-cli` route, must
+switch to the installed native `codex` provider or another installed provider such as `spawn`, or
+be removed; the old route is gone. The review otherwise fails at run time naming the target and the
+provider. The native provider accepts no `agentOptions`, model, or effort override, so remove those
+fields from a native `reviewers.codex` entry and set the model on the `subagent-codex` row or in
+native Codex settings. A configuration patch replaces the whole workflows `config` object, so a
+retained override must carry a working `reviewers.codex` entry (the shipped definitions target
+`codex`) plus `reviewers.flash` when it relies on the fallback, or remove the workflows override to
+restore the shipped default. Historical review approvals that name `codex-subagent` stay valid.
 
 ### Re-add the market source and install
 
