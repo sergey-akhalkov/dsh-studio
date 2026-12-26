@@ -1,7 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
-import type { CommandResult } from '@deepseek-ai/dsh-commands'
-import type { CommandDefinitionId } from '@deepseek-ai/dsh-commands/brand'
+import type { CommandDefinitionId, CommandResult } from '@deepseek-ai/dsh-commands'
 import type { WebRoute } from '@deepseek-ai/dsh-host-webserver'
 import {
   createStatusCache,

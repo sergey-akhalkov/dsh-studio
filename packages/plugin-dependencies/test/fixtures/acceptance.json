@@ -1,6 +1,6 @@
 {
   "checkedAt": "2026-11-28T12:00:00.000Z",
-  "runtimes": { "dsh": "0.2.2-rc.2", "node": "24.18.0" },
+  "runtimes": { "dsh": "0.3.0-rc.5", "node": "24.22.3" },
   "rowIds": [
     "openspec-assets",
     "huashu-design",

@@ -1,7 +1,7 @@
 # dsh-studio
 
 [![release](https://github.com/sergey-akhalkov/dsh-studio/actions/workflows/release.yml/badge.svg)](https://github.com/sergey-akhalkov/dsh-studio/actions/workflows/release.yml)
-![DeepSeek Harness 0.2.2-rc.2](https://img.shields.io/badge/DeepSeek%20Harness-0.2.2--rc.2-blue)
+![DeepSeek Harness](https://img.shields.io/npm/v/@deepseek-ai/dsh?label=DeepSeek%20Harness&color=blue)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 A portable setup for [DeepSeek Harness](https://www.deepseek.com/en/harness/) (DSH). Twenty-nine plugin
@@ -76,16 +76,16 @@ A missing optional runtime does not break startup: the affected adapter logs a f
 skill fails only when called, a review reports the missing provider, and everything else keeps
 working. Install the runtimes for the plugins you want.
 
-| Dependency                          | Needed for                                                       | Install                                                                                                                    |
-| ----------------------------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| DeepSeek Harness Desktop 0.2.2-rc.2 | Running any plugin; the installer refuses an unsupported version | [Download DeepSeek Harness](https://www.deepseek.com/en/harness/)                                                          |
-| PowerShell 5.1+ (7 recommended)     | The one-command installer                                        | [Install PowerShell](https://learn.microsoft.com/powershell/scripting/install/installing-powershell)                       |
-| Git                                 | The installer fetches the setup through a commit-pinned git spec | [Download Git](https://git-scm.com/downloads)                                                                              |
-| Node.js with npm                    | Installing the global CLI prerequisite below                     | [Download Node.js](https://nodejs.org/en/download)                                                                         |
-| `uv` (includes `uvx`)               | Serena MCP and the local Hindsight runtime                       | [Install uv](https://docs.astral.sh/uv/getting-started/installation/)                                                      |
-| `@fission-ai/openspec@1.15.0`       | The six OpenSpec skills                                          | `npm install -g @fission-ai/openspec@1.15.0`                                                                               |
-| `rtk`                               | The RTK routing rule and skill                                   | [Install RTK](https://github.com/rtk-ai/rtk#installation)                                                                  |
-| Codex CLI (bundled)                 | The Codex subagent and the default workflow reviewer             | No separate install: the bundle ships `@openai/codex` 0.177.3; log in once with the command `codex_subagent_status` prints |
+| Dependency                      | Needed for                                                                                  | Install                                                                                                                    |
+| ------------------------------- | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| DeepSeek Harness Desktop        | Running any plugin; the installer accepts every version at or above the declared open floor | [Download DeepSeek Harness](https://www.deepseek.com/en/harness/)                                                          |
+| PowerShell 5.1+ (7 recommended) | The one-command installer                                                                   | [Install PowerShell](https://learn.microsoft.com/powershell/scripting/install/installing-powershell)                       |
+| Git                             | The installer fetches the setup through a commit-pinned git spec                            | [Download Git](https://git-scm.com/downloads)                                                                              |
+| Node.js with npm                | Installing the global CLI prerequisite below                                                | [Download Node.js](https://nodejs.org/en/download)                                                                         |
+| `uv` (includes `uvx`)           | Serena MCP and the local Hindsight runtime                                                  | [Install uv](https://docs.astral.sh/uv/getting-started/installation/)                                                      |
+| `@fission-ai/openspec@1.15.0`   | The six OpenSpec skills                                                                     | `npm install -g @fission-ai/openspec@1.15.0`                                                                               |
+| `rtk`                           | The RTK routing rule and skill                                                              | [Install RTK](https://github.com/rtk-ai/rtk#installation)                                                                  |
+| Codex CLI (bundled)             | The Codex subagent and the default workflow reviewer                                        | No separate install: the bundle ships `@openai/codex` 0.177.3; log in once with the command `codex_subagent_status` prints |
 
 ## What the setup installs
 
@@ -139,8 +139,8 @@ step.
 
 ### Shipped DSH bundles
 
-Agent Teams is part of DSH 0.2.2-rc.2 and later (standard subagent tools and Session ids), so there
-is no bundle to enable.
+Agent Teams is part of supported DSH releases (standard subagent tools and Session ids), so there is
+no bundle to enable.
 
 The installer also enables the optional DSH bundles the setup expects; the setup bundle does not
 duplicate their rows:
@@ -170,17 +170,25 @@ installation. Prerequisites, update, and removal:
 
 ## Development
 
-Requires Node.js `>=24.18.0 <25` and the pinned pnpm `11.28.5` ([install
+Requires Node.js and pnpm inside the ranges in [`package.json`](package.json) (`engines`; [install
 pnpm](https://pnpm.io/installation)).
 
 ```sh
 pnpm install
+pnpm dsh:update   # pull newest published stable/rc DSH, rebuild, regenerate
 pnpm check        # typecheck, lint, build, tests
 pnpm validate     # check plus generation drift and repository validation
 pnpm validate:composition   # standalone: composed profile with the published DSH CLI
 pnpm validate:installer     # standalone: install.ps1 on a throwaway profile (Windows)
 pnpm dogfood      # Windows: verify install.ps1 against a copy of this machine's profile
 ```
+
+The default dev, build, typecheck, and test hooks run the same DSH sync first when a newer release
+exists (CI skips the hook; an offline hook keeps the pinned baseline with a warning). The sync records
+the newest published stable or rc `@deepseek-ai/dsh` as the repository baseline, rewrites the
+DSH/Cordis/Node pins, installs the lockfile, builds, and regenerates the setup. Alpha and beta
+releases stay opt-in. Newer DSH runtimes are accepted by the open `engines.dsh` floor even before the
+next sync or setup release.
 
 Generated files are committed: the setup patch, `lib/` output, and `client.js` bundles are built
 ahead of time so bundles install from git without an install-time build step. Run `pnpm gen` after

@@ -110,7 +110,7 @@ class Harness {
           this.tools.set(definition.name, definition)
           return () => undefined
         },
-        schemas: () =>
+        getAll: () =>
           (options.staticTools ?? []).map((name) => ({ name, description: '', parameters: {} })),
       },
       effect: (body: () => unknown) => {

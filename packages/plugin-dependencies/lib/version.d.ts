@@ -23,10 +23,10 @@ export interface Bound {
      */
     readonly partial?: boolean;
 }
-/** A normalized `>=a <b` window; the ceiling is always exclusive. */
+/** A normalized `>=a <b` window or an open `>=a` floor; any ceiling is exclusive. */
 export interface NormalizedRange {
     readonly floor: Bound;
-    readonly ceiling: Bound;
+    readonly ceiling?: Bound;
 }
 /** Parse a semantic version's exact text, rejecting anything else. */
 export declare function parseVersion(text: string): Version | undefined;

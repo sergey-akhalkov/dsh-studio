@@ -32,13 +32,13 @@
     "cordis.fragment.yml"
   ],
   "engines": {
-    "dsh": ">=0.2.2-rc.2 <0.3.0"
+    "dsh": ">=0.3.0-rc.5"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.1.0"
+    "@deepseek-ai/cordis": "~4.2.1"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.1.0"
+    "@deepseek-ai/cordis": "4.2.1"
   },
   "dsh": {
     "bundle": {

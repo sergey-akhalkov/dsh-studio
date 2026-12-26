@@ -883,8 +883,10 @@ function formatRange(range: ReturnType<typeof normalizeRange>): string {
   if (range === undefined) return ''
   // A partial ceiling excludes its own tuple's prereleases, so it is not the
   // same agreement as the equivalent full bound.
+  const floor = `${range.floor.operator}${formatVersion(range.floor.version)}`
+  if (range.ceiling === undefined) return floor
   const ceiling = `${range.ceiling.operator}${formatVersion(range.ceiling.version)}${range.ceiling.partial === true ? '-0' : ''}`
-  return `${range.floor.operator}${formatVersion(range.floor.version)} ${ceiling}`
+  return `${floor} ${ceiling}`
 }
 
 const PIN_TEXT =

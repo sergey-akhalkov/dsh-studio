@@ -454,7 +454,7 @@ export function apply(ctx: Context, config: LazyConfig = {}, options: ApplyOptio
       const row = staticAdapterRow(loader, serverName)
       if (row !== undefined) return `static adapter row "${row}"`
       const prefix = `mcp__${serverName}__`
-      const tool = ctx.tools.schemas().find((schema) => schema.name.startsWith(prefix))
+      const tool = ctx.tools.getAll().find((schema) => schema.name.startsWith(prefix))
       return tool === undefined ? undefined : `tool "${tool.name}"`
     })
   const pool = new ServerPool(parseServers(config), { ...options, findStaticAdapter })

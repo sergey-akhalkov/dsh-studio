@@ -296,6 +296,8 @@ interface DocumentPin {
   readonly before: string
   /** Literal text after the value. */
   readonly after: string
+  /** Alternate terminator for an open floor range with no upper-bound clause. */
+  readonly openAfter?: string
   /** Replace every occurrence of the pin in the document. */
   readonly all?: boolean
   /** A missing optional document is skipped (older fixtures or installs). */
@@ -312,6 +314,8 @@ interface InventoryPin {
   readonly row?: string
   readonly before: string
   readonly after: string
+  /** Alternate terminator for an open floor range with no upper-bound clause. */
+  readonly openAfter?: string
   /** The row whose checked value is replaced; defaults to the procedure row. */
   readonly from?: string
   /** Replace the floor version inside a range literal rather than an exact whole value. */
@@ -431,6 +435,7 @@ function docPin(
     readonly all?: boolean
     readonly optional?: boolean
     readonly rangeFloor?: boolean
+    readonly openAfter?: string
   } = {},
 ): DocumentPin {
   return {
@@ -440,6 +445,7 @@ function docPin(
     ...(options.all === true ? { all: true } : {}),
     ...(options.optional === true ? { optional: true } : {}),
     ...(options.rangeFloor === true ? { rangeFloor: true } : {}),
+    ...(options.openAfter === undefined ? {} : { openAfter: options.openAfter }),
   }
 }
 
@@ -478,7 +484,7 @@ async function dshEngineDocuments(
     }
     if (!isRecord(parsed)) continue
     if (isRecord(parsed.engines) && typeof parsed.engines.dsh === 'string') {
-      pins.push(docPin(path, '"dsh": ">=', ' <', { rangeFloor: true }))
+      pins.push(docPin(path, '"dsh": ">=', ' <', { rangeFloor: true, openAfter: '"' }))
     }
     const names = new Set<string>()
     for (const section of ['dependencies', 'devDependencies', 'peerDependencies'] as const) {
@@ -649,8 +655,19 @@ function inventoryPin(row: string, before: string, after = '\n', from?: string):
 }
 
 /** One inventory range-floor replacement inside a row block. */
-function inventoryRangePin(row: string, before: string, after: string): InventoryPin {
-  return { row, before, after, rangeFloor: true }
+function inventoryRangePin(
+  row: string,
+  before: string,
+  after: string,
+  openAfter?: string,
+): InventoryPin {
+  return {
+    row,
+    before,
+    after,
+    rangeFloor: true,
+    ...(openAfter === undefined ? {} : { openAfter }),
+  }
 }
 
 /** The one exact procedure per inventory row; unsupported rows refuse atomically. */
@@ -816,13 +833,18 @@ const PROCEDURES: ReadonlyMap<string, Procedure> = new Map(
       row: 'dsh-engine',
       documents: [
         docPin(DSH_JSON, '"runtime": "', '"', { optional: true, rangeFloor: true }),
-        docPin(DSH_JSON, '"enginesDsh": ">=', ' <', { optional: true, rangeFloor: true }),
+        docPin(DSH_JSON, '"enginesDsh": ">=', ' <', {
+          optional: true,
+          rangeFloor: true,
+          openAfter: '"',
+        }),
         docPin(INSTALL_PS1, "$DshEngineRange = '>=", ' <', {
           optional: true,
           rangeFloor: true,
+          openAfter: "'",
         }),
       ],
-      inventory: [inventoryRangePin('dsh-engine', 'range: ">=', ' <')],
+      inventory: [inventoryRangePin('dsh-engine', 'range: ">=', ' <', '"')],
       steps: REPO_STEPS,
       dynamicDocuments: dshEngineDocuments,
       dynamicInventory: async (root: string) => {
@@ -2311,15 +2333,30 @@ async function planEdits(
           if (pin.optional === true) continue
           throw error
         }
-        const replacement = `${pin.before}${pair.target}${pin.after}`
-        if (text.includes(replacement)) {
+        const closedReplacement = `${pin.before}${pair.target}${pin.after}`
+        const openReplacement =
+          pin.openAfter === undefined ? undefined : `${pin.before}${pair.target}${pin.openAfter}`
+        const already = text.includes(closedReplacement)
+          ? closedReplacement
+          : openReplacement !== undefined && text.includes(openReplacement)
+            ? openReplacement
+            : undefined
+        if (already !== undefined) {
           documents.add(pin.path)
-          pins.push({ path: pin.path, text: replacement })
+          pins.push({ path: pin.path, text: already })
           continue
         }
         let find = `${pin.before}${pin.old ?? pair.current}${pin.after}`
+        let replacement = closedReplacement
         if (pin.rangeFloor === true) {
-          const old = findRangeFloor(text, pin.before, pin.after)
+          let old = findRangeFloor(text, pin.before, pin.after)
+          let terminator = pin.after
+          let openStyle = false
+          if (old === undefined && pin.openAfter !== undefined) {
+            old = findRangeFloor(text, pin.before, pin.openAfter)
+            terminator = pin.openAfter
+            openStyle = old !== undefined
+          }
           const expected = rangeFloorValue(report.ranges?.[id])
           if (old === undefined) {
             throw new Error(
@@ -2331,7 +2368,8 @@ async function planEdits(
               `${pin.path} declares the range floor ${old} instead of the checked ${expected ?? 'none'} of row "${id}"; the range moved since check, so run action "check" again before preparing`,
             )
           }
-          find = `${pin.before}${old}${pin.after}`
+          find = `${pin.before}${old}${terminator}`
+          if (openStyle) replacement = `${pin.before}${pair.target}${terminator}`
         }
         files.set(
           pin.path,
@@ -2359,20 +2397,37 @@ async function planEdits(
         const source = updatePair(report, from)
         if ('remedy' in source) throw new Error(source.remedy)
         const text = await readDocument(INVENTORY_DOCUMENT)
-        const replacement = `${pin.before}${source.target}${pin.after}`
-        if (
-          carriesPin(text, {
-            find: replacement,
-            ...(pin.row === undefined ? {} : { row: pin.row }),
-          })
-        ) {
+        const closedReplacement = `${pin.before}${source.target}${pin.after}`
+        const openReplacement =
+          pin.openAfter === undefined ? undefined : `${pin.before}${source.target}${pin.openAfter}`
+        const already = carriesPin(text, {
+          find: closedReplacement,
+          ...(pin.row === undefined ? {} : { row: pin.row }),
+        })
+          ? closedReplacement
+          : openReplacement !== undefined &&
+              carriesPin(text, {
+                find: openReplacement,
+                ...(pin.row === undefined ? {} : { row: pin.row }),
+              })
+            ? openReplacement
+            : undefined
+        if (already !== undefined) {
           documents.add(INVENTORY_DOCUMENT)
-          pins.push({ path: INVENTORY_DOCUMENT, text: replacement, row: pin.row })
+          pins.push({ path: INVENTORY_DOCUMENT, text: already, row: pin.row })
           continue
         }
         let find = `${pin.before}${pin.old ?? source.current}${pin.after}`
+        let replacement = closedReplacement
         if (pin.rangeFloor === true) {
-          const old = findRangeFloor(text, pin.before, pin.after, pin.row)
+          let old = findRangeFloor(text, pin.before, pin.after, pin.row)
+          let terminator = pin.after
+          let openStyle = false
+          if (old === undefined && pin.openAfter !== undefined) {
+            old = findRangeFloor(text, pin.before, pin.openAfter, pin.row)
+            terminator = pin.openAfter
+            openStyle = old !== undefined
+          }
           const expected = rangeFloorValue(report.ranges?.[from])
           if (old === undefined) {
             throw new Error(
@@ -2384,7 +2439,8 @@ async function planEdits(
               `${INVENTORY_DOCUMENT} declares the range floor ${old} instead of the checked ${expected ?? 'none'} of row "${from}"; the range moved since check, so run action "check" again before preparing`,
             )
           }
-          find = `${pin.before}${old}${pin.after}`
+          find = `${pin.before}${old}${terminator}`
+          if (openStyle) replacement = `${pin.before}${source.target}${terminator}`
         }
         files.set(
           INVENTORY_DOCUMENT,

@@ -91,7 +91,6 @@ export interface DevRunOptions {
   /** Test seam: the dedicated development home; defaults to `resolveDevHome`. */
   devHome?: string
   packages?: WorkspacePackage[]
-  runtimeVersion?: string
   setupPackageDir?: string
   genCommand?: string
   watcherCommand?: string
@@ -381,7 +380,7 @@ export async function runDev(options: DevRunOptions): Promise<number> {
   const packages = options.packages ?? listPluginPackages()
   const plugins = workspaceDevPlugins(packages)
   const managed = managedNames(plugins)
-  const runtimeVersion = options.runtimeVersion ?? readDshVersions().runtime
+  const versions = readDshVersions()
   const setupPackageDir = options.setupPackageDir ?? setupDir
   const genCommand = options.genCommand ?? 'pnpm gen'
   const watcherCommand = options.watcherCommand ?? 'pnpm build:watch'
@@ -399,11 +398,11 @@ export async function runDev(options: DevRunOptions): Promise<number> {
           return { name: plugin.name, spec: linkSpec(plugin.dir) }
         })()
       : { name: SETUP_PACKAGE_NAME, spec: linkSpec(setupPackageDir) }
-  const pinnedGitBundles = options.gitBundles ?? readDshVersions().installBundles.git
+  const pinnedGitBundles = options.gitBundles ?? versions.installBundles.git
 
   // A wrapping CLI writes its shim below the development home, never the live one.
   mkdirSync(devHome, { recursive: true })
-  const cli = resolveDshCli(runtimeVersion, { home: devHome, env })
+  const cli = resolveDshCli(versions, { home: devHome, env })
   const probe = checkCli(cli, (line) => {
     const result = runCommand(line, cwd, devEnv)
     return { status: result.status, stdout: result.stdout, stderr: result.stderr }

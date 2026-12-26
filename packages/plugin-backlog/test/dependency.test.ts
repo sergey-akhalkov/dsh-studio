@@ -5192,7 +5192,7 @@ describe('dependency R3 repair regressions', () => {
         }
       }
     }
-    for (const runtime of ['0.2.2-rc.2', '0.2.2']) {
+    for (const runtime of ['0.3.0-rc.5', '0.3.0']) {
       const root = await tempRoot()
       for (const relative of copyFiles) {
         const destination = join(root, relative)
@@ -5214,8 +5214,8 @@ describe('dependency R3 repair regressions', () => {
               id: 'dsh-engine',
               state: 'update',
               current: runtime,
-              target: '0.2.3',
-              latest: '0.2.3',
+              target: '0.3.1',
+              latest: '0.3.1',
               detail: 'Update.',
               releaseAvailable: true,
             }
@@ -5233,26 +5233,24 @@ describe('dependency R3 repair regressions', () => {
       const tool = buildDependencyTool(harnessed.seams)
       expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({
         ok: true,
-        selected: [{ id: 'dsh-engine', current: runtime, target: '0.2.3' }],
+        selected: [{ id: 'dsh-engine', current: runtime, target: '0.3.1' }],
       })
       expect(
         await call(tool, {
           action: 'prepare',
           runId: 'run-1',
-          assessments: [assessment('dsh-engine', runtime, '0.2.3')],
+          assessments: [assessment('dsh-engine', runtime, '0.3.1')],
         }),
       ).toMatchObject({ ok: true, applied: [{ row: 'dsh-engine' }] })
-      expect(await readFile(join(root, DSH_JSON), 'utf8')).toContain('"runtime": "0.2.3"')
-      expect(await readFile(join(root, DSH_JSON), 'utf8')).toContain(
-        '"enginesDsh": ">=0.2.3 <0.3.0"',
-      )
+      expect(await readFile(join(root, DSH_JSON), 'utf8')).toContain('"runtime": "0.3.1"')
+      expect(await readFile(join(root, DSH_JSON), 'utf8')).toContain('"enginesDsh": ">=0.3.1"')
       expect(await readFile(join(root, 'install.ps1'), 'utf8')).toContain(
-        "$DshEngineRange = '>=0.2.3 <0.3.0'",
+        "$DshEngineRange = '>=0.3.1'",
       )
       const yaml = await readFile(join(root, INVENTORY), 'utf8')
-      expect(yaml).toContain('range: ">=0.2.3 <0.3.0"')
-      expect(yaml).toContain('"@deepseek-ai/dsh-brand": 0.2.3')
-      expect(yaml).toContain('"@deepseek-ai/dsh-sdk-protocol": 0.2.3')
+      expect(yaml).toContain('range: ">=0.3.1"')
+      expect(yaml).toContain('"@deepseek-ai/dsh-brand": 0.3.1')
+      expect(yaml).toContain('"@deepseek-ai/dsh-sdk-protocol": 0.3.1')
       const codex = JSON.parse(
         await readFile(join(root, 'packages/plugin-codex-subagent/package.json'), 'utf8'),
       ) as {
@@ -5261,10 +5259,10 @@ describe('dependency R3 repair regressions', () => {
         devDependencies: Record<string, string>
         peerDependencies: Record<string, string>
       }
-      expect(codex.engines.dsh).toBe('>=0.2.3 <0.3.0')
+      expect(codex.engines.dsh).toBe('>=0.3.1')
       for (const section of [codex.dependencies, codex.devDependencies, codex.peerDependencies]) {
         for (const [name, value] of Object.entries(section)) {
-          if (name.startsWith('@deepseek-ai/dsh-')) expect(value).toBe('0.2.3')
+          if (name.startsWith('@deepseek-ai/dsh-')) expect(value).toBe('0.3.1')
         }
       }
       const setupPath = join(root, 'packages/setup/package.json')
@@ -5272,9 +5270,9 @@ describe('dependency R3 repair regressions', () => {
         engines: { dsh: string }
         dependencies: Record<string, string>
       }
-      setup.engines.dsh = '>=0.2.3 <0.3.0'
-      setup.dependencies['@deepseek-ai/dsh-brand'] = '0.2.3'
-      setup.dependencies['@deepseek-ai/dsh-sdk-protocol'] = '0.2.3'
+      setup.engines.dsh = '>=0.3.1'
+      setup.dependencies['@deepseek-ai/dsh-brand'] = '0.3.1'
+      setup.dependencies['@deepseek-ai/dsh-sdk-protocol'] = '0.3.1'
       await writeFile(setupPath, `${JSON.stringify(setup, null, 2)}\n`, 'utf8')
       const proposed = loadInventory(await readFile(join(root, INVENTORY), 'utf8'))
       expect(checkDependencies(proposed, createFileRepo(root))).toEqual([])

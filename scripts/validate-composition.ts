@@ -11,6 +11,7 @@ import {
 import { join, relative } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parse } from 'yaml'
+import { latestCompatibleDshCommand } from './lib/cli.ts'
 import { HINDSIGHT_PACKAGE } from './lib/hindsight.ts'
 import { type RepositoryFile, scanMachinePaths } from './lib/scan.ts'
 import {
@@ -472,7 +473,7 @@ export function assertGoalComposition(
 function main(): number {
   const versions = readDshVersions()
   const cli = process.env.DSH_CLI
-  const base = cli === undefined ? `pnpm dlx @deepseek-ai/dsh@${versions.runtime}` : cli
+  const base = cli === undefined ? latestCompatibleDshCommand(versions.enginesDsh) : cli
   const keep = process.env.DSH_KEEP === '1'
   const tmpRoot = join(rootDir, '.tmp')
   mkdirSync(tmpRoot, { recursive: true })
@@ -891,7 +892,7 @@ function main(): number {
     for (const problem of failures) console.error(`  ${problem}`)
     return 1
   }
-  console.log(`validate-composition: setup bundle composes on DSH ${versions.runtime}`)
+  console.log(`validate-composition: setup bundle composes on DSH ${base}`)
   return 0
 }
 

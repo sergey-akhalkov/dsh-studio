@@ -426,16 +426,18 @@ from the Actions history to redeploy its artifact; do not move or reuse a tag fo
 
 ## When DSH changes
 
-1. Update `dsh.json`: `runtime`, `enginesDsh`, and the `installBundles` lists when the shipped
-   optional bundles change.
-2. Update `install.ps1`'s standalone `$DshEngineRange`, `$ShippedBundles`, and `$RegistryBundles`
-   values to match; `pnpm validate:repo` fails while they differ from `dsh.json`.
-3. Update the `engines.dsh` range in every plugin manifest; both must stay identical (repository
-   validation enforces it).
-4. Fix any composition drift the validation reports, then release a new set version.
+DSH releases no longer need a hand-written version bump. `pnpm dsh:update` (and the default dev,
+build, typecheck, and test hooks) resolves the newest published stable or rc `@deepseek-ai/dsh`, rewrites every owning
+manifest and the open `enginesDsh` floor, installs the lockfile, builds, and regenerates the setup.
+Alpha and beta releases stay opt-in; pass `--version X.Y.Z` to pin a specific target for a release
+test. The validate and release workflows derive their DSH matrix from the `enginesDsh` range at run
+time, so a newer stable or rc enters CI without a workflow edit.
 
-The validate and release workflows derive their DSH matrix from the `enginesDsh` range at run time,
-so a DSH update inside the range needs no workflow, `dsh.json`, or `install.ps1` edit.
+`dsh.json.runtime` is the baseline last synced, not a compatibility ceiling. The open floor admits
+newer DSH runtimes without a setup release; if an API change breaks a plugin, `pnpm dsh:update` makes
+the fresh baseline visible and the fix ships as a new set version. `installBundles` lists still need
+an edit when the shipped optional bundle set changes; `pnpm validate:repo` keeps them in sync with
+the installer.
 
 Never patch an already-published tag to follow a DSH update: publish a new version. If a user pinned
-an older set, DSH refuses it on an incompatible runtime by design.
+an older set below the open floor, DSH refuses it on an incompatible runtime by design.

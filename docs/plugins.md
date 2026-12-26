@@ -2251,10 +2251,16 @@ pnpm dev --plugin plugin-openspec   # one workspace plugin, linked from its pack
 pnpm dev --refresh                  # recreate the development profile, keeping its sessions
 ```
 
+Before starting, the root `predev` hook runs the same sync as `pnpm dsh:update`: it resolves the
+newest published stable or rc `@deepseek-ai/dsh` in the open `enginesDsh` range, rewrites the DSH,
+Cordis, and Node pins, installs the lockfile, rebuilds, and regenerates the setup. Alpha and beta
+releases stay opt-in.
+
 The command resolves the Harness CLI in one order (`DSH_CLI`, then an installed Harness command line,
-then `pnpm dlx @deepseek-ai/dsh@<runtime>`), prints that line together with the version the command
-reports (which can differ from the `dsh.json` runtime the download fallback would install), and prints
-the page URL. It starts the Web host with `DSH_HOME` set to a dedicated development home, never the
+then `pnpm dlx @deepseek-ai/dsh@<newest published stable or rc inside enginesDsh>`), prints that line
+together with the version the command reports, and prints the page URL. The registry is consulted
+only for the download fallback; an installed CLI wins even when its version differs from the synced
+baseline. It starts the Web host with `DSH_HOME` set to a dedicated development home, never the
 live home: by default the resolved live home path plus `-dev` (`~/.dsh-dev` when the live home is
 `~/.dsh`), or the path in `DSH_DEV_HOME`. A development home equal to, inside, or containing the live
 home is refused. Generated CLI shims also go in the development home, so the live home is read-only to

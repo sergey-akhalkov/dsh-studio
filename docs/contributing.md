@@ -67,8 +67,9 @@ rebuild (`git diff --exit-code` after `pnpm build`, plus `pnpm gen:check`).
 | `pnpm reviews:check --all`                    | Audits every archived change against the marker cutoff, the v0.12.0 exception, and the pre-cutoff baseline                                                               | before release; CI                                                                    |
 | `pnpm reviews:check --push`                   | Audits the archived changes the push adds (reads the pre-push refs from stdin)                                                                                           | automatically from the pre-push hook                                                  |
 
-Useful environment variables: `DSH_CLI` (CLI command to use instead of `pnpm dlx @deepseek-ai/dsh@<runtime>`),
+Useful environment variables: `DSH_CLI` (CLI command to use instead of the newest-compatible `pnpm dlx @deepseek-ai/dsh@<version>` fallback),
 `DSH_KEEP=1` (keep throwaway Harness homes), `DSH_VERSION` (`validate:installer` DSH version),
+`DSH_SKIP_UPDATE=1` (skip automatic DSH baseline sync hooks),
 `DSH_HOME`/`DSH_PROFILE` (owner profile `pnpm dogfood` copies), `DSH_DEV_HOME` (the dedicated `pnpm dev`
 home; defaults to `${DSH_HOME}-dev` and must be outside the live home), `PWSH` (PowerShell executable
 for `validate:installer` and `dogfood`), `MARKET_INDEX_URL` (`fetch-previous-index.ts`).
@@ -259,18 +260,21 @@ Checklist:
      `lib/client.js`, `cordis.patch.yml`, `cordis.fragment.yml`. This list is exactly what the setup
      bundle vendors; a declared file that does not exist fails generation. Additional exact asset
      paths (for example a vendored upstream prompt) are allowed and vendored the same way.
-   - `engines.dsh` must be **byte-identical** to `dsh.json` -> `enginesDsh`
-     (`>=0.2.2-rc.2 <0.3.0` today). `validate:repo` rejects any mismatch.
-   - `peerDependencies` pin shared DSH packages (`@deepseek-ai/cordis: "~4.1.0"`); repeat the same
-     versions in `devDependencies` for type checking. Add the DSH client packages you import as
-     devDependencies pinned to `0.2.2-rc.2`. After adding or changing dependencies, run
-     `pnpm install` and commit the updated `pnpm-lock.yaml`.
-   - `dsh.bundle.patch: "./cordis.patch.yml"`.
-   - `dsh.client` only for a Client half: `{ "platform": "web", "immediately": true, "inject": ["<client package that declares the slot>"], "external": ["<non-baseline imports>"] }`.
-     `dsh.client.inject` orders packages; the Client module's own `inject` lists services (e.g.
-     `['slots']`).
-   - No `prepare`, `preinstall`, `install`, or `postinstall` scripts. Git installs cannot run them,
-     and validation rejects them.
+
+- `engines.dsh` must be **byte-identical** to `dsh.json` -> `enginesDsh`
+  (an open floor such as `>=0.3.0-rc.5`; no upper ceiling). `validate:repo` rejects any mismatch.
+- `peerDependencies` pin shared DSH packages (`@deepseek-ai/cordis: "~<compatible range>"`); repeat
+  the same versions in `devDependencies` for type checking. Add the DSH client packages you import
+  as devDependencies at the `dsh.json` runtime. After adding or changing dependencies, run
+  `pnpm install` and commit the updated `pnpm-lock.yaml`. `pnpm dsh:update` rewrites all of these
+  pins to the newest published stable or rc DSH.
+- `dsh.bundle.patch: "./cordis.patch.yml"`.
+- `dsh.client` only for a Client half: `{ "platform": "web", "immediately": true, "inject": ["<client package that declares the slot>"], "external": ["<non-baseline imports>"] }`.
+  `dsh.client.inject` orders packages; the Client module's own `inject` lists services (e.g.
+  `['slots']`).
+- No `prepare`, `preinstall`, `install`, or `postinstall` scripts. Git installs cannot run them,
+  and validation rejects them.
+
 2. **Fragment** `cordis.fragment.yml`:
 
    ```yaml
@@ -498,9 +502,10 @@ production row whenever any shipped package depends on it, even if the root also
 as complete tokens, so it must appear as the documented command rather than inside a longer token.
 
 Ranges are normalized, not interpreted by a full semver library. The accepted forms are a two-bound
-comparator range (`>=a <b`), `~x.y.z`, and `^x.y.z`. A bound inside the comparator range may omit
-parts: `>=24.18 <25` normalizes to `>=24.18.0 <25.0.0`. A standalone partial bound (`<25` or
-`>=24.18`) is not a range and is refused. `~x.y.z` normalizes to `>=x.y.z <x.y+1.0`, and a caret
+comparator range (`>=a <b`), an open floor (`>=a`, no ceiling), `~x.y.z`, and `^x.y.z`. A bound may
+omit parts: `>=24.18 <25` normalizes to `>=24.18.0 <25.0.0`, and `>=24.18` normalizes to the open
+floor `>=24.18.0`. A standalone upper bound (`<25`) is not a range and is refused. `~x.y.z`
+normalizes to `>=x.y.z <x.y+1.0`, and a caret
 range's ceiling comes from the leftmost nonzero component (`^3.18.5` -> `>=3.18.5 <4.0.0`,
 `^0.2.2` -> `>=0.2.2 <0.3.0`, `^0.0.3` -> `>=0.0.3 <0.0.4`). Any other syntax fails validation
 rather than being evaluated; the local evaluator keeps node-semver's prerelease gate, and only the
@@ -638,21 +643,29 @@ live `pg0` instance.
 
 ## Change DSH support
 
-Update all of these together:
+DSH is tracked automatically; do not hand-edit version pins.
 
-1. `dsh.json`: `runtime`, `enginesDsh`, `installBundles` if the shipped set changed.
-2. `install.ps1`: `$DshEngineRange`, `$ShippedBundles`, and `$RegistryBundles`.
-   `pnpm validate:repo` fails while they differ from `dsh.json`.
-3. `engines.dsh` in **every** plugin manifest (and the generated setup manifest via `pnpm gen`).
-4. Client devDependencies pinned to the new DSH client packages; refresh `pnpm-lock.yaml`.
-5. Run `pnpm gen`, scoped checks for the touched paths and affected callers, and `pnpm validate:repo`.
+1. Run `pnpm dsh:update` (also the `predev`, `prebuild`, `prebuild:watch`, `pretypecheck`, and
+   `pretest` hooks). It resolves the newest published stable or rc `@deepseek-ai/dsh` in the current
+   range — alpha and beta stay opt-in — and rewrites `dsh.json` (`runtime` and open `enginesDsh`
+   floor), `install.ps1` (`$DshEngineRange`), every plugin manifest (`engines.dsh`, DSH/Cordis
+   dependencies), the inventory covers and Node floor.
+2. The same command installs the updated lockfile, builds every package against the resolved types,
+   and runs `pnpm gen` to refresh the vendored setup.
+3. Pass `--version X.Y.Z` to pin a specific target for testing. `DSH_VERSION` still selects the
+   installer target in `validate:installer`.
+   Automatic hooks skip when `CI=true` or `DSH_SKIP_UPDATE=1`; if the registry is unreachable they
+   warn and keep the pinned baseline, while explicit `pnpm dsh:update` fails.
+4. Run `pnpm validate` (or the scoped checks for touched paths and callers) and fix any API fallout.
    A release runs `pnpm verify:changed` on the prepared tree as the batch gate
    ([releasing.md](releasing.md)); never patch or reuse an already-published tag.
 
-The CI matrix follows `dsh.json` -> `enginesDsh` at run time: `scripts/ci-versions.ts` selects only
-the newest published DSH version satisfying the range (stable or rc; other prereleases never enter),
-and a failed published-version lookup fails the versions job. A DSH update inside the range needs no
-workflow edit. A release that drops a shipped optional bundle while some
+The CI matrix follows `dsh.json` -> `enginesDsh` at run time: `scripts/ci-versions.ts` selects the
+newest published DSH version satisfying the range (stable or rc; other prereleases never enter), and a
+failed published-version lookup fails the versions job. The default dev CLI, validators, and
+composition runner resolve the same newest stable or rc from the registry when they need a download.
+A DSH update inside the range needs no workflow edit. A newer DSH runtime is accepted by the open
+floor without a setup release. A release that drops a shipped optional bundle while some
 version in the range still provides it needs no `dsh.json`/`install.ps1` list edit either: the
 installer keeps the union and warns when the installed DSH no longer provides one, while
 `pnpm validate:installer` queries the registry for each shipped bundle at `DSH_VERSION` (a 404 means

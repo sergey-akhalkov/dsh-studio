@@ -24,9 +24,9 @@ to "fix" an install: it destroys every session;
   the `desktop` profile the installer writes to.
 - PowerShell 5.1 or newer (PowerShell 7 recommended).
 - Network access to GitHub and the plugin registry.
-- A DSH version inside the supported `enginesDsh` window in [`dsh.json`](../dsh.json); the
-  installer refuses anything outside it before changing anything. The **Dependencies** right-sidebar
-  tab reports the installed version against that window.
+- A DSH version inside the supported `enginesDsh` range in [`dsh.json`](../dsh.json); the open floor
+  admits newer releases, and the installer refuses anything below it before changing anything. The
+  **Dependencies** right-sidebar tab reports the installed version against that range.
 - `uv` on `PATH` for the local Hindsight runtime. When it is missing, the installer warns and skips
   only that phase; the setup does not install system tools.
 - A DeepSeek API key for Hindsight: `DEEPSEEK_API_KEY`, `%USERPROFILE%\.hindsight\deepseek.key`, an
@@ -152,8 +152,8 @@ force-closes the remaining processes after a short grace, and starts the new ins
 
 ## Bundles the setup enables
 
-Agent Teams is part of DSH 0.2.2-rc.2 and later (standard subagent tools and Session ids), so there
-is no bundle to enable.
+Agent Teams is part of supported DSH releases (standard subagent tools and Session ids), so there is
+no bundle to enable.
 
 These are optional bundles shipped with DSH versions inside the supported `enginesDsh` range. The
 installer selects them; the setup bundle does not duplicate their rows or add them itself.

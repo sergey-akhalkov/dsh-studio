@@ -63,9 +63,9 @@ describe('coordinator package metadata', () => {
   })
 
   it('declares the shared peer and pins every imported DSH package', () => {
-    expect(manifest.peerDependencies).toEqual({ '@deepseek-ai/cordis': '~4.1.0' })
+    expect(manifest.peerDependencies).toEqual({ '@deepseek-ai/cordis': '~4.2.1' })
     const devDependencies = manifest.devDependencies as Record<string, string>
-    expect(devDependencies['@deepseek-ai/cordis']).toBe('4.1.0')
+    expect(devDependencies['@deepseek-ai/cordis']).toBe('4.2.1')
     expect(devDependencies['@deepseek-ai/dsh-client-ui-primitives']).toBe(dsh.runtime)
     expect(devDependencies['@deepseek-ai/dsh-llm']).toBe(dsh.runtime)
     const inventory = readFileSync(

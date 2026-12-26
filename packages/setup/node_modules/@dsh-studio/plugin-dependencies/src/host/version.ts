@@ -26,10 +26,10 @@ export interface Bound {
   readonly partial?: boolean
 }
 
-/** A normalized `>=a <b` window; the ceiling is always exclusive. */
+/** A normalized `>=a <b` window or an open `>=a` floor; any ceiling is exclusive. */
 export interface NormalizedRange {
   readonly floor: Bound
-  readonly ceiling: Bound
+  readonly ceiling?: Bound
 }
 
 const VERSION_TEXT = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/u
@@ -182,6 +182,11 @@ export function normalizeRange(text: string): NormalizedRange | undefined {
     }
   }
   const parts = trimmed.split(/\s+/u)
+  if (parts.length === 1) {
+    const only = normalizeBound(parts[0] ?? '')
+    if (only === undefined || only.operator !== '>=') return undefined
+    return { floor: only }
+  }
   if (parts.length !== 2) return undefined
   const first = normalizeBound(parts[0] ?? '')
   const second = normalizeBound(parts[1] ?? '')
@@ -201,22 +206,26 @@ export function satisfiesRange(
   includePrerelease = false,
 ): boolean {
   if (isPrerelease(version) && !includePrerelease) {
-    const named = [range.floor.version, range.ceiling.version].some(
-      (bound) => isPrerelease(bound) && sameTuple(bound, version),
-    )
+    const versions =
+      range.ceiling === undefined
+        ? [range.floor.version]
+        : [range.floor.version, range.ceiling.version]
+    const named = versions.some((bound) => isPrerelease(bound) && sameTuple(bound, version))
     if (!named) return false
   }
   const floor = compareVersions(version, range.floor.version)
   if (range.floor.operator === '>=' ? floor < 0 : floor <= 0) return false
-  if (compareVersions(version, range.ceiling.version) >= 0) return false
-  // A partial upper bound expands to semver's `<tuple-0`, so it excludes the
-  // ceiling tuple's prereleases even in include mode.
-  if (
-    isPrerelease(version) &&
-    range.ceiling.partial === true &&
-    sameTuple(version, range.ceiling.version)
-  ) {
-    return false
+  if (range.ceiling !== undefined) {
+    if (compareVersions(version, range.ceiling.version) >= 0) return false
+    // A partial upper bound expands to semver's `<tuple-0`, so it excludes the
+    // ceiling tuple's prereleases even in include mode.
+    if (
+      isPrerelease(version) &&
+      range.ceiling.partial === true &&
+      sameTuple(version, range.ceiling.version)
+    ) {
+      return false
+    }
   }
   return true
 }
@@ -233,7 +242,9 @@ export function rangePosition(
   const range = normalizeRange(rangeText)
   const version = parseVersion(running)
   if (range === undefined || version === undefined) return 'invalid'
-  if (compareVersions(version, range.ceiling.version) >= 0) return 'at-or-above'
+  if (range.ceiling !== undefined && compareVersions(version, range.ceiling.version) >= 0) {
+    return 'at-or-above'
+  }
   if (compareVersions(version, range.floor.version) < 0) return 'below'
   return satisfiesRange(version, range, includePrerelease) ? 'inside' : 'outside'
 }

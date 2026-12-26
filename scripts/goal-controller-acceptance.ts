@@ -14,14 +14,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { zstdDecompressSync } from 'node:zlib'
-import { rootDir } from './lib/workspace.ts'
+import { latestCompatibleDshCommand } from './lib/cli.ts'
+import { readDshVersions, rootDir } from './lib/workspace.ts'
 
 /**
  * Real isolated-DSH acceptance scenarios for the Goal Controller.
  *
- * Requires DSH_CLI (for example a 0.2.2-rc.2 CLI command) and always creates a
- * throwaway DSH_HOME/profile/workspace under the OS temp directory. Never uses
- * the live Desktop or dev-host profile.
+ * Uses DSH_CLI when set, otherwise downloads the newest published stable or rc
+ * DSH in the supported range. Always creates a throwaway DSH_HOME/profile/workspace
+ * under the OS temp directory. Never uses the live Desktop or dev-host profile.
  */
 
 type JsonObject = Record<string, unknown>
@@ -52,8 +53,7 @@ interface ScenarioEnv {
   readonly profile?: string
 }
 
-const dshVersion = '0.2.2-rc.2'
-const cli = process.env.DSH_CLI ?? `pnpm dlx @deepseek-ai/dsh@${dshVersion}`
+const cli = process.env.DSH_CLI ?? latestCompatibleDshCommand(readDshVersions().enginesDsh)
 const repoRequire = createRequire(join(rootDir, 'packages/plugin-goal-controller/package.json'))
 const llmUrl = pathToFileURL(repoRequire.resolve('@deepseek-ai/dsh-llm')).href
 const controllerEntry = join(rootDir, 'packages/plugin-goal-controller/lib/index.js').replaceAll(
@@ -2701,9 +2701,7 @@ function main(): number {
     console.error(`unknown scenario "${String(only)}"`)
     return 2
   }
-  console.log(
-    `goal-controller acceptance: ${selected.length} scenario(s), host DSH ${process.env.DSH_CLI ?? `pnpm dlx @deepseek-ai/dsh@${dshVersion}`}`,
-  )
+  console.log(`goal-controller acceptance: ${selected.length} scenario(s), host DSH ${cli}`)
   let failed = 0
   const results: ScenarioResult[] = []
   for (const scenario of selected) {

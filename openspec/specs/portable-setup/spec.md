@@ -249,11 +249,12 @@ Packages installed from git SHALL include their built runtime files generated fr
 
 ### Requirement: Compatibility declaration and release gate
 
-Every published package SHALL declare an `engines.dsh` range covering the supported DSH versions.
-That range MUST be the installer's only version allowlist, and the repository MUST NOT maintain a
-separate exact-version list. The installer SHALL accept every DSH version inside the range and MUST
-reject every version outside it before changing anything, naming the range and the next action. A
-release MUST be blocked unless the composed setup profile and the throwaway installer exercise pass
+Every published package SHALL declare an `engines.dsh` range covering the supported DSH versions. The
+range SHALL have an open floor (no upper ceiling) so a newer DSH release is accepted without a package
+release. That range MUST be the installer's only version allowlist, and the repository MUST NOT
+maintain a separate exact-version list. The installer SHALL accept every DSH version at or above the
+floor and MUST reject every version below it before changing anything, naming the range and the next
+action. A release MUST be blocked unless the composed setup profile and the throwaway installer exercise pass
 for the newest published DSH version satisfying the range, whether that version is a stable release
 or an rc. The range's lower bound and the repository runtime MUST NOT add matrix entries. When the
 registry cannot be queried, validation MUST fail and name the unavailable lookup instead of falling
@@ -284,10 +285,11 @@ back to a lower-bound matrix.
 - **WHEN** the installed DSH version sorts below the range's lower bound (for example `0.2.1-rc.2`)
 - **THEN** the installer reports the range and changes nothing
 
-#### Scenario: At or above the ceiling rejected
+#### Scenario: Newer than the floor accepted
 
-- **WHEN** the installed DSH version is the range's upper bound or newer (for example `0.3.0`)
-- **THEN** the installer reports the range and changes nothing
+- **WHEN** the installed DSH version is newer than the declared open floor and not excluded by any
+  explicit clause in `engines.dsh`
+- **THEN** the installer reports the version and proceeds with the installation
 
 #### Scenario: Release gate follows the range
 

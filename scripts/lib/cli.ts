@@ -1,5 +1,6 @@
 import { chmodSync, existsSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { readPublishedDshVersions, resolveLatestDshVersion } from './dsh-releases.ts'
 
 /**
  * One resolved Harness invoke.
@@ -20,9 +21,24 @@ export interface CliLookup {
   env?: NodeJS.ProcessEnv
   /** Directory that receives the generated shim when the command line has arguments. */
   home: string
+  /** Published DSH versions for the download fallback; defaults to the npm registry. */
+  publishedVersions?: () => readonly string[]
   exists?: (file: string) => boolean
   writeFile?: (file: string, content: string) => void
   chmod?: (file: string) => void
+}
+
+/** The compatibility window used to choose the default download version. */
+export interface DshCliCompatibility {
+  readonly enginesDsh: string
+}
+
+/** The `pnpm dlx` form of the newest published stable or rc DSH inside `range`. */
+export function latestCompatibleDshCommand(
+  range: string,
+  lookup: () => readonly string[] = readPublishedDshVersions,
+): string {
+  return `pnpm dlx @deepseek-ai/dsh@${resolveLatestDshVersion(range, lookup)}`
 }
 
 /** The installed Desktop CLI path under a Windows `%LOCALAPPDATA%`. */
@@ -68,10 +84,14 @@ function wrap(
 /**
  * Resolve the Harness CLI in the documented order: a non-empty `DSH_CLI` (an
  * existing executable, or a command line wrapped into a shim), the installed
- * Desktop CLI when present, then the repository's runtime through pnpm. An
- * empty or whitespace value counts as unset.
+ * Desktop CLI when present, then the newest published stable or rc DSH inside
+ * the declared compatibility range through pnpm. An empty or whitespace value
+ * counts as unset. The registry is consulted only for the download fallback.
  */
-export function resolveDshCli(runtimeVersion: string, lookup: CliLookup): CliResolution {
+export function resolveDshCli(
+  compatibility: DshCliCompatibility,
+  lookup: CliLookup,
+): CliResolution {
   const env = lookup.env ?? process.env
   const exists = lookup.exists ?? existsSync
   const writeFile =
@@ -97,7 +117,19 @@ export function resolveDshCli(runtimeVersion: string, lookup: CliLookup): CliRes
     }
   }
 
-  const commandLine = `pnpm dlx @deepseek-ai/dsh@${runtimeVersion}`
+  let commandLine: string
+  try {
+    commandLine = latestCompatibleDshCommand(
+      compatibility.enginesDsh,
+      lookup.publishedVersions ?? readPublishedDshVersions,
+    )
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    throw new Error(
+      `the latest compatible Harness CLI could not be selected (${detail}). Set DSH_CLI to a working Harness command line, or install DeepSeek Harness so its locally installed command line is used.`,
+      { cause: error },
+    )
+  }
   return {
     commandLine,
     executable: wrap(lookup.home, commandLine, writeFile, chmod),

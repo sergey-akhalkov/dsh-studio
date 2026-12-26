@@ -69,12 +69,12 @@ describe('range normalization', () => {
   it('normalizes tilde and caret windows', () => {
     const tilde = normalizeRange('~3.18.5')
     expect(
-      tilde &&
+      tilde?.ceiling &&
         `${tilde.floor.operator}${formatVersion(tilde.floor.version)} ${tilde.ceiling.operator}${formatVersion(tilde.ceiling.version)}`,
     ).toBe('>=3.18.5 <3.19.0')
     const caret = normalizeRange('^3.18.5')
     expect(
-      caret &&
+      caret?.ceiling &&
         `${caret.floor.operator}${formatVersion(caret.floor.version)} ${caret.ceiling.operator}${formatVersion(caret.ceiling.version)}`,
     ).toBe('>=3.18.5 <4.0.0')
   })
@@ -82,8 +82,17 @@ describe('range normalization', () => {
   it('normalizes the two-bound comparator form the documents use', () => {
     const engine = normalizeRange('>=0.2.2-rc.2 <0.3.0')
     expect(engine && formatVersion(engine.floor.version)).toBe('0.2.2-rc.2')
-    expect(engine && formatVersion(engine.ceiling.version)).toBe('0.3.0')
+    expect(engine?.ceiling && formatVersion(engine.ceiling.version)).toBe('0.3.0')
     expect(normalizeRange('>=24.18 <25')).toBeDefined()
+  })
+
+  it('normalizes an open compatibility floor without a ceiling', () => {
+    const open = normalizeRange('>=0.3.0-rc.5')
+    expect(open && formatVersion(open.floor.version)).toBe('0.3.0-rc.5')
+    expect(open?.ceiling).toBeUndefined()
+    expect(rangePosition('0.3.0-rc.5', '>=0.3.0-rc.5', true)).toBe('inside')
+    expect(rangePosition('0.4.0-alpha.2', '>=0.3.0-rc.5', true)).toBe('inside')
+    expect(rangePosition('0.3.0-rc.4', '>=0.3.0-rc.5', true)).toBe('below')
   })
 
   it('excludes the exact upper boundary and a partial ceiling prerelease', () => {
@@ -100,6 +109,7 @@ describe('range normalization', () => {
       '1.x',
       '>=1.0.0 || >=2.0.0',
       '<=2.0.0',
+      '>1.0.0',
       '>1.0.0 <2.0.0',
       '1.0.0 - 2.0.0',
       '~1.2',
@@ -121,6 +131,9 @@ describe('prerelease gate', () => {
     { version: '0.3.0-rc.1', range: '>=0.2.2-rc.2 <0.3.0' },
     { version: '0.3.0', range: '^0.2.2' },
     { version: '0.0.4', range: '^0.0.3' },
+    { version: '0.3.0-rc.5', range: '>=0.3.0-rc.5' },
+    { version: '0.4.0-alpha.2', range: '>=0.3.0-rc.5' },
+    { version: '0.3.1-beta.1', range: '>=0.3.0-rc.5' },
   ]
 
   it('agrees with node-semver over the boundary matrix in both modes', () => {
@@ -147,8 +160,8 @@ describe('prerelease gate', () => {
   })
 
   it('normalizes zero-major caret ranges by their leftmost nonzero component', () => {
-    expect(formatVersion(normalizeRange('^0.2.2')?.ceiling.version ?? at('0.0.0'))).toBe('0.3.0')
-    expect(formatVersion(normalizeRange('^0.0.3')?.ceiling.version ?? at('0.0.0'))).toBe('0.0.4')
+    expect(formatVersion(normalizeRange('^0.2.2')?.ceiling?.version ?? at('0.0.0'))).toBe('0.3.0')
+    expect(formatVersion(normalizeRange('^0.0.3')?.ceiling?.version ?? at('0.0.0'))).toBe('0.0.4')
   })
 })
 

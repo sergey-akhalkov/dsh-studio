@@ -181,7 +181,7 @@ function harness(options: HarnessOptions = {}): Harness {
       },
     },
     tools: {
-      schemas() {
+      getAll() {
         return [{ name: 'delegate' }]
       },
     },
@@ -759,7 +759,7 @@ describe('report route', () => {
         },
       },
       connection: { requestRejection: () => undefined },
-      tools: { schemas: () => [] },
+      tools: { getAll: () => [] },
       sessionQuery: emptyQuery,
     } as unknown as Parameters<typeof apply>[0]
     expect(() =>

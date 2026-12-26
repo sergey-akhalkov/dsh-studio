@@ -84,7 +84,7 @@ function stubContext(captured: CapturedRegistry, pending: Array<() => unknown>):
               return () => {}
             },
             restrict: () => () => {},
-            schemas: () => [],
+            getAll: () => [],
           }
         : undefined,
     tools: {
@@ -92,7 +92,7 @@ function stubContext(captured: CapturedRegistry, pending: Array<() => unknown>):
         if (typeof definition.name === 'string') captured.tools.add(definition.name)
         return () => {}
       },
-      schemas: () => [],
+      getAll: () => [],
     },
     skills: {
       registerProvider: (factory: () => unknown) => {

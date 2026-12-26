@@ -29,7 +29,7 @@ interface ConnectionService {
     }): 401 | 403 | undefined;
 }
 interface ToolRegistry {
-    schemas(): readonly {
+    getAll(): readonly {
         name: string;
     }[];
 }

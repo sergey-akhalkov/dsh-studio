@@ -5,6 +5,7 @@ import { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentRegistry } from '@deepseek-ai/dsh-agent'
 import type { GenerateOptions, StreamChunk, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import type { SessionDataService } from '@deepseek-ai/dsh-session-data'
 import { describe, expect, it } from 'vitest'
 import { apply, DEFAULT_CONFIG, type ResolvedConfig } from '../lib/index.js'
 
@@ -42,7 +43,22 @@ if (!scopeInstalled) {
     },
   })
 }
-const { SessionId, SessionStore } = await import('@deepseek-ai/dsh-session')
+const { buildSessionHeader, checkSessionLog, SessionId } = await import('@deepseek-ai/dsh-session')
+const { ArraySessionData } = await import('@deepseek-ai/dsh-session-data')
+const { default: SessionStore } = await import('@deepseek-ai/dsh-session-store')
+
+/** A live in-memory Session published through the real store and its event feed. */
+function makeRealSession(ctx: Context): Session {
+  const id = SessionId(`loop-guard-${randomUUID()}`)
+  const header = buildSessionHeader(id)
+  const log = checkSessionLog(header.id, header, undefined, undefined, 'snapshot')
+  const data = new ArraySessionData(log, {} as SessionDataService)
+  const store = new SessionStore(ctx)
+  const session = store.prepare(data, { mode: 'create' })
+  store.enter(session)
+  store.announce(session)
+  return session
+}
 
 type CancelCause = { kind: string; reason?: string }
 
@@ -210,7 +226,7 @@ function createHarness(
   const resolved = config(overrides)
   const ctx = new Context()
   const session: Session = options.realSession
-    ? new SessionStore(ctx).create(SessionId(`loop-guard-${randomUUID()}`))
+    ? makeRealSession(ctx)
     : ({
         id: SessionId('fake-session'),
         header: options.subagent === true ? { origin: 'subagent' } : {},

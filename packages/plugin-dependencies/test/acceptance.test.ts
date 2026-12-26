@@ -99,7 +99,7 @@ describe('dated acceptance replay', () => {
     expect(byId.get('node')).toMatchObject({
       shape: 'range',
       state: 'current',
-      current: '24.18.0',
+      current: '24.22.3',
       latest: '25.0.0',
     })
     expect(byId.get('hindsight-embed')).toMatchObject({

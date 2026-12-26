@@ -267,7 +267,7 @@ function main(): number {
   // bin directory; project operations must not inherit that arrangement.
   delete env.PNPM_HOME
 
-  const cli = resolveDshCli(versions.runtime, { home }).executable
+  const cli = resolveDshCli(versions, { home }).executable
   const dump = (): string => {
     const result = shellCommand(
       `${quote(cli)} ${['--profile', DOGFOOD_PROFILE, '--dump-config'].map(quote).join(' ')}`,

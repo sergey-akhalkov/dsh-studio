@@ -38,8 +38,8 @@
  * drain lets the owner record a new version with `drainSafe: true`.
  *
  * In this repository environment the probe cannot run: the agent-loop testkit is
- * not a dependency, the installed @deepseek-ai/dsh-subagent devDependency is
- * 0.2.2-rc.2 while the recorded probe targets 0.2.2-rc.5, and the installed
+ * not a dependency, the @deepseek-ai/dsh-subagent devDependency follows the
+ * synced latest DSH baseline (newer than the recorded probe's 0.2.2-rc.5 target), and the installed
  * rc.5 host is packed in app.asar with no importable testkit. The script reports
  * those missing pieces and exits 2 instead of claiming a result; the checked-in
  * rc.5 `drainSafe: false` record stays authoritative until a real run passes.

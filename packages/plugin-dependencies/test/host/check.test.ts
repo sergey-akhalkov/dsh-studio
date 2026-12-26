@@ -693,6 +693,38 @@ describe('range rows', () => {
     expect(result.latest).toBe('0.3.0')
   })
 
+  it('keeps alpha and beta prereleases out of the open-floor automation candidate', async () => {
+    const engine = row({
+      id: 'engine',
+      shape: 'range',
+      runtime: 'dsh',
+      range: '>=0.3.0-rc.5',
+      includePrerelease: true,
+      source: { kind: 'github', repository: 'o/r' },
+    })
+    const { outcome } = await check(
+      [engine],
+      {
+        [GITHUB_RELEASES]: [
+          {
+            tag_name: 'v0.4.0-alpha.2',
+            html_url: 'https://github.com/o/r/releases/tag/v0.4.0-alpha.2',
+          },
+          {
+            tag_name: 'v0.3.1-rc.1',
+            html_url: 'https://github.com/o/r/releases/tag/v0.3.1-rc.1',
+          },
+        ],
+      },
+      { runtimes: { dsh: '0.3.0-rc.5' } },
+    )
+    const result = resultFor(outcome, 'engine')
+    expect(result.state).toBe('current')
+    expect(result.candidate).toBe('0.3.1-rc.1')
+    expect(result.latest).toBe('0.4.0-alpha.2')
+    expect(result.latestPrerelease).toBe(true)
+  })
+
   it('keeps the local state when the release source is unreachable', async () => {
     const { outcome, calls } = await check(
       [nodeRow],

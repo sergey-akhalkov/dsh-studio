@@ -10,11 +10,16 @@ import {
   cliShimPath,
   cliSpawnLine,
   installedCliPath,
+  latestCompatibleDshCommand,
   quoteShellArgument,
   resolveDshCli,
 } from '../lib/cli.ts'
 
 const homes: string[] = []
+const RANGE = '>=0.3.0-rc.5'
+const NOT_CALLED = (): readonly string[] => {
+  throw new Error('the registry must not be consulted when a CLI is already selected')
+}
 
 function makeHome(): string {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-cli-'))
@@ -29,11 +34,15 @@ afterEach(() => {
 describe('resolveDshCli', () => {
   it('uses an existing DSH_CLI path verbatim', () => {
     const home = makeHome()
-    const resolution = resolveDshCli('1.2.3', {
-      home,
-      env: { DSH_CLI: '/tools/dsh.exe' },
-      exists: (file) => file === '/tools/dsh.exe',
-    })
+    const resolution = resolveDshCli(
+      { enginesDsh: RANGE },
+      {
+        home,
+        env: { DSH_CLI: '/tools/dsh.exe' },
+        publishedVersions: NOT_CALLED,
+        exists: (file) => file === '/tools/dsh.exe',
+      },
+    )
     expect(resolution).toEqual({
       commandLine: '/tools/dsh.exe',
       executable: '/tools/dsh.exe',
@@ -44,16 +53,20 @@ describe('resolveDshCli', () => {
   it('wraps a DSH_CLI command line into a shim that forwards arguments', () => {
     const home = makeHome()
     const written: Array<[string, string]> = []
-    const resolution = resolveDshCli('1.2.3', {
-      home,
-      env: { DSH_CLI: '  pnpm dlx custom@9  ' },
-      exists: () => false,
-      writeFile: (file, content) => {
-        written.push([file, content])
-        writeFileSync(file, content, 'utf8')
+    const resolution = resolveDshCli(
+      { enginesDsh: RANGE },
+      {
+        home,
+        env: { DSH_CLI: '  pnpm dlx custom@9  ' },
+        publishedVersions: NOT_CALLED,
+        exists: () => false,
+        writeFile: (file, content) => {
+          written.push([file, content])
+          writeFileSync(file, content, 'utf8')
+        },
+        chmod: () => {},
       },
-      chmod: () => {},
-    })
+    )
     expect(resolution.commandLine).toBe('pnpm dlx custom@9')
     expect(resolution.source).toBe('override')
     expect(resolution.executable).toBe(cliShimPath(home))
@@ -64,11 +77,15 @@ describe('resolveDshCli', () => {
     const home = makeHome()
     const localAppData = '/local/appdata'
     const installed = installedCliPath(localAppData)
-    const resolution = resolveDshCli('1.2.3', {
-      home,
-      env: { DSH_CLI: '   ', LOCALAPPDATA: localAppData },
-      exists: (file) => file === installed,
-    })
+    const resolution = resolveDshCli(
+      { enginesDsh: RANGE },
+      {
+        home,
+        env: { DSH_CLI: '   ', LOCALAPPDATA: localAppData },
+        publishedVersions: NOT_CALLED,
+        exists: (file) => file === installed,
+      },
+    )
     expect(resolution).toEqual({
       commandLine: installed,
       executable: installed,
@@ -76,26 +93,70 @@ describe('resolveDshCli', () => {
     })
   })
 
-  it('falls back to pnpm dlx with the repository runtime version', () => {
+  it('falls back to pnpm dlx with the newest published compatible stable or rc release', () => {
     const home = makeHome()
-    const resolution = resolveDshCli('0.2.2-rc.2', { home, env: {}, exists: () => false })
-    expect(resolution.commandLine).toBe('pnpm dlx @deepseek-ai/dsh@0.2.2-rc.2')
+    const resolution = resolveDshCli(
+      { enginesDsh: RANGE },
+      {
+        home,
+        env: {},
+        exists: () => false,
+        publishedVersions: () => ['0.3.0-rc.4', '0.3.0-rc.5', '0.4.0-alpha.2'],
+      },
+    )
+    expect(resolution.commandLine).toBe('pnpm dlx @deepseek-ai/dsh@0.3.0-rc.5')
     expect(resolution.source).toBe('dlx')
     expect(resolution.executable).toBe(cliShimPath(home))
-    expect(readFileSync(cliShimPath(home), 'utf8')).toContain('@deepseek-ai/dsh@0.2.2-rc.2')
+    expect(readFileSync(cliShimPath(home), 'utf8')).toContain('@deepseek-ai/dsh@0.3.0-rc.5')
+  })
+
+  it('fails clearly when no published release fits the compatibility range', () => {
+    const home = makeHome()
+    expect(() =>
+      resolveDshCli(
+        { enginesDsh: RANGE },
+        {
+          home,
+          env: {},
+          exists: () => false,
+          publishedVersions: () => ['0.3.0-rc.4', '0.4.0-alpha.2'],
+        },
+      ),
+    ).toThrow(/latest compatible Harness CLI[\s\S]*DSH_CLI[\s\S]*install DeepSeek Harness/)
+  })
+
+  it('fails clearly when the registry lookup fails', () => {
+    const home = makeHome()
+    expect(() =>
+      resolveDshCli(
+        { enginesDsh: RANGE },
+        {
+          home,
+          env: {},
+          exists: () => false,
+          publishedVersions: () => {
+            throw new Error('registry unreachable')
+          },
+        },
+      ),
+    ).toThrow(/registry unreachable[\s\S]*DSH_CLI[\s\S]*install DeepSeek Harness/)
   })
 
   it('executes a generated shim and forwards its arguments to the wrapped command', () => {
     const home = makeHome()
     const fake = join(home, 'fake-cli.mjs')
     writeFileSync(fake, "console.log(process.argv.slice(2).join(' '))\n", 'utf8')
-    const resolution = resolveDshCli('1.2.3', {
-      home,
-      env: {
-        DSH_CLI: `${quoteShellArgument(process.execPath)} ${quoteShellArgument(fake)}`,
+    const resolution = resolveDshCli(
+      { enginesDsh: RANGE },
+      {
+        home,
+        env: {
+          DSH_CLI: `${quoteShellArgument(process.execPath)} ${quoteShellArgument(fake)}`,
+        },
+        publishedVersions: NOT_CALLED,
+        exists: () => false,
       },
-      exists: () => false,
-    })
+    )
     expect(resolution.executable).toBe(cliShimPath(home))
     const run = spawnSync(cliSpawnLine(resolution, ['--profile', 'dev']), {
       encoding: 'utf8',
@@ -103,6 +164,19 @@ describe('resolveDshCli', () => {
     })
     expect(run.status).toBe(0)
     expect(run.stdout.trim()).toBe('--profile dev')
+  })
+})
+
+describe('latestCompatibleDshCommand', () => {
+  it('renders the newest stable or rc release inside the range', () => {
+    expect(
+      latestCompatibleDshCommand(RANGE, () => [
+        '0.3.0-rc.4',
+        '0.3.0-rc.5',
+        '0.3.1-beta.1',
+        '0.4.0-alpha.2',
+      ]),
+    ).toBe('pnpm dlx @deepseek-ai/dsh@0.3.0-rc.5')
   })
 })
 

@@ -27,8 +27,8 @@ owner defaults, and which vendors every plugin's publishable files under
 `packages/setup/node_modules` so one git install ships all code. `install.ps1` performs
 the shipped-bundle selections a third-party bundle cannot do and installs the setup last.
 
-Supported DSH today: the `enginesDsh` range **>=0.2.2-rc.2 <0.3.0** (`dsh.json`); anything
-outside it is refused. Toolchain: Node **>=24.18.0 <25**, pnpm **11.28.5**.
+Supported DSH: open `enginesDsh` floor in `dsh.json`; default CLI and CI take the newest published
+stable or rc. Toolchain ranges live in `package.json`.
 Repo package version: one version for all packages; `pnpm release:prepare` sets it and
 `package.json` is authoritative.
 
@@ -126,10 +126,9 @@ every machine that installs the setup receives it. Machine-local scope only when
 
 ## 7. Change DSH support
 
-Bump `enginesDsh` in `dsh.json`, `install.ps1`'s `$DshEngineRange`, every plugin's `engines.dsh`, and
-the client devDependencies together, then `pnpm gen`, scoped checks, and release. The range is the
-installer's only allowlist; in-range updates need no list edit.
-Detail: [docs/contributing.md](docs/contributing.md#change-dsh-support).
+`pnpm dsh:update` and default dev/build/test hooks resolve the newest published stable or rc release,
+rewrite every DSH/Cordis/Node pin and open floor, then install, build, and run `gen`. CI tests newest
+stable or rc. See [docs/contributing.md](docs/contributing.md#change-dsh-support).
 
 ## 8. Release
 

@@ -222,7 +222,17 @@ async function evaluateRange(row, budget, runtimes, presence) {
         const insideStable = stable.length === 0
             ? undefined
             : newestAdmissible(stable, normalized, row.includePrerelease ?? false);
-        const inside = insideStable ?? newestAdmissible(releases, normalized, row.includePrerelease ?? false);
+        // The DSH engine row admits rc releases by default. Keep alpha and beta
+        // prereleases out of the automatic candidate even though the open floor
+        // accepts them at runtime.
+        const admissibleReleases = row.includePrerelease === true
+            ? releases.filter((release) => {
+                const version = parseVersion(release.version);
+                return (version !== undefined && (!isPrerelease(version) || version.prerelease[0] === 'rc'));
+            })
+            : releases;
+        const inside = insideStable ??
+            newestAdmissible(admissibleReleases, normalized, row.includePrerelease ?? false);
         const newest = newestFrom(releases);
         if (newest === undefined)
             throw new SourceError('the source answered with no usable version');

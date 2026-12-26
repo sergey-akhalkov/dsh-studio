@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { copyRetainedArchives } from './lib/dogfood.ts'
+import { readPublishedDshVersions, resolveLatestDshVersion } from './lib/dsh-releases.ts'
 import { availableBundles, gitBundleSelection, probeNpmBundle } from './lib/install-bundles.ts'
 import { readDshVersions, readJson, rootDir, setupDir } from './lib/workspace.ts'
 
@@ -473,7 +474,9 @@ function main(): number {
   const windowsRoot = process.env.SystemRoot ?? process.env.WINDIR ?? ''
   const powershell51 = join(windowsRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
   const versions = readDshVersions()
-  const dshVersion = process.env.DSH_VERSION ?? versions.runtime
+  const dshVersion =
+    process.env.DSH_VERSION ??
+    resolveLatestDshVersion(versions.enginesDsh, readPublishedDshVersions)
   const localSetupVersion = readJson<{ version: string }>(join(setupDir, 'package.json')).version
   // A DSH release inside the supported range can drop a shipped optional
   // bundle; expect only what this DSH version actually provides.
@@ -2829,8 +2832,8 @@ function main(): number {
       },
     )
 
-    // The installer's allowlist is the enginesDsh range itself: a prerelease
-    // newer than any version list is admitted, and versions outside the range
+    // The installer's allowlist is the open enginesDsh floor itself: a prerelease
+    // newer than any version list is admitted, and versions below the floor
     // are refused before the profile is read. The stub CLI supplies the
     // reported version, so neither run needs a real package install.
     step('the version gate admits an in-range prerelease that was never listed', () => {
@@ -2854,11 +2857,11 @@ function main(): number {
             '-DryRun',
             '-NoHindsight',
           ],
-          { ...env, STUB_DSH_VERSION: '0.2.2-rc.2' },
+          { ...env, STUB_DSH_VERSION: '0.3.1-rc.1' },
           120_000,
         )
         if (result.status !== 0) throw fail(result)
-        for (const fragment of ['DSH 0.2.2-rc.2', 'Dry run: no changes were made']) {
+        for (const fragment of ['DSH 0.3.1-rc.1', 'Dry run: no changes were made']) {
           if (!result.stdout.includes(fragment)) {
             throw new Error(`the in-range run lacks "${fragment}"\n${result.stdout.trim()}`)
           }
@@ -2868,13 +2871,13 @@ function main(): number {
       }
     })
 
-    step('the version gate refuses versions outside the engine range before any change', () => {
+    step('the version gate refuses versions below the engine floor before any change', () => {
       const gateDir = mkdtempSync(join(tmpRoot, 'installer-gate-'))
       try {
         const stub = writeStubCli(gateDir)
         const cases = [
-          { version: '0.2.1-rc.2', problems: [versions.enginesDsh, 'Update DeepSeek Harness'] },
-          { version: '0.3.0', problems: [versions.enginesDsh, 'Update DeepSeek Harness'] },
+          { version: '0.2.2-rc.2', problems: [versions.enginesDsh, 'Update DeepSeek Harness'] },
+          { version: '0.3.0-rc.4', problems: [versions.enginesDsh, 'Update DeepSeek Harness'] },
           { version: 'not-a-version', problems: ['Cannot read DSH version'] },
         ]
         for (const gateCase of cases) {

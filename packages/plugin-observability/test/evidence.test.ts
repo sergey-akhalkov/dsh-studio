@@ -466,7 +466,7 @@ describe('optional Cordis evidence service', () => {
         return () => {}
       },
       connection: { requestRejection: () => undefined },
-      tools: { schemas: () => [] },
+      tools: { getAll: () => [] },
       sessionQuery: query,
       webServer: {
         register() {

@@ -496,7 +496,7 @@ export const INVENTORY = {
             "group": "engine",
             "shape": "range",
             "pinned": null,
-            "range": ">=0.2.2-rc.2 <0.3.0",
+            "range": ">=0.3.0-rc.5",
             "includePrerelease": true,
             "runtime": "dsh",
             "source": {
@@ -517,8 +517,8 @@ export const INVENTORY = {
             },
             "risk": "The app owns the runtime; an update outside the window is unsupported and is reported as needs attention, never as current.",
             "covers": {
-                "@deepseek-ai/dsh-brand": "0.2.2-rc.2",
-                "@deepseek-ai/dsh-sdk-protocol": "0.2.2-rc.2"
+                "@deepseek-ai/dsh-brand": "0.3.0-rc.5",
+                "@deepseek-ai/dsh-sdk-protocol": "0.3.0-rc.5"
             }
         },
         {
@@ -528,7 +528,7 @@ export const INVENTORY = {
             "group": "engine",
             "shape": "range",
             "pinned": null,
-            "range": ">=24.18.0 <25",
+            "range": ">=24.22.3 <25",
             "runtime": "node",
             "source": {
                 "kind": "nodejs"

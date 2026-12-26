@@ -131,7 +131,7 @@ includeHypotheses = true) {
             return { windowRange, corpus, previous };
         }),
     ]);
-    const registry = new Set(ctx.tools.schemas().map((schema) => schema.name));
+    const registry = new Set(ctx.tools.getAll().map((schema) => schema.name));
     // A hypothesis is evaluated over the window it declares, even when another
     // range is requested; distinct windows are read once each and cached.
     const hypothesisValues = new Map();
