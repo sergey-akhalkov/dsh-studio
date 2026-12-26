@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-telegram",
-  "version": "11.0.0-rc28",
+  "version": "11.0.0-rc29",
   "description": "Telegram bridge for one Host plus an optional LAN mesh where every Host is a Connector and Hub candidate with elected quorum leadership, unified sessions, questions and approvals",
   "license": "MIT",
   "icon": "./icon.svg",
