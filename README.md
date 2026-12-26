@@ -76,16 +76,16 @@ A missing optional runtime does not break startup: the affected adapter logs a f
 skill fails only when called, a review reports the missing provider, and everything else keeps
 working. Install the runtimes for the plugins you want.
 
-| Dependency                          | Needed for                                                       | Install                                                                                              |
-| ----------------------------------- | ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| DeepSeek Harness Desktop | Running any plugin; the installer accepts every version at or above the declared open floor | [Download DeepSeek Harness](https://www.deepseek.com/en/harness/)                                    |
-| PowerShell 5.1+ (7 recommended)     | The one-command installer                                        | [Install PowerShell](https://learn.microsoft.com/powershell/scripting/install/installing-powershell) |
-| Git                                 | The installer fetches the setup through a commit-pinned git spec | [Download Git](https://git-scm.com/downloads)                                                        |
-| Node.js with npm                    | Installing the global CLI prerequisite below                     | [Download Node.js](https://nodejs.org/en/download)                                                   |
-| `uv` (includes `uvx`)               | Serena MCP and the local Hindsight runtime                       | [Install uv](https://docs.astral.sh/uv/getting-started/installation/)                                |
-| `@fission-ai/openspec@1.15.0`       | The six OpenSpec skills                                          | `npm install -g @fission-ai/openspec@1.15.0`                                                         |
-| `rtk`                               | The RTK routing rule and skill                                   | [Install RTK](https://github.com/rtk-ai/rtk#installation)                                            |
-| Codex CLI (native plugin)           | The native Codex subagent and the default workflow reviewer      | The installer enables `@deepseek-ai/dsh-subagent-codex`; sign in once with Codex itself              |
+| Dependency                      | Needed for                                                                                  | Install                                                                                              |
+| ------------------------------- | ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| DeepSeek Harness Desktop        | Running any plugin; the installer accepts every version at or above the declared open floor | [Download DeepSeek Harness](https://www.deepseek.com/en/harness/)                                    |
+| PowerShell 5.1+ (7 recommended) | The one-command installer                                                                   | [Install PowerShell](https://learn.microsoft.com/powershell/scripting/install/installing-powershell) |
+| Git                             | The installer fetches the setup through a commit-pinned git spec                            | [Download Git](https://git-scm.com/downloads)                                                        |
+| Node.js with npm                | Installing the global CLI prerequisite below                                                | [Download Node.js](https://nodejs.org/en/download)                                                   |
+| `uv` (includes `uvx`)           | Serena MCP and the local Hindsight runtime                                                  | [Install uv](https://docs.astral.sh/uv/getting-started/installation/)                                |
+| `@fission-ai/openspec@1.15.0`   | The six OpenSpec skills                                                                     | `npm install -g @fission-ai/openspec@1.15.0`                                                         |
+| `rtk`                           | The RTK routing rule and skill                                                              | [Install RTK](https://github.com/rtk-ai/rtk#installation)                                            |
+| Codex CLI (native plugin)       | The native Codex subagent and the default workflow reviewer                                 | The installer enables `@deepseek-ai/dsh-subagent-codex`; sign in once with Codex itself              |
 
 ## What the setup installs
 
