@@ -23473,6 +23473,7 @@ export function apply(ctx, config = {}, observers) {
                         session: sessionId,
                         ...(startTurn === undefined ? {} : { turn: startTurn }),
                         ...(entrySignal === undefined ? {} : { signal: entrySignal }),
+                        diagnostic: true,
                     };
                 preparedHistory = await prepareCompleteHistory();
                 if (cancelled())

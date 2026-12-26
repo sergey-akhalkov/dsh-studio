@@ -28558,6 +28558,7 @@ export function apply(
                 session: sessionId,
                 ...(startTurn === undefined ? {} : { turn: startTurn }),
                 ...(entrySignal === undefined ? {} : { signal: entrySignal }),
+                diagnostic: true,
               }
         preparedHistory = await prepareCompleteHistory()
         if (cancelled()) throw stoppedReview()
