@@ -368,6 +368,7 @@ import {
 } from './review-scheduler.js'
 import {
   changedInputPaths,
+  containsHarnessState,
   createReviewSnapshot,
   discardReviewSnapshot,
   type InputSignature,
@@ -5946,6 +5947,22 @@ export function apply(
     }
     const proveSelection = (change: string, context: Readonly<Record<string, unknown>>): void => {
       if (!CHANGE_NAME.test(change)) return
+      const root = `openspec/changes/${change}`
+      const walkArtifacts = (directory: string): void => {
+        try {
+          for (const entry of readdirSync(join(workspace, ...root.split('/'), ...directory.split('/').filter(Boolean)), {
+            withFileTypes: true,
+          })) {
+            const path = directory === '' ? entry.name : `${directory}/${entry.name}`
+            if (path === 'reviews' || path.startsWith('reviews/') || containsHarnessState(path)) continue
+            if (entry.isDirectory()) walkArtifacts(path)
+            else if (entry.isFile()) prove(`${root}/${path}`)
+          }
+        } catch {
+          // A missing change directory leaves the existing proofs in place.
+        }
+      }
+      walkArtifacts('')
       prove(`openspec/changes/${change}/tasks.md`)
       prove('openspec/review-approval.json')
       prove('.dsh/workflows/pending-publications.json')

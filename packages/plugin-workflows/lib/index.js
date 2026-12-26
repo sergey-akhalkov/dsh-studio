@@ -65,7 +65,7 @@ import { resolveReviewDisplay, startReviewDisplay } from './review-notice.js';
 import { createPolicyRecoveryStore, isCyberPolicyRecord, policyRecordFingerprint, policyRecoveryBindingKey, policyReviewerFingerprint, } from './review-policy.js';
 import { publishedReviewRunId, publishedReviewState, readUnitReviewRecord, recordedReviewIdentity, resumeCandidateFor, resumeCandidateMatches, reviewKeyOfContext, supersedeInterruptedReviews, } from './review-restart.js';
 import { ReviewScheduler, } from './review-scheduler.js';
-import { changedInputPaths, createReviewSnapshot, discardReviewSnapshot, invalidatePreparedReviewInputs, mergeReviewThread, readReviewThreadSequenceStrict, reviewInputTree, SNAPSHOT_DIR, scopedReviewTree, signatureHash, } from './review-snapshot.js';
+import { changedInputPaths, containsHarnessState, createReviewSnapshot, discardReviewSnapshot, invalidatePreparedReviewInputs, mergeReviewThread, readReviewThreadSequenceStrict, reviewInputTree, SNAPSHOT_DIR, scopedReviewTree, signatureHash, } from './review-snapshot.js';
 import { createSettledReviewCache, discardSettledReview, enrichLiveReviewDiagnostics, enrichSettledReviewDiagnostics, integrationReviewEvidence, MAX_RETAINED_REVIEWS, mergeSettledReviews, reconcileDueReviews, retainDueReview, retainSettledReview, reviewStartCommand, assignmentReviewStatus as reviewStatusAssignmentStatus, live as reviewStatusLive, sectionVerdicts as reviewStatusSectionVerdicts, settled as reviewStatusSettled, summaries as reviewStatusSummaries, settledFromRecords, settledReviewsForChange, settledReviewCovers, uncoveredDueReviews, } from './review-status.js';
 import { addViolation, clearReviewOutcomePhases, completeNotApplicable, createRun, DEFAULT_MAX_RUNS, incrementTurnBlocks, interruptEndedRun, isOpenRun, listAuthenticatedRuns, listAuthenticatedRunsReporting, liveSlotCount, MAX_CONTEXT_BYTES, mergeReviewPhases, pruneRuns, readAuthenticatedRun, readRunStoreProof, resetReviewActivation, resetReviewAttemptPhases, reviewContextWithinBound, runFailure, runStoreRevision, runsDirectoryProbe, sameWorkspace, setRunStatus, settleStep, stampReviewPhase, storedRuns, workspaceStoreKey, writeRun, writeRunSync, } from './runs.js';
 import { ObservedOwnerIntakeRetry, OwnershipTrackingOwnerIntakeFileStorage, ownerIntakeReadOnlyDecision, readOwnerIntakeStateReadOnly, readOwnerIntakeStateReadOnlySync, } from './runtime/integration-owner-intake.js';
@@ -4485,6 +4485,26 @@ export function apply(ctx, config = {}, observers) {
         const proveSelection = (change, context) => {
             if (!CHANGE_NAME.test(change))
                 return;
+            const root = `openspec/changes/${change}`;
+            const walkArtifacts = (directory) => {
+                try {
+                    for (const entry of readdirSync(join(workspace, ...root.split('/'), ...directory.split('/').filter(Boolean)), {
+                        withFileTypes: true,
+                    })) {
+                        const path = directory === '' ? entry.name : `${directory}/${entry.name}`;
+                        if (path === 'reviews' || path.startsWith('reviews/') || containsHarnessState(path))
+                            continue;
+                        if (entry.isDirectory())
+                            walkArtifacts(path);
+                        else if (entry.isFile())
+                            prove(`${root}/${path}`);
+                    }
+                }
+                catch {
+                    // A missing change directory leaves the existing proofs in place.
+                }
+            };
+            walkArtifacts('');
             prove(`openspec/changes/${change}/tasks.md`);
             prove('openspec/review-approval.json');
             prove('.dsh/workflows/pending-publications.json');
