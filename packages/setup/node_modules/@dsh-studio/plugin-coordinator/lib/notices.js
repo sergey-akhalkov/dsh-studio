@@ -24,6 +24,10 @@ export function coordinatorNotice(text, summary, id) {
 export function deliveryNoticeId(topicId, sessionId) {
     return `coordinator-outcome:${topicId}:${sessionId}`;
 }
+/** Stable notice identity for the question sent to one coordinator generation. */
+export function questionNoticeId(topicId, sessionId) {
+    return `coordinator-question:${topicId}:${sessionId}`;
+}
 /**
  * Deliver one coordination notice: a working agent receives injected context,
  * an idle agent one follow-up turn when allowed. Returns whether the agent

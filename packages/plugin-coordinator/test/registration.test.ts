@@ -275,7 +275,7 @@ describe('coordinator creation and reuse', () => {
 })
 
 describe('quiet and immediate rotation', () => {
-  it('defers a quiet threshold while topics are open and rotates once they close', async () => {
+  it('defers quiet turnover until the next escalation after open topics close', async () => {
     const { harness, b, managerId, topicId } = await firstEscalation()
     harness.tokenMeter.setRatio(managerId, 0.6)
     const second = await harness.escalate(b, 'Who reviews?', 'parser')
@@ -287,13 +287,20 @@ describe('quiet and immediate rotation', () => {
     const results = await closeBothTopics(harness, managerId, [topicId, second.topicId ?? ''])
     expect(results[0]?.text).toContain(topicId)
     expect(results[1]?.settled).toBe(true)
-    expect(results[1]?.text).toContain('processed')
-    expect(results[1]?.text).not.toContain(second.topicId ?? '')
-    expect(results[1]?.text).not.toContain('settled by the coordinator')
+    expect(results[1]?.text).toContain(second.topicId ?? '')
+    expect(harness.board.currentManager(WORKSPACE)).toMatchObject({
+      sessionId: managerId,
+      rotationPending: true,
+    })
+    expect(harness.agents.created).toHaveLength(1)
+
+    const next = await harness.escalate(b, 'Who verifies the parser?', 'parser')
+    expect(next.coordinator).toBeDefined()
     const successor = harness.board.currentManager(WORKSPACE)
     expect(successor?.sessionId).not.toBe(managerId)
     expect(successor?.number).toBe(2)
     expect(harness.board.managerOf(managerId)?.status).toBe('retired')
+    expect(harness.agents.created).toHaveLength(2)
     // The successor reads the durable board, not the predecessor's transcript.
     const scopeText = harness.agents.scopes.get(successor?.sessionId ?? '')?.boardText() ?? ''
     expect(scopeText).toContain(second.topicId ?? '')
@@ -301,39 +308,49 @@ describe('quiet and immediate rotation', () => {
     expect(harness.agents.get(managerId)?.session.id).toBe(managerId)
   })
 
-  it('rotates at the quiet pressure threshold with zero open topics, and not below it', async () => {
+  it('turns over at quiet pressure only when the next escalation needs a manager', async () => {
     for (const [ratio, rotates] of [
       [0.6, true],
       [0.59, false],
     ] as const) {
-      const { harness, managerId, topicId } = await firstEscalation()
+      const { harness, b, managerId, topicId } = await firstEscalation()
       await closeBothTopics(harness, managerId, [topicId])
       expect(harness.board.currentManager(WORKSPACE)?.sessionId).toBe(managerId)
       harness.tokenMeter.setRatio(managerId, ratio)
       await harness.coordinator.evaluate()
+      expect(harness.board.currentManager(WORKSPACE)?.sessionId).toBe(managerId)
+      expect(harness.agents.created).toHaveLength(1)
+      await harness.escalate(b, 'Who verifies the parser?', 'parser')
       expect(harness.board.currentManager(WORKSPACE)?.sessionId === managerId).toBe(!rotates)
+      expect(harness.agents.created).toHaveLength(rotates ? 2 : 1)
     }
   })
 
-  it('rotates at the turn and idle thresholds and not one unit before them', async () => {
+  it('keeps an empty workspace manager until a later escalation reaches a quiet threshold', async () => {
     {
-      const { harness, managerId, topicId } = await firstEscalation()
+      const { harness, b, managerId, topicId } = await firstEscalation()
       await closeBothTopics(harness, managerId, [topicId])
       harness.agents.turns.set(managerId, 39)
       await harness.coordinator.evaluate()
       expect(harness.board.currentManager(WORKSPACE)?.sessionId).toBe(managerId)
       harness.agents.turns.set(managerId, 40)
       await harness.coordinator.evaluate()
+      expect(harness.board.currentManager(WORKSPACE)?.sessionId).toBe(managerId)
+      expect(harness.agents.created).toHaveLength(1)
+      await harness.escalate(b, 'Who verifies the parser?', 'parser')
       expect(harness.board.currentManager(WORKSPACE)?.sessionId).not.toBe(managerId)
     }
     {
-      const { harness, managerId, topicId } = await firstEscalation()
+      const { harness, b, managerId, topicId } = await firstEscalation()
       await closeBothTopics(harness, managerId, [topicId])
       harness.clock.advance(119 * 60_000)
       await harness.coordinator.evaluate()
       expect(harness.board.currentManager(WORKSPACE)?.sessionId).toBe(managerId)
       harness.clock.advance(60_000)
       await harness.coordinator.evaluate()
+      expect(harness.board.currentManager(WORKSPACE)?.sessionId).toBe(managerId)
+      expect(harness.agents.created).toHaveLength(1)
+      await harness.escalate(b, 'Who verifies the parser?', 'parser')
       expect(harness.board.currentManager(WORKSPACE)?.sessionId).not.toBe(managerId)
     }
   })
@@ -361,7 +378,7 @@ describe('quiet and immediate rotation', () => {
     }
   })
 
-  it('triggers generation turnover at a quiet point even while the manager is live', async () => {
+  it('turns over an empty generation lazily on the next escalation', async () => {
     {
       const { harness, managerId, topicId } = await firstEscalation()
       harness.agents.live.delete('root-a')
@@ -373,7 +390,13 @@ describe('quiet and immediate rotation', () => {
       })
       const agent = managerAgent(harness, managerId)
       await harness.decide(agent, topicId, { outcome: 'status quo' })
+      expect(harness.board.currentManager(WORKSPACE)?.sessionId).toBe(managerId)
+      expect(harness.agents.created).toHaveLength(1)
+      harness.root('root-c', { status: 'running' })
+      const nextRoot = harness.root('root-d', { status: 'running' })
+      await harness.escalate(nextRoot, 'Who verifies the parser?', 'parser')
       expect(harness.board.currentManager(WORKSPACE)?.sessionId).not.toBe(managerId)
+      expect(harness.agents.created).toHaveLength(2)
     }
     {
       const { harness, managerId, topicId } = await firstEscalation()
@@ -381,12 +404,13 @@ describe('quiet and immediate rotation', () => {
       harness.agents.live.delete('root-a')
       harness.agents.live.delete('root-b')
       await harness.coordinator.evaluate()
-      expect(harness.board.currentManager(WORKSPACE)?.sessionId).not.toBe(managerId)
+      expect(harness.board.currentManager(WORKSPACE)?.sessionId).toBe(managerId)
+      expect(harness.agents.created).toHaveLength(1)
     }
   })
 
-  it('rotates after the configured consecutive failures and resets on a successful turn', async () => {
-    const { harness, managerId } = await firstEscalation()
+  it('retires after consecutive failures, resets on success, and replaces only on demand', async () => {
+    const { harness, b, managerId } = await firstEscalation()
     await harness.coordinator.recordTurnResult(managerId, true)
     expect(harness.board.managerOf(managerId)?.failures).toBe(1)
     await harness.coordinator.recordTurnResult(managerId, false)
@@ -396,8 +420,12 @@ describe('quiet and immediate rotation', () => {
     expect(harness.board.currentManager(WORKSPACE)?.sessionId).toBe(managerId)
     await harness.coordinator.recordTurnResult(managerId, true)
     expect(harness.board.managerOf(managerId)?.status).toBe('retired')
-    const successor = harness.board.currentManager(WORKSPACE)
-    expect(successor?.sessionId).not.toBe(managerId)
+    expect(harness.board.currentManager(WORKSPACE)).toBeUndefined()
+    expect(harness.agents.created).toHaveLength(1)
+    const next = await harness.escalate(b, 'Who verifies after the failures?', 'parser')
+    expect(next.coordinator).toBeDefined()
+    expect(harness.board.currentManager(WORKSPACE)?.sessionId).toBe(next.coordinator)
+    expect(harness.board.currentManager(WORKSPACE)?.sessionId).not.toBe(managerId)
     expect(harness.agents.created).toHaveLength(2)
   })
 

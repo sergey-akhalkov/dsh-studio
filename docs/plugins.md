@@ -685,7 +685,7 @@ managers, and subagents are excluded; pinning has no effect on eligibility. When
 running, escalation returns exactly `{"text":"no peers"}` before manager selection: it creates or
 resumes no coordinator, records no topic or claim, sends no notice, and wakes nobody. A subagent, or
 any caller whose root is not itself, is declined with a pointer to its root. Sessions in another
-workspace or another Host never count as peers, produce a notice, or share the lease table. The plugin
+workspace or another Host never count as peers, produce a notice, or share recorded holders. The plugin
 records the asker and every selected peer exactly once as participants, and reports `escalated` and
 sends opening notices only after the coordinator accepts the question. Opening notices are transient:
 each is injected only into a selected peer still running in the workspace at dispatch; an idle peer
@@ -707,12 +707,14 @@ accepting successor receives that same open topic without a second question reco
 closes once as `unavailable` with no opening notices when no successor can be selected.
 
 A quiet point is zero open topics. When a manager reaches the quiet pressure, turn, or idle threshold,
-or when none of its coordinated roots is live (generation turnover), rotation waits for the board to
-close its open topics; when the board already has none, it turns over immediately. The hard pressure
+or when none of its coordinated roots is live (generation turnover), quiet turnover waits for the
+board to close its open topics and happens lazily on the next eligible escalation. An empty workspace
+keeps its idle manager instead of creating pinned successor sessions on a timer. The hard pressure
 threshold rotates immediately, including with topics open; the consecutive-failure threshold retires
-a manager whose failed turn has already settled its topics. The successor is a fresh pinned root with
-the next number that reads the durable board, including open topics, decisions, and lease holders;
-the predecessor's transcript is not copied. Retirement leaves the predecessor readable, does not
+a manager whose failed turn has already settled its topics, and the next escalation selects its
+successor. The successor is a fresh pinned root with the next number that reads the durable board,
+including open topics, decisions, and recorded holders; the predecessor's transcript is not copied.
+Retirement leaves the predecessor readable, does not
 archive it, and a retired manager can no longer publish an outcome. Every live board read by an agent
 or tool, including dynamic system context, handover, and `decide` results, requires the recipient to
 be the workspace's current manager with a live agent in that workspace on the same Host. A moved or
@@ -722,10 +724,12 @@ topic or decision details and changes nothing; a decision already processed befo
 returns a neutral confirmation without board data.
 
 **Autonomous decisions.** The coordinator's scoped prompt carries the board on every model step and
-tells it to decide and publish without asking the user. Its scoped `tools.guard` denies
-`ask_user_question` for that agent only. The coordinator publishes with
+tells it to decide and publish without asking the user. The board lists the ten oldest open topics
+first, with each question bounded to 1,200 characters. Its scoped `tools.guard` denies
+`ask_user_question` for that agent only. Only the escalating root becomes a claimant; the current
+protocol has no separate position or claim call for another participant. The coordinator publishes with
 `action: "decide"`, the `topicId`, an optional `holder`, and a short `outcome`; the plugin records the
-decision, applies the lease outcome, closes the topic, and only then notifies the participating roots.
+decision, records the holder, closes the topic, and only then notifies the participating roots.
 Outcomes are injected into running participants; only an idle asker may be woken by `followup`. An
 outcome for any other idle participant stays durably pending without `deliveredAt` or a wake-up until
 that root is running again. The same role and activity rules apply to decisions, fallback outcomes,
@@ -737,9 +741,10 @@ pending and retryable. A message the user types into the coordinator's own chat 
 message and an external constraint; the coordinator continues without requesting a reply. A late or
 repeated decision cannot replace a recorded outcome.
 
-**Authority.** Decisions are advisory except for the plugin's own lease table. A coordination decision
-never authorizes a destructive action: approval stays with the acting Session's ordinary approval
-path, and the outcome notice says so.
+**Authority.** Decisions and recorded holders are advisory. A holder remains recorded until a later
+decision changes it, but the plugin does not lock files, block another root from acting, or verify that
+a root obeys. A coordination decision never authorizes a destructive action: approval stays with the
+acting Session's ordinary approval path, and the outcome notice says so.
 
 **Fallback.** At 30 minutes unanswered, or as soon as the manager is unavailable (it cannot resume or
 has left the workspace), a coordinator turn fails, or the coordinator rejects question delivery, the
@@ -752,7 +757,11 @@ manager unavailability and fails the call instead. The current holder keeps the 
 resource stays unassigned on a tie, write scope cannot expand, the reason is recorded once, and the
 affected roots receive the same notice the coordinator would have sent subject to the role and
 activity rules above; a late answer is refused. An unanswered topic uses its original opening time, so a
-Host restart applies an already-due deadline. The board lives in a per-Host storage domain
+Host restart applies an already-due deadline. If publication is interrupted before the question reaches
+the coordinator, periodic evaluation restores the missing records and sends the question with the
+stable identity `coordinator-question:<topicId>:<managerSessionId>`. A receipt already in the Session
+log or inbox is not sent again, including a question accepted by an earlier version with a random ID
+whose coordinator summary names that topic. An unaccepted send is retried until the deadline. The board lives in a per-Host storage domain
 (`dsh_studio_coordinator_<profile>_<digest>`, a storage unit name stable across that Host's
 restarts) with manager, topic, message, decision, and claim records; a restart reconstructs it
 before the first selection or deadline evaluation, and a Host with another profile sharing the same
@@ -766,7 +775,8 @@ existing 16 px leading cell, in `var(--dsw-alias-label-tertiary)`, with the acce
 `Coordinator session`. The mark has no background, badge, or title prefix; the shell's stock running
 spinner replaces the whole leading seat while the Session works, and an ordinary Session with a
 similar title keeps its own state dot. The Client learns the identity by batching row Session IDs to the
-read route `/api/coordinator/sessions` and matching the returned IDs, never by parsing titles.
+read route `/api/coordinator/sessions` in batches of at most 100 and matching the returned IDs, never
+by parsing titles.
 
 **Configuration.** The setup row ships `quietPressurePercent: 60`, `immediatePressurePercent: 85`,
 `quietTurns: 40`, `idleMinutes: 120`, `consecutiveFailures: 2`, and `answerMinutes: 30`. These are the

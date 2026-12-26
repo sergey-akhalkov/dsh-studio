@@ -9,6 +9,13 @@ import { type CoordinatorScope } from './scope.js';
  * while tests drive the same rules with fakes.
  */
 /** The Session facts the coordinator reads. */
+interface HostNoticeLike {
+    readonly id?: unknown;
+    readonly source?: {
+        readonly kind?: unknown;
+        readonly summary?: unknown;
+    };
+}
 export interface HostSessionLike {
     readonly id: string;
     readonly header?: {
@@ -16,18 +23,12 @@ export interface HostSessionLike {
         readonly origin?: string;
     };
     /** The messages the Session already accepted; a real Session exposes `deriveMessages`. */
-    deriveMessages?(): readonly {
-        readonly id?: unknown;
-    }[];
+    deriveMessages?(): readonly HostNoticeLike[];
 }
 /** The accessible pending inbox queues of a live Agent. */
 export interface HostInboxLike {
-    readonly nextStep?: readonly {
-        readonly id?: unknown;
-    }[];
-    readonly nextTurn?: readonly {
-        readonly id?: unknown;
-    }[];
+    readonly nextStep?: readonly HostNoticeLike[];
+    readonly nextTurn?: readonly HostNoticeLike[];
 }
 /** The Agent members the coordinator drives. */
 export interface HostAgentLike {
@@ -167,8 +168,9 @@ export declare class Coordinator {
     decide(caller: HostAgentLike, input: DecisionInput): Promise<DecisionOutcome>;
     /**
      * Evaluate interrupted escalation publication, interrupted closes,
-     * deadlines, deferred rotations, and pending deliveries to live recipients.
-     * Called by the Host timer and by tests with a controlled clock.
+     * deadlines, immediate handover with open work, and pending deliveries.
+     * Quiet turnover waits for the next escalation. Called by the Host timer
+     * and by tests with a controlled clock.
      */
     evaluate(): Promise<void>;
     /**
@@ -185,3 +187,4 @@ export declare class Coordinator {
 }
 /** Whether one raw coordinator tool argument names a known action. */
 export declare function coordinatorAction(value: unknown): 'escalate' | 'decide' | undefined;
+export {};

@@ -1,10 +1,14 @@
-import { coordinatorSessionsUrl, decodeCoordinatorIds } from '../host/session-lookup.ts'
+import {
+  coordinatorSessionsUrl,
+  decodeCoordinatorIds,
+  MAX_LOOKUP_SESSIONS,
+} from '../host/session-lookup.ts'
 
 /**
  * One shared poll for the Session rows' coordinator identity. Every mounted
- * sidebar row names its Session ID and the store sends one bounded batch read,
- * so opening many rows never multiplies requests. A failed read keeps the last
- * known state.
+ * sidebar row names its Session ID and one poll reads bounded batches of at
+ * most 100 IDs, so opening many rows never multiplies polling timers. A failed
+ * read keeps the last known state.
  */
 
 /** Coordinator identity changes only when a manager is created or retired. */
@@ -64,9 +68,15 @@ export function createCoordinatorLookup(options: CoordinatorLookupOptions = {}):
     if (sessions.length === 0) return
     inFlight = true
     try {
-      const body = await read(coordinatorSessionsUrl(sessions))
+      const next = new Set<string>()
+      for (let index = 0; index < sessions.length; index += MAX_LOOKUP_SESSIONS) {
+        const body = await read(
+          coordinatorSessionsUrl(sessions.slice(index, index + MAX_LOOKUP_SESSIONS)),
+        )
+        for (const id of decodeCoordinatorIds(body)) next.add(id)
+      }
       if (disposed) return
-      publish(new Set(decodeCoordinatorIds(body)))
+      publish(next)
     } catch {
       // A failed read keeps the last known identity: the mark never blinks off.
     } finally {

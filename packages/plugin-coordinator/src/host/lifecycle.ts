@@ -9,7 +9,7 @@ import {
   type TopicRecord,
 } from './board.js'
 import type { CoordinatorConfig } from './config.js'
-import { deliverNotice, deliveryNoticeId } from './notices.js'
+import { deliverNotice, deliveryNoticeId, questionNoticeId } from './notices.js'
 import { type CoordinatorScope, installCoordinatorScope } from './scope.js'
 import { coordinatorTitle } from './session-lookup.js'
 
@@ -21,6 +21,14 @@ import { coordinatorTitle } from './session-lookup.js'
  */
 
 /** The Session facts the coordinator reads. */
+interface HostNoticeLike {
+  readonly id?: unknown
+  readonly source?: {
+    readonly kind?: unknown
+    readonly summary?: unknown
+  }
+}
+
 export interface HostSessionLike {
   readonly id: string
   readonly header?: {
@@ -28,13 +36,13 @@ export interface HostSessionLike {
     readonly origin?: string
   }
   /** The messages the Session already accepted; a real Session exposes `deriveMessages`. */
-  deriveMessages?(): readonly { readonly id?: unknown }[]
+  deriveMessages?(): readonly HostNoticeLike[]
 }
 
 /** The accessible pending inbox queues of a live Agent. */
 export interface HostInboxLike {
-  readonly nextStep?: readonly { readonly id?: unknown }[]
-  readonly nextTurn?: readonly { readonly id?: unknown }[]
+  readonly nextStep?: readonly HostNoticeLike[]
+  readonly nextTurn?: readonly HostNoticeLike[]
 }
 
 /** The Agent members the coordinator drives. */
@@ -366,23 +374,33 @@ export class Coordinator {
    * after a failed `deliveredAt` write must not send the same durable outcome
    * twice, and the per-topic notice identity is stable across retries.
    */
-  #noticeConsumed(agent: HostAgentLike, noticeId: string): boolean {
+  #noticeMatching(agent: HostAgentLike, matches: (message: HostNoticeLike) => boolean): boolean {
     try {
-      if (agent.session.deriveMessages?.().some((message) => message.id === noticeId) === true) {
-        return true
-      }
+      if (agent.session.deriveMessages?.().some(matches) === true) return true
     } catch {
       // An unreadable Session log still leaves the inbox queues to check.
     }
     try {
       const inbox = agent.inbox
-      return (
-        inbox?.nextStep?.some((message) => message.id === noticeId) === true ||
-        inbox?.nextTurn?.some((message) => message.id === noticeId) === true
-      )
+      return inbox?.nextStep?.some(matches) === true || inbox?.nextTurn?.some(matches) === true
     } catch {
       return false
     }
+  }
+
+  #noticeConsumed(agent: HostAgentLike, noticeId: string): boolean {
+    return this.#noticeMatching(agent, (message) => message.id === noticeId)
+  }
+
+  /** Match both the stable ID and the coordinator summary used by legacy random-ID questions. */
+  #questionConsumed(agent: HostAgentLike, topicId: string, noticeId: string): boolean {
+    const summary = `Coordination topic ${topicId}`
+    return this.#noticeMatching(
+      agent,
+      (message) =>
+        message.id === noticeId ||
+        (message.source?.kind === 'coordinator' && message.source.summary === summary),
+    )
   }
 
   /**
@@ -602,7 +620,7 @@ export class Coordinator {
       // A manager resumed by ordinary chat still gets its role and guard, and
       // its pressure, turn, idle, and turnover thresholds are re-applied here.
       const immediate = this.#immediateDue(manager, agent)
-      const quiet = immediate || this.#quietDue(manager, agent)
+      const quiet = immediate || manager.rotationPending || this.#quietDue(manager, agent)
       const open = this.#deps.board.openTopics(workspace).length
       if (immediate || (quiet && open === 0)) return await this.#succeed(manager, open > 0)
       if (quiet && !manager.rotationPending) {
@@ -652,6 +670,23 @@ export class Coordinator {
       fallback ? 'Coordination fallback outcome' : 'Coordination decision',
       deliveryNoticeId(topic.id, agent.session.id),
       { idle: agent.session.id === topic.asker ? 'followup' : 'skip' },
+    )
+  }
+
+  /**
+   * Send the question to one live coordinator. The per-generation notice ID
+   * makes retries idempotent after an interrupted publication or restart.
+   */
+  #sendQuestion(topic: TopicRecord, agent: HostAgentLike): Promise<boolean> {
+    const id = questionNoticeId(topic.id, agent.session.id)
+    if (this.#questionConsumed(agent, topic.id, id)) return Promise.resolve(true)
+    return deliverNotice(
+      agent,
+      `New coordination topic ${topic.id} from ${topic.asker}${
+        topic.resource === undefined ? '' : ` about ${topic.resource}`
+      }: ${bound(topic.question, 1200)}\nPublish one outcome with the coordinator tool: action \`decide\`, topicId \`${topic.id}\`.`,
+      `Coordination topic ${topic.id}`,
+      id,
     )
   }
 
@@ -777,13 +812,7 @@ export class Coordinator {
             }
             return this.#unavailableOutcome(topic)
           }
-          const accepted = await deliverNotice(
-            live,
-            `New coordination topic ${topic.id} from ${topic.asker}${
-              resource === undefined ? '' : ` about ${resource}`
-            }: ${bound(question, 1200)}\nPublish one outcome with the coordinator tool: action \`decide\`, topicId \`${topic.id}\`.`,
-            `Coordination topic ${topic.id}`,
-          )
+          const accepted = await this.#sendQuestion(topic, live)
           if (!accepted) {
             await this.#closeTopicLocked(topic.id, { kind: 'fallback', reason: 'failure' })
             return this.#unavailableOutcome(topic)
@@ -863,7 +892,7 @@ export class Coordinator {
     if (holder === undefined) {
       return `No root is assigned ${topic.resource}; it stays unassigned and no root gains write scope.`
     }
-    return `${holder} holds ${topic.resource} for this turn; the other roots continue without it. Write scope is unchanged.`
+    return `${holder} is recorded as holder of ${topic.resource} until a later decision changes it. This is advisory and does not block other roots from acting.`
   }
 
   /** The state-quo fallback outcome for one reason. */
@@ -931,7 +960,6 @@ export class Coordinator {
       })
     })
     if (result === undefined) return { settled: false, text: DECISION_REFUSAL }
-    await this.#withLock(manager.workspace, () => this.#rotateIfQuiet(manager.workspace))
     if (this.#authorizedCoordinator(manager.workspace, caller.session.id) === undefined) {
       return { settled: result.settled, text: DECISION_PROCESSED }
     }
@@ -948,9 +976,9 @@ export class Coordinator {
       topic.resource === undefined
         ? undefined
         : this.#deps.board.claim(topic.workspace, topic.resource)
-    // A recovered older decision must not take a lease that a newer outcome
-    // already assigned to another holder.
-    const newerLease = claim?.leasedAt !== undefined && claim.leasedAt > decision.at
+    // New decisions receive strictly increasing logical times. Treat an equal
+    // recorded time as newer too so legacy rows cannot roll a holder backward.
+    const newerLease = claim?.leasedAt !== undefined && claim.leasedAt >= decision.at
     if (claim !== undefined && !newerLease) {
       await this.#deps.board.putClaim({
         ...claim,
@@ -1021,7 +1049,7 @@ export class Coordinator {
       reason,
       ...(holder === undefined ? {} : { holder }),
       outcome: this.#fallbackOutcome(topic, holder, reason),
-      at: this.#deps.now(),
+      at: this.#deps.board.nextDecisionAt(topic.workspace, this.#deps.now()),
     }
     await this.#deps.board.putDecision(decision)
     await this.#finishClose(topic, decision)
@@ -1095,7 +1123,7 @@ export class Coordinator {
       }
     }
     const holder = request.holder ?? claim?.holder
-    const at = this.#deps.now()
+    const at = this.#deps.board.nextDecisionAt(topic.workspace, this.#deps.now())
     const decision: DecisionRecord = {
       id: `decision-${randomUUID()}`,
       topicId: topic.id,
@@ -1111,7 +1139,11 @@ export class Coordinator {
     await this.#finishClose(topic, decision)
     // The manager record is written inside the same serialized close, from the
     // generation that was current when this topic was settled.
-    await this.#deps.board.putManager({ ...manager, failures: 0, lastActivityAt: at })
+    await this.#deps.board.putManager({
+      ...manager,
+      failures: 0,
+      lastActivityAt: this.#deps.now(),
+    })
     return { settled: true, text: this.#outcomeText(decision) }
   }
 
@@ -1127,21 +1159,6 @@ export class Coordinator {
       // generation roots, and question message survive the coordinator change.
       await this.#repairTopic(topic)
       await this.#closeTopicLocked(topic.id, { kind: 'fallback', reason })
-    }
-  }
-
-  /** Rotate a pending quiet point once the board has no open topics. */
-  async #rotateIfQuiet(workspace: string): Promise<void> {
-    const manager = this.#deps.board.currentManager(workspace)
-    if (manager === undefined || !manager.rotationPending) return
-    if (this.#deps.board.openTopics(workspace).length > 0) return
-    try {
-      await this.#succeed(manager, false)
-    } catch (error) {
-      this.#log(
-        `coordinator: the quiet rotation of ${manager.sessionId} failed (${error instanceof Error ? error.message : String(error)})`,
-      )
-      await this.#deps.board.putManager({ ...manager, rotationPending: false })
     }
   }
 
@@ -1216,8 +1233,9 @@ export class Coordinator {
 
   /**
    * Evaluate interrupted escalation publication, interrupted closes,
-   * deadlines, deferred rotations, and pending deliveries to live recipients.
-   * Called by the Host timer and by tests with a controlled clock.
+   * deadlines, immediate handover with open work, and pending deliveries.
+   * Quiet turnover waits for the next escalation. Called by the Host timer
+   * and by tests with a controlled clock.
    */
   async evaluate(): Promise<void> {
     const deadline = this.#deps.config.answerMinutes * 60_000
@@ -1234,7 +1252,21 @@ export class Coordinator {
           return
         }
         if (current.status !== 'open') return
-        if (this.#deps.now() - current.openedAt < deadline) return
+        if (this.#deps.now() - current.openedAt < deadline) {
+          const manager = this.#deps.board.currentManager(current.workspace)
+          const live =
+            manager === undefined
+              ? undefined
+              : this.#authorizedCoordinator(current.workspace, manager.sessionId)
+          if (live === undefined) return
+          const accepted = await this.#sendQuestion(current, live)
+          if (!accepted) {
+            this.#log(
+              `coordinator: the question of ${current.id} was not accepted; delivery will be retried`,
+            )
+          }
+          return
+        }
         await this.#closeTopicLocked(current.id, { kind: 'fallback', reason: 'timeout' })
       })
     }
@@ -1259,12 +1291,14 @@ export class Coordinator {
         const immediate = this.#immediateDue(now, agent)
         const quiet = this.#quietDue(now, agent)
         if (quiet && open > 0 && !now.rotationPending) {
-          // Defer the quiet point: rotation happens when the last topic closes.
+          // Defer the quiet point until the topics close and another escalation arrives.
           await this.#deps.board.putManager({ ...now, rotationPending: true })
         }
-        if (!immediate && !(quiet && open === 0) && !(now.rotationPending && open === 0)) return
+        // Quiet turnover is lazy: the next escalation replaces the manager
+        // when it needs one. Hard pressure with open work still hands over now.
+        if (!immediate || open === 0) return
         try {
-          await this.#succeed(now, open > 0)
+          await this.#succeed(now, true)
         } catch (error) {
           this.#log(
             `coordinator: the rotation of ${now.sessionId} failed (${error instanceof Error ? error.message : String(error)})`,
@@ -1293,7 +1327,6 @@ export class Coordinator {
       const at = this.#deps.now()
       if (!failed) {
         await this.#deps.board.putManager({ ...current, failures: 0, lastActivityAt: at })
-        await this.#rotateIfQuiet(current.workspace)
         return
       }
       const updated: ManagerRecord = {
@@ -1305,14 +1338,8 @@ export class Coordinator {
       // A manager whose turn errored cannot answer its outstanding topics.
       await this.#closeOpenTopics(updated, 'failure')
       if (updated.failures < this.#deps.config.consecutiveFailures) return
-      try {
-        await this.#succeed(updated, false)
-      } catch (error) {
-        this.#log(
-          `coordinator: ${updated.sessionId} failed twice and could not be replaced (${error instanceof Error ? error.message : String(error)})`,
-        )
-        await this.#deps.board.putManager({ ...updated, status: 'retired' })
-      }
+      // Replace a failed manager lazily, with the next escalation.
+      await this.#deps.board.putManager({ ...updated, status: 'retired' })
     })
   }
 
