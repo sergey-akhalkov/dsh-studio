@@ -12859,6 +12859,7 @@ export function apply(
       readonly turn?: number
       readonly signal?: AbortSignal
       readonly trace?: PhaseTrace
+      readonly diagnostic?: boolean
     },
   ): Promise<() => Promise<void>> => {
     const stopped = (): boolean =>
@@ -12867,7 +12868,8 @@ export function apply(
     const noop = async (): Promise<void> => undefined
     const inherited =
       stop?.trace ?? (stop?.session === undefined ? undefined : phaseTrace(stop.session))
-    const standaloneSession = inherited === undefined ? stop?.session : undefined
+    const standaloneSession =
+      inherited === undefined && stop?.diagnostic === true ? stop?.session : undefined
     const trace =
       inherited ?? (standaloneSession === undefined ? undefined : new PhaseTrace(() => journal.time()))
     let standaloneFlushed = false
@@ -29385,6 +29387,7 @@ export function apply(
                         ...(turns.get(sessionId) === undefined
                           ? {}
                           : { turn: turns.get(sessionId) }),
+                        diagnostic: true,
                       }).catch(() => undefined)
                       if (nextRelease === undefined) return false
                       if (pluginDisposed) {

@@ -738,7 +738,7 @@ describe('isolated turn-close Host lifecycle', () => {
       session: { ...(agent.session as Record<string, unknown>), id: 'warmup' },
     }
     for (let warmupTurn = 0; warmupTurn < 5; warmupTurn += 1) {
-      await host.listeners.get('agent/turn-stopping')?.[0]?.({
+      await callTurnStoppingSequentially(host, {
         agent: warmupAgent,
         turn: warmupTurn,
         signal: new AbortController().signal,

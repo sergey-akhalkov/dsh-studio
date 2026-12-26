@@ -10442,7 +10442,7 @@ export function apply(ctx, config = {}, observers) {
             (turnCancelled(stop.session, stop.turn) || stop.signal?.aborted === true);
         const noop = async () => undefined;
         const inherited = stop?.trace ?? (stop?.session === undefined ? undefined : phaseTrace(stop.session));
-        const standaloneSession = inherited === undefined ? stop?.session : undefined;
+        const standaloneSession = inherited === undefined && stop?.diagnostic === true ? stop?.session : undefined;
         const trace = inherited ?? (standaloneSession === undefined ? undefined : new PhaseTrace(() => journal.time()));
         let standaloneFlushed = false;
         const flushStandalone = () => {
@@ -24204,6 +24204,7 @@ export function apply(ctx, config = {}, observers) {
                                         ...(turns.get(sessionId) === undefined
                                             ? {}
                                             : { turn: turns.get(sessionId) }),
+                                        diagnostic: true,
                                     }).catch(() => undefined);
                                     if (nextRelease === undefined)
                                         return false;
