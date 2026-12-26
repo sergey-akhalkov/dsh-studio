@@ -504,8 +504,12 @@ function maskBashExpressions(text) {
         let innerQuote;
         let cursor = index + 2;
         let closed = false;
+        let hasSubstitution = false;
         for (; cursor < text.length; cursor += 1) {
             const current = text[cursor] ?? '';
+            if (current === '$' && text[cursor + 1] === '(') {
+                hasSubstitution = true;
+            }
             if (isEscape(text, cursor, innerQuote, false)) {
                 cursor += 1;
                 continue;
@@ -544,7 +548,7 @@ function maskBashExpressions(text) {
                 }
             }
         }
-        if (!closed) {
+        if (!closed || hasSubstitution) {
             output += char;
             continue;
         }

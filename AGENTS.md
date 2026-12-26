@@ -46,7 +46,7 @@ pnpm validate:repo
 pnpm dogfood                 # Windows: verify install.ps1 against a copy of the live desktop profile
 ```
 
-Intermediate commits run narrow checks; `pnpm verify:changed` covers an integration batch/release at the configured pool, never lowered for timing failures. **Implement and review first; build/test once after PASS**, never between review rounds; in the final phase rerun only failures, and rerun only affected reviews if reviewed inputs change.
+Intermediate commits run narrow checks; `pnpm verify:changed` covers a batch/release at the configured pool, never lowered for timing failures. **Implement and review first; build/test once after PASS**, never between rounds; in the final phase rerun only failures, and rerun only affected reviews if inputs change.
 
 **Overlap heavy commands with independent work.** Run heavy commands in the background; do ready independent work or start due reviews instead of idle-waiting; never start a live review on moving inputs or build/gen during a live review.
 

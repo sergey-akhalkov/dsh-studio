@@ -99,6 +99,14 @@ When no compatible work is ready, observe the existing job or wait for
 the dependency to clear. Never invent work, repeat a check or poll
 just to appear busy.
 
+Do not turn a review loop into a repeated build/test loop. Finish the authorized
+implementation and let the required reviews settle first; rebuilding or running
+the full gate between review rounds is expensive and delays the next review.
+Freeze reviewed inputs, get the PASS verdicts, then run one final build/gen and
+verification gate. Fix failures found in that final phase, rerun only the
+targeted checks needed, and if a fix changes reviewed inputs rerun only the
+affected reviews without returning to broad build/test cycles.
+
 While a heavy build, gate or verification runs, advance independent useful work
 instead of idling: prepare or start eligible reviews when their reviewed inputs
 are frozen and committed, run independent narrow checks, or prepare docs and

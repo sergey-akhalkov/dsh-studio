@@ -8274,7 +8274,7 @@ export function apply(ctx, config = {}, observers) {
         batchClaims.begin(workspace, event.batch);
         const inputSession = input.session;
         const inputTurn = input.turn;
-        const isCancelled = () => cancelled?.() === true || signal?.aborted === true;
+        const isCancelled = () => pluginDisposed || cancelled?.() === true || signal?.aborted === true;
         // Observed to queued: the wait behind earlier events of the same session.
         const trace = phaseTrace(inputSession);
         const queueWait = trace?.begin('queue-wait');
@@ -11642,8 +11642,10 @@ export function apply(ctx, config = {}, observers) {
                         : [];
                 const priorIds = selectedIds(prior.context);
                 if (priorIds.length > 0) {
-                    const live = await listAuthenticatedRuns(workspace, auth).catch(() => []);
-                    const overlap = live.some((run) => {
+                    const reported = await listAuthenticatedRunsReporting(workspace, auth).catch(() => undefined);
+                    if (reported === undefined || !reported.complete)
+                        return undefined;
+                    const overlap = reported.runs.some((run) => {
                         if (run.id === prior.id ||
                             run.context.name !== change ||
                             !(reviewLive(run) || reviewStarting.has(run.id))) {
@@ -22667,13 +22669,15 @@ export function apply(ctx, config = {}, observers) {
                                 return;
                             }
                             const finalExternal = closeExternalRevision(workspace, sessionId, turn);
-                            if (finalExternal !== revisionAtStart) {
-                                // Checkpoint applicability moved during evaluation: re-check
-                                // current obligations inside the original deadline.
-                                if (Date.now() >= deadline) {
-                                    expire();
-                                    return;
-                                }
+                            // Checkpoint applicability may have moved before this evaluation
+                            // or during it: apply every missing obligation before publishing.
+                            if (finalExternal !== revisionAtStart && Date.now() >= deadline) {
+                                expire();
+                                return;
+                            }
+                            {
+                                let lateBlocked = false;
+                                let lateStarted = false;
                                 const lateDefinitions = await definitionsFor(workspace);
                                 const lateMetrics = turnMetrics.get(sessionId);
                                 const lateFacts = closeTurnFacts.get(timeoutTurnKey(workspace, sessionId, turn));
@@ -22725,8 +22729,12 @@ export function apply(ctx, config = {}, observers) {
                                             ? {}
                                             : { trace: closeAdmissionTraces.get(baseKey) }),
                                     }).catch(() => undefined);
-                                    if (releaseLate === undefined)
+                                    if (releaseLate === undefined) {
+                                        if (stopped())
+                                            break;
+                                        lateBlocked = true;
                                         continue;
+                                    }
                                     try {
                                         if (stopped() || Date.now() >= deadline)
                                             break;
@@ -22738,6 +22746,10 @@ export function apply(ctx, config = {}, observers) {
                                         const lateOutcome = await startDefinitionRun(workspace, definition, lateEvent, false, extraContext, () => stopped() || Date.now() >= deadline);
                                         if (lateOutcome.ok && lateKey !== undefined) {
                                             lateSeen.set(lateKey, journal.time());
+                                            lateStarted = true;
+                                        }
+                                        else if (!lateOutcome.ok) {
+                                            lateBlocked = true;
                                         }
                                     }
                                     finally {
@@ -22749,15 +22761,28 @@ export function apply(ctx, config = {}, observers) {
                                         expire();
                                     return;
                                 }
+                                if (lateBlocked) {
+                                    await new Promise((resolve) => {
+                                        const timer = setTimeout(resolve, 25);
+                                        timer.unref?.();
+                                    });
+                                    continue;
+                                }
                                 coreRevision = closeCoreRevision(workspace, sessionId, turn);
-                                if (!preparedTurnCloses.rebase(baseKey, token, { generation, revision: finalExternal })) {
+                                prepared.coreRevision = coreRevision;
+                                if (finalExternal !== revisionAtStart &&
+                                    !preparedTurnCloses.rebase(baseKey, token, {
+                                        generation,
+                                        revision: finalExternal,
+                                    })) {
                                     if (closePreparations.get(baseKey) === prepared &&
                                         prepared.state === 'preparing') {
                                         retireClosePreparation(prepared, 'superseded');
                                     }
                                     return;
                                 }
-                                continue;
+                                if (lateStarted || finalExternal !== revisionAtStart)
+                                    continue;
                             }
                             if (Date.now() >= deadline) {
                                 expire();
