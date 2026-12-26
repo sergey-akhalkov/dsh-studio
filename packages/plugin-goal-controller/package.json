@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-goal-controller",
-  "version": "11.0.0-rc1",
+  "version": "11.0.0-rc2",
   "description": "Goal Controller: one durable, ordered continuation policy that owns automatic goal rounds, recovery, verification, and owner controls",
   "license": "MIT",
   "icon": "./icon.svg",
