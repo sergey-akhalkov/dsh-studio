@@ -237,6 +237,12 @@ section. To move this pin, change the commit in `dsh.json` and `install.ps1`, co
 run `pnpm build`, `pnpm gen`, and `pnpm validate:repo`. Removing the native bundle with
 `dsh plugin --profile desktop remove answer-me-with-html` leaves the adapter with no skill to list.
 
+The development host does not run the installer and normally mirrors the Desktop profile, which may
+be stale or lack third-party bundles. `pnpm dev` therefore also installs and selects every
+commit-pinned spec in `dsh.json` → `installBundles.git` in the `dev` profile, including
+`answer-me-with-html` and `huashu-design`; a failed fetch warns and the requested setup target stays
+last.
+
 ## Manual install
 
 Use this path when you cannot run the installer, for example on a CLI-only machine.

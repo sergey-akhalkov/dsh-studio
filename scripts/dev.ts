@@ -30,6 +30,7 @@ import {
   staleRowTargets,
   workspaceDevPlugins,
 } from './lib/dev-loop.ts'
+import { dependencyNameBySpec } from './lib/install-bundles.ts'
 import {
   listPluginPackages,
   readDshVersions,
@@ -79,6 +80,8 @@ export interface DevRunOptions {
   signal?: AbortSignal
   /** Set false in tests: a real run runs the installer's Hindsight phase before the host. */
   hindsight?: boolean
+  /** Commit-pinned third-party bundles to ensure in the dev profile; defaults to dsh.json. */
+  gitBundles?: readonly string[]
   /** Test seam: called after the review gate passes, immediately before the trigger write. */
   beforeTriggerWrite?: () => void
 }
@@ -324,6 +327,7 @@ export async function runDev(options: DevRunOptions): Promise<number> {
           return { name: plugin.name, spec: linkSpec(plugin.dir) }
         })()
       : { name: SETUP_PACKAGE_NAME, spec: linkSpec(setupPackageDir) }
+  const pinnedGitBundles = options.gitBundles ?? readDshVersions().installBundles.git
 
   // A wrapping CLI writes its shim below the Harness home, which may not exist yet.
   mkdirSync(home, { recursive: true })
@@ -444,6 +448,54 @@ export async function runDev(options: DevRunOptions): Promise<number> {
         return 1
       }
     }
+  }
+
+  // The development host does not run the installer, and the Desktop mirror can
+  // be stale. Ensure the installer's pinned third-party bundles exist in this
+  // profile so their skills are available by default; failed optional fetches
+  // warn and leave the rest of development usable.
+  if (pinnedGitBundles.length > 0) {
+    let devManifest = readJson<{
+      dependencies?: Record<string, string>
+      dsh?: { profile?: { bundles?: string[] } }
+    }>(paths.manifestPath)
+    for (const spec of pinnedGitBundles) {
+      let name = dependencyNameBySpec(devManifest.dependencies, spec)
+      if (name === undefined) {
+        log(`installing pinned bundle ${spec} into the ${DEV_PROFILE} profile`)
+        const added = runCommand(cliSpawnLine(cli, installArgs(DEV_PROFILE, spec)), cwd, env)
+        if (added.status !== 0) {
+          log(`cannot install pinned bundle ${spec}: ${detail(added)}`)
+          continue
+        }
+        devManifest = readJson(paths.manifestPath)
+        name = dependencyNameBySpec(devManifest.dependencies, spec)
+        if (name === undefined) {
+          log(
+            `pinned bundle ${spec} was installed but the profile does not record that spec; selection skipped`,
+          )
+          continue
+        }
+      }
+      devManifest.dsh = devManifest.dsh ?? {}
+      devManifest.dsh.profile = devManifest.dsh.profile ?? {}
+      const bundles = devManifest.dsh.profile.bundles ?? []
+      if (!bundles.includes(name)) {
+        devManifest.dsh.profile.bundles = [...bundles, name]
+        log(`selected pinned bundle ${name} in the ${DEV_PROFILE} profile`)
+      } else {
+        devManifest.dsh.profile.bundles = bundles
+      }
+    }
+    const profileManifest = devManifest.dsh?.profile
+    const bundles = profileManifest?.bundles
+    if (profileManifest !== undefined && bundles !== undefined) {
+      const reordered = [...bundles.filter((name) => name !== target.name), target.name]
+      if (reordered.some((name, index) => name !== bundles[index])) {
+        profileManifest.bundles = reordered
+      }
+    }
+    writeFileSync(paths.manifestPath, `${JSON.stringify(devManifest, null, 2)}\n`, 'utf8')
   }
 
   const existingPatch = readProfileText(paths.patchPath)

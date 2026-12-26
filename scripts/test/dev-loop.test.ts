@@ -1158,6 +1158,11 @@ const FAKE_CLI = [
   "      const log = join(process.env.FAKE_STATE_DIR, 'installs.txt')",
   "      const existing = existsSync(log) ? readFileSync(log, 'utf8') : ''",
   "      writeFileSync(log, existing + spec + '\\n')",
+  '      if (spec === process.env.FAKE_GIT_BUNDLE_SPEC) {',
+  "        const name = process.env.FAKE_GIT_BUNDLE_NAME || 'pinned-bundle'",
+  '        m.dependencies[name] = spec',
+  '        writeManifest(m)',
+  '      }',
   '      process.exit(0)',
   '    }',
   '    const dir = spec.slice(5)',
@@ -1473,6 +1478,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         home: harness.home,
         packages: harness.packages,
         hindsight: false,
+        gitBundles: [],
         runtimeVersion: '0.0.0',
         genCommand: harness.genCommand,
         watcherCommand: harness.watcherCommand,
@@ -1524,6 +1530,60 @@ describe('runDev (fake CLI, no Harness installation)', () => {
     }
   }, 30_000)
 
+  it('installs and selects the dsh.json pinned bundles in the setup dev profile', async () => {
+    const harness = createHarness()
+    const port = await freePort()
+    const spec = 'github:QingYunA/answer-me-with-html#0cb929d89232ab64a70c96620410f026a43b087a'
+    harness.env.FAKE_PORT = String(port)
+    harness.env.FAKE_GIT_BUNDLE_SPEC = spec
+    harness.env.FAKE_GIT_BUNDLE_NAME = 'answer-me-with-html'
+    const entry: ActiveRun = { controller: new AbortController() }
+    const running: ActiveRun[] = [entry]
+    try {
+      entry.run = runDev({
+        argv: [],
+        env: harness.env,
+        cwd: harness.root,
+        home: harness.home,
+        packages: harness.packages,
+        hindsight: false,
+        setupPackageDir: harness.setupPackageDir,
+        runtimeVersion: '0.0.0',
+        genCommand: harness.genCommand,
+        watcherCommand: harness.watcherCommand,
+        log: (line) => harness.logs.push(line),
+        signal: entry.controller?.signal,
+      })
+      await waitFor(() => harness.logs.includes(`development page: http://127.0.0.1:${port}/`))
+      const manifest = JSON.parse(
+        readFileSync(join(harness.home, 'profiles', 'dev', 'package.json'), 'utf8'),
+      ) as { dependencies: Record<string, string>; dsh: { profile: { bundles: string[] } } }
+      expect(manifest.dependencies['answer-me-with-html']).toBe(spec)
+      expect(readFileSync(join(harness.stateDir, 'installs.txt'), 'utf8').split('\n')).toContain(
+        spec,
+      )
+      const bundles = manifest.dsh.profile.bundles
+      expect(bundles).toContain('answer-me-with-html')
+      expect(bundles.at(-1)).toBe('@dsh-studio/setup')
+      expect(bundles.indexOf('answer-me-with-html')).toBeLessThan(
+        bundles.indexOf('@dsh-studio/setup'),
+      )
+      expect(harness.logs).toContain(
+        'selected pinned bundle answer-me-with-html in the dev profile',
+      )
+      entry.controller?.abort()
+      expect(await entry.run).toBe(130)
+      const hostPid = readPid(harness, 'host.pid')
+      expect(await waitDead(hostPid)).toBe(true)
+      retirePid(harness, 'host.pid')
+      const grandchildPid = readPid(harness, 'grandchild.pid')
+      expect(await waitDead(grandchildPid)).toBe(true)
+      retirePid(harness, 'grandchild.pid')
+    } finally {
+      await teardown(harness, running)
+    }
+  }, 30_000)
+
   it('resolves a desktop-relative file source against the desktop profile', async () => {
     const harness = createHarness()
     const port = await freePort()
@@ -1550,6 +1610,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         home: harness.home,
         packages: harness.packages,
         hindsight: false,
+        gitBundles: [],
         setupPackageDir: harness.setupPackageDir,
         runtimeVersion: '0.0.0',
         genCommand: harness.genCommand,
@@ -1582,6 +1643,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         home: harness.home,
         packages: harness.packages,
         hindsight: false,
+        gitBundles: [],
         runtimeVersion: '0.0.0',
         genCommand: harness.genCommand,
         watcherCommand: harness.watcherCommand,
@@ -1609,6 +1671,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         home: harness.home,
         packages: harness.packages,
         hindsight: false,
+        gitBundles: [],
         setupPackageDir: harness.setupPackageDir,
         runtimeVersion: '0.0.0',
         genCommand: harness.genCommand,
@@ -1690,6 +1753,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         home: harness.home,
         packages: harness.packages,
         hindsight: false,
+        gitBundles: [],
         setupPackageDir: harness.setupPackageDir,
         runtimeVersion: '0.0.0',
         genCommand: harness.genCommand,
@@ -1716,6 +1780,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         home: harness.home,
         packages: harness.packages,
         hindsight: false,
+        gitBundles: [],
         setupPackageDir: harness.setupPackageDir,
         runtimeVersion: '0.0.0',
         genCommand: harness.genCommand,
@@ -1795,6 +1860,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         home: harness.home,
         packages: harness.packages,
         hindsight: false,
+        gitBundles: [],
         setupPackageDir: harness.setupPackageDir,
         runtimeVersion: '0.0.0',
         genCommand: harness.genCommand,
@@ -1891,6 +1957,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         home: harness.home,
         packages: harness.packages,
         hindsight: false,
+        gitBundles: [],
         setupPackageDir: harness.setupPackageDir,
         runtimeVersion: '0.0.0',
         genCommand: harness.genCommand,
@@ -1946,6 +2013,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
             home,
             packages: listPluginPackages(),
             hindsight: false,
+            gitBundles: [],
             log: (line) => logs.push(line),
           }),
         ).rejects.toThrow(/unknown plugin/u)
@@ -1969,6 +2037,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         home: harness.home,
         packages: harness.packages,
         hindsight: false,
+        gitBundles: [],
         runtimeVersion: '0.0.0',
         genCommand: harness.genCommand,
         watcherCommand: harness.watcherCommand,
@@ -2008,6 +2077,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         home: harness.home,
         packages: harness.packages,
         hindsight: false,
+        gitBundles: [],
         runtimeVersion: '0.0.0',
         genCommand: harness.genCommand,
         watcherCommand: harness.watcherCommand,
@@ -2043,6 +2113,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
       packages: harness.packages,
       setupPackageDir: harness.setupPackageDir,
       hindsight: false,
+      gitBundles: [],
       runtimeVersion: '0.0.0',
       genCommand: harness.genCommand,
       watcherCommand: harness.watcherCommand,

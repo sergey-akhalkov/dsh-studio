@@ -2263,6 +2263,13 @@ survive every start. Without a Desktop profile it keeps the shipped `web` templa
 development profile: the empty-root `hmr` patch entry and the recomposition trigger it owns. The
 `desktop` profile is never written.
 
+The runner also installs and selects every commit-pinned third-party bundle declared in
+[`dsh.json`](../dsh.json) under `installBundles.git` in `profiles/dev`, including
+`answer-me-with-html` and `huashu-design`, even when the Desktop profile is stale or lacks them. A
+failed optional fetch warns and leaves the rest of development usable; the requested workspace target
+stays last in the bundle list. This makes `pnpm dev` match the installer's pinned third-party defaults
+without running `install.ps1` or writing the Desktop profile.
+
 Before the host starts, the command runs the installer's Hindsight-only phase on Windows, so the local
 memory runtime gets the same setup prompts as `install.ps1`: a healthy runtime is skipped without a
 prompt, and a non-interactive run prints the command instead of prompting.
