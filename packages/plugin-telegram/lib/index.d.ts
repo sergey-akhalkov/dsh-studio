@@ -4,7 +4,7 @@
  * the Telegram client, and starts outbound long polling.
  */
 import type { Context } from '@deepseek-ai/cordis';
-import { type Config } from './config.js';
+import { type Config as TelegramConfig } from './config.js';
 import type { AskUserQuestionAnswerLike, SessionControllerLike, SessionQueryLike, SessionsLike, UserQuestionsLike } from './surfaces.js';
 /** Cordis plugin name, equal to the package name. */
 export declare const name = "@dsh-studio/plugin-telegram";
@@ -20,4 +20,5 @@ export interface AnswerLateDeps {
 /** Build the durable late-answer bridge used by the question broker. */
 export declare function createAnswerLate(deps: AnswerLateDeps): (sessionId: string, callId: string, answer: AskUserQuestionAnswerLike) => Promise<'answered' | 'closed' | 'error'>;
 /** Wire the bridge into one Harness host. */
-export declare function apply(ctx: Context, config?: Config): void;
+export { Config } from './config.js';
+export declare function apply(ctx: Context, config?: TelegramConfig): void;

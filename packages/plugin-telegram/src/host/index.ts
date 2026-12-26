@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { ApprovalBroker } from './approvals.js'
 import { Bridge } from './bridge.js'
-import { type Config, defaultStatePath, resolveConfig } from './config.js'
+import { defaultStatePath, resolveConfig, type Config as TelegramConfig } from './config.js'
 import { cutoffOf, HistorySource } from './history.js'
 import { isAbsentSessionError, Journal } from './journal.js'
 import {
@@ -196,7 +196,9 @@ export function createAnswerLate(
 }
 
 /** Wire the bridge into one Harness host. */
-export function apply(ctx: Context, config: Config = {}): void {
+export { Config } from './config.js'
+
+export function apply(ctx: Context, config: TelegramConfig = {}): void {
   const logger = ctx.logger('dsh-studio-telegram')
   const explicitMesh = config.mesh !== undefined && config.mesh !== false
   const localBridge = config.mesh === false
