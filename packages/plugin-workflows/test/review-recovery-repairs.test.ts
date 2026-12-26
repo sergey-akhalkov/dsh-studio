@@ -785,6 +785,59 @@ describe('review admission and recovery repairs', () => {
     }
   }, 120_000)
 
+  it('does not record a historical retro failure after a completed checkpoint', async () => {
+    const workspace = await gitWorkspace()
+    const host = fakeHost(workspace)
+    applyHost(host.ctx as never, { verify: { commands: [] } })
+    const realSetTimeout = globalThis.setTimeout
+    let release: (() => Promise<void>) | undefined
+    try {
+      await host.emit('agent/created', { agent: host.agent, source: 'fresh' })
+      release = await acquireFileLock(workspace, 'admission', { timeoutMs: 5_000, pollMs: 5 })
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+      })
+      try {
+        await emitPreStep(host, 1, 1, [
+          { role: 'user', content: [{ type: 'text', text: 'implement' }] },
+        ])
+        for (const callId of ['read-1', 'read-2', 'read-3']) {
+          await emitToolResult(host, callId, 'read', { file_path: 'notes.md' })
+        }
+        await emitToolResult(host, 'write-1', 'write', { file_path: 'src/app.ts' })
+        await emitToolResult(host, 'checkpoint-1', 'work_checkpoint', {}, 'checkpoint recorded')
+        const sessionKey = createHash('sha256').update(SESSION).digest('hex').slice(0, 16)
+        const checkpoint = join(workspace, '.dsh', 'work-checkpoints', sessionKey, '1.json')
+        await mkdir(dirname(checkpoint), { recursive: true })
+        await writeFile(
+          checkpoint,
+          JSON.stringify({ outcome: 'done', turn: 1, lanes: [], next: 'continue' }),
+          'utf8',
+        )
+        await host.emit('agent/turn-stopping', {
+          agent: host.agent,
+          turn: 1,
+          signal: new AbortController().signal,
+        })
+        await vi.advanceTimersByTimeAsync(31_000)
+        await host.emit('agent/status', { agent: host.agent, status: 'idle' })
+        await release()
+        release = undefined
+        for (let attempt = 0; attempt < 40; attempt += 1) {
+          await vi.advanceTimersByTimeAsync(25)
+          await new Promise((resolve) => realSetTimeout(resolve, 10))
+        }
+        const runs = await listAuthenticatedRuns(workspace, auth())
+        expect(runs.filter((run) => run.definition.id === 'retro')).toHaveLength(0)
+      } finally {
+        vi.useRealTimers()
+      }
+    } finally {
+      if (release !== undefined) await release().catch(() => undefined)
+      vi.useRealTimers()
+    }
+  }, 120_000)
+
   it('drops a historical retro failure when later ask activity removes its applicability', async () => {
     const workspace = await gitWorkspace()
     const host = fakeHost(workspace)
