@@ -69,16 +69,6 @@ because the Loader ignores a `disabled` override that targets a row the same pat
 profile's own `cordis.patch.yml` is applied after the bundle layer and still wins, so local
 preferences remain the user's.
 
-## The setup settings page row
-
-`@dsh-studio/plugin-settings` is composed like every other plugin: its fragment inserts the single
-row `dsh-studio-settings`, the generator vendors its publishable files under
-`packages/setup/node_modules`, and the aggregated setup patch inserts the row once. It carries no
-`defaults.yml` entry because it has no configuration; the page it registers reads the settings the
-other rows expose. A setup installation therefore updates the setup bundle only — never select the
-individual `@dsh-studio/plugin-settings` bundle for the same profile, because both mount the same row.
-A profile patch can disable `dsh-studio-settings` like any setup row.
-
 ## Shipping a row disabled
 
 A plugin fragment may mark a row `disabled: true`. Generation carries the flag into the plugin patch

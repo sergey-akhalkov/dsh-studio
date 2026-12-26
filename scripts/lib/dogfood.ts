@@ -48,6 +48,9 @@ export const RETIRED_OWNER_ROWS: ReadonlySet<string> = new Set([
   'dsh-studio-goal-controller',
   'preset-goal-reviewer',
   'preset-goal-evaluator',
+  // The setup settings page plugin was removed; overrides for its row are inert.
+  'dsh-setup-settings',
+  'dsh-studio-settings',
 ])
 
 /** The pre-rebrand goal-continuity row id, accepted as retired without config migration. */

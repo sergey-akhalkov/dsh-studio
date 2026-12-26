@@ -524,7 +524,6 @@ id not listed here in its old spelling.
 | `dsh-setup-refactoring`         | `dsh-studio-refactoring`         |
 | `dsh-setup-rtk`                 | `dsh-studio-rtk`                 |
 | `dsh-setup-rust`                | `dsh-studio-rust`                |
-| `dsh-setup-settings`            | `dsh-studio-settings`            |
 | `dsh-setup-telegram`            | `dsh-studio-telegram`            |
 | `dsh-setup-workflows`           | `dsh-studio-workflows`           |
 | `dsh-setup-working-principles`  | `dsh-studio-working-principles`  |
@@ -559,6 +558,9 @@ id. The setup never rewrites the profile patch:
   `dsh-studio-workflows` row now configures its `codex` reviewer through the native `codex` provider
   from `@deepseek-ai/dsh-subagent-codex`, with `flash` as fallback, and a profile can configure any
   installed provider in `reviewers`.
+- `dsh-setup-settings` and `dsh-studio-settings` were removed with the `DSH setup` settings page
+  plugin. Both ids are inert without that package. Plugin settings live in the profile patch: remove
+  any leftover override for the removed page and edit the affected plugin row there instead.
 - `dsh-setup-verification-gate` and `dsh-studio-verification-gate` are the removed verification-gate
   row. Both load as no-ops. Verification is configured on the `dsh-studio-workflows` row with
   `verify.commands` and `verify.maxBlocks`; a profile that selected the standalone
@@ -625,15 +627,6 @@ preservation.
 
 After the new setup is installed, later releases follow the ordinary [Update](#update) path; the
 one-time migration above is not repeated.
-
-### Saved Settings exports
-
-A saved Settings export, `dsh-setup-settings.json`, is a version-1 document keyed by full row id. The
-filename is unchanged, but after the migration the Settings page lists only `dsh-studio-*` rows, so an
-old key imports nothing and is reported as `missing`. Copy the export and, in the copy, replace every
-`settings` key that has a current counterpart with the current id from the table above; keep retired
-ids in the old spelling. Import is apply-only and leaves rows the document does not name untouched, so
-the retargeted copy is the safe way to restore the values. Keep the original export as it is.
 
 ### Rollback
 

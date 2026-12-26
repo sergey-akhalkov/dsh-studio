@@ -107,8 +107,6 @@
     - id: dsh-studio-session-retro
       name: "@dsh-studio/plugin-session-retro"
       disabled: true
-    - id: dsh-studio-settings
-      name: "@dsh-studio/plugin-settings"
     - id: dsh-studio-telegram
       name: "@dsh-studio/plugin-telegram"
       disabled: true

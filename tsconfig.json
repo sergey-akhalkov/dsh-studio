@@ -25,7 +25,6 @@
     { "path": "./packages/plugin-session-retro" },
     { "path": "./packages/plugin-selection-sync" },
     { "path": "./packages/plugin-telegram" },
-    { "path": "./packages/plugin-settings" },
     { "path": "./packages/plugin-workflows" },
     { "path": "./packages/plugin-worktrees" },
     { "path": "./packages/plugin-working-principles" }

@@ -383,6 +383,14 @@ describe('checkOwnerRowsPreserved retired owner rows', () => {
     ).toEqual([])
   })
 
+  it('accepts both retired settings page row ids when they disappear or stay absent', () => {
+    const ids = ['dsh-setup-settings', 'dsh-studio-settings']
+    const settingsRow =
+      "- id: dsh-studio-settings\n  name: '@dsh-studio/plugin-settings'\n  disabled: true\n"
+    expect(checkOwnerRowsPreserved(ids, settingsRow, '', new Set(), RETIRED_OWNER_ROWS)).toEqual([])
+    expect(checkOwnerRowsPreserved(ids, '', '', new Set(), RETIRED_OWNER_ROWS)).toEqual([])
+  })
+
   it('still fails when a non-retired owner-patched row disappears', () => {
     expect(checkOwnerRowsPreserved(['ui-theme'], DUMP, '', undefined, RETIRED_OWNER_ROWS)).toEqual([
       'owner row "ui-theme" disappeared after installation',
