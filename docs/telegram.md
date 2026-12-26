@@ -184,6 +184,9 @@ Requirements and caveats:
   OpenSSL command on any PC. Every voter can derive the same key, so a compromised voter can
   impersonate another peer; the bot token is already shared by every voter. For per-node
   certificates and CN pinning use the static certificate mode below.
+- The advertised LAN address prefers a real private Wi-Fi/Ethernet interface over VPN, WSL/Hyper-V
+  and point-to-point adapters. If a multi-homed PC still picks the wrong address, set
+  `DSH_TELEGRAM_MESH_ADVERTISE_HOST` to its LAN IP before starting the Harness.
 - Enrollment trusts the joining PC's LAN announcement (address and X25519 public key) and the
   owner's Telegram selection. A passive LAN observer cannot read the encrypted bundle, but an active
   attacker on the LAN could race or substitute an announcement. Run automatic enrollment only on a
