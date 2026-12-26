@@ -12994,7 +12994,19 @@ export function apply(
         truncated: dropped,
         phases: spans,
       })
-      void journal.append(workspace, record).catch(() => undefined)
+      void journal
+        .append(workspace, record)
+        .then((result) => {
+          const health = healthFor(workspace)
+          if (result.ok) {
+            health.setJournalWritable(true)
+            notifyJournalAppended(workspace, record, [])
+          } else {
+            health.setJournalWritable(false)
+            health.recordError(new Error(result.error))
+          }
+        })
+        .catch(() => undefined)
     }
     const waitSpan = trace?.begin('shared-wait')
     let waitEnded = false
@@ -27266,7 +27278,19 @@ export function apply(
               truncated: dropped,
               phases: spans,
             })
-            void journal.append(workspace, record).catch(() => undefined)
+            void journal
+              .append(workspace, record)
+              .then((result) => {
+                const health = healthFor(workspace)
+                if (result.ok) {
+                  health.setJournalWritable(true)
+                  notifyJournalAppended(workspace, record, [])
+                } else {
+                  health.setJournalWritable(false)
+                  health.recordError(new Error(result.error))
+                }
+              })
+              .catch(() => undefined)
           }
           backgroundTask(workspace, 'turn-close', async () => {
             const stopped = stoppedNow
