@@ -16,7 +16,6 @@
     "prebuild": "node scripts/update-dsh.ts --install --build --gen",
     "prebuild:watch": "node scripts/update-dsh.ts --install --build --gen",
     "predev": "node scripts/update-dsh.ts --install --build --gen",
-    "workflows:parity": "node scripts/workflows-parity.ts",
     "build:watch": "node scripts/build.ts --watch",
     "dev": "node scripts/dev.ts",
     "typecheck": "tsc -p tsconfig.check.json",

@@ -29,8 +29,7 @@
     "dsh-studio-coordinator": false,
     "dsh-studio-dependencies": false,
     "dsh-studio-exploratory-testing": false,
-    "dsh-studio-goal-continuity": false,
-    "dsh-studio-goal-controller": false,
+    "dsh-studio-goal-loop": true,
     "dsh-studio-hindsight": false,
     "dsh-studio-huashu-design": true,
     "dsh-studio-issue-triage": false,
@@ -53,7 +52,6 @@
     "dsh-studio-workflows": false,
     "dsh-studio-working-principles": false,
     "dsh-studio-worktrees": false,
-    "preset-goal-evaluator": false,
-    "preset-goal-reviewer": false
+    "preset-goal-validator": true
   }
 }

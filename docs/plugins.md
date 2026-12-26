@@ -649,201 +649,28 @@ request stays open for the owner to close or merge. The shipped `dsh-studio-back
 `disabled`; enabling the job, creating the label, and installing a future release remain owner
 decisions.
 
-## Goal Controller
+## Goal Loop
 
-[`packages/plugin-goal-controller`](../packages/plugin-goal-controller) is the
-Host-only execution owner that replaces the stock driver for accepted goals.
-The shipped setup enables it, disables `goal-round-driver`, and runs the legacy
-`goal-continuity` plugin in checkpoint-only mode (`supervise: false`), keeping
-`work_checkpoint` and its close gates for Workflows. The controller provides
-the production independent completion/blocker evaluator services (fresh-context
-read-only subagent on the `goal-evaluator` preset) and the owner-configured
-dependency resolution probes; the generated setup also mounts the evaluator
-preset. The controller extends the existing `/goal` status output with
-execution state, next automatic attempt time, and required owner action. See
-[docs/goal-controller.md](goal-controller.md) for the six states, ordered
-policy, structured blocker validation, verified completion, durable execution
-record, migration/rollback, and recorded feasibility evidence.
+[`packages/plugin-goal-loop`](../packages/plugin-goal-loop) is the only shipped goal plugin. It
+wraps the stock `goal-round-driver`, Goal Service, `/goal`, and goal tools; it does not send rounds
+or store durable state. The native driver owns prompts, round accounting, inbox admission, revision
+fences, and teardown.
 
-## Goal continuity (legacy standalone and rollback)
+The guard adds two behaviours. After a technical stop or Host restart it re-arms an unfinished goal
+with exponential backoff from 5 seconds to one hour, forever. It also sends every model
+`update_goal blocked` call and every eighth completed goal round to a fresh read-only
+`goal-validator` child on the `spawn` provider. The validator decides whether stopping is genuinely
+required by owner-only knowledge/action. An invalid stop is rejected with the validator's concrete
+continuation plan; a periodic audit injects that plan as a non-human notice, then immediately re-arms
+the native driver, which yields to the queued corrective turn. A valid stop becomes native blocked
+with code `validated-stop` and waits for the owner's next message or `/goal resume`. Validator
+unavailability never authorizes a stop; a periodic audit stays disarmed and retries without model
+rounds. There is no heuristic progress detector or signature cache. See [docs/autonomy.md](autonomy.md).
 
-The shipped setup mounts this package with `supervise: false` for its
-`work_checkpoint` tool and close gates; standalone or rollback installs may set
-`supervise: true`. When the Goal Controller is mounted, this package yields
-execution to it automatically: continuation, Stop, assumption and block-review
-rules apply only to standalone legacy operation; under the controller, Stop
-persists until explicit owner resume, ordinary messages never resume it, and the
-Goal Controller validates model blocker and completion proposals without this
-supervisor.
-
-[`packages/plugin-goal-continuity`](../packages/plugin-goal-continuity) is the Host-only supervisor
-for a root-agent goal. It adopts a goal for an eligible substantial turn that has none, reconciles an
-active but disarmed goal after recoverable harness stops, re-arms an idle goal from a watchdog,
-prevents the goal driver's pause and hands a loop-guard reset to the guard's own follow-up, extends a
-reached round cap under a bounded budget, and records a visible `continuity-stopped` block on real
-stops. It carries the authenticated decision outcomes and the work checkpoint with it. Notices are
-non-waking (`agent.inject`); the supervisor forks nothing and calls the model only for one bounded
-compaction recovery and the question/block reviewer. It starts no turn except the one wall-question
-follow-up at the changed-route retry bound: that `agent.followup` wakes the driver to ask the required
-question, the documented exception to the otherwise non-waking notices.
-
-Automatic continuation is a decision, not a reflex. A user Stop writes a durable marker that only a
-later direct message clears, and the supervisor otherwise reads the session's latest successful
-`work_checkpoint` plan before it resumes:
-
-- adoption is eligibility first: no current goal, no user abort, no `done` checkpoint, no marker or
-  withholding, and either a `continue` checkpoint or the substantial threshold (the configured call
-  count, writes under two path groups, and an open todo); a worker start alone never qualifies, and a
-  one-line or done turn adopts nothing;
-- a fresh plan (recorded in the settled turn or the one before it, and after the most recent direct
-  user message) that declares `outcome: done`, or names a `user_decision` bottleneck with no
-  authenticated `answered` or eligible `assumed` decision, stops the run: an armed goal is
-  **disarmed** so the driver admits no further round, a disarmed one is not resumed, and one bounded
-  notice names the plan. The goal phase never changes, so a message or `/goal resume` continues;
-- a timed `ask_user_question` that returns `pending` on a single-question, goal-scoped,
-  agent-initiated ask is settled by a host-recorded assumption when the effective
-  `assumptionPolicy` admits the review's `resource`: `workspace` under either policy, `granted` only
-  under `reversible` with an unchanged structured grant. The record is
-  `.dsh/goal-continuity/<hashed-session>/assumptions/<safe-ask-id>.json`, where `<safe-ask-id>` is the
-  filesystem-safe form of the ask call id (unsupported characters become `_`, truncated to 80
-  characters); the host confirmation notice prints the exact relative path; only the in-process
-  confirmation releases the next round, so the file alone never does. The next checkpoint merges it
-  as an `assumed` decision with the goal epoch, its turn, and the ask call id. A direct user message
-  after the assumption revokes it; there is no status-query exception. An ask with no admissible
-  default writes the `pending-decision` withholding and holds only the next round; the current turn
-  continues its independent lane and closes withheld with the visible UNCHECKED notice. When the
-  pending ask is the final tool result, the `retro` close is skipped for that turn (no checkpoint
-  request or refusal) and the next round is still withheld. The same decision is denied
-  at dispatch while its reservation or outcome is current, including across goal rounds and a
-  restart; after a restart the restored agent-initiated ask is re-reviewed once, charged to the
-  review bound, and an armed goal is disarmed until that review succeeds. One fresh re-ask is allowed
-  after the earlier question settled: the new call supersedes it for the close and the supervisor,
-  the earlier answer is recorded as superseded, and a re-ask that returns `pending` is never
-  auto-assumed. A restored direct-user ask consumes no review and stays withheld for the user's
-  answer;
-- two consecutive no-effect goal rounds — no write, no worker start, no checkpoint — stop the run;
-  an effective round or a direct user message resets the count;
-- a loop-guard reset stops the run: the goal stays active and disarmed, one notice names the guard
-  follow-up, and the follow-up's resumable settlement releases the suppression and lets the ordinary
-  rules resume. A below-threshold follow-up with no checkpoint records one visible stop;
-- a `loop-guard` final stop, an unrecognized hook cancellation, `max-tokens`, an agent error, or an
-  exhausted transport claims one compaction recovery; when compaction is unavailable or the resume
-  fails the supervisor retries with a changed-route directive up to `recovery.maxContinuityStops`
-  (0-10, default 3; 0 blocks as before). The count is keyed by goal id and reset by an effective
-  round; at the bound the supervisor steers one wall question with 2-4 options and a recommended
-  reversible default. A done plan, an outstanding decision without an authenticated outcome, a user
-  Stop, a spent budget or round cap, and `recovery.enabled: false` are never retried and follow their
-  own block, withholding, or marker;
-- a user-aborted goal round is the exception: it already ends through the driver's durable pause, so
-  the supervisor never disarms it.
-
-The durable local state sits under `.dsh/goal-continuity/state/<hashed-session>/`: the versioned
-`known-clear` record, the user-stop marker, the per-reason withholding, the consumed resume and
-extension counters, the recovery claim, and the bounded `status.json` lines. The
-`.dsh/goal-continuity/<hashed-session>/assumptions/<safe-ask-id>.json` records the host writes for
-confirmed defaults sit beside that `state/` directory, not inside it. A restored session
-with missing state withholds rather than resuming. `resumeAfterRestart` is `false`, `true`, or
-`unattended` (the shipped default); origin does not affect it.
-
-**Structured standing grants.** A `granted` classification is authorized only by a complete entry
-in `.dsh/goal-continuity/grants.json`, an array of objects:
-
-```json
-[
-  {
-    "date": "2026-01-01",
-    "question": "Switch the stand to fixture mode?",
-    "option": "Switch to fixture mode (Recommended)",
-    "resource": "stand",
-    "action": "switch the stand to fixture mode and restore it after the test"
-  }
-]
-```
-
-`date` is `YYYY-MM-DD`; `resource` (or the `scope` alias) must appear as a whole token in the
-question; `action` is a required description and never widens the authorization; `question` is
-exactly the dispatched `questions[0].question`; and `option` is exactly the recommended option
-label. The option `description` is bound too when the entry sets it, so a changed description no
-longer matches the old grant. Matching compares case/whitespace-normalized text; a malformed entry,
-a missing field, a different question or option, or more than one entry matching the same question
-and option (with any bound description equal) authorizes nothing; an entry for a different option is
-a separate authorization. The host re-reads the same entry immediately before confirming an
-assumption and the close re-checks every saved `assumed` decision live, so
-a withdrawn or changed entry keeps the `pending-decision` withholding. Prose grants in `AGENTS.md`
-are reviewer context and never authorize a `granted` assumption; migrate each one to a `grants.json`
-entry (the `workspace` resource path is unaffected).
-
-`resumeAfterUserStop: never` (the shipped default) applies the first rule to a Stop on any turn;
-`non-goal` stays an opt-in that submits the same Stop to the evidence rules.
-
-The same row makes one bounded, read-only review call and delivers the work-checkpoint capability:
-
-- a **user-decision review** gates both a proposed `blocked` update and an `ask_user_question` call
-  through a `tools/pre-execute` decision, using the shared `goal-reviewer` preset: a `blocker`
-  verdict allows the call, and a `not-blocker` verdict denies it with the reviewer's next action, so
-  an unjustified question never holds the turn open. It reviews any agent-initiated turn of an active
-  goal, not only a goal round; a direct-user turn, a subagent call, and an ask before the first
-  adoption are not reviewed. An allowed operational question carries the reviewer's `classification`
-  (the declared default and its `resource`, `workspace` or `granted`), persisted under
-  `.dsh/goal-continuity/block-review/<goal-id>/questions/<safe-ask-id>.json` for the checkpoint
-  tool's write-time authentication; the block and the question share the digest-bound record (which
-  keeps the `block` or `question` subject), the per-goal review bound, and the error, unavailable,
-  and exhausted policies. A question review that allowed the question unverified never authorizes an
-  assumption;
-- a **work checkpoint** requires one structured `work_checkpoint` decision at a substantial root
-  turn close: it steers a bounded request naming the turn's tool calls, written paths, last shell
-  result, failed tool, and worker starts, refuses the close until a successful checkpoint exists for
-  the turn (at most `maxBlocks` refusals, then a visible UNCHECKED notice), and, when the decision
-  declares parallel remaining work, requires a tagged worker start. The request is non-waking, and the
-  record stays local under `.dsh/work-checkpoints/`. A checkpoint may carry authenticated `decisions`
-  (`answered` or `assumed`); the tool merges an in-process trusted assumption the model omitted,
-  requires the same trust for a model-supplied `assumed` entry, and records the goal epoch with a
-  decision written under an active goal. An `answered` entry may record an outstanding first
-  amendment in a later turn of the same epoch, while automatic answer merges stay in the turn that
-  received the reply and an already recorded reply is not replayed. An `answered` receipt covers
-  its question only with the full ask/question key and the observed `answerSeq`/`answerDigest`
-  pair; a keyless or partial receipt needs a fresh checkpoint, while the pre-v2 keyless path remains
-  only for `assumed` decisions. A changed answer during deferred rollback cleanup leaves the
-  previous confirmed record and journal valid; the new answer stays uncovered until a new
-  checkpoint. The workflows close refuses a
-  checkpoint whose answer was revoked; a revoked or epoch-stale answer releases its amendment hold
-  with a visible reason, while an ordinary `user_decision` plan still waits for a current decision. A
-  `user_decision` remedy needs one of them, never a dispatched or pending question alone; a
-  `resource: granted` entry under `operational` is rejected at write time, so the close never sees it.
-
-How long a question may hold the turn is a preset setting, not the review's: the setup's
-`dsh-studio-question-timeout` row derives the timed `ask_user_question` of every preset, its watched
-settings file is the supported knob, and the policy for a pending result is in
-[autonomy.md](autonomy.md).
-
-The row ships enabled with `resumeAfterRestart: unattended`, `resumeAfterUserStop: never`,
-`autoGoal: substantial`, `autoGoalMinToolCalls: 20`, `watchdogSeconds: 30`,
-`watchdogGraceSeconds: 60`, `defaultOnPending: true`, `assumptionPolicy: reversible` in the setup
-bundle (the standalone plugin default is `operational`), `recovery.enabled: true`,
-`recovery.maxContinuityStops: 3`, `maxSessionResumes: 20`, `roundExtension: 1000`,
-`maxRoundExtensions: 2`, `hardMaxGoalRounds: 5000`, `blockReview.enabled: true`,
-`blockReview.reviewQuestions: true`, and `checkpoint.enabled: true`. The
-checkpoint defaults to `minToolCalls: 4`, `requireWrite: true`, `maxBlocks: 3`, `enforceParallel:
-true`, `stepInterval: 40`, `maxMessageChars: 1200`, and `periodic: false`. The setup ships
-`checkpoint.automation: false` with `checkpoint.periodic: true`: the `retro` definition owns the
-close, and the plugin keeps the bounded mid-turn request. Set `resumeAfterRestart: false` to keep a
-restored goal disarmed, `autoGoal: off` to supervise only user-created goals, `defaultOnPending:
-false` to forbid assumptions, `assumptionPolicy: operational` to admit only workspace defaults,
-`recovery.maxContinuityStops` to `0` for the immediate block instead of the shipped changed-route
-ladder, or `recovery.enabled: false` to block terminal stops instead
-of compacting. Set `blockReview.reviewQuestions: false` to review
-only blocks and leave questions unexamined, set `checkpoint.periodic: false` to silence only the
-mid-turn request, set `checkpoint.enabled: false` to keep continuity and the review while disabling
-only the checkpoint, or set `enabled: false`/disable the row to restore stock DSH goal behavior with
-no adoption, watchdog, recovery, disarm, resume, extension, block, suppression, notice, question
-review, or checkpoint.
-
-The checkpoint was added by the `replace-rare-triggers-with-work-checkpoints` change, which removed
-the earlier goal-round speed review; a leftover `speedReview` object in a profile is accepted, warns
-once, and runs nothing. The row `dsh-studio-goal-continuity` and the accepted requirements in the
-`goal-continuity` and `work-checkpoints` specs describe the behavior. The shipped observability map
-attributes the checkpoint request through the `goal-continuity` source kind and the tool call through
-a `tool: work_checkpoint` match.
+Only the prompt and validation preset remain: `preset-goal-validator` is read-only and additionally
+restricted to `read`, `grep`, `glob`. The optional Loop Guard and Workflows hooks still read the
+compatibility service name `goalController`; no old goal package, evaluator preset, reviewer preset,
+`work_checkpoint` tool, or legacy state directory is mounted.
 
 ## Session coordinator
 

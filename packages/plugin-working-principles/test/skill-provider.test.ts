@@ -190,8 +190,8 @@ describe('working-principles plugin', () => {
     plugin.apply(ctx)
     const text = sections[0]?.text ?? ''
     expect(text).toContain('`job_output(wait: true)`')
-    expect(text).toContain('max_goal_rounds')
-    expect(text).toContain('one checkable user-only obstacle')
+    expect(text).toContain('goal_creation_policy')
+    expect(text).toContain('independent validator')
   })
 
   it('skips only the always-on section when asked to via configuration', async () => {

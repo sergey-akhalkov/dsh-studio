@@ -97,10 +97,9 @@ surviving blocker to design/park. Only a current `PASS` approves; eligibility is
 Deferred P1s move to the archived `issues.md` after archive.
 Rubric and repair order: [docs/workflows.md](docs/workflows.md#review-severity-rubric).
 
-**Review and gate ownership.** `workflows` owns every review and gate close; `goal-continuity` keeps
-its row and checkpoint legacy source, and a legacy behavior moves to `own` only after the tracked
-parity report passes (`--check` in the release gate). Rollback is a version downgrade
-([migration](docs/workflows.md#migration-and-rollback)).
+**Review and gate ownership.** `workflows` owns every review and gate close. `goal-loop` owns only
+technical re-arming and independent validation of a model-proposed stop; it has no checkpoint or
+plan protocol. Rollback is a version downgrade ([migration](docs/workflows.md#migration-and-rollback)).
 
 A checked task needs committed `openspec/changes/<change>/reviews/<taskId>.json` PASS; agent archive
 needs a current integration PASS with an all-`met` conformance ledger for plan/worktree (no marker;

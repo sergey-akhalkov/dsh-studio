@@ -88,17 +88,6 @@
         match:
           - tool: mcp_tools
           - tool: mcp_call
-      - id: goal-continuity
-        label: Goal continuity
-        kind: signal
-        trigger: a goal is supervised, a block is reviewed, or a work checkpoint is recorded
-        goal: a goal runs to completion with fewer human messages
-        match:
-          - sourceKind: goal-continuity
-          - tool: work_checkpoint
-        eligible:
-          - tool: edit
-          - tool: write
       - id: workflows
         label: Workflows
         kind: signal
@@ -301,73 +290,10 @@
     consecutiveFailures: 2
     answerMinutes: 30
 
-# Goal execution runs on the Goal Controller alone: the stock goal-round driver
-# is disabled, and legacy goal-continuity stays mounted only for its work
-# checkpoint tool/gates (`supervise: false`).
-- id: goal-round-driver
-  disabled: true
-- id: dsh-studio-goal-controller
+# Native /goal, the Goal Service, goal tools, and the stock goal-round-driver
+# own execution. Goal Loop only re-arms technical stops and validates model stops.
+- id: goal
   config:
-    enabled: true
-    retryDelaysMs:
-      - 5000
-      - 15000
-      - 60000
-      - 300000
-      - 900000
-    leaseMs: 120000
-    reconcileIntervalMs: 30000
-    roundCeilingIncrement: 1000
-    verificationTimeoutMs: 60000
-    mountProviders: true
-    evaluator:
-      provider: spawn
-      preset: goal-evaluator
-    ownerDependencyProbes: []
-
-# The notice-only `periodic` switch keeps the bounded mid-turn request under the
-# workflows close gate while the retired supervisor remains off.
-- id: dsh-studio-goal-continuity
-  config:
-    enabled: true
-    supervise: false
-    resumeAfterRestart: unattended
-    resumeAfterUserStop: never
-    autoGoal: substantial
-    autoGoalMinToolCalls: 20
-    watchdogSeconds: 30
-    watchdogGraceSeconds: 60
-    defaultOnPending: true
-    assumptionPolicy: reversible
-    recovery:
-      enabled: true
-      maxContinuityStops: 3
-    maxSessionResumes: 20
-    roundExtension: 1000
-    maxRoundExtensions: 2
-    hardMaxGoalRounds: 5000
-    blockReview:
-      enabled: true
-      reviewQuestions: true
-      provider: spawn
-      model: deepseek-flash
-      reasoningEffort: max
-      reviewerPreset: goal-reviewer
-      blockedAfterConsecutiveRounds: 3
-      timeoutMs: 300000
-      maxReviewsPerGoal: 3
-      onReviewError: deny
-      onUnavailable: allow
-      onExhausted: deny
-    checkpoint:
-      enabled: true
-      minToolCalls: 4
-      requireWrite: true
-      maxBlocks: 3
-      enforceParallel: true
-      maxMessageChars: 1200
-      stepInterval: 40
-      bottleneckAge: 2
-      laneStaleCheckpoints: 2
-      automation: false
-      periodic: true
+    defaultMaxGoalRounds: 1000000
+- id: dsh-studio-goal-loop
+  config: {}

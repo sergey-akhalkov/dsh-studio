@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Goal Loop",
+    "description": "Re-arms the native goal driver after technical stops and validates model-proposed stops with an independent read-only model"
+  }
+}

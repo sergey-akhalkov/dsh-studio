@@ -5,22 +5,14 @@ import { describe, expect, it } from 'vitest'
 import { parse as parseYaml } from 'yaml'
 import { rootDir } from '../lib/workspace.ts'
 import {
-  assertBaselineGoalComposition,
   assertGoalComposition,
-  assertGoalContinuityDefaults,
   assertLazyOptOutComposition,
   assertNoRemovedNuphusPackage,
   assertSerenaComposition,
-  assertTargetGoalComposition,
   EXPECTED_GOAL_COMPOSITION,
   findPackageManifest,
   rowBlock,
 } from '../validate-composition.ts'
-
-/**
- * The composition validator asserts the shipped goal-continuity defaults on a
- * packed profile; this checks the source defaults independently of `pnpm pack`.
- */
 
 const defaults = readFileSync(join(rootDir, 'packages', 'setup', 'defaults.yml'), 'utf8')
 const inventory = parseYaml(
@@ -28,60 +20,16 @@ const inventory = parseYaml(
 ) as { rows?: Array<{ id?: unknown; pinned?: unknown }> } | null
 const serenaPin = inventory?.rows?.find((entry) => entry.id === 'serena-agent')?.pinned
 if (typeof serenaPin !== 'string') throw new Error('serena-agent inventory pin is missing')
-const row = rowBlock(defaults, 'dsh-studio-goal-continuity')
 
-describe('setup goal-continuity defaults', () => {
-  it('ships the reversible policy and the bounded recovery default', () => {
-    expect(row).not.toBe('')
-    expect(() => assertGoalContinuityDefaults(row, 'defaults.yml')).not.toThrow()
-  })
-
-  it('rejects a policy other than reversible', () => {
-    const wrong = row.replace('assumptionPolicy: reversible', 'assumptionPolicy: operational')
-    expect(wrong).not.toBe(row)
-    expect(() => assertGoalContinuityDefaults(wrong, 'defaults.yml')).toThrow(/assumptionPolicy/u)
-  })
-
-  it('rejects the 0 immediate-block override as the shipped default', () => {
-    const override = row.replace('maxContinuityStops: 3', 'maxContinuityStops: 0')
-    expect(override).not.toBe(row)
-    expect(() => assertGoalContinuityDefaults(override, 'defaults.yml')).toThrow(
-      /maxContinuityStops/u,
-    )
-  })
-
-  it('rejects a maxContinuityStops outside the recovery block', () => {
-    const misplaced = row.replace(/^ {6}maxContinuityStops: 3$/mu, '    maxContinuityStops: 0')
-    expect(misplaced).not.toBe(row)
-    expect(() => assertGoalContinuityDefaults(misplaced, 'defaults.yml')).toThrow(
-      /maxContinuityStops/u,
-    )
-  })
-})
-
-describe('goal execution composition validation modes', () => {
-  const controllerRow = [
-    '- id: dsh-studio-goal-controller',
-    '  config:',
-    '    enabled: true',
-    '    retryDelaysMs:',
-    '      - 5000',
-    '      - 15000',
-    '    leaseMs: 120000',
-    '    reconcileIntervalMs: 30000',
-    '    roundCeilingIncrement: 1000',
-    '    verificationTimeoutMs: 60000',
-    '    mountProviders: true',
-    '    evaluator:',
-    '      provider: spawn',
-    '      preset: goal-evaluator',
-    '    ownerDependencyProbes: []',
-  ].join('\n')
-  const evaluatorRow = [
-    '- id: preset-goal-evaluator',
+describe('setup goal-loop composition', () => {
+  const loopRow = '- id: dsh-studio-goal-loop\n  config: {}\n'
+  const driverRow = '- id: goal-round-driver\n  name: "@deepseek-ai/dsh-goal-round-driver"\n'
+  const goalRow = '- id: goal\n  config:\n    defaultMaxGoalRounds: 1000000\n'
+  const validatorRow = [
+    '- id: preset-goal-validator',
     '  name: "@deepseek-ai/dsh-agent-preset"',
     '  config:',
-    '    id: goal-evaluator',
+    '    id: goal-validator',
     '    plugins:',
     '      - id: tool-fs',
     '        name: "@deepseek-ai/dsh-tool-fs"',
@@ -90,75 +38,42 @@ describe('goal execution composition validation modes', () => {
     '          write: false',
     '          edit: false',
   ].join('\n')
-  const workflowsRow = [
-    '- id: dsh-studio-workflows',
-    '  config:',
-    '    checkpointApplicability:',
-    '      minToolCalls: 4',
-    '    reviewers:',
-    '      flash:',
-    '        provider: spawn',
-    '    reviewAutostart: false',
-  ].join('\n')
-  const baselineDump = [
-    row.replace('supervise: false', 'supervise: true'),
-    controllerRow.replace('  config:', '  disabled: true\n  config:'),
-    '- id: goal-round-driver',
-    workflowsRow,
-  ].join('\n')
-  const targetDump = [
-    row,
-    controllerRow,
-    '- id: goal-round-driver\n  disabled: true',
-    evaluatorRow,
-    workflowsRow,
-  ].join('\n')
+  const valid = [loopRow, driverRow, goalRow, validatorRow].join('')
 
-  it('ships the target Goal Controller composition by default', () => {
-    expect(EXPECTED_GOAL_COMPOSITION).toBe('target')
-    expect(() => assertGoalComposition(targetDump, 'target', 'fixture')).not.toThrow()
-    expect(() => assertGoalComposition(baselineDump, 'baseline', 'fixture')).not.toThrow()
-    expect(() => assertBaselineGoalComposition(baselineDump, 'fixture')).not.toThrow()
-    expect(() => assertGoalComposition(baselineDump, 'target', 'fixture')).toThrow(
-      /goal-controller row is disabled/u,
+  it('ships only the stock driver, the guard, and one read-only validator', () => {
+    expect(EXPECTED_GOAL_COMPOSITION).toBe('goal-loop')
+    expect(rowBlock(defaults, 'dsh-studio-goal-loop')).not.toBe('')
+    expect(rowBlock(defaults, 'goal-round-driver')).toBe('')
+    expect(() => assertGoalComposition(valid, 'fixture')).not.toThrow()
+  })
+
+  it('rejects a disabled or missing guard, native driver, or validator', () => {
+    expect(() => assertGoalComposition(valid.replace(loopRow, ''), 'fixture')).toThrow(
+      /goal-loop row is missing/u,
     )
-    expect(() => assertGoalComposition(targetDump, 'baseline', 'fixture')).toThrow(
-      /goal-controller row is enabled|goal-continuity row lacks "supervise: true"/u,
+    expect(() =>
+      assertGoalComposition(valid.replace('config: {}', 'disabled: true'), 'fixture'),
+    ).toThrow(/goal-loop row is disabled/u)
+    expect(() => assertGoalComposition(valid.replace(driverRow, ''), 'fixture')).toThrow(
+      /native goal-round-driver row is missing/u,
+    )
+    expect(() =>
+      assertGoalComposition(valid.replace(/^ {2}name:.*\n/mu, '  disabled: true\n'), 'fixture'),
+    ).toThrow(/native goal-round-driver is disabled/u)
+    expect(() => assertGoalComposition(valid.replace(validatorRow, ''), 'fixture')).toThrow(
+      /goal-validator preset row is missing/u,
     )
   })
 
-  it('validates exclusive target ownership while retaining Workflows and checkpoint', () => {
-    expect(() => assertGoalComposition(targetDump, 'target', 'fixture')).not.toThrow()
-    expect(() => assertTargetGoalComposition(targetDump, 'fixture')).not.toThrow()
-    expect(() => assertBaselineGoalComposition(targetDump, 'fixture')).toThrow(
-      /goal-controller row is enabled|goal-continuity row lacks "supervise: true"/u,
-    )
-  })
-
-  it('rejects a target that loses Workflows, checkpoint, or exclusive supervisor control', () => {
-    const noWorkflows = targetDump.replace(workflowsRow, '')
-    expect(() => assertTargetGoalComposition(noWorkflows, 'fixture')).toThrow(
-      /target Workflows row is missing/u,
-    )
-    const disabledCheckpoint = targetDump.replace(
-      '    checkpoint:\n      enabled: true',
-      '    checkpoint:\n      enabled: false',
-    )
-    expect(disabledCheckpoint).not.toBe(targetDump)
-    expect(() => assertTargetGoalComposition(disabledCheckpoint, 'fixture')).toThrow(
-      /lost the enabled checkpoint/u,
-    )
-    const legacySupervisor = targetDump.replace('supervise: false', 'supervise: true')
-    expect(() => assertTargetGoalComposition(legacySupervisor, 'fixture')).toThrow(
-      /must set supervise: false/u,
-    )
-    const noEvaluator = targetDump.replace(evaluatorRow, '')
-    expect(() => assertTargetGoalComposition(noEvaluator, 'fixture')).toThrow(
-      /goal-evaluator preset row is missing/u,
+  it('rejects the old supervisor rows and a low default round ceiling', () => {
+    expect(() =>
+      assertGoalComposition(`${valid}\n- id: dsh-studio-goal-continuity\n`, 'fixture'),
+    ).toThrow(/removed dsh-studio-goal-continuity row is mounted/u)
+    expect(() => assertGoalComposition(valid.replace('1000000', '256'), 'fixture')).toThrow(
+      /defaultMaxGoalRounds/u,
     )
   })
 })
-
 describe('setup Serena-only composition validation', () => {
   const clean = [
     '- id: dsh-studio-mcp-lazy',

@@ -84,24 +84,26 @@ describe('fresh-workspace migration', () => {
 
   it('ships the surviving gate settings', () => {
     const patch = readFileSync(join(setup, 'cordis.patch.yml'), 'utf8')
-    expect(patch).toContain('automation: false')
-    expect(patch).toContain('periodic: true')
+    expect(patch).not.toContain('dsh-studio-goal-continuity')
+    expect(patch).not.toContain('dsh-studio-goal-controller')
+    expect(patch).not.toContain('work_checkpoint')
     expect(patch).not.toContain('- id: dsh-studio-verification-gate')
-    // The telegram bridge, the opt-in session-retro row, the backlog
-    // automation row, and the not-yet-activated Goal Controller row ship disabled.
-    expect(patch.match(/disabled: true/gu)?.length).toBe(4)
+    // The telegram bridge, the opt-in session-retro row, and backlog ship disabled.
+    expect(patch.match(/disabled: true/gu)?.length).toBe(3)
     expect(patch).toContain('verify:')
     expect(patch).toContain('maxBlocks: 8')
     expect(patch).toContain('bottleneckAge: 2')
     expect(patch).toContain('stepInterval: 40')
     expect(patch).toContain('enforceParallel: true')
-    // Standalone plugin installs keep the legacy enforcement; only the setup
-    // bundle flips the retirement switches.
     const goalFragment = readFileSync(
-      join(repoRoot, 'packages', 'plugin-goal-continuity', 'cordis.fragment.yml'),
+      join(repoRoot, 'packages', 'plugin-goal-loop', 'cordis.fragment.yml'),
       'utf8',
     )
-    expect(goalFragment).not.toContain('automation: false')
+    expect(goalFragment).toContain('id: dsh-studio-goal-loop')
+    expect(goalFragment).toContain('id: preset-goal-validator')
+    expect(patch).not.toContain('dsh-studio-goal-continuity')
+    expect(patch).not.toContain('dsh-studio-goal-controller')
+    expect(patch).not.toContain('work_checkpoint')
     expect(patch).not.toContain('dsh-setup-delegation-rules')
   })
 

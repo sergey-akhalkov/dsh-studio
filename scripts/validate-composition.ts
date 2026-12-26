@@ -103,25 +103,6 @@ function rowConfig(row: string): Record<string, unknown> {
   return config as Record<string, unknown>
 }
 
-/** The nested recovery policy, which a row line check cannot prove. */
-export function assertGoalContinuityDefaults(row: string, label: string): void {
-  const recovery = rowConfig(row).recovery
-  if (
-    typeof recovery !== 'object' ||
-    recovery === null ||
-    Array.isArray(recovery) ||
-    (recovery as { readonly enabled?: unknown }).enabled !== true
-  ) {
-    throw new Error(`${label}: config.recovery.enabled must be true`)
-  }
-  if ((recovery as { readonly maxContinuityStops?: unknown }).maxContinuityStops !== 3) {
-    throw new Error(`${label}: config.recovery.maxContinuityStops must be 3`)
-  }
-  if (rowConfig(row).assumptionPolicy !== 'reversible') {
-    throw new Error(`${label}: config.assumptionPolicy must be reversible`)
-  }
-}
-
 /** The Serena pin comes from the committed inventory so a row update never strands a hardcode. */
 function inventorySerenaPin(): string {
   const text = readFileSync(
@@ -306,157 +287,38 @@ function setupPackageFiles(): RepositoryFile[] {
   }))
 }
 
-const GOAL_CONTINUITY_DEFAULTS = [
-  'enabled: true',
-  'supervise: true',
-  'resumeAfterRestart: unattended',
-  'resumeAfterUserStop: never',
-  'autoGoal: substantial',
-  'autoGoalMinToolCalls: 20',
-  'watchdogSeconds: 30',
-  'watchdogGraceSeconds: 60',
-  'defaultOnPending: true',
-  'assumptionPolicy: reversible',
-  'recovery:',
-  'maxContinuityStops: 3',
-  'maxSessionResumes: 20',
-  'roundExtension: 1000',
-  'maxRoundExtensions: 2',
-  'hardMaxGoalRounds: 5000',
-  'blockReview:',
-  'provider: spawn',
-  'model: deepseek-flash',
-  'reasoningEffort: max',
-  'reviewerPreset: goal-reviewer',
-  'blockedAfterConsecutiveRounds: 3',
-  'timeoutMs: 300000',
-  'maxReviewsPerGoal: 3',
-  'onReviewError: deny',
-  'onUnavailable: allow',
-  'onExhausted: deny',
-] as const
+export const EXPECTED_GOAL_COMPOSITION = 'goal-loop'
 
-const GOAL_CONTROLLER_DEFAULTS = [
-  'enabled: true',
-  'retryDelaysMs:',
-  'leaseMs: 120000',
-  'reconcileIntervalMs: 30000',
-  'roundCeilingIncrement: 1000',
-  'verificationTimeoutMs: 60000',
-  'mountProviders: true',
-  'evaluator:',
-  'preset: goal-evaluator',
-  'ownerDependencyProbes: []',
-] as const
-
-export type GoalCompositionMode = 'baseline' | 'target'
-
-// Goal Controller activation is the shipped composition; baseline remains for
-// rollback/rehearsal validation.
-export const EXPECTED_GOAL_COMPOSITION: GoalCompositionMode = 'target'
-
-/** Prove the previous verified composition remains the installed default. */
-export function assertBaselineGoalComposition(dump: string, label: string): void {
-  const continuity = rowBlock(dump, 'dsh-studio-goal-continuity')
-  if (continuity === '') throw new Error(`${label}: goal-continuity row is missing`)
-  if (rowHasLine(continuity, 'disabled: true'))
-    throw new Error(`${label}: goal-continuity row is disabled`)
-  for (const expected of GOAL_CONTINUITY_DEFAULTS) {
-    if (!rowHasLine(continuity, expected)) {
-      throw new Error(`${label}: goal-continuity row lacks "${expected}"`)
-    }
-  }
-  assertGoalContinuityDefaults(continuity, `${label} enabled goal-continuity row`)
-
-  const controller = rowBlock(dump, 'dsh-studio-goal-controller')
-  if (controller === '') throw new Error(`${label}: goal-controller row is missing`)
-  if (!rowHasLine(controller, 'disabled: true'))
-    throw new Error(`${label}: goal-controller row is enabled`)
-  for (const expected of GOAL_CONTROLLER_DEFAULTS) {
-    if (!controller.includes(expected))
-      throw new Error(`${label}: goal-controller row lacks "${expected}"`)
-  }
+/** Prove that the stock driver runs and only the tiny guard/re-armer is added. */
+export function assertGoalComposition(dump: string, label: string): void {
+  const loop = rowBlock(dump, 'dsh-studio-goal-loop')
+  if (loop === '') throw new Error(`${label}: goal-loop row is missing`)
+  if (rowHasLine(loop, 'disabled: true')) throw new Error(`${label}: goal-loop row is disabled`)
 
   const driver = rowBlock(dump, 'goal-round-driver')
-  if (driver === '') throw new Error(`${label}: goal-round-driver row is missing`)
+  if (driver === '') throw new Error(`${label}: native goal-round-driver row is missing`)
   if (rowHasLine(driver, 'disabled: true'))
-    throw new Error(`${label}: goal-round-driver row is disabled`)
-}
+    throw new Error(`${label}: native goal-round-driver is disabled`)
 
-/** Prove the exclusive controller composition and retained Workflows/checkpoint. */
-export function assertTargetGoalComposition(dump: string, label: string): void {
-  const controller = rowBlock(dump, 'dsh-studio-goal-controller')
-  if (controller === '') throw new Error(`${label}: goal-controller row is missing`)
-  if (rowHasLine(controller, 'disabled: true'))
-    throw new Error(`${label}: target goal-controller row is disabled`)
-  for (const expected of GOAL_CONTROLLER_DEFAULTS) {
-    if (!controller.includes(expected))
-      throw new Error(`${label}: target goal-controller row lacks "${expected}"`)
+  const goal = rowBlock(dump, 'goal')
+  if (rowConfig(goal).defaultMaxGoalRounds !== 1_000_000) {
+    throw new Error(`${label}: goal.defaultMaxGoalRounds must be 1000000`)
   }
-
-  const driver = rowBlock(dump, 'goal-round-driver')
-  if (driver === '') throw new Error(`${label}: goal-round-driver row is missing`)
-  if (!rowHasLine(driver, 'disabled: true'))
-    throw new Error(`${label}: target goal-round-driver row is enabled`)
-
-  const continuity = rowBlock(dump, 'dsh-studio-goal-continuity')
-  if (continuity === '')
-    throw new Error(`${label}: target goal-continuity row is missing its checkpoint tool`)
-  if (rowHasLine(continuity, 'disabled: true'))
-    throw new Error(
-      `${label}: target goal-continuity row is disabled; keep its checkpoint tool mounted`,
-    )
-  const continuityConfig = rowConfig(continuity)
-  if (continuityConfig.enabled !== true)
-    throw new Error(`${label}: target goal-continuity row must stay enabled for its checkpoint`)
-  if (continuityConfig.supervise !== false)
-    throw new Error(`${label}: target goal-continuity row must set supervise: false`)
-  const checkpoint = continuityConfig.checkpoint
-  if (
-    typeof checkpoint !== 'object' ||
-    checkpoint === null ||
-    Array.isArray(checkpoint) ||
-    (checkpoint as { readonly enabled?: unknown }).enabled !== true
-  ) {
-    throw new Error(`${label}: target composition lost the enabled checkpoint`)
+  const validator = rowBlock(dump, 'preset-goal-validator')
+  if (validator === '') throw new Error(`${label}: goal-validator preset row is missing`)
+  for (const expected of ['id: goal-validator', 'read: true', 'write: false', 'edit: false']) {
+    if (!validator.includes(expected))
+      throw new Error(`${label}: goal-validator preset lacks "${expected}"`)
   }
-
-  const evaluator = rowBlock(dump, 'preset-goal-evaluator')
-  if (evaluator === '') throw new Error(`${label}: goal-evaluator preset row is missing`)
-  if (rowHasLine(evaluator, 'disabled: true'))
-    throw new Error(`${label}: goal-evaluator preset row is disabled`)
-  for (const expected of [
-    '@deepseek-ai/dsh-agent-preset',
-    'id: goal-evaluator',
-    'read: true',
-    'write: false',
-    'edit: false',
+  for (const removed of [
+    'dsh-studio-goal-continuity',
+    'dsh-studio-goal-controller',
+    'preset-goal-reviewer',
+    'preset-goal-evaluator',
   ]) {
-    if (!evaluator.includes(expected)) {
-      throw new Error(`${label}: goal-evaluator preset row lacks "${expected}"`)
-    }
+    if (rowBlock(dump, removed) !== '')
+      throw new Error(`${label}: removed ${removed} row is mounted`)
   }
-
-  const workflows = rowBlock(dump, 'dsh-studio-workflows')
-  if (workflows === '') throw new Error(`${label}: target Workflows row is missing`)
-  if (rowHasLine(workflows, 'disabled: true'))
-    throw new Error(`${label}: target Workflows row is disabled`)
-  const workflowsConfig = rowConfig(workflows)
-  for (const key of ['checkpointApplicability', 'reviewers']) {
-    const value = workflowsConfig[key]
-    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-      throw new Error(`${label}: target Workflows row lacks ${key}`)
-    }
-  }
-}
-
-export function assertGoalComposition(
-  dump: string,
-  mode: GoalCompositionMode,
-  label: string,
-): void {
-  if (mode === 'target') assertTargetGoalComposition(dump, label)
-  else assertBaselineGoalComposition(dump, label)
 }
 
 function main(): number {
@@ -546,9 +408,9 @@ function main(): number {
         for (const marker of [
           'dsh-studio-mcp-lazy',
           'dsh-studio-serena-guidance',
-          'dsh-studio-goal-continuity',
-          'preset-goal-reviewer',
-          'preset-goal-evaluator',
+          'dsh-studio-goal-loop',
+          'preset-goal-validator',
+          'goal-round-driver',
           'provider: codex',
           'preference: dark',
           'selectedDefault: cordis',
@@ -591,63 +453,7 @@ function main(): number {
       })
 
       step(`compose the verified ${EXPECTED_GOAL_COMPOSITION} goal execution stack`, () => {
-        assertGoalComposition(dump.stdout, EXPECTED_GOAL_COMPOSITION, 'fresh profile')
-      })
-
-      step('mount the read-only goal reviewer preset', () => {
-        const row = rowBlock(dump.stdout, 'preset-goal-reviewer')
-        if (row === '') throw new Error('preset-goal-reviewer row is missing')
-        if (rowHasLine(row, 'disabled: true'))
-          throw new Error('preset-goal-reviewer row is disabled')
-        for (const expected of [
-          '@deepseek-ai/dsh-agent-preset',
-          'id: goal-reviewer',
-          'read: true',
-          'write: false',
-          'edit: false',
-        ]) {
-          if (!row.includes(expected)) {
-            throw new Error(`preset-goal-reviewer row lacks "${expected}"`)
-          }
-        }
-        for (const forbidden of [
-          '@deepseek-ai/dsh-tool-shell',
-          'write: true',
-          'edit: true',
-          'pwsh',
-        ]) {
-          if (row.includes(forbidden)) {
-            throw new Error(`preset-goal-reviewer row exposes "${forbidden}"`)
-          }
-        }
-      })
-
-      step('mount the read-only goal evaluator preset', () => {
-        const row = rowBlock(dump.stdout, 'preset-goal-evaluator')
-        if (row === '') throw new Error('preset-goal-evaluator row is missing')
-        if (rowHasLine(row, 'disabled: true'))
-          throw new Error('preset-goal-evaluator row is disabled')
-        for (const expected of [
-          '@deepseek-ai/dsh-agent-preset',
-          'id: goal-evaluator',
-          'read: true',
-          'write: false',
-          'edit: false',
-        ]) {
-          if (!row.includes(expected)) {
-            throw new Error(`preset-goal-evaluator row lacks "${expected}"`)
-          }
-        }
-        for (const forbidden of [
-          '@deepseek-ai/dsh-tool-shell',
-          'write: true',
-          'edit: true',
-          'pwsh',
-        ]) {
-          if (row.includes(forbidden)) {
-            throw new Error(`preset-goal-evaluator row exposes "${forbidden}"`)
-          }
-        }
+        assertGoalComposition(dump.stdout, 'fresh profile')
       })
 
       step('compose no removed verification-gate row', () => {
@@ -741,35 +547,6 @@ function main(): number {
       step('compose the documented opt-out with an empty lazy list', () => {
         if (optOut.status !== 0) throw failure(optOut)
         assertLazyOptOutComposition(optOut.stdout, 'opt-out profile')
-      })
-
-      const goalContinuityDisabled = run(
-        base,
-        [
-          '--profile',
-          'ci',
-          '--patch',
-          overlay(
-            'goal-continuity-disabled.yml',
-            '- id: dsh-studio-goal-continuity\n  disabled: true\n',
-          ),
-          '--dump-config',
-        ],
-        env,
-      )
-      step('compose the goal-continuity row disabled with its defaults', () => {
-        if (goalContinuityDisabled.status !== 0) throw failure(goalContinuityDisabled)
-        const row = rowBlock(goalContinuityDisabled.stdout, 'dsh-studio-goal-continuity')
-        if (!rowHasLine(row, 'disabled: true')) {
-          throw new Error('profile disabled:true did not disable the goal-continuity row')
-        }
-        for (const expected of GOAL_CONTINUITY_DEFAULTS) {
-          const targetExpected = expected === 'supervise: true' ? 'supervise: false' : expected
-          if (!rowHasLine(row, targetExpected)) {
-            throw new Error(`disabled goal-continuity row lacks "${targetExpected}"`)
-          }
-        }
-        assertGoalContinuityDefaults(row, 'disabled goal-continuity row')
       })
 
       const issueTriageDisabled = run(

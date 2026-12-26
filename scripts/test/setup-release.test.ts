@@ -71,8 +71,6 @@ describe('setup release composition', () => {
     expect(new Set(identities).size).toBe(identities.length)
   })
   it('composes the surviving gate settings', async () => {
-    const goal = await configFor('dsh-studio-goal-continuity')
-    expect((goal.checkpoint as Record<string, unknown>).automation).toBe(false)
     const workflows = await configFor('dsh-studio-workflows')
     expect((workflows.verify as Record<string, unknown>).commands).toEqual([])
     expect((workflows.timeouts as Record<string, unknown>).review).toBe(1_800_000)
@@ -86,33 +84,27 @@ describe('setup release composition', () => {
     expect(rows.find((row) => row.id === 'dsh-studio-verification-gate')).toBeUndefined()
   })
 
-  it('enables the target controller and preserves Workflows and checkpoint', async () => {
+  it('enables the native driver with the goal-loop guard and validator', async () => {
     const parsed = parse(await loadPatch()) as Array<{ insert?: PatchRow[] } | PatchRow>
     const rows = parsed.flatMap((entry) => ('insert' in entry ? (entry.insert ?? []) : []))
     const overrides = parsed.filter((entry): entry is PatchRow => !('insert' in entry))
-    const controller = [...rows, ...overrides].find(
-      (row) => row.id === 'dsh-studio-goal-controller',
-    )
-    expect(controller?.disabled).not.toBe(true)
-    expect(await configFor('dsh-studio-goal-controller')).toMatchObject({
-      enabled: true,
-      verificationTimeoutMs: 60000,
-      mountProviders: true,
-      evaluator: { provider: 'spawn', preset: 'goal-evaluator' },
-      ownerDependencyProbes: [],
+    const loop = [...rows, ...overrides].find((row) => row.id === 'dsh-studio-goal-loop')
+    expect(loop?.disabled).not.toBe(true)
+    expect(
+      [...rows, ...overrides].find((row) => row.id === 'goal-round-driver')?.disabled,
+    ).not.toBe(true)
+    expect(await configFor('goal')).toMatchObject({ defaultMaxGoalRounds: 1_000_000 })
+    expect(rows.find((row) => row.id === 'preset-goal-validator')).toMatchObject({
+      config: { id: 'goal-validator' },
     })
-    expect([...rows, ...overrides].find((row) => row.id === 'goal-round-driver')?.disabled).toBe(
-      true,
-    )
-    expect(rows.find((row) => row.id === 'preset-goal-evaluator')).toMatchObject({
-      config: { id: 'goal-evaluator' },
-    })
-    const continuity = await configFor('dsh-studio-goal-continuity')
-    expect(continuity).toMatchObject({
-      enabled: true,
-      supervise: false,
-      checkpoint: { enabled: true, automation: false },
-    })
+    for (const removed of [
+      'dsh-studio-goal-controller',
+      'dsh-studio-goal-continuity',
+      'preset-goal-evaluator',
+      'preset-goal-reviewer',
+    ]) {
+      expect([...rows, ...overrides].find((row) => row.id === removed)).toBeUndefined()
+    }
     const workflows = await configFor('dsh-studio-workflows')
     expect(workflows.checkpointApplicability).toMatchObject({ minToolCalls: 4, requireWrite: true })
     expect(workflows.reviewers).toMatchObject({
