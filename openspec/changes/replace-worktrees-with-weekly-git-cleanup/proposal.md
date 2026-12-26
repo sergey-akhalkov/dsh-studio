@@ -26,6 +26,9 @@ best-effort model work, not a deterministic Git safety gate.
   no own timer, no tool, and no Git cleanup code. It only ensures one owned Automation task exists
   and keeps its packaged prompt current without recreating an owner-deleted task or changing the
   reused Session.
+- Couple the task to the plugin lifecycle: disabling its row pauses the task and re-enabling
+  resumes the same reused Session; deselecting, removing, or uninstalling the bundle deletes the
+  task. Host shutdown and HMR replacement keep the task for the next activation.
 - Add the Russian Automation-task prompt `prompt.md`. It enumerates all Workspaces registered in the
   current Host, removes only confirmed stale, merged, clean, unprotected worktrees/branches without
   force, and asks the owner to finish or delete unmerged stalled work in the same reused session.
@@ -57,6 +60,9 @@ best-effort model work, not a deterministic Git safety gate.
 - A profile that selected the standalone `@dsh-studio/plugin-worktrees` bundle removes that
   selection itself; a leftover row override is inert. Existing sweep reports under
   `~/.dsh-setup/worktree-reports/` remain read-only history.
+- The replacement plugin owns task teardown for live profile operations: its finalizer pauses on
+  row disable and deletes on bundle removal. Edits or package removal performed while no Host is
+  running cannot run plugin code and are outside that guarantee.
 - No DSH core change is required for the weekly `new_once` task. The design intentionally adds no
   read-only Workspace/activity helper, so some candidates are kept or escalated when activity
   cannot be established.

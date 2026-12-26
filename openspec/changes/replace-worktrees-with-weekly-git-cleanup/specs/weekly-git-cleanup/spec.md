@@ -44,11 +44,34 @@ effect.
 - **THEN** the plugin updates only the prompt with `expectedUpdatedAt`, without resending
   `new_once` or changing title, timing, target, or paused/ended status
 
-### Requirement: Owner-controlled lifecycle and no resurrection
+### Requirement: Coupled disable and removal lifecycle
 
-The plugin SHALL record a durable binding before treating a task as its own. If the bound task later
-disappears, the plugin SHALL mark the binding absent and SHALL NOT recreate the task. Disabling,
-unloading, or uninstalling the plugin SHALL NOT delete or pause the durable Automation task.
+The plugin SHALL pause its bound task when its row is disabled in a running Host. It SHALL delete
+the task when its bundle is deselected or removed. Host shutdown and HMR replacement SHALL leave
+the task for the next activation. Re-enabling a row SHALL resume the same task and Session.
+
+#### Scenario: Plugin row is disabled and re-enabled
+
+- **WHEN** the owner disables the plugin row while the Host runs
+- **THEN** the finalizer pauses the bound task, persists `paused-by-plugin`, and re-enabling the
+  row resumes that same task and its reused Session
+
+#### Scenario: Bundle is deselected or uninstalled
+
+- **WHEN** the bundle layer is removed from the live composition
+- **THEN** the finalizer deletes the bound task, clears its binding, and a later installation
+  creates a fresh task and Session
+
+#### Scenario: Host shutdown or HMR replacement
+
+- **WHEN** the tree is stopping or the plugin code is replaced while its entry stays enabled
+- **THEN** the task is left unchanged for the next activation or replacement instance
+
+### Requirement: Owner deletion and edits stay authoritative
+
+The plugin SHALL record a durable binding before treating a task as its own. If the bound task
+disappears, the plugin SHALL mark it `absent` and SHALL NOT recreate it. The plugin SHALL NOT
+overwrite an owner-edited prompt or an independent owner pause.
 
 #### Scenario: Owner deletes the task
 
@@ -60,10 +83,10 @@ unloading, or uninstalling the plugin SHALL NOT delete or pause the durable Auto
 - **WHEN** the stored prompt differs from the last prompt the plugin applied
 - **THEN** a template upgrade leaves the owner's prompt unchanged
 
-#### Scenario: Host shuts down normally
+#### Scenario: Owner paused the task independently
 
-- **WHEN** normal Host shutdown or hot reload disposes the plugin
-- **THEN** the Automation task and its reused Session remain stored for Schedule to deliver
+- **WHEN** the task is paused but the binding is not marked `paused-by-plugin`
+- **THEN** the plugin leaves it paused on activation and during template updates
 
 ### Requirement: Current-Host Workspace inventory
 
