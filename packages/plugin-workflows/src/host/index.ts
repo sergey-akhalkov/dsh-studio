@@ -14181,6 +14181,35 @@ export function apply(
       ) {
         return undefined
       }
+      if (
+        reviewStep?.review?.scope === 'task' &&
+        change !== undefined &&
+        CHANGE_NAME.test(change)
+      ) {
+        const selectedIds = (context: Readonly<Record<string, unknown>>): string[] =>
+          Array.isArray(context.taskIds)
+            ? context.taskIds.filter((id): id is string => typeof id === 'string')
+            : typeof context.taskId === 'string'
+              ? [context.taskId]
+              : []
+        const priorIds = selectedIds(prior.context)
+        if (priorIds.length > 0) {
+          const live = await listAuthenticatedRuns(workspace, auth).catch(() => [])
+          const overlap = live.some((run) => {
+            if (
+              run.id === prior.id ||
+              run.definition.id !== prior.definition.id ||
+              run.context.name !== change ||
+              (run.status !== 'running' && run.status !== 'blocked')
+            ) {
+              return false
+            }
+            const ids = selectedIds(run.context)
+            return ids.some((id) => priorIds.includes(id))
+          })
+          if (overlap) return undefined
+        }
+      }
     }
     if (prior?.status === 'failed' && prior.reason === TIMEOUT_OBLIGATION_REASON) return undefined
     if (
