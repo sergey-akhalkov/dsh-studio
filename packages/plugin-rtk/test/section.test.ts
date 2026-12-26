@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { describe, expect, it } from 'vitest'
@@ -20,12 +21,23 @@ interface SkillProviderShape {
 interface FakeContext {
   skills: { registerProvider: (create: () => SkillProviderShape) => void }
   systemPrompt: { section: (section: PromptSectionShape) => void }
+  on: (event: string, listener: (...args: never[]) => unknown) => () => void
+  effect: (callback: () => () => void) => () => void
+  logger: { warn: (message: string) => void }
 }
 
 interface PluginModule {
   name: string
   inject: string[]
-  apply: (ctx: FakeContext, config?: { alwaysOn?: boolean }) => void
+  apply: (
+    ctx: FakeContext,
+    config?: {
+      alwaysOn?: boolean
+      autoInstall?: boolean
+      compressOutput?: boolean
+      cacheDir?: string
+    },
+  ) => void
 }
 
 async function loadPlugin(): Promise<PluginModule> {
@@ -38,11 +50,13 @@ interface ContextHarness {
   ctx: FakeContext
   providers: SkillProviderShape[]
   sections: PromptSectionShape[]
+  listeners: Map<string, (...args: never[]) => unknown>
 }
 
 function createContext(): ContextHarness {
   const providers: SkillProviderShape[] = []
   const sections: PromptSectionShape[] = []
+  const listeners = new Map<string, (...args: never[]) => unknown>()
   const ctx: FakeContext = {
     skills: {
       registerProvider(create: () => SkillProviderShape): void {
@@ -54,21 +68,29 @@ function createContext(): ContextHarness {
         sections.push(section)
       },
     },
+    on(event, listener): () => void {
+      listeners.set(event, listener)
+      return () => listeners.delete(event)
+    },
+    effect(callback): () => void {
+      return callback()
+    },
+    logger: { warn: () => {} },
   }
-  return { ctx, providers, sections }
+  return { ctx, providers, sections, listeners }
 }
 
-describe('rtk plugin always-on rule', () => {
-  it('exports the package identity and both injected services', async () => {
+describe('rtk plugin registration', () => {
+  it('exports the package identity and its injected services', async () => {
     const plugin = await loadPlugin()
     expect(plugin.name).toBe('@dsh-studio/plugin-rtk')
-    expect(plugin.inject).toEqual(['skills', 'systemPrompt'])
+    expect(plugin.inject).toEqual(['skills', 'systemPrompt', 'tools'])
   })
 
-  it('registers the routing rule as an always-on section at order 120', async () => {
+  it('registers the legacy routing rule only when alwaysOn is explicitly enabled', async () => {
     const plugin = await loadPlugin()
     const { ctx, providers, sections } = createContext()
-    plugin.apply(ctx)
+    plugin.apply(ctx, { alwaysOn: true, autoInstall: false })
 
     expect(providers).toHaveLength(1)
     expect(sections).toHaveLength(1)
@@ -86,12 +108,58 @@ describe('rtk plugin always-on rule', () => {
     expect(section?.text).toContain('subagents')
   })
 
-  it('skips only the always-on section when asked to via configuration', async () => {
+  it('leaves the instruction out by default and keeps the skill', async () => {
     const plugin = await loadPlugin()
-    const { ctx, providers, sections } = createContext()
-    plugin.apply(ctx, { alwaysOn: false })
+    const { ctx, providers, sections, listeners } = createContext()
+    plugin.apply(ctx, { autoInstall: false })
 
     expect(sections).toHaveLength(0)
     expect(providers).toHaveLength(1)
+    expect(listeners.has('tools/post-execute')).toBe(true)
+  })
+
+  it('can disable the post-execute compressor without disabling the skill', async () => {
+    const plugin = await loadPlugin()
+    const { ctx, providers, listeners } = createContext()
+    plugin.apply(ctx, { autoInstall: false, compressOutput: false })
+
+    expect(providers).toHaveLength(1)
+    expect(listeners.has('tools/post-execute')).toBe(false)
+  })
+
+  it('passes an unchanged decision through the post-execute hook when no runtime is ready', async () => {
+    const plugin = await loadPlugin()
+    const { ctx, listeners } = createContext()
+    plugin.apply(ctx, {
+      autoInstall: false,
+      cacheDir: join(tmpdir(), `dsh-rtk-missing-${process.pid}-${Date.now()}`),
+    })
+    const listener = listeners.get('tools/post-execute') as unknown as (
+      exec: unknown,
+      result: unknown,
+      next: () => Promise<{ kind: 'accept' }>,
+    ) => Promise<unknown>
+    const stdout = 'output '.repeat(200)
+    const exec = {
+      name: 'pwsh',
+      arguments: { command: 'git diff' },
+      signal: new AbortController().signal,
+    }
+    const result = {
+      isError: false,
+      value: {
+        kind: 'foreground',
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        aborted: false,
+        stdout: { text: stdout, truncated: false },
+        stderr: { text: '', truncated: false },
+      },
+      content: [{ type: 'text', text: stdout }],
+    }
+    await expect(listener(exec, result, async () => ({ kind: 'accept' }))).resolves.toEqual({
+      kind: 'accept',
+    })
   })
 })

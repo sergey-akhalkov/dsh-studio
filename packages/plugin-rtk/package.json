@@ -1,7 +1,7 @@
 {
   "name": "@dsh-studio/plugin-rtk",
   "version": "11.0.0-rc8",
-  "description": "RTK token-workflow guidance: a default-on routing rule plus an on-demand rtk skill for bulky shell output",
+  "description": "RTK token workflow: a managed fresh rtk CLI plus automatic output compression before shell results enter context",
   "license": "MIT",
   "icon": "./icon.svg",
   "type": "module",
@@ -23,11 +23,16 @@
     "locale/*.json",
     "lib/index.js",
     "lib/index.d.ts",
+    "lib/*.js",
+    "lib/*.d.ts",
     "cordis.patch.yml",
     "cordis.fragment.yml",
     "assets/rtk/rules.md",
     "assets/rtk/SKILL.md"
   ],
+  "dependencies": {
+    "fflate": "0.8.3"
+  },
   "engines": {
     "dsh": ">=0.3.0-rc.5"
   },
@@ -37,7 +42,8 @@
   "devDependencies": {
     "@deepseek-ai/cordis": "4.2.1",
     "@deepseek-ai/dsh-skill": "0.3.0-rc.5",
-    "@deepseek-ai/dsh-system-prompt": "0.3.0-rc.5"
+    "@deepseek-ai/dsh-system-prompt": "0.3.0-rc.5",
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.5"
   },
   "dsh": {
     "bundle": {

@@ -138,28 +138,33 @@ direct the reader to a command the Harness does not provide.
 - **WHEN** a reader searches the section for an invocation the Harness does not have
 - **THEN** it finds none, and the section relies on plain wording instead
 
-### Requirement: RTK always-on routing rule
+### Requirement: RTK automatic output compression
 
-The setup SHALL ship a Host-only guidance bundle that registers a short always-on routing rule and an on-demand `rtk` skill. The rule MUST direct the agent to run supported bulk-output shell commands through the user-installed rtk CLI, keep the `read`, `grep`, and `glob` tools for file inspection, and fall back to the native command when rtk is missing or the command has no rtk equivalent.
+The setup SHALL ship a Host-only RTK bundle that, with default configuration, registers no always-on system-prompt rule and compresses shell output after a command has run natively. A `tools/post-execute` listener MUST replace at most clean, successful, foreground `pwsh` or `bash` stdout with smaller output from the built-in RTK pipe filters. It MUST leave stderr, non-zero exits, timeouts, aborts, truncated streams, sandbox denials, background-job handles, and other tools unchanged, and SHALL save the original stdout to a recovery file named by the replacement marker. Before replacing, the listener MUST require the final result to be strictly smaller, the spill write to succeed, and no other post-execute listener to have changed the content. Any unavailable runtime, filter error, timeout, or unexpected output MUST return the original text and MUST NOT rerun the command.
 
 #### Scenario: Fresh installation
 
 - **WHEN** a session starts in a profile where the RTK bundle row is active with default configuration
-- **THEN** the assembled system prompt contains the RTK routing rule and the catalog lists the `rtk` skill
+- **THEN** the assembled system prompt contains no RTK routing rule, the catalog lists the `rtk` skill, and the post-execute listener is registered
 
-#### Scenario: Supported bulky command
+#### Scenario: Clean bulky command
 
-- **WHEN** the agent is about to run a supported bulky command such as `git diff`, a test suite, or a repo-wide search
-- **THEN** the always-on rule directs it to use the rtk form, and the skill names the supported command groups
+- **WHEN** a foreground `pwsh` or `bash` command exits zero without stderr or truncation and its stdout is at least 512 bytes
+- **THEN** the listener may replace the model-visible stdout with a strictly smaller `rtk pipe` result followed by a marker naming the saved original stdout
 
-#### Scenario: Unsupported command or absent rtk
+#### Scenario: Failure or unsafe shape
 
-- **WHEN** rtk is not installed or a command has no rtk equivalent
-- **THEN** the guidance directs the agent to run the native command and preserve its errors, and the profile still composes and starts
+- **WHEN** the command exits non-zero, writes stderr, times out, is aborted, is sandbox-denied, has truncated output, runs in the background, or another listener changed the result
+- **THEN** the listener leaves the model-visible result unchanged
+
+#### Scenario: Runtime or filter failure
+
+- **WHEN** no RTK binary is ready, the filter exits non-zero, overflows, times out, returns empty or larger output, or the spill cannot be written
+- **THEN** the listener returns the original output and the command is not rerun
 
 ### Requirement: RTK skill body
 
-The `rtk` skill body MUST load only when the model or user invokes the skill and MUST carry the supported-command groups, the native fallback, the full-output recovery route, and the security boundary for untrusted project filters. The catalog SHALL advertise only the skill's name and description until invocation.
+The `rtk` skill body MUST load only when the model or user invokes the skill and MUST explain automatic output-only compression, the optional nature of explicit `rtk` prefixes, recovery from the saved-original marker without rerunning a mutating command, and the boundary against project-local filters. The catalog SHALL advertise only the skill's name and description until invocation.
 
 #### Scenario: Catalog entry only
 
@@ -179,45 +184,55 @@ The `rtk` skill body MUST load only when the model or user invokes the skill and
 #### Scenario: Full detail recovery
 
 - **WHEN** the compact output is insufficient to diagnose a failure
-- **THEN** the skill names `rtk proxy <command>` for raw output and warns not to rerun a mutating command to recover detail
+- **THEN** the skill directs the model to read the original path in the `[rtk compressed output; original: ...]` marker and warns it not to rerun a mutating command to recover detail
 
-### Requirement: RTK external runtime
+### Requirement: RTK managed runtime
 
-rtk SHALL remain an external, user-installed CLI. The bundle MUST NOT install, vendor, or declare a dependency on rtk, and MUST NOT spawn rtk from plugin code. The documentation MUST name the prerequisite and the install routes and MUST credit the rtk project as the source of the command contract without claiming pinned or verbatim upstream content.
+The bundle SHALL manage its own RTK executable under the user's private cache without administrator rights, system `PATH` changes, package-manager installation, or running upstream install scripts. On activation and periodically it SHALL check the latest stable official release in the background and, when newer than the ready copy, download the exact platform asset and `checksums.txt`, verify the asset's SHA-256, safely extract only the executable, require a matching `rtk --version` probe, and publish it atomically in an immutable version directory. Failures MUST leave the last good copy in place; first-run and offline commands MUST continue natively. The bundle MUST NOT vendor an rtk binary or depend on an rtk npm package. Documentation MUST state that same-release checksums do not authenticate the publisher.
+
+#### Scenario: Installation and refresh
+
+- **WHEN** a newer stable official release exists for the current OS/architecture and passes checksum, extraction, and version-probe checks
+- **THEN** it is published under the private cache and becomes the managed binary, without changing system tools
+
+#### Scenario: Failed refresh
+
+- **WHEN** lookup, download, checksum, extraction, or probing fails
+- **THEN** the previous ready copy remains usable and the failure is reported without blocking shell calls
 
 #### Scenario: Not bundled
 
 - **WHEN** the plugin package is inspected
-- **THEN** it contains no rtk binary, no rtk installer, and no rtk package dependency
+- **THEN** it contains no rtk binary and no rtk package dependency, and does not run `rtk init` or `rtk trust`
 
-#### Scenario: Absent rtk
+#### Scenario: Disabled or absent runtime
 
-- **WHEN** rtk is not on the PATH
-- **THEN** the profile still composes and starts, and the guidance directs the agent to run the native command
+- **WHEN** `autoInstall` is false, the platform is unsupported, the network is unavailable, or no binary is ready
+- **THEN** the profile composes and starts and shell calls execute and return their original output
 
-#### Scenario: Documentation
+### Requirement: RTK execution boundary
 
-- **WHEN** a user reads the plugin's market card or documentation
-- **THEN** it names rtk, the install routes, and the date the command guidance was checked, and credits the rtk project
+The RTK bundle MUST NOT rewrite tool arguments, patch `ctx.shell`, register a pre-execute or execute hook, block a result, or change a command's execution. Its only result transformation is the post-execute stdout compression above. It MUST remain installable without any sibling `@dsh-studio` bundle. The legacy always-on routing rule SHALL be opt-in through `alwaysOn: true` and, when enabled, MUST name a plain-language phrase that suspends only that rule for the rest of the session.
 
-### Requirement: RTK guidance boundary
-
-The RTK bundle MUST change agent guidance only: it MUST NOT patch the shell service, rewrite tool arguments, filter or replace tool results, or register a post-execute hook. It MUST remain installable without any sibling `@dsh-studio` bundle, and its always-on rule MUST name a plain-language phrase that suspends only that rule for the rest of the session.
-
-#### Scenario: No interception
+#### Scenario: No command interception
 
 - **WHEN** the RTK bundle is active
-- **THEN** it registers only a system-prompt section and a skill provider, with no shell patch, tool hook, result filter, or child process
+- **THEN** `pwsh` and `bash` run the original approved command, and only a clean successful stdout may be replaced after dispatch
+
+#### Scenario: Default prompt
+
+- **WHEN** the bundle is active with default configuration
+- **THEN** it registers no system-prompt section, so the model needs no RTK instructions
 
 #### Scenario: Standalone install
 
 - **WHEN** only the RTK bundle is installed
-- **THEN** its skill lists and loads and its own checks pass, without requiring any other `@dsh-studio` bundle
+- **THEN** its runtime manager, output listener, and skill work without any other `@dsh-studio` bundle
 
 #### Scenario: Suspension
 
-- **WHEN** the user asks to stop rtk routing for the rest of the session
-- **THEN** the agent stops applying only that rule, the other always-on guidance remains in force, and the section names no command the Harness does not provide
+- **WHEN** the user opted into `alwaysOn: true` and asks to stop rtk routing for the rest of the session
+- **THEN** the agent stops applying only that optional rule, other guidance remains in force, and the section names no command the Harness does not provide
 
 ### Requirement: Delegation guidance
 

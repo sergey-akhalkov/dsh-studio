@@ -47,12 +47,18 @@ interface PromptSectionShape {
 interface FakeContext {
   skills: { registerProvider: (create: () => SkillProviderShape) => void }
   systemPrompt: { section: (section: PromptSectionShape) => void }
+  on: (event: string, listener: (...args: never[]) => unknown) => () => void
+  effect: (callback: () => () => void) => () => void
+  logger: { warn: (message: string) => void }
 }
 
 interface PluginModule {
   name: string
   inject: string[]
-  apply: (ctx: FakeContext, config?: { alwaysOn?: boolean }) => void
+  apply: (
+    ctx: FakeContext,
+    config?: { alwaysOn?: boolean; autoInstall?: boolean; compressOutput?: boolean },
+  ) => void
 }
 
 async function loadPlugin(): Promise<PluginModule> {
@@ -81,6 +87,9 @@ function createContext(): ContextHarness {
         sections.push(section)
       },
     },
+    on: () => () => {},
+    effect: (callback) => callback(),
+    logger: { warn: () => {} },
   }
   return { ctx, providers, sections }
 }
@@ -108,7 +117,7 @@ describe('rtk skill provider', () => {
   it('lists one bundled candidate and reads the body only on get', async () => {
     const plugin = await loadPlugin()
     const { ctx, providers } = createContext()
-    plugin.apply(ctx)
+    plugin.apply(ctx, { autoInstall: false })
 
     expect(providers).toHaveLength(1)
     const provider = providers[0]
@@ -139,7 +148,7 @@ describe('rtk skill provider', () => {
   it('keeps every catalog description identical to the asset frontmatter', async () => {
     const plugin = await loadPlugin()
     const { ctx, providers } = createContext()
-    plugin.apply(ctx)
+    plugin.apply(ctx, { autoInstall: false })
     const candidate = (await providers[0]?.list())?.[0]
     expect(candidate).toBeDefined()
     if (candidate === undefined) return
@@ -150,7 +159,7 @@ describe('rtk skill provider', () => {
   it('returns nothing for a name it does not ship', async () => {
     const plugin = await loadPlugin()
     const { ctx, providers } = createContext()
-    plugin.apply(ctx)
+    plugin.apply(ctx, { autoInstall: false })
     const provider = providers[0]
     if (provider === undefined) return
     const definition = await provider.get(
@@ -170,7 +179,7 @@ describe('rtk skill provider', () => {
   it('keeps the skill available when the always-on rule is disabled', async () => {
     const plugin = await loadPlugin()
     const { ctx, providers, sections } = createContext()
-    plugin.apply(ctx, { alwaysOn: false })
+    plugin.apply(ctx, { alwaysOn: false, autoInstall: false })
 
     expect(sections).toHaveLength(0)
     expect(providers).toHaveLength(1)
@@ -179,11 +188,10 @@ describe('rtk skill provider', () => {
     expect(candidate?.name).toBe('rtk')
   })
 
-  it('does not assert a current rtk version', async () => {
-    expect(skillAsset).toContain('rtk --version')
-    expect(skillAsset).toContain('2026-10-26')
-    expect(skillAsset).not.toMatch(/\brtk\s+v?\d+\.\d+/i)
-    expect(skillAsset).not.toMatch(/current version is\s+v?\d+\.\d+/i)
+  it('describes automatic output compression rather than mandatory command prefixes', async () => {
+    expect(skillAsset).toContain('Do not prefix commands with `rtk`')
+    expect(skillAsset).toContain('[rtk compressed output; original:')
+    expect(skillAsset).toContain('stderr, non-zero exits')
   })
 
   it('never touches the network while listing or loading', async () => {
@@ -193,7 +201,7 @@ describe('rtk skill provider', () => {
     vi.stubGlobal('fetch', fetchSpy)
     const plugin = await loadPlugin()
     const { ctx, providers } = createContext()
-    plugin.apply(ctx)
+    plugin.apply(ctx, { autoInstall: false })
     const provider = providers[0]
     for (const candidate of (await provider?.list()) ?? []) await provider?.get(candidate, {})
     expect(fetchSpy).not.toHaveBeenCalled()

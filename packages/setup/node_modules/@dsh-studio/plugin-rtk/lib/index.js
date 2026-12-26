@@ -2,32 +2,37 @@ import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { RtkOutputCompressor } from './compress.js';
+import { defaultCacheDir, RtkRuntimeManager } from './runtime.js';
 /**
- * RTK token-workflow plugin: registers a short always-on routing rule and one
- * on-demand skill. Both read the assets that ship inside the package, so
- * installation, catalog listing, and prompt assembly never touch the network.
+ * RTK token workflow: manages a verified, automatically refreshed RTK CLI in
+ * the user's cache and compresses clean successful shell stdout before it
+ * enters model context. Commands always run natively; only their output is
+ * reduced. The old always-on prefix rule is opt-in.
  */
 /** Cordis plugin name, equal to the package name. */
 export const name = '@dsh-studio/plugin-rtk';
-/** Services both registrations depend on. */
-export const inject = ['skills', 'systemPrompt'];
+/** Services the guidance registrations and post-execute listener depend on. */
+export const inject = ['skills', 'systemPrompt', 'tools'];
 /** Skill provider name unique inside the global skill layer. */
 const PROVIDER_NAME = 'dsh-studio-rtk';
 /**
- * `BUNDLED_SKILL_RANK` from `@deepseek-ai/dsh-skill@0.2.1-rc.3`, hardcoded
- * because the plugin intentionally imports no DSH package at runtime.
+ * `BUNDLED_SKILL_RANK` from `@deepseek-ai/dsh-skill`, hardcoded because the
+ * plugin intentionally imports no DSH package at runtime.
  */
 const BUNDLED_SKILL_RANK = 600;
 /** Namespaced prompt-section name, unique inside the system-prompt registry. */
 const SECTION_NAME = 'dsh-studio:rtk';
 /** After the working contract (`110`), before the first-party plan policy (`500`). */
 const SECTION_ORDER = 120;
+/** Background refresh cadence for the private RTK copy. */
+const UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const assetsDirectory = fileURLToPath(new URL('../assets', import.meta.url));
 const skillDirectory = join(assetsDirectory, 'rtk');
 const rulesFile = join(skillDirectory, 'rules.md');
 const skillFile = join(skillDirectory, 'SKILL.md');
 /** Catalog description; the skill frontmatter carries the same folded text. */
-const SKILL_DESCRIPTION = 'Use before running a shell command whose output may be bulky: git status/diff/log, test suites, build or lint logs, or a repo-wide search. Routes supported commands through the installed rtk CLI and keeps errors and exit codes.';
+const SKILL_DESCRIPTION = 'Use for RTK diagnostics or full-output recovery. Shell stdout is compressed automatically after a successful native command; explicit rtk prefixes are optional.';
 /** Build the provider that lists one candidate and reads its body on demand. */
 function createSkillProvider() {
     const invocation = { modelInvocable: true, userInvocable: true };
@@ -61,7 +66,7 @@ function createSkillProvider() {
         },
     };
 }
-/** Register the routing rule as a literal system-prompt section. */
+/** Register the opt-in routing rule as a literal system-prompt section. */
 function registerRules(ctx) {
     const text = readFileSync(rulesFile, 'utf8');
     const section = {
@@ -73,11 +78,61 @@ function registerRules(ctx) {
     ctx.systemPrompt.section(section);
 }
 /**
- * Register the skill and, unless the row configures `alwaysOn: false`, the
- * always-on routing rule.
+ * Register the skill, optional legacy guidance, the managed runtime updater,
+ * and the post-execute output compressor. Any runtime/filter failure preserves
+ * the original output.
  */
 export function apply(ctx, config = {}) {
     ctx.skills.registerProvider(() => createSkillProvider());
-    if (config.alwaysOn !== false)
+    if (config.alwaysOn === true)
         registerRules(ctx);
+    const cacheDir = config.cacheDir ?? defaultCacheDir();
+    const log = (message) => {
+        ctx.logger?.warn(message);
+    };
+    const executable = config.executable;
+    const manager = executable === undefined ? new RtkRuntimeManager({ cacheDir, log }) : undefined;
+    if (manager !== undefined) {
+        if (config.autoInstall !== false) {
+            void manager.refresh();
+            ctx.effect(() => {
+                const timer = setInterval(() => void manager.refresh(), UPDATE_INTERVAL_MS);
+                timer.unref();
+                return () => clearInterval(timer);
+            });
+        }
+        else {
+            void manager.validate();
+        }
+    }
+    if (config.compressOutput !== false) {
+        const compressor = new RtkOutputCompressor({
+            executable: () => executable ?? manager?.current,
+            spillDir: join(cacheDir, 'outputs'),
+        });
+        ctx.on('tools/post-execute', async (exec, result, next) => {
+            const decision = await next();
+            if (decision.kind !== 'accept')
+                return decision;
+            const content = decision.content ?? (decision.value === undefined ? result.content : undefined);
+            if (content === undefined || content.length !== 1 || content[0]?.type !== 'text')
+                return decision;
+            try {
+                const compressed = await compressor.compress(exec, result, content[0].text, exec.signal);
+                if (compressed === undefined)
+                    return decision;
+                return {
+                    kind: 'accept',
+                    content: [{ type: 'text', text: compressed }],
+                    ...(decision.additionalContexts === undefined
+                        ? {}
+                        : { additionalContexts: decision.additionalContexts }),
+                };
+            }
+            catch (error) {
+                log(`RTK output compression failed: ${error instanceof Error ? error.message : String(error)}`);
+                return decision;
+            }
+        });
+    }
 }

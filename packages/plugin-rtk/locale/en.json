@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "RTK token workflow",
-    "description": "Default-on rule for running supported bulky shell commands through the rtk CLI, plus an on-demand rtk skill; requires rtk on PATH and can be turned off with alwaysOn: false"
+    "description": "Keeps a current private RTK CLI and automatically compresses clean successful shell stdout before it enters context; commands run natively and failures, stderr, and truncated output stay unchanged"
   }
 }
