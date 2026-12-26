@@ -33,7 +33,7 @@
       only the owning document, the inventory, and the lockfile only where that row manages a lockfile
       (`serena-agent` is a PyPI pin in `defaults.yml` and keeps `pnpm-lock.yaml` unchanged).
 - [x] 3.4 Implement the script, commit, and fork procedures (`openspec-assets` linked with `openspec-cli`,
-      `ponytail-assets`, `huashu-design`, `answer-me-with-html`, `codex-fork`) and verify the documented
+      `ponytail-assets`, `answer-page-assets`, `huashu-design`, `codex-fork`) and verify the documented
       command runs, the linked pair requires the same admissible target, the fork tests run, and a missing
       script or a conflict fails the row with one remedy. Verify the OpenSpec updater stages and validates the
       complete generated asset set and lock before atomically replacing the live pair, preserves user and
