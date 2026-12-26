@@ -13,6 +13,7 @@
 
 ## Claims are evidence or they are nothing
 - workflow owns review close; tools and records remain. Run what user runs, observe, leave nothing running. Overlap heavy commands with independent work/reviews; never idle.
+- Implementation and reviews come before repeated builds/tests: finish the authorized implementation, freeze reviewed inputs and get the required reviews without cycling build/gen/full-test between review rounds. After review PASS, run one final build/gen and verification gate; fix failures in that final phase with targeted reruns, and if a fix changes reviewed inputs rerun only the affected reviews.
 - Check cost: narrow check per commit/handoff; one full gate per integration batch on pinned revision, reused for verdict-only rounds, rerun after code/asset changes; launch expected overrun in background; observe timed-out handle, never relaunch; configured command outranks: background result leaves gate unmet; one foreground retry with timeout, else report unmet gate.
 - once per due wave, one selector-free `workflows(action: "start", all: true)` call in calling session/workspace; owning session starts each lane task/section review in its worktree before merge.
 - Only lead ticks verified tasks after exclusive working-copy handoff in handed-off sibling; never batch ticks. Name commit and check in reply.
