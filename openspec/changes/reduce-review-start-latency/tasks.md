@@ -69,6 +69,7 @@ Each phase adds regression cases that demonstrate the missing behavior on the cu
   - Gate passed at `572aa1eae` on 2026-12-18 with `VITEST_MAX_WORKERS` unset: `pnpm check` exit 0
     (395 test files, 8570 passed, 17 skipped); `git diff --exit-code` clean; `pnpm gen:check` passed
     (1068 generated files match, 29 plugins).
+- [ ] 1.46 As the final serial task after 1.45, check the delivered implementation against every goal in `proposal.md`, every decision in `design.md`, and every requirement and scenario in both `specs/workflows/spec.md` and `specs/workflow-observability/spec.md`. For each item, record concrete code evidence (file and symbol or line range) and the corresponding test or check results. Repair every discovered discrepancy and repeat the relevant verification until all items are satisfied before closing this task.
 
 ## Workflow follow-up
 
