@@ -103,60 +103,14 @@ function rowConfig(row: string): Record<string, unknown> {
   return config as Record<string, unknown>
 }
 
-/** The Serena pin comes from the committed inventory so a row update never strands a hardcode. */
-function inventorySerenaPin(): string {
-  const text = readFileSync(
-    join(rootDir, 'packages', 'plugin-dependencies', 'dependencies.yml'),
-    'utf8',
-  )
-  const parsed = parse(text) as { rows?: Array<{ id?: unknown; pinned?: unknown }> } | null
-  const row = parsed?.rows?.find((entry) => entry.id === 'serena-agent')
-  if (typeof row?.pinned !== 'string' || row.pinned === '') {
-    throw new Error('packages/plugin-dependencies/dependencies.yml has no serena-agent pin')
-  }
-  return row.pinned
-}
-
-const SERENA_ARGS = [
-  '--from',
-  `serena-agent==${inventorySerenaPin()}`,
-  'serena',
-  'start-mcp-server',
-  '--context=vscode',
-  '--enable-web-dashboard=false',
-  '--enable-gui-log-window=false',
-]
-
-/** Validate the fresh Serena-only lazy composition and the removed integration's absence. */
-export function assertSerenaComposition(dump: string, label: string): void {
+/** Validate that the composition ships an empty, disabled lazy proxy and no static adapter. */
+export function assertNoLazyServersComposition(dump: string, label: string): void {
   const lazyRow = rowBlock(dump, 'dsh-studio-mcp-lazy')
   if (lazyRow === '') throw new Error(`${label}: dsh-studio-mcp-lazy row is missing`)
-  if (rowHasLine(lazyRow, 'disabled: true')) throw new Error(`${label}: lazy MCP row is disabled`)
+  if (!rowHasLine(lazyRow, 'disabled: true')) throw new Error(`${label}: lazy MCP row is enabled`)
   const servers = rowConfig(lazyRow).servers
-  if (!Array.isArray(servers) || servers.length !== 1) {
-    throw new Error(
-      `${label}: expected exactly one lazy MCP server, got ${String(Array.isArray(servers) ? servers.length : servers)}`,
-    )
-  }
-  const server = servers[0]
-  if (typeof server !== 'object' || server === null || Array.isArray(server)) {
-    throw new Error(`${label}: lazy MCP server is not an object`)
-  }
-  const actual = server as Record<string, unknown>
-  const expectedKeys = ['args', 'command', 'serverName', 'toolCallTimeoutMs', 'transport']
-  if (
-    JSON.stringify(Object.keys(actual).sort()) !== JSON.stringify(expectedKeys) ||
-    actual.serverName !== 'serena' ||
-    actual.transport !== 'stdio' ||
-    actual.command !== 'uvx' ||
-    JSON.stringify(actual.args) !== JSON.stringify(SERENA_ARGS) ||
-    actual.toolCallTimeoutMs !== 120000
-  ) {
-    throw new Error(`${label}: lazy MCP server must be the complete shipped serena object`)
-  }
-  const guidance = rowBlock(dump, 'dsh-studio-serena-guidance')
-  if (guidance === '' || rowHasLine(guidance, 'disabled: true')) {
-    throw new Error(`${label}: enabled dsh-studio-serena-guidance row is missing`)
+  if (!Array.isArray(servers) || servers.length !== 0) {
+    throw new Error(`${label}: lazy MCP row configures servers`)
   }
   if (rowBlock(dump, 'dsh-studio-nuphus-guidance') !== '') {
     throw new Error(`${label}: removed dsh-studio-nuphus-guidance row is mounted`)
@@ -166,22 +120,6 @@ export function assertSerenaComposition(dump: string, label: string): void {
   }
   if (dump.includes('@deepseek-ai/dsh-mcp-client')) {
     throw new Error(`${label}: composed dump mounts a static MCP adapter row`)
-  }
-}
-
-/** Validate the documented empty lazy list while keeping the proxy row enabled. */
-export function assertLazyOptOutComposition(dump: string, label: string): void {
-  const lazy = rowBlock(dump, 'dsh-studio-mcp-lazy')
-  if (lazy === '') throw new Error(`${label}: lazy proxy row was removed`)
-  if (rowHasLine(lazy, 'disabled: true')) {
-    throw new Error(`${label}: lazy proxy row must stay enabled so its tools remain registered`)
-  }
-  const servers = rowConfig(lazy).servers
-  if (!Array.isArray(servers) || servers.length !== 0) {
-    throw new Error(`${label}: a server stayed in the lazy list`)
-  }
-  if (rowBlock(dump, 'dsh-studio-serena-guidance') === '') {
-    throw new Error(`${label}: Serena guidance row was lost from the opt-out composition`)
   }
 }
 
@@ -230,39 +168,40 @@ interface DependencyManifest {
   bundleDependencies?: string[]
 }
 
-function declaresRemovedNuphus(manifest: DependencyManifest): boolean {
+function declaresPackage(manifest: DependencyManifest, packageName: string): boolean {
   return (
     [manifest.dependencies, manifest.optionalDependencies, manifest.devDependencies].some(
-      (field) => field !== undefined && Object.hasOwn(field, REMOVED_NUPHUS_PACKAGE),
+      (field) => field !== undefined && Object.hasOwn(field, packageName),
     ) ||
-    (manifest.bundleDependencies?.includes(REMOVED_NUPHUS_PACKAGE) ?? false)
+    (manifest.bundleDependencies?.includes(packageName) ?? false)
   )
 }
 
-/** Reject the removed package in the profile, installed setup manifest, or installed files. */
-export function assertNoRemovedNuphusPackage(profileDir: string, label: string): void {
+/** Reject a removed package in the profile, installed setup manifest, or installed files. */
+function assertNoRemovedPackage(profileDir: string, label: string, packageName: string): void {
   const profileManifestPath = join(profileDir, 'package.json')
   if (existsSync(profileManifestPath)) {
-    if (declaresRemovedNuphus(readJson<DependencyManifest>(profileManifestPath))) {
-      throw new Error(
-        `${label}: profile manifest still declares removed package ${REMOVED_NUPHUS_PACKAGE}`,
-      )
+    if (declaresPackage(readJson<DependencyManifest>(profileManifestPath), packageName)) {
+      throw new Error(`${label}: profile manifest still declares removed package ${packageName}`)
     }
   }
   const setupManifestPath = findPackageManifest(profileDir, '@dsh-studio/setup')
   if (setupManifestPath === undefined) {
     throw new Error(`${label}: installed setup manifest is missing`)
   }
-  if (declaresRemovedNuphus(readJson<DependencyManifest>(setupManifestPath))) {
+  if (declaresPackage(readJson<DependencyManifest>(setupManifestPath), packageName)) {
     throw new Error(
-      `${label}: installed setup manifest still declares removed package ${REMOVED_NUPHUS_PACKAGE}`,
+      `${label}: installed setup manifest still declares removed package ${packageName}`,
     )
   }
-  if (findPackageManifest(profileDir, REMOVED_NUPHUS_PACKAGE) !== undefined) {
-    throw new Error(
-      `${label}: removed package ${REMOVED_NUPHUS_PACKAGE} is installed in the profile`,
-    )
+  if (findPackageManifest(profileDir, packageName) !== undefined) {
+    throw new Error(`${label}: removed package ${packageName} is installed in the profile`)
   }
+}
+
+/** Reject the removed Nuphus package in the profile, installed setup, or installed files. */
+export function assertNoRemovedNuphusPackage(profileDir: string, label: string): void {
+  assertNoRemovedPackage(profileDir, label, REMOVED_NUPHUS_PACKAGE)
 }
 
 function walkTextFiles(directory: string): string[] {
@@ -407,7 +346,6 @@ function main(): number {
         if (dump.status !== 0) throw failure(dump)
         for (const marker of [
           'dsh-studio-mcp-lazy',
-          'dsh-studio-serena-guidance',
           'dsh-studio-goal-loop',
           'preset-goal-validator',
           'goal-round-driver',
@@ -505,8 +443,8 @@ function main(): number {
         }
       })
 
-      step('ship only serena with enabled guidance and no static adapter', () => {
-        assertSerenaComposition(dump.stdout, 'fresh profile')
+      step('ship the empty lazy MCP row disabled and no static adapter', () => {
+        assertNoLazyServersComposition(dump.stdout, 'fresh profile')
       })
 
       const overlay = (name: string, text: string): string => {
@@ -514,41 +452,6 @@ function main(): number {
         writeFileSync(path, text, 'utf8')
         return path
       }
-      const staleEnable = run(
-        base,
-        [
-          '--profile',
-          'ci',
-          '--patch',
-          overlay('upgrade-enable.yml', '- id: dsh-setup-serena\n  disabled: false\n'),
-          '--dump-config',
-        ],
-        env,
-      )
-      step('compose a stale static-row override as a no-op', () => {
-        if (staleEnable.status !== 0) throw failure(staleEnable)
-        if (rowBlock(staleEnable.stdout, 'dsh-setup-serena') !== '') {
-          throw new Error('the removed static row reappeared from a profile override')
-        }
-        assertSerenaComposition(staleEnable.stdout, 'stale override profile')
-      })
-
-      const optOut = run(
-        base,
-        [
-          '--profile',
-          'ci',
-          '--patch',
-          overlay('upgrade-optout.yml', '- id: dsh-studio-mcp-lazy\n  config:\n    servers: []\n'),
-          '--dump-config',
-        ],
-        env,
-      )
-      step('compose the documented opt-out with an empty lazy list', () => {
-        if (optOut.status !== 0) throw failure(optOut)
-        assertLazyOptOutComposition(optOut.stdout, 'opt-out profile')
-      })
-
       const issueTriageDisabled = run(
         base,
         [

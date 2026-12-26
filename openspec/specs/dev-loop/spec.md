@@ -307,8 +307,8 @@ remove user entries from it. A retired id with no counterpart stays a no-op.
 
 #### Scenario: Retired id does not block
 
-- **WHEN** the effective patch carries only retired ids with no current counterpart, such as
-  `dsh-setup-serena` or a removed desktop automation guidance id
+- **WHEN** the effective patch carries only retired ids with no current counterpart, such as a removed
+  desktop automation guidance id
 - **THEN** the command proceeds, copies those patch entries verbatim, and reports no retarget for them
 
 #### Scenario: Clean profile unchanged

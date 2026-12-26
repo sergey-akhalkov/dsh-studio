@@ -422,14 +422,8 @@ established.
 
 ### Requirement: Optional tool adapters
 
-The method SHALL use the host project's existing tools as the default evidence sources. Serena is
-optional and MUST be used only for symbol-level work through its documented discipline; the method MUST
-NOT require CodeGraph or install a new tool without the user's approval.
-
-#### Scenario: Serena unavailable
-
-- **WHEN** Serena is not configured
-- **THEN** the method continues with ordinary file and repository tools
+The method SHALL use the host project's existing tools as the default evidence sources. The method
+MUST NOT require CodeGraph or install a new tool without the user's approval.
 
 #### Scenario: No mandatory tool
 

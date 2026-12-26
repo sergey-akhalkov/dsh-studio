@@ -241,7 +241,7 @@ describe('checkOwnerRowsPreserved owner-only disabled rows', () => {
     '    servers:',
     '      - serverName: nuphus-mcp',
   ].join('\n')
-  const lazyAfter = lazyBefore.replace('serverName: nuphus-mcp', 'serverName: serena')
+  const lazyAfter = lazyBefore.replace('serverName: nuphus-mcp', 'serverName: demo-mcp')
   const observabilityBefore = [
     '- id: dsh-studio-observability',
     "  name: '@dsh-studio/plugin-observability'",
@@ -250,7 +250,7 @@ describe('checkOwnerRowsPreserved owner-only disabled rows', () => {
     '    rows:',
     '      - id: nuphus-mcp',
   ].join('\n')
-  const observabilityAfter = observabilityBefore.replace('- id: nuphus-mcp', '- id: serena')
+  const observabilityAfter = observabilityBefore.replace('- id: nuphus-mcp', '- id: demo-mcp')
   const cases = [
     { row: 'dsh-studio-mcp-lazy', before: lazyBefore, after: lazyAfter },
     {
@@ -303,8 +303,6 @@ describe('checkOwnerRowsPreserved owner-only disabled rows', () => {
 describe('checkOwnerRowsPreserved retired owner rows', () => {
   const nuphusRow =
     "- id: dsh-setup-nuphus-mcp\n  name: '@deepseek-ai/dsh-mcp-client'\n  config:\n    serverName: nuphus-mcp\n"
-  const serenaRow =
-    "- id: dsh-setup-serena\n  name: '@deepseek-ai/dsh-mcp-client'\n  config:\n    serverName: serena\n"
   const legacyGuidanceRow =
     "- id: dsh-setup-nuphus-guidance\n  name: '@dsh-studio/plugin-nuphus-mcp'\n  config:\n    alwaysOn: true\n"
   const currentGuidanceRow =
@@ -324,20 +322,20 @@ describe('checkOwnerRowsPreserved retired owner rows', () => {
 
   it('allows a retired adapter row that is absent from both dumps', () => {
     expect(
-      checkOwnerRowsPreserved(['dsh-setup-serena'], '', '', undefined, RETIRED_OWNER_ROWS),
+      checkOwnerRowsPreserved(['dsh-setup-nuphus-mcp'], '', '', undefined, RETIRED_OWNER_ROWS),
     ).toEqual([])
   })
 
   it('still reports a changed retired row that survives', () => {
     expect(
       checkOwnerRowsPreserved(
-        ['dsh-setup-serena'],
-        serenaRow,
-        serenaRow.replace('serverName: serena', 'serverName: other'),
+        ['dsh-setup-nuphus-mcp'],
+        nuphusRow,
+        nuphusRow.replace('serverName: nuphus-mcp', 'serverName: other'),
         undefined,
         RETIRED_OWNER_ROWS,
       ),
-    ).toEqual(['owner row "dsh-setup-serena" changed after installation'])
+    ).toEqual(['owner row "dsh-setup-nuphus-mcp" changed after installation'])
   })
 
   it('accepts both retired guidance overrides when they disappear or stay absent', () => {
@@ -383,6 +381,14 @@ describe('checkOwnerRowsPreserved retired owner rows', () => {
         RETIRED_OWNER_ROWS,
       ),
     ).toEqual([])
+  })
+
+  it('accepts both retired settings page row ids when they disappear or stay absent', () => {
+    const ids = ['dsh-setup-settings', 'dsh-studio-settings']
+    const settingsRow =
+      "- id: dsh-studio-settings\n  name: '@dsh-studio/plugin-settings'\n  disabled: true\n"
+    expect(checkOwnerRowsPreserved(ids, settingsRow, '', new Set(), RETIRED_OWNER_ROWS)).toEqual([])
+    expect(checkOwnerRowsPreserved(ids, '', '', new Set(), RETIRED_OWNER_ROWS)).toEqual([])
   })
 
   it('still fails when a non-retired owner-patched row disappears', () => {
@@ -1012,11 +1018,11 @@ describe('checkSetupDefaults for owner-only disabled rows', () => {
     ).toEqual([])
   })
 
-  it('rejects empty servers when the owner only disabled the lazy row', () => {
-    const broken = [row(lazy, { config: { servers: [] } }), row(observability)].join('\n')
-    expect(
-      checkSetupDefaults([lazy, observability], ownerRows, broken, explicitDisabled, new Set()),
-    ).toContain('setup default "dsh-studio-mcp-lazy" does not match the shipped config')
+  it('rejects an enabled lazy row when the profile did not explicitly enable it', () => {
+    const enabled = [row(lazy, { disabled: false }), row(observability)].join('\n')
+    expect(checkSetupDefaults([lazy, observability], [], enabled)).toContain(
+      'setup default "dsh-studio-mcp-lazy" is not disabled in the composed profile',
+    )
   })
 
   it('rejects an empty observability map when the owner only disabled that row', () => {

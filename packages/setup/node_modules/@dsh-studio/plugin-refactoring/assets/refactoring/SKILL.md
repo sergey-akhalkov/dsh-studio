@@ -356,11 +356,7 @@ decisions and the project's own review policy governs implementation.
 
 ## Optional tool adapters
 
-The project's existing tools are the default evidence sources. Serena is optional: use it only for
-symbol-level work on large files or cross-file refactors, through its documented discipline, and
-record the evidence it produced. Its callers and rename operations do not replace the hotspot,
-duplication, or architecture metrics of the audit.
-
-Do not require CodeGraph and do not install a new tool without the user's approval. When the project
-lacks a code-graph, duplication, or mutation tool, use the available evidence and record the gap
-instead of installing a dependency.
+The project's existing tools are the default evidence sources. Do not require CodeGraph and
+do not install a new tool without the user's approval. When the project lacks a code-graph,
+duplication, or mutation tool, use the available evidence and record the gap instead of installing
+a dependency.

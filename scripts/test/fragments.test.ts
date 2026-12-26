@@ -45,14 +45,14 @@ describe('parseCompositionFragment', () => {
 
   it('accepts the approved adapter target instead of the owning package', () => {
     const fragment = parseCompositionFragment(
-      "rows:\n  - id: dsh-studio-adapter\n    name: '@deepseek-ai/dsh-mcp-client'\n    config:\n      serverName: serena\n",
+      "rows:\n  - id: dsh-studio-adapter\n    name: '@deepseek-ai/dsh-mcp-client'\n    config:\n      serverName: demo\n",
       '@dsh-studio/plugin-example',
     )
     expect(fragment.rows).toEqual([
       {
         id: 'dsh-studio-adapter',
         name: '@deepseek-ai/dsh-mcp-client',
-        config: { serverName: 'serena' },
+        config: { serverName: 'demo' },
       },
     ])
   })

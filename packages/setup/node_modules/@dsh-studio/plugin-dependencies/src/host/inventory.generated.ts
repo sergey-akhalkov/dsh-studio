@@ -430,32 +430,6 @@ export const INVENTORY: Inventory = {
       "risk": "The window follows the vendor's minor series; a widening needs a review of the schema use."
     },
     {
-      "id": "serena-agent",
-      "name": "serena-agent",
-      "usedBy": "Serena MCP",
-      "group": "runtime",
-      "shape": "release",
-      "pinned": "1.7.0",
-      "source": {
-        "kind": "pypi",
-        "package": "serena-agent"
-      },
-      "owner": {
-        "document": "packages/setup/defaults.yml",
-        "field": "dsh-studio-mcp-lazy serena-agent pin"
-      },
-      "update": {
-        "class": "edit",
-        "command": "Edit the `serena-agent==` pin to {target} in `packages/setup/defaults.yml`",
-        "followUp": [
-          "Set the `serena-agent` entry in `packages/plugin-dependencies/dependencies.yml` to `{target}` before regenerating.",
-          "Run `pnpm gen` and `pnpm validate:repo`.",
-          "Release the version that carries the new pin, then restart the app."
-        ]
-      },
-      "risk": "A major update changes the lazy Serena entry point; the MCP tools may stop loading."
-    },
-    {
       "id": "dsh-engine",
       "name": "DeepSeek Harness",
       "usedBy": "App",

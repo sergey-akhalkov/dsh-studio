@@ -23,6 +23,8 @@ export declare function boundText(text: string, max: number): string;
 export declare function coordinatorNotice(text: string, summary: string, id?: string): UserMessage;
 /** Stable notice identity for one durable per-recipient delivery. */
 export declare function deliveryNoticeId(topicId: string, sessionId: string): string;
+/** Stable notice identity for the question sent to one coordinator generation. */
+export declare function questionNoticeId(topicId: string, sessionId: string): string;
 /** How delivery treats an idle recipient. */
 export interface NoticeOptions {
     /** `followup` wakes an idle recipient; `skip` leaves it untouched. */

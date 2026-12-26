@@ -82,13 +82,6 @@ describe('dated acceptance replay', () => {
       latest: '11.28.6',
       usedBy: 'Workspace',
     })
-    expect(byId.get('serena-agent')).toMatchObject({
-      shape: 'release',
-      state: 'decision',
-      target: null,
-      latest: '2.0.0',
-      usedBy: 'Serena MCP',
-    })
     expect(byId.get('node')).toMatchObject({
       shape: 'range',
       state: 'current',
@@ -97,8 +90,9 @@ describe('dated acceptance replay', () => {
     })
     expect(byId.get('hindsight-embed')).toMatchObject({
       shape: 'release',
-      state: 'current',
-      latest: '1.1.0',
+      state: 'decision',
+      target: null,
+      latest: '2.0.0',
       presence: { state: 'installed' },
       usedBy: 'Hindsight',
     })
@@ -127,7 +121,7 @@ describe('dated acceptance replay', () => {
     expect(prompt.text).toContain('— used by OpenSpec')
     expect(prompt.text).toContain('— used by Workspace')
     expect(prompt.text.endsWith('do not edit files or create a change yet.')).toBe(true)
-    expect(network.calls).toHaveLength(8)
+    expect(network.calls).toHaveLength(7)
   })
 
   it('builds the prompt for the CLI row on its own', () => {

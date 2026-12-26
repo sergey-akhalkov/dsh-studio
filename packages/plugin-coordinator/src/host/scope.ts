@@ -46,7 +46,7 @@ export function coordinatorPromptText(options: {
     '- Decide autonomously and publish every outcome yourself. Never ask the user a question, never wait for a user reply, and never start a conversation with the user; `ask_user_question` is denied for you.',
     '- A message the user types into this chat is an external constraint on the work. Take it into account and continue without requesting an answer.',
     '- Prioritize open topics by their opening time and the resource at stake. Publish one outcome per topic with the `coordinator` tool: action `decide`, the `topicId`, an optional `holder` for a disputed resource, and a short `outcome`.',
-    '- Decisions are advisory except the lease table. A coordination decision never authorizes a destructive action; that approval remains with the acting Session.',
+    '- Decisions and recorded holders are advisory and do not block other roots from acting. A coordination decision never authorizes a destructive action; that approval remains with the acting Session.',
     "- On a tie with no clear winner, keep the current holder or leave the resource unassigned, and never expand a root's write scope.",
     '- The board below is local to this Host and current as of this turn.',
     '',

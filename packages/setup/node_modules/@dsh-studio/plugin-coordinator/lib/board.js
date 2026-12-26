@@ -545,6 +545,24 @@ export class Board {
             ? decisions
             : decisions.filter((decision) => decision.workspace === workspace);
     }
+    /**
+     * Strictly increasing decision time inside one workspace. Wall-clock time
+     * orders decisions normally; equal or backward clock values cannot make a
+     * later decision look older than a recorded holder assignment.
+     */
+    nextDecisionAt(workspace, now) {
+        let at = now;
+        for (const decision of this.#decisions.values()) {
+            if (decision.workspace === workspace)
+                at = Math.max(at, decision.at + 1);
+        }
+        for (const claim of this.#claims.values()) {
+            if (claim.workspace === workspace && claim.leasedAt !== undefined) {
+                at = Math.max(at, claim.leasedAt + 1);
+            }
+        }
+        return at;
+    }
     /** The first recorded outcome for one topic; a close interrupted after it can finish from it. */
     decisionFor(topicId) {
         let found;
@@ -651,9 +669,9 @@ export class Board {
         }
         const open = this.openTopics(workspace);
         lines.push(`Open topics: ${String(open.length)}`);
-        for (const topic of open.slice(-10)) {
+        for (const topic of open.slice(0, 10)) {
             const resource = topic.resource === undefined ? '' : ` about ${topic.resource}`;
-            lines.push(`- ${topic.id} from ${topic.asker}${resource} opened ${new Date(topic.openedAt).toISOString()}: ${bounded(topic.question, 400)}`);
+            lines.push(`- ${topic.id} from ${topic.asker}${resource} opened ${new Date(topic.openedAt).toISOString()}: ${bounded(topic.question, 1200)}`);
         }
         const claims = this.claims(workspace);
         lines.push(`Resource claims: ${String(claims.length)}`);

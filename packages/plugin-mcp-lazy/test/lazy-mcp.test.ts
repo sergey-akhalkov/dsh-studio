@@ -267,10 +267,10 @@ describe('lazy MCP lifecycle', () => {
     expect(second.tools[0]?.description).toBe('call 2')
   })
 
-  it('starts Serena on demand and lists symbol tools after activate_project on one transport', async () => {
+  it('starts a server on demand and lists tools after activation on one transport', async () => {
     const baseTools: McpTool[] = [
-      { name: 'get_current_config', description: 'Show the active project' },
-      { name: 'activate_project', description: 'Activate a project' },
+      { name: 'status', description: 'Show the active project' },
+      { name: 'activate', description: 'Activate a project' },
     ]
     const symbolTools: McpTool[] = [
       ...baseTools,
@@ -278,10 +278,10 @@ describe('lazy MCP lifecycle', () => {
       { name: 'replace_symbol_body', description: 'Replace a symbol body' },
     ]
     let active = false
-    const client = new FakeClient({ serena: baseTools })
+    const client = new FakeClient({ symbols: baseTools })
     client.listTools = async () => ({ tools: active ? symbolTools : baseTools })
     client.handler = (params) => {
-      if (params.name === 'activate_project') {
+      if (params.name === 'activate') {
         active = true
         return {
           content: [{ type: 'text', text: 'Activated project fixture-workspace' }],
@@ -289,37 +289,34 @@ describe('lazy MCP lifecycle', () => {
       }
       return { content: [{ type: 'text', text: `${params.name} completed` }] }
     }
-    const harness = new Harness({ servers: [server('serena')] }, { clients: () => client })
+    const harness = new Harness({ servers: [server('symbols')] }, { clients: () => client })
 
     expect(harness.transports).toHaveLength(0)
-    const before = await harness.callTool(TOOLS_TOOL, { server: 'serena' })
-    expect(listedTools(before.text)).toEqual(['get_current_config', 'activate_project'])
+    const before = await harness.callTool(TOOLS_TOOL, { server: 'symbols' })
+    expect(listedTools(before.text)).toEqual(['status', 'activate'])
     expect(harness.transports).toHaveLength(1)
 
     const activation = await harness.callTool(CALL_TOOL, {
-      server: 'serena',
-      tool: 'activate_project',
+      server: 'symbols',
+      tool: 'activate',
       args: { project: 'fixture-workspace' },
     })
     expect(activation.text).toBe('Activated project fixture-workspace')
 
-    const after = await harness.callTool(TOOLS_TOOL, { server: 'serena' })
+    const after = await harness.callTool(TOOLS_TOOL, { server: 'symbols' })
     expect(listedTools(after.text)).toEqual([
-      'get_current_config',
-      'activate_project',
+      'status',
+      'activate',
       'find_symbol',
       'replace_symbol_body',
     ])
     const symbolResult = await harness.callTool(CALL_TOOL, {
-      server: 'serena',
+      server: 'symbols',
       tool: 'find_symbol',
       args: { name_path: 'Fixture/run' },
     })
     expect(symbolResult.text).toBe('find_symbol completed')
-    expect(client.calls.map((call) => call.params.name)).toEqual([
-      'activate_project',
-      'find_symbol',
-    ])
+    expect(client.calls.map((call) => call.params.name)).toEqual(['activate', 'find_symbol'])
     expect(client.calls[0]?.params.arguments).toEqual({ project: 'fixture-workspace' })
     expect(harness.transports).toHaveLength(1)
     expect(harness.clients).toHaveLength(1)

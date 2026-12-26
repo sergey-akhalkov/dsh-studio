@@ -1,6 +1,0 @@
-{
-  "meta": {
-    "title": "Serena MCP",
-    "description": "Guidance for Serena's symbol-level code navigation and editing through the setup's lazy MCP row, not a static adapter row; ships an always-on large-file/cross-file refactor trigger and the serena-discipline skill; reach the server with mcp_tools/mcp_call; requires uv (uvx) and downloads the pinned Serena release on first start"
-  }
-}

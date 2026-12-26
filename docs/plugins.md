@@ -104,14 +104,11 @@ smallest form the package contains `package.json`, `cordis.fragment.yml`, `local
 usual `engines.dsh` and `dsh.bundle.patch`. The generated `cordis.patch.yml` is the only build
 artifact.
 
-The adapter capability remains available, but the setup no longer uses it: a bundle may ship a Host
-module that contributes guidance while the server itself is configured elsewhere. That is the shape
-of [`packages/plugin-serena`](../packages/plugin-serena): one guidance row mounting its own module,
-the `serena-discipline` skill and the always-on trigger, and no adapter row. The setup's
-`dsh-studio-mcp-lazy` row configures only `serena`; a standalone user adds a lazy entry or a static
-adapter row. A bundle that owns its server may still combine the two row shapes: the adapter row
-mounts the approved package and the guidance row mounts its own module, and the rows stay
-independent.
+The adapter capability remains available. A bundle may ship a Host module that contributes guidance
+while the server itself is configured elsewhere, and a bundle that owns its server may combine the
+two row shapes: the adapter row mounts the approved package and the guidance row mounts its own
+module, and the rows stay independent. The setup's `dsh-studio-mcp-lazy` row ships disabled with no
+configured servers; a profile adds a lazy entry or a static adapter row when it needs one.
 
 The adapter's configuration is static and machine-independent: it names the executable and arguments,
 not a project path. Project activation happens at runtime, and the shared MCP client instance serves
@@ -227,8 +224,8 @@ its own red-test-first change, and a refactor change declares `skip_specs: true`
 an enforceable rule actually changes — the spec-less support comes from the
 [`plugin-exploratory-testing`](../packages/plugin-exploratory-testing) platform work, so this bundle
 adds no platform edit and no fake delta. Evidence is the host project's own git, compiler, test, lint,
-and dependency tools; Serena is optional for symbol-level work, and no tool is installed without
-approval. Acceptance evidence: [refactoring-method-acceptance.md](refactoring-method-acceptance.md).
+and dependency tools; no tool is installed without approval. Acceptance evidence:
+[refactoring-method-acceptance.md](refactoring-method-acceptance.md).
 
 ## Issue triage
 
@@ -688,7 +685,7 @@ managers, and subagents are excluded; pinning has no effect on eligibility. When
 running, escalation returns exactly `{"text":"no peers"}` before manager selection: it creates or
 resumes no coordinator, records no topic or claim, sends no notice, and wakes nobody. A subagent, or
 any caller whose root is not itself, is declined with a pointer to its root. Sessions in another
-workspace or another Host never count as peers, produce a notice, or share the lease table. The plugin
+workspace or another Host never count as peers, produce a notice, or share recorded holders. The plugin
 records the asker and every selected peer exactly once as participants, and reports `escalated` and
 sends opening notices only after the coordinator accepts the question. Opening notices are transient:
 each is injected only into a selected peer still running in the workspace at dispatch; an idle peer
@@ -710,12 +707,14 @@ accepting successor receives that same open topic without a second question reco
 closes once as `unavailable` with no opening notices when no successor can be selected.
 
 A quiet point is zero open topics. When a manager reaches the quiet pressure, turn, or idle threshold,
-or when none of its coordinated roots is live (generation turnover), rotation waits for the board to
-close its open topics; when the board already has none, it turns over immediately. The hard pressure
+or when none of its coordinated roots is live (generation turnover), quiet turnover waits for the
+board to close its open topics and happens lazily on the next eligible escalation. An empty workspace
+keeps its idle manager instead of creating pinned successor sessions on a timer. The hard pressure
 threshold rotates immediately, including with topics open; the consecutive-failure threshold retires
-a manager whose failed turn has already settled its topics. The successor is a fresh pinned root with
-the next number that reads the durable board, including open topics, decisions, and lease holders;
-the predecessor's transcript is not copied. Retirement leaves the predecessor readable, does not
+a manager whose failed turn has already settled its topics, and the next escalation selects its
+successor. The successor is a fresh pinned root with the next number that reads the durable board,
+including open topics, decisions, and recorded holders; the predecessor's transcript is not copied.
+Retirement leaves the predecessor readable, does not
 archive it, and a retired manager can no longer publish an outcome. Every live board read by an agent
 or tool, including dynamic system context, handover, and `decide` results, requires the recipient to
 be the workspace's current manager with a live agent in that workspace on the same Host. A moved or
@@ -725,10 +724,12 @@ topic or decision details and changes nothing; a decision already processed befo
 returns a neutral confirmation without board data.
 
 **Autonomous decisions.** The coordinator's scoped prompt carries the board on every model step and
-tells it to decide and publish without asking the user. Its scoped `tools.guard` denies
-`ask_user_question` for that agent only. The coordinator publishes with
+tells it to decide and publish without asking the user. The board lists the ten oldest open topics
+first, with each question bounded to 1,200 characters. Its scoped `tools.guard` denies
+`ask_user_question` for that agent only. Only the escalating root becomes a claimant; the current
+protocol has no separate position or claim call for another participant. The coordinator publishes with
 `action: "decide"`, the `topicId`, an optional `holder`, and a short `outcome`; the plugin records the
-decision, applies the lease outcome, closes the topic, and only then notifies the participating roots.
+decision, records the holder, closes the topic, and only then notifies the participating roots.
 Outcomes are injected into running participants; only an idle asker may be woken by `followup`. An
 outcome for any other idle participant stays durably pending without `deliveredAt` or a wake-up until
 that root is running again. The same role and activity rules apply to decisions, fallback outcomes,
@@ -740,9 +741,10 @@ pending and retryable. A message the user types into the coordinator's own chat 
 message and an external constraint; the coordinator continues without requesting a reply. A late or
 repeated decision cannot replace a recorded outcome.
 
-**Authority.** Decisions are advisory except for the plugin's own lease table. A coordination decision
-never authorizes a destructive action: approval stays with the acting Session's ordinary approval
-path, and the outcome notice says so.
+**Authority.** Decisions and recorded holders are advisory. A holder remains recorded until a later
+decision changes it, but the plugin does not lock files, block another root from acting, or verify that
+a root obeys. A coordination decision never authorizes a destructive action: approval stays with the
+acting Session's ordinary approval path, and the outcome notice says so.
 
 **Fallback.** At 30 minutes unanswered, or as soon as the manager is unavailable (it cannot resume or
 has left the workspace), a coordinator turn fails, or the coordinator rejects question delivery, the
@@ -755,7 +757,11 @@ manager unavailability and fails the call instead. The current holder keeps the 
 resource stays unassigned on a tie, write scope cannot expand, the reason is recorded once, and the
 affected roots receive the same notice the coordinator would have sent subject to the role and
 activity rules above; a late answer is refused. An unanswered topic uses its original opening time, so a
-Host restart applies an already-due deadline. The board lives in a per-Host storage domain
+Host restart applies an already-due deadline. If publication is interrupted before the question reaches
+the coordinator, periodic evaluation restores the missing records and sends the question with the
+stable identity `coordinator-question:<topicId>:<managerSessionId>`. A receipt already in the Session
+log or inbox is not sent again, including a question accepted by an earlier version with a random ID
+whose coordinator summary names that topic. An unaccepted send is retried until the deadline. The board lives in a per-Host storage domain
 (`dsh_studio_coordinator_<profile>_<digest>`, a storage unit name stable across that Host's
 restarts) with manager, topic, message, decision, and claim records; a restart reconstructs it
 before the first selection or deadline evaluation, and a Host with another profile sharing the same
@@ -769,7 +775,8 @@ existing 16 px leading cell, in `var(--dsw-alias-label-tertiary)`, with the acce
 `Coordinator session`. The mark has no background, badge, or title prefix; the shell's stock running
 spinner replaces the whole leading seat while the Session works, and an ordinary Session with a
 similar title keeps its own state dot. The Client learns the identity by batching row Session IDs to the
-read route `/api/coordinator/sessions` and matching the returned IDs, never by parsing titles.
+read route `/api/coordinator/sessions` in batches of at most 100 and matching the returned IDs, never
+by parsing titles.
 
 **Configuration.** The setup row ships `quietPressurePercent: 60`, `immediatePressurePercent: 85`,
 `quietTurns: 40`, `idleMinutes: 120`, `consecutiveFailures: 2`, and `answerMinutes: 30`. These are the
@@ -789,6 +796,7 @@ host-side fallback stay off by default. See [install](install.md#pinned-third-pa
 The former in-repo `@dsh-studio/plugin-notifications` bundle and its `dsh-studio-notifications` row
 are removed. A profile patch entry on that row is inert; a profile that selected the standalone bundle
 removes it with `dsh plugin --profile <name> remove @dsh-studio/plugin-notifications`.
+
 ## Observability view
 
 [`packages/plugin-observability`](../packages/plugin-observability) adds an **Observability** tab
@@ -1868,139 +1876,6 @@ check it keeps that snapshot and marks the latest attempt failed.
 The tab is read-only against the repository and needs no network beyond its own check. The inventory
 is validated offline; see the refresh recipe and the range, coverage, and exclusion rules in
 [contributing.md](contributing.md#dependency-inventory).
-## Setup settings page
-
-[`packages/plugin-settings`](../packages/plugin-settings) contributes one Settings section (id
-`dsh-studio`) that lists every `dsh-studio-*` row the settings mirror exposes, grouped as live settings
-and profile-file rows. It is the setup's own surface: rows outside the id prefix are never listed,
-exported, or written, and a profile without the Harness settings stack never shows the section.
-
-**Page anatomy.** The page is one column at most 880px wide with a `DSH setup` title row: the
-description and, when the host exposes it, a ghost `Open configuration file` action. Live rows are
-cards under `Live settings`, one card per row: the display name in bold, the monospace row id
-truncated with the full id on hover, an `Editable` or `Read-only` chip, one quiet hint line, and the
-schema fields as labeled controls in a grid capped at two columns and one column below 640px. Each
-field shows its inherited value as a muted inline `Inherited …` hint; an explicit profile value adds
-only an inline marker. A card's footer is one compact line with a ghost `Reset values` action and its
-reset-note disclosure, with no nested fieldset or full-width bordered sub-strip. Editing a field
-writes its row immediately: a checkbox or choice on change, a text or number field on blur. The card
-shows an inline saving, saved, conflict, or error status, with Retry where the write failed; the row's
-controls are disabled while its write is in flight. There is no sticky footer, `Apply changes`,
-`Discard`, staged batch, or whole-page save, and the page keeps a normal viewport scroll.
-
-Every other known setup row is a flat row under the collapsed `Managed in the profile file` section
-with a `Profile file` chip and a one-line reason; that section also names the file-only categories and
-opens itself when a search matches a row in it, and it keeps the category guidance when the profile
-exposes no profile-file row at all. A toolbar holds Export and Import (a labeled button over a hidden
-file input that shows the chosen filename). Search shows `Showing X of Y rows`, and an empty match
-offers Clear search. `How import and export work` is a collapsed help disclosure. Loading, an
-initial-read failure with Retry, a read-only profile, and a per-row conflict all render as visible
-text.
-
-**Visible-layer limit.** The settings seam projects only the volatile subtrees of a row; ordinary
-configuration never reaches the browser. The page therefore edits, resets, and exports only the
-exposed fields and cannot see or directly edit ordinary overrides. A reset can still cause the Host
-to drop the whole stored row: when every remaining value equals the inherited configuration, unnamed
-explicit defaults may be removed with it, so a later change to the inherited value would take effect.
-Three rows expose live fields:
-
-- worktrees: `staleDays`, `minIdleMinutes`, `autoRemove` (the sweep reads them per plan and again in
-  the final removal re-check; `sweepAt` stays file-only because changing it cannot re-arm the timer).
-- goal-continuity: `defaultOnPending`, `checkpoint.maxMessageChars`,
-  `checkpoint.laneStaleCheckpoints` (read per ask answer and checkpoint request). `checkpoint.maxBlocks`
-  stays file-only: the shipped composition sets `checkpoint.automation: false`, so the active close
-  is the workflows retro, whose `settings.maxBlocks` owns the refusal budget.
-- workflows: `reviewQueue.maxAttempts`, `reviewQueue.baseDelayMs`, `reviewQueue.maxDelayMs`,
-  `timeouts.review` (read per admission, retry, and review attempt).
-
-Everything else stays in the profile file, and the page lists every such row the mirror exposes with
-a `Profile file` chip and a one-line reason, then names the categories: the question timeout
-and its preset switch; the Hindsight server address, server mode, autostart, and export timers; the
-goal-continuity checkpoint enable, automation, and periodic switches; the goal-continuity
-`checkpoint.maxBlocks` refusal cap (the shipped `automation: false` makes the workflows retro's
-`settings.maxBlocks` the active budget); the goal-continuity watchdog
-timers; the mirrored checkpoint thresholds (`checkpoint.minToolCalls`, `requireWrite`,
-`stepInterval`, `bottleneckAge`, `enforceParallel`, and the workflows `checkpointApplicability`
-copies); the workflow checkpoint mirror and verify commands and reviewers; the worktree sweep time;
-the MCP server fleet; and the observability rows and hypotheses.
-
-**Immediate writes and the value reset.** A committed field edit writes only its changed leaf path
-as one revision-fenced row mutation; there is no page-level batch. A text or number field carries the
-revision read on its first local change, so a concurrent writer produces a conflict instead of being
-overwritten, and a field that was focused and blurred without a change writes nothing (an absent
-optional value stays absent and never appears in an export). A conflict refreshes the mirror and
-shows the conflict line; a refused or unconfirmed write keeps the attempted value visible with Retry,
-which obeys the same read-only and importing guard as the field. A read-only profile disables every
-field, reset, import, and field-write Retry action, with a read-only line on each card; export
-remains available, and a lost reset acknowledgement keeps its Retry reachable because it only
-re-reads the row and reports the outcome.
-
-`Reset values` submits one mutation immediately, with `unset` operations naming every editable path
-the Host reports as non-secret that carries an explicit value. The Host resolves each path against the
-current inherited configuration, so the effective value becomes the current inherited value (a base
-change masked by an active override is adopted) or absent when the inherited layer has no value. A path
-the Host reports as secret is never named, so a configured secret stays configured. A reset conflict
-refreshes the mirror and shows the conflict. When a reset's acknowledgement is lost, its Retry
-re-reads the row and reports whether inherited values are now in effect, without issuing another
-mutation or claiming a cause. Reset is a value reset, not a row removal: the profile entry can remain,
-and a field still recorded equal to its inherited value is labelled
-`Explicit default (same as inherited)`.
-
-**Export and apply-only import.** Export downloads `dsh-setup-settings.json`, a deterministic
-version-1 document:
-
-```json
-{
-  "version": 1,
-  "settings": {
-    "<row id>": {
-      "<field>": "<portable value>"
-    }
-  }
-}
-```
-
-Entries and keys are sorted, repeated exports are byte-identical, and the file carries only portable
-explicit values: scalars, scalar literal choices (for example the worktree cleanup policy), and
-scalar leaves of nested plain-object groups. Secrets the Host reports, unevaluated `!!js` expressions,
-arrays, maps, object unions, timestamps, and host names never appear; non-portable values are counted
-and reported as excluded. With no explicit portable value, the document is
-`{ "version": 1, "settings": {} }` and the page states that no value exists.
-
-**Accepted Host exceptions (owner decision, issue #29).** On the supported DSH 0.2.2-rc.5 the Host
-drops an ancestor `role: secret` when it rebuilds a non-volatile parent around volatile children, so
-a child under a secret-declared parent can be displayed, exported, imported, or named by a reset as a
-non-secret field; and `SettingsForms.write` rebuilds every volatile object from the projected fields,
-so a sparse import can drop an unnamed sibling property of a volatile object. The page keeps every
-secret role the Host preserves and refuses nothing it cannot preserve. Both exceptions are tracked in
-[issue #29](https://github.com/sergey-akhalkov/dsh-studio/issues/29) and are removed when a supported
-Host preserves ancestor secret roles and untouched sibling properties respectively.
-
-Import validates the whole document (`version` exactly 1, a `settings` object) and then each named
-row: every supplied path must be an editable field the Host reports as non-secret and portable;
-expressions, `null`, wrong scalar types, wrong literals, arrays, maps, and object unions are rejected
-before any write. Only `set` operations for values that differ from the current effective value are
-submitted, one atomic revision-fenced mutation per row. Import never emits `unset` and never touches a
-row or value the document does not name, so re-importing an export is a no-op and a sparse document
-cannot erase configuration, except the accepted volatile-sibling rebuild exception above. Before
-reporting a row unchanged, import re-reads its named values from the current snapshot and reports a
-conflict if another writer changed them while an earlier row's write was pending. Each named row is
-reported as applied, unchanged, missing, rejected (a conflict when the revision advanced, a refusal
-otherwise), or unconfirmed; the page renders one compact result with a count per status and a line for
-every missing, rejected, or unconfirmed row, and a rejected row does not block the others.
-
-Import preserves **effective values**, not stored override records. When a write makes a row equal to
-its inherited config, the Host may drop explicit defaults recorded equal to the default; their
-effective values stay the inherited ones and the row is reported as applied. Imported values are real
-configuration: they can change worktree cleanup, review retry budgets, and checkpoint limits, so
-treat the file as untrusted input.
-
-A setup installation already ships this bundle: update the setup bundle and do not also select
-`@dsh-studio/plugin-settings` for the same profile, because both mount the `dsh-studio-settings` row.
-Disabling the row or downgrading the set turns the page off while written values stay valid. The
-exact record shape, refusal matrix, and file semantics are in
-[packages/plugin-settings/docs/DETAIL.md](../packages/plugin-settings/docs/DETAIL.md).
-
 ## Profile plugin selection sync
 
 [`packages/plugin-selection-sync`](../packages/plugin-selection-sync) keeps the Desktop profile's

@@ -49,7 +49,6 @@ const MCP_MANIFEST = 'packages/plugin-mcp-lazy/package.json'
 const WORKFLOWS_MANIFEST = 'packages/plugin-workflows/package.json'
 const CODEX_MANIFEST = 'packages/plugin-codex-subagent/package.json'
 const CODEX_NOTICE = 'packages/plugin-codex-subagent/NOTICE'
-const DEFAULTS = 'packages/setup/defaults.yml'
 const ROOT_MANIFEST = 'package.json'
 const DSH_JSON = 'dsh.json'
 
@@ -126,17 +125,6 @@ const CODEX_NOTICE_TEXT = [
   '',
   'The package declares the pinned npm release `@openai/codex` `0.177.3`',
   '(Apache-2.0, Copyright OpenAI) as a runtime dependency.',
-  '',
-].join('\n')
-
-const DEFAULTS_TEXT = [
-  '    servers:',
-  '      dsh-studio-mcp-lazy:',
-  '        args:',
-  '          - run',
-  '          - --from',
-  '          - serena-agent==1.7.0',
-  '          - serena',
   '',
 ].join('\n')
 
@@ -294,14 +282,6 @@ const ROW_CASES: readonly RowCase[] = [
     changed: [CODEX_MANIFEST, CODEX_NOTICE, ROOT_MANIFEST, INVENTORY],
     steps: MANIFEST_STEPS,
     extras: [CODEX_FORK],
-  },
-  {
-    id: 'serena-agent',
-    current: '1.7.0',
-    target: '1.8.0',
-    fixtures: { [DEFAULTS]: DEFAULTS_TEXT },
-    changed: [DEFAULTS, INVENTORY],
-    steps: MANIFEST_STEPS,
   },
   {
     id: 'pnpm',
@@ -2846,7 +2826,7 @@ describe('dependency issue fixes', () => {
     const covered = new Set(dependencyProcedureRows())
     for (const row of parsed.rows) expect(covered.has(row.id)).toBe(true)
     expect(covered.has('nuphus-mcp')).toBe(true)
-    expect(covered.size).toBeGreaterThanOrEqual(23)
+    expect(covered.size).toBeGreaterThanOrEqual(parsed.rows.length)
   })
 
   it('runs the asset scripts, reports missing scripts, and stops on fork conflicts', async () => {
@@ -3865,34 +3845,6 @@ describe('dependency publication P0 regressions', () => {
       'pnpm exec vitest run packages/plugin-mcp-lazy/test/lazy-mcp.test.ts',
     )
     expect(harnessed.ghCalls.some((args) => args[0] === 'pr' && args[1] === 'create')).toBe(false)
-  })
-
-  it('runs an existing non-empty verification file for serena-agent after the global gate', async () => {
-    const testCase = ROW_CASES.find((row) => row.id === 'serena-agent') as RowCase
-    const verification = 'packages/plugin-dependencies/test/host/check-inventory.test.ts'
-    const { harness: harnessed, tool } = await checkoutFor(testCase, {
-      dirty: [DEFAULTS, INVENTORY],
-    })
-    await call(tool, { action: 'check', runId: 'run-1' })
-    await call(tool, {
-      action: 'prepare',
-      runId: 'run-1',
-      assessments: [assessment(testCase.id, testCase.current, testCase.target)],
-    })
-    const start = harnessed.calls.length
-    const opened = await call(tool, { action: 'open', runId: 'run-1' })
-    expect(opened).toMatchObject({ ok: true, ready: true, pullRequest: 77 })
-    const openCalls = harnessed.calls.slice(start).map(normalization)
-    expect(openCalls.slice(0, 6)).toEqual([
-      'pnpm gen',
-      'pnpm check',
-      'pnpm gen:check',
-      'pnpm validate:repo',
-      'pnpm validate:composition',
-      'pnpm validate:installer',
-    ])
-    expect(openCalls[6]).toContain(`pnpm exec vitest run ${verification} --passWithNoTests=false`)
-    expect(existsSync(join(process.cwd(), verification))).toBe(true)
   })
 
   it('rejects pre-staged unrelated files before committing or publishing', async () => {

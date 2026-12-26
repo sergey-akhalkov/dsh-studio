@@ -23,7 +23,7 @@ const UPSTREAM_PACKAGE = 'answer-me-with-html';
 const PROVIDER_NAME = 'dsh-studio-answer-page';
 /** Prompt-section name unique inside the system-prompt registry. */
 const SECTION_NAME = 'dsh-studio:answer-page';
-/** After Serena (130): the trigger is read when the reply is composed. */
+/** After the OpenSpec rule (130): the trigger is read when the reply is composed. */
 const SECTION_ORDER = 140;
 /**
  * The decision gate, not the render recipe: paths, flags, and presentation stay

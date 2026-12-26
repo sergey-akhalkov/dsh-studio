@@ -89,12 +89,12 @@ The repository SHALL provide a dogfood command that verifies installation on a t
 
 #### Scenario: Retired adapter row override
 
-- **WHEN** the owner's profile patch still targets either retired first-party static MCP adapter row, including `dsh-setup-serena`, and the installed composition omits that row
+- **WHEN** the owner's profile patch still targets a retired first-party static MCP adapter row such as `dsh-setup-nuphus-mcp`, and the installed composition omits that row
 - **THEN** the dogfood preservation check reports the intended retirement, does not fail for the missing retired row, and still fails when an active owner-patched row disappears
 
 #### Scenario: Owner-only disabled inherits changed defaults
 
-- **WHEN** the owner's profile patch sets only `disabled` on `dsh-studio-mcp-lazy` or `dsh-studio-observability` and the inherited setup `config` changes after the desktop automation server is removed
+- **WHEN** the owner's profile patch sets only `disabled` on `dsh-studio-mcp-lazy` or `dsh-studio-observability` and the inherited setup `config` changes in a setup update
 - **THEN** dogfood preserves the owner's `disabled` flag, accepts the changed inherited `config`, and reports no owner-config change
 
 #### Scenario: Explicit owner config remains strict
@@ -706,8 +706,8 @@ refuses a legacy Desktop copy and points to the copy-only rehearsal.
 
 Prefix substitution SHALL apply only to a package or row that has a current `@dsh-studio`
 counterpart. The migration documentation SHALL name each `dsh-setup-…` row id to retarget, how to
-verify its effective value, and the four `mounted.section` replacements (`dsh-setup:ponytail`,
-`dsh-setup:working-principles`, `dsh-setup:rtk`, `dsh-setup:serena` to `dsh-studio:`) for an
+verify its effective value, and the three `mounted.section` replacements (`dsh-setup:ponytail`,
+`dsh-setup:working-principles`, `dsh-setup:rtk` to `dsh-studio:`) for an
 observability override copied from the shipped map.
 
 #### Scenario: Stale row overrides documented
@@ -718,11 +718,11 @@ observability override copied from the shipped map.
 #### Scenario: Observability sections documented
 
 - **WHEN** the installation documentation is read
-- **THEN** it names the four `mounted.section` replacements and states that a copied observability map must use them or report `not mounted`
+- **THEN** it names the three `mounted.section` replacements and states that a copied observability map must use them or report `not mounted`
 
 ### Requirement: Retired identity ids
 
-An id with no current counterpart MUST keep its original spelling in migration instructions. The documentation SHALL route the removed `dsh-setup-delegation-rules` intent to the workflows `reviewers` map and shipped definitions, describe retired adapter and desktop guidance rows as no-ops only while the installed composition contains no such row, explain that an independently selected standalone bundle still provides its row until the user removes it, and explain how to control Serena through a lazy entry or a profile-owned static adapter.
+An id with no current counterpart MUST keep its original spelling in migration instructions. The documentation SHALL route the removed `dsh-setup-delegation-rules` intent to the workflows `reviewers` map and shipped definitions, describe retired adapter and desktop guidance rows as no-ops only while the installed composition contains no such row, and explain that an independently selected standalone bundle still provides its row until the user removes it.
 
 #### Scenario: Delegation-rules migration documented
 
@@ -732,7 +732,7 @@ An id with no current counterpart MUST keep its original spelling in migration i
 #### Scenario: Retired adapter opt-out documented
 
 - **WHEN** the installation documentation is read
-- **THEN** it explains that the retired `dsh-setup-serena` row controls no server, that a lazy opt-out requires removing Serena from the complete `servers` list, and that a profile-owned static adapter requires removing the corresponding lazy entry
+- **THEN** it explains that a retired adapter row controls no server, that a lazy entry is controlled by the complete `servers` list, and that a profile-owned static adapter requires removing the corresponding lazy entry
 
 #### Scenario: Retired desktop guidance has no counterpart
 
@@ -880,38 +880,38 @@ The setup owner defaults SHALL set `defaultEnabled: true` and `maxTasks: 256` on
 
 ### Requirement: Owner defaults and local precedence
 
-The setup patch SHALL carry the default model and reasoning effort, theme, UI preferences, agent preset selection, Agent teamwork for new root sessions, the Observability map attributing tools and injected message source kinds to shipped plugins, and only `serena` in `dsh-studio-mcp-lazy` with no static MCP adapter row. The profile patch MUST retain precedence. The setup MUST NOT read or rewrite it.
+The setup patch SHALL carry the default model and reasoning effort, theme, UI preferences, agent preset selection, Agent teamwork for new root sessions, the Observability map attributing tools and injected message source kinds to shipped plugins, and `dsh-studio-mcp-lazy` mounted disabled with no configured servers and no static MCP adapter row. The profile patch MUST retain precedence. The setup MUST NOT read or rewrite it.
 
 #### Scenario: Fresh profile defaults
 
 - **WHEN** the setup is installed into a profile whose own patch is empty
 - **THEN** the setup's model, theme, UI, preset, and Agent teamwork defaults are effective without further configuration
 
-#### Scenario: Serena lazy default
+#### Scenario: Disabled lazy default
 
 - **WHEN** the setup is installed with no MCP override in the profile patch
-- **THEN** the composed profile lists exactly `serena` in `dsh-studio-mcp-lazy`, retains its 120000 ms tool-call timeout, and mounts no static adapter row
+- **THEN** the composed profile mounts `dsh-studio-mcp-lazy` disabled with an empty `servers` list, the model-facing request contains no proxy tools, and no static adapter row is mounted
 
 #### Scenario: Local override
 
 - **WHEN** the profile patch already sets a value that the setup also sets
 - **THEN** the profile value is effective and the profile patch file is not modified by installation
 
-#### Scenario: Restore the static Serena adapter
+#### Scenario: Profile-owned static adapter
 
-- **WHEN** the profile patch adds a static `@deepseek-ai/dsh-mcp-client` row for `serena` and removes the lazy Serena entry
-- **THEN** the static adapter is effective, the lazy row starts no Serena process, and the setup ships no such static row
+- **WHEN** the profile patch adds a static `@deepseek-ai/dsh-mcp-client` row for its own server
+- **THEN** the static adapter is effective, the disabled lazy row starts no process, and the setup ships no such static row
 
 #### Scenario: Observability attribution default
 
 - **WHEN** the setup is installed with no observability override in the profile patch
 - **THEN** the composed observability row carries the shipped signal map, and the Observability view attributes a mapped tool to its plugin row
-- **AND** the map retains the lazy MCP and Serena signals and contains no signal for the removed desktop automation guidance
+- **AND** the map carries no signal for disabled or removed MCP integrations
 
-#### Scenario: Empty lazy server override
+#### Scenario: Profile opts in to lazy MCP
 
-- **WHEN** a profile replaces the lazy row's complete configuration with `servers: []`
-- **THEN** the composed lazy server list is empty, the proxy tools remain registered, and the shipped default is unchanged
+- **WHEN** a profile patch sets `disabled: false` and supplies a complete `config.servers` list on the lazy row
+- **THEN** the row is enabled with that server list, the proxy tools are registered, and the shipped default is unchanged
 
 ### Requirement: Profile-owned Windows desktop control
 

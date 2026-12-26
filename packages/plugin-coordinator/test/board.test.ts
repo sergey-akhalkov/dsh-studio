@@ -48,7 +48,7 @@ const decision = {
   reason: 'decision' as const,
   coordinator: manager.sessionId,
   holder: 'root-b',
-  outcome: 'root-b holds the parser for this turn.',
+  outcome: 'root-b is recorded as holder of the parser.',
   at: START + 1000,
 }
 
@@ -423,7 +423,7 @@ describe('durable coordinator board', () => {
       reason: 'decision',
       coordinator: manager.sessionId,
       holder: 'root-b',
-      outcome: 'root-b holds parser.',
+      outcome: 'root-b is recorded as holder of parser.',
       at: START + 1000,
     })
     await first.putClaim({
@@ -463,7 +463,7 @@ describe('durable coordinator board', () => {
     })
     const rendered = second.render(WORKSPACE)
     expect(rendered).toContain('Session coordinator-1 (#1)')
-    expect(rendered).toContain('root-b holds parser')
+    expect(rendered).toContain('root-b is recorded as holder of parser')
     expect(rendered).toContain('root-b')
     expect(rendered).toContain('Who builds the parser?')
     await second.close()
@@ -487,6 +487,38 @@ describe('durable coordinator board', () => {
     expect(board.currentManagerIds()).toEqual(['coordinator-1'])
     expect(board.openTopics(WORKSPACE).map((entry) => entry.id)).toEqual(['topic-1'])
     expect(board.topics(WORKSPACE)).toHaveLength(2)
+    await board.close()
+  })
+
+  it('renders the ten oldest open topics with their full bounded questions', async () => {
+    const storage = new FakeStorageDomain()
+    const board = await Board.open(storage, HOST)
+    await board.putManager(manager)
+    for (let index = 0; index < 11; index += 1) {
+      await board.putTopic({
+        ...topic,
+        id: `topic-${String(index)}`,
+        openedAt: START + index,
+        question: `Question ${String(index)}: ${'detail '.repeat(100)}`,
+      })
+    }
+    const rendered = board.render(WORKSPACE)
+    expect(rendered).toContain('Open topics: 11')
+    expect(rendered).toContain('topic-0')
+    expect(rendered).toContain('topic-9')
+    expect(rendered).not.toContain('topic-10')
+    expect(rendered).toContain('detail '.repeat(90))
+    await board.close()
+  })
+
+  it('allocates a strictly later decision time after a repeated or backward clock reading', async () => {
+    const storage = new FakeStorageDomain()
+    const board = await Board.open(storage, HOST)
+    await board.putDecision({ ...decision, at: START + 10 })
+    expect(board.nextDecisionAt(WORKSPACE, START + 10)).toBe(START + 11)
+    expect(board.nextDecisionAt(WORKSPACE, START)).toBe(START + 11)
+    await board.putClaim({ ...claim, leasedAt: START + 20 })
+    expect(board.nextDecisionAt(WORKSPACE, START + 20)).toBe(START + 21)
     await board.close()
   })
 

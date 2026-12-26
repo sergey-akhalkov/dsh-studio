@@ -228,6 +228,12 @@ export declare class Board {
     openTopics(workspace: string): TopicRecord[];
     topic(id: string): TopicRecord | undefined;
     decisions(workspace?: string): DecisionRecord[];
+    /**
+     * Strictly increasing decision time inside one workspace. Wall-clock time
+     * orders decisions normally; equal or backward clock values cannot make a
+     * later decision look older than a recorded holder assignment.
+     */
+    nextDecisionAt(workspace: string, now: number): number;
     /** The first recorded outcome for one topic; a close interrupted after it can finish from it. */
     decisionFor(topicId: string): DecisionRecord | undefined;
     claim(workspace: string, resource: string): ClaimRecord | undefined;

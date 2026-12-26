@@ -3,7 +3,7 @@
 `@dsh-studio/plugin-mcp-lazy` (row `dsh-studio-mcp-lazy`) keeps stdio MCP servers configured but
 dormant. A session reaches them through two fixed proxy tools, so the model-facing tool set stays at
 two entries no matter how many servers the profile carries. The plugin's own fragment ships an empty
-list; the setup bundle configures only `serena` and mounts no static adapter row
+list; the setup bundle mounts the row disabled and configures no servers
 (section [Configuration](#configuration)). A bundle that shipped servers on its own would reintroduce
 the always-on schema cost this plugin removes.
 
@@ -40,56 +40,32 @@ static adapter row and this bundle unchanged:
 | `cwd`               | Working directory                                                |
 | `toolCallTimeoutMs` | Per-call timeout forwarded to the MCP client request             |
 
-The plugin's own fragment ships an empty list. The setup configures only the shipped Serena server:
+The plugin's own fragment ships an empty list. The setup bundle mounts the row disabled and adds no
+configuration:
 
 ```yaml
 - id: dsh-studio-mcp-lazy
-  config:
-    servers:
-      - serverName: serena
-        transport: stdio
-        command: uvx
-        args:
-          - "--from"
-          - "serena-agent==1.7.0"
-          - serena
-          - start-mcp-server
-          - "--context=vscode"
-          - "--enable-web-dashboard=false"
-          - "--enable-gui-log-window=false"
-        toolCallTimeoutMs: 120000
+  disabled: true
 ```
 
-A fresh setup session therefore sees only `mcp_tools`/`mcp_call`: the first call starts a server,
-later calls reuse it, and unload terminates it. The Serena entry allows 120000 ms per call because a
-cold language server can be slow. The Serena guidance bundle ships the `serena-discipline` skill and
-mounts no adapter row of its own.
-
-A profile override replaces the whole `config` object, including the whole `servers` list, so
-restate every server you keep. This example adds a server and keeps the shipped Serena entry:
+A fresh setup session therefore sees no `mcp_tools`/`mcp_call` tools. To opt in, a profile patch sets
+`disabled: false` and supplies the complete server list. A profile override replaces the whole
+`config` object, so restate every server you need:
 
 ```yaml
 - id: dsh-studio-mcp-lazy
+  disabled: false
   config:
     servers:
-      - serverName: serena
-        transport: stdio
-        command: uvx
-        args:
-          - "--from"
-          - "serena-agent==1.7.0"
-          - serena
-          - start-mcp-server
-          - "--context=vscode"
-          - "--enable-web-dashboard=false"
-          - "--enable-gui-log-window=false"
-        toolCallTimeoutMs: 120000
       - serverName: my-server
         transport: stdio
         command: my-mcp-server
         args: ["--confirm-write"]
         toolCallTimeoutMs: 120000
 ```
+
+With that override, the first call starts the server, later calls reuse it, and unload terminates
+it. A cold server can take seconds; set `toolCallTimeoutMs` to cover its startup.
 
 An entry whose executable is missing does not keep the Harness from starting: the server is started
 only on demand, and a failed start fails that call with the server name and the cause while other
@@ -98,9 +74,8 @@ servers stay usable.
 ### One home per server
 
 A profile that wants the static adapter instead adds its own `@deepseek-ai/dsh-mcp-client` row for
-that server and removes the lazy entry. The setup ships no such row, never reads or rewrites the
-profile patch, and a stale override on the retired `dsh-setup-nuphus-mcp` or `dsh-setup-serena` row
-is a no-op only while that row id no longer exists in the composition.
+that server and removes the lazy entry. The setup ships no such row and never reads or rewrites the
+profile patch.
 
 A server that is mounted as a static adapter row and also listed here has two homes. The lazy call
 fails with a one-home error naming the static adapter row (or the conflicting tool) and starts no
@@ -127,5 +102,3 @@ server-side state established by an earlier call still applies.
   both.
 - **Request/response only.** A server tool that relies on server-initiated notifications is outside
   this version.
-- **Serena startup.** The pinned `serena-agent==1.7.0` release downloads on first use and a cold
-  language server can take seconds, so the Serena entry keeps a two-minute timeout.

@@ -472,11 +472,10 @@ function Test-ShippedBundleAvailable([string]$Name, [string]$Version) {
   # Ask the registry for the bundle at the CLI's own version: only a package that
   # version publishes can be selected (a 404 means the release no longer ships it).
   $spec = "$Name@$Version"
-  $output = (& npm view $spec version 2>&1 | Out-String)
-  $code = $LASTEXITCODE
-  if ($code -eq 0) { return $true }
-  if ($output -match 'E404|404 Not Found') { return $false }
-  throw "could not check the shipped bundle ${spec}: $($output.Trim())"
+  $probe = Invoke-NativeCapture 'npm' @('view', $spec, 'version')
+  if ($probe.ExitCode -eq 0) { return $true }
+  if ($probe.Output -match 'E404|404 Not Found') { return $false }
+  throw "could not check the shipped bundle ${spec}: $($probe.Output.Trim())"
 }
 
 function Get-LatestReleaseTag {

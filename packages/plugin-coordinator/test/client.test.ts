@@ -283,6 +283,29 @@ describe('coordinator lookup store', () => {
     lookup.dispose()
   })
 
+  it('reads every subscription beyond the first hundred rows', async () => {
+    const fetched: string[] = []
+    const sessions = Array.from({ length: 101 }, (_, index) => `session-${String(index)}`)
+    const lookup = createCoordinatorLookup({
+      fetch: async (url) => {
+        fetched.push(url)
+        const requested =
+          new URL(url, 'http://localhost').searchParams.get('sessions')?.split(',') ?? []
+        expect(requested.length).toBeLessThanOrEqual(100)
+        return { coordinators: requested.filter((id) => id === 'session-100') }
+      },
+      setInterval: () => Symbol('timer'),
+      clearInterval: () => undefined,
+    })
+    for (const session of sessions) lookup.subscribe(session, () => undefined)
+    await vi.waitFor(() => {
+      expect(fetched).toHaveLength(2)
+    })
+    expect(lookup.isCoordinator('session-100')).toBe(true)
+    expect(lookup.isCoordinator('session-0')).toBe(false)
+    lookup.dispose()
+  })
+
   it('keeps the last known identity when a read fails', async () => {
     let fail = false
     const lookup = createCoordinatorLookup({

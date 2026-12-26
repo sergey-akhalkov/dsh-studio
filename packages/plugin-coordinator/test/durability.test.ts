@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { boardDomainName } from '../src/host/board.ts'
-import { deliveryNoticeId } from '../src/host/notices.ts'
+import { deliveryNoticeId, questionNoticeId } from '../src/host/notices.ts'
 import type { Harness } from './host-harness.ts'
 import {
   createHarness,
@@ -136,7 +136,7 @@ describe('serialized topic close', () => {
     ).toEqual(['root-a', 'root-b'])
   })
 
-  it('serializes publication with rotation so one generation stays current', async () => {
+  it('serializes publication with failure retirement and creates no replacement until needed', async () => {
     const { harness, manager, topicId } = await openParserTopic()
     const managerId = manager.session.id
     const gate = harness.storage.pausePutOnce('decisions')
@@ -157,8 +157,9 @@ describe('serialized topic close', () => {
     expect(harness.board.decisions()).toHaveLength(1)
     expect(harness.board.decisions()[0]?.coordinator).toBe(managerId)
     const current = harness.board.managers().filter((entry) => entry.status === 'current')
-    expect(current).toHaveLength(1)
+    expect(current).toHaveLength(0)
     expect(harness.board.managerOf(managerId)?.status).toBe('retired')
+    expect(harness.agents.created).toHaveLength(1)
     expect(harness.board.topic(topicId)?.outcome).toBe('root-a builds the parser')
   })
 })
@@ -251,7 +252,7 @@ describe('recoverable close', () => {
     expect(late.notices()).toHaveLength(1)
   })
 
-  it('does not let an older recovered decision take a newer holder lease', async () => {
+  it('orders a later decision after an earlier one even when the clock does not advance', async () => {
     const harness = await createHarness()
     const a = harness.root('root-a', { status: 'running' })
     const b = harness.root('root-b', { status: 'running' })
@@ -267,7 +268,6 @@ describe('recoverable close', () => {
         outcome: 'root-a builds the parser',
       }),
     ).rejects.toThrow('interrupted')
-    harness.clock.advance(1000)
     const newer = await harness.decide(manager, second.topicId ?? '', {
       holder: 'root-b',
       outcome: 'root-b reviews the parser',
@@ -275,9 +275,11 @@ describe('recoverable close', () => {
     expect(newer.settled).toBe(true)
     expect(harness.board.claim(WORKSPACE, 'parser')).toMatchObject({
       holder: 'root-b',
-      leasedAt: START + 1000,
+      leasedAt: START + 1,
       state: 'held',
     })
+    // Decision ordering uses logical time; manager activity stays on the wall clock.
+    expect(harness.board.managerOf(manager.session.id)?.lastActivityAt).toBe(START)
 
     // Recovery finishes the older topic with its own outcome, not a new lease.
     await harness.coordinator.evaluate()
@@ -288,14 +290,51 @@ describe('recoverable close', () => {
     })
     expect(harness.board.claim(WORKSPACE, 'parser')).toMatchObject({
       holder: 'root-b',
-      leasedAt: START + 1000,
+      leasedAt: START + 1,
       state: 'held',
     })
 
     const reopened = await harness.restart(START + 2000)
     expect(reopened.board.claim(WORKSPACE, 'parser')).toMatchObject({
       holder: 'root-b',
-      leasedAt: START + 1000,
+      leasedAt: START + 1,
+    })
+  })
+
+  it('keeps a holder recorded later when legacy decision and assignment times are equal', async () => {
+    const { harness, manager, topicId } = await openParserTopic()
+    await harness.board.putClaim({
+      workspace: WORKSPACE,
+      resource: 'parser',
+      claims: [
+        { root: 'root-a', at: START },
+        { root: 'root-b', at: START },
+      ],
+      holder: 'root-b',
+      leasedAt: START,
+      state: 'held',
+    })
+    await harness.board.putDecision({
+      id: 'decision-legacy-older',
+      topicId,
+      workspace: WORKSPACE,
+      decidedBy: 'coordinator',
+      reason: 'decision',
+      coordinator: manager.session.id,
+      holder: 'root-a',
+      outcome: 'root-a should hold the parser',
+      at: START,
+    })
+
+    await harness.coordinator.evaluate()
+    expect(harness.board.topic(topicId)).toMatchObject({
+      status: 'closed',
+      outcome: 'root-a should hold the parser',
+    })
+    expect(harness.board.claim(WORKSPACE, 'parser')).toMatchObject({
+      holder: 'root-b',
+      leasedAt: START,
+      state: 'held',
     })
   })
 })
@@ -351,9 +390,33 @@ describe('recoverable escalation publication', () => {
       expect(
         harness.board.messagesFor(topic.id).filter((message) => message.kind === 'question'),
       ).toHaveLength(1)
+      const coordinator = harness.agents.get(manager?.sessionId ?? '')
+      expect(coordinator?.notices()).toHaveLength(1)
+      expect(textOf(coordinator?.notices()[0])).toContain('Who builds the parser?')
+      expect(textOf(coordinator?.notices()[0])).toContain(topic.id)
+      expect(coordinator?.notices()[0]?.id).toBe(
+        questionNoticeId(topic.id, manager?.sessionId ?? ''),
+      )
+      await harness.coordinator.evaluate()
+      expect(coordinator?.notices()).toHaveLength(1)
       // Completion never rotates the generation that is doing the work.
       expect(harness.board.currentManager(WORKSPACE)?.sessionId).toBe(manager?.sessionId)
     }
+  })
+
+  it('recognizes an already accepted question with the legacy random notice ID', async () => {
+    const { harness, manager, topicId } = await openParserTopic()
+    const question = manager.notices()[0]
+    if (question === undefined) throw new Error('the initial question was not delivered')
+    manager.followups.length = 0
+    manager.inbox.nextTurn.length = 0
+    manager.session.append({ ...question, id: 'legacy-random-question-id' as typeof question.id })
+
+    await harness.coordinator.evaluate()
+    expect(manager.notices()).toHaveLength(0)
+    expect(manager.inbox.nextStep).toHaveLength(0)
+    expect(manager.inbox.nextTurn).toHaveLength(0)
+    expect(harness.board.topic(topicId)?.status).toBe('open')
   })
 })
 

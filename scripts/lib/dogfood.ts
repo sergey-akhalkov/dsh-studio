@@ -37,7 +37,6 @@ export const RETIRED_OWNER_ROWS: ReadonlySet<string> = new Set([
   'dsh-setup-nuphus-mcp',
   'dsh-setup-nuphus-guidance',
   'dsh-studio-nuphus-guidance',
-  'dsh-setup-serena',
   'dsh-setup-delegation-rules',
   'dsh-setup-codex-subagent',
   'dsh-studio-codex-subagent',
@@ -49,6 +48,9 @@ export const RETIRED_OWNER_ROWS: ReadonlySet<string> = new Set([
   'dsh-studio-goal-controller',
   'preset-goal-reviewer',
   'preset-goal-evaluator',
+  // The setup settings page plugin was removed; overrides for its row are inert.
+  'dsh-setup-settings',
+  'dsh-studio-settings',
 ])
 
 /** The pre-rebrand goal-continuity row id, accepted as retired without config migration. */
@@ -418,7 +420,8 @@ function sameConfig(left: unknown, right: unknown): boolean {
  * row fails. An owner patched row with its own config replaces the whole setup
  * config, so it is the owner's block, not this check, that proves precedence
  * there. For the two rows whose owner patch sets only `disabled`, the inherited
- * config still has to match the new shipped defaults.
+ * config still has to match the new shipped defaults. The owner's explicit
+ * disabled flag wins, so it is not compared with the shipped default.
  */
 export function checkSetupDefaults(
   defaults: ReadonlyArray<{
@@ -439,6 +442,7 @@ export function checkSetupDefaults(
       OWNER_DISABLED_INHERITS_CONFIG.has(entry.id) &&
       explicitDisabled.has(entry.id) &&
       !explicitConfig.has(entry.id)
+    const ownerDisabledOnly = ownerPatched && inheritsChangedDefaults
     if (ownerPatched && !inheritsChangedDefaults) continue
     const block = dumpEntryBlock(installedDump, entry.id)
     if (block === undefined) {
@@ -456,10 +460,10 @@ export function checkSetupDefaults(
         problems.push(`setup default "${entry.id}" does not match the shipped config`)
       }
     }
-    if (entry.disabled === true && rowDisabled(block) !== true) {
+    if (!ownerDisabledOnly && entry.disabled === true && rowDisabled(block) !== true) {
       problems.push(`setup default "${entry.id}" is not disabled in the composed profile`)
     }
-    if (entry.disabled === false && rowDisabled(block) === true) {
+    if (!ownerDisabledOnly && entry.disabled === false && rowDisabled(block) === true) {
       problems.push(`setup default "${entry.id}" is disabled in the composed profile`)
     }
   }

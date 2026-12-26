@@ -28,11 +28,10 @@ one prompt section and one skill provider over the Markdown files that ship insi
 | This working contract (with footer)     | 6,300 bytes | ~1.6k tokens        |
 | **Both, active (this page)**            |             | **~2.5k tokens**    |
 
-The setup also ships the [Serena code guidance](serena.md) trigger and the
-[answer-page](answer-pages.md) trigger, which add about 0.2k and 0.15k tokens per step. The
-[RTK token workflow](rtk.md) now compresses shell output after execution and adds no default
-prompt cost; its legacy routing rule is opt-in (`alwaysOn: true`) and then adds about 0.2k. The
-table above counts only the two contributions this page owns.
+The setup also ships the [answer-page](answer-pages.md) trigger, which adds about 0.15k tokens per
+step. The [RTK token workflow](rtk.md) now compresses shell output after execution and adds no
+default prompt cost; its legacy routing rule is opt-in (`alwaysOn: true`) and then adds about 0.2k.
+The table above counts only the two contributions this page owns.
 
 The contract is a hard budget, not a preference: `packages/plugin-working-principles/test/budget.test.ts`
 fails when the registered section (contract plus its footer) exceeds 1,575 estimated tokens (6,300
@@ -230,7 +229,7 @@ Not shipped, and why:
 | -------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `team-lead`, `board-workflow`, `self-improvement-loop`, `director-self-reflection`, `executor-self-reflection`, `executor-model` | They document executor tabs, a board, quotas and a dispatch transport. This Harness has teammates, shared tasks and `wait_agent` instead                        |
 | `skill-evolution`, `skills-usage-analysis`                                                                                       | They wrap a skill-lifecycle service and an invocation ledger that do not exist here                                                                             |
-| `harness-deploy`, `windows-disk-reclaim`, `serena-setup`                                                                         | Each wraps a command or helper crate of the source project; the prose without the mechanism is unsafe                                                           |
+| `harness-deploy`, `windows-disk-reclaim`                                                                                         | Each wraps a command or helper crate of the source project; the prose without the mechanism is unsafe                                                           |
 | `token-efficient-workflow` (five references), `tokenomics`                                                                       | Shell-output and tool-result rules for another runtime's output fitter and Code Mode; its bundled-session and busy-poll advice is already in the Harness prompt |
 | `structured-codex-run`, `project-memory`                                                                                         | One wraps a source-run CLI; the other duplicates `session_search` and project `AGENTS.md`                                                                       |
 | `global/roles/*`                                                                                                                 | Role personas for a fixed director/lead/executor hierarchy that this Harness does not use                                                                       |

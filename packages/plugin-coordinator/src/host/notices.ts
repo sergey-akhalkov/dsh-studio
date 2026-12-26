@@ -52,6 +52,11 @@ export function deliveryNoticeId(topicId: string, sessionId: string): string {
   return `coordinator-outcome:${topicId}:${sessionId}`
 }
 
+/** Stable notice identity for the question sent to one coordinator generation. */
+export function questionNoticeId(topicId: string, sessionId: string): string {
+  return `coordinator-question:${topicId}:${sessionId}`
+}
+
 /** How delivery treats an idle recipient. */
 export interface NoticeOptions {
   /** `followup` wakes an idle recipient; `skip` leaves it untouched. */

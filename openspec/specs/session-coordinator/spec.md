@@ -108,23 +108,34 @@ The plugin SHALL try to create an ordinary root Session on the first eligible es
 
 ### Requirement: Quiet and immediate rotation
 
-The plugin SHALL rotate at a quiet point for the configured quiet pressure, turn, or idle threshold, or on workspace generation turnover. A quiet point requires zero open topics. It SHALL rotate immediately at the configured hard pressure or consecutive-failure threshold.
+The plugin SHALL apply quiet turnover for the configured quiet pressure, turn, or idle threshold, or on workspace generation turnover, only when a later eligible escalation needs a manager after all open topics have closed. Reaching a quiet threshold without new work SHALL NOT retire the manager or create a successor. While at least one topic is open, the plugin SHALL hand over immediately at the configured hard pressure threshold. The plugin SHALL retire a manager that reaches the consecutive-failure threshold after closing its open topics without creating a successor until the next escalation.
 
 #### Scenario: A quiet threshold is reached
 
 - **WHEN** the manager reaches the quiet pressure, turn, or idle threshold while topics are open and no immediate trigger applies
-- **THEN** the plugin defers rotation until all topics close.
-- **AND** if the board already has zero open topics when the threshold is reached, the quiet-point condition is satisfied immediately.
+- **THEN** the plugin marks quiet turnover pending and keeps the manager until all topics close.
+- **AND** after the topics close, the next eligible escalation replaces the manager before opening its new topic.
 
 #### Scenario: A workspace generation turns over
 
 - **WHEN** none of the roots coordinated in the current generation is live
-- **THEN** generation turnover triggers quiet-point rotation even if the manager is still live and below its pressure and turn thresholds.
+- **THEN** generation turnover marks quiet turnover pending while topics are open or makes it eligible on the next escalation.
+- **AND** the timer alone does not create a successor or retire a live idle manager.
+
+#### Scenario: An empty workspace reaches a quiet threshold
+
+- **WHEN** the manager has zero open topics and reaches the quiet pressure, turn, idle, or generation-turnover threshold with no new escalation
+- **THEN** the manager stays current and the plugin creates no pinned successor or handover.
 
 #### Scenario: A hard threshold is reached with work outstanding
 
-- **WHEN** the manager reaches the hard pressure threshold or the configured number of consecutive manager failures while a topic is open
-- **THEN** the plugin retires that manager immediately without waiting for the topic to close.
+- **WHEN** the manager reaches the hard pressure threshold while a topic is open
+- **THEN** the plugin creates and hands over to a successor immediately without waiting for the topic to close.
+
+#### Scenario: Consecutive manager failures reach the configured threshold
+
+- **WHEN** a failed manager turn settles its open topics and reaches the configured consecutive-failure threshold
+- **THEN** the plugin retires that manager without creating a successor until the next eligible escalation.
 
 ### Requirement: Board-based handover
 
@@ -170,17 +181,27 @@ A successor SHALL be a fresh, pinned root Session titled `Coordinator · <worksp
 
 ### Requirement: Autonomous decisions and bounded authority
 
-The coordinator SHALL analyze, prioritize, decide, and publish through the plugin. The plugin SHALL maintain the decision log and claims and leases, and deliver outcomes to affected roots. Running participants SHALL receive outcomes by injection only. Only an idle asker may receive an outcome by `followup`. Outcomes for other idle participants MUST remain pending without waking them. Coordinator decisions SHALL be advisory outside the lease table and MUST NOT authorize destructive actions.
+The coordinator SHALL analyze, prioritize, decide, and publish through the plugin. The plugin SHALL maintain the decision log, claims, and recorded holders, and deliver outcomes to affected roots. Opening a topic SHALL record a claim only for the escalating root; a decided holder MUST already be a claimant or the current holder. A recorded holder SHALL persist until a later decision changes it, and MUST NOT be treated as a lock or as blocking another root from acting. Running participants SHALL receive outcomes by injection only. Only an idle asker may receive an outcome by `followup`. Outcomes for other idle participants MUST remain pending without waking them. Coordinator decisions SHALL be advisory and MUST NOT authorize destructive actions.
 
 #### Scenario: A manager decides a disputed claim
 
 - **WHEN** the coordinator publishes a decision about two roots' claims on a resource
-- **THEN** the plugin records the outcome, reflects the decided holder in the lease table, and injects the outcome into each running participant without starting a follow-up turn.
+- **THEN** the plugin records the outcome, updates the recorded holder, and injects the outcome into each running participant without starting a follow-up turn.
 
 #### Scenario: An outcome involves a destructive action
 
 - **WHEN** an acting root receives a decision involving a destructive action
-- **THEN** the action remains subject to that root's own approval path, regardless of the decision or lease holder.
+- **THEN** the action remains subject to that root's own approval path, regardless of the decision or recorded holder.
+
+#### Scenario: The coordinator names a root without a claim
+
+- **WHEN** the coordinator attempts to name a holder that is neither a claimant nor the current holder
+- **THEN** the decision is refused and the topic, claims, and recorded holder remain unchanged.
+
+#### Scenario: A recorded holder outlives the settling turn
+
+- **WHEN** a decision assigns a holder and no later decision changes it
+- **THEN** the holder remains recorded through subsequent evaluation and Host restart, and the advisory outcome does not block another root from acting.
 
 #### Scenario: The asker becomes idle
 
@@ -254,17 +275,31 @@ The plugin SHALL finish saved decisions first. Otherwise it SHALL close a topic 
 
 ### Requirement: Durable workspace board
 
-The plugin SHALL persist manager records, topics, messages and decisions, and claims and leases in a storage domain. A Host restart SHALL preserve the board, unanswered-topic deadlines, and pending deliveries. Every outcome delivery attempt SHALL use the participant's recorded role and current agent status, including on existing topics. Each outcome notice MUST retain the ID `coordinator-outcome:<topicId>:<sessionId>` across retries. Coordination SHALL be local to one Host process.
+The plugin SHALL persist manager records, topics, messages and decisions, and claims and recorded holders in a storage domain. A Host restart SHALL preserve the board, unanswered-topic deadlines, and pending deliveries. Every outcome delivery attempt SHALL use the participant's recorded role and current agent status, including on existing topics. Each outcome notice MUST retain the ID `coordinator-outcome:<topicId>:<sessionId>` across retries. Each question notice MUST retain the ID `coordinator-question:<topicId>:<managerSessionId>` across retries. Periodic evaluation SHALL send an open, undispatched question to the live authorized manager before its deadline, skip it when that notice ID is already in the manager's Session log or inbox, and retry an unaccepted send until the deadline. A coordinator question accepted with an earlier random notice ID SHALL also be recognized by its coordinator summary naming the topic, so upgrade does not resend it. Decisions in one workspace SHALL receive strictly increasing logical times independent of wall-clock equality or backward movement. Coordination SHALL be local to one Host process.
 
 #### Scenario: The Host restarts during a dispute
 
-- **WHEN** the Host restarts with a current manager, an open topic, prior messages and decisions, and an existing lease
+- **WHEN** the Host restarts with a current manager, an open topic, prior messages and decisions, and an existing recorded holder
 - **THEN** the plugin recovers those records and evaluates the topic against its original opening time, including applying fallback if already due.
+
+#### Scenario: Publication stops before the question reaches the coordinator
+
+- **GIVEN** an escalation saved its topic but a later claim, manager, or question-message write failed before question delivery
+- **WHEN** periodic evaluation runs before the deadline with a live authorized manager
+- **THEN** it repairs the missing records and sends the question with ID `coordinator-question:<topicId>:<managerSessionId>`
+- **AND** repeated evaluation finds that receipt in the inbox or Session log and does not send the question again
+- **AND** a rejected follow-up or injection remains eligible for another attempt before the deadline.
+
+#### Scenario: Later decisions share or move backward across wall-clock time
+
+- **WHEN** two decisions are recorded in one workspace without the wall clock advancing, or after the clock moves backward
+- **THEN** the later decision receives a strictly greater logical time
+- **AND** recovery of an earlier unfinished close cannot replace the holder recorded by the later decision.
 
 #### Scenario: Desktop and a web daemon use the same workspace
 
 - **WHEN** Desktop and a separate web daemon each host Sessions for the same workspace
-- **THEN** neither Host counts the other Host's roots as peers or shares its coordinator, notices, or lease table with the other.
+- **THEN** neither Host counts the other Host's roots as peers or shares its coordinator, notices, or recorded holders with the other.
 
 #### Scenario: A Host recovers a topic created under the previous peer selection rules
 
@@ -339,7 +374,7 @@ The plugin SHALL expose defaults of 60% pressure for quiet rotation, 85% pressur
 #### Scenario: The setup uses its shipped configuration
 
 - **WHEN** the coordinator row uses the owner defaults
-- **THEN** 60% pressure, 40 turns, or 120 minutes idle triggers quiet-point rotation, 85% pressure or two consecutive failures triggers immediate rotation, and an unanswered topic falls back at 30 minutes.
+- **THEN** 60% pressure, 40 turns, or 120 minutes idle makes quiet turnover eligible at the next escalation, 85% pressure with open topics hands over immediately, two consecutive failures retire the manager for the next escalation, and an unanswered topic falls back at 30 minutes.
 
 #### Scenario: A profile overrides a threshold
 

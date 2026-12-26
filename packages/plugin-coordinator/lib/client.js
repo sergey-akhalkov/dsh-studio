@@ -119,9 +119,15 @@ window.__ModuleLoader__.load({
         if (sessions.length === 0) return;
         inFlight = true;
         try {
-          const body = await read(coordinatorSessionsUrl(sessions));
+          const next = /* @__PURE__ */ new Set();
+          for (let index = 0; index < sessions.length; index += MAX_LOOKUP_SESSIONS) {
+            const body = await read(
+              coordinatorSessionsUrl(sessions.slice(index, index + MAX_LOOKUP_SESSIONS))
+            );
+            for (const id of decodeCoordinatorIds(body)) next.add(id);
+          }
           if (disposed) return;
-          publish(new Set(decodeCoordinatorIds(body)));
+          publish(next);
         } catch {
         } finally {
           inFlight = false;

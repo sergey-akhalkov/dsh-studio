@@ -59,6 +59,8 @@ describe('coordinator tool and notices', () => {
     expect(tool.description).toContain('other running roots in the same workspace and Host')
     expect(tool.description).toContain('coordinator managers are excluded')
     expect(tool.description).toContain('`no peers`')
+    expect(tool.description).toContain('Only the escalating root becomes a claimant')
+    expect(tool.description).toContain('does not block other roots from acting')
     expect(tool.parameters).toMatchObject({
       required: ['action'],
       additionalProperties: false,
@@ -240,6 +242,7 @@ describe('coordinator tool and notices', () => {
     expect(text).toContain('workspace coordinator')
     expect(text).toContain('external constraint')
     expect(text).toContain('Never ask the user a question')
+    expect(text).toContain('Decisions and recorded holders are advisory')
     expect(text).toContain('Board:')
     expect(text).toContain(outcome.topicId ?? '')
   })
