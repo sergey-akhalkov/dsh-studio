@@ -26,4 +26,4 @@
 ## 5. Verification
 
 - [x] 5.1 Run the Telegram package suite, repository static checks and validators; record exact results and any environment-only limits.
-- [ ] 5.2 Run an independent review against these requirements and fix blocking findings; do not claim live Telegram calibration or a real multi-PC deployment without running it.
+- [x] 5.2 Run an independent review against these requirements and fix blocking findings; do not claim live Telegram calibration or a real multi-PC deployment without running it.
