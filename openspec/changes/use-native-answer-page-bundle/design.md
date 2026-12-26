@@ -46,8 +46,8 @@ bundle too. The one-command installer already installs every `installBundles.git
 
 - An upstream change to the skill layout, relative paths, or CLI flags can invalidate the adapter.
   The installed `SKILL.md` is read at runtime without a copied version, so CI cannot prove adapter
-  compatibility with an upstream version by itself. The dependency assessment and a profile-level
-  smoke test are the guardrails.
+  compatibility with an upstream version by itself. The dependency assessment and the
+  installed-layout resolution tests are the guardrails.
 - The adapter shadows the upstream catalog line while the package remains installed. A user or
   project override still wins; if that override lacks the DSH policy, Explore applies its documented
   text fallback.

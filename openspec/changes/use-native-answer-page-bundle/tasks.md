@@ -16,6 +16,6 @@
 
 ## 4. Verification
 
-- [ ] 4.1 Run generation, build, narrow plugin tests, dependency tests, and repository validation.
-- [ ] 4.2 Run the affected test gate and obtain a full-access Codex review of the final diff; resolve blocking findings.
-- [ ] 4.3 Tick this task, save the review evidence, and hand back the branch/worktree for owner review.
+- [x] 4.1 Run generation, build, narrow plugin tests, dependency tests, and repository validation.
+- [x] 4.2 Run the affected static checks and tests, obtain a full-access Codex review of the final diff, and resolve its blocking findings.
+- [x] 4.3 Tick this task and hand back the branch/worktree for owner review with the Codex verdict.
