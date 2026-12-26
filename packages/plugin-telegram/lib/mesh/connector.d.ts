@@ -13,6 +13,9 @@ interface ColdSnapshot {
 /** Cold-session reader supplied by the installed DSH session-query service. */
 export interface ConnectorSessionQuery {
     readSession(sessionId: string): Promise<ColdSnapshot>;
+    readTitle?(sessionId: string): Promise<{
+        readonly title: string;
+    } | undefined>;
 }
 /** Workspace/archive surface used by a Connector. */
 export interface ConnectorWorkspaceRegistry {
@@ -61,6 +64,8 @@ export declare class Connector {
     private save;
     /** A command whose ledger record was not persisted must not run. */
     private saveCommand;
+    /** Stage one command record; roll the in-memory change back when its durable write fails. */
+    private commitCommand;
     /** Current local capabilities advertised to the Hub picker. */
     status(): ConnectorStatus;
     /** Async capabilities include the preset roster when the Host exposes it. */

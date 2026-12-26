@@ -137,4 +137,31 @@ describe('mesh connector interactions', () => {
     expect(close?.params).toMatchObject({ state: 'expired' })
     interactions.stop()
   })
+
+  it('returns NO_PROVIDER when the Hub expires a question first', async () => {
+    const hub = new FakeHub()
+    const interactions = make(hub)
+    const pending = interactions.onQuestion(questionRequest(), () => new Promise(() => undefined))
+    await interactions.sync()
+    hub.view = { state: 'expired', copyId: 'abcdef' }
+    await interactions.sync()
+    await expect(pending).rejects.toMatchObject({ code: 'NO_PROVIDER' })
+    expect(
+      (interactions as unknown as { closing: Map<string, unknown>; pending: Map<string, unknown> })
+        .closing.size,
+    ).toBe(0)
+    expect((interactions as unknown as { pending: Map<string, unknown> }).pending.size).toBe(0)
+  })
+
+  it('does not keep a closing RPC for a GUI answer that beat the first report', async () => {
+    const hub = new FakeHub()
+    const interactions = make(hub)
+    const pending = interactions.onQuestion(questionRequest(), () =>
+      Promise.resolve({ answers: [{ id: 'q1', selected: ['Yes'] }] }),
+    )
+    await expect(pending).resolves.toEqual({ answers: [{ id: 'q1', selected: ['Yes'] }] })
+    await interactions.sync()
+    expect(hub.calls.some((call) => call.method === 'hub.interactionClose')).toBe(false)
+    expect((interactions as unknown as { closing: Map<string, unknown> }).closing.size).toBe(0)
+  })
 })

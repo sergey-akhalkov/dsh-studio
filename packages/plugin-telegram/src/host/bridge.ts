@@ -2157,18 +2157,26 @@ export class Bridge {
       // header and the session-title service through the cold snapshot.
       let coldTitle: string | undefined
       if (live === undefined && this.options.sessionQuery !== undefined) {
-        let cold: { readonly root: boolean; readonly title?: string }
+        const query = this.options.sessionQuery
+        let session: ReturnType<typeof coldSessionOf>
         try {
-          const snapshot = await this.options.sessionQuery.readSession(item.sessionId)
-          const session = coldSessionOf(snapshot)
-          const title = this.options.sessionTitle?.get(session)?.title
-          cold = { root: isRootSession(session), ...(title === undefined ? {} : { title }) }
+          session = coldSessionOf(await query.readSession(item.sessionId))
         } catch {
           // No positive root evidence: do not create a topic for a cold fork.
           continue
         }
-        if (!cold.root) continue
-        coldTitle = cold.title
+        if (!isRootSession(session)) continue
+        if (query.readTitle !== undefined) {
+          try {
+            coldTitle = (await query.readTitle(item.sessionId))?.title
+          } catch (error) {
+            this.options.logger.warn(
+              `telegram bridge: cold session title read failed for ${item.sessionId.slice(0, 8)}: ${messageOf(error)}`,
+            )
+          }
+        } else {
+          coldTitle = this.options.sessionTitle?.get(session)?.title
+        }
       }
       const topic = this.options.topics.record(item.sessionId)
       const title = displayTitle(

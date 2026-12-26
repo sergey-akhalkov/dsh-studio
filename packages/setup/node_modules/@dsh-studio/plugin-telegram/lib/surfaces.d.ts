@@ -197,6 +197,10 @@ export interface WorkspaceRegistryLike {
 export interface SessionQueryLike {
     /** Read one complete logical session log without making it live. */
     readSession(sessionId: string): Promise<ColdSessionLogLike>;
+    /** Fold the latest log-backed title without attaching a live Session. */
+    readTitle?(sessionId: string): Promise<{
+        readonly title: string;
+    } | undefined>;
 }
 /**
  * Adapt one cold `readSession` snapshot to the `SessionLike` surface the root

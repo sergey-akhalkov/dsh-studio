@@ -143,7 +143,10 @@ export class ConnectorInteractions {
         this.pending.delete(pending.key);
     }
     close(pending, state, outcomeText) {
-        this.closing.set(pending.key, { report: pending.report, state, outcomeText });
+        const closing = { report: pending.report, state, outcomeText };
+        pending.close = closing;
+        if (pending.reported)
+            this.closing.set(pending.key, closing);
     }
     timeout(pending, text) {
         if (pending.settled)
@@ -201,13 +204,14 @@ export class ConnectorInteractions {
             }
         }
         catch (error) {
+            if (error instanceof Error && /^telegram question (expired|closed)$/.test(error.message)) {
+                throw NO_PROVIDER;
+            }
             if (!pending.settled) {
                 this.retire(pending);
                 const remote = await pending.decision.catch(() => undefined);
                 if (remote?.kind === 'question')
                     return remote.answer;
-                if (error instanceof Error && error.message === 'telegram question expired')
-                    throw NO_PROVIDER;
             }
             throw error;
         }
@@ -272,8 +276,13 @@ export class ConnectorInteractions {
                 });
                 this.closing.delete(key);
             }
-            catch {
-                // A leader change or offline Hub retries on the next tick.
+            catch (error) {
+                const code = typeof error === 'object' && error !== null && 'code' in error
+                    ? error.code
+                    : undefined;
+                if (code === 'not-found' || code === 'forbidden')
+                    this.closing.delete(key);
+                // Other errors mean a leader change or offline Hub; retry on the next tick.
             }
         }
         for (const pending of [...this.pending.values()]) {
@@ -300,12 +309,18 @@ export class ConnectorInteractions {
                     }
                 }
                 if (view.state === 'open') {
-                    pending.reported = true;
+                    if (pending.settled) {
+                        if (pending.close !== undefined)
+                            this.closing.set(pending.key, pending.close);
+                    }
+                    else {
+                        pending.reported = true;
+                    }
                     continue;
                 }
                 if (view.state === 'expired' || view.state === 'closed') {
                     this.retire(pending);
-                    pending.reject(new Error(pending.kind === 'question' ? 'question closed' : 'approval closed'));
+                    pending.reject(new Error(pending.kind === 'question' ? 'telegram question closed' : 'telegram approval closed'));
                 }
             }
             catch {

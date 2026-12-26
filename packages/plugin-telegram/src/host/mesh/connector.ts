@@ -45,6 +45,7 @@ interface ColdSnapshot {
 /** Cold-session reader supplied by the installed DSH session-query service. */
 export interface ConnectorSessionQuery {
   readSession(sessionId: string): Promise<ColdSnapshot>
+  readTitle?(sessionId: string): Promise<{ readonly title: string } | undefined>
 }
 
 /** Workspace/archive surface used by a Connector. */
@@ -62,7 +63,7 @@ interface CommandRecord {
   readonly status: 'attempted' | 'done'
   readonly argKey: string
   readonly sessionId?: string
-  readonly turn?: number
+  readonly turn?: number | null
   readonly result?: unknown
 }
 
@@ -193,11 +194,24 @@ export class Connector {
 
   /** A command whose ledger record was not persisted must not run. */
   private saveCommand(): void {
+    saveStore(this.options.statePath, this.store)
     const keys = Object.keys(this.store.commands)
     if (keys.length > MAX_COMMANDS) {
       for (const key of keys.slice(0, keys.length - MAX_COMMANDS)) delete this.store.commands[key]
     }
-    saveStore(this.options.statePath, this.store)
+  }
+
+  /** Stage one command record; roll the in-memory change back when its durable write fails. */
+  private commitCommand(key: string, record: CommandRecord): void {
+    const previous = this.store.commands[key]
+    this.store.commands[key] = record
+    try {
+      this.saveCommand()
+    } catch (error) {
+      if (previous === undefined) delete this.store.commands[key]
+      else this.store.commands[key] = previous
+      throw error
+    }
   }
 
   /** Current local capabilities advertised to the Hub picker. */
@@ -241,9 +255,7 @@ export class Connector {
     return {
       id: sessionId,
       header: {
-        ...(snapshot.session.origin === undefined
-          ? {}
-          : { origin: snapshot.session.origin === 'subagent' ? ('subagent' as const) : undefined }),
+        ...(snapshot.session.origin === undefined ? {} : { origin: snapshot.session.origin }),
         ...(snapshot.session.isSeeded === undefined ? {} : { isSeeded: snapshot.session.isSeeded }),
         ...(snapshot.session.parentSession === undefined
           ? {}
@@ -269,16 +281,32 @@ export class Connector {
         if (!isRootSession(live)) continue
         title = this.options.sessionTitle?.get(live)?.title
       } else if (this.options.sessionQuery !== undefined) {
+        const query = this.options.sessionQuery
+        let snapshot: ColdSnapshot
         try {
-          const snapshot = await this.options.sessionQuery.readSession(item.sessionId)
-          const session = this.coldSession(item.sessionId, snapshot)
-          if (!isRootSession(session)) continue
-          title = this.options.sessionTitle?.get(session)?.title
+          snapshot = await query.readSession(item.sessionId)
         } catch (error) {
           this.options.logger?.warn(
             `telegram mesh cold session read failed for ${item.sessionId.slice(0, 8)}: ${messageOf(error)}`,
           )
+          // Without positive header evidence a cold fork must not be published as root.
+          continue
         }
+        const session = this.coldSession(item.sessionId, snapshot)
+        if (!isRootSession(session)) continue
+        if (query.readTitle !== undefined) {
+          try {
+            title = (await query.readTitle(item.sessionId))?.title
+          } catch (error) {
+            this.options.logger?.warn(
+              `telegram mesh cold title read failed for ${item.sessionId.slice(0, 8)}: ${messageOf(error)}`,
+            )
+          }
+        } else {
+          title = this.options.sessionTitle?.get(session)?.title
+        }
+      } else {
+        continue
       }
       rows.push({
         sessionId: item.sessionId,
@@ -320,13 +348,11 @@ export class Connector {
     let sessionId = existing?.argKey === keyArgs ? existing.sessionId : undefined
     if (sessionId === undefined) {
       sessionId = sessionIdFor(request.requestId)
-      this.store.commands[key] = { status: 'attempted', argKey: keyArgs, sessionId }
-      this.saveCommand()
+      this.commitCommand(key, { status: 'attempted', argKey: keyArgs, sessionId })
     }
     if (existing?.status === 'attempted' && (await this.sessionExists(sessionId))) {
       const result = { sessionId }
-      this.store.commands[key] = { status: 'done', argKey: keyArgs, sessionId, result }
-      this.saveCommand()
+      this.commitCommand(key, { status: 'done', argKey: keyArgs, sessionId, result })
       return result
     }
     const created = await controller.create({
@@ -336,13 +362,12 @@ export class Connector {
       ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }),
     })
     const result = { sessionId: created.sessionId }
-    this.store.commands[key] = {
+    this.commitCommand(key, {
       status: 'done',
       argKey: keyArgs,
       sessionId: result.sessionId,
       result,
-    }
-    this.saveCommand()
+    })
     return result
   }
 
@@ -382,16 +407,14 @@ export class Connector {
         outcome: 'rejected',
         notice: 'The session no longer exists on this machine.',
       }
-      this.store.commands[key] = { status: 'done', argKey: keyArgs, result }
-      this.saveCommand()
+      this.commitCommand(key, { status: 'done', argKey: keyArgs, result })
       return result
     }
-    this.store.commands[key] = {
+    this.commitCommand(key, {
       ...(existing ?? { argKey: keyArgs }),
       status: 'attempted',
       argKey: keyArgs,
-    }
-    this.saveCommand()
+    })
     const abort = new AbortController()
     try {
       await controller.prompt(
@@ -410,8 +433,7 @@ export class Connector {
           outcome: 'rejected',
           notice: 'The session no longer exists on this machine.',
         }
-        this.store.commands[key] = { status: 'done', argKey: keyArgs, result }
-        this.saveCommand()
+        this.commitCommand(key, { status: 'done', argKey: keyArgs, result })
         return result
       }
       throw error
@@ -420,8 +442,7 @@ export class Connector {
     if (session === undefined) throw new Error('the admitted session detached before its flush')
     if (!(await sessions.flush(session))) throw new Error('the session flush did not commit')
     const result: ConnectorPromptResult = { accepted: true, outcome: 'delivered' }
-    this.store.commands[key] = { status: 'done', argKey: keyArgs, result }
-    this.saveCommand()
+    this.commitCommand(key, { status: 'done', argKey: keyArgs, result })
     return result
   }
 
@@ -440,35 +461,38 @@ export class Connector {
       return existing.result as ConnectorStopResult
     const live = this.options.sessions?.get(request.sessionId)
     const currentTurn = live === undefined ? undefined : openTurnOf(live.snapshotEvents())
+    const retryRecord =
+      existing?.status === 'attempted' && existing.argKey === keyArgs ? existing : undefined
     if (
-      existing?.status === 'attempted' &&
-      existing.argKey === keyArgs &&
-      existing.turn !== undefined &&
-      existing.turn !== currentTurn
+      retryRecord !== undefined &&
+      (retryRecord.turn === undefined || retryRecord.turn === null)
     ) {
+      const result: ConnectorStopResult = {
+        stopped: false,
+        notice: 'The earlier stop request observed no live turn.',
+      }
+      this.commitCommand(key, { status: 'done', argKey: keyArgs, turn: null, result })
+      return result
+    }
+    if (retryRecord !== undefined && retryRecord.turn !== currentTurn) {
       const result: ConnectorStopResult = {
         stopped: true,
         notice: 'Stop was already applied to the earlier turn.',
       }
-      this.store.commands[key] = {
+      this.commitCommand(key, {
         status: 'done',
         argKey: keyArgs,
-        turn: existing.turn,
+        turn: retryRecord.turn,
         result,
-      }
-      this.saveCommand()
+      })
       return result
     }
-    const turn =
-      existing?.status === 'attempted' && existing.argKey === keyArgs
-        ? (existing.turn ?? currentTurn)
-        : currentTurn
-    this.store.commands[key] = {
+    const turn = retryRecord === undefined ? (currentTurn ?? null) : retryRecord.turn
+    this.commitCommand(key, {
       status: 'attempted',
       argKey: keyArgs,
-      ...(turn === undefined ? {} : { turn }),
-    }
-    this.saveCommand()
+      turn,
+    })
     let result: ConnectorStopResult
     try {
       controller.cancel({ sessionId: request.sessionId })
@@ -483,13 +507,12 @@ export class Connector {
         throw error
       }
     }
-    this.store.commands[key] = {
+    this.commitCommand(key, {
       status: 'done',
       argKey: keyArgs,
-      ...(turn === undefined ? {} : { turn }),
+      turn,
       result,
-    }
-    this.saveCommand()
+    })
     return result
   }
 

@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -64,6 +64,7 @@ class FakeController implements SessionControllerLike {
   createShouldFailAfterCreate = false
   cancelShouldFail = false
   failCancelAfterSuccess = false
+  failCancelBefore = false
   constructor(
     private readonly sessions: FakeSessions,
     private readonly titles: Map<string, string>,
@@ -87,6 +88,10 @@ class FakeController implements SessionControllerLike {
     return { accepted: true }
   }
   cancel(request: { sessionId: string }): { accepted: true } {
+    if (this.failCancelBefore) {
+      this.failCancelBefore = false
+      throw new Error('transport unavailable before cancel')
+    }
     if (this.cancelShouldFail || !this.sessions.map.has(request.sessionId)) {
       throw { code: 'session/not-found', message: 'session not found (not attached)' }
     }
@@ -144,6 +149,10 @@ function setup() {
           events: [],
         }
       throw { code: 'SESSION_QUERY_SESSION_NOT_FOUND', message: 'not found' }
+    },
+    async readTitle(sessionId: string) {
+      const title = titles.get(sessionId)
+      return title === undefined ? undefined : { title }
     },
   }
   const calls: { method: string; params: unknown }[] = []
@@ -203,6 +212,24 @@ describe('mesh Connector', () => {
       { sessionId: 'live-1', title: 'Live task', running: true, archived: false },
       { sessionId: 'cold-1', title: 'Old task', running: false, archived: false },
     ])
+  })
+
+  it('does not publish a cold session as root when its stored log cannot be read', async () => {
+    const { make, controller, query, live, cold } = setup()
+    let failure = false
+    const original = query.readSession
+    query.readSession = async (sessionId: string) => {
+      if (failure) throw new Error('storage unavailable')
+      return await original(sessionId)
+    }
+    const connector = make()
+    await expect(connector.listSessions()).resolves.toEqual(
+      expect.arrayContaining([expect.objectContaining({ sessionId: cold.id })]),
+    )
+    failure = true
+    const rows = await connector.listSessions()
+    expect(rows.map((row) => row.sessionId)).toEqual([live.id])
+    void controller
   })
 
   it('creates once per requestId even after a lost response, using the durable ledger', async () => {
@@ -293,6 +320,36 @@ describe('mesh Connector', () => {
       notice: 'Stop was already applied to the earlier turn.',
     })
     expect(controller.cancels).toEqual(['live-1'])
+  })
+
+  it('does not cancel a turn that began after a failed stop observed no live turn', async () => {
+    const { make, controller, live } = setup()
+    const connector = make()
+    controller.failCancelBefore = true
+    await expect(
+      connector.stopRun({ requestId: 'stop-no-turn', sessionId: 'live-1' }),
+    ).rejects.toThrow('transport unavailable before cancel')
+    live.events.push({ type: 'turn/start', seq: 1, time: 1, data: { turn: 1 } })
+    await expect(
+      connector.stopRun({ requestId: 'stop-no-turn', sessionId: 'live-1' }),
+    ).resolves.toMatchObject({
+      stopped: false,
+      notice: 'The earlier stop request observed no live turn.',
+    })
+    expect(controller.cancels).toEqual([])
+  })
+
+  it('rolls back the in-memory attempted create when the command ledger cannot be written', async () => {
+    const { make, controller, statePath } = setup()
+    const connector = make()
+    rmSync(statePath, { force: true })
+    mkdirSync(statePath)
+    await expect(connector.create({ requestId: 'create-ledger-down' })).rejects.toThrow()
+    expect(controller.createCalls).toBe(0)
+    rmSync(statePath, { recursive: true, force: true })
+    const created = await connector.create({ requestId: 'create-ledger-down' })
+    expect(created.sessionId).toBeDefined()
+    expect(controller.createCalls).toBe(1)
   })
 
   it('captures streamed assistant text, errors and a fallback only for an empty turn', () => {

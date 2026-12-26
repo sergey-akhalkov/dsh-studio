@@ -3885,6 +3885,7 @@ describe('cold session query contract', () => {
       messageUpdate(1, { text: '/sessions', chatId: harness.chatId }),
     ])
     expect(harness.sessionQuery.reads).toContain('cold-root')
+    expect(harness.sessionQuery.titleReads).toContain('cold-root')
     const panel = harness.telegram.sent.find((message) =>
       message.keyboard?.some((row) =>
         row.some((button) => button.callback_data === 'sel:cold-root'),
