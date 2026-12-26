@@ -13,6 +13,9 @@ const PROMPT_URL = new URL('../assets/weekly-cleanup.md', import.meta.url);
 function errorText(error) {
     return error instanceof Error ? error.message : String(error);
 }
+function logError(message) {
+    console.error(`[${name}] ${message}`);
+}
 function isRootLifecycleContext(value) {
     if (typeof value !== 'object' || value === null)
         return false;
@@ -33,19 +36,14 @@ function rootLifecycleContext(ctx) {
     }
     return undefined;
 }
-/**
- * Ensure the one weekly Automation task exists, keep its packaged prompt
- * current, and couple pause/delete cleanup to live plugin disable/removal.
- */
-export function apply(ctx, rawConfig = {}) {
-    const schedule = ctx.get('schedule');
-    if (schedule === undefined) {
-        console.error(`[${name}] the schedule service is unavailable; no task was changed`);
-        return;
-    }
-    const options = resolveConfig(rawConfig);
-    const template = readFileSync(fileURLToPath(PROMPT_URL), 'utf8');
-    const prompt = renderPrompt(template, options.workspaceRegistryFile);
+function roleOf(raw) {
+    if (raw.role === undefined || raw.role === 'bootstrap')
+        return 'bootstrap';
+    if (raw.role === 'lifecycle')
+        return 'lifecycle';
+    throw new Error('weekly-git-cleanup: "role" must be "bootstrap" or "lifecycle"');
+}
+function bindingFileFor(ctx) {
     const profile = ctx.get('profileContext');
     const env = process.env;
     const home = homedir();
@@ -54,12 +52,42 @@ export function apply(ctx, rawConfig = {}) {
         env,
         home,
     });
-    const bindingFile = bindingFilePath(defaultStateRoot(env, home), scope);
-    const log = (message) => {
-        console.error(`[${name}] ${message}`);
-    };
+    return bindingFilePath(defaultStateRoot(env, home), scope);
+}
+/** Always-active companion: owns Loader observation, grace timers, and pending removals. */
+function applyLifecycleOwner(ctx) {
+    const schedule = ctx.get('schedule');
+    if (schedule === undefined) {
+        console.error(`[${name}] the schedule service is unavailable; lifecycle owner is inert`);
+        return;
+    }
+    const bindingFile = bindingFileFor(ctx);
+    const loader = ctx.get('loader');
+    attachLifecycle(rootLifecycleContext(ctx), { schedule, bindingFile, log: logError }, loader);
+}
+/**
+ * Bootstrap row: ensure the one weekly Automation task exists, keep its
+ * packaged prompt current, pause on row disable, and join the lifecycle owner.
+ * The companion lifecycle row runs even while this opt-in row is disabled.
+ */
+export function apply(ctx, rawConfig = {}) {
+    if (roleOf(rawConfig) === 'lifecycle') {
+        applyLifecycleOwner(ctx);
+        return;
+    }
+    const schedule = ctx.get('schedule');
+    if (schedule === undefined) {
+        console.error(`[${name}] the schedule service is unavailable; no task was changed`);
+        return;
+    }
+    const options = resolveConfig(rawConfig);
+    const template = readFileSync(fileURLToPath(PROMPT_URL), 'utf8');
+    const prompt = renderPrompt(template, options.workspaceRegistryFile);
+    const bindingFile = bindingFileFor(ctx);
+    const log = logError;
     const entry = ctx.fiber.entry;
-    attachLifecycle(rootLifecycleContext(ctx), entry, { schedule, bindingFile, log });
+    const loader = ctx.get('loader');
+    attachLifecycle(rootLifecycleContext(ctx), { schedule, bindingFile, log }, loader);
     let activation = Promise.resolve();
     ctx.effect(() => {
         activation = reconcile({ schedule, bindingFile, prompt, options, log }).then(() => undefined, (error) => {

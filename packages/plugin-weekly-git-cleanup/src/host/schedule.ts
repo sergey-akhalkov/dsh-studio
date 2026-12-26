@@ -685,9 +685,19 @@ export interface RootLifecycleContext {
   effect(execute: () => (() => unknown) | void): unknown
 }
 
+/** Row id of the opt-in bootstrap that creates and maintains the task. */
+export const WORKER_ROW_ID = 'dsh-studio-weekly-git-cleanup'
+
+/** Loader service shape used by the always-active lifecycle companion. */
+export interface LoaderEntriesLike {
+  entries(): Iterable<unknown>
+}
+
 interface Coordinator {
-  readonly entries: WeakMap<object, RemovalScope>
+  readonly scopes: Set<RemovalScope>
+  loader?: LoaderEntriesLike
   attached: boolean
+  poll?: ReturnType<typeof setInterval>
 }
 
 function coordinators(): WeakMap<object, Coordinator> {
@@ -700,41 +710,142 @@ function coordinators(): WeakMap<object, Coordinator> {
   return map
 }
 
+function isWorkerEntry(entry: unknown): boolean {
+  if (typeof entry !== 'object' || entry === null) return false
+  const options = (entry as { readonly options?: { readonly id?: unknown } }).options
+  return options?.id === WORKER_ROW_ID
+}
+
+function workerEntryPresent(loader: LoaderEntriesLike | undefined): boolean {
+  if (loader === undefined) return false
+  try {
+    for (const entry of loader.entries()) {
+      if (isWorkerEntry(entry)) return true
+    }
+  } catch {
+    return false
+  }
+  return false
+}
+
+function stopPolling(coordinator: Coordinator): void {
+  if (coordinator.poll === undefined) return
+  clearInterval(coordinator.poll)
+  coordinator.poll = undefined
+}
+
+function hasPendingScope(coordinator: Coordinator): boolean {
+  const timers = pendingRemovals()
+  for (const scope of coordinator.scopes) {
+    if (timers.has(scope.bindingFile)) return true
+  }
+  return false
+}
+
 /**
- * Install one root-scoped observer for this Host. It survives plugin fiber
- * disable so removing an already-disabled bundle still starts its deletion.
- * A Loader removal event on a live tree is the same signal for active bundles.
+ * A replacement entry created by a Plugin Manager update may be disabled, so
+ * its plugin `apply()` never runs. Its presence in Loader is still proof that
+ * the bundle returned: cancel the pending delete and retain the paused task
+ * for a later row enable.
+ */
+async function settleDisabledReturn(scope: RemovalScope): Promise<boolean> {
+  return withScopeLock(scope.bindingFile, async () => {
+    let binding: Binding | undefined
+    try {
+      binding = readBinding(scope.bindingFile)
+    } catch (error) {
+      scope.log(`binding could not be read during update reattach: ${errorText(error)}`)
+      return false
+    }
+    if (binding?.state !== 'removing') return false
+    clearPendingRemovalTimer(scope.bindingFile)
+    writeBinding(
+      scope.bindingFile,
+      withState(binding, binding.removalPaused === true ? 'paused-by-plugin' : 'bound'),
+    )
+    return true
+  })
+}
+
+async function recheckWorkerPresence(coordinator: Coordinator): Promise<void> {
+  if (!workerEntryPresent(coordinator.loader)) return
+  let settled = false
+  for (const scope of coordinator.scopes) {
+    if (await settleDisabledReturn(scope)) settled = true
+  }
+  if (settled && !hasPendingScope(coordinator)) stopPolling(coordinator)
+}
+
+function ensureRemovalPoll(coordinator: Coordinator): void {
+  if (coordinator.poll !== undefined || coordinator.loader === undefined) return
+  coordinator.poll = setInterval(() => {
+    void recheckWorkerPresence(coordinator).then(
+      () => {
+        if (!hasPendingScope(coordinator)) stopPolling(coordinator)
+      },
+      () => undefined,
+    )
+  }, 50)
+  coordinator.poll.unref?.()
+}
+
+/**
+ * Install one root-scoped lifecycle owner for this Host from the always-active
+ * companion row. It survives worker disable, Host restart with a disabled
+ * worker, and bundle updates, so removing a disabled bundle still schedules
+ * deletion and a disabled replacement cancels that deletion.
  */
 export function attachLifecycle(
   root: RootLifecycleContext | undefined,
-  entry: LoaderEntryLike | undefined,
   scope: RemovalScope,
+  loader: LoaderEntriesLike | undefined,
 ): void {
-  if (root === undefined || entry === undefined) return
+  if (root === undefined) return
   const map = coordinators()
   let coordinator = map.get(root as object)
   if (coordinator === undefined) {
-    coordinator = { entries: new WeakMap(), attached: false }
+    coordinator = { scopes: new Set(), attached: false }
     map.set(root as object, coordinator)
   }
-  coordinator.entries.set(entry as object, scope)
+  if (![...coordinator.scopes].some((item) => item.bindingFile === scope.bindingFile)) {
+    coordinator.scopes.add(scope)
+  }
+  if (loader !== undefined) coordinator.loader = loader
+  const owner = coordinator
+  void recheckWorkerPresence(owner)
+  if (hasPendingScope(owner)) ensureRemovalPoll(owner)
   if (coordinator.attached) return
   coordinator.attached = true
-  const owner = coordinator
   root.on(
     'loader/partial-dispose',
     (removed: unknown, _legacy: unknown, active: unknown) => {
       if (active !== false || typeof removed !== 'object' || removed === null) return
-      const mapped = owner.entries.get(removed)
-      if (mapped === undefined) return
+      if (!isWorkerEntry(removed)) return
       if (classifyDisposal(removed as LoaderEntryLike) === 'shutdown') return
-      void beginRemoval(mapped).catch((error: unknown) => {
-        mapped.log(`removal scheduling failed: ${errorText(error)}`)
-      })
+      for (const mapped of owner.scopes) {
+        void beginRemoval(mapped).then(
+          (result) => {
+            if (result === 'scheduled') ensureRemovalPoll(owner)
+          },
+          (error: unknown) => {
+            mapped.log(`removal scheduling failed: ${errorText(error)}`)
+          },
+        )
+      }
     },
     { global: true },
   )
+  for (const event of ['loader/config-update', 'plugin-manager/changed', 'hmr/reload']) {
+    root.on(
+      event,
+      () => {
+        void recheckWorkerPresence(owner)
+      },
+      { global: true },
+    )
+  }
   root.effect(() => async (): Promise<void> => {
+    stopPolling(owner)
     await flushPendingRemovals()
   })
 }

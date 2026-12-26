@@ -111,6 +111,10 @@
     - id: dsh-studio-weekly-git-cleanup
       name: "@dsh-studio/plugin-weekly-git-cleanup"
       disabled: true
+    - id: dsh-studio-weekly-git-cleanup-lifecycle
+      name: "@dsh-studio/plugin-weekly-git-cleanup"
+      config:
+        role: lifecycle
     - id: dsh-studio-workflows
       name: "@dsh-studio/plugin-workflows"
       config:

@@ -5,19 +5,23 @@
 Use a tiny Host-only plugin as a **bootstrap for one Schedule task**, not as a cleanup engine:
 
 - package: `@dsh-studio/plugin-weekly-git-cleanup` under `packages/plugin-weekly-git-cleanup`;
-- row: `dsh-studio-weekly-git-cleanup`;
-- entry: `src/host/index.ts` plus a small `src/host/reconcile.ts`;
+- opt-in worker row: `dsh-studio-weekly-git-cleanup` (`role` omitted -> `bootstrap`);
+- always-active lifecycle companion row: `dsh-studio-weekly-git-cleanup-lifecycle` with
+  `role: lifecycle`, from the same package module and fragment;
+- entry: `src/host/index.ts` plus `schedule.ts`, `state.ts`, `prompt.ts`, and `config.ts`;
 - packaged prompt asset: `assets/weekly-cleanup.md` (the reviewed text is `prompt.md` in this
-  change until the package exists);
-- shipped row is opt-in (`disabled: true` in `packages/setup/defaults.yml`) because enabling it
-  creates a recurring automated cleanup across every registered Workspace.
+  change);
+- the worker row is opt-in (`disabled: true` in `packages/setup/defaults.yml`) because enabling it
+  creates a recurring automated cleanup across every registered Workspace. The companion row is
+  active by default so task lifecycle cleanup survives worker disable and Host restart.
 
-The plugin has no Client half, no sidebar, no routes, no tools, no skill, no own timer, no Git
-commands, and no dependency on the removed Worktrees package. Schedule owns the timer, delivery,
-Session reuse, task persistence, pause/resume, and delivery history.
+The plugin has no Client half, no sidebar, no routes, no tools, no skill, no Git commands, and no
+dependency on the removed Worktrees package. Schedule owns the weekly timer, delivery, Session
+reuse, task persistence, pause/resume, and delivery history. The lifecycle companion owns only the
+short removal grace timer and presence check needed to couple task cleanup to plugin lifetime.
 
-This change implements the removal and records the design. The implementation tasks in `tasks.md`
-remain unchecked until the owner approves this design.
+This change implements both the removal and the replacement. Owner-approved implementation tasks
+are tracked in `tasks.md`; release waits for independent Codex approval and the release gate.
 
 ## Why a plugin at all
 
@@ -148,29 +152,37 @@ Loader entry and tree:
 | Tree root fiber is disposed | Host shutdown or restart | Leave the task unchanged; the next Host start reconciles it. |
 | Entry is still registered and enabled | HMR/code replacement or ordinary config restart | Leave the task for the replacement instance. |
 | Entry is still registered and disabled | Owner disabled the plugin row while the Host runs | Pause the task with `edit({ patch: { active: false } })`, persist `paused-by-plugin`, then let disposal finish. |
-| Entry is no longer registered while the tree is active | Bundle was deselected, removed, uninstalled, or temporarily removed for an update | Immediately pause an active task, persist `removing` with `removalPaused`, start a five-minute grace timer, and let the root-scoped observer handle later removal even if the plugin fiber was already disabled. |
+| Entry is no longer registered while the tree is active | Bundle was deselected, removed, uninstalled, or temporarily removed for an update | Immediately pause an active task, persist `removing` with `removalPaused`, start a five-minute grace timer, and let the always-active lifecycle companion handle later removal even if the worker fiber was already disabled. |
 
 These two owner-visible outcomes are intentional:
 
 - **Disable row:** the task is paused, not destroyed. Re-enabling the row resumes the same task
   and its reused Session. If the owner paused it independently, re-enable leaves it paused.
-- **Plugin Manager update (remove, then install):** the removed version pauses and marks the task
-  `removing`. The replacement activation inside the grace window cancels the timer, resumes the
-  same task and Session, and applies any newer packaged prompt through its compare-and-swap. Task
-  id, Session id, delivery history, and independent owner edits/settings are preserved.
+- **Plugin Manager update (remove, then install), row enabled:** the removed version pauses and
+  marks the task `removing`. The replacement activation inside the grace window cancels the timer,
+  resumes the same task and Session, and applies any newer packaged prompt through its
+  compare-and-swap. Task id, Session id, delivery history, and independent owner edits/settings
+  are preserved.
+- **Plugin Manager update, row disabled:** the replacement entry exists but has no fiber and never
+  calls `apply()`. The lifecycle companion sees the worker entry return in Loader (config event or
+  its short pending-removal poll), cancels the timer and changes `removing` back to
+  `paused-by-plugin`. The task stays paused with the same id and Session; a later row enable runs
+  the worker and resumes it.
 - **Remove/deselect the bundle without a return:** the task is paused immediately, then after the
   grace window deleted together with its binding and delivery history. Reinstalling after that
   creates a fresh task and a fresh Session. Tests can shorten the grace through
   `DSH_SETUP_WEEKLY_GIT_CLEANUP_REMOVAL_GRACE_MS`.
 
-An active removal is first observed on `loader/partial-dispose` (active=false) by one root-scoped
-observer per Host. That observer is registered on the root context, survives disposal of the plugin
-fiber, and therefore still starts removal when the sequence is **disable row, then remove bundle**:
-the already-disposed fiber receives no second finalizer call, but Loader still emits the removal
-event. The plugin finalizer also calls the same idempotent grace path for an active bundle removal.
-At Host shutdown the root effect flushes any still-pending removal. A real uninstall is therefore
-paused immediately and deleted after at most the grace window; a pending timer lost in a hard crash
-is retried by the next activation.
+The always-active lifecycle companion registers one root-scoped Loader observer per Host. It is a
+separate enabled Loader row, so it also runs after a Host restart that starts with the worker row
+already disabled. On `loader/partial-dispose` (active=false) for the worker row id it starts the
+idempotent grace path; this works for active removal and for **disable row, then remove bundle**,
+where the disposed worker fiber receives no second finalizer call. The worker finalizer also calls
+the same grace path for an active bundle removal. While a removal is pending, the companion checks
+Loader for the worker entry again (on config/plugin-manager/HMR events and a 50 ms poll) so a
+disabled replacement cancels deletion. At Host shutdown the root effect stops polling and flushes
+pending removals. A real uninstall is therefore paused immediately and deleted after at most the
+grace window.
 
 Pause and Schedule edits await inside the finalizer/observer path. If the final deletion fails, the
 binding stays `deleting` and the failure is logged; the next activation retries deletion. An owner
@@ -178,9 +190,11 @@ deletion is still honored: the plugin never recreates a missing bound task.
 
 Startup-only profiles have an inherent limit: if a profile is edited or a package is removed while
 no Host is running, no plugin code executes to clean up. With HMR enabled (Desktop/Web and the
-live Plugin Manager path), disable and remove are applied and cleaned up in the running Host. An
-update whose install phase outlasts the five-minute grace loses the old task and creates a fresh
-one when it finally activates; that case is documented rather than hidden.
+live Plugin Manager path), disable and remove are applied and cleaned up in the running Host.
+If the process crashes while a removal is pending and the bundle is already absent on restart, no
+companion runs; the paused task remains for manual cleanup. An update whose install phase outlasts
+the five-minute grace loses the old task and creates a fresh one when it finally activates. These
+cases are documented rather than hidden.
 
 ## Prompt contract
 

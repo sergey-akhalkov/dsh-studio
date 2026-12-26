@@ -148,9 +148,16 @@ export interface RootLifecycleContext {
     on(event: string, listener: (...args: any[]) => void, options?: unknown): unknown;
     effect(execute: () => (() => unknown) | void): unknown;
 }
+/** Row id of the opt-in bootstrap that creates and maintains the task. */
+export declare const WORKER_ROW_ID = "dsh-studio-weekly-git-cleanup";
+/** Loader service shape used by the always-active lifecycle companion. */
+export interface LoaderEntriesLike {
+    entries(): Iterable<unknown>;
+}
 /**
- * Install one root-scoped observer for this Host. It survives plugin fiber
- * disable so removing an already-disabled bundle still starts its deletion.
- * A Loader removal event on a live tree is the same signal for active bundles.
+ * Install one root-scoped lifecycle owner for this Host from the always-active
+ * companion row. It survives worker disable, Host restart with a disabled
+ * worker, and bundle updates, so removing a disabled bundle still schedules
+ * deletion and a disabled replacement cancels that deletion.
  */
-export declare function attachLifecycle(root: RootLifecycleContext | undefined, entry: LoaderEntryLike | undefined, scope: RemovalScope): void;
+export declare function attachLifecycle(root: RootLifecycleContext | undefined, scope: RemovalScope, loader: LoaderEntriesLike | undefined): void;

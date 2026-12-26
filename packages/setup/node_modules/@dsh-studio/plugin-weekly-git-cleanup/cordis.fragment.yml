@@ -1,5 +1,10 @@
 # Composition fragment for @dsh-studio/plugin-weekly-git-cleanup.
 #
-# The setup ships this row disabled; an explicit profile override enables it.
+# The setup ships the worker row disabled; an explicit profile override enables
+# it. The lifecycle companion stays active so removing a disabled bundle, or a
+# later Host restart with the worker disabled, still cleans up its task.
 rows:
   - id: dsh-studio-weekly-git-cleanup
+  - id: dsh-studio-weekly-git-cleanup-lifecycle
+    config:
+      role: lifecycle

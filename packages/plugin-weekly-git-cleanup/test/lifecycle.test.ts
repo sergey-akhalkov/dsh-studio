@@ -130,6 +130,7 @@ function fakeContext(
   entry: LoaderEntryLike,
   dir: string,
   root: FakeRoot = new FakeRoot(),
+  loaderEntries?: MutableEntry[],
 ) {
   let disposer: (() => Promise<void> | void) | undefined
   const symbolRoot = Symbol.for('cordis.root')
@@ -138,6 +139,9 @@ function fakeContext(
     get(service: string): unknown {
       if (service === 'schedule') return schedule
       if (service === 'profileContext') return { dir }
+      if (service === 'loader') {
+        return loaderEntries === undefined ? undefined : { entries: () => loaderEntries }
+      }
       return undefined
     },
     fiber: { entry },
@@ -504,6 +508,93 @@ describe('weekly-git-cleanup apply lifecycle', () => {
     expect(schedule.tasks[0]?.id).not.toBe(oldId)
     expect(schedule.tasks[0]?.target?.sessionId).not.toBe(oldSession)
     await reenabled.dispose()
+  })
+
+  it('keeps lifecycle observation after a Host restart with the worker row disabled, then deletes on live removal', async () => {
+    const root = isolatedRoot(25)
+    const schedule = new FakeSchedule()
+    const profile = join(root, 'profile')
+    const firstRoot = new FakeRoot()
+    const firstDir = join(root, 'first-host')
+    const firstEntry = loaderEntry({ registered: true })
+    const firstLoader = [firstEntry]
+    const first = fakeContext(schedule, firstEntry, profile, firstRoot, firstLoader)
+    apply(first.ctx as never, { workspaceRegistryFile: join(firstDir, 'workspace.json') })
+    await flush()
+    expect(schedule.tasks).toHaveLength(1)
+    firstEntry.options.disabled = true
+    await first.dispose()
+    expect(schedule.tasks[0]?.status).toBe('paused')
+    expect(readBinding(profileBindingFile(root))?.state).toBe('paused-by-plugin')
+    await firstRoot.dispose()
+
+    // New Host process: only the always-active companion row is applied.
+    const restartedRoot = new FakeRoot()
+    const workerEntry = loaderEntry({ registered: true, disabled: true })
+    const restartedLoader = [workerEntry]
+    const lifecycleEntry = loaderEntry({ registered: true })
+    lifecycleEntry.options.id = 'dsh-studio-weekly-git-cleanup-lifecycle'
+    const lifecycle = fakeContext(schedule, lifecycleEntry, profile, restartedRoot, restartedLoader)
+    apply(lifecycle.ctx as never, { role: 'lifecycle' } as never)
+    await flush()
+    expect(schedule.tasks[0]?.status).toBe('paused')
+
+    emitRemoval(restartedRoot, workerEntry)
+    restartedLoader.splice(restartedLoader.indexOf(workerEntry), 1)
+    await flush()
+    expect(readBinding(profileBindingFile(root))?.state).toBe('removing')
+    await waitFor(
+      () => schedule.tasks.length === 0 && readBinding(profileBindingFile(root)) === undefined,
+    )
+    await lifecycle.dispose()
+    await restartedRoot.dispose()
+  })
+
+  it('preserves the paused task when a Plugin Manager update installs a disabled replacement inside grace', async () => {
+    const root = isolatedRoot(120)
+    const schedule = new FakeSchedule()
+    const profile = join(root, 'profile')
+    const rootHub = new FakeRoot()
+    const oldEntry = loaderEntry({ registered: true })
+    const loaderEntries = [oldEntry]
+    const active = fakeContext(schedule, oldEntry, profile, rootHub, loaderEntries)
+    apply(active.ctx as never, { workspaceRegistryFile: join(root, 'workspace.json') })
+    await flush()
+    schedule.deliverFirst('task-1')
+    const sessionId = schedule.tasks[0]?.target?.sessionId
+
+    oldEntry.options.disabled = true
+    await active.dispose()
+    expect(schedule.tasks[0]?.status).toBe('paused')
+
+    emitRemoval(rootHub, oldEntry)
+    loaderEntries.splice(loaderEntries.indexOf(oldEntry), 1)
+    await flush()
+    expect(readBinding(profileBindingFile(root))?.state).toBe('removing')
+
+    // The update installs a replacement row, but the row stays disabled.
+    const replacement = loaderEntry({ registered: true, disabled: true })
+    loaderEntries.push(replacement)
+    rootHub.emit('loader/config-update')
+    await waitFor(() => readBinding(profileBindingFile(root))?.state === 'paused-by-plugin')
+    expect(schedule.tasks[0]).toMatchObject({ id: 'task-1', status: 'paused' })
+    await new Promise((resolve) => setTimeout(resolve, 180))
+    expect(schedule.tasks).toHaveLength(1)
+    expect(schedule.tasks[0]?.status).toBe('paused')
+    expect(readBinding(profileBindingFile(root))?.state).toBe('paused-by-plugin')
+
+    // Later enabling the replacement resumes that same task and Session.
+    replacement.options.disabled = false
+    const enabled = fakeContext(schedule, replacement, profile, rootHub, loaderEntries)
+    apply(enabled.ctx as never, { workspaceRegistryFile: join(root, 'workspace.json') })
+    await flush()
+    expect(schedule.creates).toHaveLength(1)
+    expect(schedule.tasks).toHaveLength(1)
+    expect(schedule.tasks[0]).toMatchObject({ id: 'task-1', status: 'active' })
+    expect(schedule.tasks[0]?.target?.sessionId).toBe(sessionId)
+    expect(readBinding(profileBindingFile(root))?.state).toBe('bound')
+    await enabled.dispose()
+    await rootHub.dispose()
   })
 
   it('leaves the task active on Host shutdown and HMR replacement', async () => {

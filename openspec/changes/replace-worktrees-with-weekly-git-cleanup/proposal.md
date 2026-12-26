@@ -31,6 +31,10 @@ best-effort model work, not a deterministic Git safety gate.
   task immediately and deletes it after a grace window unless the bundle returns; a live Plugin
   Manager update reattaches to the same task, Session, history, and owner settings. Host shutdown
   and HMR code replacement keep the task for the next activation.
+- Ship an always-active lifecycle companion row from the same package. It owns the root-scoped
+  Loader observer and grace timer, so removal still cleans up after the worker row was disabled
+  or after a Host restart with that row disabled, and an update that installs a disabled
+  replacement keeps the paused task for the later enable.
 - Add the Russian Automation-task prompt `prompt.md`. It enumerates all Workspaces registered in the
   current Host, removes only confirmed stale, merged, clean, unprotected worktrees/branches without
   force, and asks the owner to finish or delete unmerged stalled work in the same reused session.

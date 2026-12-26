@@ -52,10 +52,10 @@ effect.
 
 ### Requirement: Coupled disable and removal lifecycle
 
-The plugin SHALL pause its bound task when its row is disabled in a running Host. Bundle
-deselection or removal SHALL pause immediately and delete after a grace window unless a new
-activation reattaches. Host shutdown and HMR replacement SHALL leave the task for the next
-activation.
+The package SHALL ship an always-active lifecycle companion row. Disabling the worker row SHALL
+pause its bound task. Bundle deselection or removal SHALL pause immediately and delete after a
+grace window unless the worker entry returns. Host shutdown and HMR replacement SHALL leave the
+task for the next activation.
 
 #### Scenario: Plugin row is disabled and re-enabled
 
@@ -69,17 +69,25 @@ activation.
 - **THEN** the plugin immediately pauses an active task, persists `removing`, and after the grace
   window deletes the task and binding; a later installation creates a fresh task and Session
 
-#### Scenario: Plugin Manager update reattaches within the grace window
+#### Scenario: Enabled Plugin Manager replacement reattaches within grace
 
 - **WHEN** a live update removes the bundle and installs its replacement before the grace expires
 - **THEN** the replacement activation cancels removal and keeps the same task id, reused Session,
   delivery history, and owner settings while applying a newer packaged prompt by compare-and-swap
 
+#### Scenario: Disabled replacement cancels deletion
+
+- **WHEN** a live update installs a replacement worker row that remains disabled
+- **THEN** the always-active companion sees that worker entry return, cancels the grace timer,
+  changes `removing` back to `paused-by-plugin`, and keeps the same paused task and Session for a
+  later row enable
+
 #### Scenario: Removed bundle was already disabled
 
-- **WHEN** the row was disabled first and the bundle is removed afterwards in the running Host
-- **THEN** a root-scoped Loader removal observer, not the disposed plugin fiber, starts the grace
-  removal so the paused task and binding are still deleted
+- **WHEN** the row was disabled first, including across a Host restart, and the bundle is removed
+  afterwards in the running Host
+- **THEN** the companion's root-scoped Loader removal observer, not the disposed worker fiber,
+  starts the grace removal so the paused task and binding are still deleted
 
 #### Scenario: Host shutdown or HMR replacement
 

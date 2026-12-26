@@ -1705,13 +1705,17 @@ active task immediately and marks it `removing`; after a five-minute grace windo
 bundle returning, the task and binding are deleted, and reinstalling later creates a fresh task
 and Session. The grace lets a live Plugin Manager update (remove, then install the replacement)
 reattach to the same task, reused Session, delivery history, and owner settings; the replacement
-prompt is still applied by compare-and-swap. A root-scoped observer also handles removing a bundle
-whose row was already disabled, when the old plugin fiber has no second finalizer to run. Normal
-Host shutdown and HMR/code replacement leave the task alone for the next activation. Deleting the
-task or editing its prompt in Automation tasks is respected: the plugin does not recreate a
-missing bound task or overwrite a prompt it adopted without proof of authorship. A failed removal
-deletion is retried on the next activation. If a live update's install phase outlasts the grace
-window, the old task is deleted and the new installation starts with a fresh task and Session.
+prompt is still applied by compare-and-swap. The package also contributes the always-active
+`dsh-studio-weekly-git-cleanup-lifecycle` companion row. It owns a root-scoped Loader observer and
+the removal grace timer, so removing a bundle whose worker row is already disabled, or removing it
+after a Host restart with that row disabled, still deletes the paused task. If an update installs
+a disabled replacement row, the companion sees that entry return, cancels the delete, and keeps the
+paused task for a later row enable. Normal Host shutdown and HMR/code replacement leave the task
+alone for the next activation. Deleting the task or editing its prompt in Automation tasks is
+respected: the plugin does not recreate a missing bound task or overwrite a prompt it adopted
+without proof of authorship. A failed removal deletion is retried on the next activation. If a
+live update's install phase outlasts the grace window, the old task is deleted and the new
+installation starts with a fresh task and Session.
 
 The prompt is best-effort model behavior, not a deterministic Git safety gate: a model can make a
 mistake, another process can start work between check and removal, only JSON Workspace storage in
