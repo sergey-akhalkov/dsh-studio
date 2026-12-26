@@ -452,19 +452,26 @@ describe('isolated turn-close Host lifecycle', () => {
       turnClosePrepared: (_workspace, session, turn, state) =>
         closeEvents.push({ session, turn, state: state as CloseState }),
     }
-    const host = fakeHost(workspace, ['warmup', 'session-a', 'session-b'])
+    const host = fakeHost(workspace, ['warmup', 'warmup2', 'session-a', 'session-b'])
     apply(host.ctx as never, {}, observers)
     const registeredCloseListeners = host.listeners.get('agent/turn-stopping')?.length ?? 0
     expect(registeredCloseListeners).toBeGreaterThan(0)
     const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
 
-    for (let warmup = 0; warmup < 12; warmup += 1) {
-      await driveSession(
-        host,
-        'warmup',
-        `call-warmup-${String(warmup)}`,
-        warmup < 4 ? { writePath: 'src/warmup.ts' } : {},
-      )
+    for (let warmup = 0; warmup < 3; warmup += 1) {
+      await Promise.all([
+        driveSession(host, 'warmup', `call-warmup-write-${String(warmup)}`, {
+          writePath: 'src/warmup.ts',
+        }),
+        driveSession(host, 'warmup2', `call-warmup-read-${String(warmup)}`),
+      ])
+    }
+    for (let warmup = 0; warmup < 2; warmup += 1) {
+      await callTurnStoppingSequentially(host, {
+        agent: agentOf(host, 'warmup'),
+        turn: 90 + warmup,
+        signal: new AbortController().signal,
+      })
     }
     await sleep(200)
     spans.length = 0
