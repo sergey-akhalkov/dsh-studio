@@ -86,6 +86,38 @@ export interface BacklogTaskMarker {
 }
 /** Parse the private backlog task marker from prompt or message text. */
 export declare function parseBacklogTaskMarker(text: string): BacklogTaskMarker | undefined;
+/** One fresh-session scheduled instruction delivered by the DSH schedule service. */
+export interface ScheduledReminder {
+    readonly taskId: string;
+    readonly prompt: string;
+}
+/**
+ * Parse the one-shot reminder emitted for a fresh per-delivery Session. The
+ * producer source kind is checked separately: prompt text alone never proves
+ * that the scheduler delivered the message.
+ */
+export declare function parseScheduledReminderText(text: string): ScheduledReminder | undefined;
+/**
+ * Read the opening non-context user message of a fresh Session. Only a
+ * schedule-produced message can carry the trusted one-shot task payload.
+ */
+export declare function scheduledReminderFromEvents(events: readonly unknown[]): ScheduledReminder | undefined;
+/**
+ * Accept a scheduled delivery only when it names the task bound to the job,
+ * that task is active in the schedule service, and its stored prompt matches
+ * the delivered reminder and carries the expected registry/job/checkout marker.
+ */
+export declare function scheduledReminderMatches(input: {
+    readonly delivery: ScheduledReminder;
+    readonly jobId: string;
+    readonly checkoutPath: string;
+    readonly mainRoot: string;
+    readonly binding: {
+        readonly checkout: string;
+        readonly jobs: Readonly<Record<string, string>>;
+    };
+    readonly tasks: readonly ScheduleTask[];
+}): boolean;
 /**
  * The job prompt: the skill, its registry entry, its owner marker, and the shared
  * boundaries. The retro job also names the owner main checkout, because its

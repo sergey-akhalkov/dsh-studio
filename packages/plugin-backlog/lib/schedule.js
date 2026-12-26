@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
+import { samePath } from './checkout.js';
 import { parsePerformanceRrule } from './config.js';
 import { readTaskBinding, writeTaskBinding } from './state.js';
 /** Stable prefix that identifies a backlog task by its job id. */
@@ -39,6 +40,83 @@ export function parseBacklogTaskMarker(text) {
     catch {
         return undefined;
     }
+}
+/**
+ * Parse the one-shot reminder emitted for a fresh per-delivery Session. The
+ * producer source kind is checked separately: prompt text alone never proves
+ * that the scheduler delivered the message.
+ */
+export function parseScheduledReminderText(text) {
+    const lines = text.split(/\r?\n/u);
+    if (lines[0]?.trim() !== '[SCHEDULE REMINDER]')
+        return undefined;
+    if (!lines.some((line) => line.trim() === 'This is a scheduled message from the user'))
+        return undefined;
+    const idLine = lines.find((line) => line.startsWith('schedule_id_json: '));
+    const promptLine = lines.find((line) => line.startsWith('reminder_prompt_json: '));
+    if (idLine === undefined || promptLine === undefined)
+        return undefined;
+    try {
+        const taskId = JSON.parse(idLine.slice('schedule_id_json: '.length));
+        const prompt = JSON.parse(promptLine.slice('reminder_prompt_json: '.length));
+        if (typeof taskId !== 'string' || taskId.trim() === '' || typeof prompt !== 'string')
+            return undefined;
+        return { taskId: taskId.trim(), prompt };
+    }
+    catch {
+        return undefined;
+    }
+}
+function isRecord(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+/**
+ * Read the opening non-context user message of a fresh Session. Only a
+ * schedule-produced message can carry the trusted one-shot task payload.
+ */
+export function scheduledReminderFromEvents(events) {
+    for (const event of events) {
+        if (!isRecord(event) || event.type !== 'user/message')
+            continue;
+        const data = event.data;
+        if (!isRecord(data) || !Array.isArray(data.content))
+            continue;
+        const source = isRecord(data.source) ? data.source : undefined;
+        if (source !== undefined &&
+            (source.kind === 'runtime-context' ||
+                source.kind === 'notification' ||
+                source.kind === 'subagent-settlement')) {
+            continue;
+        }
+        if (source === undefined || source.kind !== 'schedule')
+            return undefined;
+        const text = data.content
+            .flatMap((part) => (isRecord(part) && typeof part.text === 'string' ? [part.text] : []))
+            .join('\n');
+        return parseScheduledReminderText(text);
+    }
+    return undefined;
+}
+/**
+ * Accept a scheduled delivery only when it names the task bound to the job,
+ * that task is active in the schedule service, and its stored prompt matches
+ * the delivered reminder and carries the expected registry/job/checkout marker.
+ */
+export function scheduledReminderMatches(input) {
+    if (!samePath(input.binding.checkout, input.checkoutPath))
+        return false;
+    if (input.binding.jobs[input.jobId] !== input.delivery.taskId)
+        return false;
+    const task = input.tasks.find((entry) => entry.id === input.delivery.taskId);
+    if (task === undefined || (task.status !== undefined && task.status !== 'active'))
+        return false;
+    if (task.prompt !== input.delivery.prompt)
+        return false;
+    const marker = parseBacklogTaskMarker(task.prompt ?? '');
+    return (marker !== undefined &&
+        marker.job === input.jobId &&
+        marker.registry === registryIdOf(input.mainRoot) &&
+        samePath(marker.checkout, input.checkoutPath));
 }
 function markerOf(task) {
     return typeof task.prompt === 'string' ? parseBacklogTaskMarker(task.prompt) : undefined;

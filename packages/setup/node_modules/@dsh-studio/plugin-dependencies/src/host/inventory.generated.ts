@@ -187,31 +187,30 @@ export const INVENTORY: Inventory = {
       "risk": "The always-on ruleset changes for every session; review the vendored prompt diff."
     },
     {
-      "id": "answer-page-assets",
-      "name": "Answer page renderer",
+      "id": "answer-me-with-html",
+      "name": "answer-me-with-html bundle",
       "usedBy": "Answer page",
       "group": "bundled",
-      "shape": "release",
-      "pinned": "0.5.10",
+      "shape": "commit",
+      "pinned": "0cb929d89232ab64a70c96620410f026a43b087a",
       "source": {
         "kind": "github",
         "repository": "QingYunA/answer-me-with-html"
       },
       "owner": {
-        "document": "packages/plugin-answer-page/answer-page.lock.json",
-        "field": "upstream.version"
+        "document": "dsh.json",
+        "field": "installBundles.git[1]"
       },
       "update": {
-        "class": "script",
-        "command": "pnpm answer-page:update --version {target}",
+        "class": "edit",
+        "command": "Edit `dsh.json` and `install.ps1` (GitBundles): pin the bundle to {target}",
         "followUp": [
-          "Set the `answer-page-assets` entry in `packages/plugin-dependencies/dependencies.yml` to `{target}` before regenerating.",
-          "Run `pnpm gen` and `pnpm build`.",
-          "Run `pnpm validate:repo`.",
-          "Commit the regenerated renderer and lock, then release the version."
+          "Set the `answer-me-with-html` entry in `packages/plugin-dependencies/dependencies.yml` to `{target}` before regenerating.",
+          "Compare the new upstream SKILL.md with the adapter policy in `packages/plugin-answer-page/src/host/index.ts` and re-sync it.",
+          "Run `pnpm build`, `pnpm gen`, and `pnpm validate:repo`."
         ]
       },
-      "risk": "The self-contained HTML renderer changes for every visual answer; review its emitted markup."
+      "risk": "The upstream skill and renderer change every visual answer; the DSH adapter policy and trigger must stay compatible."
     },
     {
       "id": "huashu-design",

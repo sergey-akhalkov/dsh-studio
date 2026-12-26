@@ -449,8 +449,8 @@ Refresh each shape with its row's action, then set the row's `pinned` value in
 `packages/plugin-dependencies/dependencies.yml` to the same target before regenerating:
 
 - `release`: a `script` when the repository has an update script (`pnpm openspec:update --version
-  <target>`, `pnpm ponytail:update --version <target>`, `pnpm answer-page:update --version
-  <target>`), an `edit` when the pin lives in a manifest, NOTICE, defaults file, or installer, and
+  <target>`, `pnpm ponytail:update --version <target>`), an `edit` when the pin lives in a manifest,
+  NOTICE, defaults file, or installer, and
   `machine` only for a global install. `<target>` is the release the check reported. A vendored
   OpenSpec release also moves the `openspec-cli` row, its `prerequisiteCoverage` command, and the
   documented install command in `docs/install.md`; moving only the CLI row must move the vendored

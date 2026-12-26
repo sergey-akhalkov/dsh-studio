@@ -1,21 +1,24 @@
-import { createHash } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { join, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
 /**
- * Answer-page plugin: registers the pinned answer-me-with-html skill as one
- * on-demand catalog entry and one short always-on trigger section. The vendored
- * skill directory is the resource base, so the body's
- * `${CLAUDE_SKILL_DIR}/scripts/am.mjs` resolves to the vendored renderer. There
- * is no tool and no Client half; the section only decides when to load the skill.
+ * Answer-page adapter: shadows the separately installed upstream
+ * answer-me-with-html skill with the DSH catalog description and deployment
+ * policy, then registers one short always-on trigger section. The upstream
+ * bundle owns the skill bytes, references, licenses, and renderer; this plugin
+ * ships none of them and lists no skill without that package. The adapter rank
+ * sits between a user skill and the bundled root, so a local override still
+ * wins.
  */
 /** Cordis plugin name, equal to the package name. */
 export const name = '@dsh-studio/plugin-answer-page';
 /** Services the registration depends on. */
 export const inject = ['skills', 'systemPrompt'];
-/** Skill name advertised in the catalog and loaded on demand. */
+/** Skill name the installed upstream package declares and this adapter shadows. */
 const SKILL_NAME = 'answer-me-with-html';
+/** Upstream package name, resolved from the profile that installed it. */
+const UPSTREAM_PACKAGE = 'answer-me-with-html';
 /** Skill provider name unique inside the global skill layer. */
 const PROVIDER_NAME = 'dsh-studio-answer-page';
 /** Prompt-section name unique inside the system-prompt registry. */
@@ -24,7 +27,7 @@ const SECTION_NAME = 'dsh-studio:answer-page';
 const SECTION_ORDER = 140;
 /**
  * The decision gate, not the render recipe: paths, flags, and presentation stay
- * in the skill body and adapter note.
+ * in the loaded upstream skill and this adapter's policy note.
  */
 const SECTION_TEXT = [
     "Honor explicit page requests. Explore's text-only rules override automatic triggers.",
@@ -35,133 +38,26 @@ const SECTION_TEXT = [
     '"stop answer pages" pauses this trigger for this session.',
 ].join('\n');
 /**
- * `BUNDLED_SKILL_RANK` from `@deepseek-ai/dsh-skill@0.2.1-rc.3`, hardcoded
- * because the plugin intentionally imports no DSH package at runtime.
+ * Rank between a user skill (500 in the filesystem provider) and the bundled
+ * root (600): a local project or user skill still wins, while the adapter
+ * shadows the upstream bundled candidate and supplies the DSH catalog line.
  */
-const BUNDLED_SKILL_RANK = 600;
+const SKILL_RANK = 550;
 /**
  * Catalog description owned by this repository. The upstream prompt tells the
  * model to use the skill liberally; this line advertises the proactive bar
  * while keeping the simple-answer exclusions and the no-always-on boundary.
  */
-const SKILL_DESCRIPTION = "Render an answer as one self-contained HTML page with the bundled offline renderer. Honor explicit page or visual explanation requests. Before composing a reply, prefer a page for automatic triggers when the explanation is a flow, architecture, comparison of three or more options, hierarchy, ranked findings, or state machine — even when the user did not ask; Explore's text-only rules override automatic pages, including minor clarifications that explain an existing flow or state sequence. Skip automatic pages for small talk, a one-line fact, a code-change reply that is only a diff, a delegated report returned to a parent agent, or plain-text requests.";
-/** Package-relative record paths the runtime needs from the provenance lock. */
-const SKILL_RECORD = 'assets/answer-me-with-html/SKILL.md';
-const CLI_RECORD = 'assets/answer-me-with-html/scripts/am.mjs';
-const packageDirectory = resolve(fileURLToPath(new URL('..', import.meta.url)));
-function isRecord(value) {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-function requireString(value, field) {
-    if (typeof value !== 'string' || value.trim() === '') {
-        throw new Error(`${name}: ${field} must be a non-empty string`);
-    }
-    return value;
-}
-function requireCount(value, field) {
-    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
-        throw new Error(`${name}: ${field} must be a non-negative integer`);
-    }
-    return value;
-}
-function requireHash(value, field) {
-    const hash = requireString(value, field);
-    if (!/^[0-9a-f]{64}$/u.test(hash)) {
-        throw new Error(`${name}: ${field} must be a lowercase hex SHA-256`);
-    }
-    return hash;
-}
-/** Read and validate the provenance lock that describes the pinned upstream state. */
-function readAnswerPageLock(directory) {
-    const parsed = JSON.parse(readFileSync(join(directory, 'answer-page.lock.json'), 'utf8'));
-    if (!isRecord(parsed))
-        throw new Error(`${name}: answer-page.lock.json must be a JSON object`);
-    if (!isRecord(parsed.upstream)) {
-        throw new Error(`${name}: answer-page.lock.json is missing upstream`);
-    }
-    if (!isRecord(parsed.skill))
-        throw new Error(`${name}: answer-page.lock.json is missing skill`);
-    if (!Array.isArray(parsed.files)) {
-        throw new Error(`${name}: answer-page.lock.json is missing files`);
-    }
-    const version = requireString(parsed.upstream.version, 'upstream.version');
-    const tag = requireString(parsed.upstream.tag, 'upstream.tag');
-    const commit = requireString(parsed.upstream.commit, 'upstream.commit');
-    if (tag !== `v${version}`) {
-        throw new Error(`${name}: upstream.tag "${tag}" must be v${version}`);
-    }
-    if (!/^[0-9a-f]{40}$/u.test(commit)) {
-        throw new Error(`${name}: upstream.commit must be a 40-hex-digit commit, got "${commit}"`);
-    }
-    const skillName = requireString(parsed.skill.name, 'skill.name');
-    if (skillName !== SKILL_NAME) {
-        throw new Error(`${name}: expected skill name "${SKILL_NAME}", got "${skillName}"`);
-    }
-    const seen = new Set();
-    const files = parsed.files.map((entry, index) => {
-        const at = `files[${index}]`;
-        if (!isRecord(entry))
-            throw new Error(`${name}: ${at} must be a JSON object`);
-        const path = requireString(entry.path, `${at}.path`);
-        if (seen.has(path))
-            throw new Error(`${name}: duplicate vendored file "${path}"`);
-        seen.add(path);
-        return {
-            path,
-            bytes: requireCount(entry.bytes, `${at}.bytes`),
-            sha256: requireHash(entry.sha256, `${at}.sha256`),
-        };
-    });
-    for (const required of [SKILL_RECORD, CLI_RECORD]) {
-        if (!files.some((file) => file.path === required)) {
-            throw new Error(`${name}: proof lock is missing the vendored file "${required}"`);
-        }
-    }
-    return {
-        upstream: {
-            repository: requireString(parsed.upstream.repository, 'upstream.repository'),
-            version,
-            tag,
-            commit,
-        },
-        skill: { name: skillName },
-        files,
-    };
-}
-function requireFileRecord(lock, path) {
-    const record = lock.files.find((file) => file.path === path);
-    if (record === undefined)
-        throw new Error(`${name}: proof lock is missing "${path}"`);
-    return record;
-}
-/** Resolve one lock-recorded path, refusing anything outside the package directory. */
-function recordFile(directory, record) {
-    const file = resolve(directory, record.path);
-    if (!file.startsWith(`${resolve(directory)}${sep}`)) {
-        throw new Error(`${name}: vendored file "${record.path}" resolves outside the package`);
-    }
-    return file;
-}
-/**
- * Fail loudly when a vendored file no longer matches its provenance record.
- * Exported so the offline provenance test can prove a corrupted byte fails.
- */
-export function assertVendoredBytes(record, content) {
-    const actual = createHash('sha256').update(content).digest('hex');
-    if (content.length !== record.bytes || actual !== record.sha256) {
-        throw new Error(`${name}: "${record.path}" does not match its provenance record (expected ${record.bytes} bytes ${record.sha256}, got ${content.length} bytes ${actual})`);
-    }
-}
+const SKILL_DESCRIPTION = "Render an answer as one self-contained HTML page with the installed answer-me-with-html renderer. Honor explicit page or visual explanation requests. Before composing a reply, prefer a page for automatic triggers when the explanation is a flow, architecture, comparison of three or more options, hierarchy, ranked findings, or state machine — even when the user did not ask; Explore's text-only rules override automatic pages, including minor clarifications that explain an existing flow or state sequence. Skip automatic pages for small talk, a one-line fact, a code-change reply that is only a diff, a delegated report returned to a parent agent, or plain-text requests.";
 /** Refusal policy shared by every case where no report can be produced. */
 const REPORT_REFUSAL = 'preserve the chat answer, say that no report was produced, and omit any report link or presentation card';
-function skillAdapterNote(lock) {
-    const { upstream } = lock;
+function skillAdapterNote() {
     return [
         '',
         '',
         '---',
         '',
-        `DeepSeek Harness adapter: this skill is packaged from answer-me-with-html ${upstream.version} (${upstream.repository}, MIT, by QingYunA), pinned at ${upstream.tag} (${upstream.commit}). The skill's base directory is the vendored skill directory; \`am\` means \`node "<base directory>/scripts/am.mjs"\` and needs Node.js 20 or newer.`,
+        `DeepSeek Harness adapter: the upstream answer-me-with-html skill and renderer are installed from the separate answer-me-with-html bundle (MIT, by QingYunA). The skill's base directory is the installed upstream skill directory; \`am\` means \`node "<base directory>/scripts/am.mjs"\` and needs Node.js 20 or newer.`,
         '',
         'When to render a page: Honor an explicit request for a page or visual explanation for that reply, even when an automatic exclusion below applies; a plain-text-only request stays in chat. Without an explicit page request, load this skill and render one page when the reply explains a flow, architecture, request path, comparison of three or more options, hierarchy, ranked findings, or state machine, even when the user did not ask. Skip automatic pages for small talk, a one-line fact, a code-change reply that is only a diff, an internal delegated report returned to a parent agent, a minor Explore clarification that leaves the proposal unchanged (including one that explains an existing flow or state sequence), or a request for plain text. Explore\'s text-only rules override automatic triggers. "stop answer pages" suspends automatic pages for the rest of this session, including automatic Explore reports and refinements; an explicit page request still renders that reply and does not resume automatic pages. Do not enable the upstream `[answer-me-with-html always-on]` reminder.',
         '',
@@ -197,75 +93,80 @@ function registerTriggerSection(ctx) {
     };
     ctx.systemPrompt.section(section);
 }
-/** Build the provider that lists one candidate and reads its body on demand. */
-function createSkillProvider(directory, lock) {
-    const assetsDirectory = join(directory, 'assets', 'answer-me-with-html');
-    const skillFile = join(assetsDirectory, 'SKILL.md');
-    const invocation = { modelInvocable: true, userInvocable: true };
-    const resourceBase = {
-        kind: 'directory',
-        path: assetsDirectory.replaceAll('\\', '/'),
-    };
+/**
+ * Installed upstream skill directory, or undefined when the profile does not
+ * have the native answer-me-with-html bundle. Resolution starts from this
+ * module, which is enough for a profile that copied the setup in; a profile
+ * that links a checkout keeps this module outside its own tree, so the profile
+ * directory and then the Harness home and profile name are tried as anchors.
+ */
+export function resolveUpstreamDirectory(env = process.env) {
+    const anchors = [import.meta.url];
+    if (env.DSH_PROFILE_DIR)
+        anchors.push(join(env.DSH_PROFILE_DIR, 'package.json'));
+    if (env.DSH_HOME && env.DSH_PROFILE) {
+        anchors.push(join(env.DSH_HOME, 'profiles', env.DSH_PROFILE, 'package.json'));
+    }
+    for (const anchor of anchors) {
+        try {
+            const packageDirectory = dirname(createRequire(anchor).resolve(`${UPSTREAM_PACKAGE}/package.json`));
+            const skillDirectory = join(packageDirectory, 'skills', SKILL_NAME);
+            if (existsSync(join(skillDirectory, 'SKILL.md')))
+                return skillDirectory;
+        }
+        catch {
+            // The next anchor describes the same profile from another side.
+        }
+    }
+    return undefined;
+}
+/** Build the provider that shadows one installed upstream skill. */
+export function createSkillProvider(directory) {
+    const locator = join(directory, 'SKILL.md');
     const candidate = {
         name: SKILL_NAME,
         description: SKILL_DESCRIPTION,
-        invocation,
+        invocation: { modelInvocable: true, userInvocable: true },
         provider: PROVIDER_NAME,
         source: 'bundled',
-        resourceBase,
-        rank: BUNDLED_SKILL_RANK,
-        locator: skillFile,
+        rank: SKILL_RANK,
+        resourceBase: { kind: 'directory', path: directory.replaceAll('\\', '/') },
+        locator,
     };
-    const skillRecord = requireFileRecord(lock, SKILL_RECORD);
     return {
         name: PROVIDER_NAME,
         list: () => Promise.resolve([candidate]),
         async get(loaded, options) {
             if (loaded.name !== SKILL_NAME)
                 return undefined;
-            for (const record of lock.files) {
-                const content = await readFile(recordFile(directory, record), { signal: options.signal });
-                assertVendoredBytes(record, content);
-            }
-            const body = await readFile(skillFile, { encoding: 'utf8', signal: options.signal });
-            assertVendoredBytes(skillRecord, Buffer.from(body, 'utf8'));
+            const body = await readFile(locator, { encoding: 'utf8', signal: options.signal });
             return {
                 name: candidate.name,
                 description: candidate.description,
-                invocation,
+                invocation: candidate.invocation,
                 provider: PROVIDER_NAME,
                 source: 'bundled',
-                resourceBase,
-                content: `${body}${skillAdapterNote(lock)}`,
+                resourceBase: candidate.resourceBase,
+                content: `${body}${skillAdapterNote()}`,
             };
         },
     };
 }
-/**
- * Register the pinned skill from one package directory. The lock shape, pin,
- * required records, and the bytes of every lock-listed vendored file are
- * checked here, so a tampered renderer fails the plugin load; the skill body is
- * re-checked when it is loaded. Exported so the provider lifecycle test can
- * drive a fixture package without touching the shipped assets.
- */
-export function registerAnswerPage(ctx, directory) {
-    const packageDir = resolve(directory);
-    const lock = readAnswerPageLock(packageDir);
-    for (const record of lock.files) {
-        const file = recordFile(packageDir, record);
-        if (!statSync(file, { throwIfNoEntry: false })?.isFile()) {
-            throw new Error(`${name}: proof lock lists the missing vendored file "${record.path}"`);
-        }
-        assertVendoredBytes(record, readFileSync(file));
-    }
-    ctx.skills.registerProvider(() => createSkillProvider(packageDir, lock));
-}
-/**
- * Register the skill and, unless the row configures `alwaysOn: false`, the
- * always-on trigger section.
- */
+/** Register the installed upstream adapter and, unless opted out, the trigger section. */
 export function apply(ctx, config = {}) {
-    registerAnswerPage(ctx, packageDirectory);
+    ctx.skills.registerProvider(() => ({
+        name: PROVIDER_NAME,
+        list: async (options) => {
+            const directory = resolveUpstreamDirectory();
+            return directory === undefined ? [] : createSkillProvider(directory).list(options);
+        },
+        get: async (candidate, options) => {
+            const directory = resolveUpstreamDirectory();
+            return directory === undefined
+                ? undefined
+                : createSkillProvider(directory).get(candidate, options);
+        },
+    }));
     if (config.alwaysOn !== false)
         registerTriggerSection(ctx);
 }

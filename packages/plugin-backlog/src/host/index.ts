@@ -415,6 +415,7 @@ function scheduledReminderOf(exec: ToolRunContext): ScheduledReminder | undefine
 async function scheduledJobPrompt(
   exec: ToolRunContext,
   jobId: string,
+  readSchedule: () => ScheduleApi | undefined,
 ): Promise<string | undefined> {
   const delivery = scheduledReminderOf(exec)
   if (delivery === undefined) return undefined
@@ -428,7 +429,7 @@ async function scheduledJobPrompt(
   if (binding === undefined) return undefined
   let schedule: ScheduleApi | undefined
   try {
-    schedule = ctx.get('schedule') as ScheduleApi | undefined
+    schedule = readSchedule()
   } catch {
     schedule = undefined
   }
@@ -788,7 +789,7 @@ export function apply(ctx: Context): void {
       resolveRoot: workspaceOf,
       readConfig,
       mainRoot: boundMainRoot,
-      callerPrompt: (exec) => scheduledJobPrompt(exec, TOKENOMICS_JOB),
+      callerPrompt: (exec) => scheduledJobPrompt(exec, TOKENOMICS_JOB, seams.schedule),
       callerSessionId: callerSessionIdOf,
       readWindows: (checkoutPath) => readTokenomicsWindowRecords(checkoutPath),
       evidenceService: tokenomicsEvidenceSource,
@@ -799,7 +800,7 @@ export function apply(ctx: Context): void {
       resolveRoot: workspaceOf,
       readConfig,
       mainRoot: boundMainRoot,
-      callerPrompt: (exec) => scheduledJobPrompt(exec, TOKENOMICS_JOB),
+      callerPrompt: (exec) => scheduledJobPrompt(exec, TOKENOMICS_JOB, seams.schedule),
       now: () => Date.now(),
       runStart: sessionStartOf,
       callerSessionId: callerSessionIdOf,

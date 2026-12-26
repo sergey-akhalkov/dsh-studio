@@ -202,6 +202,8 @@ describe('backlog job skills', () => {
     )
     expect(text).toContain('adapter description')
     expect(text).toContain('refuses `huashu-design` readiness without this finding')
+    expect(text).toContain('For `answer-me-with-html`, include one finding')
+    expect(text).toContain('refuses `answer-me-with-html` readiness without this finding')
     expect(text).toContain('compatible maintenance classified as a patch')
     expect(text).not.toContain('A merged dependency pull request is not a release candidate')
     expect(text).toContain('APPROVED')

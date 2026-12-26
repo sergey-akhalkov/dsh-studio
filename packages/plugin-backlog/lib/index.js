@@ -19,7 +19,8 @@ import { buildPerformanceWindowTool, readPerformanceWindowRecords, recordPerform
 import { buildProposalTool } from './proposal.js';
 import { buildPublishTool } from './publisher.js';
 import { buildReleaseTool } from './release-tool.js';
-import { taskBindingFile } from './state.js';
+import { listAllTasks, scheduledReminderFromEvents, scheduledReminderMatches, } from './schedule.js';
+import { readTaskBinding, taskBindingFile } from './state.js';
 import { TOKENOMICS_JOB } from './tokenomics-contract.js';
 import { buildTokenomicsEvidenceTool, } from './tokenomics-evidence.js';
 import { tokenomicsFrozenLabels, tokenomicsOperationGuard, tokenomicsPublishGuard, } from './tokenomics-publication.js';
@@ -281,6 +282,62 @@ function callerPromptOf(exec) {
     catch {
         return '';
     }
+}
+/** The fresh Session's schedule-produced reminder, when its opening message has one. */
+function scheduledReminderOf(exec) {
+    const agent = exec.agent;
+    try {
+        return scheduledReminderFromEvents(agent?.session?.snapshotEvents?.() ?? []);
+    }
+    catch {
+        return undefined;
+    }
+}
+/**
+ * A tokenomics/performance-style scheduled job tool accepts only the prompt
+ * delivered by the active schedule task bound to that job in this checkout.
+ */
+async function scheduledJobPrompt(exec, jobId, readSchedule) {
+    const delivery = scheduledReminderOf(exec);
+    if (delivery === undefined)
+        return undefined;
+    const checkoutPath = workspaceOf(exec);
+    let binding;
+    try {
+        binding = await readTaskBinding(checkoutPath);
+    }
+    catch {
+        return undefined;
+    }
+    if (binding === undefined)
+        return undefined;
+    let schedule;
+    try {
+        schedule = readSchedule();
+    }
+    catch {
+        schedule = undefined;
+    }
+    if (schedule === undefined)
+        return undefined;
+    let tasks;
+    try {
+        tasks = await listAllTasks(schedule);
+    }
+    catch {
+        return undefined;
+    }
+    const mainRoot = binding.mainRoot ?? checkoutPath;
+    return scheduledReminderMatches({
+        delivery,
+        jobId,
+        checkoutPath,
+        mainRoot,
+        binding,
+        tasks,
+    })
+        ? delivery.prompt
+        : undefined;
 }
 const BACKLOG_TASK_MARKER = /\[dsh-studio:backlog-task registry=[0-9a-f]{16} job=([a-z][a-z0-9-]*) checkout=[^\]\s]+\]/u;
 /** The backlog job to which the calling scheduled session is bound, when its opening prompt names one. */
@@ -582,7 +639,7 @@ export function apply(ctx) {
             resolveRoot: workspaceOf,
             readConfig,
             mainRoot: boundMainRoot,
-            callerPrompt: callerPromptOf,
+            callerPrompt: (exec) => scheduledJobPrompt(exec, TOKENOMICS_JOB, seams.schedule),
             callerSessionId: callerSessionIdOf,
             readWindows: (checkoutPath) => readTokenomicsWindowRecords(checkoutPath),
             evidenceService: tokenomicsEvidenceSource,
@@ -593,7 +650,7 @@ export function apply(ctx) {
             resolveRoot: workspaceOf,
             readConfig,
             mainRoot: boundMainRoot,
-            callerPrompt: callerPromptOf,
+            callerPrompt: (exec) => scheduledJobPrompt(exec, TOKENOMICS_JOB, seams.schedule),
             now: () => Date.now(),
             runStart: sessionStartOf,
             callerSessionId: callerSessionIdOf,

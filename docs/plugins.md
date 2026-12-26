@@ -195,18 +195,20 @@ bot, and the owner binds it with `/start`. The full security model, setup, limit
 
 ## Answer pages
 
-[`packages/plugin-answer-page`](../packages/plugin-answer-page) ships two prompt contributions: one
-model-invoked skill from a pinned upstream release, with its vendored skill directory as the resource
-base so the skill's own `scripts/am.mjs` resolves, and one short always-on system-prompt section
+[`packages/plugin-answer-page`](../packages/plugin-answer-page) is the DSH adapter over the separately
+installed native `answer-me-with-html` bundle. It shadows that bundled skill candidate at rank 550
+(user and project skills at 500 still win), supplies this repository's DSH catalog description, and
+appends the deployment policy to the installed upstream `SKILL.md`; its resource base points at the
+installed upstream skill directory so `scripts/am.mjs` and the upstream references resolve. It ships
+no upstream bytes, renderer, tool, or Client half, and lists no skill while the native bundle is
+absent. The plugin also registers one short always-on system-prompt section
 (`dsh-studio:answer-page`, order 140) that triggers a page for a diagram-shaped or explicitly requested
 reply, deferring automatic Explore exclusions to the Explore guidance. The section is bounded by a 150
 estimated-token budget; the registered text measures 599 bytes (149.75 estimated tokens), checked by
-the package budget test. `alwaysOn: false` keeps the skill and drops only the
-section. It ships no tool and no Client half. The upstream renderer, prompt, references, and licenses
-are vendored byte-identically under `assets/answer-me-with-html/` and pinned by
-`answer-page.lock.json`. Because the vendored prompt carries one upstream example Windows path,
-`scripts/lib/scan.ts` exempts exactly the lock-listed files from the machine-path check while secret
-scanning still runs. Usage, policy, and attribution are in [answer-pages.md](answer-pages.md).
+the package budget test. `alwaysOn: false` keeps the installed skill and adapter and drops only the
+section. The native bundle is commit-pinned in `dsh.json` and `install.ps1`, installed before the setup
+bundle, and remains the sole owner of upstream code and licenses. Usage, policy, and attribution are
+in [answer-pages.md](answer-pages.md).
 
 ## Refactoring method
 
@@ -583,7 +585,7 @@ updates: stable releases inside the declared range, commit rows whose release ta
 of the pin, and fork rows whose upstream package is newer. Every inventory row has one Host-owned
 procedure: repository pin and owning-document edits (packages, `package.json`, `NOTICE`,
 `dsh.json`, `install.ps1`, `defaults.yml`, docs, and the lockfile only where that row manages it),
-the linked OpenSpec asset/CLI rows and `pnpm ponytail:update` / `pnpm answer-page:update` scripts,
+the linked OpenSpec asset/CLI rows and `pnpm ponytail:update` script,
 the machine-effect commands (`openspec-cli` npm global install and `pnpm` npm global install) only
 for a confirmed allowed target, and the `huashu-design` and `codex-fork` repository procedures. The
 OpenSpec updater stages and validates the complete generated asset set and lock before atomically

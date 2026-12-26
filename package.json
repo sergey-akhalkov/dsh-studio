@@ -28,7 +28,6 @@
     "gen:check": "node scripts/generate.ts --check",
     "dogfood": "node scripts/dogfood.ts",
     "ponytail:update": "node scripts/update-ponytail.ts",
-    "answer-page:update": "node scripts/update-answer-page.ts",
     "openspec:update": "node scripts/update-openspec.ts",
     "codex-fork:rebase": "node scripts/update-codex-fork.ts",
     "validate:repo": "node scripts/validate-repo.ts",

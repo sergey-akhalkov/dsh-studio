@@ -272,7 +272,7 @@ describe('openspec plugin', () => {
     expect(candidates.map((candidate) => candidate.name)).not.toContain('answer-me-with-html')
     expect(text).toContain('Respect local skill precedence')
     expect(text).toContain(
-      'Use the shipped `scripts/am.mjs` renderer when compatible; never bypass local overrides or missing/incompatible policy',
+      'Use its `scripts/am.mjs` renderer when compatible; never bypass local overrides or missing/incompatible policy',
     )
     expect(text).not.toContain("don't bypass overrides or call the packaged renderer")
     expect(text).toContain(

@@ -7,34 +7,33 @@ bounded Explore prototype exception below. Upstream reports 4,893 -> 612 output 
 nine pages, because a page does not spend tokens on SVG coordinates, CSS, or tags
 ([benchmark](https://github.com/QingYunA/answer-me-with-html/blob/main/bench/README.md)).
 
-`@dsh-studio/plugin-answer-page` packages that skill and renderer for DeepSeek Harness. The upstream
-project is MIT licensed, copyright (c) 2026 Answer me with HTML contributors, maintained by QingYunA.
+The native `answer-me-with-html` bundle is installed separately and owns that skill and renderer.
+`@dsh-studio/plugin-answer-page` is the thin DeepSeek Harness adapter over it. The upstream project is
+MIT licensed, copyright (c) 2026 Answer me with HTML contributors, maintained by QingYunA.
 
-## What the plugin ships
+## What the plugin adds
 
 Two prompt contributions:
 
 - **A short always-on trigger section.** `dsh-studio:answer-page` (order 140) is a system-prompt
   section, so a session receives it before the reply is composed without loading a skill. It decides
   when the answer takes a page; the render flow stays in the skill.
-- **One on-demand skill.** `answer-me-with-html` in the agent skill catalog carries the upstream prompt
-  plus the DeepSeek Harness adapter note. It costs only its catalog description until invoked.
+- **An adapter over the installed skill.** `answer-me-with-html` stays in the agent skill catalog with
+  this repository's DSH description. Loading it reads the installed upstream `SKILL.md`, appends the
+  DeepSeek Harness policy note, and points the skill's resource base at the installed upstream skill
+  directory so its own `scripts/am.mjs` and `references/` resolve. The adapter rank is 550: it shadows
+  the bundled upstream candidate at 600, while a project or user skill at 500 still wins.
 
-The package ships no tool and no Client half; the bundled CLI runs only when the skill is invoked.
+The package ships no upstream bytes, renderer, tool, or Client half. The native bundle keeps its
+`SKILL.md`, `scripts/am.mjs`, references, and licenses under its own package; the CLI runs only when
+the skill is invoked. If that bundle is absent, the adapter lists no skill. The adapter makes no
+network request and executes no code at installation.
 
-The vendored files live in `packages/plugin-answer-page/assets/answer-me-with-html/` and are pinned in
-`answer-page.lock.json`:
-
-- `SKILL.md`, the upstream skill prompt, appended at runtime with a clearly separated DeepSeek Harness
-  adapter note;
-- `scripts/am.mjs`, the complete renderer (a single file, Node.js 20 or newer);
-- `references/settings.md` and `references/video.md`, which the skill reads when the user changes
-  settings or asks for a video;
-- `licenses/OFL-Bangers.txt` for the bundled font, and `LICENSE`, the upstream MIT license.
-
-The vendored skill directory is the skill's resource base, so the prompt's own `scripts/am.mjs` path
-resolves to the packaged renderer. The plugin makes no network request and executes no code at
-installation; the CLI runs only when the skill is invoked.
+The installer pins the native bundle by commit in `dsh.json` → `installBundles.git` and in
+`install.ps1` → `$GitBundles`, and selects it before `@dsh-studio/setup`. The checked-out pin is
+answer-me-with-html `0.6.6` at commit
+`0cb929d89232ab64a70c96620410f026a43b087a`. Keeping it a separate profile package means upstream owns
+its skill provider, renderer, references, licenses, and dependencies.
 
 ## When a page is produced
 
@@ -203,7 +202,7 @@ environment:
 `AM_NO_UPDATE_CHECK=1` is required in this deployment. Without it the CLI may start a detached update
 process that reads metadata from the upstream repository. With it, the CLI performs no upstream
 request and starts no update process; the on-demand skill therefore works without network access and
-never replaces its vendored content at runtime. The setting is per invocation, so the vendored
+never replaces its installed content at runtime. The setting is per invocation, so the installed
 `update_check` preference is not used.
 
 ## Limits
@@ -213,9 +212,9 @@ never replaces its vendored content at runtime. The setting is per invocation, s
   promised to survive. There is no history or indexing.
 - Images must be local files; remote images do not load in the page. The CLI refuses files outside the
   current folder for embedded source code.
-- The renderer and the skill are upstream content. This repository pins them and narrows the usage
-  policy in the adapter note, including the bounded prototype exception and verification
-  procedure; it does not reimplement the layout engine.
+- The renderer and the skill are upstream content installed from the native bundle. This repository
+  pins that bundle in the installer and narrows the usage policy in the adapter note, including the
+  bounded prototype exception and verification procedure; it does not reimplement the layout engine.
 - The renderer reports the checks it performs, and fixing them can take a second render. The adapter
   caps those fixes at two and preserves the chat answer when a page still cannot be produced.
 - A CSS-only prototype demonstrates a small set of hardcoded states; branch-heavy application logic
@@ -228,33 +227,31 @@ never replaces its vendored content at runtime. The setting is per invocation, s
 
 ## Provenance and attribution
 
-The vendored bytes are byte-identical to answer-me-with-html `0.5.10` at tag `v0.5.10`, commit
-`f82dd6dce3ca95b0e565f8cffaf5eba23f4c995f`, and the upstream MIT license ships beside them. The
-project, author, version, license, and source link are also named on the plugin's market card in
-`locale/en.json`. The offline provenance test checks every file against the size and SHA-256 in
-`answer-page.lock.json`, and a corrupted byte fails it.
-
-One machine-path exception is deliberate. The upstream `SKILL.md` documents one Windows example path
-for its path-link instruction; vendored bytes cannot be edited, and the repository scan rejects
-machine paths in reviewed files. `scripts/lib/scan.ts` therefore skips only the machine-path check for
-files listed in `answer-page.lock.json`, in the source package and in the generated setup copy. Secret
-scanning still runs on those files, the lock still pins every byte, and a machine path in any file not
-listed by the lock still fails `pnpm validate:repo`.
+The upstream project, author, license, and source link are named on the plugin's market card in
+`locale/en.json` and remain in the installed package's own license files. This repository
+redistributes none of the upstream bytes. Instead, `dsh.json` and `install.ps1` pin the native bundle
+at commit `0cb929d89232ab64a70c96620410f026a43b087a`, corresponding to answer-me-with-html `0.6.6`;
+`pnpm validate:repo` checks that both owners agree and that the git spec stays commit-pinned. The
+adapter reads the installed upstream `SKILL.md` at runtime and appends only its own policy note.
 
 ## Install, remove, and override
 
-The plugin is part of the full setup bundle, so `install.ps1` or installing `@dsh-studio/setup` from
-Discover enables it. To install only this plugin, use its own Discover entry or a commit-pinned git
-specification with the application fully quit:
+The plugin is part of the full setup bundle. `install.ps1` installs and selects the pinned native
+`answer-me-with-html` bundle before `@dsh-studio/setup`, so both sides are present. Installing only
+`@dsh-studio/setup` through Discover or `plugin_manager` does not install the separately pinned
+native bundle; install that bundle too. To install the pair without the full setup, use
+commit-pinned git specifications with the application fully quit:
 
 ```sh
+dsh plugin --profile desktop add "github:QingYunA/answer-me-with-html#0cb929d89232ab64a70c96620410f026a43b087a"
 dsh plugin --profile desktop add "git+https://github.com/sergey-akhalkov/dsh-studio.git#<commit>&path:/packages/plugin-answer-page"
 ```
 
-Use either the full setup or the individual plugin for this package, never both: installing both
-mounts the same row twice.
+The native bundle is a required companion, not an alternative to the adapter. Use either the full
+setup or the individual adapter for this package, never both: installing both mounts the same
+adapter row twice.
 
-Keep the skill and drop only the always-on section by overriding the row in the profile's
+Keep the installed skill and adapter, and drop only the always-on section, by overriding the row in the profile's
 `cordis.patch.yml`:
 
 ```yaml
@@ -266,7 +263,8 @@ Keep the skill and drop only the always-on section by overriding the row in the 
 A patch replaces the whole `config` object for the row, so restate every option the row needs; this row
 only has `alwaysOn`. Restart DeepSeek Harness after editing the profile patch.
 
-Disable the row to remove the skill and the section:
+Disable the adapter row to remove the DSH catalog entry and the section; the separately installed
+native skill remains with upstream's behavior:
 
 ```yaml
 - id: dsh-studio-answer-page
@@ -274,18 +272,16 @@ Disable the row to remove the skill and the section:
 ```
 
 The skill name is `answer-me-with-html`. A project or user skill with the same name takes precedence
-over the packaged one. If that local skill lacks a compatible offline adapter policy, the agent
-respects its precedence and applies the availability fallback above: no report writes, the chat
-answer is preserved, and no missing or stale report link or card is presented.
+over the adapter because it ranks at 500 versus the adapter's 550. If that local skill lacks a
+compatible offline adapter policy, the agent respects its precedence and applies the availability
+fallback above: no report writes, the chat answer is preserved, and no missing or stale report link
+or card is presented.
 
 ## Updates
 
-Updating the vendored content is a repository release step, not a runtime fetch:
-
-```sh
-pnpm answer-page:update --version X.Y.Z --commit <40-hex commit>
-```
-
-Review the asset and lock diff, run `pnpm gen` and `pnpm build`, then follow
-[docs/releasing.md](releasing.md). A newer plugin version arrives through the market like any other
-bundle; older versions stay installable from their own entries.
+Upstream updates are ordinary commit bumps of the native bundle in `dsh.json` →
+`installBundles.git` and `install.ps1` → `$GitBundles`. The dependency dashboard tracks the
+`answer-me-with-html` row; the automated dependency job requires an adapter-policy assessment before
+it treats an update as routine. Compare the new upstream `SKILL.md` and renderer flags with the
+policy in `packages/plugin-answer-page/src/host/index.ts`, then run `pnpm build`, `pnpm gen`, and
+`pnpm validate:repo` before releasing. There is no vendored refresh command or lock-file update.
