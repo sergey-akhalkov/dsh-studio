@@ -188,9 +188,22 @@ export function applyDshUpdate(root: string, target: DshUpdateTarget): string[] 
   const dshJsonFile = join(root, dshJsonPath)
   const beforeDshJson = readFileSync(dshJsonFile, 'utf8')
   const dshJson = recordOf(JSON.parse(beforeDshJson), dshJsonPath)
-  dshJson.runtime = target.dshVersion
-  dshJson.enginesDsh = target.enginesDsh
-  const afterDshJson = `${JSON.stringify(dshJson, null, 2)}\n`
+  let afterDshJson = beforeDshJson
+  for (const [key, nextValue] of [
+    ['runtime', target.dshVersion],
+    ['enginesDsh', target.enginesDsh],
+  ] as const) {
+    const currentValue = dshJson[key]
+    if (typeof currentValue !== 'string') {
+      throw new Error(`${dshJsonPath}: ${key} is missing or is not a string`)
+    }
+    const find = `"${key}": ${JSON.stringify(currentValue)}`
+    const replace = `"${key}": ${JSON.stringify(nextValue)}`
+    if (!afterDshJson.includes(find)) {
+      throw new Error(`${dshJsonPath}: could not find ${find}`)
+    }
+    afterDshJson = afterDshJson.replace(find, replace)
+  }
   if (afterDshJson !== beforeDshJson) {
     writeFileSync(dshJsonFile, afterDshJson, 'utf8')
     changed.push(dshJsonPath)

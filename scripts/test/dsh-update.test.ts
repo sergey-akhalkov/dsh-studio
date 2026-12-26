@@ -43,7 +43,16 @@ function fixture(): string {
   write(
     root,
     'dsh.json',
-    JSON.stringify({ runtime: '0.3.0-rc.5', enginesDsh: '>=0.3.0-rc.5' }, null, 2) + '\n',
+    [
+      '{',
+      '  "runtime": "0.3.0-rc.5",',
+      '  "enginesDsh": ">=0.3.0-rc.5",',
+      '  "installBundles": {',
+      '    "registry": ["@deepseek-ai/dsh-subagent-codex"]',
+      '  }',
+      '}',
+      '',
+    ].join('\n'),
   )
   write(root, 'install.ps1', "$DshEngineRange = '>=0.3.0-rc.5'\n")
   write(
@@ -110,6 +119,9 @@ describe('applyDshUpdate', () => {
     })
     const dsh = JSON.parse(readFileSync(join(root, 'dsh.json'), 'utf8'))
     expect(dsh).toMatchObject({ runtime: '0.4.0', enginesDsh: '>=0.4.0' })
+    expect(readFileSync(join(root, 'dsh.json'), 'utf8')).toContain(
+      '"registry": ["@deepseek-ai/dsh-subagent-codex"]',
+    )
     expect(readFileSync(join(root, 'install.ps1'), 'utf8')).toContain("$DshEngineRange = '>=0.4.0'")
     const plugin = JSON.parse(readFileSync(join(root, 'packages/plugin-one/package.json'), 'utf8'))
     expect(plugin.engines.dsh).toBe('>=0.4.0')
