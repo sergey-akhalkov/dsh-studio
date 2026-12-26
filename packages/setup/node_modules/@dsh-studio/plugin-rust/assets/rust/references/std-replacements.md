@@ -45,7 +45,7 @@ library documentation, and compile the item in the real crate before relying on 
 | panic-or-wrap arithmetic                               | `strict_add` through `strict_pow`                                      |
 | shift tricks for bit positions                         | `highest_one`, `lowest_one`, `isolate_*`, `bit_width` (and `NonZero`)  |
 | manual multi-precision arithmetic                      | `carrying_add`, `borrowing_sub`, `carrying_mul`, `carrying_mul_add`    |
-| atomic read-modify-write closure                       | `update` returns a value; `try_update` returns `Option`. Both need `set_order`/`fetch_order`; the closure may rerun. |
+| atomic RMW closure                                     | `update` closure returns `T`; `try_update` closure returns `Option<T>` (`None` skips). Both need both orderings; may rerun. |
 | atomics over `&mut` data through unsafe code           | `Atomic::from_mut`, `from_mut_slice`, `get_mut_slice`                  |
 | integer-to-bool cast                                   | `bool::try_from({integer})`                                            |
 | manual ceiling division                                | `div_ceil`, `NonZero::div_ceil`                                        |
