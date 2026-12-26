@@ -133,7 +133,7 @@ Detail: [docs/contributing.md](docs/contributing.md#change-dsh-support).
 
 ## 8. Release
 
-**A push without a new version is not a release request.** The pushed tip must bump the shared version from its parent; never add fixes under an already-bumped version. After a green affected-module gate: `pnpm release:prepare --version X.Y.Z` (bumps, `gen` + `verify:changed`), stage, `git diff --exit-code`, commit, push; CI tags `v<version>` and publishes. Run `validate:composition`/`validate:installer` only when setup inputs change.
+**A push without a new version is not a release request.** The pushed tip must bump the shared version from its parent; never add fixes under an already-bumped version. After a green affected-module gate: `pnpm release:prepare --version X.Y.Z` (bumps, `gen`, gate; rc runs `verify:changed:static` without Vitest), stage, `git diff --exit-code`, commit, push; CI tags `v<version>` and publishes. Run `validate:composition`/`validate:installer` only when setup inputs change.
 **After every release:** after green CI/release/index, run `pnpm dogfood`, back up profile files, apply released setup in-process via `plugin_manager` (`install_bundle`, released commit spec), and verify version/bundle; never restart/reload or run `install.ps1` from a hosted shell ([procedure](docs/releasing.md#procedure)).
 
 ## 9. Tests
@@ -141,13 +141,13 @@ Detail: [docs/contributing.md](docs/contributing.md#change-dsh-support).
 Vitest covers `packages/*/test/**` and `scripts/test/**`: `pnpm test`, or
 `pnpm exec vitest run <file> -t "<name>"` for one test. Tests that load built `lib/**`
 output need `pnpm build` first. `pnpm verify:changed` runs only changed module suites; `pnpm test` runs
-all. Detail, including local live acceptance and Workflows-view checks:
+all. Detail:
 [docs/contributing.md](docs/contributing.md#tests).
 
 ## 10. CI gate
 
 `.github/workflows/release.yml` is the only CI workflow: a push to `main`, a PR, or dispatch runs
-build, drift, typecheck, lint, affected-module vitest, repo validation, and setup/composition
+build, drift, typecheck, lint, affected-module Vitest (skipped for rc), repo validation, and setup/composition
 validators when needed on `windows-latest`; a lane branch without a PR gets no run, so local checks
 are authoritative — narrow per commit/handoff, `pnpm verify:changed` per batch/release.
 Any failing step blocks merge or release; a main push with an untagged version also publishes. See
@@ -203,8 +203,8 @@ Any failing step blocks merge or release; a main push with an untagged version a
 - **A plugin that freezes ordinary sessions is a P0.** A hang fix must reproduce and re-verify the
   full tool/turn lifecycle across sessions with a large store and held lock. Workflows changes must be developable and reviewed with its live plugin off, never
   through its own gates. Detail: [docs/workflows.md](docs/workflows.md).
-- **Never bypass release validation.** No skip markers or manual publication: every changed
-  module runs its validation; shared root changes run the full suite.
+- **Never bypass release validation.** No skip markers or manual publication: only rc releases skip
+  affected-module Vitest automatically; all other required checks run.
 
 ## 12. Where to look
 

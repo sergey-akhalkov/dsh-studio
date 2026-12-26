@@ -10,7 +10,7 @@ import {
 } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
 import {
@@ -23,6 +23,7 @@ import {
 import { quoteShellArgument } from '../lib/cli.ts'
 import {
   ACCEPTED_FLAGS,
+  assertDevHome,
   classifyArtifacts,
   cliDisplay,
   devProfilePaths,
@@ -32,6 +33,7 @@ import {
   installArgs,
   linkSpec,
   managedNames,
+  mirrorDependencyRemovals,
   mirroredInstallSpec,
   mirrorPlan,
   parseDevArgs,
@@ -41,9 +43,11 @@ import {
   recompositionTrigger,
   reconcilePlan,
   removeArgs,
+  resolveDevHome,
   resolveHome,
   setupRowIds,
   staleRowTargets,
+  withPinnedBundles,
   workspaceDevPlugins,
 } from '../lib/dev-loop.ts'
 import {
@@ -274,6 +278,34 @@ describe('mirrorPlan', () => {
     ])
   })
 
+  it('adds pinned third-party bundles before the requested target and replaces stale pins', () => {
+    const base = mirrorPlan(DESKTOP, SETUP_PACKAGE_NAME, managedNames(PLUGINS))
+    if (base === undefined) throw new Error('the Desktop fixture must produce a mirror plan')
+    const answerSpec =
+      'github:QingYunA/answer-me-with-html#0cb929d89232ab64a70c96620410f026a43b087a'
+    const plan = withPinnedBundles(
+      base,
+      [
+        { name: 'huashu-design', spec: 'github:alchaincyf/huashu-design#new' },
+        { name: 'answer-me-with-html', spec: answerSpec },
+      ],
+      SETUP_PACKAGE_NAME,
+    )
+    expect(plan.bundles).toEqual([
+      '@deepseek-ai/dsh-base',
+      '@deepseek-ai/dsh-web-app',
+      '@deepseek-ai/dsh-experimental-session-search',
+      'huashu-design',
+      'answer-me-with-html',
+      SETUP_PACKAGE_NAME,
+    ])
+    expect(plan.installs).toEqual([
+      { name: 'registry-plugin', spec: '1.2.3' },
+      { name: 'huashu-design', spec: 'github:alchaincyf/huashu-design#new' },
+      { name: 'answer-me-with-html', spec: answerSpec },
+    ])
+  })
+
   it('mirrors the desktop selection for plugin mode without the setup', () => {
     const plan = mirrorPlan(DESKTOP, '@dsh-studio/plugin-beta', managedNames(PLUGINS))
     expect(plan?.bundles).not.toContain(SETUP_PACKAGE_NAME)
@@ -282,19 +314,6 @@ describe('mirrorPlan', () => {
     expect(plan?.bundles).not.toContain('@dsh-setup/plugin-delegation-rules')
     expect(plan?.bundles.at(-1)).toBe('@dsh-studio/plugin-beta')
     expect(plan?.installs.map((entry) => entry.name)).toEqual(['huashu-design', 'registry-plugin'])
-  })
-
-  it('keeps bundles the development profile enabled on its own', () => {
-    const plan = mirrorPlan(DESKTOP, SETUP_PACKAGE_NAME, managedNames(PLUGINS), [
-      '@deepseek-ai/dsh-experimental-forge-bundle',
-      '@deepseek-ai/dsh-web-app',
-      '@dsh-setup/plugin-alpha',
-      SETUP_PACKAGE_NAME,
-    ])
-    expect(plan?.bundles).toContain('@deepseek-ai/dsh-experimental-forge-bundle')
-    expect(plan?.bundles.filter((name) => name === '@deepseek-ai/dsh-web-app')).toHaveLength(1)
-    expect(plan?.bundles).not.toContain('@dsh-setup/plugin-alpha')
-    expect(plan?.bundles.at(-1)).toBe(SETUP_PACKAGE_NAME)
   })
 
   it('drops both retired Nuphus identities and keeps CUA and unrelated bundles', () => {
@@ -319,11 +338,7 @@ describe('mirrorPlan', () => {
         },
       },
     }
-    const plan = mirrorPlan(desktop, '@dsh-studio/plugin-beta', managedNames(PLUGINS), [
-      '@dsh-studio/plugin-nuphus-mcp',
-      '@dsh-setup/plugin-nuphus-mcp',
-      '@deepseek-ai/dsh-cua-bundle',
-    ])
+    const plan = mirrorPlan(desktop, '@dsh-studio/plugin-beta', managedNames(PLUGINS))
     expect(plan?.bundles).toEqual([
       '@deepseek-ai/dsh-cua-bundle',
       'huashu-design',
@@ -348,6 +363,59 @@ describe('mirrorPlan', () => {
   })
 })
 
+describe('mirrorDependencyRemovals', () => {
+  const mirror = mirrorPlan(
+    {
+      dependencies: {
+        '@dsh-setup/setup': 'github:example/setup#abc',
+        'huashu-design': 'github:example/huashu#937',
+        'registry-plugin': '1.2.3',
+      },
+      dsh: {
+        profile: {
+          bundles: ['@deepseek-ai/dsh-base', 'huashu-design', '@dsh-setup/setup'],
+        },
+      },
+    },
+    SETUP_PACKAGE_NAME,
+    managedNames(PLUGINS),
+  )
+
+  it('drops every direct dependency outside the target and the Desktop mirror', () => {
+    expect(
+      mirrorDependencyRemovals(
+        {
+          dependencies: {
+            [SETUP_PACKAGE_NAME]: 'link:/repo/packages/setup',
+            'huashu-design': 'github:example/huashu#old',
+            'registry-plugin': '1.2.3',
+            'old-local-plugin': '1.0.0',
+          },
+          optionalDependencies: { 'old-optional': '1.0.0' },
+          devDependencies: { 'old-dev': '1.0.0' },
+        },
+        mirror ?? { bundles: [], installs: [] },
+        SETUP_PACKAGE_NAME,
+      ),
+    ).toEqual(['old-local-plugin', 'old-optional', 'old-dev'])
+  })
+
+  it('keeps the requested target and allows a stale mirrored spec to be updated', () => {
+    expect(
+      mirrorDependencyRemovals(
+        {
+          dependencies: {
+            [SETUP_PACKAGE_NAME]: 'link:/repo/packages/setup',
+            'huashu-design': 'github:example/huashu#old',
+          },
+        },
+        mirror ?? { bundles: [], installs: [] },
+        SETUP_PACKAGE_NAME,
+      ),
+    ).toEqual([])
+  })
+})
+
 describe('resolveHome', () => {
   it('prefers a non-empty DSH_HOME', () => {
     expect(resolveHome({ DSH_HOME: '/harness' }, '/default')).toBe('/harness')
@@ -356,6 +424,39 @@ describe('resolveHome', () => {
   it('falls back when DSH_HOME is unset or blank', () => {
     expect(resolveHome({}, '/default')).toBe('/default')
     expect(resolveHome({ DSH_HOME: '  ' }, '/default')).toBe('/default')
+  })
+})
+
+describe('resolveDevHome', () => {
+  it('defaults to the resolved live home plus -dev', () => {
+    expect(resolveDevHome({ DSH_HOME: '/harness/live' }, '/harness/live')).toBe(
+      resolve('/harness/live-dev'),
+    )
+  })
+
+  it('honors a non-empty DSH_DEV_HOME and treats blank as unset', () => {
+    expect(resolveDevHome({ DSH_DEV_HOME: '/sandbox/dev' }, '/harness/live')).toBe(
+      resolve('/sandbox/dev'),
+    )
+    expect(resolveDevHome({ DSH_HOME: '/harness/live', DSH_DEV_HOME: '   ' })).toBe(
+      resolve('/harness/live-dev'),
+    )
+  })
+
+  it('refuses the live home, its ancestors, its descendants, and the Desktop profile', () => {
+    for (const unsafe of [
+      '/harness/live',
+      '/harness',
+      '/harness/live/nested',
+      '/harness/live/profiles',
+      '/harness/live/profiles/dev',
+      '/harness/live/profiles/desktop',
+      '/harness/live/profiles/desktop/vendor',
+    ]) {
+      expect(() => assertDevHome('/harness/live', unsafe)).toThrow(/development home/)
+    }
+    expect(assertDevHome('/harness/live', '/harness/live-dev')).toBe(resolve('/harness/live-dev'))
+    expect(assertDevHome('/harness/live', '/sandbox/dev')).toBe(resolve('/sandbox/dev'))
   })
 })
 
@@ -818,8 +919,17 @@ describe('patchText', () => {
 
 describe('patchBaseText', () => {
   const DESKTOP = '- id: ui-chat\n  name: "@deepseek-ai/dsh-client-ui-chat"\n'
-  const OWN =
-    '- id: locale\n  name: "@deepseek-ai/dsh-client-locale"\n  config:\n    preference: en\n'
+  const OWN = [
+    '- id: locale',
+    '  name: "@deepseek-ai/dsh-client-locale"',
+    '  config:',
+    '    preference: en',
+    '- id: ui-settings-general',
+    '  name: "@deepseek-ai/dsh-client-ui-settings-general"',
+    '  config:',
+    '    welcomeNoticeVersion: 2026-09-28.1',
+    '',
+  ].join('\n')
 
   it('seeds a development patch with no entries of its own from the desktop patch', () => {
     expect(patchBaseText('# template\n[]\n', DESKTOP)).toBe(DESKTOP)
@@ -828,9 +938,73 @@ describe('patchBaseText', () => {
     expect(patchBaseText('[] # local overrides\n', DESKTOP)).toBe(DESKTOP)
   })
 
-  it('keeps a development patch that holds entries, so page-written settings survive', () => {
+  it('keeps browser-owned language and notice acknowledgement beside the current Desktop patch', () => {
     const existing = `${DESKTOP}${OWN}`
-    expect(patchBaseText(existing, `${DESKTOP}- id: later\n  name: y\n`)).toBe(existing)
+    const currentDesktop = `${DESKTOP}- id: later\n  name: y\n`
+    const merged = entries(patchBaseText(existing, currentDesktop) ?? '')
+    expect(merged).toContainEqual({ id: 'later', name: 'y' })
+    expect(merged).toContainEqual({
+      id: 'locale',
+      name: '@deepseek-ai/dsh-client-locale',
+      config: { preference: 'en' },
+    })
+    expect(merged).toContainEqual({
+      id: 'ui-settings-general',
+      name: '@deepseek-ai/dsh-client-ui-settings-general',
+      config: { welcomeNoticeVersion: '2026-09-28.1' },
+    })
+  })
+
+  it('fills missing browser-owned settings into an empty Desktop copy', () => {
+    const merged = entries(patchBaseText(OWN, '[]\n') ?? '')
+    expect(merged).toEqual(entries(OWN))
+  })
+
+  it('lets an explicit Desktop value win over the old development value', () => {
+    const desktop = [
+      '- id: locale',
+      '  name: "@deepseek-ai/dsh-client-locale"',
+      '  config:',
+      '    preference: ru',
+      '',
+    ].join('\n')
+    const merged = entries(patchBaseText(OWN, desktop) ?? '')
+    expect(merged.filter((row) => row.id === 'locale')).toEqual([
+      {
+        id: 'locale',
+        name: '@deepseek-ai/dsh-client-locale',
+        config: { preference: 'ru' },
+      },
+    ])
+  })
+
+  it('keeps other Desktop fields while filling only the missing browser-owned field', () => {
+    const desktop = [
+      '- id: ui-settings-general',
+      '  name: "@deepseek-ai/dsh-client-ui-settings-general"',
+      '  config:',
+      '    other: keep',
+      '',
+    ].join('\n')
+    const merged = entries(patchBaseText(OWN, desktop) ?? '')
+    expect(merged).toContainEqual({
+      id: 'ui-settings-general',
+      name: '@deepseek-ai/dsh-client-ui-settings-general',
+      config: { other: 'keep', welcomeNoticeVersion: '2026-09-28.1' },
+    })
+  })
+
+  it('does not carry unrelated development entries into the Desktop copy', () => {
+    const existing = [
+      DESKTOP,
+      '- id: ui-theme',
+      '  name: "@deepseek-ai/dsh-client-ui-theme"',
+      '  config:',
+      '    preference: light',
+      '',
+    ].join('\n')
+    const merged = entries(patchBaseText(existing, DESKTOP) ?? '')
+    expect(merged).toEqual(entries(DESKTOP))
   })
 
   it('falls back to the existing text without a desktop profile', () => {
@@ -839,7 +1013,8 @@ describe('patchBaseText', () => {
   })
 
   it('rejects a development patch that is not a YAML array', () => {
-    expect(() => patchBaseText('id: x\n', DESKTOP)).toThrow(/not a YAML array/)
+    expect(() => patchBaseText('id: x\n', undefined)).toThrow(/not a YAML array/)
+    expect(() => patchBaseText(DESKTOP, 'id: x\n')).toThrow(/not a YAML array/)
   })
 })
 
@@ -1158,6 +1333,11 @@ const FAKE_CLI = [
   "      const log = join(process.env.FAKE_STATE_DIR, 'installs.txt')",
   "      const existing = existsSync(log) ? readFileSync(log, 'utf8') : ''",
   "      writeFileSync(log, existing + spec + '\\n')",
+  '      if (spec === process.env.FAKE_GIT_BUNDLE_SPEC) {',
+  "        const name = process.env.FAKE_GIT_BUNDLE_NAME || 'pinned-bundle'",
+  '        m.dependencies[name] = spec',
+  '        writeManifest(m)',
+  '      }',
   '      process.exit(0)',
   '    }',
   '    const dir = spec.slice(5)',
@@ -1182,6 +1362,9 @@ const FAKE_CLI = [
   '}',
   '',
   "const port = process.env.FAKE_PORT || '31999'",
+  "writeFileSync(join(process.env.FAKE_STATE_DIR, 'host-home.txt'), home || '')",
+  "writeFileSync(join(process.env.FAKE_STATE_DIR, 'host-profile.txt'), process.env.DSH_PROFILE || '')",
+  "writeFileSync(join(process.env.FAKE_STATE_DIR, 'host-profile-dir.txt'), process.env.DSH_PROFILE_DIR || '')",
   "const grandchild = spawn(process.execPath, [join(process.env.FAKE_STATE_DIR, 'fake-grandchild.mjs')], { stdio: 'ignore', detached: process.platform === 'win32' })",
   "writeFileSync(join(process.env.FAKE_STATE_DIR, 'host.pid'), String(process.pid))",
   "writeFileSync(join(process.env.FAKE_STATE_DIR, 'grandchild.pid'), String(grandchild.pid))",
@@ -1195,6 +1378,7 @@ const FAKE_CLI = [
 interface Harness {
   root: string
   home: string
+  devHome: string
   stateDir: string
   pluginDir: string
   setupPackageDir: string
@@ -1211,6 +1395,7 @@ interface Harness {
 function createHarness(): Harness {
   const root = mkdtempSync(join(tmpdir(), 'dsh-dev-loop-'))
   const home = join(root, 'home')
+  const devHome = join(root, 'home-dev')
   const stateDir = join(root, 'state')
   mkdirSync(stateDir, { recursive: true })
   writeFileSync(
@@ -1322,6 +1507,7 @@ function createHarness(): Harness {
   return {
     root,
     home,
+    devHome,
     stateDir,
     pluginDir,
     setupPackageDir,
@@ -1473,6 +1659,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         home: harness.home,
         packages: harness.packages,
         hindsight: false,
+        gitBundles: [],
         runtimeVersion: '0.0.0',
         genCommand: harness.genCommand,
         watcherCommand: harness.watcherCommand,
@@ -1481,7 +1668,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
       })
       await waitFor(() => harness.logs.includes(`development page: http://127.0.0.1:${port}/`))
       const manifest = JSON.parse(
-        readFileSync(join(harness.home, 'profiles', 'dev', 'package.json'), 'utf8'),
+        readFileSync(join(harness.devHome, 'profiles', 'dev', 'package.json'), 'utf8'),
       ) as { dependencies: Record<string, string>; dsh: { profile: { bundles: string[] } } }
       expect(manifest.dependencies['@dsh-studio/plugin-alpha']).toBe(
         `link:${harness.pluginDir.replaceAll('\\', '/')}`,
@@ -1493,7 +1680,10 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         'huashu-design',
         '@dsh-studio/plugin-alpha',
       ])
-      const patch = readFileSync(join(harness.home, 'profiles', 'dev', 'cordis.patch.yml'), 'utf8')
+      const patch = readFileSync(
+        join(harness.devHome, 'profiles', 'dev', 'cordis.patch.yml'),
+        'utf8',
+      )
       expect(patch).toContain('- id: ui-chat')
       expect(patch).toContain('- id: hmr')
       expect(patch).toContain('root: []')
@@ -1524,6 +1714,311 @@ describe('runDev (fake CLI, no Harness installation)', () => {
     }
   }, 30_000)
 
+  it('installs and selects the dsh.json pinned bundles in the setup dev profile', async () => {
+    const harness = createHarness()
+    const port = await freePort()
+    const spec = 'github:QingYunA/answer-me-with-html#0cb929d89232ab64a70c96620410f026a43b087a'
+    harness.env.FAKE_PORT = String(port)
+    harness.env.FAKE_GIT_BUNDLE_SPEC = spec
+    harness.env.FAKE_GIT_BUNDLE_NAME = 'answer-me-with-html'
+    const entry: ActiveRun = { controller: new AbortController() }
+    const running: ActiveRun[] = [entry]
+    try {
+      entry.run = runDev({
+        argv: [],
+        env: harness.env,
+        cwd: harness.root,
+        home: harness.home,
+        packages: harness.packages,
+        hindsight: false,
+        setupPackageDir: harness.setupPackageDir,
+        runtimeVersion: '0.0.0',
+        genCommand: harness.genCommand,
+        watcherCommand: harness.watcherCommand,
+        log: (line) => harness.logs.push(line),
+        signal: entry.controller?.signal,
+      })
+      await waitFor(() => harness.logs.includes(`development page: http://127.0.0.1:${port}/`))
+      const manifest = JSON.parse(
+        readFileSync(join(harness.devHome, 'profiles', 'dev', 'package.json'), 'utf8'),
+      ) as { dependencies: Record<string, string>; dsh: { profile: { bundles: string[] } } }
+      expect(manifest.dependencies['answer-me-with-html']).toBe(spec)
+      expect(readFileSync(join(harness.stateDir, 'installs.txt'), 'utf8').split('\n')).toContain(
+        spec,
+      )
+      const bundles = manifest.dsh.profile.bundles
+      expect(bundles).toContain('answer-me-with-html')
+      expect(bundles.at(-1)).toBe('@dsh-studio/setup')
+      expect(bundles.indexOf('answer-me-with-html')).toBeLessThan(
+        bundles.indexOf('@dsh-studio/setup'),
+      )
+      expect(harness.logs).toContain(`installing pinned bundle ${spec} into the dev profile`)
+      entry.controller?.abort()
+      expect(await entry.run).toBe(130)
+      const hostPid = readPid(harness, 'host.pid')
+      expect(await waitDead(hostPid)).toBe(true)
+      retirePid(harness, 'host.pid')
+      const grandchildPid = readPid(harness, 'grandchild.pid')
+      expect(await waitDead(grandchildPid)).toBe(true)
+      retirePid(harness, 'grandchild.pid')
+    } finally {
+      await teardown(harness, running)
+    }
+  }, 30_000)
+
+  it('runs the host in a dedicated home with copied settings and no Desktop session state', async () => {
+    const harness = createHarness()
+    const port = await freePort()
+    harness.env.FAKE_PORT = String(port)
+    harness.env.DSH_PROFILE = 'desktop'
+    harness.env.DSH_PROFILE_DIR = join(harness.home, 'profiles', 'desktop')
+    const liveFiles: Record<string, string> = {
+      '.credentials.yaml': 'refs:\n  DEEPSEEK_API_KEY: test\n',
+      '.env': 'TEST_SETTING=live\n',
+      'AGENTS.md': '# Live instructions\n',
+      'cordis.patch.yml': '- id: home-setting\n  disabled: false\n',
+      'skills/demo/SKILL.md': '---\nname: demo\n---\n',
+      'sessions/ws/session-live/session.v4.jsonl.zstd': 'desktop-session\n',
+      'storages/workspace.json': '{"desktop":true}\n',
+      'attachments/a.bin': 'attachment\n',
+      'cache/cache.bin': 'cache\n',
+      'logs/host.log': 'log\n',
+      'llm-deepseek/files-v3.json': '{}\n',
+      '.anonymous-user-id': 'desktop-id\n',
+      '.dsh-setup-telegram.json': '{}\n',
+      'hindsight-export.json': '{}\n',
+      '.dsh-studio-backups/backup.txt': 'backup\n',
+      'profiles/desktop/.dsh-setup-question-timeout.json': '{"timed":true}\n',
+      'profiles/desktop/cordis.yml': '# desktop cordis\n[]\n',
+      'profiles/desktop/pnpm-workspace.yaml': 'packages:\n  - .\n',
+      'profiles/desktop/.npmrc': 'strict-peer-dependencies=false\n',
+      'profiles/desktop/node_modules/dep/index.js': 'module.exports = 1\n',
+      'profiles/desktop/.plugin-manager/logs/log.txt': 'manager\n',
+      'profiles/dev/package.json': '{"name":"old-live-dev"}\n',
+    }
+    for (const [relative, content] of Object.entries(liveFiles)) {
+      const path = join(harness.home, relative)
+      mkdirSync(dirname(path), { recursive: true })
+      writeFileSync(path, content, 'utf8')
+    }
+    const desktopManifestPath = join(harness.home, 'profiles', 'desktop', 'package.json')
+    const desktopManifestBefore = readFileSync(desktopManifestPath, 'utf8')
+    const desktopPatchPath = join(harness.home, 'profiles', 'desktop', 'cordis.patch.yml')
+    const desktopPatchBefore = readFileSync(desktopPatchPath, 'utf8')
+    const entry: ActiveRun = { controller: new AbortController() }
+    const running: ActiveRun[] = [entry]
+    try {
+      entry.run = runDev({
+        argv: ['--plugin', 'plugin-alpha'],
+        env: harness.env,
+        cwd: harness.root,
+        home: harness.home,
+        packages: harness.packages,
+        hindsight: false,
+        gitBundles: [],
+        runtimeVersion: '0.0.0',
+        genCommand: harness.genCommand,
+        watcherCommand: harness.watcherCommand,
+        log: (line) => harness.logs.push(line),
+        signal: entry.controller?.signal,
+      })
+      await waitFor(() => harness.logs.includes(`development page: http://127.0.0.1:${port}/`))
+      expect(harness.logs).toContain(`development home: ${harness.devHome}`)
+
+      for (const relative of [
+        '.credentials.yaml',
+        '.env',
+        'AGENTS.md',
+        'cordis.patch.yml',
+        'skills/demo/SKILL.md',
+        'profiles/dev/.dsh-setup-question-timeout.json',
+        'profiles/dev/cordis.yml',
+        'profiles/dev/pnpm-workspace.yaml',
+        'profiles/dev/.npmrc',
+      ]) {
+        const source = relative.replace(/^profiles\/dev\//u, 'profiles/desktop/')
+        expect(readFileSync(join(harness.devHome, relative), 'utf8')).toBe(liveFiles[source])
+      }
+      for (const relative of [
+        'sessions',
+        'storages',
+        'attachments',
+        'cache',
+        'logs',
+        'llm-deepseek',
+        '.anonymous-user-id',
+        '.dsh-setup-telegram.json',
+        'hindsight-export.json',
+        '.dsh-studio-backups',
+        'profiles/dev/node_modules',
+        'profiles/dev/.plugin-manager',
+        'profiles/dev/pnpm-lock.yaml',
+      ]) {
+        expect(existsSync(join(harness.devHome, relative))).toBe(false)
+      }
+
+      expect(readFileSync(join(harness.stateDir, 'host-home.txt'), 'utf8')).toBe(harness.devHome)
+      expect(readFileSync(join(harness.stateDir, 'host-profile.txt'), 'utf8')).toBe('')
+      expect(readFileSync(join(harness.stateDir, 'host-profile-dir.txt'), 'utf8')).toBe('')
+      expect(readFileSync(desktopManifestPath, 'utf8')).toBe(desktopManifestBefore)
+      expect(readFileSync(desktopPatchPath, 'utf8')).toBe(desktopPatchBefore)
+      for (const relative of [
+        'sessions/ws/session-live/session.v4.jsonl.zstd',
+        'profiles/dev/package.json',
+      ]) {
+        expect(readFileSync(join(harness.home, relative), 'utf8')).toBe(liveFiles[relative])
+      }
+      entry.controller?.abort()
+      expect(await entry.run).toBe(130)
+    } finally {
+      await teardown(harness, running)
+    }
+  }, 40_000)
+
+  it('refreshes the Desktop copy each launch and keeps development session state', async () => {
+    const harness = createHarness()
+    const port = await freePort()
+    harness.env.FAKE_PORT = String(port)
+    const first: ActiveRun = { controller: new AbortController() }
+    const second: ActiveRun = { controller: new AbortController() }
+    const running: ActiveRun[] = [first, second]
+    const devDir = join(harness.devHome, 'profiles', 'dev')
+    const devPatchPath = join(devDir, 'cordis.patch.yml')
+    const devManifestPath = join(devDir, 'package.json')
+    const desktopDir = join(harness.home, 'profiles', 'desktop')
+    const desktopManifestPath = join(desktopDir, 'package.json')
+    const desktopPatchPath = join(desktopDir, 'cordis.patch.yml')
+    try {
+      first.run = runDev({
+        argv: ['--plugin', 'plugin-alpha'],
+        env: harness.env,
+        cwd: harness.root,
+        home: harness.home,
+        packages: harness.packages,
+        hindsight: false,
+        gitBundles: [],
+        runtimeVersion: '0.0.0',
+        genCommand: harness.genCommand,
+        watcherCommand: harness.watcherCommand,
+        log: (line) => harness.logs.push(line),
+        signal: first.controller?.signal,
+      })
+      await waitFor(() => harness.logs.includes(`development page: http://127.0.0.1:${port}/`))
+      first.controller?.abort()
+      expect(await first.run).toBe(130)
+
+      // Development-only state that the next launch must keep.
+      const webSession = join(harness.devHome, 'sessions', 'ws', 'session-web', 'session.v4.jsonl')
+      mkdirSync(dirname(webSession), { recursive: true })
+      writeFileSync(webSession, 'web-session\n', 'utf8')
+      const webWorkspace = join(harness.devHome, 'storages', 'workspace.json')
+      mkdirSync(dirname(webWorkspace), { recursive: true })
+      writeFileSync(webWorkspace, '{"web":true}\n', 'utf8')
+
+      // Development-only settings and a stale installed dependency.
+      writeFileSync(
+        devPatchPath,
+        `${readFileSync(devPatchPath, 'utf8')}- id: dev-page-setting\n  name: "@deepseek-ai/dsh-dev-page"\n`,
+        'utf8',
+      )
+      const staleManifest = JSON.parse(readFileSync(devManifestPath, 'utf8')) as {
+        dependencies: Record<string, string>
+        dsh: { profile: { bundles: string[] } }
+      }
+      staleManifest.dependencies['dev-only-plugin'] = '1.0.0'
+      staleManifest.dependencies['huashu-design'] = 'github:example/huashu#old'
+      staleManifest.dsh.profile.bundles.push('dev-only-bundle')
+      writeFileSync(devManifestPath, `${JSON.stringify(staleManifest, null, 2)}\n`, 'utf8')
+
+      // Desktop changes: a new patch, a new dependency/bundle, and a removed dependency.
+      const nextDesktopPatch =
+        '- id: locale\n  name: "@deepseek-ai/dsh-client-locale"\n  config:\n    preference: en\n'
+      writeFileSync(desktopPatchPath, nextDesktopPatch, 'utf8')
+      const nextDesktop = JSON.parse(readFileSync(desktopManifestPath, 'utf8')) as {
+        dependencies: Record<string, string>
+        dsh: { profile: { bundles: string[] } }
+      }
+      delete nextDesktop.dependencies['huashu-design']
+      nextDesktop.dependencies['new-desktop-plugin'] = '2.0.0'
+      nextDesktop.dsh.profile.bundles = nextDesktop.dsh.profile.bundles.filter(
+        (name) => name !== 'huashu-design',
+      )
+      nextDesktop.dsh.profile.bundles.push('new-desktop-plugin')
+      writeFileSync(desktopManifestPath, `${JSON.stringify(nextDesktop, null, 2)}\n`, 'utf8')
+
+      harness.logs.length = 0
+      second.run = runDev({
+        argv: [],
+        env: harness.env,
+        cwd: harness.root,
+        home: harness.home,
+        packages: harness.packages,
+        hindsight: false,
+        gitBundles: [],
+        setupPackageDir: harness.setupPackageDir,
+        runtimeVersion: '0.0.0',
+        genCommand: harness.genCommand,
+        watcherCommand: harness.watcherCommand,
+        log: (line) => harness.logs.push(line),
+        signal: second.controller?.signal,
+      })
+      await waitFor(() => harness.logs.includes(`development page: http://127.0.0.1:${port}/`))
+
+      const patch = readFileSync(devPatchPath, 'utf8')
+      expect(patch).toBe(nextDesktopPatch)
+      expect(patch).not.toContain('dev-page-setting')
+      const manifest = JSON.parse(readFileSync(devManifestPath, 'utf8')) as {
+        dependencies: Record<string, string>
+        dsh: { profile: { bundles: string[] } }
+      }
+      expect(manifest.dependencies['dev-only-plugin']).toBeUndefined()
+      expect(manifest.dependencies['huashu-design']).toBeUndefined()
+      expect(manifest.dependencies['@dsh-studio/setup']).toBe(
+        `link:${harness.setupPackageDir.replaceAll('\\', '/')}`,
+      )
+      expect(manifest.dsh.profile.bundles).toContain('new-desktop-plugin')
+      expect(manifest.dsh.profile.bundles).not.toContain('dev-only-bundle')
+      expect(manifest.dsh.profile.bundles).not.toContain('huashu-design')
+      const installs = readFileSync(join(harness.stateDir, 'installs.txt'), 'utf8').split('\n')
+      expect(installs).toContain('new-desktop-plugin@2.0.0')
+      const output = harness.logs.join('\n')
+      expect(output).toContain('removing dev-only-plugin from the dev profile')
+      expect(output).toContain('removing huashu-design from the dev profile')
+      expect(readFileSync(webSession, 'utf8')).toBe('web-session\n')
+      expect(readFileSync(webWorkspace, 'utf8')).toBe('{"web":true}\n')
+      expect(existsSync(join(harness.home, 'sessions', 'ws', 'session-web'))).toBe(false)
+      second.controller?.abort()
+      expect(await second.run).toBe(130)
+    } finally {
+      await teardown(harness, running)
+    }
+  }, 40_000)
+
+  it('refuses an overlapping development home before touching either home', async () => {
+    const harness = createHarness()
+    try {
+      for (const unsafe of [harness.home, harness.root, join(harness.home, 'nested')]) {
+        await expect(
+          runDev({
+            argv: ['--plugin', 'plugin-alpha'],
+            env: { ...harness.env, DSH_DEV_HOME: unsafe },
+            cwd: harness.root,
+            home: harness.home,
+            packages: harness.packages,
+            hindsight: false,
+            gitBundles: [],
+            log: (line) => harness.logs.push(line),
+          }),
+        ).rejects.toThrow(/development home/)
+      }
+      expect(existsSync(join(harness.home, 'profiles', 'dev'))).toBe(false)
+      expect(existsSync(join(harness.stateDir, 'host.pid'))).toBe(false)
+      expect(harness.logs).toEqual([])
+    } finally {
+      await teardown(harness, [])
+    }
+  }, 30_000)
+
   it('resolves a desktop-relative file source against the desktop profile', async () => {
     const harness = createHarness()
     const port = await freePort()
@@ -1550,6 +2045,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         home: harness.home,
         packages: harness.packages,
         hindsight: false,
+        gitBundles: [],
         setupPackageDir: harness.setupPackageDir,
         runtimeVersion: '0.0.0',
         genCommand: harness.genCommand,
@@ -1567,7 +2063,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
     }
   }, 40_000)
 
-  it('switches a reused profile to setup mode without duplicating selections', async () => {
+  it('switches a reused profile to setup mode and replaces its old settings from Desktop', async () => {
     const harness = createHarness()
     const port = await freePort()
     harness.env.FAKE_PORT = String(port)
@@ -1582,6 +2078,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         home: harness.home,
         packages: harness.packages,
         hindsight: false,
+        gitBundles: [],
         runtimeVersion: '0.0.0',
         genCommand: harness.genCommand,
         watcherCommand: harness.watcherCommand,
@@ -1592,9 +2089,9 @@ describe('runDev (fake CLI, no Harness installation)', () => {
       first.controller?.abort()
       expect(await first.run).toBe(130)
 
-      const patchPath = join(harness.home, 'profiles', 'dev', 'cordis.patch.yml')
-      // Settings the running page writes into this patch (the chosen locale, an
-      // acknowledged notice version) must survive the next start.
+      const patchPath = join(harness.devHome, 'profiles', 'dev', 'cordis.patch.yml')
+      // Page-written settings in the development copy must not survive: the
+      // next start mirrors the current Desktop patch again.
       writeFileSync(
         patchPath,
         `${readFileSync(patchPath, 'utf8')}- id: keep\n  name: "@deepseek-ai/dsh-keep"\n`,
@@ -1609,6 +2106,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         home: harness.home,
         packages: harness.packages,
         hindsight: false,
+        gitBundles: [],
         setupPackageDir: harness.setupPackageDir,
         runtimeVersion: '0.0.0',
         genCommand: harness.genCommand,
@@ -1618,13 +2116,14 @@ describe('runDev (fake CLI, no Harness installation)', () => {
       })
       await waitFor(() => harness.logs.includes(`development page: http://127.0.0.1:${port}/`))
       const manifest = JSON.parse(
-        readFileSync(join(harness.home, 'profiles', 'dev', 'package.json'), 'utf8'),
+        readFileSync(join(harness.devHome, 'profiles', 'dev', 'package.json'), 'utf8'),
       ) as { dependencies: Record<string, string>; dsh: { profile: { bundles: string[] } } }
       expect(Object.keys(manifest.dependencies)).toEqual(['@dsh-studio/setup'])
       expect(manifest.dsh.profile.bundles).not.toContain('@dsh-studio/plugin-alpha')
       expect(manifest.dsh.profile.bundles).toContain('@dsh-studio/setup')
       const patch = readFileSync(patchPath, 'utf8')
-      expect(patch).toContain('- id: keep')
+      expect(patch).toContain('- id: ui-chat')
+      expect(patch).not.toContain('- id: keep')
       expect(patch).not.toContain('@deepseek-ai/dsh-hmr')
       expect(readFileSync(harness.genLog, 'utf8')).toContain('gen')
 
@@ -1639,19 +2138,20 @@ describe('runDev (fake CLI, no Harness installation)', () => {
       expect(genCount(harness)).toBe(genBefore + 1)
       expect(readFileSync(patchPath, 'utf8')).toBe(settled)
 
-      // A reused setup patch without a final newline must survive the trigger write.
+      // The trigger is appended to the current Desktop-derived patch.
       const nested = join(harness.pluginDir, 'lib', 'index.js')
       const later = new Date(Date.now() + 5000)
       utimesSync(nested, later, later)
       await waitFor(() => harness.logs.some((line) => line.includes('host rebuild detected')))
       const triggered = readFileSync(patchPath, 'utf8')
-      expect(triggered).toContain('- id: keep\n  name: "@deepseek-ai/dsh-keep"\n# dev rebuild')
+      expect(triggered.startsWith(`${settled}\n# dev rebuild 1\n`)).toBe(true)
       expect(triggered.match(/# dev rebuild/gu)).toHaveLength(1)
       expect(triggered.endsWith('# dev rebuild 1\n')).toBe(true)
       const parsed = parse(triggered) as Array<Record<string, unknown>>
-      expect(parsed.find((entry) => entry.id === 'keep')).toEqual({
-        id: 'keep',
-        name: '@deepseek-ai/dsh-keep',
+      expect(parsed.find((entry) => entry.id === 'ui-chat')).toEqual({
+        id: 'ui-chat',
+        name: '@deepseek-ai/dsh-client-ui-chat',
+        config: { transcriptView: 'standard' },
       })
 
       // A second Host rebuild replaces the marker instead of appending another.
@@ -1661,7 +2161,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         () => harness.logs.filter((line) => line.includes('host rebuild detected')).length >= 2,
       )
       const rebuilt = readFileSync(patchPath, 'utf8')
-      expect(rebuilt).toContain('- id: keep\n  name: "@deepseek-ai/dsh-keep"\n# dev rebuild')
+      expect(rebuilt.startsWith(`${settled}\n# dev rebuild 2\n`)).toBe(true)
       expect(rebuilt.match(/# dev rebuild/gu)).toHaveLength(1)
       expect(rebuilt.endsWith('# dev rebuild 2\n')).toBe(true)
 
@@ -1676,8 +2176,8 @@ describe('runDev (fake CLI, no Harness installation)', () => {
     const harness = createHarness()
     const stalePatch = '- id: dsh-setup-hindsight # keep memory off\n  disabled: true\n'
     const desktopPatchPath = join(harness.home, 'profiles', 'desktop', 'cordis.patch.yml')
-    const devPatchPath = join(harness.home, 'profiles', 'dev', 'cordis.patch.yml')
-    const devManifestPath = join(harness.home, 'profiles', 'dev', 'package.json')
+    const devPatchPath = join(harness.devHome, 'profiles', 'dev', 'cordis.patch.yml')
+    const devManifestPath = join(harness.devHome, 'profiles', 'dev', 'package.json')
     try {
       // An absent development profile seeded from a legacy Desktop patch with a
       // commented opt-out: the guard must parse the seed and refuse before the
@@ -1690,6 +2190,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         home: harness.home,
         packages: harness.packages,
         hindsight: false,
+        gitBundles: [],
         setupPackageDir: harness.setupPackageDir,
         runtimeVersion: '0.0.0',
         genCommand: harness.genCommand,
@@ -1707,7 +2208,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
 
       // A reused development profile carrying the same opt-out.
       harness.logs.length = 0
-      mkdirSync(join(harness.home, 'profiles', 'dev'), { recursive: true })
+      mkdirSync(join(harness.devHome, 'profiles', 'dev'), { recursive: true })
       writeFileSync(devPatchPath, stalePatch, 'utf8')
       const reused = await runDev({
         argv: [],
@@ -1716,6 +2217,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         home: harness.home,
         packages: harness.packages,
         hindsight: false,
+        gitBundles: [],
         setupPackageDir: harness.setupPackageDir,
         runtimeVersion: '0.0.0',
         genCommand: harness.genCommand,
@@ -1733,11 +2235,27 @@ describe('runDev (fake CLI, no Harness installation)', () => {
     }
   }, 40_000)
 
-  it('drops reused legacy selections while a retired row target stays a no-op', async () => {
+  it('mirrors retired Desktop rows verbatim and drops reused dev-only selections', async () => {
     const harness = createHarness()
     const port = await freePort()
     harness.env.FAKE_PORT = String(port)
-    const devDir = join(harness.home, 'profiles', 'dev')
+    const devDir = join(harness.devHome, 'profiles', 'dev')
+    const desktopPatchPath = join(harness.home, 'profiles', 'desktop', 'cordis.patch.yml')
+    writeFileSync(
+      desktopPatchPath,
+      `${readFileSync(desktopPatchPath, 'utf8')}${[
+        '- id: dsh-setup-nuphus-mcp',
+        '  disabled: true',
+        '- id: dsh-setup-nuphus-guidance',
+        '  config: {}',
+        '- id: dsh-studio-nuphus-guidance',
+        '  disabled: false',
+        '- id: desktop-keep',
+        '  name: "@deepseek-ai/dsh-desktop-keep"',
+        '',
+      ].join('\n')}`,
+      'utf8',
+    )
     mkdirSync(devDir, { recursive: true })
     writeFileSync(
       join(devDir, 'package.json'),
@@ -1782,6 +2300,8 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         '  disabled: false',
         '- id: ui-chat',
         '  name: "@deepseek-ai/dsh-client-ui-chat"',
+        '- id: dev-only',
+        '  name: "@deepseek-ai/dsh-dev-only"',
         '',
       ].join('\n'),
       'utf8',
@@ -1795,6 +2315,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         home: harness.home,
         packages: harness.packages,
         hindsight: false,
+        gitBundles: [],
         setupPackageDir: harness.setupPackageDir,
         runtimeVersion: '0.0.0',
         genCommand: harness.genCommand,
@@ -1813,6 +2334,9 @@ describe('runDev (fake CLI, no Harness installation)', () => {
       expect(harness.logs.join('\n')).toContain(
         'removing @dsh-setup/plugin-nuphus-mcp from the dev profile',
       )
+      expect(harness.logs.join('\n')).toContain(
+        'removing @deepseek-ai/dsh-cua-bundle from the dev profile',
+      )
       const manifest = JSON.parse(readFileSync(join(devDir, 'package.json'), 'utf8')) as {
         dependencies: Record<string, string>
         dsh: { profile: { bundles: string[] } }
@@ -1826,13 +2350,14 @@ describe('runDev (fake CLI, no Harness installation)', () => {
       expect(manifest.dsh.profile.bundles).not.toContain('@dsh-setup/plugin-delegation-rules')
       expect(manifest.dependencies).not.toHaveProperty('@dsh-studio/plugin-nuphus-mcp')
       expect(manifest.dependencies).not.toHaveProperty('@dsh-setup/plugin-nuphus-mcp')
-      expect(manifest.dependencies['@deepseek-ai/dsh-cua-bundle']).toBe('0.2.2-rc.2')
+      expect(manifest.dependencies).not.toHaveProperty('@deepseek-ai/dsh-cua-bundle')
       expect(manifest.dependencies['huashu-design']).toBe('github:example/huashu#937')
       expect(manifest.dsh.profile.bundles).not.toContain('@dsh-studio/plugin-nuphus-mcp')
       expect(manifest.dsh.profile.bundles).not.toContain('@dsh-setup/plugin-nuphus-mcp')
-      expect(manifest.dsh.profile.bundles).toContain('@deepseek-ai/dsh-cua-bundle')
+      expect(manifest.dsh.profile.bundles).not.toContain('@deepseek-ai/dsh-cua-bundle')
       expect(manifest.dsh.profile.bundles).toContain('huashu-design')
-      // Retired row ids with no current counterpart remain inert in the patch.
+      // Retired rows from Desktop are copied verbatim; development-only rows
+      // from the previous run are replaced by the Desktop patch.
       const patch = readFileSync(join(devDir, 'cordis.patch.yml'), 'utf8')
       for (const id of [
         'dsh-setup-nuphus-mcp',
@@ -1841,6 +2366,8 @@ describe('runDev (fake CLI, no Harness installation)', () => {
       ]) {
         expect(patch).toContain(`- id: ${id}`)
       }
+      expect(patch).toContain('- id: desktop-keep')
+      expect(patch).not.toContain('- id: dev-only')
       entry.controller?.abort()
       expect(await entry.run).toBe(130)
       const hostPid = readPid(harness, 'host.pid')
@@ -1855,7 +2382,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
     const harness = createHarness()
     const port = await freePort()
     harness.env.FAKE_PORT = String(port)
-    const devDir = join(harness.home, 'profiles', 'dev')
+    const devDir = join(harness.devHome, 'profiles', 'dev')
     mkdirSync(devDir, { recursive: true })
     writeFileSync(
       join(devDir, 'package.json'),
@@ -1891,6 +2418,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         home: harness.home,
         packages: harness.packages,
         hindsight: false,
+        gitBundles: [],
         setupPackageDir: harness.setupPackageDir,
         runtimeVersion: '0.0.0',
         genCommand: harness.genCommand,
@@ -1912,8 +2440,10 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         dsh: { profile: { bundles: string[] } }
       }
       expect(manifest.dependencies['huashu-design']).toBe('github:example/huashu#937')
-      expect(manifest.optionalDependencies).toEqual({ 'unrelated-optional': '1.0.0' })
-      expect(manifest.devDependencies).toEqual({ 'unrelated-dev': '1.0.0' })
+      expect(manifest.optionalDependencies).toEqual({})
+      expect(manifest.devDependencies).toEqual({})
+      expect(output).toContain('removing unrelated-optional from the dev profile')
+      expect(output).toContain('removing unrelated-dev from the dev profile')
       expect(manifest.dsh.profile.bundles).not.toContain('@dsh-studio/plugin-nuphus-mcp')
       expect(manifest.dsh.profile.bundles).toContain('@dsh-studio/setup')
       expect(manifest.dsh.profile.bundles).toContain('huashu-design')
@@ -1946,6 +2476,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
             home,
             packages: listPluginPackages(),
             hindsight: false,
+            gitBundles: [],
             log: (line) => logs.push(line),
           }),
         ).rejects.toThrow(/unknown plugin/u)
@@ -1969,6 +2500,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         home: harness.home,
         packages: harness.packages,
         hindsight: false,
+        gitBundles: [],
         runtimeVersion: '0.0.0',
         genCommand: harness.genCommand,
         watcherCommand: harness.watcherCommand,
@@ -2008,6 +2540,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
         home: harness.home,
         packages: harness.packages,
         hindsight: false,
+        gitBundles: [],
         runtimeVersion: '0.0.0',
         genCommand: harness.genCommand,
         watcherCommand: harness.watcherCommand,
@@ -2043,6 +2576,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
       packages: harness.packages,
       setupPackageDir: harness.setupPackageDir,
       hindsight: false,
+      gitBundles: [],
       runtimeVersion: '0.0.0',
       genCommand: harness.genCommand,
       watcherCommand: harness.watcherCommand,
@@ -2076,7 +2610,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
       })
       entry.run = startDev(harness, entry, [])
       await waitFor(() => harness.logs.includes(`development page: http://127.0.0.1:${port}/`))
-      const patchPath = join(harness.home, 'profiles', 'dev', 'cordis.patch.yml')
+      const patchPath = join(harness.devHome, 'profiles', 'dev', 'cordis.patch.yml')
       const hostPid = readPid(harness, 'host.pid')
       const hostFile = join(harness.pluginDir, 'lib', 'index.js')
       const clientFile = join(harness.pluginDir, 'lib', 'client.js')
@@ -2141,7 +2675,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
     try {
       entry.run = startDev(harness, entry, [])
       await waitFor(() => harness.logs.includes(`development page: http://127.0.0.1:${port}/`))
-      const patchPath = join(harness.home, 'profiles', 'dev', 'cordis.patch.yml')
+      const patchPath = join(harness.devHome, 'profiles', 'dev', 'cordis.patch.yml')
       const settled = readFileSync(patchPath, 'utf8')
       writeFileSync(join(harness.stateDir, 'gen.fail'), 'fail\n', 'utf8')
       touch(join(harness.pluginDir, 'lib', 'index.js'), 5000)
@@ -2170,7 +2704,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
     try {
       entry.run = startDev(harness, entry, ['--plugin', 'plugin-alpha'])
       await waitFor(() => harness.logs.includes(`development page: http://127.0.0.1:${port}/`))
-      const patchPath = join(harness.home, 'profiles', 'dev', 'cordis.patch.yml')
+      const patchPath = join(harness.devHome, 'profiles', 'dev', 'cordis.patch.yml')
       mkdirSync(broken, { recursive: true })
       touch(join(harness.pluginDir, 'lib', 'index.js'), 5000)
       await waitFor(() => harness.logs.some((line) => line.includes('cannot read review state')))
@@ -2196,7 +2730,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
     harness.env.FAKE_PORT = String(port)
     const entry: ActiveRun = { controller: new AbortController() }
     const running: ActiveRun[] = [entry]
-    const patchPath = join(harness.home, 'profiles', 'dev', 'cordis.patch.yml')
+    const patchPath = join(harness.devHome, 'profiles', 'dev', 'cordis.patch.yml')
     try {
       let appeared = false
       entry.run = startDev(harness, entry, ['--plugin', 'plugin-alpha'], () => {
@@ -2237,10 +2771,11 @@ describe('runDev (fake CLI, no Harness installation)', () => {
     harness.env.FAKE_PORT = String(port)
     const entry: ActiveRun = { controller: new AbortController() }
     const running: ActiveRun[] = [entry]
-    const patchPath = join(harness.home, 'profiles', 'dev', 'cordis.patch.yml')
+    const patchPath = join(harness.devHome, 'profiles', 'dev', 'cordis.patch.yml')
     try {
       entry.run = startDev(harness, entry, ['--plugin', 'plugin-alpha'])
       await waitFor(() => harness.logs.includes(`development page: http://127.0.0.1:${port}/`))
+      await waitFor(() => existsSync(join(harness.stateDir, 'watcher.pid')))
       const oldHost = readPid(harness, 'host.pid')
       const watcherPid = readPid(harness, 'watcher.pid')
       chmodSync(patchPath, 0o444)
@@ -2271,7 +2806,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
       storeRun(harness.root, 'run-live')
       entry.run = startDev(harness, entry, ['--plugin', 'plugin-alpha'])
       await waitFor(() => harness.logs.includes(`development page: http://127.0.0.1:${port}/`))
-      const patchPath = join(harness.home, 'profiles', 'dev', 'cordis.patch.yml')
+      const patchPath = join(harness.devHome, 'profiles', 'dev', 'cordis.patch.yml')
       touch(join(harness.pluginDir, 'lib', 'index.js'), 5000)
       await waitFor(() => harness.logs.some((line) => line.includes('host rebuild deferred')))
       entry.controller?.abort()

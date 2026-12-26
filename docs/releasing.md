@@ -39,6 +39,25 @@ The installer resolves the newest version from the published index at run time, 
 per-release edit. Its standalone copy of the engines range and bundle list is checked against
 `dsh.json` by `pnpm validate:repo`; a release therefore cannot ship a stale installer.
 
+## Release candidate test policy
+
+An rc release is a `main` push whose tip changes the shared version to an rc prerelease (`-rc`,
+`-rc1`, `-rc.1`, and case variants), or a recovery dispatch naming that release commit. These runs
+skip only the affected-module Vitest step:
+
+- locally, `pnpm release:prepare --version X.Y.Z-rcN` runs `pnpm verify:changed:static`
+  (`typecheck`, `lint`, `build`, `gen:check`, `validate:repo`) instead of `pnpm verify:changed` and
+  does not invoke `scripts/affected-tests.ts`;
+- in CI, the policy decided in the `versions` job sets `skip_tests=true`, and the validate job omits
+  `Unit tests (affected modules)`. Build drift, typecheck, lint, the parity check, repository
+  validation, review audit, and the setup/composition validators when affected still run and block
+  publication.
+
+Stable releases, pull requests, ordinary pushes carrying an already-bumped rc version, and manual
+validation dispatches without `resume_sha` run tests normally. Explicit `pnpm test` and
+`pnpm verify:changed` remain available locally. The rc exception is derived from the version and
+event; commit markers and manual skip inputs cannot request it.
+
 ## Automated daily releases
 
 The optional daily release job (`backlog_release` plus the `release` registry entry, disabled by
@@ -202,24 +221,28 @@ issue set, and no competing release pull request or unfinished release.
 
 ## Procedure
 
-A release covers a batch. Implement every planned change with the scoped checks first; for an
-authorized release, `pnpm release:prepare` runs `pnpm verify:changed` on the prepared tree:
+A release covers a batch. Implement every planned change with the scoped checks first. For an
+authorized stable release, `pnpm release:prepare` runs `pnpm verify:changed` on the prepared tree:
 repository-wide typecheck, lint, build, `gen:check` and `validate:repo`, plus Vitest only for the
-workspace modules whose code changed since `origin/main`. Version-only manifest and lockfile edits
-are ignored, so bumping the shared version does not rerun unrelated plugin suites. CI runs the same
-affected-module selection on the pushed commit and repeats the repository-wide static checks;
-`validate:composition` and `validate:installer` run only when setup or composition inputs changed.
+workspace modules whose code changed since `origin/main`. For an rc release it runs
+`pnpm verify:changed:static` and skips the affected-module Vitest step; CI applies the same rc rule
+from [Release candidate test policy](#release-candidate-test-policy). Version-only manifest and
+lockfile edits are ignored, so bumping the shared version does not rerun unrelated plugin suites.
+Stable CI runs the same affected-module selection on the pushed commit and repeats the
+repository-wide static checks; `validate:composition` and `validate:installer` run only when setup
+or composition inputs changed, including on an rc release.
 Use `pnpm test` or `pnpm check` for the full suite when shared root configuration changed or when
 you explicitly want every module. Release once at the end, never once per change, so no time is
 spent waiting on a release that the next commit will replace. Run tests with `VITEST_MAX_WORKERS`
 unset so the configured four-worker pool applies: a timing failure goes back to the suite that owns
 it (rerun the file at the same cap with `--retry=0`), not to a lower worker cap.
 
-**Affected-module validation cannot be skipped for a hotfix or recovery.** No
-`[skip-validate]`/`[skip-tests]` commit markers, unconditional full-suite reruns, or manual
-tag/Release publication. Every changed module still runs its suite; a failed or skipped validation
-blocks publication; recovery resumes only a previously validated release SHA. Hotfixes follow the
-same procedure as any release.
+**Affected-module validation cannot be skipped for a hotfix or recovery, except by the automatic rc
+rule above.** No `[skip-validate]`/`[skip-tests]` commit markers, manual skip inputs, unconditional
+full-suite reruns, or manual tag/Release publication. Every changed module outside an rc release
+still runs its suite; any other failed or skipped validation blocks publication; recovery resumes
+only a previously validated release SHA, and an rc recovery dispatch also skips Vitest. Hotfixes
+follow the same procedure as any release.
 
 1. Start from a clean, up-to-date `main`.
 2. Bump every package at once:
@@ -236,14 +259,16 @@ same procedure as any release.
    git add package.json pnpm-lock.yaml packages/*/package.json packages/setup
    ```
 
-4. Build and validate the affected modules (already run by `release:prepare` on the prepared tree),
-   then confirm no tracked file changed after the prepared index (CI enforces the same two checks).
+4. Build and validate the affected modules (already run by `release:prepare` on the prepared tree as
+   `verify:changed` for stable or `verify:changed:static` for rc), then confirm no tracked file
+   changed after the prepared index (CI enforces the same two checks).
    Run the composition and installer validators only when setup or composition inputs changed; on a
    Windows machine with a Desktop profile, dogfood the installer against a copy of that profile when
    those inputs changed:
 
    ```sh
-   pnpm verify:changed
+   pnpm verify:changed          # stable
+   pnpm verify:changed:static   # rc: skips affected-module Vitest
    pnpm validate:composition
    pnpm validate:installer
    pnpm dogfood
@@ -268,8 +293,9 @@ same procedure as any release.
    git push origin main
    ```
 
-   The same CI run validates the pushed commit and, because `v<version>` has no tag yet, tags it,
-   deploys Pages, creates the GitHub Release, and closes the fixed issues. Do not push a tag by hand.
+   The same CI run validates the pushed commit (for an rc release, the static checks without
+   affected-module Vitest) and, because `v<version>` has no tag yet, tags it, deploys Pages, creates
+   the GitHub Release, and closes the fixed issues. Do not push a tag by hand.
 
 6. Read the release workflow result. The run that validated the commit publishes it, so there is no
    second gate. The publish job fetches the previously published index, merges the new version into

@@ -44,7 +44,6 @@ const ALWAYS_ON_SECTION_ORDER = 100
 
 const assetsDirectory = fileURLToPath(new URL('../assets/ponytail', import.meta.url))
 const skillFile = join(assetsDirectory, 'SKILL.md')
-const rulesFile = join(assetsDirectory, 'AGENTS.md')
 const lockFile = fileURLToPath(new URL('../ponytail.lock.json', import.meta.url))
 
 /** Row configuration accepted by the plugin; only an explicit false disables always-on. */
@@ -111,7 +110,7 @@ function skillAdapterNote(lock: PonytailLock): string {
     '',
     '---',
     '',
-    `DeepSeek Harness adapter: this skill was loaded from the packaged Ponytail prompt pinned at ${lock.upstream.tag} (${lock.upstream.repository}, MIT). Request a level in words ("ponytail lite", "ponytail ultra"); there is no /ponytail command in DeepSeek Harness.`,
+    `DeepSeek Harness adapter: this skill was loaded from the packaged Ponytail prompt pinned at ${lock.upstream.tag} (${lock.upstream.repository}, MIT). Full is the default level. Request a level in words ("ponytail lite", "ponytail ultra"); this adapter keeps no level state.`,
   ].join('\n')
 }
 
@@ -121,7 +120,7 @@ function alwaysOnFooter(lock: PonytailLock): string {
     '',
     '---',
     '',
-    `Always-on note: this ruleset is packaged from Ponytail ${lock.upstream.version} (${lock.upstream.repository}, MIT) and applies by default in this deployment. Say "stop ponytail" or "normal mode" to suspend it for the rest of the session. Levels (lite, full, ultra) are requested in words; there is no /ponytail command in DeepSeek Harness.`,
+    `Always-on note: this full skill is packaged from Ponytail ${lock.upstream.version} (${lock.upstream.repository}, MIT) and applies by default in this deployment. Say "stop ponytail" or "normal mode" to suspend it for the rest of the session. Levels (lite, full, ultra) are requested in words ("ponytail lite", "ponytail ultra"); full is the default and this adapter keeps no level state.`,
   ].join('\n')
 }
 
@@ -161,13 +160,13 @@ function createSkillProvider(lock: PonytailLock, adapterNote: string): SkillProv
   }
 }
 
-/** Register the always-on ruleset as a literal system-prompt section. */
+/** Register the full skill as a literal system-prompt section. */
 function registerAlwaysOnRuleset(ctx: Context, lock: PonytailLock): void {
-  const rules = readFileSync(rulesFile, 'utf8')
+  const skill = readFileSync(skillFile, 'utf8')
   const section: PromptSection = {
     name: ALWAYS_ON_SECTION_NAME,
     order: ALWAYS_ON_SECTION_ORDER,
-    text: `${rules}${alwaysOnFooter(lock)}`,
+    text: `${skill}${alwaysOnFooter(lock)}`,
     interpolate: false,
   }
   ctx.systemPrompt.section(section)
@@ -175,7 +174,7 @@ function registerAlwaysOnRuleset(ctx: Context, lock: PonytailLock): void {
 
 /**
  * Register the on-demand skill and, unless the row configures
- * `alwaysOn: false`, the always-on system-prompt section.
+ * `alwaysOn: false`, the always-on full-skill system-prompt section.
  */
 export function apply(ctx: Context, config: PonytailConfig = {}): void {
   const lock = readPonytailLock()

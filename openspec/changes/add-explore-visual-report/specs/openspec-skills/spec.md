@@ -61,9 +61,9 @@ The Explore addendum SHALL preserve project and user skill precedence and requir
 - **THEN** the lead agent preserves the chat answer and states that no report was produced
 - **AND** it does not present a missing or stale report as the result of the investigation
 
-#### Scenario: A local skill overrides the packaged adapter
+#### Scenario: A local skill overrides the DSH adapter
 
-- **GIVEN** a project or user skill named `answer-me-with-html` takes precedence over the packaged skill
+- **GIVEN** a project or user skill named `answer-me-with-html` takes precedence over the DSH adapter
 - **AND** the resolved skill lacks a compatible policy for offline rendering, workspace-confined writes, and bounded Explore prototypes
 - **WHEN** an Explore report is explicitly requested or qualifies for automatic rendering
 - **THEN** the lead agent respects the local skill's precedence and performs no report writes or rendering

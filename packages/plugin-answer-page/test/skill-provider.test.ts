@@ -1,19 +1,10 @@
-import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 
 const packageDir = fileURLToPath(new URL('..', import.meta.url))
-const assetsDir = join(packageDir, 'assets', 'answer-me-with-html')
-const skillAsset = readFileSync(join(assetsDir, 'SKILL.md'), 'utf8')
-
-interface LockFile {
-  upstream: { version: string; tag: string; repository: string; commit: string }
-}
-
-const lock = JSON.parse(readFileSync(join(packageDir, 'answer-page.lock.json'), 'utf8')) as LockFile
 
 interface SkillInvocationShape {
   modelInvocable: boolean
@@ -60,8 +51,8 @@ interface PluginModule {
   name: string
   inject: string[]
   apply: (ctx: FakeContext, config?: { alwaysOn?: boolean }) => void
-  registerAnswerPage: (ctx: FakeContext, directory: string) => void
-  assertVendoredBytes: (record: unknown, content: Uint8Array) => void
+  createSkillProvider: (directory: string) => SkillProviderShape
+  resolveUpstreamDirectory: (env?: NodeJS.ProcessEnv) => string | undefined
 }
 
 async function loadPlugin(): Promise<PluginModule> {
@@ -94,106 +85,48 @@ function createContext(): ContextHarness {
   return { ctx, providers, sections }
 }
 
-async function loadSkill(): Promise<{ definition: SkillDefinitionShape; suffix: string }> {
-  const plugin = await loadPlugin()
-  const { ctx, providers } = createContext()
-  plugin.apply(ctx)
-  const provider = providers[0]
-  if (provider === undefined) throw new Error('answer-page plugin registered no provider')
-  const candidate = (await provider.list())[0]
-  if (candidate === undefined) throw new Error('answer-page provider listed no candidate')
-  expect(candidate.content).toBeUndefined()
-  const definition = await provider.get(candidate, {})
-  if (definition === undefined) throw new Error('answer-page provider did not load its skill')
-  expect(definition.content.startsWith(skillAsset)).toBe(true)
-  return { definition, suffix: definition.content.slice(skillAsset.length) }
-}
-
 const FIXTURE_SKILL = [
   '---',
   'name: answer-me-with-html',
-  'description: fixture skill',
+  'description: fixture upstream skill',
   '---',
   '',
-  '# Fixture skill',
+  '# Fixture upstream skill',
+  '',
+  'Upstream instructions remain unchanged.',
   '',
 ].join('\n')
-const FIXTURE_RENDERER = '#!/usr/bin/env node\n// AM_HOME AM_NO_UPDATE_CHECK no-open fixture\n'
-const FIXTURE_COMMIT = 'f82dd6dce3ca95b0e565f8cffaf5eba23f4c995f'
 
-const fixtures: string[] = []
-
-afterEach(() => {
-  vi.unstubAllGlobals()
-})
+const fixtureHome = mkdtempSync(join(tmpdir(), 'answer-page-adapter-'))
+const fixtureProfile = join(fixtureHome, 'profiles', 'probe')
+const fixturePackage = join(fixtureProfile, 'node_modules', 'answer-me-with-html')
+const fixtureSkillDirectory = join(fixturePackage, 'skills', 'answer-me-with-html')
+mkdirSync(fixtureSkillDirectory, { recursive: true })
+writeFileSync(
+  join(fixturePackage, 'package.json'),
+  JSON.stringify({ name: 'answer-me-with-html', version: '0.0.0-fixture' }),
+)
+writeFileSync(join(fixtureSkillDirectory, 'SKILL.md'), FIXTURE_SKILL)
 
 afterAll(() => {
-  for (const fixture of fixtures) rmSync(fixture, { recursive: true, force: true })
+  rmSync(fixtureHome, { recursive: true, force: true })
 })
 
-interface FixtureOptions {
-  tamperRenderer?: boolean
-  omitRendererRecord?: boolean
-  omitRendererFile?: boolean
-  commit?: string
+/** The checkout has no installed answer-me-with-html package of its own. */
+function withoutProfileEnv(): NodeJS.ProcessEnv {
+  return { ...process.env, DSH_PROFILE_DIR: '', DSH_HOME: '', DSH_PROFILE: '' }
 }
 
-function fileRecord(
-  path: string,
-  content: string,
-): {
-  path: string
-  bytes: number
-  sha256: string
-} {
-  return {
-    path,
-    bytes: Buffer.byteLength(content),
-    sha256: createHash('sha256').update(content).digest('hex'),
-  }
-}
-
-function writeFixtureFile(directory: string, relative: string, content: string): void {
-  const file = join(directory, relative)
-  mkdirSync(dirname(file), { recursive: true })
-  writeFileSync(file, content)
-}
-
-interface Fixture {
-  dir: string
-  skillFile: string
-}
-
-/** Build a throwaway package directory whose lock drives the runtime checks. */
-function createFixture(options: FixtureOptions = {}): Fixture {
-  const dir = mkdtempSync(join(tmpdir(), 'answer-page-fixture-'))
-  fixtures.push(dir)
-  const skillFile = join(dir, 'assets', 'answer-me-with-html', 'SKILL.md')
-  writeFixtureFile(dir, 'assets/answer-me-with-html/SKILL.md', FIXTURE_SKILL)
-  if (options.omitRendererFile !== true) {
-    writeFixtureFile(
-      dir,
-      'assets/answer-me-with-html/scripts/am.mjs',
-      options.tamperRenderer === true ? `${FIXTURE_RENDERER}// tampered\n` : FIXTURE_RENDERER,
-    )
-  }
-  const files = [fileRecord('assets/answer-me-with-html/SKILL.md', FIXTURE_SKILL)]
-  if (options.omitRendererRecord !== true) {
-    files.push(fileRecord('assets/answer-me-with-html/scripts/am.mjs', FIXTURE_RENDERER))
-  }
-  files.sort((left, right) => left.path.localeCompare(right.path))
-  const fixtureLock = {
-    upstream: {
-      repository: 'https://github.com/QingYunA/answer-me-with-html',
-      version: '0.5.10',
-      tag: 'v0.5.10',
-      commit: options.commit ?? FIXTURE_COMMIT,
-    },
-    skill: { name: 'answer-me-with-html' },
-    files,
-  }
-  writeFileSync(join(dir, 'answer-page.lock.json'), `${JSON.stringify(fixtureLock, null, 2)}\n`)
-  return { dir, skillFile }
+async function loadSkill(): Promise<{ definition: SkillDefinitionShape; suffix: string }> {
+  const plugin = await loadPlugin()
+  const provider = plugin.createSkillProvider(fixtureSkillDirectory)
+  const candidate = (await provider.list())[0]
+  if (candidate === undefined) throw new Error('answer-page adapter listed no candidate')
+  expect(candidate.content).toBeUndefined()
+  const definition = await provider.get(candidate, {})
+  if (definition === undefined) throw new Error('answer-page adapter did not load its skill')
+  expect(definition.content.startsWith(FIXTURE_SKILL)).toBe(true)
+  return { definition, suffix: definition.content.slice(FIXTURE_SKILL.length) }
 }
 
 describe('answer-page plugin', () => {
@@ -203,25 +136,50 @@ describe('answer-page plugin', () => {
     expect(plugin.inject).toEqual(['skills', 'systemPrompt'])
   })
 
-  it('lists one catalog candidate with our proactive description and bundled rank', async () => {
+  it('lists nothing while the profile has no native answer-me-with-html bundle', async () => {
     const plugin = await loadPlugin()
-    const { ctx, providers } = createContext()
-    plugin.apply(ctx)
+    const env = withoutProfileEnv()
+    expect(plugin.resolveUpstreamDirectory(env)).toBeUndefined()
+    vi.stubEnv('DSH_PROFILE_DIR', '')
+    vi.stubEnv('DSH_HOME', '')
+    vi.stubEnv('DSH_PROFILE', '')
+    try {
+      const { ctx, providers } = createContext()
+      plugin.apply(ctx)
+      expect(providers).toHaveLength(1)
+      expect(await providers[0]?.list()).toEqual([])
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
 
-    expect(providers).toHaveLength(1)
-    const provider = providers[0]
-    expect(provider?.name).toBe('dsh-studio-answer-page')
-    const candidates = await provider?.list()
+  it('finds the upstream skill from the profile directory or DSH home', async () => {
+    const plugin = await loadPlugin()
+    expect(plugin.resolveUpstreamDirectory(withoutProfileEnv())).toBeUndefined()
+    expect(plugin.resolveUpstreamDirectory({ DSH_PROFILE_DIR: fixtureProfile })).toBe(
+      fixtureSkillDirectory,
+    )
+    expect(plugin.resolveUpstreamDirectory({ DSH_HOME: fixtureHome, DSH_PROFILE: 'probe' })).toBe(
+      fixtureSkillDirectory,
+    )
+  })
+
+  it('lists one installed-skill adapter with our proactive description and shadowing rank', async () => {
+    const plugin = await loadPlugin()
+    const provider = plugin.createSkillProvider(fixtureSkillDirectory)
+    const candidates = await provider.list()
     expect(candidates).toHaveLength(1)
-    const candidate = candidates?.[0]
+    const candidate = candidates[0]
+    expect(provider.name).toBe('dsh-studio-answer-page')
     expect(candidate).toMatchObject({
       name: 'answer-me-with-html',
       invocation: { modelInvocable: true, userInvocable: true },
       provider: 'dsh-studio-answer-page',
       source: 'bundled',
-      rank: 600,
-      resourceBase: { kind: 'directory' },
     })
+    // A user skill ranks 500 and the upstream bundled root ranks 600.
+    expect(candidate?.rank).toBeGreaterThan(500)
+    expect(candidate?.rank).toBeLessThan(600)
     expect(candidate?.description).toContain('Before composing a reply')
     expect(candidate?.description).toContain('Honor explicit page or visual explanation requests')
     expect(candidate?.description).toContain("Explore's text-only rules override automatic pages")
@@ -236,11 +194,12 @@ describe('answer-page plugin', () => {
     expect(candidate?.description).not.toContain('No always-on use')
     expect(candidate?.description).not.toContain('Use only when the user asks')
     expect(candidate?.description).not.toContain('Use it proactively and liberally')
-    expect(candidate?.resourceBase?.path.replaceAll('\\', '/')).toMatch(
-      /assets\/answer-me-with-html$/,
-    )
+    expect(candidate?.resourceBase).toEqual({
+      kind: 'directory',
+      path: fixtureSkillDirectory.replaceAll('\\', '/'),
+    })
     expect(String(candidate?.locator).replaceAll('\\', '/')).toMatch(
-      /assets\/answer-me-with-html\/SKILL\.md$/,
+      /skills\/answer-me-with-html\/SKILL\.md$/,
     )
   })
 
@@ -269,26 +228,13 @@ describe('answer-page plugin', () => {
     expect(optedOut.sections).toHaveLength(0)
   })
 
-  it('loads the vendored skill body only on get, followed by the adapter note', async () => {
-    const plugin = await loadPlugin()
-    const { ctx, providers } = createContext()
-    plugin.apply(ctx)
-    const provider = providers[0]
-    const candidate = (await provider?.list())?.[0]
-    expect(candidate).toBeDefined()
-    if (provider === undefined || candidate === undefined) return
-
-    expect(candidate.content).toBeUndefined()
-    const definition = await provider.get(candidate, {})
-    expect(definition?.name).toBe('answer-me-with-html')
-    const content = definition?.content ?? ''
-    expect(content.startsWith(skillAsset)).toBe(true)
-    const suffix = content.slice(skillAsset.length)
+  it('loads the installed skill body only on get, followed by the adapter note', async () => {
+    const { definition, suffix } = await loadSkill()
+    expect(definition.name).toBe('answer-me-with-html')
+    expect(definition.provider).toBe('dsh-studio-answer-page')
     expect(suffix.startsWith('\n\n---\n\n')).toBe(true)
-    expect(suffix).toContain(lock.upstream.version)
-    expect(suffix).toContain(lock.upstream.repository)
-    expect(suffix).toContain(lock.upstream.tag)
-    expect(suffix).toContain(lock.upstream.commit)
+    expect(suffix).toContain('installed from the separate answer-me-with-html bundle')
+    expect(suffix).toContain('installed upstream skill directory')
     expect(suffix).toContain('MIT')
     expect(suffix).toContain('<workspace>/.tmp/answers/<slug>.md')
     expect(suffix).toContain('render that file path')
@@ -425,13 +371,13 @@ describe('answer-page plugin', () => {
   it('preserves the chat answer when the skill or rendering is unavailable', async () => {
     const { suffix } = await loadSkill()
     expect(suffix).toContain(
-      'Availability and failed rendering: If `answer-me-with-html` is missing or the resolved skill lacks this offline adapter policy, respect project and user skill precedence, write no report artifacts, and do not invoke the packaged renderer directly; preserve the chat answer, say that no report was produced, and omit any report link or presentation card.',
+      'Availability and failed rendering: If `answer-me-with-html` is missing or the resolved skill lacks this offline adapter policy, respect project and user skill precedence, write no report artifacts, and do not invoke the installed renderer directly; preserve the chat answer, say that no report was produced, and omit any report link or presentation card.',
     )
     expect(suffix).toContain(
       'If the render still fails after two fixes, preserve the chat answer, answer in text and say that no page was produced, and omit any report link or presentation card; never present a missing or stale report, and leave any existing report unchanged rather than presenting it as the current result.',
     )
     expect(suffix).toContain(
-      'If Node.js is missing or older than 20, tell the user the renderer requires Node.js 20 or newer, write no report artifacts, and do not invoke the packaged renderer directly; preserve the chat answer, say that no report was produced, and omit any report link or presentation card; never present a missing or stale report, and leave any existing report unchanged rather than presenting it as the current result.',
+      'If Node.js is missing or older than 20, tell the user the renderer requires Node.js 20 or newer, write no report artifacts, and do not invoke the installed renderer directly; preserve the chat answer, say that no report was produced, and omit any report link or presentation card; never present a missing or stale report, and leave any existing report unchanged rather than presenting it as the current result.',
     )
   })
 
@@ -453,10 +399,7 @@ describe('answer-page plugin', () => {
 
   it('returns undefined for a skill it does not serve', async () => {
     const plugin = await loadPlugin()
-    const { ctx, providers } = createContext()
-    plugin.apply(ctx)
-    const provider = providers[0]
-    if (provider === undefined) return
+    const provider = plugin.createSkillProvider(fixtureSkillDirectory)
     const other = { name: 'other-skill' } as SkillCandidateShape
     expect(await provider.get(other, {})).toBeUndefined()
   })
@@ -467,57 +410,10 @@ describe('answer-page plugin', () => {
     })
     vi.stubGlobal('fetch', fetchSpy)
     const plugin = await loadPlugin()
-    const { ctx, providers } = createContext()
-    plugin.apply(ctx)
-    const provider = providers[0]
-    const candidate = (await provider?.list())?.[0]
-    if (provider !== undefined && candidate !== undefined) await provider.get(candidate, {})
+    const provider = plugin.createSkillProvider(fixtureSkillDirectory)
+    const candidate = (await provider.list())[0]
+    if (candidate !== undefined) await provider.get(candidate, {})
     expect(fetchSpy).not.toHaveBeenCalled()
-  })
-
-  it('rejects a tampered renderer while registering', async () => {
-    const plugin = await loadPlugin()
-    const fixture = createFixture({ tamperRenderer: true })
-    const { ctx, providers } = createContext()
-    expect(() => plugin.registerAnswerPage(ctx, fixture.dir)).toThrow(
-      /does not match its provenance record/u,
-    )
-    expect(providers).toHaveLength(0)
-  })
-
-  it('rejects malformed pin metadata', async () => {
-    const plugin = await loadPlugin()
-    const fixture = createFixture({ commit: 'not-a-commit' })
-    const { ctx } = createContext()
-    expect(() => plugin.registerAnswerPage(ctx, fixture.dir)).toThrow(/40-hex-digit commit/u)
-  })
-
-  it('rejects a lock that does not list the renderer', async () => {
-    const plugin = await loadPlugin()
-    const fixture = createFixture({ omitRendererRecord: true })
-    const { ctx } = createContext()
-    expect(() => plugin.registerAnswerPage(ctx, fixture.dir)).toThrow(/missing the vendored file/u)
-  })
-
-  it('rejects a lock-listed file that is missing', async () => {
-    const plugin = await loadPlugin()
-    const fixture = createFixture({ omitRendererFile: true })
-    const { ctx } = createContext()
-    expect(() => plugin.registerAnswerPage(ctx, fixture.dir)).toThrow(/missing vendored file/u)
-  })
-
-  it('rejects a skill body that changed after registration', async () => {
-    const plugin = await loadPlugin()
-    const fixture = createFixture()
-    const { ctx, providers } = createContext()
-    plugin.registerAnswerPage(ctx, fixture.dir)
-    const provider = providers[0]
-    const candidate = (await provider?.list())?.[0]
-    expect(candidate).toBeDefined()
-    if (provider === undefined || candidate === undefined) return
-    writeFileSync(fixture.skillFile, `${FIXTURE_SKILL}tampered\n`)
-    await expect(provider.get(candidate, {})).rejects.toThrow(
-      /does not match its provenance record/u,
-    )
+    vi.unstubAllGlobals()
   })
 })

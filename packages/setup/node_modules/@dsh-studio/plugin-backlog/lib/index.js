@@ -297,7 +297,7 @@ function scheduledReminderOf(exec) {
  * A tokenomics/performance-style scheduled job tool accepts only the prompt
  * delivered by the active schedule task bound to that job in this checkout.
  */
-async function scheduledJobPrompt(ctx, exec, jobId) {
+async function scheduledJobPrompt(exec, jobId, readSchedule) {
     const delivery = scheduledReminderOf(exec);
     if (delivery === undefined)
         return undefined;
@@ -313,7 +313,7 @@ async function scheduledJobPrompt(ctx, exec, jobId) {
         return undefined;
     let schedule;
     try {
-        schedule = ctx.get('schedule');
+        schedule = readSchedule();
     }
     catch {
         schedule = undefined;
@@ -639,7 +639,7 @@ export function apply(ctx) {
             resolveRoot: workspaceOf,
             readConfig,
             mainRoot: boundMainRoot,
-            callerPrompt: (exec) => scheduledJobPrompt(ctx, exec, TOKENOMICS_JOB),
+            callerPrompt: (exec) => scheduledJobPrompt(exec, TOKENOMICS_JOB, seams.schedule),
             callerSessionId: callerSessionIdOf,
             readWindows: (checkoutPath) => readTokenomicsWindowRecords(checkoutPath),
             evidenceService: tokenomicsEvidenceSource,
@@ -650,7 +650,7 @@ export function apply(ctx) {
             resolveRoot: workspaceOf,
             readConfig,
             mainRoot: boundMainRoot,
-            callerPrompt: (exec) => scheduledJobPrompt(ctx, exec, TOKENOMICS_JOB),
+            callerPrompt: (exec) => scheduledJobPrompt(exec, TOKENOMICS_JOB, seams.schedule),
             now: () => Date.now(),
             runStart: sessionStartOf,
             callerSessionId: callerSessionIdOf,

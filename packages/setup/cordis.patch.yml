@@ -181,6 +181,8 @@
       name: "@dsh-studio/plugin-rtk"
     - id: dsh-studio-rust
       name: "@dsh-studio/plugin-rust"
+    - id: dsh-studio-selection-sync
+      name: "@dsh-studio/plugin-selection-sync"
     - id: dsh-studio-serena-guidance
       name: "@dsh-studio/plugin-serena"
     - id: dsh-studio-session-retro

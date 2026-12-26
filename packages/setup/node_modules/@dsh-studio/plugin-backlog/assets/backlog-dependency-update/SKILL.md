@@ -75,6 +75,17 @@ scope, or behavior changed, route the update through the normal OpenSpec process
 `retire` (or stop the whole package as above) and do not mark the row ready. The Host
 refuses `huashu-design` readiness without this finding.
 
+For `answer-me-with-html`, include one finding with `capability` exactly `"adapter policy"` (case and
+spacing normalized) and `local` exactly `"@dsh-studio/plugin-answer-page"` or
+`"packages/plugin-answer-page/src/host/index.ts"`, comparing the new
+upstream `SKILL.md` and renderer flags with the DSH policy in
+`packages/plugin-answer-page/src/host/index.ts`: workspace-only draft and page paths, offline
+flags, stdin avoidance, verification and fallback, Explore prototypes, and the no-always-on
+boundary. Record `retain` with the comparison `gap` and `evidence` when the policy stays
+compatible; if triggers, render flow, or CLI flags changed, route the update through the normal
+OpenSpec process with `retire` (or stop the whole package as above) and do not mark the row ready.
+The Host refuses `answer-me-with-html` readiness without this finding.
+
 Never reuse stale evidence: if the fetched sha, row id, current value, or target differs, redo the
 research. Missing sources, an undecided finding, or an unjustified `retain` in any row blocks the
 whole batch. Completion stays blocked by stale or incomplete evidence even without a pull request.

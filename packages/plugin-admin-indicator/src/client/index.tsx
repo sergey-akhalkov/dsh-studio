@@ -504,9 +504,6 @@ const CSS = `
   outline: none;
   box-shadow: 0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
 }
-.dsh-admin-indicator[data-state="administrator"] {
-  color: var(--dsw-alias-brand-primary);
-}
 .dsh-admin-indicator svg {
   flex: none;
 }

@@ -3137,6 +3137,99 @@ describe('dependency issue fixes', () => {
     expect(report.deferred).toHaveLength(1)
     expect(report.deferred[0]).toMatchObject({ row: 'huashu-design', status: 'pending' })
   })
+
+  it('requires the answer-page adapter policy comparison before readiness', async () => {
+    const root = await tempRoot()
+    const oldSha = 'c'.repeat(40)
+    const newSha = 'd'.repeat(40)
+    await writeCheckout(root, {
+      fixtures: {
+        [DSH_JSON]: JSON.stringify({
+          installBundles: { git: [`github:QingYunA/answer-me-with-html#${oldSha}`] },
+        }),
+        'install.ps1': `$GitBundles = @(\n  'github:QingYunA/answer-me-with-html#${oldSha}'\n)\n`,
+      },
+      rows: [{ id: 'answer-me-with-html', shape: 'commit', pinned: oldSha }],
+    })
+    const harnessed = harness(root, {
+      rows: [
+        {
+          id: 'answer-me-with-html',
+          state: 'update',
+          current: oldSha,
+          target: newSha,
+          latest: 'v0.6.6',
+          detail: 'Update commit.',
+          releaseAvailable: true,
+        },
+      ],
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    await call(tool, { action: 'check', runId: 'run-1' })
+    const before = await snapshot(root)
+    const missingPolicy = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment('answer-me-with-html', oldSha, newSha)],
+    })
+    expect(missingPolicy).toMatchObject({ ok: false, reason: 'assessment' })
+    expect(String(missingPolicy.remedy)).toMatch(/adapter policy/u)
+    expect(changedFiles(before, await snapshot(root))).toEqual([])
+
+    const policyFinding = {
+      capability: 'adapter policy',
+      local: '@dsh-studio/plugin-answer-page',
+      decision: 'retain',
+      rationale:
+        'The upstream skill and CLI still accept the DSH workspace, offline, fallback, and Explore policy.',
+      gap: 'The upstream bundle does not define the DSH workspace-only or Explore delivery contract',
+      evidence:
+        'Compared the new SKILL.md triggers, render flow, and CLI flags with the answer-page adapter policy; they stay compatible',
+    }
+    for (const capability of ['adapter description', 'retention policy']) {
+      const unrelatedFinding = await call(tool, {
+        action: 'prepare',
+        runId: 'run-1',
+        assessments: [
+          assessment('answer-me-with-html', oldSha, newSha, [{ ...policyFinding, capability }]),
+        ],
+      })
+      expect(unrelatedFinding).toMatchObject({ ok: false, reason: 'assessment' })
+      expect(String(unrelatedFinding.remedy)).toMatch(/adapter policy/u)
+      expect(changedFiles(before, await snapshot(root))).toEqual([])
+    }
+    for (const local of [
+      'docs/answer-pages.md',
+      'answer-page-assets',
+      '@dsh-studio/plugin-answer-page-preview',
+    ]) {
+      const unrelatedLocal = await call(tool, {
+        action: 'prepare',
+        runId: 'run-1',
+        assessments: [
+          assessment('answer-me-with-html', oldSha, newSha, [{ ...policyFinding, local }]),
+        ],
+      })
+      expect(unrelatedLocal).toMatchObject({ ok: false, reason: 'assessment' })
+      expect(String(unrelatedLocal.remedy)).toMatch(/plugin-answer-page/u)
+      expect(changedFiles(before, await snapshot(root))).toEqual([])
+    }
+    const prepared = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment('answer-me-with-html', oldSha, newSha, [policyFinding])],
+    })
+    expect(prepared).toMatchObject({ ok: true, applied: [{ row: 'answer-me-with-html' }] })
+    const after = await snapshot(root)
+    expect(changedFiles(before, after)).toEqual([DSH_JSON, 'install.ps1', INVENTORY].sort())
+    expect(after.get(DSH_JSON)).toContain(newSha)
+    expect(after.get('install.ps1')).toContain(newSha)
+    const report = await reportOf(root)
+    expect(report.ownerActions ?? []).toEqual([])
+    expect(report.assessments[0]?.findings).toMatchObject([
+      { capability: 'adapter policy', decision: 'retain' },
+    ])
+  })
 })
 
 describe('installer, engine and machine procedures', () => {

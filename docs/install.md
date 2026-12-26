@@ -183,20 +183,25 @@ installer warns and finishes the rest of the setup; rerun it to retry the Codex 
 The list is the single source in [`dsh.json`](../dsh.json) (`installBundles`); the standalone installer
 contains its own copy, and repository validation fails if the two disagree.
 
-### Pinned third-party bundle
+### Pinned third-party bundles
 
-The installer also installs one third-party bundle from a commit-pinned git spec:
+The installer also installs two third-party bundles from commit-pinned git specs:
 [**huashu-design**](https://github.com/alchaincyf/huashu-design) (MIT, by 花叔) — an HTML-native
 design skill for prototypes, slides, infographics, App Store images, and motion. It is a skill, so
-it costs no prompt text per request: the catalog lists it, and its body loads only when invoked.
+it costs no prompt text per request: the catalog lists it, and its body loads only when invoked. The
+other is
+[**answer-me-with-html**](https://github.com/QingYunA/answer-me-with-html) (MIT, by QingYunA) — the
+native skill and self-contained HTML renderer behind Answer pages. Its separate
+`@dsh-studio/plugin-answer-page` adapter inside the setup adds the DSH catalog description, proactive
+trigger, workspace-only offline policy, and Explore contract.
 
-The bundle is not part of `@dsh-studio/setup`; it is a separate profile dependency that the installer
-adds with `dsh plugin add` and selects before the setup bundle, so the setup stays last. Keeping it
-separate keeps its 47 MB asset tree out of this repository and out of every setup install, and leaves
-the upstream package to own its skill provider and its own dependencies. The spec pins a commit, so
+Neither upstream bundle is part of `@dsh-studio/setup`; they are separate profile dependencies that
+the installer adds with `dsh plugin add` and selects before the setup bundle, so the setup stays last.
+Keeping them separate leaves each upstream package to own its skill provider, renderer or assets, and
+dependencies. The specs pin commits, so
 every machine installs the same tree; the profile records the package name, so a repository name that
 differs from it (or a scoped package) still selects correctly. [`dsh.json`](../dsh.json)
-(`installBundles.git`) is the source; the standalone installer carries the same spec, and
+(`installBundles.git`) is the source; the standalone installer carries the same specs, and
 `validate:repo` fails when they disagree or when the spec is not commit-pinned.
 
 A failed fetch (offline, GitHub unavailable, or still unfinished after 120 seconds) warns and the
@@ -227,6 +232,23 @@ new upstream SKILL.md frontmatter with the English description in
 and the skill name if they changed — the adapter is the catalog entry, so a pin bump that leaves it
 behind shows the previous scope — then run `pnpm build`, `pnpm gen`, and `pnpm validate:repo`.
 
+For `answer-me-with-html`, the setup mounts `@dsh-studio/plugin-answer-page` as an adapter over the
+installed native skill. It shadows the bundled catalog entry at rank 550 (a local user or project
+skill at 500 still wins), supplies the DSH description, appends the deployment policy to the
+installed upstream `SKILL.md`, and points the resource base at the installed skill directory so
+`scripts/am.mjs` resolves. It ships no upstream bytes and lists nothing when the native bundle is
+absent; `alwaysOn: false` keeps the installed skill and adapter and drops only the always-on trigger
+section. To move this pin, change the commit in `dsh.json` and `install.ps1`, compare the new upstream
+`SKILL.md` and renderer flags with the policy in `packages/plugin-answer-page/src/host/index.ts`, then
+run `pnpm build`, `pnpm gen`, and `pnpm validate:repo`. Removing the native bundle with
+`dsh plugin --profile desktop remove answer-me-with-html` leaves the adapter with no skill to list.
+
+The development host does not run the installer and mirrors a Desktop profile that may be stale or
+lack third-party bundles. `pnpm dev` therefore also installs and selects every commit-pinned spec in
+`dsh.json` → `installBundles.git` in the isolated development profile, including `answer-me-with-html`
+and `huashu-design`; a failed fetch warns, stale Desktop pins are replaced, and the requested setup
+target stays last.
+
 ## Manual install
 
 Use this path when you cannot run the installer, for example on a CLI-only machine.
@@ -245,10 +267,10 @@ Use this path when you cannot run the installer, for example on a CLI-only machi
 
 ![DeepSeek Harness Discover tab showing the dsh-setup market index with the setup bundle and plugin entries](images/discover-market.png)
 
-The full setup also ships two guidance bundles. The packaged Ponytail prompt is always on by default
-with its skill available on demand, and the first-party working contract is always on by default with
-two skills on demand. See [ponytail.md](ponytail.md) and [principles.md](principles.md) for the prompt
-cost, the `alwaysOn: false` opt-outs, and removal.
+The full setup also ships two guidance bundles. The full packaged Ponytail prompt is always on by
+default and its skill remains available on demand, and the first-party working contract is always on
+by default with two skills on demand. See [ponytail.md](ponytail.md) and [principles.md](principles.md)
+for the prompt cost, the `alwaysOn: false` opt-outs, and removal.
 
 Individual plugins are listed as their own entries. Installing one mounts only that plugin; use either
 the full setup or individual plugins for a given plugin, not both. The Ponytail entry behaves the same

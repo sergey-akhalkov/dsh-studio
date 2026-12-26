@@ -167,6 +167,16 @@ describe('admin indicator Client half', () => {
     expect(typeof calls.component).toBe('function')
   })
 
+  it('keeps the administrator label in the permission control text style', () => {
+    const code = readFileSync(join(packageDir, 'lib', 'client.js'), 'utf8')
+    const base = code.match(/\.dsh-admin-indicator \{([^}]*)\}/)?.[1]
+    expect(base).toContain('color: var(--dsw-alias-label-secondary)')
+    expect(base).toContain('font-size: 13px')
+    expect(base).toContain('font-weight: 500')
+    expect(base).toContain('line-height: 20px')
+    expect(code).not.toMatch(/\.dsh-admin-indicator\[data-state="administrator"\][^{]*\{[^}]*color/)
+  })
+
   it('re-registers its locale dictionary when the Client entry reloads', () => {
     const registration = loadClient()
     const module = registration.factory(() => ({}))

@@ -1,7 +1,7 @@
 {
   "name": "@dsh-studio/plugin-answer-page",
-  "version": "10.1.1",
-  "description": "Answer-page skill and one short always-on trigger section from a pinned answer-me-with-html release: the model writes a compact Markdown draft and renders one self-contained HTML page inside the workspace, offline",
+  "version": "11.0.0-rc4",
+  "description": "DSH adapter for the separately installed answer-me-with-html bundle: proactive trigger and offline workspace policy over the native skill and renderer",
   "license": "MIT",
   "icon": "./icon.svg",
   "type": "module",
@@ -24,14 +24,7 @@
     "lib/index.js",
     "lib/index.d.ts",
     "cordis.patch.yml",
-    "cordis.fragment.yml",
-    "assets/answer-me-with-html/LICENSE",
-    "assets/answer-me-with-html/SKILL.md",
-    "assets/answer-me-with-html/licenses/OFL-Bangers.txt",
-    "assets/answer-me-with-html/references/settings.md",
-    "assets/answer-me-with-html/references/video.md",
-    "assets/answer-me-with-html/scripts/am.mjs",
-    "answer-page.lock.json"
+    "cordis.fragment.yml"
   ],
   "engines": {
     "dsh": ">=0.2.2-rc.2 <0.3.0"

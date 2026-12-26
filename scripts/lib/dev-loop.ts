@@ -1,5 +1,5 @@
 import { homedir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute, join, relative, resolve } from 'node:path'
 import { type Document, isMap, isSeq, parse, parseDocument, type YAMLMap } from 'yaml'
 import type { CliResolution } from './cli.ts'
 import { patchRowIds } from './dogfood.ts'
@@ -16,8 +16,28 @@ import { SETUP_PACKAGE_NAME, type WorkspacePackage } from './workspace.ts'
 /** The profile the development command owns. Never `desktop`. */
 export const DEV_PROFILE = 'dev'
 
+/** Environment override for the development Harness home. */
+export const DEV_HOME_ENV = 'DSH_DEV_HOME'
+
+/** Suffix appended to the live home for the default development Harness home. */
+export const DEV_HOME_SUFFIX = '-dev'
+
 /** The shipped profile template a missing development profile is created from. */
 export const DEV_TEMPLATE = 'web'
+
+/** Root-level live-home settings copied into the development home. */
+export const ROOT_SETTING_FILES = [
+  '.credentials.yaml',
+  '.env',
+  'AGENTS.md',
+  'cordis.patch.yml',
+] as const
+
+/** Root-level live-home directories copied into the development home. */
+export const ROOT_SETTING_DIRS = ['skills'] as const
+
+/** Profile files owned by the runner or derived for the development profile. */
+export const PROFILE_MANAGED_FILES = ['package.json', 'cordis.patch.yml', 'pnpm-lock.yaml'] as const
 
 /** Flags the command accepts, named in every usage error. */
 export const ACCEPTED_FLAGS = '--plugin <name>, --refresh'
@@ -212,6 +232,43 @@ export function resolveHome(
   return configured === undefined || configured === '' ? fallback : configured
 }
 
+function isWithin(parent: string, child: string): boolean {
+  const rel = relative(parent, child)
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+
+/**
+ * Validate a development home against the live home and its Desktop profile.
+ * The development host needs its own root outside the live home. It must never
+ * resolve to a location that contains the live store, lies inside it, or can
+ * overwrite the Electron-owned Desktop profile.
+ */
+export function assertDevHome(liveHome: string, devHome: string): string {
+  const live = resolve(liveHome)
+  const dev = resolve(devHome)
+  if (dev === live || isWithin(dev, live) || isWithin(live, dev)) {
+    throw new Error(`the development home (${dev}) must be outside the live Harness home (${live})`)
+  }
+  return dev
+}
+
+/**
+ * Resolve the development Harness home. A non-empty `DSH_DEV_HOME` wins;
+ * otherwise the resolved live home gets the `-dev` suffix.
+ */
+export function resolveDevHome(
+  env: NodeJS.ProcessEnv,
+  liveHome: string = resolveHome(env),
+): string {
+  const live = resolve(liveHome)
+  const configured = env[DEV_HOME_ENV]?.trim()
+  const candidate =
+    configured === undefined || configured === ''
+      ? `${live}${DEV_HOME_SUFFIX}`
+      : resolve(configured)
+  return assertDevHome(live, candidate)
+}
+
 /** Paths of the development profile; `desktop` is refused by name. */
 export function devProfilePaths(
   home: string,
@@ -272,25 +329,71 @@ export function mirrorPlan(
   desktop: MirrorManifest | undefined,
   requested: string,
   managed: readonly string[],
-  local: readonly string[] = [],
 ): MirrorPlan | undefined {
   if (desktop === undefined) return undefined
   const desktopBundles = desktop.dsh?.profile?.bundles ?? []
   const bundles = desktopBundles.filter(
     (name) => name !== SETUP_PACKAGE_NAME && name !== requested && !managed.includes(name),
   )
-  // A selection the development profile added itself is user state, not drift:
-  // the desktop mirror must not erase it on the next launch.
-  for (const name of local) {
-    if (name === SETUP_PACKAGE_NAME || name === requested || managed.includes(name)) continue
-    if (desktopBundles.includes(name) || bundles.includes(name)) continue
-    bundles.push(name)
-  }
   bundles.push(requested)
   const installs = Object.entries(desktop.dependencies ?? {})
     .filter(([name]) => name !== SETUP_PACKAGE_NAME && !managed.includes(name))
     .map(([name, spec]) => ({ name, spec }))
   return { bundles, installs }
+}
+
+/** One installer-pinned third-party bundle the development profile also needs. */
+export interface PinnedDevBundle {
+  name: string
+  spec: string
+}
+
+/**
+ * Add the installer's pinned third-party bundles to a Desktop mirror plan.
+ * Their recorded specs replace any stale Desktop pins of the same package, and
+ * the requested workspace target remains last.
+ */
+export function withPinnedBundles(
+  plan: MirrorPlan,
+  pinned: readonly PinnedDevBundle[],
+  requested: string,
+): MirrorPlan {
+  const unique = [...new Map(pinned.map((entry) => [entry.name, entry])).values()]
+  const names = new Set(unique.map((entry) => entry.name))
+  return {
+    bundles: [
+      ...plan.bundles.filter((name) => name !== requested && !names.has(name)),
+      ...unique.map((entry) => entry.name),
+      requested,
+    ],
+    installs: [
+      ...plan.installs.filter((entry) => entry.name !== requested && !names.has(entry.name)),
+      ...unique,
+    ],
+  }
+}
+
+/**
+ * Direct dependencies a reused development profile must drop so it carries
+ * only the requested development target and the Desktop's mirrored
+ * dependencies. Existing desktop-owned dependencies are updated separately
+ * through the CLI; this list is limited to names outside that desired set.
+ */
+export function mirrorDependencyRemovals(
+  current: DirectDependencies | Readonly<Record<string, string>> | undefined,
+  mirror: MirrorPlan,
+  requested: string,
+): string[] {
+  const desired = new Set([requested, ...mirror.installs.map((entry) => entry.name)])
+  const fields = current as DirectDependencies | undefined
+  const names: string[] = []
+  for (const field of ['dependencies', 'optionalDependencies', 'devDependencies'] as const) {
+    for (const name of Object.keys(fields?.[field] ?? {})) {
+      if (desired.has(name) || names.includes(name)) continue
+      names.push(name)
+    }
+  }
+  return names
 }
 
 /** Remove every managed dependency or selection the requested mode does not want. */
@@ -504,20 +607,96 @@ export function patchText(existing: string | undefined, mode: 'setup' | 'plugin'
   return `${text}${separator}${entryText()}\n`
 }
 
+/** Browser-written fields the Desktop native shell does not persist for the Web host. */
+const WEB_OWNED_SETTINGS = [
+  {
+    id: 'locale',
+    name: '@deepseek-ai/dsh-client-locale',
+    field: 'preference',
+  },
+  {
+    id: 'ui-settings-general',
+    name: '@deepseek-ai/dsh-client-ui-settings-general',
+    field: 'welcomeNoticeVersion',
+  },
+] as const
+
 /**
- * The patch the development profile is rewritten from: a profile with no
- * entries of its own is seeded once from the Desktop patch, and one that holds
- * any keeps them. The running page writes its own settings — the chosen locale,
- * an acknowledged notice version — into this file, so reseeding on every start
- * would erase them.
+ * Read one page-written setting from a patch. Only the exact owning row and
+ * field count; unrelated user configuration is never carried from the old
+ * development patch into the Desktop copy.
+ */
+function webOwnedSetting(document: Document, id: string, name: string, field: string): unknown {
+  if (!isSeq(document.contents)) return undefined
+  for (let index = document.contents.items.length - 1; index >= 0; index -= 1) {
+    const item = document.contents.items[index]
+    if (!isMap(item) || item.get('id') !== id || item.get('name') !== name) continue
+    const value = document.getIn([index, 'config', field])
+    if (value !== undefined && value !== null) return value
+  }
+  return undefined
+}
+
+/**
+ * The patch the development profile is rewritten from. When the Desktop
+ * profile exists its current patch is the base on every start, so later
+ * Desktop settings still reach the Web host. The browser-owned language and
+ * preview-notice acknowledgement survive because the Desktop native shell
+ * never exposes them there: a value the Desktop copy does not carry is filled
+ * from the existing development patch. Without a Desktop profile the existing
+ * development patch (or the template) is used. The chosen source must be a
+ * YAML array before the runner rewrites it.
  */
 export function patchBaseText(
   existing: string | undefined,
   desktop: string | undefined,
 ): string | undefined {
-  const contents = parsePatch((existing ?? '').replaceAll('\r\n', '\n')).contents
-  const entries = isSeq(contents) ? contents.items.length : 0
-  return entries === 0 ? (desktop ?? existing) : existing
+  if (desktop === undefined) {
+    if (existing === undefined) return undefined
+    parsePatch(existing.replaceAll('\r\n', '\n'))
+    return existing
+  }
+  const desktopText = desktop.replaceAll('\r\n', '\n')
+  const base = parsePatch(desktopText)
+  if (existing === undefined) return desktop
+  const current = parsePatch(existing.replaceAll('\r\n', '\n'))
+  const additions: Array<{ id: string; name: string; config: Record<string, unknown> }> = []
+  const pending = new Map<string, { id: string; name: string; config: Record<string, unknown> }>()
+  let changed = false
+
+  for (const setting of WEB_OWNED_SETTINGS) {
+    const value = webOwnedSetting(current, setting.id, setting.name, setting.field)
+    if (value === undefined) continue
+    const items = isSeq(base.contents) ? base.contents.items : []
+    let target = -1
+    for (let index = items.length - 1; index >= 0; index -= 1) {
+      const item = items[index]
+      if (isMap(item) && item.get('id') === setting.id && item.get('name') === setting.name) {
+        target = index
+        break
+      }
+    }
+    if (target >= 0) {
+      const config = base.getIn([target, 'config'])
+      if (config === undefined || config === null) {
+        base.setIn([target, 'config'], { [setting.field]: value })
+        changed = true
+      } else if (isMap(config)) {
+        if (base.getIn([target, 'config', setting.field]) === undefined) {
+          base.setIn([target, 'config', setting.field], value)
+          changed = true
+        }
+      }
+      continue
+    }
+    const entry = pending.get(setting.id) ?? { id: setting.id, name: setting.name, config: {} }
+    entry.config[setting.field] = value
+    pending.set(setting.id, entry)
+  }
+  additions.push(...pending.values())
+  if (additions.length > 0) changed = true
+  for (const entry of additions) base.add(entry)
+  return changed ? withFinalNewline(String(base)) : desktop
 }
 
 /** Launcher arguments that boot the development host without opening a browser. */

@@ -78,8 +78,8 @@ substantive answer; every other explore guardrail still applies, so explore stil
 - Before writing any report, the lead checks that the resolved `answer-me-with-html` supplies a
   compatible offline adapter policy covering offline rendering, workspace-confined writes, and
   bounded Explore prototypes. Project and user skill precedence is preserved. With the compatible
-  shipped skill, the lead uses its standard renderer via `scripts/am.mjs`; a local override or a
-  missing/incompatible policy is never bypassed by calling the packaged renderer directly. If the
+  installed skill, the lead uses its standard renderer via `scripts/am.mjs`; a local override or a
+  missing/incompatible policy is never bypassed by calling another renderer directly. If the
   skill is missing, incompatible, or the runtime is unsupported, or rendering fails after the
   permitted retries, the lead preserves the chat answer, writes no report, states that no report was
   produced, leaves an existing report unchanged, and omits missing or stale links and cards.

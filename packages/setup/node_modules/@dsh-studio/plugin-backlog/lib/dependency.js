@@ -191,7 +191,6 @@ const NOTICE_CODEX_PIN = {
 };
 const OPENSPEC_LOCK = 'packages/plugin-openspec/openspec.lock.json';
 const PONYTAIL_LOCK = 'packages/plugin-ponytail/ponytail.lock.json';
-const ANSWER_PAGE_LOCK = 'packages/plugin-answer-page/answer-page.lock.json';
 const DOCS_INSTALL = 'docs/install.md';
 const INSTALL_PS1 = 'install.ps1';
 const DSH_JSON = 'dsh.json';
@@ -216,16 +215,6 @@ const PONYTAIL_SCRIPT = {
         target,
     ],
     label: ({ target }) => `pnpm ponytail:update --version ${target}`,
-};
-const ANSWER_PAGE_SCRIPT = {
-    kind: 'script',
-    program: 'pnpm',
-    args: ({ target }) => [
-        'answer-page:update',
-        '--version',
-        target,
-    ],
-    label: ({ target }) => `pnpm answer-page:update --version ${target}`,
 };
 const CODEX_FORK_SCRIPT = {
     kind: 'script',
@@ -255,7 +244,7 @@ const VERIFIES = {
     'openspec-assets': vitestVerify('packages/plugin-openspec/test/skill-provider.test.ts'),
     'openspec-cli': vitestVerify('packages/plugin-openspec/test/skill-provider.test.ts'),
     'ponytail-assets': vitestVerify('packages/plugin-ponytail/test'),
-    'answer-page-assets': vitestVerify('packages/plugin-answer-page/test'),
+    'answer-me-with-html': vitestVerify('packages/plugin-answer-page/test'),
     'huashu-design': vitestVerify('packages/plugin-huashu-design/test'),
     'hindsight-package': vitestVerify('packages/plugin-hindsight/test/host.test.ts'),
     'hindsight-embed': commandVerify('hindsight-embed', ['--version']),
@@ -361,12 +350,13 @@ const PROCEDURES = new Map([
         script: 'ponytail:update',
     },
     {
-        row: 'answer-page-assets',
-        documents: [{ path: ANSWER_PAGE_LOCK, before: '"version": "', after: '"' }],
-        inventory: [inventoryPin('answer-page-assets', 'pinned: ')],
+        row: 'answer-me-with-html',
+        documents: [
+            docPin(DSH_JSON, 'github:QingYunA/answer-me-with-html#', '"'),
+            docPin(INSTALL_PS1, 'github:QingYunA/answer-me-with-html#', "'"),
+        ],
+        inventory: [inventoryPin('answer-me-with-html', 'pinned: ')],
         steps: REPO_STEPS,
-        commands: [ANSWER_PAGE_SCRIPT],
-        script: 'answer-page:update',
     },
     {
         row: 'huashu-design',
@@ -1563,11 +1553,23 @@ function resolveAssessments(report, input) {
  * normal OpenSpec process through the retire decision.
  */
 function procedureAssessmentRemedy(rowId, record) {
-    if (rowId !== 'huashu-design')
-        return undefined;
-    const compared = record.findings.some((finding) => /description/iu.test(finding.capability) && /huashu-design/iu.test(finding.local));
-    if (!compared) {
+    if (rowId === 'huashu-design') {
+        const compared = record.findings.some((finding) => /description/iu.test(finding.capability) && /huashu-design/iu.test(finding.local));
+        if (compared)
+            return undefined;
         return 'Row "huashu-design" assessment must compare the new upstream SKILL.md with the adapter DESCRIPTION in packages/plugin-huashu-design/src/host/index.ts and record a finding whose capability is "adapter description" and whose local names the huashu-design adapter; use retain with the comparison evidence when the description stays in sync, or retire to route changed triggers or scope through the normal OpenSpec process';
+    }
+    if (rowId === 'answer-me-with-html') {
+        const compared = record.findings.some((finding) => {
+            const capability = finding.capability.trim().toLowerCase().replace(/\s+/gu, ' ');
+            const local = finding.local.trim().replaceAll('\\', '/').replace(/^\.\//u, '');
+            return (capability === 'adapter policy' &&
+                (local === '@dsh-studio/plugin-answer-page' ||
+                    local === 'packages/plugin-answer-page/src/host/index.ts'));
+        });
+        if (compared)
+            return undefined;
+        return 'Row "answer-me-with-html" assessment must compare the new upstream SKILL.md with the DSH adapter policy in packages/plugin-answer-page/src/host/index.ts and record a finding whose capability is exactly "adapter policy" and whose local is "@dsh-studio/plugin-answer-page" or "packages/plugin-answer-page/src/host/index.ts"; use retain with the comparison evidence when the policy stays compatible, or retire to route changed triggers, render flow, or CLI flags through the normal OpenSpec process';
     }
     return undefined;
 }
@@ -2619,7 +2621,7 @@ function dependencyOwnedPath(report, path) {
             'openspec-assets': ['packages/plugin-openspec/'],
             'openspec-cli': ['packages/plugin-openspec/'],
             'ponytail-assets': ['packages/plugin-ponytail/'],
-            'answer-page-assets': ['packages/plugin-answer-page/'],
+            'answer-me-with-html': ['packages/plugin-answer-page/'],
             'codex-fork': ['packages/plugin-codex-subagent/'],
             'huashu-design': ['packages/plugin-huashu-design/'],
             'openai-codex': ['packages/plugin-codex-subagent/'],
@@ -3519,7 +3521,7 @@ export function buildDependencyTool(seams) {
             assessments: {
                 type: 'array',
                 items: { type: 'object', additionalProperties: true },
-                description: 'One upstream-replacement assessment per selected row for "prepare": row, sha, current, target, sources, and either comparison "no-overlap" or comparison "findings" with a findings list. Each finding requires capability, local, decision ("retire" or "retain"), and rationale; retire also requires replacement (optional change, pullRequest, evidence), and retain requires gap and evidence. A huashu-design assessment must include a finding whose capability names the adapter description and whose local names the huashu-design adapter; use retain when the description stays in sync or retire when changed triggers or scope follow the normal OpenSpec process.',
+                description: 'One upstream-replacement assessment per selected row for "prepare": row, sha, current, target, sources, and either comparison "no-overlap" or comparison "findings" with a findings list. Each finding requires capability, local, decision ("retire" or "retain"), and rationale; retire also requires replacement (optional change, pullRequest, evidence), and retain requires gap and evidence. A huashu-design assessment must include a finding whose capability names the adapter description and whose local names the huashu-design adapter; use retain when the description stays in sync or retire when changed triggers or scope follow the normal OpenSpec process. An answer-me-with-html assessment must include a finding whose capability is exactly "adapter policy" and whose local is "@dsh-studio/plugin-answer-page" or "packages/plugin-answer-page/src/host/index.ts"; use retain when the policy stays compatible or retire to route changed triggers, render flow, or CLI flags through the normal OpenSpec process.',
             },
             expectedBranch: {
                 type: 'string',
