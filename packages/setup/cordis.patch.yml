@@ -82,8 +82,6 @@
       name: "@dsh-studio/plugin-mcp-lazy"
       config:
         servers: []
-    - id: dsh-studio-notifications
-      name: "@dsh-studio/plugin-notifications"
     - id: dsh-studio-observability
       name: "@dsh-studio/plugin-observability"
     - id: dsh-studio-openspec

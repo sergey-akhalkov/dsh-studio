@@ -236,6 +236,32 @@ export const INVENTORY = {
             "risk": "The upstream skill is Chinese-only; the adapter description and trigger words must move with the pin."
         },
         {
+            "id": "dsh-notify-me",
+            "name": "dsh-notify-me bundle",
+            "usedBy": "Session notifications",
+            "group": "bundled",
+            "shape": "commit",
+            "pinned": "7c76c685f199935f6740e4923e992036bc34a37c",
+            "source": {
+                "kind": "github",
+                "repository": "chromoany/dsh-notify-me"
+            },
+            "owner": {
+                "document": "dsh.json",
+                "field": "installBundles.git[2]"
+            },
+            "update": {
+                "class": "edit",
+                "command": "Edit `dsh.json` and `install.ps1` (GitBundles): pin the bundle to {target}",
+                "followUp": [
+                    "Set the `dsh-notify-me` entry in `packages/plugin-dependencies/dependencies.yml` to `{target}` before regenerating.",
+                    "Review the upstream notification and host-helper changes against the supported DSH range.",
+                    "Run `pnpm gen` and `pnpm validate:repo`."
+                ]
+            },
+            "risk": "The upstream bundle ships native Windows and macOS notification helpers and optional network push; review its version changes and DSH compatibility."
+        },
+        {
             "id": "hindsight-package",
             "name": "Hindsight coding agents",
             "usedBy": "Hindsight",

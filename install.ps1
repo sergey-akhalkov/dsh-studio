@@ -163,7 +163,8 @@ $RegistryBundles = @('@deepseek-ai/dsh-subagent-codex')
 # after the install, never from the spec.
 $GitBundles = @(
   'github:alchaincyf/huashu-design#937113133ae446a69ea19d4ceed6cbd2ed3c7735',
-  'github:QingYunA/answer-me-with-html#0cb929d89232ab64a70c96620410f026a43b087a'
+  'github:QingYunA/answer-me-with-html#0cb929d89232ab64a70c96620410f026a43b087a',
+  'github:chromoany/dsh-notify-me#7c76c685f199935f6740e4923e992036bc34a37c'
 )
 # END REPOSITORY METADATA
 

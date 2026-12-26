@@ -585,6 +585,12 @@ index.
   `<source>:<path>#<40-hex commit>`
 - **THEN** repository validation fails and names the offending spec
 
+#### Scenario: Default session notifier
+
+- **WHEN** the installer runs against a profile that does not yet have `dsh-notify-me`
+- **THEN** it installs the declared commit-pinned bundle, selects `dsh-notify-me` before the setup
+  bundle, and the composed profile contains the upstream notification row
+
 ### Requirement: Project identity and row namespace
 
 The repository SHALL carry the `dsh-studio` identity in every current namespace: the repository

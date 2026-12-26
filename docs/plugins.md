@@ -779,70 +779,16 @@ coordinator chats and board records readable.
 
 ## Session notifications
 
-[`packages/plugin-notifications`](../packages/plugin-notifications) is a client-only bundle mounted as
-row `dsh-studio-notifications`; it adds no Host service, no network call, and no stored session text.
-It reads the client `uiSession` status that already drives the sidebar state dot (the `sessions.list`
-catalog is the fallback for a finished turn) and delivers on both the Web GUI and the Desktop app.
+Session attention comes from the pinned upstream [`dsh-notify-me`](https://github.com/chromoany/dsh-notify-me)
+bundle (MIT, by chromoany), installed by default from `dsh.json` → `installBundles.git`. It signals a
+finished turn and a waiting approval, plan review, or question through native system notifications, a
+sound, and a title marker on the Web GUI and Desktop; on Windows Desktop an approval can be answered
+from the toast. Its settings live under **Settings → Notifications**. The optional external push and
+host-side fallback stay off by default. See [install](install.md#pinned-third-party-bundles).
 
-**Two triggers.** A root session that goes from running to not running signals after a 2 s debounce.
-Every observed restart cancels the pending signal and the next stop gets a new full window, so a turn
-continued inside the window stays quiet; a goal resumed only after the 60 s `goal-continuity` watchdog
-can signal again, which bounds the finished guarantee. A pending approval, question, or plan review
-signals immediately, keyed by the session and the interaction key; replacing one interaction with
-another keeps one actionable notification, and answering it in another tab or client closes the
-notification and its title contribution without a new signal. Only catalog roots signal: a session with a parent or a
-subagent origin is ignored, while a seeded fork carries no lineage and is therefore treated as a
-root.
-
-**Three channels with one job each.** A system notification, a synthesized two-tone sound, and an
-`(n)` page-title counter; the plugin renders no in-app card. A session counts as viewed only while
-the document is visible and focused, the main panel shows a conversation, and that conversation is
-the affected session — a new question, approval, plan review, or finished turn there delivers nothing
-at all. Anywhere else — another chat, another panel such as Settings, an unfocused window, or a
-hidden document (`document.visibilityState === 'hidden'` counts as hidden even when the platform
-still reports focus) — posts one system notification; on Windows Desktop a question in chat A while B
-or Settings is focused shows one native toast for A and leaves B selected. When the browser
-permission is unset or denied, the system switch is off, the interface is missing, or the post fails,
-only that attempt is dropped: the title trace, and the sound when it is enabled, unlocked, and within
-its rate limit, carry the signal. A short finished turn plays no sound when its toast was posted; a
-failed post sounds, and a turn longer than 15 s sounds even when posted (a turn already running when
-the page loaded counts as long). Waiting notifications are sticky and survive viewing until the
-interaction is answered or gone; dismissing one clears neither the pending state nor the title trace,
-and answering the interaction closes its tagged notification. A finished notification may expire
-while its title trace remains. With no toast and no sound left, the title alone carries the signal.
-
-**Session title and fixed event body.** The system notification uses the session title as its title
-— the same title the window already shows — and one fixed event line as its body: approval, question,
-plan review, or turn finished. A summary uses only an integer count. The body never adds message
-text, tool output, a path, or a credential; a generated title can repeat prompt content, the same
-exposure as the window title. The session id travels in the activation handler, not in the visible
-payload. A click calls `window.focus()`; for a single-session signal it then opens that session when
-the client's `uiWorkspace.openSession` service is available, and fronts only the window otherwise. A
-summary click only fronts the window and opens nothing. Showing a replacement for the same tag closes
-the previous notification, so a duplicated signal yields one notification. On the Desktop, a window
-hidden in the tray is restored by the tray, not by the page, so activation changes what the window
-shows when it returns.
-
-**Coalescing and rechecks.** Finished signals inside 5 s coalesce into one summary; waiting signals
-never coalesce. One sound plays per 5 s rate-limit window when at least one member qualifies, and a
-mixed burst shows one finished summary plus separate waiting notifications. A session observed as viewed is
-removed from a queued burst immediately, and before any coalesced burst is emitted the master switch
-and the visible conversation are rechecked, sessions now viewed are dropped, the count is recomputed,
-and an empty batch delivers nothing.
-
-**Preferences.** Settings → General gets one row with the master, sound, and system switches, plus
-one control that requests the browser permission while it is unset and the denied reason when it is
-blocked. Turning the system switch off leaves a signal that fires while the window is away to the
-sound and the title trace. All three default on and persist in the page under `dsh-setup-notifications`; a malformed
-value resets, and a blocked or missing page store falls back to the three in-memory defaults so
-delivery and changes keep working for the current page. The sound stays silent until the first click
-or key press unlocks the audio context.
-
-**Limits.** Clients of one origin are not coordinated: each open tab decides and delivers
-independently, so two tabs may notify for the same event; keep one client open. A closed page
-delivers nothing, and remote or phone delivery belongs to the [Telegram bridge](telegram.md). The row
-is enabled by default and needs no configuration; disabling it is the rollback.
-
+The former in-repo `@dsh-studio/plugin-notifications` bundle and its `dsh-studio-notifications` row
+are removed. A profile patch entry on that row is inert; a profile that selected the standalone bundle
+removes it with `dsh plugin --profile <name> remove @dsh-studio/plugin-notifications`.
 ## Observability view
 
 [`packages/plugin-observability`](../packages/plugin-observability) adds an **Observability** tab
@@ -2162,7 +2108,7 @@ The runner also installs and selects every commit-pinned third-party bundle decl
 stale or lacks them. These recorded pins replace stale Desktop pins of the same package, stay in the
 mirrored bundle order before the requested workspace target, and are not removed by the next
 Desktop-authoritative reconciliation. A failed optional fetch warns and leaves the rest of
-development usable. This makes `answer-me-with-html` and `huashu-design` available by default
+development usable. This makes `dsh-notify-me`, `answer-me-with-html`, and `huashu-design` available by default
 without running `install.ps1` or writing the live home.
 
 Session and runtime state is never copied. `sessions/`, `storages/`, `attachments/`, `cache/`,

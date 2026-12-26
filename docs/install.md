@@ -76,7 +76,7 @@ The script:
 3. Enables the shipped bundles the setup expects by appending their names to `dsh.profile.bundles` —
    exactly the operation behind the **Plugins** toggles. A shipped bundle the installed DSH version no
    longer provides is dropped by the CLI's compose step; the installer warns and continues without it.
-   The profile patch is not touched. It also installs the pinned third-party bundle described below.
+   The profile patch is not touched. It also installs the pinned third-party bundles described below.
 4. Resolves the setup from the pinned release commit with a filtered, sparse Git fetch of just that
    package, then installs the locally packed archive. A slow link therefore never has to download the
    full repository history; the fetched version and archive bytes are verified before anything changes.
@@ -185,19 +185,26 @@ contains its own copy, and repository validation fails if the two disagree.
 
 ### Pinned third-party bundles
 
-The installer also installs two third-party bundles from commit-pinned git specs:
+The installer also installs three third-party bundles from commit-pinned git specs:
 [**huashu-design**](https://github.com/alchaincyf/huashu-design) (MIT, by 花叔) — an HTML-native
 design skill for prototypes, slides, infographics, App Store images, and motion. It is a skill, so
 it costs no prompt text per request: the catalog lists it, and its body loads only when invoked. The
-other is
+next is
 [**answer-me-with-html**](https://github.com/QingYunA/answer-me-with-html) (MIT, by QingYunA) — the
 native skill and self-contained HTML renderer behind Answer pages. Its separate
 `@dsh-studio/plugin-answer-page` adapter inside the setup adds the DSH catalog description, proactive
-trigger, workspace-only offline policy, and Explore contract.
+trigger, workspace-only offline policy, and Explore contract. The third is
+[**dsh-notify-me**](https://github.com/chromoany/dsh-notify-me) (MIT, by chromoany) — the default
+session notifier. It reports finished turns and waiting approvals, plan reviews, and questions through
+native system notifications, sounds, and a title marker on the Web GUI and Desktop, and registers its
+own settings under **Settings → Notifications**. Notifications for the conversation in view stay
+quiet, and Windows Desktop can answer an approval from its native toast. Its optional external push
+and host-side fallback stay off unless configured in the profile patch. It replaces the removed
+`@dsh-studio/plugin-notifications` bundle.
 
-Neither upstream bundle is part of `@dsh-studio/setup`; they are separate profile dependencies that
+None of the upstream bundles is part of `@dsh-studio/setup`; they are separate profile dependencies that
 the installer adds with `dsh plugin add` and selects before the setup bundle, so the setup stays last.
-Keeping them separate leaves each upstream package to own its skill provider, renderer or assets, and
+Keeping them separate leaves each upstream package to own its skill provider, renderer, helpers or assets, and
 dependencies. The specs pin commits, so
 every machine installs the same tree; the profile records the package name, so a repository name that
 differs from it (or a scoped package) still selects correctly. [`dsh.json`](../dsh.json)
@@ -208,7 +215,7 @@ A failed fetch (offline, GitHub unavailable, or still unfinished after 120 secon
 installation continues without the bundle; rerunning the installer retries it. To remove it, close
 DeepSeek Harness and run
 `dsh plugin --profile desktop remove huashu-design`, which drops both the dependency and the
-selection.
+selection. The same command with `dsh-notify-me` or `answer-me-with-html` removes those bundles.
 
 The skill detects its own environment and names the missing capability instead of failing silently.
 Screenshots, PPTX export, and MP4 rendering need a Chromium that Playwright can launch — after
@@ -245,8 +252,8 @@ run `pnpm build`, `pnpm gen`, and `pnpm validate:repo`. Removing the native bund
 
 The development host does not run the installer and mirrors a Desktop profile that may be stale or
 lack third-party bundles. `pnpm dev` therefore also installs and selects every commit-pinned spec in
-`dsh.json` → `installBundles.git` in the isolated development profile, including `answer-me-with-html`
-and `huashu-design`; a failed fetch warns, stale Desktop pins are replaced, and the requested setup
+`dsh.json` → `installBundles.git` in the isolated development profile, including `dsh-notify-me`,
+`answer-me-with-html`, and `huashu-design`; a failed fetch warns, stale Desktop pins are replaced, and the requested setup
 target stays last.
 
 ## Manual install
@@ -276,10 +283,11 @@ Individual plugins are listed as their own entries. Installing one mounts only t
 the full setup or individual plugins for a given plugin, not both. The Ponytail entry behaves the same
 way whether it arrives with the setup or on its own.
 
-The market path does not add the pinned third-party bundle: install it with the same command the
+The market path does not add the pinned third-party bundles: install them with the same commands the
 installer runs (with DeepSeek Harness closed):
 
 ```sh
+dsh plugin --profile desktop add "github:chromoany/dsh-notify-me#7c76c685f199935f6740e4923e992036bc34a37c"
 dsh plugin --profile desktop add "github:alchaincyf/huashu-design#937113133ae446a69ea19d4ceed6cbd2ed3c7735"
 ```
 
@@ -516,7 +524,6 @@ id not listed here in its old spelling.
 | `dsh-setup-issue-triage`        | `dsh-studio-issue-triage`        |
 | `dsh-setup-loop-guard`          | `dsh-studio-loop-guard`          |
 | `dsh-setup-mcp-lazy`            | `dsh-studio-mcp-lazy`            |
-| `dsh-setup-notifications`       | `dsh-studio-notifications`       |
 | `dsh-setup-observability`       | `dsh-studio-observability`       |
 | `dsh-setup-openspec`            | `dsh-studio-openspec`            |
 | `dsh-setup-ponytail`            | `dsh-studio-ponytail`            |
@@ -826,5 +833,5 @@ be combined with this row.
 - Your own agent skills and instructions: they live in `~/.agents` and are consumed independently.
   The setup does ship packaged third-party content: the Ponytail prompt, whose vendored bytes and
   upstream pin are documented in [ponytail.md](ponytail.md), and the OpenSpec core skills, documented
-  in [openspec.md](openspec.md); the installer additionally installs the pinned third-party
-  `huashu-design` bundle described above. Removal steps for every opt-out are in those sections.
+  in [openspec.md](openspec.md); the installer additionally installs the pinned third-party bundles
+  described above. Removal steps for every opt-out are in those sections.
