@@ -22199,7 +22199,7 @@ export function apply(ctx, config = {}, observers) {
             const observationController = stopObservationControllers.get(baseKey);
             stopObservationControllers.delete(baseKey);
             const externalRevision = closeExternalRevision(workspace, sessionId, turn);
-            const coreRevision = closeCoreRevision(workspace, sessionId, turn);
+            let coreRevision = closeCoreRevision(workspace, sessionId, turn);
             submitRuntimeEvent(workspace, 'turn/stopping', { turn, generation }, { sessionId, turnId: String(turn) });
             const closeRevision = { generation, revision: externalRevision };
             const consumePreparedClose = (revision = closeRevision) => {
@@ -22674,6 +22674,82 @@ export function apply(ctx, config = {}, observers) {
                                     expire();
                                     return;
                                 }
+                                const lateDefinitions = await definitionsFor(workspace);
+                                const lateMetrics = turnMetrics.get(sessionId);
+                                const lateFacts = closeTurnFacts.get(timeoutTurnKey(workspace, sessionId, turn));
+                                const lateCurrent = lateMetrics !== undefined && lateMetrics.turn === turn
+                                    ? lateMetrics
+                                    : lateFacts;
+                                const lateCalls = (sessionToolCalls.get(sessionId) ?? []).filter((call) => call.turn === undefined || call.turn === turn);
+                                const lateSteps = turnSteps.get(sessionId) ?? lateFacts?.steps ?? 0;
+                                const lateEvent = {
+                                    kind: 'turn.stopping',
+                                    subject: 'stop-attempt',
+                                    workspace,
+                                    session: sessionId,
+                                    turn,
+                                };
+                                const lateSeen = seen.get(sessionId) ?? new Map();
+                                seen.set(sessionId, lateSeen);
+                                for (const definition of lateDefinitions) {
+                                    if (definition.trigger.mode !== 'active' ||
+                                        definition.trigger.kind !== 'turn.stopping' ||
+                                        (definition.trigger.applicability !== 'checkpoint-required' &&
+                                            definition.trigger.applicability !== 'code-write')) {
+                                        continue;
+                                    }
+                                    const lateKey = obligationDedupeKey(definition.id, definition.trigger, lateEvent);
+                                    if (lateKey !== undefined && lateSeen.has(lateKey))
+                                        continue;
+                                    if (definition.trigger.applicability === 'checkpoint-required') {
+                                        if (definition.id !== 'retro')
+                                            continue;
+                                        const retroState = timeoutRetroState(workspace, sessionId, turn, lateCurrent, lateCalls, lateSteps);
+                                        if (!retroState.applicable || !retroState.unfulfilled)
+                                            continue;
+                                    }
+                                    else {
+                                        if (definition.id !== 'verify')
+                                            continue;
+                                        const writeAt = (lateCurrent?.turn === turn ? lateCurrent.lastWriteAt : undefined) ??
+                                            lastCodeWriteAt(lateCalls, workspace);
+                                        if (!verifyObligationUnfulfilled(verifySettings.commands, writeAt, lateCurrent?.lastCheckAt)) {
+                                            continue;
+                                        }
+                                    }
+                                    const releaseLate = await acquireAdmission(workspace, {
+                                        session: sessionId,
+                                        turn,
+                                        signal: prepared.controller.signal,
+                                        ...(closeAdmissionTraces.get(baseKey) === undefined
+                                            ? {}
+                                            : { trace: closeAdmissionTraces.get(baseKey) }),
+                                    }).catch(() => undefined);
+                                    if (releaseLate === undefined)
+                                        continue;
+                                    try {
+                                        if (stopped() || Date.now() >= deadline)
+                                            break;
+                                        const extraContext = definition.id === 'retro'
+                                            ? {
+                                                checkpoint: `.dsh/work-checkpoints/${sessionHash(sessionId)}/${String(turn)}.json`,
+                                            }
+                                            : {};
+                                        const lateOutcome = await startDefinitionRun(workspace, definition, lateEvent, false, extraContext, () => stopped() || Date.now() >= deadline);
+                                        if (lateOutcome.ok && lateKey !== undefined) {
+                                            lateSeen.set(lateKey, journal.time());
+                                        }
+                                    }
+                                    finally {
+                                        await releaseLate().catch(() => undefined);
+                                    }
+                                }
+                                if (stopped() || Date.now() >= deadline) {
+                                    if (Date.now() >= deadline)
+                                        expire();
+                                    return;
+                                }
+                                coreRevision = closeCoreRevision(workspace, sessionId, turn);
                                 if (!preparedTurnCloses.rebase(baseKey, token, { generation, revision: finalExternal })) {
                                     if (closePreparations.get(baseKey) === prepared &&
                                         prepared.state === 'preparing') {
