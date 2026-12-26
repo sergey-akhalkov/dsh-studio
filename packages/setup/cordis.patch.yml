@@ -241,7 +241,6 @@
   config:
     timed: true
     timeout: 300
-    skillWatchMaxProjects: 4
 - id: dsh-studio-coordinator
   config:
     quietPressurePercent: 60
