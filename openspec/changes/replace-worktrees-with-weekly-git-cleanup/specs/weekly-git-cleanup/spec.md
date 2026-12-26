@@ -52,10 +52,16 @@ effect.
 
 ### Requirement: Coupled disable and removal lifecycle
 
-The package SHALL ship an always-active lifecycle companion row. Disabling the worker row SHALL
-pause its bound task. Bundle deselection or removal SHALL pause immediately and delete after a
-grace window unless the worker entry returns. Host shutdown and HMR replacement SHALL leave the
-task for the next activation.
+The package SHALL ship an always-active lifecycle companion row that Plugin Manager does not list
+as a plugin. Disabling the worker row SHALL pause its bound task. Bundle deselection or removal
+SHALL pause immediately and delete after a grace window unless the worker entry returns. Host
+shutdown and HMR replacement SHALL leave the task for the next activation.
+
+#### Scenario: Plugins page shows one Weekly Git cleanup row
+
+- **WHEN** the setup bundle is installed and the Plugins page lists plugin rows
+- **THEN** only the opt-in worker row appears as Weekly Git cleanup, and the lifecycle companion
+  runs as a group row that the inventory omits from that list
 
 #### Scenario: Plugin row is disabled and re-enabled
 

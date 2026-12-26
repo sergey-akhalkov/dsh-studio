@@ -36,13 +36,6 @@ function rootLifecycleContext(ctx) {
     }
     return undefined;
 }
-function roleOf(raw) {
-    if (raw.role === undefined || raw.role === 'bootstrap')
-        return 'bootstrap';
-    if (raw.role === 'lifecycle')
-        return 'lifecycle';
-    throw new Error('weekly-git-cleanup: "role" must be "bootstrap" or "lifecycle"');
-}
 function bindingFileFor(ctx) {
     const profile = ctx.get('profileContext');
     const env = process.env;
@@ -68,10 +61,12 @@ function applyLifecycleOwner(ctx) {
 /**
  * Bootstrap row: ensure the one weekly Automation task exists, keep its
  * packaged prompt current, pause on row disable, and join the lifecycle owner.
- * The companion lifecycle row runs even while this opt-in row is disabled.
+ * The companion lifecycle row is an always-active group row (an empty entry
+ * list), so it runs while this opt-in row is disabled but stays out of the
+ * Plugins page that lists non-group Loader entries.
  */
 export function apply(ctx, rawConfig = {}) {
-    if (roleOf(rawConfig) === 'lifecycle') {
+    if (Array.isArray(rawConfig)) {
         applyLifecycleOwner(ctx);
         return;
     }

@@ -111,8 +111,8 @@
       disabled: true
     - id: dsh-studio-weekly-git-cleanup-lifecycle
       name: "@dsh-studio/plugin-weekly-git-cleanup"
-      config:
-        role: lifecycle
+      group: true
+      config: []
     - id: dsh-studio-working-principles
       name: "@dsh-studio/plugin-working-principles"
 - id: agent-default-model

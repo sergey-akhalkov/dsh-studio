@@ -7,6 +7,8 @@ export declare const inject: string[];
 /**
  * Bootstrap row: ensure the one weekly Automation task exists, keep its
  * packaged prompt current, pause on row disable, and join the lifecycle owner.
- * The companion lifecycle row runs even while this opt-in row is disabled.
+ * The companion lifecycle row is an always-active group row (an empty entry
+ * list), so it runs while this opt-in row is disabled but stays out of the
+ * Plugins page that lists non-group Loader entries.
  */
-export declare function apply(ctx: Context, rawConfig?: Config): void;
+export declare function apply(ctx: Context, rawConfig?: Config | readonly unknown[]): void;

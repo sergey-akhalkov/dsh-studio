@@ -2,9 +2,11 @@
 #
 # The setup ships the worker row disabled; an explicit profile override enables
 # it. The lifecycle companion stays active so removing a disabled bundle, or a
-# later Host restart with the worker disabled, still cleans up its task.
+# later Host restart with the worker disabled, still cleans up its task. DSH's
+# plugin inventory omits group rows from the Plugins page, so the companion is a
+# group row with an empty entry list and stays out of the visible plugin list.
 rows:
   - id: dsh-studio-weekly-git-cleanup
   - id: dsh-studio-weekly-git-cleanup-lifecycle
-    config:
-      role: lifecycle
+    group: true
+    config: []

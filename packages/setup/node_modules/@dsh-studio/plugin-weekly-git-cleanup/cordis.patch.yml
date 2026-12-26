@@ -5,5 +5,5 @@
       name: "@dsh-studio/plugin-weekly-git-cleanup"
     - id: dsh-studio-weekly-git-cleanup-lifecycle
       name: "@dsh-studio/plugin-weekly-git-cleanup"
-      config:
-        role: lifecycle
+      group: true
+      config: []

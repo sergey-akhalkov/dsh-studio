@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { describe, expect, it } from 'vitest'
+import { parse } from 'yaml'
 
 const packageDir = fileURLToPath(new URL('..', import.meta.url))
 const vendored = join(
@@ -37,5 +38,25 @@ describe('weekly-git-cleanup published package', () => {
     expect(plugin.name).toBe('@dsh-studio/plugin-weekly-git-cleanup')
     expect(plugin.inject).toEqual(['schedule', 'sessionController'])
     expect(typeof plugin.apply).toBe('function')
+  })
+
+  it('ships the lifecycle companion as a hidden group row', () => {
+    for (const dir of [packageDir, vendored]) {
+      const patch = parse(readFileSync(join(dir, 'cordis.patch.yml'), 'utf8')) as Array<{
+        insert: unknown[]
+      }>
+      expect(patch.flatMap((entry) => entry.insert)).toEqual([
+        {
+          id: 'dsh-studio-weekly-git-cleanup',
+          name: '@dsh-studio/plugin-weekly-git-cleanup',
+        },
+        {
+          id: 'dsh-studio-weekly-git-cleanup-lifecycle',
+          name: '@dsh-studio/plugin-weekly-git-cleanup',
+          group: true,
+          config: [],
+        },
+      ])
+    }
   })
 })

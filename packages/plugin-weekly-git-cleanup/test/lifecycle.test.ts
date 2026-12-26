@@ -535,7 +535,7 @@ describe('weekly-git-cleanup apply lifecycle', () => {
     const lifecycleEntry = loaderEntry({ registered: true })
     lifecycleEntry.options.id = 'dsh-studio-weekly-git-cleanup-lifecycle'
     const lifecycle = fakeContext(schedule, lifecycleEntry, profile, restartedRoot, restartedLoader)
-    apply(lifecycle.ctx as never, { role: 'lifecycle' } as never)
+    apply(lifecycle.ctx as never, [])
     await flush()
     expect(schedule.tasks[0]?.status).toBe('paused')
 

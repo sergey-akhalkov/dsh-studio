@@ -1,7 +1,5 @@
 /** Row configuration accepted by the weekly cleanup plugin. */
 export interface Config {
-    /** Internal row role; the setup's always-active companion uses `lifecycle`. */
-    role?: 'bootstrap' | 'lifecycle';
     /** ISO weekday 1-7 of the weekly rule; defaults to Monday. */
     weekday?: number;
     /** Local wall-clock time (`HH:MM` or `HH:MM:SS`); defaults to `04:00:00`. */

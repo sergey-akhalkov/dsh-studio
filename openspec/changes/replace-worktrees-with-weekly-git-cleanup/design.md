@@ -5,9 +5,10 @@
 Use a tiny Host-only plugin as a **bootstrap for one Schedule task**, not as a cleanup engine:
 
 - package: `@dsh-studio/plugin-weekly-git-cleanup` under `packages/plugin-weekly-git-cleanup`;
-- opt-in worker row: `dsh-studio-weekly-git-cleanup` (`role` omitted -> `bootstrap`);
-- always-active lifecycle companion row: `dsh-studio-weekly-git-cleanup-lifecycle` with
-  `role: lifecycle`, from the same package module and fragment;
+- opt-in worker row: `dsh-studio-weekly-git-cleanup`;
+- always-active lifecycle companion row: `dsh-studio-weekly-git-cleanup-lifecycle`, from the same
+  package module and fragment, marked `group: true` with `config: []` so the Plugins page omits
+  it as a non-group entry; the plugin selects the lifecycle role by that array config;
 - entry: `src/host/index.ts` plus `schedule.ts`, `state.ts`, `prompt.ts`, and `config.ts`;
 - packaged prompt asset: `assets/weekly-cleanup.md` (the reviewed text is `prompt.md` in this
   change);
@@ -174,8 +175,9 @@ These two owner-visible outcomes are intentional:
   `DSH_SETUP_WEEKLY_GIT_CLEANUP_REMOVAL_GRACE_MS`.
 
 The always-active lifecycle companion registers one root-scoped Loader observer per Host. It is a
-separate enabled Loader row, so it also runs after a Host restart that starts with the worker row
-already disabled. On `loader/partial-dispose` (active=false) for the worker row id it starts the
+separate group Loader row, which DSH plugin inventory omits from the Plugins page and keeps
+always enabled, so it also runs after a Host restart that starts with the worker row already
+disabled. On `loader/partial-dispose` (active=false) for the worker row id it starts the
 idempotent grace path; this works for active removal and for **disable row, then remove bundle**,
 where the disposed worker fiber receives no second finalizer call. The worker finalizer also calls
 the same grace path for an active bundle removal. While a removal is pending, the companion checks
