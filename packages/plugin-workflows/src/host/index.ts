@@ -8792,6 +8792,7 @@ export function apply(
             session: input.session,
             ...(input.turn === undefined ? {} : { turn: input.turn }),
             ...(attemptSignal === undefined ? {} : { signal: attemptSignal }),
+            diagnostic: event.kind === 'agent.turn-stop',
           })
         } catch (error) {
           lastError = error
