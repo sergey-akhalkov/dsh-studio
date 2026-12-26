@@ -37,7 +37,6 @@
     "dsh-studio-live-jobs": false,
     "dsh-studio-loop-guard": false,
     "dsh-studio-mcp-lazy": false,
-    "dsh-studio-notifications": false,
     "dsh-studio-observability": false,
     "dsh-studio-openspec": false,
     "dsh-studio-ponytail": true,
