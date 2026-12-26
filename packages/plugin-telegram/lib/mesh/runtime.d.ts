@@ -2,8 +2,8 @@ import type { BridgeLogger, SessionControllerLike, SessionsLike, SessionTitleLik
 import { Connector } from './connector.js';
 import { Hub, type HubTelegram } from './hub.js';
 import { type HubState } from './protocol.js';
-import { RaftNode } from './raft.js';
-import { type MeshTlsConfig, MeshTransport } from './raft-transport.js';
+import { type RaftClusterConfig, RaftNode, type RaftPeerEndpoint } from './raft.js';
+import { type MeshPeerEndpoint, type MeshPskConfig, type MeshTlsConfig, MeshTransport } from './raft-transport.js';
 import { type MeshConfig } from './settings.js';
 /** Services and credentials supplied by the Host plugin entry. */
 export interface MeshRuntimeOptions {
@@ -12,9 +12,22 @@ export interface MeshRuntimeOptions {
     readonly ownerId: number;
     readonly chatId: number;
     readonly token?: string;
-    readonly mesh: MeshConfig;
+    readonly mesh: Omit<MeshConfig, 'caFile' | 'certFile' | 'keyFile'> & Partial<Pick<MeshConfig, 'caFile' | 'certFile' | 'keyFile'>>;
     readonly stateDir: string;
     readonly tls?: MeshTlsConfig;
+    readonly psk?: MeshPskConfig;
+    readonly peers?: readonly MeshPeerEndpoint[];
+    /** Initial voter set; defaults to the static mesh peers. */
+    readonly voters?: readonly string[];
+    readonly initialEndpoints?: Readonly<Record<string, RaftPeerEndpoint>>;
+    /** A fresh node waiting for the Hub to add it as a voter. */
+    readonly learner?: boolean;
+    readonly onConfigChange?: (config: RaftClusterConfig) => void;
+    readonly cluster?: {
+        add(nodeId: string): Promise<string>;
+    };
+    /** Initial replicated Hub state; automatic mode pre-binds the configured owner and chat. */
+    readonly initialHubState?: HubState;
     readonly telegram?: HubTelegram;
     readonly controller?: SessionControllerLike | undefined;
     readonly sessions?: SessionsLike | undefined;
@@ -30,17 +43,19 @@ export interface MeshRuntimeOptions {
 /** Owns transport, Raft, Connector and Hub for one process. */
 export declare class MeshRuntime {
     readonly nodeId: string;
-    readonly voters: readonly string[];
     readonly connector: Connector;
     readonly hub: Hub;
     readonly raft: RaftNode<HubState>;
     readonly transport: MeshTransport;
     private readonly hubMachine;
     private readonly stateDir;
+    private readonly onConfigChange;
     private tickTimer;
     private started;
     private stopped;
     constructor(options: MeshRuntimeOptions);
+    get voters(): readonly string[];
+    private applyClusterConfig;
     private handleConnectorRpc;
     private callConnector;
     private callHub;

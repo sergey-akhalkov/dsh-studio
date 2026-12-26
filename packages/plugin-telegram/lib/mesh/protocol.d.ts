@@ -134,6 +134,9 @@ export type HubAction = {
     readonly kind: 'new-machine';
     readonly nodeId: string;
 } | {
+    readonly kind: 'cluster-add';
+    readonly nodeId: string;
+} | {
     readonly kind: 'new-workspace';
     readonly nodeId: string;
     readonly workspaceId?: string;

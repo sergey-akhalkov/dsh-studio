@@ -1,10 +1,12 @@
 /**
- * Small Raft core for a fixed set of voting Hub candidates on a trusted LAN.
+ * Small Raft core for voting Hub candidates on a trusted LAN.
  *
  * Safety and timing contract:
- * - Voters are static; quorum is a strict majority. A 2-node cluster never
- *   fails over while one node is down (quorum 2), a 3-node cluster does (quorum 2),
- *   and a single-node cluster elects itself immediately (handoff is skipped).
+ * - Quorum is a strict majority. A 2-node cluster never fails over while one
+ *   node is down (quorum 2), a 3-node cluster does (quorum 2), and a single-node
+ *   cluster elects itself immediately (handoff is skipped). Optional cluster
+ *   membership changes use catch-up through a learning follower and joint
+ *   consensus; voters are never removed by this core.
  * - `electionTimeoutMs` is the minimum randomized election timeout (the actual
  *   delay is in [electionTimeoutMs, 2 * electionTimeoutMs)). It must be at least
  *   `leaseDurationMs`, so no follower can start a new election before the old
@@ -81,11 +83,24 @@ export class RaftError extends Error {
   }
 }
 
+export interface RaftPeerEndpoint {
+  readonly host: string
+  readonly port: number
+}
+
+/** Voter set and peer endpoints; `jointWith` marks an in-progress joint consensus change. */
+export interface RaftClusterConfig {
+  readonly voters: readonly string[]
+  readonly jointWith?: readonly string[]
+  readonly endpoints: Readonly<Record<string, RaftPeerEndpoint>>
+}
+
 export interface LogEntry {
   readonly index: number
   readonly term: number
-  readonly command: unknown
+  readonly command?: unknown
   readonly noop?: true
+  readonly config?: RaftClusterConfig
 }
 
 export interface ProposalResult {
@@ -185,6 +200,7 @@ export interface RaftStatus {
   readonly leaderId: string | null
   readonly voters: readonly string[]
   readonly quorum: number
+  readonly jointWith?: readonly string[]
   readonly commitIndex: number
   readonly lastApplied: number
   readonly lastLogIndex: number
@@ -198,6 +214,10 @@ export interface RaftStatus {
 export interface RaftOptions<TState> {
   readonly id: string
   readonly voters: readonly string[]
+  /** Initial endpoints for the constructor voters; static mTLS mode may omit them. */
+  readonly initialEndpoints?: Readonly<Record<string, RaftPeerEndpoint>>
+  /** A new node that must receive a configuration entry containing itself before campaigning. */
+  readonly learner?: boolean
   readonly transport: RaftTransport
   readonly storage: RaftStorage
   /** Builds the empty replicated state; committed entries are replayed onto it. */
@@ -214,6 +234,8 @@ export interface RaftOptions<TState> {
   readonly maxEntriesPerAppend?: number
   /** Observes fatal storage/apply/protocol errors; never pass secrets to a logger. */
   readonly onError?: (error: unknown) => void
+  /** Observes the active or joint configuration after it changes in the log. */
+  readonly onConfigChange?: (config: RaftClusterConfig) => void
 }
 
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 250
@@ -222,6 +244,7 @@ const DEFAULT_LEASE_DURATION_MS = 1500
 const DEFAULT_HANDOFF_DELAY_MS = 3000
 const DEFAULT_RPC_TIMEOUT_MS = 1000
 const DEFAULT_MAX_ENTRIES_PER_APPEND = 128
+const DEFAULT_MEMBERSHIP_TIMEOUT_MS = 15_000
 
 interface PeerReplicationState {
   nextIndex: number
@@ -248,7 +271,86 @@ function isPositiveNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0
 }
 
+function cloneClusterConfig(config: RaftClusterConfig): RaftClusterConfig {
+  return {
+    voters: [...config.voters],
+    ...(config.jointWith === undefined ? {} : { jointWith: [...config.jointWith] }),
+    endpoints: Object.fromEntries(
+      Object.entries(config.endpoints).map(([id, endpoint]) => [
+        id,
+        { host: endpoint.host, port: endpoint.port },
+      ]),
+    ),
+  }
+}
+
+export function validateRaftClusterConfig(value: unknown): RaftClusterConfig {
+  if (!isRecord(value)) {
+    throw new RaftError('invalid-state', 'Raft cluster configuration must be an object')
+  }
+  const voters = value.voters
+  const jointWith = value.jointWith
+  const endpoints = value.endpoints
+  if (!Array.isArray(voters) || voters.length === 0) {
+    throw new RaftError('invalid-state', 'Raft cluster configuration needs voters')
+  }
+  if (voters.some((voter) => typeof voter !== 'string' || voter.length === 0)) {
+    throw new RaftError('invalid-state', 'Raft cluster voter ids must be non-empty strings')
+  }
+  if (new Set(voters).size !== voters.length) {
+    throw new RaftError('invalid-state', 'Raft cluster voters must be unique')
+  }
+  if (jointWith !== undefined) {
+    if (!Array.isArray(jointWith) || jointWith.length === 0) {
+      throw new RaftError('invalid-state', 'Raft joint voters must be a non-empty array')
+    }
+    if (jointWith.some((voter) => typeof voter !== 'string' || voter.length === 0)) {
+      throw new RaftError('invalid-state', 'Raft joint voter ids must be non-empty strings')
+    }
+    if (new Set(jointWith).size !== jointWith.length) {
+      throw new RaftError('invalid-state', 'Raft joint voters must be unique')
+    }
+    if (jointWith.some((voter) => !voters.includes(voter))) {
+      throw new RaftError(
+        'invalid-state',
+        'Raft only supports adding voters, so joint voters must be a subset of voters',
+      )
+    }
+  }
+  if (!isRecord(endpoints)) {
+    throw new RaftError('invalid-state', 'Raft cluster endpoints must be an object')
+  }
+  const parsedEndpoints: Record<string, RaftPeerEndpoint> = {}
+  for (const [id, raw] of Object.entries(endpoints)) {
+    if (typeof id !== 'string' || id.length === 0 || !isRecord(raw)) {
+      throw new RaftError('invalid-state', 'Raft cluster endpoint is invalid')
+    }
+    const host = raw.host
+    const port = raw.port
+    if (typeof host !== 'string' || host.length === 0) {
+      throw new RaftError('invalid-state', `Raft cluster endpoint ${id} host is invalid`)
+    }
+    if (!isInteger(port, 1) || port > 65535) {
+      throw new RaftError('invalid-state', `Raft cluster endpoint ${id} port is invalid`)
+    }
+    parsedEndpoints[id] = { host, port }
+  }
+  for (const voter of [...voters, ...(jointWith === undefined ? [] : jointWith)]) {
+    if (parsedEndpoints[voter] === undefined) {
+      throw new RaftError('invalid-state', `Raft cluster endpoint for voter ${voter} is missing`)
+    }
+  }
+  return {
+    voters: [...voters],
+    ...(jointWith === undefined ? {} : { jointWith: [...jointWith] }),
+    endpoints: parsedEndpoints,
+  }
+}
+
 function cloneEntry(entry: LogEntry): LogEntry {
+  if (entry.config !== undefined) {
+    return { index: entry.index, term: entry.term, config: cloneClusterConfig(entry.config) }
+  }
   return entry.noop === true
     ? { index: entry.index, term: entry.term, command: entry.command, noop: true }
     : { index: entry.index, term: entry.term, command: entry.command }
@@ -268,6 +370,12 @@ function validateEntry(value: unknown, expectedIndex?: number): LogEntry {
   }
   if (value.noop !== undefined && value.noop !== true) {
     throw new RaftError('invalid-state', 'Raft log entry noop flag must be true when present')
+  }
+  if (value.config !== undefined) {
+    if (value.noop === true) {
+      throw new RaftError('invalid-state', 'Raft log entry cannot be both noop and a config change')
+    }
+    return { index, term, config: validateRaftClusterConfig(value.config) }
   }
   return value.noop === true ? { index, term, command, noop: true } : { index, term, command }
 }
@@ -332,8 +440,6 @@ function isAppendEntriesResponse(value: unknown): value is AppendEntriesResponse
 
 export class RaftNode<TState> {
   readonly id: string
-  readonly voters: readonly string[]
-  readonly quorum: number
 
   private readonly transport: RaftTransport
   private readonly storage: RaftStorage
@@ -348,6 +454,22 @@ export class RaftNode<TState> {
   private readonly rpcTimeoutMs: number
   private readonly maxEntriesPerAppend: number
   private readonly onError: ((error: unknown) => void) | undefined
+  private readonly onConfigChange: ((config: RaftClusterConfig) => void) | undefined
+  private readonly initialConfig: RaftClusterConfig
+  private readonly initialLearner: boolean
+  private clusterConfig: RaftClusterConfig
+  private learnerValue: boolean
+  private membershipBusy = false
+  private readonly learners = new Set<string>()
+  private readonly matchWaiters = new Map<
+    string,
+    {
+      readonly targetIndex: number
+      readonly resolve: () => void
+      readonly reject: (error: unknown) => void
+      readonly timer: unknown
+    }
+  >()
 
   private roleValue: RaftRole = 'follower'
   private currentTerm = 0
@@ -376,6 +498,7 @@ export class RaftNode<TState> {
   private electionToken = 0
   private electionVotes = new Set<string>()
   private electedAt = 0
+  private handoffUntilValue = 0
   private active = false
   private leaseEpoch = 0
   private activeSince = 0
@@ -389,6 +512,8 @@ export class RaftNode<TState> {
     const {
       id,
       voters,
+      initialEndpoints,
+      learner = false,
       transport,
       storage,
       initialState,
@@ -402,6 +527,7 @@ export class RaftNode<TState> {
       rpcTimeoutMs = DEFAULT_RPC_TIMEOUT_MS,
       maxEntriesPerAppend = DEFAULT_MAX_ENTRIES_PER_APPEND,
       onError,
+      onConfigChange,
     } = options
 
     if (typeof id !== 'string' || id.length === 0)
@@ -448,10 +574,28 @@ export class RaftNode<TState> {
     if (typeof initialState !== 'function' || typeof onApply !== 'function') {
       throw new RaftError('invalid-config', 'Raft initialState and onApply callbacks are required')
     }
+    if (initialEndpoints !== undefined && !isRecord(initialEndpoints)) {
+      throw new RaftError('invalid-config', 'Raft initialEndpoints must be an object')
+    }
+    const endpoints: Record<string, RaftPeerEndpoint> = {}
+    for (const [peerId, raw] of Object.entries(initialEndpoints ?? {})) {
+      if (!isRecord(raw)) {
+        throw new RaftError('invalid-config', `Raft initial endpoint ${peerId} is invalid`)
+      }
+      if (typeof raw.host !== 'string' || raw.host.length === 0) {
+        throw new RaftError('invalid-config', `Raft initial endpoint ${peerId} host is invalid`)
+      }
+      if (!isInteger(raw.port, 1) || raw.port > 65535) {
+        throw new RaftError('invalid-config', `Raft initial endpoint ${peerId} port is invalid`)
+      }
+      endpoints[peerId] = { host: raw.host, port: raw.port }
+    }
 
     this.id = id
-    this.voters = [...voters]
-    this.quorum = Math.floor(voters.length / 2) + 1
+    this.initialConfig = { voters: [...voters], endpoints }
+    this.clusterConfig = cloneClusterConfig(this.initialConfig)
+    this.initialLearner = learner === true
+    this.learnerValue = learner === true
     this.transport = transport
     this.storage = storage
     this.initialState = initialState
@@ -465,6 +609,25 @@ export class RaftNode<TState> {
     this.rpcTimeoutMs = rpcTimeoutMs
     this.maxEntriesPerAppend = maxEntriesPerAppend
     this.onError = onError
+    this.onConfigChange = onConfigChange
+  }
+
+  get voters(): readonly string[] {
+    return [...this.clusterConfig.voters]
+  }
+
+  get quorum(): number {
+    return Math.floor(this.clusterConfig.voters.length / 2) + 1
+  }
+
+  get jointWith(): readonly string[] | undefined {
+    return this.clusterConfig.jointWith === undefined
+      ? undefined
+      : [...this.clusterConfig.jointWith]
+  }
+
+  get clusterEndpoints(): Readonly<Record<string, RaftPeerEndpoint>> {
+    return { ...this.clusterConfig.endpoints }
   }
 
   get role(): RaftRole {
@@ -520,6 +683,7 @@ export class RaftNode<TState> {
     this.roleValue = 'follower'
     this.leaderIdValue = null
     this.rejectAllPending(new RaftError('stopped', `Raft node ${this.id} stopped`))
+    this.rejectMatchWaiters(new RaftError('stopped', `Raft node ${this.id} stopped`))
     this.stopPromise = Promise.resolve()
     return this.stopPromise
   }
@@ -591,7 +755,7 @@ export class RaftNode<TState> {
       }
       // With no peers the self-ack is the whole quorum; commit immediately.
       if (this.quorum === 1) this.advanceCommit()
-      for (const peer of this.otherVoters()) this.kickPeer(peer)
+      for (const peer of this.replicationPeers()) this.kickPeer(peer)
     })()
 
     return promise
@@ -640,7 +804,7 @@ export class RaftNode<TState> {
         `Leader lease for ${this.id} expired without recent quorum contact`,
       )
     }
-    if (now < this.electedAt + this.handoffDelayForCluster()) {
+    if (now < this.handoffUntilValue) {
       throw new RaftError('handoff', `Leader ${this.id} is waiting for the handoff safety delay`)
     }
     throw new RaftError('lease-expired', `Leader lease for ${this.id} is not active`)
@@ -655,24 +819,187 @@ export class RaftNode<TState> {
       leaderId: this.leaderIdValue,
       voters: [...this.voters],
       quorum: this.quorum,
+      ...(this.jointWith === undefined ? {} : { jointWith: this.jointWith }),
       commitIndex: this.commitIndexValue,
       lastApplied: this.lastAppliedValue,
       lastLogIndex: this.log.length,
       activeLeader: lease !== null,
       lease,
-      handoffUntil:
-        this.roleValue === 'leader' && !this.stopped
-          ? this.electedAt + this.handoffDelayForCluster()
-          : null,
+      handoffUntil: this.roleValue === 'leader' && !this.stopped ? this.handoffUntilValue : null,
       stopped: this.stopped,
     }
+  }
+
+  get isLearner(): boolean {
+    return this.learnerValue
+  }
+
+  /**
+   * Add one voter with a learner catch-up phase followed by joint consensus.
+   * Only an active leader may call this; voters are never removed.
+   */
+  async addVoter(
+    voterId: string,
+    endpoint: RaftPeerEndpoint,
+    timeoutMs = DEFAULT_MEMBERSHIP_TIMEOUT_MS,
+  ): Promise<void> {
+    if (this.stopped) throw new RaftError('stopped', `Raft node ${this.id} is stopped`)
+    this.assertActiveLeader()
+    if (typeof voterId !== 'string' || voterId.length === 0 || voterId === this.id) {
+      throw new RaftError('invalid-config', 'Raft voter id is invalid')
+    }
+    if (typeof endpoint.host !== 'string' || endpoint.host.length === 0) {
+      throw new RaftError('invalid-config', 'Raft voter endpoint host is required')
+    }
+    if (!isInteger(endpoint.port, 1) || endpoint.port > 65535) {
+      throw new RaftError('invalid-config', 'Raft voter endpoint port is invalid')
+    }
+    if (!isPositiveNumber(timeoutMs)) {
+      throw new RaftError('invalid-config', 'Raft membership timeout must be positive')
+    }
+    if (!this.clusterConfig.voters.includes(this.id)) {
+      throw new RaftError('invalid-config', 'Only a voting member can add voters')
+    }
+    if (this.membershipBusy) {
+      throw new RaftError('invalid-config', 'A Raft membership change is already in progress')
+    }
+    this.membershipBusy = true
+    try {
+      if (this.clusterConfig.jointWith !== undefined) {
+        await this.appendConfigEntry(
+          {
+            voters: [...this.clusterConfig.voters],
+            endpoints: { ...this.clusterConfig.endpoints },
+          },
+          timeoutMs,
+        )
+      }
+      const targetEndpoint = { host: endpoint.host, port: endpoint.port }
+      if (this.clusterConfig.voters.includes(voterId)) {
+        const existing = this.clusterConfig.endpoints[voterId]
+        if (existing?.host === targetEndpoint.host && existing.port === targetEndpoint.port) return
+        await this.appendConfigEntry(
+          {
+            voters: [...this.clusterConfig.voters],
+            endpoints: { ...this.clusterConfig.endpoints, [voterId]: targetEndpoint },
+          },
+          timeoutMs,
+        )
+        return
+      }
+      const oldVoters = [...this.clusterConfig.voters]
+      const endpoints = { ...this.clusterConfig.endpoints, [voterId]: targetEndpoint }
+      this.learners.add(voterId)
+      if (!this.peerState.has(voterId)) {
+        this.peerState.set(voterId, {
+          nextIndex: this.lastLogIndex + 1,
+          matchIndex: 0,
+          dirty: true,
+          busy: false,
+        })
+      } else {
+        const state = this.peerState.get(voterId)
+        if (state !== undefined) state.dirty = true
+      }
+      this.kickPeer(voterId)
+      await this.waitForMatch(voterId, this.lastLogIndex, timeoutMs)
+      await this.appendConfigEntry(
+        {
+          voters: [...oldVoters, voterId],
+          jointWith: oldVoters,
+          endpoints,
+        },
+        timeoutMs,
+      )
+      await this.appendConfigEntry({ voters: [...oldVoters, voterId], endpoints }, timeoutMs)
+      this.learners.delete(voterId)
+    } finally {
+      this.membershipBusy = false
+    }
+  }
+
+  private waitForMatch(peerId: string, targetIndex: number, timeoutMs: number): Promise<void> {
+    if ((this.peerState.get(peerId)?.matchIndex ?? 0) >= targetIndex) return Promise.resolve()
+    return new Promise<void>((resolve, reject) => {
+      const timer = this.clock.setTimeout(() => {
+        const waiter = this.matchWaiters.get(peerId)
+        if (waiter !== undefined && waiter.timer === timer) {
+          this.matchWaiters.delete(peerId)
+          reject(new RaftError('timeout', `Raft learner ${peerId} did not catch up`))
+        }
+      }, timeoutMs)
+      this.matchWaiters.set(peerId, { targetIndex, resolve, reject, timer })
+    })
+  }
+
+  private async appendConfigEntry(
+    config: RaftClusterConfig,
+    timeoutMs: number,
+  ): Promise<ProposalResult> {
+    this.assertActiveLeader()
+    if (!this.clusterConfig.voters.includes(this.id)) {
+      throw new RaftError('invalid-config', 'Only a voting member can change the configuration')
+    }
+    const term = this.currentTerm
+    const index = this.log.length + 1
+    this.log.push({ index, term, config: cloneClusterConfig(config) })
+    this.refreshConfigFromLog()
+    let resolvePending!: (result: ProposalResult) => void
+    let rejectPending!: (error: unknown) => void
+    const promise = new Promise<ProposalResult>((resolve, reject) => {
+      resolvePending = resolve
+      rejectPending = reject
+    })
+    this.pending.set(index, { term, resolve: resolvePending, reject: rejectPending })
+    const timer = this.clock.setTimeout(() => {
+      const pending = this.pending.get(index)
+      if (pending?.reject === rejectPending) {
+        this.pending.delete(index)
+        rejectPending(new RaftError('timeout', 'Raft configuration change timed out'))
+      }
+    }, timeoutMs)
+    void promise.then(
+      () => this.clock.clearTimeout(timer),
+      () => this.clock.clearTimeout(timer),
+    )
+    void (async () => {
+      try {
+        await this.persist()
+      } catch (error) {
+        this.failFatal('storage', error)
+        return
+      }
+      if (this.stopped) {
+        rejectPending(new RaftError('stopped', `Raft node ${this.id} stopped`))
+        return
+      }
+      if (this.roleValue !== 'leader' || this.currentTerm !== term) {
+        rejectPending(
+          new RaftError('leadership-lost', `Raft node ${this.id} lost leadership in term ${term}`),
+        )
+        return
+      }
+      try {
+        this.assertActiveLeader()
+      } catch (error) {
+        rejectPending(error)
+        return
+      }
+      if (this.quorum === 1) this.advanceCommit()
+      for (const peer of this.replicationPeers()) this.kickPeer(peer)
+    })()
+    return await promise
   }
 
   /** Inbound authenticated RequestVote handler for Raft peers. */
   async handleRequestVote(input: RequestVoteRequest): Promise<RequestVoteResponse> {
     const request = validateVoteRequest(input)
     if (this.stopped) throw new RaftError('stopped', `Raft node ${this.id} is stopped`)
-    if (!this.voters.includes(request.candidateId) || request.candidateId === this.id) {
+    if (
+      this.learnerValue ||
+      !this.clusterConfig.voters.includes(request.candidateId) ||
+      request.candidateId === this.id
+    ) {
       return { term: this.currentTerm, voteGranted: false }
     }
     if (request.term < this.currentTerm) return { term: this.currentTerm, voteGranted: false }
@@ -714,7 +1041,10 @@ export class RaftNode<TState> {
   async handleAppendEntries(input: AppendEntriesRequest): Promise<AppendEntriesResponse> {
     const request = validateAppendEntriesRequest(input)
     if (this.stopped) throw new RaftError('stopped', `Raft node ${this.id} is stopped`)
-    if (!this.voters.includes(request.leaderId) || request.leaderId === this.id) {
+    if (
+      request.leaderId === this.id ||
+      (!this.learnerValue && !this.clusterConfig.voters.includes(request.leaderId))
+    ) {
       return { term: this.currentTerm, success: false }
     }
     if (request.term < this.currentTerm) return { term: this.currentTerm, success: false }
@@ -768,6 +1098,7 @@ export class RaftNode<TState> {
       commitAdvanced = true
     }
 
+    if (logChanged) this.refreshConfigFromLog()
     if (logChanged || commitAdvanced) {
       this.resetElectionTimer()
       try {
@@ -818,6 +1149,8 @@ export class RaftNode<TState> {
       this.currentTerm = 0
       this.votedForValue = null
       this.log = []
+      this.clusterConfig = cloneClusterConfig(this.initialConfig)
+      this.learnerValue = this.initialLearner
       this.durableLogLength = 0
       this.commitIndexValue = 0
       this.lastAppliedValue = 0
@@ -828,9 +1161,6 @@ export class RaftNode<TState> {
     const { currentTerm, votedFor, log, commitIndex } = loaded
     if (!isInteger(currentTerm))
       throw new RaftError('invalid-state', 'Persisted Raft currentTerm is invalid')
-    if (votedFor !== null && (typeof votedFor !== 'string' || !this.voters.includes(votedFor))) {
-      throw new RaftError('invalid-state', 'Persisted Raft votedFor is not a configured voter')
-    }
     if (!Array.isArray(log))
       throw new RaftError('invalid-state', 'Persisted Raft log must be an array')
     const parsedLog: LogEntry[] = []
@@ -844,8 +1174,15 @@ export class RaftNode<TState> {
       throw new RaftError('invalid-state', 'Persisted Raft commitIndex is outside the log')
     }
     this.currentTerm = currentTerm
-    this.votedForValue = votedFor
     this.log = parsedLog
+    this.refreshConfigFromLog()
+    if (
+      votedFor !== null &&
+      (typeof votedFor !== 'string' || !this.clusterConfig.voters.includes(votedFor))
+    ) {
+      throw new RaftError('invalid-state', 'Persisted Raft votedFor is not a configured voter')
+    }
+    this.votedForValue = votedFor
     this.durableLogLength = parsedLog.length
     this.commitIndexValue = commitIndex
     this.lastAppliedValue = 0
@@ -863,7 +1200,7 @@ export class RaftNode<TState> {
       const grew = snapshot.log.length > this.durableLogLength
       this.durableLogLength = snapshot.log.length
       if (grew && this.roleValue === 'leader' && !this.stopped) {
-        for (const peer of this.otherVoters()) this.kickPeer(peer)
+        for (const peer of this.replicationPeers()) this.kickPeer(peer)
       }
     })
     this.persistChain = next.then(
@@ -897,6 +1234,8 @@ export class RaftNode<TState> {
     this.roleValue = 'follower'
     this.leaderIdValue = null
     this.rejectAllPending(wrapped)
+    this.rejectMatchWaiters(wrapped)
+    this.membershipBusy = false
   }
 
   private rejectAllPending(error: RaftError): void {
@@ -941,7 +1280,7 @@ export class RaftNode<TState> {
         )
         return
       }
-      if (entry.noop !== true) {
+      if (entry.noop !== true && entry.config === undefined) {
         try {
           const nextState = await this.onApply(this.stateValue, entry)
           this.stateValue = nextState
@@ -956,11 +1295,13 @@ export class RaftNode<TState> {
   }
 
   private otherVoters(): readonly string[] {
-    return this.voters.filter((voter) => voter !== this.id)
+    return this.clusterConfig.voters.filter((voter) => voter !== this.id)
   }
 
-  private handoffDelayForCluster(): number {
-    return this.voters.length === 1 ? 0 : this.handoffDelayMs
+  private replicationPeers(): readonly string[] {
+    const peers = new Set<string>(this.otherVoters())
+    for (const learner of this.learners) if (learner !== this.id) peers.add(learner)
+    return [...peers]
   }
 
   private termAt(index: number): number {
@@ -969,12 +1310,93 @@ export class RaftNode<TState> {
   }
 
   private quorumContactAt(now: number): number {
-    const times: number[] = [now]
-    for (const voter of this.voters) {
-      if (voter !== this.id) times.push(this.contacts.get(voter) ?? Number.NEGATIVE_INFINITY)
+    let limit = Number.POSITIVE_INFINITY
+    for (const voters of this.quorumSets()) {
+      const needed = Math.floor(voters.length / 2) + 1
+      const times: number[] = [now]
+      for (const voter of voters) {
+        if (voter !== this.id) times.push(this.contacts.get(voter) ?? Number.NEGATIVE_INFINITY)
+      }
+      times.sort((left, right) => right - left)
+      const at = times[needed - 1] ?? Number.NEGATIVE_INFINITY
+      if (at < limit) limit = at
     }
-    times.sort((left, right) => right - left)
-    return times[this.quorum - 1] ?? Number.NEGATIVE_INFINITY
+    return limit
+  }
+
+  private quorumSets(): readonly (readonly string[])[] {
+    const config = this.clusterConfig
+    return config.jointWith === undefined ? [config.voters] : [config.voters, config.jointWith]
+  }
+
+  private hasQuorum(acks: Iterable<string>): boolean {
+    const received = new Set(acks)
+    for (const voters of this.quorumSets()) {
+      let count = 0
+      for (const voter of voters) if (received.has(voter)) count += 1
+      if (count < Math.floor(voters.length / 2) + 1) return false
+    }
+    return true
+  }
+
+  private canCampaign(): boolean {
+    return !this.learnerValue && this.clusterConfig.voters.includes(this.id)
+  }
+
+  private configEquals(left: RaftClusterConfig, right: RaftClusterConfig): boolean {
+    if (left.voters.length !== right.voters.length) return false
+    if (left.voters.some((voter, index) => right.voters[index] !== voter)) return false
+    const leftJoint = left.jointWith ?? []
+    const rightJoint = right.jointWith ?? []
+    if (leftJoint.length !== rightJoint.length) return false
+    if (leftJoint.some((voter, index) => rightJoint[index] !== voter)) return false
+    const leftKeys = Object.keys(left.endpoints)
+    const rightKeys = Object.keys(right.endpoints)
+    if (leftKeys.length !== rightKeys.length) return false
+    return leftKeys.every((id) => {
+      const a = left.endpoints[id]
+      const b = right.endpoints[id]
+      return a !== undefined && b !== undefined && a.host === b.host && a.port === b.port
+    })
+  }
+
+  private refreshConfigFromLog(): void {
+    let next = cloneClusterConfig(this.initialConfig)
+    for (let index = this.log.length - 1; index >= 0; index -= 1) {
+      const entry = this.log[index]
+      if (entry?.config !== undefined) {
+        next = cloneClusterConfig(entry.config)
+        break
+      }
+    }
+    const wasVoter = !this.learnerValue && this.canCampaign()
+    this.learnerValue =
+      this.initialLearner &&
+      !this.log.some((entry) => entry.config !== undefined && entry.config.voters.includes(this.id))
+    const changed = !this.configEquals(this.clusterConfig, next)
+    this.clusterConfig = next
+    if (changed) this.onConfigChange?.(cloneClusterConfig(next))
+    if (wasVoter !== this.canCampaign()) {
+      if (this.canCampaign()) this.resetElectionTimer()
+      else this.clearElectionTimer()
+    }
+  }
+
+  private resolveMatchWaiter(peerId: string): void {
+    const waiter = this.matchWaiters.get(peerId)
+    if (waiter === undefined) return
+    if ((this.peerState.get(peerId)?.matchIndex ?? 0) < waiter.targetIndex) return
+    this.matchWaiters.delete(peerId)
+    this.clock.clearTimeout(waiter.timer)
+    waiter.resolve()
+  }
+
+  private rejectMatchWaiters(error: RaftError): void {
+    for (const [peerId, waiter] of [...this.matchWaiters]) {
+      this.matchWaiters.delete(peerId)
+      this.clock.clearTimeout(waiter.timer)
+      waiter.reject(error)
+    }
   }
 
   private refreshActivity(now: number): void {
@@ -984,7 +1406,7 @@ export class RaftNode<TState> {
       return
     }
     const leaseExpiresAt = this.quorumContactAt(now) + this.leaseDurationMs
-    const handoffAt = this.electedAt + this.handoffDelayForCluster()
+    const handoffAt = this.handoffUntilValue
     const ready = now >= handoffAt && now < leaseExpiresAt
     if (ready) {
       if (!this.active) {
@@ -1029,14 +1451,14 @@ export class RaftNode<TState> {
       this.heartbeatTimer = undefined
       if (this.stopped || this.roleValue !== 'leader') return
       this.refreshActivity(this.clock.now())
-      for (const peer of this.otherVoters()) this.kickPeer(peer)
+      for (const peer of this.replicationPeers()) this.kickPeer(peer)
       this.scheduleHeartbeat()
     }, this.heartbeatIntervalMs)
   }
 
   private resetElectionTimer(): void {
     this.clearElectionTimer()
-    if (this.stopped || !this.started || this.roleValue === 'leader') return
+    if (this.stopped || !this.started || this.roleValue === 'leader' || !this.canCampaign()) return
     const sample = this.random()
     const bounded = Number.isFinite(sample) ? Math.min(Math.max(sample, 0), 0.999999) : 0
     const delayMs = this.electionTimeoutMs + Math.floor(bounded * this.electionTimeoutMs)
@@ -1121,7 +1543,7 @@ export class RaftNode<TState> {
   }
 
   private async startElection(): Promise<void> {
-    if (this.stopped || this.roleValue === 'leader') return
+    if (this.stopped || this.roleValue === 'leader' || !this.canCampaign()) return
     this.clearElectionTimer()
     this.clearHeartbeatTimer()
     this.clearLeaseTimer()
@@ -1189,7 +1611,7 @@ export class RaftNode<TState> {
       return
     if (!response.voteGranted) return
     this.electionVotes.add(peer)
-    if (this.electionVotes.size >= this.quorum) await this.becomeLeader(term, token)
+    if (this.hasQuorum(this.electionVotes)) await this.becomeLeader(term, token)
   }
 
   private async becomeLeader(term: number, token: number): Promise<void> {
@@ -1207,7 +1629,14 @@ export class RaftNode<TState> {
     this.clearLeaseTimer()
     this.active = false
     this.electedAt = this.clock.now()
+    this.handoffUntilValue =
+      this.electedAt + (this.clusterConfig.voters.length === 1 ? 0 : this.handoffDelayMs)
     this.peerState.clear()
+    this.learners.clear()
+    this.rejectMatchWaiters(
+      new RaftError('leadership-lost', `Raft node ${this.id} lost leadership`),
+    )
+    this.membershipBusy = false
     this.contacts.clear()
     for (const voter of this.voters) {
       if (voter === this.id) continue
@@ -1231,10 +1660,29 @@ export class RaftNode<TState> {
     }
     if (this.stopped || this.roleValue !== 'leader' || this.currentTerm !== term) return
 
+    if (this.clusterConfig.jointWith !== undefined) {
+      this.log.push({
+        index: this.lastLogIndex + 1,
+        term,
+        config: {
+          voters: [...this.clusterConfig.voters],
+          endpoints: { ...this.clusterConfig.endpoints },
+        },
+      })
+      this.refreshConfigFromLog()
+      try {
+        await this.persist()
+      } catch (error) {
+        this.failFatal('storage', error)
+        return
+      }
+      if (this.stopped || this.roleValue !== 'leader' || this.currentTerm !== term) return
+    }
+
     this.scheduleHeartbeat()
     this.refreshActivity(this.clock.now())
     if (this.quorum === 1) this.advanceCommit()
-    for (const peer of this.otherVoters()) this.kickPeer(peer)
+    for (const peer of this.replicationPeers()) this.kickPeer(peer)
   }
 
   private async stepDown(newTerm: number, newLeaderId: string | null): Promise<void> {
@@ -1258,6 +1706,11 @@ export class RaftNode<TState> {
     this.roleValue = 'follower'
     this.leaderIdValue = newLeaderId
     this.peerState.clear()
+    this.learners.clear()
+    this.rejectMatchWaiters(
+      new RaftError('leadership-lost', `Raft node ${this.id} lost leadership`),
+    )
+    this.membershipBusy = false
     this.contacts.clear()
     this.electionVotes.clear()
     this.resetElectionTimer()
@@ -1276,11 +1729,12 @@ export class RaftNode<TState> {
     for (let index = this.log.length; index > this.commitIndexValue; index -= 1) {
       const entry = this.log[index - 1]
       if (entry === undefined || entry.term !== this.currentTerm) break
-      let replicas = index <= this.durableLogLength ? 1 : 0
+      const replicas = new Set<string>()
+      if (index <= this.durableLogLength) replicas.add(this.id)
       for (const peer of this.otherVoters()) {
-        if ((this.peerState.get(peer)?.matchIndex ?? 0) >= index) replicas += 1
+        if ((this.peerState.get(peer)?.matchIndex ?? 0) >= index) replicas.add(peer)
       }
-      if (replicas >= this.quorum) {
+      if (this.hasQuorum(replicas)) {
         nextCommit = index
         break
       }
@@ -1289,7 +1743,7 @@ export class RaftNode<TState> {
     this.commitIndexValue = nextCommit
     void this.persist().catch((error: unknown) => this.failFatal('storage', error))
     this.kickApply()
-    for (const peer of this.otherVoters()) this.kickPeer(peer)
+    for (const peer of this.replicationPeers()) this.kickPeer(peer)
   }
 
   private kickPeer(peer: string): void {
@@ -1366,6 +1820,7 @@ export class RaftNode<TState> {
       if (Math.min(this.lastLogIndex, this.durableLogLength) > state.matchIndex) state.dirty = true
       this.refreshActivity(now)
       this.advanceCommit()
+      this.resolveMatchWaiter(peer)
     } else {
       const fallback = Math.max(1, state.nextIndex - 1)
       const hint = response.conflictIndex ?? fallback

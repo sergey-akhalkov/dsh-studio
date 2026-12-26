@@ -105,7 +105,7 @@
       disabled: true
     - id: dsh-studio-telegram
       name: "@dsh-studio/plugin-telegram"
-      disabled: true
+      disabled: false
     - id: dsh-studio-weekly-git-cleanup
       name: "@dsh-studio/plugin-weekly-git-cleanup"
       disabled: true
@@ -241,6 +241,7 @@
   config:
     timed: true
     timeout: 300
+    skillWatchMaxProjects: 4
 - id: dsh-studio-coordinator
   config:
     quietPressurePercent: 60

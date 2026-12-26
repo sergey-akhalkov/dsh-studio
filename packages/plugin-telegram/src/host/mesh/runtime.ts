@@ -19,9 +19,18 @@ import {
 } from './hub.js'
 import { applyHubCommand, HubStateMachine } from './model.js'
 import { emptyHubState, type HubCommand, type HubState } from './protocol.js'
-import { type LogEntry, RaftNode, type RaftPersistedState, type RaftStorage } from './raft.js'
+import {
+  type LogEntry,
+  type RaftClusterConfig,
+  RaftNode,
+  type RaftPeerEndpoint,
+  type RaftPersistedState,
+  type RaftStorage,
+} from './raft.js'
 import {
   createMeshRaftTransport,
+  type MeshPeerEndpoint,
+  type MeshPskConfig,
   MeshRpcError,
   type MeshTlsConfig,
   MeshTransport,
@@ -58,9 +67,23 @@ export interface MeshRuntimeOptions {
   readonly ownerId: number
   readonly chatId: number
   readonly token?: string
-  readonly mesh: MeshConfig
+  readonly mesh: Omit<MeshConfig, 'caFile' | 'certFile' | 'keyFile'> &
+    Partial<Pick<MeshConfig, 'caFile' | 'certFile' | 'keyFile'>>
   readonly stateDir: string
   readonly tls?: MeshTlsConfig
+  readonly psk?: MeshPskConfig
+  readonly peers?: readonly MeshPeerEndpoint[]
+  /** Initial voter set; defaults to the static mesh peers. */
+  readonly voters?: readonly string[]
+  readonly initialEndpoints?: Readonly<Record<string, RaftPeerEndpoint>>
+  /** A fresh node waiting for the Hub to add it as a voter. */
+  readonly learner?: boolean
+  readonly onConfigChange?: (config: RaftClusterConfig) => void
+  readonly cluster?: {
+    add(nodeId: string): Promise<string>
+  }
+  /** Initial replicated Hub state; automatic mode pre-binds the configured owner and chat. */
+  readonly initialHubState?: HubState
   readonly telegram?: HubTelegram
   readonly controller?: SessionControllerLike | undefined
   readonly sessions?: SessionsLike | undefined
@@ -77,32 +100,41 @@ export interface MeshRuntimeOptions {
 /** Owns transport, Raft, Connector and Hub for one process. */
 export class MeshRuntime {
   readonly nodeId: string
-  readonly voters: readonly string[]
   readonly connector: Connector
   readonly hub: Hub
   readonly raft: RaftNode<HubState>
   readonly transport: MeshTransport
   private readonly hubMachine: HubStateMachine
   private readonly stateDir: string
+  private readonly onConfigChange: ((config: RaftClusterConfig) => void) | undefined
   private tickTimer: ReturnType<typeof setInterval> | undefined
   private started = false
   private stopped = false
 
   constructor(options: MeshRuntimeOptions) {
     this.nodeId = options.nodeId
-    this.voters = meshVoters(options.nodeId, options.mesh)
     this.stateDir = options.stateDir
+    this.onConfigChange = options.onConfigChange
     mkdirSync(this.stateDir, { recursive: true })
+    const tls =
+      options.tls ??
+      (options.psk === undefined &&
+      options.mesh.caFile !== undefined &&
+      options.mesh.certFile !== undefined &&
+      options.mesh.keyFile !== undefined
+        ? loadMeshTls(options.mesh as MeshConfig)
+        : undefined)
     this.transport = new MeshTransport({
       nodeId: options.nodeId,
       host: options.mesh.listenHost,
       port: options.mesh.listenPort,
-      tls: options.tls ?? loadMeshTls(options.mesh),
-      peers: meshPeers(options.mesh),
+      ...(tls === undefined ? {} : { tls }),
+      ...(options.psk === undefined ? {} : { psk: options.psk }),
+      peers: options.peers ?? meshPeers(options.mesh),
       requestTimeoutMs: Math.max(5000, options.mesh.rpcTimeoutMs ?? 15_000),
     })
-    this.hubMachine = new HubStateMachine()
-    const voters = [...this.voters]
+    this.hubMachine = new HubStateMachine(options.initialHubState ?? emptyHubState())
+    const voters = [...(options.voters ?? meshVoters(options.nodeId, options.mesh))]
     const pollTimeoutSec = Math.min(
       10,
       Math.max(1, options.pollTimeoutSec ?? options.mesh.pollTimeoutSec ?? 5),
@@ -119,11 +151,15 @@ export class MeshRuntime {
     this.raft = new RaftNode<HubState>({
       id: options.nodeId,
       voters,
+      ...(options.initialEndpoints === undefined
+        ? {}
+        : { initialEndpoints: options.initialEndpoints }),
+      ...(options.learner === undefined ? {} : { learner: options.learner }),
       transport: createMeshRaftTransport(this.transport, {
         timeoutMs: rpcTimeoutMs,
       }),
       storage: new FileRaftStorage({ path: join(this.stateDir, `raft-${options.nodeId}.json`) }),
-      initialState: () => emptyHubState(),
+      initialState: () => options.initialHubState ?? emptyHubState(),
       onApply: (state, entry: LogEntry) => {
         if (entry.noop === true) return state
         const next = applyHubCommand(state, entry.command as HubCommand)
@@ -136,6 +172,7 @@ export class MeshRuntime {
       handoffDelayMs,
       rpcTimeoutMs,
       onError: (error) => options.logger?.warn(`telegram mesh Raft error: ${messageOf(error)}`),
+      onConfigChange: (config) => this.applyClusterConfig(config),
     })
     const hubRpc: HubRpc = {
       call: <T>(method: string, params: unknown): Promise<T> => this.callHub<T>(method, params),
@@ -168,7 +205,7 @@ export class MeshRuntime {
     }
     const peers: HubPeers = {
       localNodeId: options.nodeId,
-      nodeIds: () => [...this.voters],
+      nodeIds: () => [...this.raft.voters],
       call: <T>(nodeId: string, method: string, params: unknown): Promise<T> =>
         this.callConnector<T>(nodeId, method, params),
     }
@@ -193,6 +230,7 @@ export class MeshRuntime {
           return new TelegramClient({ token: options.token })
         })(),
       ...(options.logger === undefined ? {} : { logger: options.logger }),
+      ...(options.cluster === undefined ? {} : { cluster: options.cluster }),
     })
     registerRaftHandlers(this.transport, this.raft)
     for (const method of [
@@ -215,6 +253,26 @@ export class MeshRuntime {
     ] as const) {
       this.transport.register(method, (params, from) => this.hub.handleRpc(from, method, params))
     }
+  }
+
+  get voters(): readonly string[] {
+    return this.raft.voters
+  }
+
+  private applyClusterConfig(config: RaftClusterConfig): void {
+    for (const [id, endpoint] of Object.entries(config.endpoints)) {
+      if (id === this.nodeId) continue
+      this.transport.upsertPeer({ id, host: endpoint.host, port: endpoint.port })
+    }
+    const known = new Set<string>([
+      ...config.voters,
+      ...(config.jointWith ?? []),
+      ...Object.keys(config.endpoints),
+    ])
+    for (const id of this.transport.peerIds()) {
+      if (id !== this.nodeId && !known.has(id)) this.transport.removePeer(id)
+    }
+    this.onConfigChange?.(config)
   }
 
   private async handleConnectorRpc(

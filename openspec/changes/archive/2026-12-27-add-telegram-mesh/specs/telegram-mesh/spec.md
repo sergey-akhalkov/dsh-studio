@@ -71,23 +71,112 @@ The Hub SHALL commit each Telegram page before removing it from pending state an
 - **WHEN** a Connector cannot reach an active Hub
 - **THEN** its locally persisted events and interaction updates retry on later ticks and remain ordered in the local queue
 
-### Requirement: Mutual-TLS LAN transport
+### Requirement: Authenticated LAN transport
 
-Every peer RPC SHALL use mutual TLS with a configured CA, certificate and key. The server SHALL require a trusted client certificate whose CN equals the configured peer id and the envelope sender. The client SHALL verify the chain and pin the server CN to the target node id. Requests and responses SHALL have bounded size and timeouts. No plaintext LAN mode SHALL be provided.
+Every peer RPC SHALL use TLS and bind the peer id to the request envelope. Static mesh SHALL require a configured CA, certificate and key; the server SHALL require a trusted client certificate whose CN equals the peer id, and the client SHALL verify the chain and pin the server CN. Automatic mesh SHALL use a 256-bit PSK derived from the shared bot token and accept only configured peer ids. Requests and responses SHALL have bounded size and timeouts; no plaintext LAN mode SHALL exist.
 
 #### Scenario: Untrusted or mismatched peer
 
 - **WHEN** a client lacks a trusted certificate or presents a certificate for another node id
 - **THEN** the transport rejects the request before invoking a handler
 
+#### Scenario: Wrong automatic mesh token
+
+- **WHEN** a client uses a PSK derived from a different bot token or claims a peer id absent from the configured roster
+- **THEN** the TLS handshake fails or the request is rejected before any handler runs
+
 #### Scenario: Oversized or timed-out request
 
 - **WHEN** a request exceeds the body bound or its deadline
 - **THEN** the transport rejects or times out without invoking the wrong peer or leaking secrets in the error
 
+### Requirement: Automatic mesh as the default mode
+
+With Telegram credentials and no explicit `mesh` object, the plugin SHALL run automatic mesh and
+start as a one-node cluster; `instanceId` SHALL default to the computer name. The setup SHALL enable
+the Telegram row by default. An enabled plugin without Telegram credentials SHALL start a join agent
+and make no Telegram request. `mesh: false` SHALL keep the local single-Host bridge; an explicit
+`mesh` object SHALL select the static certificate mode.
+
+#### Scenario: One configured PC
+
+- **WHEN** one PC has a token, owner id and chat id and no mesh block
+- **THEN** it elects itself, verifies the configured group audience and polls Telegram without manual certificate or bundle steps
+
+#### Scenario: Unconfigured enabled PC
+
+- **WHEN** the plugin is enabled on another PC without Telegram credentials
+- **THEN** it advertises itself on the LAN and sends no Telegram request until enrolled
+
+### Requirement: LAN discovery and owner selection
+
+Automatic mesh members SHALL announce themselves on UDP with a proof derived from the shared bot
+token, and SHALL treat announcements only as address hints. An enabled unconfigured PC SHALL
+announce its node id, label, mesh port, join port and X25519 enrollment key. The active Hub SHALL
+offer discovered PCs to the owner in Telegram with one action per PC, and SHALL add no node without
+the owner's selection. A permanently dead or unbound Hub SHALL not add nodes.
+
+#### Scenario: Discovered PC is offered
+
+- **WHEN** an enabled unconfigured PC announces itself on the same LAN as the active bound Hub
+- **THEN** the owner receives a Telegram message with an add button for that PC
+
+#### Scenario: Spoofed member announcement
+
+- **WHEN** an announcement carries a wrong token proof or a foreign cluster id
+- **THEN** members ignore it and change no address or membership state
+
+### Requirement: Encrypted credential enrollment
+
+After owner selection, the Hub SHALL send the bot token, owner id, chat id, mesh port and current
+cluster roster to the selected PC encrypted to its announced X25519 key. The PC SHALL persist the
+received credentials under the Harness home, start its member runtime and join the cluster without
+any profile edit or token entry on that PC. Stored enrollment state SHALL use owner-only permissions
+where supported. Enrollment SHALL rely on a trusted LAN and owner selection.
+
+#### Scenario: Selected PC receives settings
+
+- **WHEN** the owner taps the add button for a discovered PC
+- **THEN** that PC stores the shared token, owner id and chat id, starts as a learner and replays the replicated log
+
+#### Scenario: Restart after enrollment
+
+- **WHEN** an enrolled PC restarts after its credentials and Raft state were persisted
+- **THEN** it resumes as a cluster member without another enrollment or profile change
+
+### Requirement: Dynamic Raft membership
+
+Only an active leader SHALL add a voter, after a learner catch-up phase and a joint-consensus
+transition. Configuration entries SHALL carry the voter list and peer endpoints and SHALL replicate
+through the Raft log. Every node SHALL apply the received voter list and addresses; a new voter
+SHALL become a Hub candidate and SHALL be able to win a later election. Membership SHALL be
+add-only; a joint transition SHALL require majorities of both voter sets.
+
+#### Scenario: Add three PCs and fail over
+
+- **WHEN** a one-node Hub adds two selected PCs and then stops
+- **THEN** all three nodes hold the same roster and one surviving joined node is elected Hub and polls Telegram
+
+#### Scenario: Leader dies during a joint transition
+
+- **WHEN** the leader stops after appending an uncommitted joint configuration entry
+- **THEN** a new leader is elected only with both joint majorities and finishes the final configuration when that majority is reachable
+
+### Requirement: Static certificate mesh
+
+An explicit `mesh` object SHALL keep the static membership mode with per-node mutual-TLS
+identities. Static mode SHALL require `/start` to bind its group. The offline generator, its bundle
+verification and the installer provisioning below SHALL be available for this advanced mode and
+SHALL NOT be required by automatic mesh.
+
+#### Scenario: Static cluster without automatic enrollment
+
+- **WHEN** every node has a static `mesh` block with CA, certificate, key and explicit peers
+- **THEN** the nodes form the fixed voter set without LAN discovery or credential enrollment
+
 ### Requirement: Automatic cluster PKI generation
 
-The repository SHALL provide an offline command that reads a machine-local cluster template and writes a self-contained bundle with one private CA, one key and certificate per node, and `cluster.json`. Each node certificate SHALL carry `CN=<node id>` and SANs for its configured host and optional IP, and SHALL be valid for server and client authentication. The CA private key SHALL NOT be retained in the bundle.
+For static mode, the repository SHALL provide an offline command that reads a machine-local cluster template and writes a self-contained bundle with one private CA, one key and certificate per node, and `cluster.json`. Each node certificate SHALL carry `CN=<node id>` and SANs for its configured host and optional IP, and SHALL be valid for server and client authentication. The CA private key SHALL NOT be retained in the bundle.
 
 #### Scenario: Generate a three-node bundle
 
@@ -213,9 +302,18 @@ Approval-intent questions and approval cards SHALL refuse free text. An expired 
 
 ### Requirement: Deliberate coverage limits
 
-Mesh mode SHALL document that it is text-first, uses static membership from an explicit one-time cluster bundle and configured peer addresses, and stores the shared bot token on every voting candidate. It SHALL NOT claim runtime LAN discovery, attachments, voice, tool-call or reasoning display, model switching, queue editing, unarchive, fork, rename or automatic live-session migration.
+Mesh mode SHALL document that it is text-first, stores the shared bot token on every voter, and
+supports online voter addition only. Automatic mode uses LAN discovery and owner-approved
+enrollment; static mode uses explicit peers and a certificate bundle. It SHALL NOT claim online
+member removal, attachments, voice, tool-call or reasoning display, model switching, queue editing,
+unarchive, fork, rename or automatic live-session migration.
 
 #### Scenario: Unsupported content
 
 - **WHEN** the owner sends a non-text attachment to the Hub
 - **THEN** the Hub acknowledges that only text and buttons are supported and admits nothing to a session
+
+#### Scenario: Retired PC cannot be removed online
+
+- **WHEN** a voter is permanently retired
+- **THEN** it remains in the replicated voter set and quorum calculations until the cluster is rebuilt

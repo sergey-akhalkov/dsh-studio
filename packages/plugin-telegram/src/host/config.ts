@@ -28,8 +28,11 @@ export interface Config {
   approvalWaitMs?: number
   /** How long a question message stays answerable (default 900000 ms). */
   questionTtlMs?: number
-  /** Optional LAN mesh mode. All candidates run Connector, Raft voter and standby Hub. */
-  mesh?: MeshConfig
+  /**
+   * `false` selects the single-Host local bridge. An object selects a static
+   * certificate-configured mesh; omitting it uses automatic LAN mesh.
+   */
+  mesh?: MeshConfig | false
 }
 
 /** Resolved values with defaults applied. */

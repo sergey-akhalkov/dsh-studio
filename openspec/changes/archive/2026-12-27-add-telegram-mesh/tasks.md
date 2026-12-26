@@ -34,3 +34,12 @@
 - [x] 6.2 Automate node installation in `install.ps1`: accept `-TelegramMeshBundle` and `-TelegramMeshNode`, resolve the local node by computer name, validate the bundle before changing files, copy only the local identity, create its state directory, write one idempotent managed profile block, refuse an unmanaged manual row, and cover selection, idempotency and generated YAML with a test.
 - [x] 6.3 Add a three-node integration test that provisions a loopback bundle, starts three real mesh runtimes over mutual TLS, verifies one active Hub, binds the chat and verifies failover after the leader stops.
 - [x] 6.4 Document the one-time bundle workflow and run typecheck, the full Telegram and installer suites, build, `generate`, `gen:check`, `validate-repo`, Biome and `openspec validate --strict`.
+
+## 7. Automatic LAN enrollment and membership
+
+- [x] 7.1 Make automatic mesh the default for a configured Telegram plugin, default `instanceId` to the computer name, pre-bind the configured owner/chat, and start a joinable agent on an enabled plugin without Telegram credentials; cover the join-agent entry.
+- [x] 7.2 Add token-derived TLS-PSK transport and dynamic peer authorization; cover wrong-token, unknown-peer and roster-change rejection.
+- [x] 7.3 Add learner catch-up and joint-consensus voter addition carrying voter ids and peer endpoints in the Raft log; cover growth from three to four nodes and leadership by the new node.
+- [x] 7.4 Add UDP LAN discovery, token-authenticated member proofs, X25519/AES-GCM credential enrollment and persisted automatic cluster state; cover discovery, encryption and tamper rejection.
+- [x] 7.5 Offer discovered PCs as Telegram buttons on the active Hub, enroll owner-selected PCs, transfer token/ownerId/chatId and fail over to a joined node; cover the full three-PC flow.
+- [x] 7.6 Enable the Telegram row by default in setup, update Telegram/plugin/install docs and OpenSpec deltas, regenerate setup outputs, and run typecheck, Telegram and installer suites, build, `generate`, `gen:check`, `validate-repo`, Biome and `openspec validate --strict`.

@@ -562,3 +562,62 @@ describe('MeshTransport mutual TLS JSON RPC', () => {
     }
   })
 })
+
+describe('MeshTransport token-derived PSK RPC', () => {
+  async function startPskNode(
+    nodeId: string,
+    key: Buffer,
+    peers: readonly MeshPeerEndpoint[] = [],
+  ): Promise<MeshTransport> {
+    const transport = new MeshTransport({
+      nodeId,
+      host: '127.0.0.1',
+      port: 0,
+      psk: { key, identity: nodeId },
+      peers,
+      requestTimeoutMs: 800,
+    })
+    await transport.start()
+    return transport
+  }
+
+  it('authenticates peers, binds identities and accepts dynamic roster changes', async () => {
+    const key = Buffer.alloc(32, 9)
+    const server = await startPskNode('node-b', key, [peer('node-a', 1)])
+    const client = await startPskNode('node-a', key)
+    const unknown = await startPskNode('node-z', key, [peer('node-b', server.port)])
+    const wrongKey = await startPskNode('node-a', Buffer.alloc(32, 4), [
+      peer('node-b', server.port),
+    ])
+    try {
+      server.register('echo', (params, from) => ({ params, from }))
+      client.upsertPeer(peer('node-b', server.port))
+      await expect(client.request('node-b', 'echo', { n: 1 })).resolves.toEqual({
+        params: { n: 1 },
+        from: 'node-a',
+      })
+
+      await expect(unknown.request('node-b', 'echo')).rejects.toMatchObject({
+        code: 'transport',
+      })
+      await expect(wrongKey.request('node-b', 'echo')).rejects.toMatchObject({
+        code: 'transport',
+      })
+
+      client.removePeer('node-b')
+      await expect(client.request('node-b', 'echo')).rejects.toMatchObject({ code: 'unknown-peer' })
+      client.upsertPeer(peer('node-b', server.port))
+      await expect(client.request('node-b', 'echo')).resolves.toMatchObject({ from: 'node-a' })
+
+      server.removePeer('node-a')
+      await expect(client.request('node-b', 'echo')).rejects.toMatchObject({ code: 'transport' })
+      server.upsertPeer(peer('node-a', 1))
+      await expect(client.request('node-b', 'echo')).resolves.toMatchObject({ from: 'node-a' })
+    } finally {
+      await client.stop()
+      await unknown.stop()
+      await wrongKey.stop()
+      await server.stop()
+    }
+  })
+})

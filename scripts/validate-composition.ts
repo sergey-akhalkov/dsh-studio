@@ -401,11 +401,11 @@ function main(): number {
         }
       })
 
-      step('compose the telegram row disabled with no configuration', () => {
+      step('compose the telegram row enabled with no configuration', () => {
         const row = rowBlock(dump.stdout, 'dsh-studio-telegram')
         if (row === '') throw new Error('telegram row is missing')
-        if (!rowHasLine(row, 'disabled: true')) {
-          throw new Error('telegram row is not disabled')
+        if (rowHasLine(row, 'disabled: true')) {
+          throw new Error('telegram row is disabled')
         }
         if (row.includes('config:')) {
           throw new Error('the setup shipped telegram configuration')

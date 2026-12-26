@@ -1,4 +1,6 @@
+import { createSocket } from 'node:dgram'
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { connect, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -130,6 +132,49 @@ function readState(path: string): Record<string, unknown> {
   return JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
 }
 
+function freeTcpPort(): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const server = createServer()
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address()
+      if (address === null || typeof address === 'string') {
+        reject(new Error('no TCP port'))
+        return
+      }
+      const port = address.port
+      server.close(() => resolve(port))
+    })
+  })
+}
+
+function freeUdpPort(): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const socket = createSocket('udp4')
+    socket.once('error', reject)
+    socket.bind(0, '0.0.0.0', () => {
+      const port = socket.address().port
+      socket.close(() => resolve(port))
+    })
+  })
+}
+
+function canConnect(port: number): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const socket = connect({ host: '127.0.0.1', port })
+    let settled = false
+    const finish = (value: boolean): void => {
+      if (settled) return
+      settled = true
+      socket.destroy()
+      resolve(value)
+    }
+    socket.setTimeout(300, () => finish(false))
+    socket.once('connect', () => finish(true))
+    socket.once('error', () => finish(false))
+  })
+}
+
 const previousHome = process.env.DSH_HOME
 
 afterEach(() => {
@@ -157,9 +202,11 @@ describe('telegram plugin entry point', () => {
         ownerId: 42,
         chatId: -100,
         instanceId: 'instance-a',
+        mesh: false,
       },
     ]
-    for (const config of configs) {
+    for (const baseConfig of configs) {
+      const config = { ...baseConfig, mesh: false as const }
       const host = fakeHost()
       apply(host.ctx, config)
       expect(host.info).toHaveLength(1)
@@ -221,7 +268,13 @@ describe('telegram plugin entry point', () => {
     })
 
     const host = fakeHost()
-    apply(host.ctx, { token: 'secret', ownerId: 42, chatId: -100, instanceId: 'instance-a' })
+    apply(host.ctx, {
+      token: 'secret',
+      ownerId: 42,
+      chatId: -100,
+      instanceId: 'instance-a',
+      mesh: false as const,
+    })
     await waitFor(() => calls.includes('getChatMember'))
     await waitFor(() => calls.includes('getUpdates'))
     const statePath = join(home, '.dsh-setup-telegram.json')
@@ -319,6 +372,7 @@ describe('telegram plugin entry point', () => {
       ownerId: 42,
       chatId: -100,
       instanceId: 'instance-a',
+      mesh: false,
       approvalWaitMs: 40,
     })
     await waitFor(() => calls.includes('getUpdates'))
@@ -370,6 +424,7 @@ describe('telegram plugin entry point', () => {
       ownerId: 42,
       chatId: -100,
       instanceId: 'instance-a',
+      mesh: false as const,
     }
 
     const first = fakeHost()
@@ -436,6 +491,7 @@ describe('telegram plugin entry point', () => {
           ownerId: 42,
           chatId: -100,
           instanceId: 'instance-a',
+          mesh: false,
         })
         // The positive barrier: binding-only still starts polling, but never
         // reaches the audience check that would open delivery.
@@ -528,6 +584,7 @@ describe('telegram plugin entry point', () => {
         ownerId: 42,
         chatId: -100,
         instanceId: 'instance-a',
+        mesh: false,
       })
       await waitFor(() => calls.includes('getUpdates'))
       const state = readState(statePath)
@@ -599,7 +656,13 @@ describe('telegram plugin entry point', () => {
       const calls: string[] = []
       const inFlight = new Promise<Response>(() => undefined)
       vi.stubGlobal('fetch', migrationFetch(calls, inFlight))
-      const config = { token: 'secret', ownerId: 42, chatId: -100, instanceId: 'instance-a' }
+      const config = {
+        token: 'secret',
+        ownerId: 42,
+        chatId: -100,
+        instanceId: 'instance-a',
+        mesh: false as const,
+      }
       for (let start = 1; start <= 2; start += 1) {
         const host = fakeHost()
         try {
@@ -718,7 +781,13 @@ describe('telegram plugin entry point', () => {
     }
     workspace.archivedSessionIds = ['session-archived']
     try {
-      apply(host.ctx, { token: 'secret', ownerId: 42, chatId: -100, instanceId: 'instance-a' })
+      apply(host.ctx, {
+        token: 'secret',
+        ownerId: 42,
+        chatId: -100,
+        instanceId: 'instance-a',
+        mesh: false,
+      })
       await waitFor(() => calls.includes('getChatMember'))
       await waitFor(() => calls.includes('getUpdates'))
 
@@ -798,6 +867,7 @@ describe('telegram plugin entry point', () => {
         ownerId: 42,
         chatId: -100,
         instanceId: 'instance-a',
+        mesh: false,
       })
       await waitFor(() => calls.includes('getUpdates'))
       const state = readState(join(home, '.dsh-setup-telegram.json'))
@@ -807,6 +877,39 @@ describe('telegram plugin entry point', () => {
       expect(host.warn).toEqual([])
     } finally {
       for (const disposer of host.disposers) disposer()
+    }
+  })
+
+  it('starts a joinable agent when enabled without Telegram credentials', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-telegram-join-'))
+    process.env.DSH_HOME = home
+    const joinPort = await freeTcpPort()
+    const discoveryPort = await freeUdpPort()
+    const names = [
+      'DSH_TELEGRAM_MESH_PORT',
+      'DSH_TELEGRAM_MESH_DISCOVERY_PORT',
+      'DSH_TELEGRAM_MESH_JOIN_PORT',
+    ] as const
+    const previous = names.map((name) => process.env[name])
+    process.env.DSH_TELEGRAM_MESH_PORT = String(await freeTcpPort())
+    process.env.DSH_TELEGRAM_MESH_DISCOVERY_PORT = String(discoveryPort)
+    process.env.DSH_TELEGRAM_MESH_JOIN_PORT = String(joinPort)
+    const host = fakeHost()
+    try {
+      apply(host.ctx, {})
+      const deadline = Date.now() + 3000
+      while (!(await canConnect(joinPort))) {
+        if (Date.now() > deadline) throw new Error('join endpoint did not start listening')
+        await new Promise<void>((resolve) => setTimeout(resolve, 25))
+      }
+      expect(host.warn).toEqual([])
+    } finally {
+      for (const disposer of host.disposers) disposer()
+      names.forEach((name, index) => {
+        const value = previous[index]
+        if (value === undefined) delete process.env[name]
+        else process.env[name] = value
+      })
     }
   })
 })

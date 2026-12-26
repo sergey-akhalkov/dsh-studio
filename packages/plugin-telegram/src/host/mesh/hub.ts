@@ -118,6 +118,10 @@ export interface HubOptions {
   readonly proposer: HubProposer
   readonly peers: HubPeers
   readonly telegram: HubTelegram
+  /** Automatic LAN cluster enrollment; absent when only static membership is available. */
+  readonly cluster?: {
+    add(nodeId: string): Promise<string>
+  }
 }
 
 interface RetryState {
@@ -205,6 +209,7 @@ export class Hub {
   private readonly retries = new Map<number, RetryState>()
   private readonly topicCreations = new Map<string, Promise<HubTopic>>()
   private readonly activePolls = new Set<AbortController>()
+  private readonly offeredCandidates = new Set<string>()
 
   constructor(private readonly options: HubOptions) {
     this.now = options.now ?? Date.now
@@ -486,6 +491,61 @@ export class Hub {
   private async enqueue(items: readonly HubOutboxItem[]): Promise<void> {
     if (items.length === 0) return
     await this.propose({ type: 'outbox.enqueue', items })
+  }
+
+  /**
+   * Show newly discovered PCs to the owner as buttons. Only the active, bound Hub
+   * offers a candidate, and each candidate is offered once per leadership process.
+   */
+  async offerClusterCandidates(
+    candidates: readonly { readonly nodeId: string; readonly label: string }[],
+  ): Promise<readonly string[]> {
+    if (!this.active() || this.state.boundChatId !== this.options.chatId) return []
+    const members = new Set(this.options.peers.nodeIds())
+    const seen = new Set<string>()
+    const fresh = candidates.filter((candidate) => {
+      if (
+        candidate.nodeId === this.options.nodeId ||
+        members.has(candidate.nodeId) ||
+        this.offeredCandidates.has(candidate.nodeId) ||
+        seen.has(candidate.nodeId)
+      ) {
+        return false
+      }
+      seen.add(candidate.nodeId)
+      return true
+    })
+    if (fresh.length === 0) return []
+    const actions: Record<string, HubAction> = {}
+    const rows: { readonly text: string; readonly callback_data: string }[][] = []
+    for (const candidate of fresh) {
+      const action: HubAction = { kind: 'cluster-add', nodeId: candidate.nodeId }
+      const token = actionToken(action)
+      actions[token] = action
+      rows.push([
+        {
+          text: `➕ ${candidate.label.slice(0, 40)}`,
+          callback_data: `act:${token}`,
+        },
+      ])
+    }
+    await this.registerActions(actions)
+    const lines = [
+      '🖥 Found PCs with the Telegram plugin on the LAN:',
+      ...fresh.map((candidate) => `• ${candidate.label} (${candidate.nodeId})`),
+      '',
+      'Select the PCs to add to this cluster.',
+    ]
+    await this.enqueueMessage(
+      `cluster-offer:${fresh
+        .map((candidate) => candidate.nodeId)
+        .sort()
+        .join(',')}`,
+      lines.join('\n'),
+      { priority: 0, replyMarkup: rows },
+    )
+    for (const candidate of fresh) this.offeredCandidates.add(candidate.nodeId)
+    return fresh.map((candidate) => candidate.nodeId)
   }
 
   private messageItem(
@@ -1155,6 +1215,25 @@ export class Hub {
           priority: 0,
           replyMarkup: panel.keyboard,
         })
+        return
+      }
+      case 'cluster-add': {
+        if (this.options.cluster === undefined) {
+          await this.enqueueMessage(
+            `cluster-add:${updateId}`,
+            'Automatic cluster enrollment is not available on this node.',
+            { priority: 0, threadId },
+          )
+          return
+        }
+        let message: string
+        try {
+          message = await this.options.cluster.add(target.nodeId)
+        } catch (error) {
+          this.offeredCandidates.delete(target.nodeId)
+          message = `Could not add ${target.nodeId}: ${shortError(error)}`
+        }
+        await this.enqueueMessage(`cluster-add:${updateId}`, message, { priority: 0, threadId })
         return
       }
       case 'new-workspace': {

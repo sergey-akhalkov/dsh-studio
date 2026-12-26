@@ -1,0 +1,571 @@
+/**
+ * Zero-configuration cluster bootstrap for the Telegram mesh.
+ *
+ * Members announce themselves on the LAN with a proof derived from the shared
+ * bot token. A PC that has the plugin enabled but no Telegram configuration
+ * announces itself as joinable; the active Hub sends it an encrypted enrollment
+ * bundle after the owner selects it. The bundle carries the bot credentials and
+ * the seed peer list, never profile paths.
+ */
+import { createCipheriv, createDecipheriv, createHmac, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes, } from 'node:crypto';
+import { createSocket } from 'node:dgram';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer, request as httpRequest, } from 'node:http';
+import { hostname, networkInterfaces } from 'node:os';
+import { dirname, join } from 'node:path';
+import { validateRaftClusterConfig } from './raft.js';
+export const DISCOVERY_PACKET_TYPE = 'dsh-telegram-mesh';
+export const DISCOVERY_PROTOCOL_VERSION = 1;
+export const DEFAULT_MESH_PORT = 43170;
+export const DEFAULT_DISCOVERY_PORT = 43171;
+export const DEFAULT_JOIN_PORT = 43172;
+export const DEFAULT_DISCOVERY_INTERVAL_MS = 1500;
+const ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+const MAX_DISCOVERY_PACKET_BYTES = 2048;
+const MAX_ENROLLMENT_BODY_BYTES = 64 * 1024;
+function isRecord(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+function isPort(value) {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= 65535;
+}
+function isInteger(value) {
+    return typeof value === 'number' && Number.isSafeInteger(value);
+}
+export function autoClusterStatePath(dshHome) {
+    return join(dshHome, 'telegram-mesh', 'auto', 'state.json');
+}
+/** TLS-PSK key for the mesh RPC; every holder of the bot token can derive it. */
+export function deriveMeshPsk(token) {
+    return Buffer.from(hkdfSync('sha256', Buffer.from(token, 'utf8'), Buffer.from('dsh-telegram-mesh-psk-salt-v1', 'utf8'), Buffer.from('dsh-telegram-mesh-rpc-v1', 'utf8'), 32));
+}
+export function clusterIdOf(psk) {
+    return createHmac('sha256', psk).update('dsh-telegram-mesh-cluster-id').digest('hex').slice(0, 24);
+}
+/** Stable default node id derived from the computer name when the profile sets none. */
+export function defaultNodeId(computerName = hostname()) {
+    const cleaned = computerName
+        .trim()
+        .replace(/[^A-Za-z0-9._-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 64);
+    return cleaned === '' ? 'node' : cleaned;
+}
+export function saveAutoClusterState(path, state) {
+    mkdirSync(dirname(path), { recursive: true });
+    const temporary = `${path}.${process.pid}.tmp`;
+    writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+    try {
+        chmodSync(temporary, 0o600);
+    }
+    catch {
+        // Windows ACLs follow the Harness home.
+    }
+    renameSync(temporary, path);
+}
+export function loadAutoClusterState(path) {
+    if (!existsSync(path))
+        return null;
+    const raw = JSON.parse(readFileSync(path, 'utf8'));
+    if (!isRecord(raw) || raw.schema !== 1) {
+        throw new Error('auto cluster state has an unsupported schema');
+    }
+    if (typeof raw.nodeId !== 'string' || !ID_PATTERN.test(raw.nodeId)) {
+        throw new Error('auto cluster state nodeId is invalid');
+    }
+    if (typeof raw.label !== 'string' || raw.label.trim() === '') {
+        throw new Error('auto cluster state label is invalid');
+    }
+    if (typeof raw.token !== 'string' || raw.token.trim() === '') {
+        throw new Error('auto cluster state token is invalid');
+    }
+    if (!isInteger(raw.ownerId) || raw.ownerId <= 0) {
+        throw new Error('auto cluster state ownerId is invalid');
+    }
+    if (!isInteger(raw.chatId) || raw.chatId === 0) {
+        throw new Error('auto cluster state chatId is invalid');
+    }
+    if (!isPort(raw.meshPort))
+        throw new Error('auto cluster state meshPort is invalid');
+    const seed = validateRaftClusterConfig(raw.seed);
+    return {
+        schema: 1,
+        nodeId: raw.nodeId,
+        label: raw.label.trim(),
+        token: raw.token.trim(),
+        ownerId: raw.ownerId,
+        chatId: raw.chatId,
+        meshPort: raw.meshPort,
+        seed,
+    };
+}
+/** Latest configuration entry in the durable Raft log, or undefined before the first one. */
+export function readPersistedClusterConfig(stateDir, nodeId) {
+    const path = join(stateDir, `raft-${nodeId}.json`);
+    if (!existsSync(path))
+        return undefined;
+    try {
+        const raw = JSON.parse(readFileSync(path, 'utf8'));
+        if (!isRecord(raw) || !Array.isArray(raw.log))
+            return undefined;
+        for (let index = raw.log.length - 1; index >= 0; index -= 1) {
+            const entry = raw.log[index];
+            if (isRecord(entry) && entry.config !== undefined) {
+                return validateRaftClusterConfig(entry.config);
+            }
+        }
+    }
+    catch {
+        return undefined;
+    }
+    return undefined;
+}
+function discoveryProof(psk, clusterId, nodeId, label, port, ts) {
+    return createHmac('sha256', psk)
+        .update(['member', clusterId, nodeId, label, String(port), String(ts)].join('\n'), 'utf8')
+        .digest('hex');
+}
+function localIPv4() {
+    const result = [];
+    for (const entries of Object.values(networkInterfaces())) {
+        for (const entry of entries ?? []) {
+            if (entry.family !== 'IPv4' || entry.internal)
+                continue;
+            const addressParts = entry.address.split('.').map(Number);
+            const maskParts = entry.netmask.split('.').map(Number);
+            if (addressParts.length !== 4 || maskParts.length !== 4)
+                continue;
+            const broadcastParts = addressParts.map((part, index) => {
+                const mask = maskParts[index] ?? 0;
+                return (part & mask) | (~mask & 255);
+            });
+            result.push({
+                address: entry.address,
+                broadcast: broadcastParts.join('.'),
+            });
+        }
+    }
+    return result;
+}
+/** First non-loopback IPv4 address, falling back to loopback for isolated tests. */
+export function pickAdvertiseHost() {
+    return localIPv4()[0]?.address ?? '127.0.0.1';
+}
+/** UDP LAN discovery with token-authenticated member announcements and joinable candidates. */
+export class MeshDiscovery {
+    options;
+    socket;
+    timer;
+    stopped = false;
+    targets;
+    targetPorts;
+    intervalMs;
+    boundPort;
+    bound = false;
+    constructor(options) {
+        this.options = options;
+        if (!ID_PATTERN.test(options.nodeId))
+            throw new Error('discovery nodeId is invalid');
+        if (!isPort(options.port))
+            throw new Error('discovery port is invalid');
+        this.socket = createSocket({ type: 'udp4', reuseAddr: true });
+        this.intervalMs = options.announceIntervalMs ?? DEFAULT_DISCOVERY_INTERVAL_MS;
+        this.boundPort = options.discoveryPort;
+        const defaults = [...localIPv4().map((entry) => entry.broadcast), '255.255.255.255'];
+        const targets = options.targets === undefined || options.targets.length === 0 ? defaults : options.targets;
+        this.targets = [...new Set(targets)].filter((target) => target.trim() !== '');
+        this.targetPorts =
+            options.targetPorts === undefined || options.targetPorts.length === 0
+                ? [options.discoveryPort]
+                : options.targetPorts;
+    }
+    async start() {
+        if (this.stopped)
+            throw new Error('discovery is stopped');
+        if (this.bound)
+            return;
+        this.socket.on('message', (message, rinfo) => this.onMessage(message, rinfo));
+        this.socket.on('error', () => undefined);
+        await new Promise((resolve, reject) => {
+            const onError = (error) => {
+                this.socket.off('listening', onListening);
+                reject(error);
+            };
+            const onListening = () => {
+                this.socket.off('error', onError);
+                resolve();
+            };
+            this.socket.once('error', onError);
+            this.socket.once('listening', onListening);
+            this.socket.bind(this.options.discoveryPort, '0.0.0.0');
+        });
+        this.socket.setBroadcast(true);
+        this.bound = true;
+        this.announce();
+        this.timer = setInterval(() => this.announce(), this.intervalMs);
+        this.timer.unref?.();
+    }
+    get isListening() {
+        return this.bound && !this.stopped;
+    }
+    stop() {
+        if (this.stopped)
+            return Promise.resolve();
+        this.stopped = true;
+        if (this.timer !== undefined)
+            clearInterval(this.timer);
+        this.timer = undefined;
+        return new Promise((resolve) => {
+            if (!this.bound) {
+                resolve();
+                return;
+            }
+            this.socket.close(() => resolve());
+        });
+    }
+    /** Send an immediate announcement; also used to acknowledge a newly joined roster. */
+    announce() {
+        if (this.stopped || !this.bound)
+            return;
+        const ts = Date.now();
+        let packet;
+        if (this.options.role === 'member') {
+            const psk = this.options.psk;
+            if (psk === undefined)
+                return;
+            const clusterId = clusterIdOf(psk);
+            const label = this.options.label.trim().slice(0, 78) || this.options.nodeId;
+            packet = JSON.stringify({
+                t: DISCOVERY_PACKET_TYPE,
+                v: DISCOVERY_PROTOCOL_VERSION,
+                kind: 'member',
+                clusterId,
+                nodeId: this.options.nodeId,
+                label,
+                port: this.options.port,
+                ts,
+                proof: discoveryProof(psk, clusterId, this.options.nodeId, label, this.options.port, ts),
+            });
+        }
+        else {
+            if (this.options.joinPort === undefined ||
+                !isPort(this.options.joinPort) ||
+                this.options.publicKey === undefined) {
+                return;
+            }
+            packet = JSON.stringify({
+                t: DISCOVERY_PACKET_TYPE,
+                v: DISCOVERY_PROTOCOL_VERSION,
+                kind: 'available',
+                nodeId: this.options.nodeId,
+                label: this.options.label,
+                port: this.options.port,
+                joinPort: this.options.joinPort,
+                publicKey: this.options.publicKey,
+                ts,
+            });
+        }
+        const bytes = Buffer.from(packet, 'utf8');
+        for (const target of this.targets) {
+            for (const port of this.targetPorts) {
+                try {
+                    this.socket.send(bytes, port, target, () => undefined);
+                }
+                catch {
+                    // A broadcast on an interface without a route must not stop discovery.
+                }
+            }
+        }
+    }
+    /** Inject a packet in tests without a network, using the same validation path. */
+    handlePacket(raw, rinfo) {
+        if (raw.length > MAX_DISCOVERY_PACKET_BYTES)
+            return;
+        let parsed;
+        try {
+            parsed = JSON.parse(raw.toString('utf8'));
+        }
+        catch {
+            return;
+        }
+        if (!isRecord(parsed))
+            return;
+        if (parsed.t !== DISCOVERY_PACKET_TYPE || parsed.v !== DISCOVERY_PROTOCOL_VERSION)
+            return;
+        if (typeof parsed.nodeId !== 'string' || !ID_PATTERN.test(parsed.nodeId))
+            return;
+        if (parsed.nodeId === this.options.nodeId)
+            return;
+        if (!isPort(parsed.port))
+            return;
+        if (typeof parsed.ts !== 'number' || !Number.isFinite(parsed.ts))
+            return;
+        if (Math.abs(Date.now() - parsed.ts) > 120_000)
+            return;
+        const label = typeof parsed.label === 'string' && parsed.label.trim() !== ''
+            ? parsed.label.trim().slice(0, 80)
+            : parsed.nodeId;
+        if (parsed.kind === 'member') {
+            const psk = this.options.psk;
+            if (psk === undefined || this.options.role !== 'member')
+                return;
+            if (typeof parsed.clusterId !== 'string' || parsed.clusterId !== clusterIdOf(psk))
+                return;
+            if (typeof parsed.proof !== 'string')
+                return;
+            const expected = discoveryProof(psk, parsed.clusterId, parsed.nodeId, label, parsed.port, parsed.ts);
+            if (parsed.proof !== expected)
+                return;
+            this.options.onMember?.({
+                nodeId: parsed.nodeId,
+                label,
+                host: rinfo.address,
+                port: parsed.port,
+            });
+            return;
+        }
+        if (parsed.kind === 'available') {
+            if (this.options.role !== 'member' || this.options.onCandidate === undefined)
+                return;
+            if (!isPort(parsed.joinPort) || typeof parsed.publicKey !== 'string')
+                return;
+            if (parsed.publicKey.length < 32 || parsed.publicKey.length > 2048)
+                return;
+            this.options.onCandidate?.({
+                nodeId: parsed.nodeId,
+                label,
+                host: rinfo.address,
+                port: parsed.port,
+                joinPort: parsed.joinPort,
+                publicKey: parsed.publicKey,
+                seenAt: Date.now(),
+            });
+        }
+    }
+    onMessage(message, rinfo) {
+        this.handlePacket(message, { address: rinfo.address });
+    }
+}
+function enrollmentKey(shared) {
+    return Buffer.from(hkdfSync('sha256', shared, Buffer.from('dsh-telegram-mesh-enroll-salt-v1', 'utf8'), Buffer.from('dsh-telegram-mesh-enroll-v1', 'utf8'), 32));
+}
+function validEnvelope(value) {
+    if (!isRecord(value))
+        return null;
+    if (typeof value.epk !== 'string' ||
+        typeof value.nonce !== 'string' ||
+        typeof value.ciphertext !== 'string' ||
+        typeof value.tag !== 'string') {
+        return null;
+    }
+    return {
+        epk: value.epk,
+        nonce: value.nonce,
+        ciphertext: value.ciphertext,
+        tag: value.tag,
+    };
+}
+function encryptEnvelope(publicKeyDer, payload) {
+    const peerKey = createPublicKey({ key: publicKeyDer, format: 'der', type: 'spki' });
+    if (peerKey.asymmetricKeyType !== 'x25519')
+        throw new Error('candidate key is not X25519');
+    const { privateKey: ephemeral, publicKey: ephemeralKey } = generateKeyPairSync('x25519');
+    const ephemeralPublic = ephemeralKey.export({ format: 'der', type: 'spki' }).toString('base64');
+    const shared = diffieHellman({ privateKey: ephemeral, publicKey: peerKey });
+    const key = enrollmentKey(shared);
+    const nonce = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, nonce);
+    const ciphertext = Buffer.concat([
+        cipher.update(Buffer.from(JSON.stringify(payload), 'utf8')),
+        cipher.final(),
+    ]);
+    const tag = cipher.getAuthTag();
+    return {
+        epk: ephemeralPublic,
+        nonce: nonce.toString('base64'),
+        ciphertext: ciphertext.toString('base64'),
+        tag: tag.toString('base64'),
+    };
+}
+function decryptEnvelope(privateKey, envelope) {
+    const header = createPublicKey({
+        key: Buffer.from(envelope.epk, 'base64'),
+        format: 'der',
+        type: 'spki',
+    });
+    if (header.asymmetricKeyType !== 'x25519')
+        throw new Error('enrollment key is not X25519');
+    const shared = diffieHellman({ privateKey, publicKey: header });
+    const key = enrollmentKey(shared);
+    const nonce = Buffer.from(envelope.nonce, 'base64');
+    if (nonce.length !== 12)
+        throw new Error('enrollment nonce is invalid');
+    const decipher = createDecipheriv('aes-256-gcm', key, nonce);
+    decipher.setAuthTag(Buffer.from(envelope.tag, 'base64'));
+    const plaintext = Buffer.concat([
+        decipher.update(Buffer.from(envelope.ciphertext, 'base64')),
+        decipher.final(),
+    ]);
+    return JSON.parse(plaintext.toString('utf8'));
+}
+function validateEnrollmentPayload(value) {
+    if (!isRecord(value) || value.schema !== 1)
+        throw new Error('enrollment payload schema is unsupported');
+    if (typeof value.token !== 'string' || value.token.trim() === '') {
+        throw new Error('enrollment token is invalid');
+    }
+    if (!isInteger(value.ownerId) || value.ownerId <= 0)
+        throw new Error('enrollment ownerId is invalid');
+    if (!isInteger(value.chatId) || value.chatId === 0)
+        throw new Error('enrollment chatId is invalid');
+    if (typeof value.nodeId !== 'string' || !ID_PATTERN.test(value.nodeId)) {
+        throw new Error('enrollment nodeId is invalid');
+    }
+    if (typeof value.label !== 'string' || value.label.trim() === '') {
+        throw new Error('enrollment label is invalid');
+    }
+    if (!isPort(value.meshPort))
+        throw new Error('enrollment meshPort is invalid');
+    const seed = validateRaftClusterConfig(value.seed);
+    return {
+        schema: 1,
+        token: value.token.trim(),
+        ownerId: value.ownerId,
+        chatId: value.chatId,
+        nodeId: value.nodeId,
+        label: value.label.trim().slice(0, 80),
+        meshPort: value.meshPort,
+        seed,
+    };
+}
+/** Receive one encrypted enrollment bundle from the Hub selected by the owner. */
+export async function startEnrollmentServer(options) {
+    const { privateKey, publicKey: keyObject } = generateKeyPairSync('x25519');
+    const publicKey = keyObject.export({ format: 'der', type: 'spki' }).toString('base64');
+    let stopped = false;
+    const server = createHttpServer((request, response) => {
+        const fail = (status) => {
+            if (response.writableEnded || response.destroyed)
+                return;
+            response.writeHead(status, { 'content-type': 'application/json', connection: 'close' });
+            response.end(JSON.stringify({ ok: false }));
+        };
+        if (stopped || request.method !== 'POST' || request.url !== '/mesh/enroll') {
+            fail(404);
+            request.resume();
+            return;
+        }
+        const chunks = [];
+        let size = 0;
+        let tooLarge = false;
+        request.on('data', (chunk) => {
+            if (tooLarge)
+                return;
+            const buffer = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+            size += buffer.length;
+            if (size > MAX_ENROLLMENT_BODY_BYTES) {
+                tooLarge = true;
+                chunks.length = 0;
+                fail(413);
+                request.resume();
+                return;
+            }
+            chunks.push(buffer);
+        });
+        request.on('error', () => fail(400));
+        request.on('end', () => {
+            if (tooLarge || response.writableEnded)
+                return;
+            void (async () => {
+                try {
+                    const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+                    const envelope = validEnvelope(parsed);
+                    if (envelope === null)
+                        throw new Error('envelope is invalid');
+                    const payload = validateEnrollmentPayload(decryptEnvelope(privateKey, envelope));
+                    if (payload.nodeId !== options.nodeId)
+                        throw new Error('enrollment nodeId mismatch');
+                    await options.onEnroll(payload);
+                    if (stopped || response.writableEnded)
+                        return;
+                    response.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
+                    response.end(JSON.stringify({ ok: true }));
+                }
+                catch {
+                    fail(400);
+                }
+            })();
+        });
+    });
+    await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(options.joinPort, options.host ?? '0.0.0.0', () => {
+            server.off('error', reject);
+            resolve();
+        });
+    });
+    const address = server.address();
+    const port = typeof address === 'object' && address !== null ? address.port : options.joinPort;
+    return {
+        port,
+        publicKey,
+        stop: () => {
+            stopped = true;
+            return new Promise((resolve) => {
+                server.close(() => resolve());
+                server.closeAllConnections();
+            });
+        },
+    };
+}
+/** Encrypt and deliver the enrollment bundle to the selected candidate's join endpoint. */
+export function sendEnrollment(options) {
+    const timeoutMs = options.timeoutMs ?? 5000;
+    return new Promise((resolve, reject) => {
+        let envelope;
+        try {
+            envelope = encryptEnvelope(Buffer.from(options.candidatePublicKey, 'base64'), options.payload);
+        }
+        catch {
+            reject(new Error('cannot encrypt the enrollment bundle'));
+            return;
+        }
+        const body = JSON.stringify(envelope);
+        const request = httpRequest({
+            host: options.host,
+            port: options.joinPort,
+            path: '/mesh/enroll',
+            method: 'POST',
+            headers: {
+                'content-type': 'application/json',
+                'content-length': Buffer.byteLength(body),
+                connection: 'close',
+            },
+            timeout: timeoutMs,
+        }, (response) => {
+            response.resume();
+            response.on('end', () => {
+                if (response.statusCode === 200)
+                    resolve();
+                else
+                    reject(new Error('candidate rejected the enrollment bundle'));
+            });
+        });
+        let settled = false;
+        const finish = (error) => {
+            if (settled)
+                return;
+            settled = true;
+            if (error === undefined)
+                resolve();
+            else
+                reject(error);
+        };
+        request.on('timeout', () => {
+            request.destroy();
+            finish(new Error('candidate enrollment timed out'));
+        });
+        request.on('error', () => finish(new Error('candidate enrollment failed')));
+        request.end(body);
+    });
+}

@@ -13,31 +13,49 @@ Every node runs the same runtime:
 - **Connector**: local DSH session listing (including cold `readSession`), idempotent create,
   prompt and stop, a durable local command ledger and event queue, and the in-process
   `user-questions/request` and `approval/request` listeners.
-- **Raft voter**: fixed voter set `[instanceId, ...mesh.peers[].id]`; majority quorum; persistent
-  term, vote, log and commit index; replicated deterministic Hub commands.
+- **Raft voter**: initial voter set `[instanceId, ...mesh.peers[].id]` in static mode or a
+  single-node set in automatic mode; majority quorum; persistent term, vote, log and commit index;
+  replicated deterministic Hub commands and add-only membership entries.
 - **Hub candidate**: same state machine on every node; only a node with an active leader lease
   performs Telegram I/O and commits new commands.
 
-Peers come only from explicit machine-local configuration. `MeshTransport` serves HTTPS JSON RPC
-on a LAN port with mutual TLS. Server verification checks the chain and the certificate CN against
-the configured peer id; clients pin the server CN to that peer id. No discovery or plaintext mode
-is included.
+`MeshTransport` serves HTTPS JSON RPC on a LAN port. Static mode uses mutual TLS with configured
+CA/certificate/key and CN pinning. Automatic mode derives a 256-bit TLS-PSK key from the shared bot
+token, binds the peer id into the request envelope and only accepts peer ids in the current roster.
+Both modes keep bounded bodies and deadlines; no plaintext LAN mode exists.
 
-## Automatic cluster provisioning
+## Automatic discovery, enrollment and membership
 
-TLS identities are generated offline once per cluster by `scripts/telegram-mesh-cluster.ts`. The
-generator creates a temporary private CA, one P-256 key and certificate per node with `CN=<id>`
-and SANs for the configured host/IP, and writes `ca.crt`, `cluster.json` and `nodes/<id>/` to a
-bundle directory. The CA key is deleted with the temporary workspace, so adding a machine requires
-regenerating the bundle and reinstalling the nodes; that shortcut fits a small fixed cluster.
+An enabled plugin without Telegram credentials starts a join agent: UDP `43171` announces its node
+id, label, mesh port, join port and a per-process X25519 public key, while TCP `43172` receives one
+encrypted enrollment bundle. Configured members authenticate their UDP announcements with a proof
+derived from the shared token. The active bound Hub collects joinable candidates and sends the
+owner a Telegram message with one add button per PC; discovery never changes membership by itself.
 
-`install.ps1 -TelegramMeshBundle <dir>` resolves the local node by explicit `-TelegramMeshNode` or
-by matching `COMPUTERNAME` against the template's `computerName` (or node id) before changing any
-file. It copies only that node's certificate, key and the CA into the Harness home, creates the
-state directory and writes one marked block into the profile's `cordis.patch.yml`. Re-runs replace
-the block in place; a manual `dsh-studio-telegram` row without the markers is refused instead of
-being merged or overwritten. All bundle files contain secrets (the bot token and every node's
-private key), so the bundle must stay on trusted storage and be deleted after installation.
+After owner selection the leader encrypts `token`, `ownerId`, `chatId`, `meshPort` and the current
+roster to the candidate's X25519 key (ephemeral ECDH, HKDF, AES-256-GCM), then POSTs it to the join
+endpoint. The candidate persists the enrollment under `$DSH_HOME/telegram-mesh/auto/state.json`,
+starts a learner runtime and returns. The leader replicates the log as a learner catch-up, appends a
+joint configuration, then the final configuration; each entry carries the voter list and peer
+endpoints and is persisted in the Raft log. Every node applies the configuration to its Raft voter
+set and transport peer map. A newly joined voter has the token and full log, so it can win a later
+election and poll Telegram. Add-only membership avoids online removal; a joint transition needs
+old and new majorities, so a leader failure during it can pause until an old majority returns.
+
+Automatic enrollment trusts the joining PC's LAN announcement plus the owner's Telegram selection;
+an active LAN attacker could race or replace that announcement. Passive observers cannot read the
+encrypted bundle. Use the static mode on untrusted networks. Automatic mode pre-binds the
+configured owner/chat and still verifies the private group audience before delivery.
+
+## Static certificate provisioning
+
+An explicit `mesh` object keeps the advanced static mode. `scripts/telegram-mesh-cluster.ts`
+generates a temporary private CA, per-node P-256 certificates with `CN=<id>` and host/IP SANs, and
+`ca.crt`/`cluster.json`/`nodes/<id>/` in a bundle; the CA key is deleted after generation.
+`install.ps1 -TelegramMeshBundle` selects the local node before changing files, copies only its
+identity, and writes one marked idempotent profile block. Static mode requires `/start` and pins
+certificate CNs. Bundles contain the token and every private key, so they must be protected and
+deleted after installation.
 
 ## Hub state
 
@@ -106,8 +124,13 @@ them.
 - `raft.ts` marks a `shortcut`: the log is never compacted or snapshotted. Restart replay and state
   files grow with use. The reducer and persisted shape are the extension points for snapshot
   install.
-- No dynamic membership, runtime LAN discovery, tokenless connector-only voter, online certificate
-  renewal, or migration of live sessions between machines.
+- No online voter removal: a permanently retired PC remains in quorum calculations until the
+  cluster is rebuilt. A joint membership transition needs an old majority reachable. Automatic
+  enrollment assumes a trusted LAN; token-derived PSK lets any voter impersonate another peer at
+  the transport layer (the shared token already grants Telegram authority). No tokenless
+  connector-only voter, online certificate renewal, or live-session migration.
+- Automatic mesh does not migrate old local-bridge state (`topic` mappings or bindings); `mesh:
+  false` keeps the local bridge.
 - Mesh is text-first. It does not support attachments, voice, model switching, queue editing,
   unarchive, fork/rename or the local bridge's rich HTML formatting and audience/channel echo
   details.
