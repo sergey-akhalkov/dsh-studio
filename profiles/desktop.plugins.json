@@ -49,7 +49,6 @@
     "dsh-studio-telegram": false,
     "dsh-studio-workflows": false,
     "dsh-studio-working-principles": false,
-    "dsh-studio-worktrees": false,
     "preset-goal-validator": true
   }
 }

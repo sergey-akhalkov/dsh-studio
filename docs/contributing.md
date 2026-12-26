@@ -115,8 +115,7 @@ regression from an interaction, fix the suite, and do not lower the worker cap.
 `pnpm test:runtime <file>` is the per-file Vitest runtime reporter: it prints seconds per file, slowest
 first, and succeeds only when Vitest exited 0, every requested file was measured, and every file is
 under the configured budget (the package script lands with this change). It is the narrow check for a
-change touching `packages/plugin-worktrees/test/git.test.ts`,
-`packages/plugin-workflows/test/host-wiring.test.ts`, or
+change touching `packages/plugin-workflows/test/host-wiring.test.ts` or
 `packages/plugin-goal-continuity/test/lane-gate.test.ts`.
 
 Measured on one Windows session, not a promise on other hardware: one review run ~2 min; one fix

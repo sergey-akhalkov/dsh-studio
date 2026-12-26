@@ -534,7 +534,6 @@ id not listed here in its old spelling.
 | `dsh-setup-telegram`            | `dsh-studio-telegram`            |
 | `dsh-setup-workflows`           | `dsh-studio-workflows`           |
 | `dsh-setup-working-principles`  | `dsh-studio-working-principles`  |
-| `dsh-setup-worktrees`           | `dsh-studio-worktrees`           |
 
 If the patch copies the shipped observability map, also replace its three `mounted.section` values:
 `dsh-setup:ponytail` → `dsh-studio:ponytail`, `dsh-setup:working-principles` →
@@ -568,6 +567,9 @@ id. The setup never rewrites the profile patch:
 - `dsh-setup-settings` and `dsh-studio-settings` were removed with the `DSH setup` settings page
   plugin. Both ids are inert without that package. Plugin settings live in the profile patch: remove
   any leftover override for the removed page and edit the affected plugin row there instead.
+- `dsh-setup-worktrees` and `dsh-studio-worktrees` were removed with the Worktrees plugin. Both ids
+  are inert without that package. Remove any leftover override for the removed row; the former
+  scheduled sweep and sidebar no longer ship. Existing sweep reports remain on disk.
 - `dsh-setup-verification-gate` and `dsh-studio-verification-gate` are the removed verification-gate
   row. Both load as no-ops. Verification is configured on the `dsh-studio-workflows` row with
   `verify.commands` and `verify.maxBlocks`; a profile that selected the standalone

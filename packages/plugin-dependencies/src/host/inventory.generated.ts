@@ -421,7 +421,7 @@ export const INVENTORY: Inventory = {
       },
       "update": {
         "class": "edit",
-        "command": "Edit the `@deepseek-ai/schemastery` range to `~{target}` in the workflows, worktrees, goal-continuity, goal-controller, and coordinator plugin manifests, then run `pnpm install`",
+        "command": "Edit the `@deepseek-ai/schemastery` range to `~{target}` in the workflows, goal-continuity, goal-controller, and coordinator plugin manifests, then run `pnpm install`",
         "followUp": [
           "Set the `schemastery` entry in `packages/plugin-dependencies/dependencies.yml` to `{target}` with range `~{target}` before regenerating.",
           "Run `pnpm build`, `pnpm gen`, and `pnpm validate:repo`."

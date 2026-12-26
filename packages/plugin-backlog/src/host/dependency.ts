@@ -766,7 +766,6 @@ const PROCEDURES: ReadonlyMap<string, Procedure> = new Map(
       documents: [
         jsonPinAll('packages/plugin-codex-subagent/package.json', '@deepseek-ai/schemastery', '~'),
         jsonPinAll('packages/plugin-workflows/package.json', '@deepseek-ai/schemastery', '~'),
-        jsonPinAll('packages/plugin-worktrees/package.json', '@deepseek-ai/schemastery', '~'),
         jsonPinAll('packages/plugin-goal-continuity/package.json', '@deepseek-ai/schemastery', '~'),
         jsonPinAll('packages/plugin-goal-controller/package.json', '@deepseek-ai/schemastery', '~'),
         jsonPinAll('packages/plugin-coordinator/package.json', '@deepseek-ai/schemastery', '~'),

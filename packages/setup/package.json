@@ -39,7 +39,6 @@
     "@dsh-studio/plugin-telegram": "11.0.0-rc17",
     "@dsh-studio/plugin-workflows": "11.0.0-rc17",
     "@dsh-studio/plugin-working-principles": "11.0.0-rc17",
-    "@dsh-studio/plugin-worktrees": "11.0.0-rc17",
     "@deepseek-ai/schemastery": "~3.18.5",
     "@modelcontextprotocol/client": "2.2.0",
     "@vectorize-io/hindsight-coding-agents": "0.8.2",
@@ -71,8 +70,7 @@
     "@dsh-studio/plugin-session-retro",
     "@dsh-studio/plugin-telegram",
     "@dsh-studio/plugin-workflows",
-    "@dsh-studio/plugin-working-principles",
-    "@dsh-studio/plugin-worktrees"
+    "@dsh-studio/plugin-working-principles"
   ],
   "dsh": {
     "manifestVersion": 1,

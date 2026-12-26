@@ -238,15 +238,6 @@
       enabled: true
       activeIntervalMinutes: 30
 
-# Worktree cleanup: a safe daily sweep over merged and clean lane worktrees.
-# A configuration patch replaces the whole object, so every key is restated.
-- id: dsh-studio-worktrees
-  config:
-    staleDays: 7
-    sweepAt: "04:00"
-    autoRemove: managed
-    minIdleMinutes: 15
-
 # The workspace coordinator: one pinned root Session per workspace generation
 # decides escalated coordination questions from a durable board. A
 # configuration patch replaces the whole object, so every threshold is restated.

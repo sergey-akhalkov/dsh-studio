@@ -122,8 +122,6 @@
           maxBlocks: 8
     - id: dsh-studio-working-principles
       name: "@dsh-studio/plugin-working-principles"
-    - id: dsh-studio-worktrees
-      name: "@dsh-studio/plugin-worktrees"
 - id: agent-default-model
   config:
     provider: deepseek-account
@@ -296,12 +294,6 @@
     sessionReview:
       enabled: true
       activeIntervalMinutes: 30
-- id: dsh-studio-worktrees
-  config:
-    staleDays: 7
-    sweepAt: 04:00
-    autoRemove: managed
-    minIdleMinutes: 15
 - id: dsh-studio-coordinator
   config:
     quietPressurePercent: 60

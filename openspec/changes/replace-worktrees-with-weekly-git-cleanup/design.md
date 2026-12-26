@@ -1,0 +1,201 @@
+# Design
+
+## Decision
+
+Use a tiny Host-only plugin as a **bootstrap for one Schedule task**, not as a cleanup engine:
+
+- package: `@dsh-studio/plugin-weekly-git-cleanup` under `packages/plugin-weekly-git-cleanup`;
+- row: `dsh-studio-weekly-git-cleanup`;
+- entry: `src/host/index.ts` plus a small `src/host/reconcile.ts`;
+- packaged prompt asset: `assets/weekly-cleanup.md` (the reviewed text is `prompt.md` in this
+  change until the package exists);
+- shipped row is opt-in (`disabled: true` in `packages/setup/defaults.yml`) because enabling it
+  creates a recurring automated cleanup across every registered Workspace.
+
+The plugin has no Client half, no sidebar, no routes, no tools, no skill, no own timer, no Git
+commands, and no dependency on the removed Worktrees package. Schedule owns the timer, delivery,
+Session reuse, task persistence, pause/resume, and delivery history.
+
+This change implements the removal and records the design. The implementation tasks in `tasks.md`
+remain unchecked until the owner approves this design.
+
+## Why a plugin at all
+
+An Automation task can also be created by hand. The plugin exists only to make installation and
+prompt upgrades reproducible: the task text lives in the shipped package instead of being copied by
+the owner, and a fresh installation creates the task once when the row is enabled. The plugin does
+not hide cleanup logic; the prompt is the whole product behavior.
+
+## Verified DSH 0.3.0-rc.5 contract
+
+The design uses only public Host APIs present in the installed build:
+
+- `ctx.schedule.create({ title, prompt, timing, target }, actorSessionId?, signal?)` creates durable
+  tasks (`@deepseek-ai/dsh-schedule/src/index.ts:424`);
+- `ctx.schedule.catalog()` returns every stored task, including paused and ended tasks
+  (`index.ts:484`), and `view({ id })` returns one entry or `schedule_not_found`;
+- `edit({ id, action: 'update' | 'delete', ... })` supports an `expectedUpdatedAt` compare-and-swap
+  (`index.ts:598`, `index.ts:614`);
+- `timing: { kind: 'weekly', weekly: { weekdays: [isoDay], time: 'HH:MM:SS', time_zone: 'IANA' } }`
+  is a first-class weekly rule. A two-line RRULE is an equivalent fallback;
+- `target: { kind: 'new_once', create: { cwd?, agentPreset? } }` reserves a Session id at creation.
+  The first delivery creates that Session and changes the target to `{ kind: 'session', sessionId }`
+  (`types.ts:361-366`); every later delivery reuses it;
+- `ctx.workspaceRegistry.list()` is the authoritative current-Host Workspace registry
+  (`@deepseek-ai/dsh-workspace/src/index.ts:395`). It has no model-visible tool. The base JSON
+  backend stores the same records in the effective storage root's `workspace.json`.
+
+There is no atomic create-if-absent keyed by an owner id in Schedule: every `create()` generates a
+new id. The plugin therefore serializes its own reconciliation and records a durable binding. It
+does not promise uniqueness across two independent Host processes sharing one Schedule store;
+that unsupported topology is detected as a marker conflict where possible and never auto-deletes a
+task.
+
+## Plugin configuration
+
+Only options needed to create the task are accepted. Defaults work without configuration.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `weekday` | `1` (Monday) | ISO weekday 1-7 of the first weekly rule |
+| `time` | `"04:00:00"` | Local wall-clock time in the configured zone |
+| `timeZone` | `"Europe/Moscow"` | IANA zone stored in the weekly rule |
+| `cwd` | omitted | Directory of the first created Session; omission uses the Host project directory. It must already belong to a registered Workspace if the Session is to appear under one |
+| `agentPreset` | omitted | Preset of the first created Session; omission uses the Host default |
+
+Changing these values after creation does **not** rewrite owner-visible task fields. The owner can
+edit title, schedule, pause/resume, or delete the task in Automation tasks. Re-applying config to a
+live task would fight those edits and, for `target`, could reserve a second Session.
+
+The stale threshold is not a plugin option. The prompt uses a deliberately conservative 30 days.
+The old plugin's `staleDays: 7` only marked unfinished work as `stalled`; it never authorised
+deletion by age. A shorter threshold in a prompt that deletes both checkout and branch should be a
+reviewed prompt change, not a quiet config tweak.
+
+## Ownership, binding, and updates
+
+The prompt starts with a stable private marker:
+
+`<!-- dsh-studio:weekly-git-cleanup owner=primary template=1 -->`
+
+The plugin stores a small versioned binding in a Host storage domain (for example
+`dshStudioWeeklyGitCleanup`): `taskId`, `templateVersion`, `lastAppliedPrompt`, and a state such as
+`bound` or `absent`. It stores no repository data, prompts delivered to the model, or secrets.
+
+Reconciliation on plugin activation, after `schedule` is ready:
+
+1. With no binding, scan the complete Schedule catalog (all statuses). Exactly one task carrying the
+   private marker is adopted. None creates one task with `new_once`. More than one marker task is a
+   conflict: report it, create nothing, delete nothing.
+2. The created task uses the rendered prompt, the configured weekly timing, and the configured
+   Session creation values. It records the returned id and prompt in the binding.
+3. With a binding, read that task id. A missing task is marked `absent` and is **never recreated**;
+   a missing task is indistinguishable from an owner deletion and the owner's deletion wins.
+4. If the task exists and its prompt still equals `lastAppliedPrompt`, a newer packaged template is
+   applied with an update carrying only `prompt` and `expectedUpdatedAt`. On
+   `schedule_conflict`, reread and re-evaluate once.
+5. If the stored prompt differs from `lastAppliedPrompt`, the owner edited it. The plugin leaves
+   the prompt alone. It also never changes title, timing, target, or paused/ended status during a
+   template upgrade.
+6. After the first delivery the stored target is `session`; the binding keeps using the same task
+   id. Updates never send `target` again, so the reused Session cannot be replaced accidentally.
+
+Disabling, unloading, or physically uninstalling the plugin does not delete the Automation task:
+normal Host shutdown and HMR also dispose the plugin, so `dispose()` is not an uninstall signal.
+The task is durable and independent once created. To stop it, the owner pauses or deletes it in
+Automation tasks first, then disables/removes the plugin. The binding prevents resurrection after
+that deletion.
+
+## Prompt contract
+
+The exact prompt is [prompt.md](prompt.md). It is written in Russian because the owner talks to the
+reused Session in Russian. It does not create other tasks or Sessions.
+
+### Scope and inventory
+
+- Scope is the current DSH Host only, not every profile, remote Host, or every directory on disk.
+- Read the effective Workspace registry JSON: `$env:DSH_HOME\storages\workspace.json`, falling back
+  to `<home>\.dsh\storages\workspace.json` only when `DSH_HOME` is unset. The implementation must
+  let the packaged prompt name the effective storage path when the profile overrides the default;
+  until that config exists, the default path is explicit and a missing/unexpected file stops
+  deletion.
+- Validate `unit.name = workspace`, version, initialization, absence of `pendingMutation`, and that
+  `global.workspaceIds` agrees with `tables.workspaces[id].path`. Inconsistent or incomplete data
+  forbids deletion for the run.
+- Group Workspace directories by canonical Git common directory; skip and report non-Git or missing
+  directories. Do not scan arbitrary directories for repositories.
+- Enumerate every registered worktree and every local branch, including branches without a
+  checkout. Remote-tracking branches are never deleted.
+
+### Automatic removal criteria
+
+The prompt permits removal only when every condition is established:
+
+- **Stalled**: last confirmed activity is at least 30 days ago. The agent considers the tip commit
+  date, branch and worktree reflogs, checkout creation/first observation, working-file times, and
+  known Session activity. A fresh worktree created on an old commit is not stale. Missing or
+  unreliable age evidence is `unknown`, not stale.
+- **Merged**: the candidate tip is an ancestor of a confirmed local integration branch. Prefer
+  `main`, then `master`, then a valid `origin/HEAD` target that exists locally, and otherwise ask
+  the owner. A closed PR, a similar diff, or a vanished remote branch does not prove merge.
+  Squash/rebase merges that fail the ancestry check stay for owner review.
+- **Clean**: no staged, unstaged, untracked, or ignored files; no populated submodule, nested
+  repository, or flagged hidden change; no in-progress Git operation. Ignored files are owner data.
+- **Unprotected**: never the primary checkout, the Session's own directory, a locked worktree, a
+  detached HEAD, a workflow review snapshot under `.dsh/workflows/snapshots/`, or a DSH-owned
+  checkout under `.agents/worktrees/`. DSH-owned worktrees belong to the native worktree runtime's
+  Session-archive lifecycle and are reported, not removed by this prompt.
+- **Not in use**: no concrete sign of use, including a running process in the directory, a Git lock,
+  or known unarchived Session membership. DSH-owned checkouts and review snapshots stay protected
+  when Session activity cannot be established. An ordinary linked worktree outside those paths may
+  be removed only after the accessible checks find no sign of use and its confirmed age is at least
+  30 days. This remains a best-effort check and can race a process that starts later.
+
+Removal order is `git worktree remove <path>` without `--force` from a retained checkout, then a
+fresh branch/OID/checkout check, then `git branch -d <branch>`. The prompt forbids `--force`,
+`branch -D`, `clean`, `reset --hard`, recursive directory deletion, unlock, prune, fetch, and
+changing upstream refs to make deletion pass. Worktree and branch removal are separate operations;
+a failure leaves an explicit partial result.
+
+### Escalation in the reused Session
+
+Every stalled item that is not auto-removed is listed with repository, path/branch, tip, age,
+unique commits, dirty/ignored state, publication evidence, and a recommendation.
+
+- Recommend **доделать** when the work is unfinished or still needed (open work, meaningful unique
+  changes, dirty files).
+- Recommend **рассмотреть удаление** when it appears abandoned or superseded.
+- The weekly report ends with one compact question asking which items to finish, delete, or keep.
+
+An owner's later reply is scoped only to the named items. Deleting an unmerged or dirty item needs
+a fresh state check and a new explicit loss warning; the weekly prompt never authorises
+force-deletion. Silence is not consent. Unresolved items keep their identifiers next week, with
+their changes marked.
+
+## Workspace discovery without a helper
+
+The prompt uses the JSON Workspace registry because it needs no new model-visible tool and keeps
+the plugin within the requested "only creates a task" boundary. This supports the installed
+Desktop/Web JSON storage, not an arbitrary remote Host or a non-JSON backend. An implementation
+should pass the effective path into the prompt template rather than silently falling back to a
+different home.
+
+The model has no confirmed tool for current Session occupancy across all Workspaces. The prompt
+therefore protects DSH-owned paths whenever occupation is unknown, and allows ordinary linked
+worktrees only on the absence of concrete evidence of use. A race can still occur between a check
+and a deletion. A future read-only helper over `workspaceRegistry.list()` plus
+`workspace/session-activity` would improve coverage, but it is intentionally outside this minimal
+design.
+
+## Truthful limits
+
+This design can create the task and deliver the instruction with one reused Session. It cannot
+give a deterministic guarantee that a non-deterministic model performs every Git check correctly or
+that no concurrent process starts work between check and removal. Prompt injection from
+repository-controlled text is a residual risk; the prompt treats names, messages, and file contents
+as data and passes paths as separate arguments. Schedule delivery is at-least-once and records
+inbox delivery, not successful cleanup. The latest missed weekly occurrence is delivered after
+downtime; the Host must be running.
+
+If hard safety guarantees and automatic cleanup coverage become required, the next step is a
+read-only activity/registry helper or a deterministic programmatic executor, not a larger prompt.

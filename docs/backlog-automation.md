@@ -683,13 +683,10 @@ window without moving the cutoff. No second publisher state is created.
 
 ## Worktree cleanup
 
-The change adds no cleanup job and changes no code in
-[`packages/plugin-worktrees`](../packages/plugin-worktrees). The existing safe daily sweep keeps
-`staleDays: 7`, `sweepAt: "04:00"`, `autoRemove: managed`, and `minIdleMinutes: 15`; the setup restates
-those defaults. `autoRemove: managed` removes only the lane worktrees the worktree plugin manages, and
-`all` remains an owner choice that still applies the plugin's merge, clean, idle, live-agent, and
-report checks. The plugin never force-removes a worktree, and the backlog registry cannot enable one.
-Because the automation checkout is a plain clone, the sweep never touches it.
+The change adds no worktree cleanup job. The former Worktrees plugin, including its safe daily sweep
+over merged and clean lane worktrees, is removed; only its design for a weekly Automation task
+remains in the separate setup change. Because the backlog automation checkout is a plain clone, no
+backlog job touches it.
 
 ## Rollback and stopping
 

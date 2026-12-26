@@ -225,15 +225,6 @@ const ROW_CASES: readonly RowCase[] = [
         null,
         2,
       )}\n`,
-      'packages/plugin-worktrees/package.json': `${JSON.stringify(
-        {
-          name: '@dsh-studio/plugin-worktrees',
-          dependencies: { '@deepseek-ai/schemastery': '~3.18.5' },
-          devDependencies: { '@deepseek-ai/schemastery': '~3.18.5' },
-        },
-        null,
-        2,
-      )}\n`,
       'packages/plugin-goal-continuity/package.json': `${JSON.stringify(
         {
           name: '@dsh-studio/plugin-goal-continuity',
@@ -262,7 +253,6 @@ const ROW_CASES: readonly RowCase[] = [
     changed: [
       CODEX_MANIFEST,
       'packages/plugin-workflows/package.json',
-      'packages/plugin-worktrees/package.json',
       'packages/plugin-goal-continuity/package.json',
       'packages/plugin-goal-controller/package.json',
       'packages/plugin-coordinator/package.json',
