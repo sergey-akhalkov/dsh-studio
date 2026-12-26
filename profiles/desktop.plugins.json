@@ -38,7 +38,7 @@
     "dsh-studio-observability": false,
     "dsh-studio-openspec": false,
     "dsh-studio-ponytail": true,
-    "dsh-studio-question-timeout": false,
+    "dsh-studio-question-timeout": true,
     "dsh-studio-refactoring": false,
     "dsh-studio-rtk": true,
     "dsh-studio-rust": true,
