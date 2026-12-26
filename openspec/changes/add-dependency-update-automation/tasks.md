@@ -29,9 +29,8 @@
 - [x] 3.2 Implement the `check` action over the target checkout inventory and record the selected and skipped
       rows; verify every row gets a state, one failed source leaves the others, and no stale result is used.
 - [x] 3.3 Implement the procedure table for the repository pin rows (`hindsight-package`, `fflate`,
-      `mcp-client`, `yaml`, `schemastery`, `openai-codex`, `serena-agent`, `pnpm`) and verify each edit touches
-      only the owning document, the inventory, and the lockfile only where that row manages a lockfile
-      (`serena-agent` is a PyPI pin in `defaults.yml` and keeps `pnpm-lock.yaml` unchanged).
+      `mcp-client`, `yaml`, `schemastery`, `openai-codex`, `pnpm`) and verify each edit touches
+      only the owning document, the inventory, and the lockfile only where that row manages a lockfile.
 - [x] 3.4 Implement the script, commit, and fork procedures (`openspec-assets` linked with `openspec-cli`,
       `ponytail-assets`, `answer-page-assets`, `huashu-design`, `codex-fork`) and verify the documented
       command runs, the linked pair requires the same admissible target, the fork tests run, and a missing

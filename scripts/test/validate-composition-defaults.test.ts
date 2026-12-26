@@ -2,24 +2,17 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { parse as parseYaml } from 'yaml'
 import { rootDir } from '../lib/workspace.ts'
 import {
   assertGoalComposition,
-  assertLazyOptOutComposition,
+  assertNoLazyServersComposition,
   assertNoRemovedNuphusPackage,
-  assertSerenaComposition,
   EXPECTED_GOAL_COMPOSITION,
   findPackageManifest,
   rowBlock,
 } from '../validate-composition.ts'
 
 const defaults = readFileSync(join(rootDir, 'packages', 'setup', 'defaults.yml'), 'utf8')
-const inventory = parseYaml(
-  readFileSync(join(rootDir, 'packages', 'plugin-dependencies', 'dependencies.yml'), 'utf8'),
-) as { rows?: Array<{ id?: unknown; pinned?: unknown }> } | null
-const serenaPin = inventory?.rows?.find((entry) => entry.id === 'serena-agent')?.pinned
-if (typeof serenaPin !== 'string') throw new Error('serena-agent inventory pin is missing')
 
 describe('setup goal-loop composition', () => {
   const loopRow = '- id: dsh-studio-goal-loop\n  config: {}\n'
@@ -74,84 +67,55 @@ describe('setup goal-loop composition', () => {
     )
   })
 })
-describe('setup Serena-only composition validation', () => {
+describe('setup empty lazy MCP composition validation', () => {
   const clean = [
     '- id: dsh-studio-mcp-lazy',
     "  name: '@dsh-studio/plugin-mcp-lazy'",
+    '  disabled: true',
     '  config:',
-    '    servers:',
-    '      - serverName: serena',
-    '        transport: stdio',
-    '        command: uvx',
-    '        args:',
-    '          - --from',
-    `          - serena-agent==${serenaPin}`,
-    '          - serena',
-    '          - start-mcp-server',
-    '          - --context=vscode',
-    '          - --enable-web-dashboard=false',
-    '          - --enable-gui-log-window=false',
-    '        toolCallTimeoutMs: 120000',
-    '- id: dsh-studio-serena-guidance',
-    "  name: '@dsh-studio/plugin-serena'",
+    '    servers: []',
     '- id: dsh-studio-observability',
     "  name: '@dsh-studio/plugin-observability'",
     '  config:',
-    '    rows:',
-    '      - id: mcp-lazy',
-    '        kind: signal',
-    '      - id: serena',
-    '        kind: guidance',
+    '    rows: []',
     '',
   ].join('\n')
 
-  it('accepts exactly one complete Serena server and enabled guidance', () => {
-    expect(() => assertSerenaComposition(clean, 'fixture')).not.toThrow()
+  it('accepts a disabled proxy row with no servers and no static adapter', () => {
+    expect(() => assertNoLazyServersComposition(clean, 'fixture')).not.toThrow()
   })
 
-  it('rejects a second lazy server or a removed Nuphus signal', () => {
-    const extra = clean.replace(
-      '        toolCallTimeoutMs: 120000\n- id: dsh-studio-serena-guidance',
-      '        toolCallTimeoutMs: 120000\n      - serverName: nuphus-mcp\n        transport: stdio\n        command: nuphus-mcp\n        toolCallTimeoutMs: 120000\n- id: dsh-studio-serena-guidance',
+  it('rejects an enabled lazy row, a configured server, or a missing row', () => {
+    expect(() =>
+      assertNoLazyServersComposition(clean.replace('  disabled: true\n', ''), 'fixture'),
+    ).toThrow(/lazy MCP row is enabled/u)
+    expect(() =>
+      assertNoLazyServersComposition(
+        clean.replace(
+          '    servers: []',
+          '    servers:\n      - serverName: demo\n        transport: stdio\n        command: demo-mcp',
+        ),
+        'fixture',
+      ),
+    ).toThrow(/lazy MCP row configures servers/u)
+    expect(() => assertNoLazyServersComposition('', 'fixture')).toThrow(
+      /dsh-studio-mcp-lazy row is missing/u,
     )
-    expect(extra).not.toBe(clean)
-    expect(() => assertSerenaComposition(extra, 'fixture')).toThrow(/exactly one lazy MCP server/u)
-    expect(() =>
-      assertSerenaComposition(
-        clean.replace(
-          '      - id: serena\n        kind: guidance',
-          '      - id: nuphus-mcp\n        kind: guidance',
-        ),
-        'fixture',
-      ),
-    ).toThrow(/removed Nuphus identifier/u)
   })
 
-  it('rejects incomplete Serena settings, missing guidance, and static adapters', () => {
+  it('rejects a static adapter or a removed Nuphus row', () => {
     expect(() =>
-      assertSerenaComposition(
-        clean.replace('toolCallTimeoutMs: 120000', 'toolCallTimeoutMs: 1000'),
+      assertNoLazyServersComposition(
+        `${clean}- id: custom-mcp\n  name: '@deepseek-ai/dsh-mcp-client'\n`,
         'fixture',
       ),
-    ).toThrow(/complete shipped serena object/u)
+    ).toThrow(/mounts a static MCP adapter row/u)
     expect(() =>
-      assertSerenaComposition(
-        clean.replace(
-          "  name: '@dsh-studio/plugin-serena'",
-          "  name: '@deepseek-ai/dsh-mcp-client'",
-        ),
+      assertNoLazyServersComposition(
+        `${clean}- id: dsh-studio-nuphus-guidance\n  name: '@dsh-studio/plugin-nuphus-mcp'\n`,
         'fixture',
       ),
-    ).toThrow(/static MCP adapter/u)
-    expect(() =>
-      assertSerenaComposition(
-        clean.replace(
-          "- id: dsh-studio-serena-guidance\n  name: '@dsh-studio/plugin-serena'\n",
-          '',
-        ),
-        'fixture',
-      ),
-    ).toThrow(/enabled dsh-studio-serena-guidance/u)
+    ).toThrow(/removed dsh-studio-nuphus-guidance row is mounted/u)
   })
 })
 
@@ -163,7 +127,7 @@ describe('setup installed package absence validation', () => {
     setupManifest: unknown = {
       name: '@dsh-studio/setup',
       dependencies: { '@deepseek-ai/dsh-cua-bundle': '0.2.2-rc.2' },
-      bundleDependencies: ['@dsh-studio/plugin-serena'],
+      bundleDependencies: ['@dsh-studio/plugin-ponytail'],
     },
   ): string {
     const profileDir = mkdtempSync(join(tmpdir(), 'validate-composition-'))
@@ -235,46 +199,5 @@ describe('setup installed package absence validation', () => {
     } finally {
       rmSync(profileDir, { recursive: true, force: true })
     }
-  })
-})
-
-describe('setup empty lazy server opt-out validation', () => {
-  const optOut = [
-    '- id: dsh-studio-mcp-lazy',
-    "  name: '@dsh-studio/plugin-mcp-lazy'",
-    '  config:',
-    '    servers: []',
-    '- id: dsh-studio-serena-guidance',
-    "  name: '@dsh-studio/plugin-serena'",
-    '',
-  ].join('\n')
-
-  it('accepts an enabled proxy row with no configured servers', () => {
-    expect(() => assertLazyOptOutComposition(optOut, 'fixture')).not.toThrow()
-  })
-
-  it('rejects a disabled lazy row because its proxy tools would not register', () => {
-    expect(() =>
-      assertLazyOptOutComposition(
-        optOut.replace(
-          '- id: dsh-studio-mcp-lazy\n',
-          '- id: dsh-studio-mcp-lazy\n  disabled: true\n',
-        ),
-        'fixture',
-      ),
-    ).toThrow(/must stay enabled/u)
-  })
-
-  it('rejects a non-empty list and a missing proxy row', () => {
-    expect(() =>
-      assertLazyOptOutComposition(
-        optOut.replace(
-          '    servers: []',
-          '    servers:\n      - serverName: serena\n        transport: stdio\n        command: uvx',
-        ),
-        'fixture',
-      ),
-    ).toThrow(/a server stayed in the lazy list/u)
-    expect(() => assertLazyOptOutComposition('', 'fixture')).toThrow(/proxy row was removed/u)
   })
 })

@@ -1,20 +1,11 @@
 {
   "checkedAt": "2026-11-28T12:00:00.000Z",
   "runtimes": { "dsh": "0.3.0-rc.5", "node": "24.22.3" },
-  "rowIds": [
-    "openspec-assets",
-    "huashu-design",
-    "pnpm",
-    "serena-agent",
-    "node",
-    "hindsight-embed",
-    "uv"
-  ],
+  "rowIds": ["openspec-assets", "huashu-design", "pnpm", "node", "hindsight-embed", "uv"],
   "inventoryPins": {
     "openspec-assets": "1.15.0",
     "huashu-design": "937113133ae446a69ea19d4ceed6cbd2ed3c7735",
     "pnpm": "11.28.5",
-    "serena-agent": "1.7.0",
     "node": null,
     "hindsight-embed": "1.1.0",
     "uv": null
@@ -23,7 +14,6 @@
     "openspec-assets": false,
     "huashu-design": false,
     "pnpm": false,
-    "serena-agent": false,
     "node": false,
     "hindsight-embed": false,
     "uv": false
@@ -71,15 +61,10 @@
       { "version": "v24.18.0" },
       { "version": "v24.7.0" }
     ],
-    "https://pypi.org/pypi/serena-agent/json": {
-      "releases": {
-        "1.7.0": {},
-        "2.0.0": {}
-      }
-    },
     "https://pypi.org/pypi/hindsight-embed/json": {
       "releases": {
-        "1.1.0": {}
+        "1.1.0": {},
+        "2.0.0": {}
       }
     }
   }

@@ -18,9 +18,6 @@ coverage/
 .dsh/
 .local/
 
-# Local Serena project state (generated project.yml, caches, memories)
-.serena/
-
 # Generated market publication artifact (produced by the release workflow)
 market/
 

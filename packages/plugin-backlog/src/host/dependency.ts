@@ -593,7 +593,6 @@ const VERIFIES: Readonly<Record<string, ProcedureCommand>> = {
   yaml: vitestVerify('packages/plugin-workflows/test'),
   schemastery: vitestVerify('packages/plugin-codex-subagent/test'),
   'openai-codex': vitestVerify('packages/plugin-codex-subagent/test'),
-  'serena-agent': vitestVerify('packages/plugin-dependencies/test/host/check-inventory.test.ts'),
   'dsh-engine': commandVerify('pnpm', ['validate:repo']),
   node: commandVerify('node', ['--version']),
   pnpm: commandVerify('pnpm', ['--version']),
@@ -623,12 +622,6 @@ function openspecInventoryPins(from: string): readonly InventoryPin[] {
   ]
 }
 
-const SERENA_DOC_PINS: readonly DocumentPin[] = [
-  docPin('docs/setup-composition.md', '- serena-agent==', '\n', { optional: true }),
-  docPin('docs/lazy-mcp.md', '"serena-agent==', '"', { all: true, optional: true }),
-  docPin('docs/lazy-mcp.md', '`serena-agent==', '`', { optional: true }),
-]
-
 const CODEX_DOC_PINS: readonly DocumentPin[] = [
   docPin('README.md', 'ships `@openai/codex` ', ';', { optional: true }),
   docPin('README.md', 'runs `@openai/codex` ', ' and', { optional: true }),
@@ -641,13 +634,6 @@ const CODEX_DOC_PINS: readonly DocumentPin[] = [
   docPin(DOCS_CODEX, 'verified against the bundled `@openai/codex` ', ',', { optional: true }),
   docPin(DOCS_CODEX, 'bundled `@openai/codex`\n', ' dependency', { optional: true }),
 ]
-
-/** The Hindsight runtime pin the setup defaults declare. */
-const DEFAULTS_SERENA_PIN: DocumentPin = {
-  path: 'packages/setup/defaults.yml',
-  before: '- serena-agent==',
-  after: '\n',
-}
 
 /** An inventory pin line. */
 function inventoryPin(row: string, before: string, after = '\n', from?: string): InventoryPin {
@@ -822,12 +808,6 @@ const PROCEDURES: ReadonlyMap<string, Procedure> = new Map(
         args: () => ['exec', 'vitest', 'run', 'packages/plugin-codex-subagent/test'],
         label: () => 'pnpm exec vitest run packages/plugin-codex-subagent/test',
       },
-    },
-    {
-      row: 'serena-agent',
-      documents: [DEFAULTS_SERENA_PIN, ...SERENA_DOC_PINS],
-      inventory: [inventoryPin('serena-agent', 'pinned: ')],
-      steps: REPO_STEPS,
     },
     {
       row: 'dsh-engine',
@@ -3386,7 +3366,6 @@ function dependencyOwnedPath(report: DependencyReport, path: string): boolean {
       'codex-fork': ['packages/plugin-codex-subagent/'],
       'huashu-design': ['packages/plugin-huashu-design/'],
       'openai-codex': ['packages/plugin-codex-subagent/'],
-      'serena-agent': ['packages/setup/defaults.yml', 'packages/setup/cordis.patch.yml'],
       fflate: ['packages/setup/node_modules/fflate/'],
       yaml: ['packages/setup/node_modules/yaml/'],
     }

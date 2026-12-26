@@ -87,30 +87,17 @@ with `disabled: false` (a row override sets only that flag and does not restate 
 when a plugin stays installable but must not pay a per-request cost by default; the plugin
 documentation and market card must state the default and the override.
 
-The setup ships one disabled row: `dsh-studio-telegram` is mounted but inactive until the owner
-supplies the bot token, owner id, private forum group id, and instance id in the profile patch. The
-Serena guidance row is enabled, and its server comes from the lazy row. A setup default may also
-disable a setup-contributed row; the generator folds the flag into the row's insert entry. The
-shipped lazy default configures only `serena`:
+The setup ships several opt-in rows disabled: for example, `dsh-studio-telegram` is mounted but
+inactive until the owner supplies the bot token, owner id, private forum group id, and instance id in
+the profile patch. A setup default may also disable a setup-contributed row; the generator folds the
+flag into the row's insert entry. The shipped lazy default mounts the empty row disabled:
 
 ```yaml
 - id: dsh-studio-mcp-lazy
-  config:
-    servers:
-      - serverName: serena
-        transport: stdio
-        command: uvx
-        args:
-          - --from
-          - serena-agent==1.7.0
-          - serena
-          - start-mcp-server
-          - --context=vscode
-          - --enable-web-dashboard=false
-          - --enable-gui-log-window=false
-        toolCallTimeoutMs: 120000
+  disabled: true
 ```
 
+A profile patch enables the row with `disabled: false` and lists its own servers under `config`.
 A profile that wants a static adapter instead inserts its own `@deepseek-ai/dsh-mcp-client` row and
 removes the server from the lazy `servers` list; the lazy one-home guard fails the lazy call while
 both homes exist. The setup never reads or rewrites the profile patch.

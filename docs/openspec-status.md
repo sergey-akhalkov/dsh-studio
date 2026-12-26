@@ -34,22 +34,20 @@ archived 2026-10-28 change added the optional `disabled` fragment row field and 
 `session-guidance` and `mcp-adapters`, and the archived `2026-10-28-add-goal-continuity` change added
 `goal-continuity`, the loop-guard machine-readable abort cause, and the goal-round guidance in
 `session-guidance`. The archived `2026-10-28-lazy-only-mcp-servers` change made both MCP bundles
-guidance-only and configured `nuphus-mcp` and `serena` in the shipped lazy row: no static
-`@deepseek-ai/dsh-mcp-client` row is mounted, the dogfood check treats the retired
-`dsh-setup-nuphus-mcp`/`dsh-setup-serena` rows as absentable, and the Serena trigger is narrowed to
-large-file/cross-file refactors at 200 estimated tokens. Its live one-home guard check (task 6.4) is
-deferred to a future throwaway-profile session.
+guidance-only and configured `nuphus-mcp` in the shipped lazy row: no static
+`@deepseek-ai/dsh-mcp-client` row is mounted and the dogfood check treats the retired
+`dsh-setup-nuphus-mcp` row as absentable. Its live one-home guard check (task 6.4) is deferred to a
+future throwaway-profile session.
 
 The archived `2026-10-26-add-nuphus-mcp-plugin` (8/8 tasks) and
 `2026-10-28-lazy-only-mcp-servers` (25/26 tasks) entries above are historical records of what the
-setup shipped on those dates: a first-party Nuphus adapter and guidance bundle, then two lazy servers
-(`nuphus-mcp` and `serena`). Current setup behavior is Serena-only: the shipped lazy row configures
-just `serena`, and `dsh-studio-serena-guidance` is the only enabled guidance row. The active
-`remove-nuphus-mcp-plugin` change retires the `@dsh-studio/plugin-nuphus-mcp` package, its skill,
-the `nuphus-mcp` lazy server, its dependency-inventory coverage, and the Observability signal; the
-retired row and package ids remain only as narrowly scoped compatibility data for reconciliation and
-regression tests. Archive dates, recorded task counts, archived artifacts, historical review
-records, and published release notes are not rewritten.
+setup shipped on those dates: a first-party Nuphus adapter and guidance bundle, then lazy MCP
+servers. Current setup behavior ships the lazy MCP row disabled with no servers and no MCP guidance
+plugin. The active `remove-nuphus-mcp-plugin` change retires the `@dsh-studio/plugin-nuphus-mcp`
+package, its skill, the `nuphus-mcp` lazy server, its dependency-inventory coverage, and the
+Observability signal; the retired row and package ids remain only as narrowly scoped compatibility
+data for reconciliation and regression tests. Archive dates, recorded task counts, archived
+artifacts, historical review records, and published release notes are not rewritten.
 
 The latest archived changes on 2026-10-29 are `add-hindsight-memory`, which added the bundled Hindsight
 memory integration and the `hindsight-memory` spec, `add-goal-block-review`, which added the
@@ -59,8 +57,8 @@ bundle, the AGENTS.md instruction budget and its split into `docs/contributing.m
 plan checkpoint, and the parallel-writer isolation guidance, and `fix-delegation-review-build-inputs`,
 which made the reviewed worktree inputs the git-visible set. `add-hindsight-memory` tasks record 25/28
 and the three live owner checks (clean-machine install, isolated-profile acceptance, live desktop
-install) remain open. Earlier archived changes on 2026-10-28 are `add-goal-continuity`, `add-lazy-mcp`,
-and `ship-serena-disabled`. Archived changes on 2026-10-27 are `add-admin-indicator` (authenticated
+install) remain open. Earlier archived changes on 2026-10-28 are `add-goal-continuity` and `add-lazy-mcp`. Archived
+changes on 2026-10-27 are `add-admin-indicator` (authenticated
 shortcut POST with native Toast; restart behind the default-off `restart` row flag pending live UAC
 verification), `add-loop-guard`, `fix-delegation-session-scope`, `fix-delegation-test-run-flake`, and
 `publish-first-market-index`. Cite `openspec/specs/` for accepted requirements and an archived
@@ -243,8 +241,6 @@ was written (2026-11-10). Read the entry's `proposal.md` and `design.md` for wha
 | `2026-10-26-add-openspec-skills-plugin`                  | 16/16          |
 | `2026-10-26-add-portable-dsh-setup`                      | 32/35          |
 | `2026-10-26-add-rtk-token-workflow-guidance`             | 12/12          |
-| `2026-10-26-add-serena-always-on-guidance`               | 11/11          |
-| `2026-10-26-add-serena-mcp-plugin`                       | 11/11          |
 | `2026-10-26-add-working-ruleset-plugins`                 | 21/21          |
 | `2026-10-26-fix-delegation-async-and-review-session`     | 8/10           |
 | `2026-10-26-fix-delegation-thread-scope`                 | 6/8            |
@@ -258,7 +254,6 @@ was written (2026-11-10). Read the entry's `proposal.md` and `design.md` for wha
 | `2026-10-28-add-goal-continuity`                         | 22/24          |
 | `2026-10-28-add-lazy-mcp`                                | 29/29          |
 | `2026-10-28-lazy-only-mcp-servers`                       | 25/26          |
-| `2026-10-28-ship-serena-disabled`                        | 5/5            |
 | `2026-10-29-add-goal-block-review`                       | 17/18          |
 | `2026-10-29-add-hindsight-memory`                        | 25/28          |
 | `2026-10-29-add-codex-advisor-rule`                      | 6/6            |
@@ -909,10 +904,10 @@ and run one real delegation (for example the `spec-review` rule or `delegation_s
 0.2.2-rc.2, because this checkout cannot replace the engine the running profile mounts.
 
 On 2026-11-13 `simplify-codex-subagent` archived with 13 of 13 tasks and 13/13 portable task
-approvals (the last one recorded for the owner's live check). It removed the Serena integration from
-the forked provider — the `-c mcp_servers.serena...` overrides, the throwaway `SERENA_HOME`, the
-disabled-tool and `activate_project` policy, the failure path, and the status `serena` field — and
-narrowed the worktree-confinement guarantee to operations inside the Codex sandbox, because MCP
+approvals (the last one recorded for the owner's live check). It removed the provider-owned MCP
+integration from the forked provider — its server overrides, throwaway home, tool restrictions,
+failure path, and status field — and narrowed the worktree-confinement guarantee to operations
+inside the Codex sandbox, because MCP
 servers the user configures in `~/.codex` run with their own approvals outside it. The fork also
 registers a `codex_subagent` tool: it starts a parent-delivered activation on the read-only
 `codex-subagent` provider and returns the child name, so the run is cataloged as an external leaf in

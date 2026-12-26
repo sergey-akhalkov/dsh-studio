@@ -171,8 +171,7 @@ Any failing step blocks merge or release; a main push with an untagged version a
 - **`engines.dsh` must be byte-identical to `dsh.json` -> `enginesDsh`**, and `install.ps1`'s
   `$DshEngineRange` plus both bundle lists stay in sync with `dsh.json`; `validate:repo` enforces it.
 - **Row ids are global**, match `^dsh-studio-...$`, and are unique. Fragments mount only their own
-  package except the approved `@deepseek-ai/dsh-mcp-client` adapter; Serena is guidance-only with
-  its server from `dsh-studio-mcp-lazy`.
+  package except the approved `@deepseek-ai/dsh-mcp-client` adapter.
 - **A configuration patch replaces the entire `config` object** (including `defaults.yml`); a
   setup-row disable is folded into the row's insert entry.
 - **The setup bundle stays pure**: no shipped-bundle selections or duplicate rows;

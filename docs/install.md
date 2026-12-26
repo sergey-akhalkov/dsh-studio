@@ -320,8 +320,8 @@ leaves the copied and live profile files unchanged, and points to the copy-only 
 legacy bundle or edits the copied patch.
 
 The owner-row check accepts the retired legacy row ids (`dsh-setup-nuphus-mcp`,
-`dsh-setup-nuphus-guidance`, `dsh-studio-nuphus-guidance`, `dsh-setup-serena`,
-`dsh-setup-delegation-rules`, and the pre-rebrand `dsh-setup-goal-continuity`) as absentable
+`dsh-setup-nuphus-guidance`, `dsh-studio-nuphus-guidance`, `dsh-setup-delegation-rules`, and the
+pre-rebrand `dsh-setup-goal-continuity`) as absentable
 no-ops only when the installed composition omits those rows; every active owner-patched row must
 still keep its effective config. Only for a surviving owner row whose patch sets just `disabled` on
 `dsh-studio-mcp-lazy` or `dsh-studio-observability` may the inherited setup config change while
@@ -524,29 +524,27 @@ id not listed here in its old spelling.
 | `dsh-setup-refactoring`         | `dsh-studio-refactoring`         |
 | `dsh-setup-rtk`                 | `dsh-studio-rtk`                 |
 | `dsh-setup-rust`                | `dsh-studio-rust`                |
-| `dsh-setup-serena-guidance`     | `dsh-studio-serena-guidance`     |
 | `dsh-setup-settings`            | `dsh-studio-settings`            |
 | `dsh-setup-telegram`            | `dsh-studio-telegram`            |
 | `dsh-setup-workflows`           | `dsh-studio-workflows`           |
 | `dsh-setup-working-principles`  | `dsh-studio-working-principles`  |
 | `dsh-setup-worktrees`           | `dsh-studio-worktrees`           |
 
-If the patch copies the shipped observability map, also replace its four `mounted.section` values:
+If the patch copies the shipped observability map, also replace its three `mounted.section` values:
 `dsh-setup:ponytail` → `dsh-studio:ponytail`, `dsh-setup:working-principles` →
-`dsh-studio:working-principles`, `dsh-setup:rtk` → `dsh-studio:rtk`, and `dsh-setup:serena` →
-`dsh-studio:serena`. A copied map that keeps an old section reports that signal as `not mounted` in
-the Observability view.
+`dsh-studio:working-principles`, and `dsh-setup:rtk` → `dsh-studio:rtk`. A copied map that keeps an
+old section reports that signal as `not mounted` in the Observability view.
 
 The retired ids below have no current counterpart and keep their old spelling. Leave them where they
 are; their overrides load as no-ops only while the installed composition contains no row with that
 id. The setup never rewrites the profile patch:
 
-- `dsh-setup-nuphus-mcp` and `dsh-setup-serena` are retired static adapter rows that configure
-  nothing. Control servers with the `dsh-studio-mcp-lazy` `servers` list or a profile-owned static
-  `@deepseek-ai/dsh-mcp-client` row, as [Serena MCP](#serena-mcp) describes. Selecting both the lazy
-  entry and a static adapter row for one server makes the lazy call fail with the one-home error, so
-  keep one; an old opt-out on these rows no longer disables the server, and the lazy list is where
-  the server is removed.
+- `dsh-setup-nuphus-mcp` is a retired static adapter row that configures nothing. Control servers
+  with the `dsh-studio-mcp-lazy` `servers` list or a profile-owned static
+  `@deepseek-ai/dsh-mcp-client` row, as [lazy-mcp.md](lazy-mcp.md) describes. Selecting both the
+  lazy entry and a static adapter row for one server makes the lazy call fail with the one-home
+  error, so keep one; an old opt-out on this row no longer disables the server, and the lazy list is
+  where the server is removed.
 - `dsh-setup-nuphus-guidance` and `dsh-studio-nuphus-guidance` were retired with the standalone
   desktop automation guidance bundle. They have no replacement first-party row or package. An
   override for either id is inert only when the installed composition contains no such row: if an
@@ -693,40 +691,13 @@ release), then install the new spec with the app fully closed from an external P
 installer against a copy of the profile with `pnpm dogfood` first. Do not run the live install from a
 shell hosted by the running app.
 
-## Serena MCP
+## Lazy MCP
 
-The setup configures Serena's symbol-level code tools as its only lazy MCP server: `serena` is the
-only entry in the `dsh-studio-mcp-lazy` row, reached through `mcp_tools` and `mcp_call` (see
-[lazy-mcp.md](lazy-mcp.md)). No static adapter row is mounted, so no `mcp__serena__*` tool schema is
-sent in each request. The `@dsh-studio/plugin-serena` bundle ships the always-on trigger and the
-`serena-discipline` skill that describe the lazy path; see [Serena code guidance](serena.md) for the
-rule, its prompt cost and its opt-out.
-
-Prerequisite: `uv`/`uvx` must be on the PATH of the Harness process. The lazy entry runs
-`uvx --from "serena-agent==<pin>" serena start-mcp-server ...`, where `<pin>` is the `serena-agent`
-value in [`dependencies.yml`](../packages/plugin-dependencies/dependencies.yml) (the setup default
-lives in `packages/setup/defaults.yml`); the first call starts the server and downloads that release,
-so it can be slow. If a call fails, retry once the download finishes, or pre-warm it with
-`uvx --from "serena-agent==<pin>" serena --version`. Without `uv`, the call fails naming the server
-and the cause; the Harness keeps working and the other plugins stay available.
-
-Serena works with a project: the trigger directs the agent to call `get_current_config` first and
-`activate_project` on the session's working directory when no project is active. One Serena instance
-serves the whole profile, so switching the active project in one session changes it for the others,
-and a restarted server starts with no project. Serena's tools run in its own process and edit the
-activated project directly; the MCP tool call is the approval gate.
-
-To stop the Serena server, override the lazy row without `serena`; a patch replaces the whole
-`servers` list, so restate any profile-defined entries you keep, or empty the list:
-
-```yaml
-- id: dsh-studio-mcp-lazy
-  config:
-    servers: []
-```
-
-To keep the server but drop only the always-on trigger, set `alwaysOn: false` on the
-`dsh-studio-serena-guidance` row in the same file; the `serena-discipline` skill stays cataloged.
+The setup ships `dsh-studio-mcp-lazy` disabled with an empty `servers` list. No proxy tools and no
+external MCP servers are active by default. A profile opts in with `disabled: false` and supplies
+the complete server list under `config`; see [lazy-mcp.md](lazy-mcp.md) for the fields, lifecycle,
+and limits. A profile can also add its own static `@deepseek-ai/dsh-mcp-client` row for a single
+server instead.
 
 ## Retired Nuphus integration
 
@@ -814,7 +785,7 @@ be combined with this row.
 ## What is not included
 
 - Credentials and provider keys: authenticate in the app; nothing secret is in the repository.
-- Runtime prerequisites such as `uv` for the Serena lazy server and the local Hindsight runtime,
+- Runtime prerequisites such as `uv` for the local Hindsight runtime,
   `@fission-ai/openspec` for the OpenSpec skills, or Python/Playwright/`ffmpeg` for the
   huashu-design export scripts: install them yourself; the setup does not run system installers. The
   installer's Hindsight phase starts the local daemon when `uv` and a key are available; a missing

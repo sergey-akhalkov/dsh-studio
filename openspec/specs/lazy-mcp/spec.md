@@ -157,35 +157,38 @@ enabled row that is still initializing, failed, or retrying counts as a conflict
 - **WHEN** a lazy call targets a server whose enabled static adapter row exists but has registered no tools yet because it is initializing, failed, or retrying
 - **THEN** the call fails with a one-home error naming the adapter row, and no server process starts
 
-### Requirement: Serena lazy server
+### Requirement: Opt-in lazy MCP servers
 
-The setup bundle SHALL configure only `serena` in `dsh-studio-mcp-lazy`, preserving its stdio transport, command, arguments, working-directory behavior, and `toolCallTimeoutMs: 120000`. It MUST NOT mount a static `@deepseek-ai/dsh-mcp-client` row for Serena. The Serena guidance bundle SHALL ship only its enabled guidance row and describe access through the lazy proxy.
+The setup bundle SHALL mount `dsh-studio-mcp-lazy` disabled with an empty `servers` list and no
+configured servers. It MUST NOT mount a static `@deepseek-ai/dsh-mcp-client` row. A profile override
+MAY set `disabled: false` and list its own stdio servers; the complete `servers` list replaces the
+shipped list.
 
 #### Scenario: Fresh setup composition
 
 - **WHEN** the setup is installed with no override
-- **THEN** the lazy row lists exactly `serena`, no static adapter row is mounted, the Serena guidance row is enabled, and the model-facing request contains `mcp_tools` and `mcp_call` without `mcp__serena__*` tools
+- **THEN** the lazy row is disabled, its `servers` list is empty, no static adapter row is mounted, and the model-facing request contains neither `mcp_tools` nor `mcp_call`
 
-#### Scenario: Unconfigured desktop automation server
+#### Scenario: Profile override enables a server
 
-- **WHEN** a proxy call names the removed desktop automation server in a fresh setup
-- **THEN** the call fails with an unknown-server error listing `serena` as the only configured server, and no process starts
+- **WHEN** a profile patch sets `disabled: false` and lists a server in the row's `config.servers`
+- **THEN** the proxy registers `mcp_tools` and `mcp_call`, the first call starts the server, and the setup's shipped list is unchanged
+
+#### Scenario: Unknown server name
+
+- **WHEN** a proxy call names a server that is not in the configured list
+- **THEN** the call fails with an unknown-server error naming the configured servers, and no process starts
 
 #### Scenario: No static home
 
-- **WHEN** a profile mounts an enabled static `@deepseek-ai/dsh-mcp-client` row for `serena` while retaining its lazy entry
+- **WHEN** a profile mounts an enabled static `@deepseek-ai/dsh-mcp-client` row for a configured server while retaining its lazy entry
 - **THEN** the lazy call fails with the one-home error naming the server and the static row or tool, and no second process starts
 
-#### Scenario: Profile override
+### Requirement: Proxy verification boundary
 
-- **WHEN** a profile patch adds, removes, or replaces a lazy server entry
-- **THEN** the profile patch restates the complete `servers` list, and the setup's shipped list is unchanged
+The proxy lifecycle SHALL be verified through the existing fixture tests. A successful live smoke test MUST NOT be claimed while the separate `ctx.tools.schemas is not a function` defect remains unfixed in the lazy runtime; the live smoke test depends on a separate fix or issue.
 
-### Requirement: Serena verification boundary
+#### Scenario: On-demand fixture contract
 
-The proxy lifecycle and Serena on-demand contract SHALL be verified through the existing fixture tests. A successful live on-demand Serena smoke test MUST NOT be claimed while the separate `ctx.tools.schemas is not a function` defect remains unfixed in the lazy runtime; the live smoke test depends on a separate fix or issue.
-
-#### Scenario: Serena on demand fixture contract
-
-- **WHEN** the fixture-backed lazy test harness lists and calls the configured `serena` server through `mcp_tools`/`mcp_call`
-- **THEN** the proxy starts the server on the first call, delivers its text result, reuses the process for later calls, and exposes symbol tools after `activate_project` as asserted by the proxy fixtures
+- **WHEN** the fixture-backed lazy test harness lists and calls a configured server through `mcp_tools`/`mcp_call`
+- **THEN** the proxy starts the server on the first call, delivers its text result, reuses the process for later calls, and exposes the server-defined tools as asserted by the proxy fixtures

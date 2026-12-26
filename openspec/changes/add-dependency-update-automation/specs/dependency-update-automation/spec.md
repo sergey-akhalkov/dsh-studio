@@ -68,12 +68,6 @@ owner.
 - **THEN** its owning document, the inventory row, generated output, and the lockfile when that row manages
   one carry the new value
 
-#### Scenario: PyPI pin without a pnpm lockfile entry
-
-- **WHEN** the `serena-agent` PyPI pin moves to an admissible target
-- **THEN** its owning document, inventory row, and generated output carry the new value and `pnpm-lock.yaml`
-  stays unchanged
-
 #### Scenario: Machine tool update
 
 - **WHEN** a machine-effect row has a confirmed source and admissible concrete target

@@ -171,9 +171,9 @@ describe('refactoring skill content', () => {
     expect(skill).toContain('production data or a live Harness profile')
   })
 
-  it('allows the optional Serena adapter without making it mandatory', () => {
+  it('keeps optional refactoring tools non-mandatory', () => {
     expect(skill).toContain('## Optional tool adapters')
-    expect(skill).toContain('Serena is optional')
+    expect(skill).toContain('Do not require CodeGraph')
     expect(skill).toContain('record the gap')
   })
 

@@ -104,14 +104,11 @@ smallest form the package contains `package.json`, `cordis.fragment.yml`, `local
 usual `engines.dsh` and `dsh.bundle.patch`. The generated `cordis.patch.yml` is the only build
 artifact.
 
-The adapter capability remains available, but the setup no longer uses it: a bundle may ship a Host
-module that contributes guidance while the server itself is configured elsewhere. That is the shape
-of [`packages/plugin-serena`](../packages/plugin-serena): one guidance row mounting its own module,
-the `serena-discipline` skill and the always-on trigger, and no adapter row. The setup's
-`dsh-studio-mcp-lazy` row configures only `serena`; a standalone user adds a lazy entry or a static
-adapter row. A bundle that owns its server may still combine the two row shapes: the adapter row
-mounts the approved package and the guidance row mounts its own module, and the rows stay
-independent.
+The adapter capability remains available. A bundle may ship a Host module that contributes guidance
+while the server itself is configured elsewhere, and a bundle that owns its server may combine the
+two row shapes: the adapter row mounts the approved package and the guidance row mounts its own
+module, and the rows stay independent. The setup's `dsh-studio-mcp-lazy` row ships disabled with no
+configured servers; a profile adds a lazy entry or a static adapter row when it needs one.
 
 The adapter's configuration is static and machine-independent: it names the executable and arguments,
 not a project path. Project activation happens at runtime, and the shared MCP client instance serves
@@ -227,8 +224,8 @@ its own red-test-first change, and a refactor change declares `skip_specs: true`
 an enforceable rule actually changes — the spec-less support comes from the
 [`plugin-exploratory-testing`](../packages/plugin-exploratory-testing) platform work, so this bundle
 adds no platform edit and no fake delta. Evidence is the host project's own git, compiler, test, lint,
-and dependency tools; Serena is optional for symbol-level work, and no tool is installed without
-approval. Acceptance evidence: [refactoring-method-acceptance.md](refactoring-method-acceptance.md).
+and dependency tools; no tool is installed without approval. Acceptance evidence:
+[refactoring-method-acceptance.md](refactoring-method-acceptance.md).
 
 ## Issue triage
 

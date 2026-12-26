@@ -80,7 +80,7 @@ describe('readRepositoryFiles', () => {
     writeFixture(
       root,
       '.gitignore',
-      '.huashu-design/\n.agents/\n.serena/\nignored-by-gitignore.md\n',
+      '.huashu-design/\n.agents/\n.cache-state/\nignored-by-gitignore.md\n',
     )
     writeFixture(root, 'docs/tracked.md', `root: ${WINDOWS_PATH}\n`)
     writeFixture(
@@ -92,7 +92,7 @@ describe('readRepositoryFiles', () => {
     writeFixture(root, 'docs/отчёт с пробелом.md', 'unicode name\n')
     writeFixture(root, '.huashu-design/out.md', 'ignored output\n')
     writeFixture(root, '.agents/worktrees/old/x.md', 'ignored worktree\n')
-    writeFixture(root, '.serena/state.md', 'ignored serena state\n')
+    writeFixture(root, '.cache-state/state.md', 'ignored cache state\n')
     writeFixture(root, 'ignored-by-gitignore.md', 'ignored file\n')
     writeFixture(root, 'openspec/changes/sample/proposal.md', 'openspec artifact\n')
 

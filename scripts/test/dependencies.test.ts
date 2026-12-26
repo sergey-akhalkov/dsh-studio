@@ -82,11 +82,11 @@ function baseInventory(): Inventory {
         presence: { command: 'openspec', locations: ['path'] },
       }),
       row({
-        id: 'serena-agent',
+        id: 'sample-py',
         shape: 'release',
         pinned: '1.7.0',
         group: 'runtime',
-        source: { kind: 'pypi', package: 'serena-agent' },
+        source: { kind: 'pypi', package: 'sample-py' },
         owner: { document: 'packages/setup/defaults.yml' },
       }),
       row({
@@ -259,7 +259,7 @@ function baseFiles(): Record<string, string> {
       '- id: x',
       '  config:',
       '    args:',
-      '      - serena-agent==1.7.0',
+      '      - sample-py==1.7.0',
     ].join('\n'),
     'packages/plugin-codex/package.json': JSON.stringify({
       name: '@dsh-studio/plugin-codex',
@@ -488,11 +488,11 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
         '- id: x',
         '  config:',
         '    args:',
-        '      - serena-agent # previously serena-agent==1.7.0',
+        '      - sample-py # previously sample-py==1.7.0',
       ].join('\n'),
     }
     expect(problems(files).join('\n')).toContain(
-      'row "serena-agent" claims serena-agent 1.7.0 but the document has no such pin',
+      'row "sample-py" claims sample-py 1.7.0 but the document has no such pin',
     )
   })
 
@@ -608,7 +608,7 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
       'packages/setup/defaults.yml': ['- id: x', '  config:', '    args: []'].join('\n'),
     }
     expect(problems(files).join('\n')).toContain(
-      'row "serena-agent" claims serena-agent 1.7.0 but the document has no such pin',
+      'row "sample-py" claims sample-py 1.7.0 but the document has no such pin',
     )
   })
 
@@ -647,11 +647,11 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
   })
 
   it('fails when a defaults PyPI pin row names another registry', () => {
-    const inventory = replaceRow(baseInventory(), 'serena-agent', {
-      source: { kind: 'npm', package: 'serena-agent' },
+    const inventory = replaceRow(baseInventory(), 'sample-py', {
+      source: { kind: 'npm', package: 'sample-py' },
     })
     expect(problems(baseFiles(), inventory).join('\n')).toContain(
-      'pin serena-agent is a pypi install, row "serena-agent" uses the npm registry',
+      'pin sample-py is a pypi install, row "sample-py" uses the npm registry',
     )
   })
 
@@ -698,12 +698,12 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
   it('fails on a duplicate defaults pin row', () => {
     const inventory = baseInventory()
     const duplicate = {
-      ...(inventory.rows.find((entry) => entry.id === 'serena-agent') as InventoryRow),
-      id: 'serena-agent-again',
+      ...(inventory.rows.find((entry) => entry.id === 'sample-py') as InventoryRow),
+      id: 'sample-py-again',
     }
     expect(
       problems(baseFiles(), { ...inventory, rows: [...inventory.rows, duplicate] }).join('\n'),
-    ).toContain('derived pin serena-agent has 2 rows')
+    ).toContain('derived pin sample-py has 2 rows')
   })
 
   it('fails on a duplicate runtime row', () => {

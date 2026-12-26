@@ -242,10 +242,8 @@ existing package shape (`packages/plugin-rust` for a Host-only bundle) and renam
 only connects an external MCP server can skip the TypeScript project entirely: keep `package.json`,
 `cordis.fragment.yml`, `locale/en.json`, and `icon.svg`, and skip `main`/`types`/`dsh.client`, `src/`,
 `lib/`, `tsconfig.json`, and the Client test. That shape may add a Host module later for an on-demand
-skill; see [plugins.md](plugins.md). `packages/plugin-serena` is the guidance-only variety: one
-enabled guidance row, no adapter row, and its server configured by the setup's
-`dsh-studio-mcp-lazy` row; a bundle that owns its server may still declare the adapter row alone or
-beside its own guidance row.
+skill; see [plugins.md](plugins.md). A code-bearing bundle registers its guidance row and, when it
+owns an MCP server, may declare the adapter row alone or beside that guidance row.
 
 Checklist:
 
@@ -288,8 +286,8 @@ Checklist:
    `^dsh-studio-[a-z0-9]+(?:-[a-z0-9]+)*$` and be globally unique. Omit `name` — the module specifier
    is derived from the owning package. A row may instead name the approved Harness adapter
    `@deepseek-ai/dsh-mcp-client`, on a configuration-only adapter or beside a code-bearing package's
-   own row; generation rejects any other foreign name. The setup's Serena bundle mounts only its
-   guidance row; the adapter capability stays available for a bundle that owns its server.
+   own row; generation rejects any other foreign name. The adapter capability stays available for a
+   bundle that owns its server.
 3. **Host half** `src/host/index.ts`: export `name` (equal to the package name) and
    `apply(ctx: Context)`; no module-scope side effects. An inert `apply` is correct when all behavior
    is Client-side.
@@ -882,8 +880,7 @@ does not gain ownership of the bundle.
 - **Row ids are global** and match `^dsh-studio-...$`; a `defaults.yml` id may name a setup row only if
   that row exists, and ids must be unique. Plugin fragments cannot mount another package's code,
   except the approved `@deepseek-ai/dsh-mcp-client` adapter row, which a code-bearing package may
-  declare beside its own. The setup ships no static adapter row: its Serena bundle mounts one
-  guidance row and only `serena` comes from `dsh-studio-mcp-lazy`.
+  declare beside its own. The setup ships no static adapter row and no enabled lazy MCP servers.
 - **A configuration patch replaces the entire `config` object.** Every configuration default must
   restate the full config for its row; a disable default carries no config, and a setup-row disable
   is folded into the row's insert entry.

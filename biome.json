@@ -18,7 +18,6 @@
       "!.dsh",
       "!.vitest",
       "!.agents",
-      "!.serena",
       "!.huashu-design",
       "!coverage"
     ]

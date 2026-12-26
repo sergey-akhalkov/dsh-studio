@@ -27,7 +27,7 @@ describe('vendored setup imports', () => {
     expect(module.CALL_TOOL).toBe('mcp_call')
   })
 
-  it('refuses a lazy Serena call when an enabled static Serena adapter row exists', async () => {
+  it('refuses a lazy call when an enabled static adapter row exists', async () => {
     const entry = join(
       rootDir,
       'packages/setup/node_modules/@dsh-studio/plugin-mcp-lazy/lib/index.js',
@@ -55,9 +55,9 @@ describe('vendored setup imports', () => {
                 {
                   disabled: false,
                   options: {
-                    id: 'dsh-setup-serena',
+                    id: 'dsh-setup-demo',
                     name: '@deepseek-ai/dsh-mcp-client',
-                    config: { serverName: 'serena' },
+                    config: { serverName: 'demo' },
                   },
                 },
               ],
@@ -65,12 +65,12 @@ describe('vendored setup imports', () => {
           : undefined,
     }
     module.apply(ctx, {
-      servers: [{ serverName: 'serena', transport: 'stdio', command: 'uvx' }],
+      servers: [{ serverName: 'demo', transport: 'stdio', command: 'demo-mcp' }],
     })
     const tool = definitions.get('mcp_tools')
     expect(tool).toBeDefined()
     await expect(
-      tool?.execute({ server: 'serena' }, { signal: new AbortController().signal }),
+      tool?.execute({ server: 'demo' }, { signal: new AbortController().signal }),
     ).rejects.toThrow(/also mounted as a static adapter/)
   })
 
@@ -87,20 +87,8 @@ describe('vendored setup imports', () => {
     expect(module.inject).toEqual(['skills', 'systemPrompt'])
   })
 
-  it('ships only the lazy-proxy Serena guidance and no removed vendored package', () => {
+  it('ships no removed vendored Nuphus package', () => {
     const removed = join(rootDir, 'packages/setup/node_modules/@dsh-studio/plugin-nuphus-mcp')
     expect(existsSync(removed)).toBe(false)
-    const skill = readFileSync(
-      join(
-        rootDir,
-        'packages/setup/node_modules/@dsh-studio/plugin-serena/assets/serena-discipline/SKILL.md',
-      ),
-      'utf8',
-    )
-    expect(skill).toContain('mcp_tools')
-    expect(skill).toContain('mcp_call')
-    const staticMentions = skill.split('\n').filter((line) => line.includes('mcp__serena__'))
-    expect(staticMentions).toHaveLength(1)
-    expect(staticMentions[0]).toContain('ships no static `mcp__serena__*` tools')
   })
 })

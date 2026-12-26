@@ -30,26 +30,11 @@
   config:
     defaultEnabled: true
     maxTasks: 256
-# The shipped Serena server is dormant behind the lazy proxy; the setup mounts no
-# static adapter row. A profile that wants a static adapter adds its own
-# `@deepseek-ai/dsh-mcp-client` row and empties the lazy `servers` list (see
-# docs/install.md and docs/lazy-mcp.md). A profile override replaces this whole
-# list, so restate every server it needs.
+# Lazy MCP is opt-in: the setup configures no lazy servers and mounts the row
+# disabled, so no proxy tool schema is sent. A profile override sets
+# `disabled: false` and lists its own servers (see docs/lazy-mcp.md).
 - id: dsh-studio-mcp-lazy
-  config:
-    servers:
-      - serverName: serena
-        transport: stdio
-        command: uvx
-        args:
-          - --from
-          - serena-agent==1.7.0
-          - serena
-          - start-mcp-server
-          - --context=vscode
-          - --enable-web-dashboard=false
-          - --enable-gui-log-window=false
-        toolCallTimeoutMs: 120000
+  disabled: true
 # The memory export is on by default and writes every bank into a dedicated
 # private Git repository. A configuration patch replaces the whole object, so
 # the connection keys are restated with it. The directory and remote are
@@ -80,14 +65,6 @@
 - id: dsh-studio-observability
   config:
     rows:
-      - id: mcp-lazy
-        label: Lazy MCP
-        kind: signal
-        trigger: a tool is discovered or called through the lazy MCP server
-        goal: MCP tools are discovered only when a task needs them
-        match:
-          - tool: mcp_tools
-          - tool: mcp_call
       - id: workflows
         label: Workflows
         kind: signal
@@ -140,14 +117,6 @@
         mounted:
           section: "dsh-studio:rtk"
           skill: rtk
-      - id: serena
-        label: Serena
-        kind: guidance
-        trigger: the Serena rules are assembled or the serena-discipline skill is loaded
-        goal: symbol-level edits name their exact callers
-        mounted:
-          section: "dsh-studio:serena"
-          skill: serena-discipline
       - id: openspec
         label: OpenSpec
         kind: guidance

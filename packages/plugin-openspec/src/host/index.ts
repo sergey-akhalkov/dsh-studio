@@ -77,7 +77,7 @@ const PROVIDER_NAME = 'dsh-studio-openspec'
 const SECTION_NAME = 'dsh-studio:change-delegation'
 
 /**
- * Beside the Serena rule (130); equal orders sort by name, and the
+ * Beside the answer-page rule (140); equal orders sort by name, and the
  * change-delegation name sorts first.
  */
 const SECTION_ORDER = 130
