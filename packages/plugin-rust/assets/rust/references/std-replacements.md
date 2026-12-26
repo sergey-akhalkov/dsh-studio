@@ -2,7 +2,7 @@
 
 Check a replacement against the installed toolchain before using it. This mapping says what an API
 replaces in hand-written code; it does not say which release added the API, because that claim
-decays. The snapshot was checked on 2026-10-26 against material dated 2026-09-23. Use a stable API
+decays. This snapshot was updated on 2026-12-26 from material dated 2026-09-23. Use a stable API
 only when the project's MSRV covers it, confirm with `rustc --version` and the official standard
 library documentation, and compile the item in the real crate before relying on it.
 
@@ -45,7 +45,7 @@ library documentation, and compile the item in the real crate before relying on 
 | panic-or-wrap arithmetic                               | `strict_add` through `strict_pow`                                      |
 | shift tricks for bit positions                         | `highest_one`, `lowest_one`, `isolate_*`, `bit_width` (and `NonZero`)  |
 | manual multi-precision arithmetic                      | `carrying_add`, `borrowing_sub`, `carrying_mul`, `carrying_mul_add`    |
-| `fetch_update` with `Ordering` boilerplate             | `Atomic::update`, `Atomic::try_update`                                 |
+| atomic read-modify-write closure                       | `update` returns a value; `try_update` returns `Option`. Both need `set_order`/`fetch_order`; the closure may rerun. |
 | atomics over `&mut` data through unsafe code           | `Atomic::from_mut`, `from_mut_slice`, `get_mut_slice`                  |
 | integer-to-bool cast                                   | `bool::try_from({integer})`                                            |
 | manual ceiling division                                | `div_ceil`, `NonZero::div_ceil`                                        |
@@ -72,8 +72,7 @@ library documentation, and compile the item in the real crate before relying on 
 
 | Hand-written pattern                                   | Prefer                                                                 |
 | ------------------------------------------------------ | ---------------------------------------------------------------------- |
-| inspect a lazily initialized value without forcing it  | `LazyLock::get`, `get_mut`, `force_mut` (and `LazyCell`)               |
-| hand-built ranges over non-zero integers               | ranges of `NonZero` integers                                          |
+| inspect a lazily initialized value without forcing it  | `LazyLock::get`/`get_mut` (and `LazyCell`); `force_mut` initializes    |
 | `peek` plus map that must not consume                  | `Peekable::next_if_map`, `next_if_map_mut`                             |
 | workaround to cast `char` into `usize`                 | `TryFrom<char> for usize`                                              |
 
@@ -82,7 +81,7 @@ library documentation, and compile the item in the real crate before relying on 
 | Hand-written pattern                                   | Prefer                                                                 |
 | ------------------------------------------------------ | ---------------------------------------------------------------------- |
 | nested `if` chain or `match` for an early return       | let-else                                                               |
-| `format!` plus `push_str`                              | inline format args `{x}`                                               |
+| append formatted text to an existing `String`          | `write!(&mut output, "{x}")` with `std::fmt::Write`; handle the result |
 | type forced into `std` to implement `Error`            | `core::error::Error`                                                   |
 | workaround to convert `dyn Trait` to `dyn Supertrait`  | trait upcasting                                                        |
 | associated-type boilerplate for one implementation     | `impl Trait` in return position in traits                              |

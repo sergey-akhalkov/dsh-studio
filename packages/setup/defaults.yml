@@ -126,7 +126,7 @@
           section: "dsh-studio:change-delegation"
           skill: openspec-propose
       - id: rust
-        label: Rust
+        label: Rust Playbook
         kind: guidance
         trigger: the rust skill is loaded
         goal: Rust edits follow the project's toolchain and checks

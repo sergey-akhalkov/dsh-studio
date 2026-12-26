@@ -1,8 +1,8 @@
 import type { Context } from '@deepseek-ai/cordis';
 /**
- * Rust plugin: registers the packaged `rust` skill in the catalog. The body and
- * its references ship beside the built module, so listing and loading never
- * touch the network.
+ * Rust Playbook plugin: registers the packaged `rust` skill in the catalog. The
+ * body and its references ship beside the built module, so listing and loading
+ * never touch the network.
  */
 /** Cordis plugin name, equal to the package name. */
 export declare const name = "@dsh-studio/plugin-rust";

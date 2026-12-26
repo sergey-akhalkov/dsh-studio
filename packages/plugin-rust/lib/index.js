@@ -2,9 +2,9 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 /**
- * Rust plugin: registers the packaged `rust` skill in the catalog. The body and
- * its references ship beside the built module, so listing and loading never
- * touch the network.
+ * Rust Playbook plugin: registers the packaged `rust` skill in the catalog. The
+ * body and its references ship beside the built module, so listing and loading
+ * never touch the network.
  */
 /** Cordis plugin name, equal to the package name. */
 export const name = '@dsh-studio/plugin-rust';
@@ -20,7 +20,7 @@ const PROVIDER_NAME = 'dsh-studio-rust';
  */
 const BUNDLED_SKILL_RANK = 600;
 /** Catalog text; a test keeps it identical to the asset's frontmatter. */
-const SKILL_DESCRIPTION = "Rust and Cargo work: use a newer standard-library feature only when the project's MSRV covers it, pick the narrowest check, test or clippy command for the job, and diagnose slow builds, slow tests and a growing target directory. Use for any Rust edit or review, and only then.";
+const SKILL_DESCRIPTION = "Rust Playbook for Rust edits and reviews: preserve ownership and error-handling invariants, respect the project's MSRV, choose focused Cargo checks, and diagnose build, test and target-directory costs. Use for Rust work only.";
 const assetsDirectory = fileURLToPath(new URL('../assets/rust', import.meta.url));
 const skillFile = join(assetsDirectory, 'SKILL.md');
 const invocation = { modelInvocable: true, userInvocable: true };
@@ -30,7 +30,7 @@ function skillAdapterNote() {
         '',
         '---',
         '',
-        'DeepSeek Harness adapter: this skill ships inside @dsh-studio/plugin-rust as first-party guidance adapted for this Harness; it is not pinned upstream text. Its detailed references are `references/cargo-workflows.md` and `references/std-replacements.md` in the same package.',
+        'DeepSeek Harness adapter: this Rust Playbook skill ships inside @dsh-studio/plugin-rust as first-party guidance adapted for this Harness; it is not pinned upstream text. Its detailed references are `references/cargo-workflows.md` and `references/std-replacements.md` in the same package.',
     ].join('\n');
 }
 /** Build the provider that lists one candidate and reads its body on demand. */

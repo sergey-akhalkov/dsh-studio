@@ -5,6 +5,9 @@ import { describe, expect, it } from 'vitest'
 
 const packageDir = fileURLToPath(new URL('..', import.meta.url))
 const skillAsset = readFileSync(join(packageDir, 'assets', 'rust', 'SKILL.md'), 'utf8')
+const marketMeta = JSON.parse(readFileSync(join(packageDir, 'locale', 'en.json'), 'utf8')) as {
+  meta: { title: string; description: string }
+}
 
 interface SkillCandidateShape {
   name: string
@@ -72,6 +75,14 @@ function frontmatterDescription(asset: string): string {
 
 const collapse = (text: string): string => text.split(/\s+/).filter(Boolean).join(' ')
 
+const expectedAdapterNote = [
+  '',
+  '',
+  '---',
+  '',
+  'DeepSeek Harness adapter: this Rust Playbook skill ships inside @dsh-studio/plugin-rust as first-party guidance adapted for this Harness; it is not pinned upstream text. Its detailed references are `references/cargo-workflows.md` and `references/std-replacements.md` in the same package.',
+].join('\n')
+
 describe('rust plugin', () => {
   it('exports the package identity and the injected service', async () => {
     const plugin = await loadPlugin()
@@ -109,6 +120,26 @@ describe('rust plugin', () => {
     )
   })
 
+  it('names the market card Rust Playbook', () => {
+    expect(marketMeta.meta.title).toBe('Rust Playbook')
+    expect(marketMeta.meta.description).toContain('Rust Playbook')
+  })
+
+  it('keeps the playbook assets within their compact byte budget', () => {
+    const assets = [
+      ['SKILL.md', 9_500],
+      ['references/cargo-workflows.md', 16_000],
+      ['references/std-replacements.md', 9_000],
+    ] as const
+    let total = 0
+    for (const [relativePath, ceiling] of assets) {
+      const bytes = readFileSync(join(packageDir, 'assets', 'rust', relativePath)).length
+      expect(bytes, relativePath).toBeLessThanOrEqual(ceiling)
+      total += bytes
+    }
+    expect(total).toBeLessThanOrEqual(34_500)
+  })
+
   it('loads the body followed exactly by the adapter note', async () => {
     const plugin = await loadPlugin()
     const { ctx, providers } = createContext()
@@ -121,8 +152,7 @@ describe('rust plugin', () => {
 
     const definition = await provider.get(candidate, {})
     expect(definition?.name).toBe('rust')
-    expect(definition?.content.startsWith(skillAsset)).toBe(true)
-    expect(definition?.content).toContain('references/cargo-workflows.md')
+    expect(definition?.content).toBe(`${skillAsset}${expectedAdapterNote}`)
   })
 
   it('returns nothing for a name it does not ship', async () => {

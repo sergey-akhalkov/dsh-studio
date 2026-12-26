@@ -1,23 +1,22 @@
 ---
 name: rust
 description: >
-  Rust and Cargo work: use a newer standard-library feature only when the project's
-  MSRV covers it, pick the narrowest check, test or clippy command for the job, and
-  diagnose slow builds, slow tests and a growing target directory. Use for any Rust
-  edit or review, and only then.
+  Rust Playbook for Rust edits and reviews: preserve ownership and error-handling
+  invariants, respect the project's MSRV, choose focused Cargo checks, and diagnose
+  build, test and target-directory costs. Use for Rust work only.
 ---
 
-# Rust working rules
+# Rust Playbook
 
 Use this for Rust code changes, reviews and build-cost problems. The project's documented or CI
 gates still decide when work is done; these rules shorten the path to them and keep new code current
 without weakening them. When the project documents no gates, say so and use plain Cargo commands
 instead of inventing a sequence.
 
-Rust and Cargo behavior decays. This material was assembled on 2026-10-26 from notes dated
-2026-09-23; confirm anything version-sensitive with `rustc --version`, `cargo --version` and the
-official documentation before committing it. A mapping that contradicts the installed toolchain is
-worse than no mapping.
+Rust and Cargo behavior decays. This edition was edited on 2026-12-26; the standard-library mapping
+remains a dated snapshot. Confirm version-sensitive details with `rustc --version`, `cargo --version`
+and official documentation before relying on them. A mapping that contradicts the installed
+toolchain is worse than no mapping.
 
 ## Gate every feature on the project's MSRV
 
@@ -45,8 +44,13 @@ Match the command to the current question; do not run a fixed format/check/clipp
 every edit.
 
 - Does it compile? `cargo check -p CRATE` — no codegen, no link.
-- Does one behavior hold? `cargo test -p CRATE FILTER` (or `--test NAME`, `--exact`); `--no-run`
-  compiles tests without executing them.
+- Check the targets you changed: use `--all-targets` when edits cross target boundaries, or select
+  `--test NAME`, `--bench NAME` or `--example NAME`. A plain check does not cover every test-only
+  configuration or run tests.
+- Does one behavior hold? `cargo test -p CRATE FILTER`. Select an integration target with
+  `--test NAME`; match one full test name with
+  `cargo test -p CRATE --test NAME module::test_name -- --exact`. `--no-run` compiles selected tests
+  without executing them.
 - Lint or API risk the project gates on? `cargo clippy -p CRATE --all-targets -- -D warnings`.
 - Do edits span members or a shared type? Widen `-p` to `--workspace` for that step.
 - At the completion boundary? Run the project's full documented gates.
@@ -57,87 +61,64 @@ Formatting belongs in the loop only where the project gates on it.
 
 ### Tests: serial targets, parallel functions
 
-`cargo test` compiles each test target to its own executable and runs those executables serially,
-while libtest runs the `#[test]` functions inside one binary on parallel threads. Plain `cargo test`
-therefore does not serialize test functions: two tests in the same unit-test or integration binary
-can race for one exclusive resource (service, port, database, fixture directory). Where tests share
-such a resource, keep the project's verified locking, or scope serialization to the affected target:
-
-```sh
-cargo test -p CRATE FILTER -- --test-threads=1
-```
-
-Keep the parallel default everywhere else. Doctests run in their own processes under an execution
-model Cargo does not guarantee, so a doctest that needs exclusivity needs explicit evidence too.
+`cargo test` runs test executables serially, but libtest runs the `#[test]` functions inside one
+binary in parallel. Two tests sharing a port, file, database or fixture directory can race; keep the
+parallel default everywhere else. Where tests share a resource, use the project's verified locking
+or scope serialization to the affected target or filter:
+`cargo test -p CRATE FILTER -- --test-threads=1`. Doctests need explicit exclusivity evidence.
+Details: [cargo workflows](references/cargo-workflows.md).
 
 ## Profiles: compact development, explicit full debugging
 
-Use the official build-performance recipe with one addition for dependency backtraces:
-
-```toml
-[profile.dev]
-debug = "line-tables-only"
-
-[profile.dev.package."*"]
-debug = false
-
-[profile.debugging]
-inherits = "dev"
-debug = true
-
-# A custom profile inherits the parent's wildcard, so re-enable dependency debug info explicitly.
-[profile.debugging.package."*"]
-debug = true
-```
-
-- `line-tables-only` keeps filename and line backtraces without variable or parameter info. Tests
-  inherit `dev`, so they get compact info too.
-- A custom profile inherits the parent's package overrides. `debugging` must re-enable dependency
-  debug info as shown, or dependencies stay stripped and a debugger cannot show their variables.
-- `--profile debugging` builds in its own directory (`target/debugging` by default), so it costs one
-  full rebuild; use it deliberately for a debugger session, not in routine loops.
-- `[profile.<name>.package."*"]` applies to dependencies that are not workspace members. A path
-  dependency inside the workspace directory becomes a workspace member automatically unless it is
-  excluded, so it keeps the member profile rather than the wildcard; registry dependencies and path
-  dependencies outside the workspace take the wildcard.
-- The recipe assumes a current toolchain. If the project pins an old `rust-version`, check that its
-  Cargo accepts string-valued debug levels before committing it.
-- Never weaken debug assertions, overflow checks or test coverage, and never add `strip`, for speed.
+Use Cargo's build-performance recipe: `[profile.dev] debug = "line-tables-only"` and
+`[profile.dev.package."*"] debug = false`, without weakening debug assertions, overflow checks or
+test coverage. For a debugger, define a custom profile inheriting `dev` with full workspace and
+dependency debug info, and re-enable `[profile.<name>.package."*"] debug = true`; parent package
+overrides are inherited. A custom profile builds in its own target directory, so a debugging run
+costs a rebuild. The TOML recipe and MSRV caveat are in
+[cargo workflows](references/cargo-workflows.md).
 
 ## Incremental reuse, caches and target directories
 
-- Keep incremental compilation for local edit loops; dev and test enable it for workspace members and
-  path dependencies. The `CI` environment variable makes Cargo default it off. For packaging or
-  reproducible builds, pass `CARGO_INCREMENTAL=0` for that invocation instead of setting it ambient
-  or committed; it drops incremental state and its disk growth without disabling ordinary
-  unchanged-output reuse. The edit-loop cost is workload-specific, so measure before making it a
-  default.
-- sccache cannot cache incrementally compiled crates, so adopting it means turning incremental off —
-  a real edit-loop trade-off — and it cannot cache crates that invoke the system linker (`bin`,
-  `dylib`, `cdylib`, `proc-macro`), so thin wrappers cache better than large binaries. Its cache is a
-  separate on-disk directory and counts toward the footprint.
-- Target roots multiply: the default `target`, explicit `--target-dir`/`CARGO_TARGET_DIR`
-  experiment roots, per-profile directories, one linked executable per test/bench/example target,
-  and a relocated intermediate build directory when `build.build-dir` is configured. Locate each
-  root before concluding what dominates.
-- Cargo's global cache self-cleans and never removes target directories; target cleanup is explicit.
-  Scope and preview it with `cargo clean -p CRATE --profile NAME --dry-run`. Retire only whole roots
-  you own and have verified inactive, keep the active root warm, and never hand-delete fingerprint
-  or incremental internals.
-- Optional tools — sccache, nextest, alternative linkers — come only after a matched measurement
-  shows the remaining bottleneck and the platform check passes. nextest runs each test in its own
-  process and does not run doctests, so keep `cargo test --doc` in the gates; the official linker
-  suggestions are Linux-specific and do not transfer to Windows. Details:
-  [cargo workflows](references/cargo-workflows.md).
+- Keep incremental compilation for local edit loops. `CI` makes Cargo default it off; for packaging
+  or a reproducible invocation pass `CARGO_INCREMENTAL=0` instead of changing the ambient setting or
+  committed config. It drops incremental state without disabling ordinary unchanged-output reuse;
+  measure the edit-loop trade-off before changing defaults.
+- Optional tools come only after a matched measurement shows the remaining bottleneck and the
+  platform check passes. sccache cannot cache incrementally compiled crates and needs incremental
+  off; nextest runs each test in its own process and skips doctests, so keep `cargo test --doc` in
+  the gates. Details: [cargo workflows](references/cargo-workflows.md).
+- Locate every target and intermediate build root before attributing disk growth. Cargo's global
+  cache self-cleans; target directories are removed only by explicit cleanup. Preview and scope it
+  with `cargo clean -p CRATE --profile NAME --dry-run --verbose`. Retire only whole roots you own
+  and have verified inactive, keep the active root warm, and never hand-delete fingerprint or
+  incremental internals.
 
 ## Measure before claiming an improvement
 
 Cold compilation, warm reuse, edit feedback and test execution are separate workloads with separate
-bottlenecks. Measure them separately, before and after, with the same toolchain, features, profile
-and target root. Compare wall or compiler time (`cargo build --timings`) and logical bytes under the
-target roots you own. A scoped pair supports a scoped claim, never a universal number; keep raw
-numbers in local project storage and commit only the conclusion the project needs. A suspected
-regression deserves one cause-driven confirmation before changing defaults.
+bottlenecks. Compare before and after with the same toolchain, features, profile and target root
+using wall or compiler time (`cargo build --timings`) and logical bytes under the target roots you
+own. Keep raw numbers in local project storage and commit only the conclusion the project needs. A
+suspected regression deserves one cause-driven confirmation before changing defaults.
+
+## Preserve correctness while editing
+
+- Accept borrowed inputs (`&str`, `&[T]`, `&Path`) when ownership is unnecessary. Before cloning to
+  resolve a borrow error, inspect the borrow scope and ownership flow. Use `mem::take` when leaving
+  a default value is valid; use `Cow` only when a real borrowed/owned split justifies it.
+- Propagate recoverable errors with `?` and preserve useful context using the project's existing
+  error conventions. Avoid `unwrap` for recoverable failures in library code; use `expect` only for
+  an invariant, with a message explaining why it holds. Follow existing test conventions.
+- Prefer safe code. Keep necessary unsafe operations in small explicit blocks and explain the actual
+  preconditions in adjacent `SAFETY:` comments. Document callers' obligations for unsafe APIs.
+  Edition 2024 warns by default about unsafe operations inside unsafe functions without explicit
+  unsafe blocks. For unsafe-sensitive changes, consider focused Miri tests when the project supports
+  its nightly toolchain; passing Miri is not a proof of soundness.
+- Use newtypes or enums when they prevent a concrete invalid state. Prefer exhaustive matching for
+  closed internal state machines; respect external non-exhaustive APIs.
+- Add the smallest regression test that exercises the changed behavior. Put private unit-test
+  helpers under `#[cfg(test)]`; integration tests exercise the public API.
 
 ## Fix cost in the manifest where possible
 
