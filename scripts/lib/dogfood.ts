@@ -39,6 +39,8 @@ export const RETIRED_OWNER_ROWS: ReadonlySet<string> = new Set([
   'dsh-studio-nuphus-guidance',
   'dsh-setup-serena',
   'dsh-setup-delegation-rules',
+  'dsh-setup-codex-subagent',
+  'dsh-studio-codex-subagent',
   // The pre-rebrand id of dsh-studio-goal-continuity: accepted as retired, but
   // its owner config is never migrated; the manual retarget is in docs/install.md.
   'dsh-setup-goal-continuity',

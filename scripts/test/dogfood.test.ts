@@ -407,6 +407,12 @@ describe('checkOwnerRowsPreserved retired owner rows', () => {
     ])
   })
 
+  it('accepts both retired custom Codex row ids', () => {
+    for (const row of ['dsh-setup-codex-subagent', 'dsh-studio-codex-subagent']) {
+      expect(checkOwnerRowsPreserved([row], '', '', undefined, RETIRED_OWNER_ROWS)).toEqual([])
+    }
+  })
+
   it('accepts the legacy goal-continuity row when it is absent from both dumps', () => {
     expect(
       checkOwnerRowsPreserved(['dsh-setup-goal-continuity'], '', '', undefined, RETIRED_OWNER_ROWS),

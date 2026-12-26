@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-selection-sync",
-  "version": "11.0.0-rc4",
+  "version": "11.0.0-rc5",
   "description": "Desktop profile plugin selection sync: records the enabled setup rows and pushes the deterministic snapshot to the configured Git branch",
   "license": "MIT",
   "icon": "./icon.svg",

@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-answer-page",
-  "version": "11.0.0-rc4",
+  "version": "11.0.0-rc5",
   "description": "DSH adapter for the separately installed answer-me-with-html bundle: proactive trigger and offline workspace policy over the native skill and renderer",
   "license": "MIT",
   "icon": "./icon.svg",
