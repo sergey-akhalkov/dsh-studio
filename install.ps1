@@ -10,7 +10,8 @@ enables the shipped optional bundles the setup expects, because a third-party
 bundle cannot select them itself. It uses the same mechanisms as the Plugins page:
 shipped optional bundles are appended to `dsh.profile.bundles`, registry bundles
 are installed with `dsh plugin`, and the setup bundle is installed with the native
-plugin manager. The profile's own `cordis.patch.yml` is never modified.
+plugin manager. The profile's own `cordis.patch.yml` is never modified unless the explicit
+-TelegramMeshBundle option provisions its managed Telegram mesh block.
 
 DeepSeek Harness must be closed while the profile is written. By default the
 script closes it, waits, installs, and starts it again; pass -NoStopApp to abort
@@ -124,6 +125,8 @@ param(
   [string]$Repository = 'https://github.com/sergey-akhalkov/dsh-studio',
   [string]$SetupVersion,
   [string]$SetupSpec,
+  [string]$TelegramMeshBundle,
+  [string]$TelegramMeshNode,
   [switch]$NoStopApp,
   [switch]$NoRestart,
   [switch]$NoDesktopShortcut,
@@ -318,6 +321,188 @@ function Save-JsonFile([string]$Path, $Object) {
     [System.IO.File]::Copy($temporary, $Path, $true)
     Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
   }
+}
+
+function ConvertTo-YamlSingleQuoted([string]$Value) {
+  if ($Value -match '[\r\n]') { throw 'Telegram mesh profile values must be single-line strings' }
+  return "'" + $Value.Replace("'", "''") + "'"
+}
+
+function Get-OptionalProperty($Object, [string]$Name) {
+  if (Test-HasProperty $Object $Name) { return $Object.$Name }
+  return $null
+}
+
+# Resolve the machine-local node from an offline cluster bundle produced by
+# scripts/telegram-mesh-cluster.ts. This runs before any profile or identity file changes.
+function Resolve-TelegramMeshProvision {
+  param([string]$BundlePath, [string]$RequestedNode)
+  if ([string]::IsNullOrWhiteSpace($BundlePath)) { return $null }
+  $root = (Resolve-Path -LiteralPath $BundlePath -ErrorAction Stop).Path
+  if (-not (Test-Path -LiteralPath $root -PathType Container)) {
+    throw "Telegram mesh bundle '$BundlePath' is not a directory."
+  }
+  $clusterPath = Join-Path $root 'cluster.json'
+  if (-not (Test-Path -LiteralPath $clusterPath -PathType Leaf)) {
+    throw "Telegram mesh bundle lacks cluster.json: $root"
+  }
+  $cluster = Read-JsonFile $clusterPath
+  if (-not (Test-HasProperty $cluster 'schema') -or [int]$cluster.schema -ne 1) {
+    throw 'Telegram mesh bundle has an unsupported cluster.json schema.'
+  }
+  if (-not (Test-HasProperty $cluster 'telegram') -or -not (Test-HasProperty $cluster 'nodes') -or -not (Test-HasProperty $cluster 'defaults')) {
+    throw 'Telegram mesh bundle cluster.json is incomplete.'
+  }
+  $token = [string](Get-OptionalProperty $cluster.telegram 'token')
+  if ([string]::IsNullOrWhiteSpace($token) -or $token -match '[\r\n]') {
+    throw 'Telegram mesh bundle has no usable telegram.token.'
+  }
+  $ownerId = [int64](Get-OptionalProperty $cluster.telegram 'ownerId')
+  $chatId = [int64](Get-OptionalProperty $cluster.telegram 'chatId')
+  $listenHost = [string](Get-OptionalProperty $cluster.defaults 'listenHost')
+  $listenPort = [int](Get-OptionalProperty $cluster.defaults 'listenPort')
+  if ($listenPort -lt 1 -or $listenPort -gt 65535 -or [string]::IsNullOrWhiteSpace($listenHost)) {
+    throw 'Telegram mesh bundle has invalid listen defaults.'
+  }
+  $nodes = @($cluster.nodes)
+  if ($nodes.Count -eq 0) { throw 'Telegram mesh bundle lists no nodes.' }
+  $node = $null
+  if (-not [string]::IsNullOrWhiteSpace($RequestedNode)) {
+    foreach ($candidate in $nodes) {
+      if ([string]$candidate.id -ieq $RequestedNode) { $node = $candidate; break }
+    }
+    if ($null -eq $node) { throw "Telegram mesh node '$RequestedNode' is not in the bundle." }
+  } else {
+    $computerNames = @($env:COMPUTERNAME, [System.Net.Dns]::GetHostName()) |
+      Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+      ForEach-Object { $_.ToLowerInvariant() } |
+      Select-Object -Unique
+    $foundNodes = @()
+    foreach ($candidate in $nodes) {
+      $candidateComputer = [string](Get-OptionalProperty $candidate 'computerName')
+      foreach ($name in $computerNames) {
+        if ([string]$candidate.id -ieq $name -or $candidateComputer -ieq $name) {
+          $foundNodes += $candidate
+          break
+        }
+      }
+    }
+    if ($foundNodes.Count -eq 1) {
+      $node = $foundNodes[0]
+    } elseif ($foundNodes.Count -eq 0 -and $nodes.Count -eq 1) {
+      $node = $nodes[0]
+    } elseif ($foundNodes.Count -gt 1) {
+      throw "Computer '$env:COMPUTERNAME' matches several mesh nodes; pass -TelegramMeshNode."
+    } else {
+      $ids = ($nodes | ForEach-Object { [string]$_.id }) -join ', '
+      throw "Computer '$env:COMPUTERNAME' matches no mesh node ($ids); set computerName in the template or pass -TelegramMeshNode."
+    }
+  }
+  $nodeId = [string]$node.id
+  if ($nodeId -notmatch '^[A-Za-z0-9._-]{1,64}$') { throw "Telegram mesh node id is invalid: $nodeId" }
+  $nodeDirectory = Join-Path (Join-Path $root 'nodes') $nodeId
+  foreach ($file in @('node.crt', 'node.key')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $nodeDirectory $file) -PathType Leaf)) {
+      throw "Telegram mesh identity is incomplete for node '$nodeId': missing $file"
+    }
+  }
+  if (-not (Test-Path -LiteralPath (Join-Path $root 'ca.crt') -PathType Leaf)) {
+    throw 'Telegram mesh bundle lacks ca.crt.'
+  }
+  $peers = @($nodes | Where-Object { [string]$_.id -ne $nodeId })
+  return [pscustomobject]@{
+    Root = $root
+    Cluster = $cluster
+    Node = $node
+    NodeId = $nodeId
+    Peers = $peers
+  }
+}
+
+# Copy only this node's key material and write one managed profile patch block.
+function Install-TelegramMeshProfile($Provision) {
+  if ($null -eq $Provision) { return $null }
+  $nodeId = [string]$Provision.NodeId
+  $node = $Provision.Node
+  $cluster = $Provision.Cluster
+  $meshHome = Join-Path $DshHome 'telegram-mesh'
+  $identityDir = Join-Path (Join-Path $meshHome 'identity') $nodeId
+  $stateDir = Join-Path (Join-Path $meshHome 'state') $nodeId
+  New-Item -ItemType Directory -Force -Path $identityDir | Out-Null
+  New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+  Copy-Item -LiteralPath (Join-Path $Provision.Root 'ca.crt') -Destination (Join-Path $identityDir 'ca.crt') -Force
+  Copy-Item -LiteralPath (Join-Path (Join-Path $Provision.Root 'nodes') (Join-Path $nodeId 'node.crt')) -Destination (Join-Path $identityDir 'node.crt') -Force
+  Copy-Item -LiteralPath (Join-Path (Join-Path $Provision.Root 'nodes') (Join-Path $nodeId 'node.key')) -Destination (Join-Path $identityDir 'node.key') -Force
+
+  $defaults = $cluster.defaults
+  $label = if ([string]::IsNullOrWhiteSpace([string](Get-OptionalProperty $node 'label'))) { $nodeId } else { [string]$node.label }
+  $lines = @(
+    '# BEGIN dsh-studio telegram mesh (managed by install.ps1)'
+    '- id: dsh-studio-telegram'
+    '  disabled: false'
+    '  config:'
+    "    token: $(ConvertTo-YamlSingleQuoted ([string]$cluster.telegram.token))"
+    "    ownerId: $([int64]$cluster.telegram.ownerId)"
+    "    chatId: $([int64]$cluster.telegram.chatId)"
+    "    instanceId: $(ConvertTo-YamlSingleQuoted $nodeId)"
+  )
+  foreach ($key in @('pollTimeoutSec', 'questionTtlMs', 'approvalWaitMs')) {
+    $value = Get-OptionalProperty $defaults $key
+    if ($null -ne $value) { $lines += "    ${key}: $([int]$value)" }
+  }
+  $lines += @(
+    '    mesh:'
+    "      label: $(ConvertTo-YamlSingleQuoted $label)"
+    "      listenHost: $(ConvertTo-YamlSingleQuoted ([string]$defaults.listenHost))"
+    "      listenPort: $([int]$defaults.listenPort)"
+    "      caFile: $(ConvertTo-YamlSingleQuoted (Join-Path $identityDir 'ca.crt'))"
+    "      certFile: $(ConvertTo-YamlSingleQuoted (Join-Path $identityDir 'node.crt'))"
+    "      keyFile: $(ConvertTo-YamlSingleQuoted (Join-Path $identityDir 'node.key'))"
+    "      stateDir: $(ConvertTo-YamlSingleQuoted $stateDir)"
+  )
+  foreach ($key in @('heartbeatIntervalMs', 'electionTimeoutMs', 'leaseDurationMs', 'handoffDelayMs', 'rpcTimeoutMs')) {
+    $value = Get-OptionalProperty $defaults $key
+    if ($null -ne $value) { $lines += "      ${key}: $([int]$value)" }
+  }
+  if (@($Provision.Peers).Count -eq 0) {
+    $lines += '      peers: []'
+  } else {
+    $lines += '      peers:'
+    foreach ($peer in @($Provision.Peers)) {
+      $peerId = [string]$peer.id
+      if ($peerId -notmatch '^[A-Za-z0-9._-]{1,64}$') { throw "Telegram mesh peer id is invalid: $peerId" }
+      $lines += "        - id: $(ConvertTo-YamlSingleQuoted $peerId)"
+      $lines += "          host: $(ConvertTo-YamlSingleQuoted ([string]$peer.host))"
+      $lines += "          port: $([int]$peer.port)"
+    }
+  }
+  $lines += '# END dsh-studio telegram mesh (managed by install.ps1)'
+  $block = ($lines -join "`n") + "`n"
+  $patchPath = Join-Path (Join-Path $DshHome (Join-Path 'profiles' $Profile)) 'cordis.patch.yml'
+  $existing = if (Test-Path -LiteralPath $patchPath) { [System.IO.File]::ReadAllText($patchPath) } else { '' }
+  $managed = '(?ms)^# BEGIN dsh-studio telegram mesh \(managed by install\.ps1\)\r?\n.*?^# END dsh-studio telegram mesh \(managed by install\.ps1\)\r?\n?'
+  if ([regex]::IsMatch($existing, $managed)) {
+    $base = [regex]::Replace($existing, $managed, '')
+  } else {
+    if ($existing -match '(?m)^\s*-\s+id:\s*[''"]?dsh-studio-telegram[''"]?\s*$') {
+      throw 'The profile already configures dsh-studio-telegram manually. Remove that row before using -TelegramMeshBundle.'
+    }
+    $base = $existing
+  }
+  $combined = if ([string]::IsNullOrWhiteSpace($base)) { $block } else { $base.TrimEnd() + "`n`n" + $block }
+  $utf8 = New-Object System.Text.UTF8Encoding($false)
+  $temporary = "$patchPath.tmp-$([guid]::NewGuid().ToString('N'))"
+  try {
+    [System.IO.File]::WriteAllText($temporary, $combined, $utf8)
+    if (Test-Path -LiteralPath $patchPath) {
+      [System.IO.File]::Copy($temporary, $patchPath, $true)
+    } else {
+      Move-Item -LiteralPath $temporary -Destination $patchPath
+    }
+  } finally {
+    Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+  }
+  return (Get-FileHash -LiteralPath $patchPath -Algorithm SHA256).Hash
 }
 
 function Test-HarnessHosted {
@@ -2533,6 +2718,8 @@ try {
   }
   $patchPath = Join-Path $profileDirectory 'cordis.patch.yml'
   $patchHash = if (Test-Path -LiteralPath $patchPath) { (Get-FileHash -LiteralPath $patchPath -Algorithm SHA256).Hash } else { $null }
+  $expectedPatchHash = $patchHash
+  $meshProvision = Resolve-TelegramMeshProvision -BundlePath $TelegramMeshBundle -RequestedNode $TelegramMeshNode
 
   # Resolve and verify the setup source outside the target profile before the
   # plan reports or any file changes; a dry run reports the same refusals.
@@ -2543,6 +2730,9 @@ try {
   Write-Host "    profile: $profileDirectory"
   Write-Host "    setup:   $setupSpec"
   Write-Host "    version: $SetupVersion"
+  if ($null -ne $meshProvision) {
+    Write-Host "    telegram mesh: install node '$($meshProvision.NodeId)' with $(@($meshProvision.Peers).Count) peer(s)"
+  }
   $existingBundles = @(Get-ProfileBundles $manifest)
   foreach ($name in @($ShippedBundles + $RegistryBundles)) {
     if ($existingBundles -contains $name) { Write-Host "    keep     $name" }
@@ -2762,6 +2952,12 @@ try {
     Write-Ok 'reasserted the shipped bundle selection'
   }
 
+  if ($null -ne $meshProvision) {
+    Write-Step 'Provisioning Telegram mesh node'
+    $expectedPatchHash = Install-TelegramMeshProfile $meshProvision
+    Write-Ok "telegram mesh node '$($meshProvision.NodeId)': TLS identity installed and profile configured"
+  }
+
   if ($NoDesktopShortcut) {
     Write-Skip 'desktop administrator shortcut skipped'
   } else {
@@ -2819,8 +3015,8 @@ try {
       $problems += "installed setup version $installedVersion is not the resolved $SetupVersion"
     }
   }
-  if ($null -ne $patchHash -and -not (Test-PatchUnchanged $patchPath $patchHash)) {
-    $problems += "the profile's cordis.patch.yml changed; the installer must not modify it"
+  if ($null -ne $expectedPatchHash -and -not (Test-PatchUnchanged $patchPath $expectedPatchHash)) {
+    $problems += "the profile's cordis.patch.yml changed unexpectedly during installation"
   }
 
   if ($Profile -ne 'desktop') {

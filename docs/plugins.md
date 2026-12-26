@@ -174,7 +174,9 @@ bot, and the owner binds it with `/start`. Adding `mesh` switches the row to a m
 cluster: every Host runs a Connector, Raft voter and standby Hub, while one quorum-elected leader
 with a fencing lease is the only Telegram consumer. The elected Hub provides unified `/machines`,
 `/sessions`, the `/new` picker, `/stop`, `/inbox`, questions and approvals across machines; the
-group still contains only the owner and the shared bot. The full security model, local and mesh
+group still contains only the owner and the shared bot. One offline command generates the cluster CA
+and per-node certificate bundle, and `install.ps1 -TelegramMeshBundle` installs each PC's identity
+and profile without manual OpenSSL steps. The full security model, local and mesh
 setup, quorum, failover, limits, shared-token `409` backoff, migration, and the pending live
 transport spike are in [telegram.md](telegram.md).
 

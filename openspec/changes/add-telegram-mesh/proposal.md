@@ -24,6 +24,9 @@ retryable prompt block unrelated sessions, and suppressed a concurrent GUI sessi
   first-answer arbitration and authority on the owning node.
 - Authenticate every peer RPC with mutual TLS and certificate-CN matching. Do not add plaintext
   LAN mode, dynamic membership, or connector-only tokenless voters.
+- Generate the per-cluster CA and per-node certificates offline from one template, and have
+  `install.ps1 -TelegramMeshBundle` select the local node, install its identity and write the
+  managed profile block automatically on each computer.
 
 ## Capabilities
 
@@ -45,6 +48,7 @@ retryable prompt block unrelated sessions, and suppressed a concurrent GUI sessi
   and single-node runtime suites.
 - Docs and generated output: Telegram guide, plugin docs and README, locale, build outputs and the
   vendored setup bundle. The row stays disabled by default and mesh requires a machine-local
-  profile `mesh` object with bot credentials and TLS files.
+  profile `mesh` object with bot credentials and TLS files; the installer provisions that object
+  from an offline cluster bundle without manual OpenSSL or profile editing.
 - Limitations: the Raft log has no snapshot compaction yet; membership and LAN peer addresses are
   static; the mesh UI is text-first and does not provide attachments or full GUI parity.
