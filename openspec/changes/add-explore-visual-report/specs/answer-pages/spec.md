@@ -10,7 +10,7 @@ The loaded answer-page policy SHALL permit the lead agent to embed a bounded HTM
 
 - **WHEN** an Explore report needs to demonstrate a project-specific interface with manually selectable states and animated transitions
 - **THEN** the lead agent can include a bounded HTML and CSS demonstration in the Markdown draft
-- **AND** the bundled renderer produces one self-contained HTML file containing both the explanation and the demonstration
+- **AND** the installed native renderer produces one self-contained HTML file containing both the explanation and the demonstration
 - **AND** the demonstration's styling leaves the surrounding report and renderer controls unchanged
 
 #### Scenario: The demonstration operates offline
@@ -96,7 +96,7 @@ The agent SHALL render a compact Markdown draft with the bundled CLI for a reque
 
 #### Scenario: A local override lacks the offline adapter policy
 
-- **GIVEN** a project or user skill named `answer-me-with-html` takes precedence over the packaged skill
+- **GIVEN** a project or user skill named `answer-me-with-html` takes precedence over the DSH adapter
 - **AND** the resolved skill lacks a compatible offline adapter policy
 - **WHEN** an Explore report is explicitly requested or would otherwise trigger automatic rendering
 - **THEN** the agent respects the local override and follows the Explore unavailable-skill fallback without rendering or writing report artifacts

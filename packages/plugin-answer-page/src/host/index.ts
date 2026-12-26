@@ -121,16 +121,14 @@ function registerTriggerSection(ctx: Context): void {
  * sibling native dependency without searching above the profile.
  */
 function profileCandidates(env: NodeJS.ProcessEnv): readonly string[] {
-  const candidates: string[] = []
-  if (env.DSH_PROFILE_DIR) candidates.push(env.DSH_PROFILE_DIR)
+  if (env.DSH_PROFILE_DIR) return [resolve(env.DSH_PROFILE_DIR)]
   if (env.DSH_HOME && env.DSH_PROFILE) {
-    candidates.push(join(env.DSH_HOME, 'profiles', env.DSH_PROFILE))
+    return [resolve(join(env.DSH_HOME, 'profiles', env.DSH_PROFILE))]
   }
   const modulePath = fileURLToPath(import.meta.url)
   const marker = `${sep}node_modules${sep}`
   const at = modulePath.toLowerCase().indexOf(marker.toLowerCase())
-  if (at > 0) candidates.push(modulePath.slice(0, at))
-  return [...new Set(candidates.map((candidate) => resolve(candidate)))]
+  return at > 0 ? [resolve(modulePath.slice(0, at))] : []
 }
 
 export function resolveUpstreamDirectory(env: NodeJS.ProcessEnv = process.env): string | undefined {

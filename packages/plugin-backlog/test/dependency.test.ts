@@ -3198,6 +3198,22 @@ describe('dependency issue fixes', () => {
       expect(String(unrelatedFinding.remedy)).toMatch(/adapter policy/u)
       expect(changedFiles(before, await snapshot(root))).toEqual([])
     }
+    for (const local of [
+      'docs/answer-pages.md',
+      'answer-page-assets',
+      '@dsh-studio/plugin-answer-page-preview',
+    ]) {
+      const unrelatedLocal = await call(tool, {
+        action: 'prepare',
+        runId: 'run-1',
+        assessments: [
+          assessment('answer-me-with-html', oldSha, newSha, [{ ...policyFinding, local }]),
+        ],
+      })
+      expect(unrelatedLocal).toMatchObject({ ok: false, reason: 'assessment' })
+      expect(String(unrelatedLocal.remedy)).toMatch(/plugin-answer-page/u)
+      expect(changedFiles(before, await snapshot(root))).toEqual([])
+    }
     const prepared = await call(tool, {
       action: 'prepare',
       runId: 'run-1',

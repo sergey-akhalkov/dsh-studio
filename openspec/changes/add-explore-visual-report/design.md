@@ -4,7 +4,7 @@
 
 The Explore handoff and Answer Page policies are independent prompt contributions. The Explore addendum controls delegation and attribution, while the Answer Page plugin supplies an always-on trigger and an on-demand rendering skill. Neither currently owns the transition from delegated research to a user-facing visual report.
 
-The existing renderer already supports self-contained pages and embedded HTML. Its Content Security Policy (CSP) permits inline styles and restricts scripts to renderer-provided hashes. Both the renderer and the upstream skills are pinned assets.
+The existing renderer already supports self-contained pages and embedded HTML. Its Content Security Policy (CSP) permits inline styles and restricts scripts to renderer-provided hashes. The separately installed native answer-me-with-html bundle owns the renderer and skill, while the DSH adapter supplies the deployment policy.
 
 Three constraints shape the design.
 
@@ -19,7 +19,7 @@ See [proposal.md](proposal.md) for motivation and the [Explore](specs/openspec-s
 **Goals**
 
 - Assign each instruction to the prompt contribution that has the necessary context to enforce it.
-- Reuse the packaged offline renderer and existing workspace delivery mechanism.
+- Reuse the installed native offline renderer and existing workspace delivery mechanism.
 - Preserve the read-only research boundary while allowing narrowly scoped visual deliverables.
 - Keep the implementation portable across projects and independent of a particular browser automation tool.
 
@@ -50,9 +50,9 @@ Apply the following decision order to user-facing Explore replies.
 
 The general trigger and loaded adapter follow the same distinction. Asking to repeat an existing sequence of state transitions leaves the report untouched. Explicitly asking for that sequence on an HTML page renders it at the existing report path. An explicit request applies to that reply and does not resume automatic pages for the session.
 
-Preserve the existing precedence of project and user skills over packaged skills. Before writing any requested or automatic report, the lead checks that the resolved skill supplies a compatible adapter policy covering offline rendering, workspace-confined writes, and the bounded prototype exception. A same-name local upstream skill can lack these instructions even when the Answer Page plugin is enabled. The lead respects the resolved skill and does not bypass it by invoking the packaged renderer directly.
+Preserve the existing precedence of project and user skills over the DSH adapter. Before writing any requested or automatic report, the lead checks that the resolved skill supplies a compatible adapter policy covering offline rendering, workspace-confined writes, and the bounded prototype exception. A same-name local upstream skill can lack these instructions even when the Answer Page plugin is enabled. The lead respects the resolved skill and does not bypass it by invoking the installed renderer directly.
 
-The Explore addendum owns the fallback when the skill or compatible adapter policy is unavailable because the packaged adapter may never load. The lead preserves the chat answer, states that no report was produced, and omits any missing or stale report link and presentation card, including a previous report from the same investigation.
+The Explore addendum owns the fallback when the skill or compatible adapter policy is unavailable because the DSH adapter may never load. The lead preserves the chat answer, states that no report was produced, and omits any missing or stale report link and presentation card, including a previous report from the same investigation.
 
 Keep the general trigger at order 140. Preserve its ordinary complexity conditions, suspension command, and registration behavior. The following candidate for `SECTION_TEXT` measures 599 UTF-8 bytes with LF separators and no trailing newline.
 
@@ -172,7 +172,7 @@ Prompt assertions establish that the instructions are delivered. Live acceptance
 
 - **[Prompt-only enforcement]** Agents can overlook instructions or resolve competing guidance inconsistently. → Keep ownership explicit, remove contradictory wording, test assembled prompts, and exercise representative Explore sessions.
 - **[Prompt budget pressure]** Additional wording can exceed either existing limit. → Keep detailed prototype guidance in the on-demand adapter, measure both contributions, and preserve the existing budget tests.
-- **[Local skill overrides]** A same-name skill can omit the packaged offline rendering policy. → Preserve local precedence, check the resolved instructions before writing, and use the Explore text fallback when compatibility is absent.
+- **[Local skill overrides]** A same-name skill can omit the adapter offline rendering policy. → Preserve local precedence, check the resolved instructions before writing, and use the Explore text fallback when compatibility is absent.
 - **[Visual drift]** A schematic demonstration can imply greater fidelity than the available evidence supports. → Ground the design in current project references, label proposed behavior, and disclose unverified visual assumptions.
 - **[Privacy exposure]** Raw markup and retained draft content can expose sensitive information. → Sanitize before writing, use synthetic data, and inspect both visible content and embedded source.
 - **[Preview compatibility]** A preview environment can restrict controls or CSS behavior. → Inspect every state, correct detected display and interaction defects, and prefer a checked static storyboard when verification cannot succeed.
@@ -181,7 +181,7 @@ Prompt assertions establish that the instructions are delivered. Live acceptance
 
 ## Migration Plan
 
-1. During apply, update the plugin-owned guidance, trigger, adapter note, corresponding tests, and documentation together. Leave pinned upstream assets and provenance locks unchanged.
+1. During apply, update the plugin-owned guidance, trigger, adapter note, corresponding tests, and documentation together. Leave the native bundle pin and upstream content untouched.
 2. Outside any live review, run `pnpm build` followed by `pnpm gen` to regenerate the committed build and setup outputs. Then run the focused provider and budget tests against the freshly built `lib/index.js` files. Never edit generated files manually.
 3. Verify generated-file consistency, run the integration gate, and perform representative live acceptance against the assembled guidance. Complete the normal OpenSpec review, synchronization, and archive workflow.
 4. Distribute the change through the existing plugin and setup/release process. Existing profiles require no configuration changes or data migration.

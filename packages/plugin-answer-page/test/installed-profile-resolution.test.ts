@@ -14,6 +14,7 @@ const packageDir = fileURLToPath(new URL('..', import.meta.url))
 const root = mkdtempSync(join(tmpdir(), 'answer-page-installed-profile-'))
 const profile = join(root, 'profile')
 const otherProfile = join(root, 'profiles', 'other-profile')
+const missingProfile = join(root, 'profiles', 'missing-profile')
 const installedAdapter = join(
   profile,
   'node_modules',
@@ -89,5 +90,10 @@ describe('installed profile upstream resolution', () => {
     expect(plugin.resolveUpstreamDirectory({ DSH_HOME: root, DSH_PROFILE: 'other-profile' })).toBe(
       otherSkill,
     )
+    // An explicitly named profile is authoritative even when it carries no native bundle.
+    expect(plugin.resolveUpstreamDirectory({ DSH_PROFILE_DIR: missingProfile })).toBeUndefined()
+    expect(
+      plugin.resolveUpstreamDirectory({ DSH_HOME: root, DSH_PROFILE: 'missing-profile' }),
+    ).toBeUndefined()
   })
 })

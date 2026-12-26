@@ -32,6 +32,8 @@ None.
 
 The change affects the plugin-owned Explore guidance, the Answer Page trigger and adapter instructions, their associated tests, and the documentation for both plugins.
 
-The existing prompt budgets, answer-page suspension controls, workspace-local delivery rules, and pinned upstream assets remain in place. No new plugin, renderer, dependency, or mandatory design skill is required.
+The existing prompt budgets, answer-page suspension controls, workspace-local delivery rules, and
+the installed native answer-me-with-html bundle remain in place. No new plugin, renderer, dependency,
+or mandatory design skill is required.
 
 Interactive demonstrations depend on the capabilities of the available preview environment. The verification and fallback requirements address that limitation while keeping the proposed experience distinguishable from implemented functionality.

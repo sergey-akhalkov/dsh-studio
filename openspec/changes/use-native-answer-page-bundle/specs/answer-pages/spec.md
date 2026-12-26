@@ -36,6 +36,22 @@ entry while a local override still wins.
 
 ## MODIFIED Requirements
 
+### Requirement: Offline render
+
+Every render SHALL run with the installed native CLI's update check disabled, so the CLI starts no
+background update process and makes no request to the upstream repository. Rendering MUST succeed
+without network access.
+
+#### Scenario: No update check
+
+- **WHEN** the installed native CLI renders a page in a session
+- **THEN** it performs no upstream request and starts no detached update process
+
+#### Scenario: Offline rendering
+
+- **WHEN** the machine has no network access
+- **THEN** the page renders normally
+
 ### Requirement: Deployment flow owns the loaded policy
 
 The loaded skill text SHALL make this deployment's render flow authoritative over the installed
