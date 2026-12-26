@@ -135,6 +135,7 @@ export function createAnswerLate(deps) {
     };
 }
 /** Wire the bridge into one Harness host. */
+export { Config } from './config.js';
 export function apply(ctx, config = {}) {
     const logger = ctx.logger('dsh-studio-telegram');
     const explicitMesh = config.mesh !== undefined && config.mesh !== false;

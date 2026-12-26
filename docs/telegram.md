@@ -50,9 +50,13 @@ configured Hub.
 2. Create a **private** group with topics enabled. The only human member is the owner. Add the bot
    and make it an administrator with the **Manage Topics** right. An administrator bot receives
    ordinary group messages, so no privacy-mode change is needed.
-3. On the PC that owns the cluster configuration, put the token, the owner's numeric user id, and
-   the group's numeric chat id (negative for a supergroup) into the profile's `cordis.patch.yml`.
-   The row is enabled by default; `instanceId` is optional and defaults to the computer name:
+3. On the PC that owns the cluster configuration, open **Plugins → dsh-studio → Components →
+   Telegram bridge → Configure**. The native settings form saves the bot token (write-only), the
+   owner's numeric user id, the group's numeric chat id (negative for a supergroup), and optional
+   `instanceId` (defaults to the computer name) through the profile configuration editor; it
+   restarts the Telegram plugin after saving. The row is enabled by default.
+
+   The same settings can be written directly into the profile's `cordis.patch.yml`:
 
    ```yaml
    - id: dsh-studio-telegram

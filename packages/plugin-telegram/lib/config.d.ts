@@ -1,3 +1,5 @@
+/** Machine-local bridge configuration, its documented defaults, and the inert startup decision. */
+import z from '@deepseek-ai/schemastery';
 import type { MeshConfig } from './mesh/settings.js';
 /** The state file name inside the Harness home. */
 export declare const STATE_FILE = ".dsh-setup-telegram.json";
@@ -67,3 +69,5 @@ export type ConfigState = {
 export declare function resolveConfig(config: Config | undefined): ConfigState;
 /** Resolve the machine-local state path: the file lives inside the Harness home. */
 export declare function defaultStatePath(env?: NodeJS.ProcessEnv, home?: string): string;
+/** Cordis schema hook consumed by the Plugins page configuration form. */
+export declare const Config: ReturnType<typeof z.object>;

@@ -12,6 +12,10 @@ listener. The setup enables the row: a profile patch with a token, owner id and 
 automatic LAN mesh; without Telegram credentials an enabled plugin only advertises itself as
 joinable on the LAN until the owner adds it from a configured Hub.
 
+In the Harness **Plugins** page open `dsh-studio` → **Components** → **Telegram bridge** →
+**Configure** to edit the bot token (write-only), owner id, chat id and optional instance id in a
+native settings page; saving uses the profile configuration editor and restarts the plugin.
+
 The default **automatic LAN mesh** keeps the same row and bot commands while running every Host as a
 Connector + Raft voter + standby Hub. One configured Hub discovers enabled PCs on the LAN and offers
 them in Telegram; selected PCs receive the bot token, owner/chat ids and cluster roster encrypted and

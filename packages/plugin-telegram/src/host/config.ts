@@ -1,6 +1,8 @@
 /** Machine-local bridge configuration, its documented defaults, and the inert startup decision. */
+
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import z from '@deepseek-ai/schemastery'
 import type { MeshConfig } from './mesh/settings.js'
 
 /** The state file name inside the Harness home. */
@@ -137,3 +139,59 @@ export function defaultStatePath(
 ): string {
   return join(env.DSH_HOME ?? join(home, '.dsh'), STATE_FILE)
 }
+
+/**
+ * Cordis Config schema for the profile row. It projects the machine-local
+ * fields into the native Plugins settings form; the host entry remains the
+ * validator for its resolved runtime values.
+ */
+const configSchema: ReturnType<typeof z.object> = z.object({
+  enabled: z.boolean().description('Enable the Telegram bridge or mesh runtime'),
+  token: z
+    .string()
+    .role('secret')
+    .description('Bot token from @BotFather; stored only in the machine-local profile'),
+  ownerId: z.number().step(1).description('Numeric Telegram user id of the owner'),
+  chatId: z
+    .number()
+    .step(1)
+    .description('Numeric id of the private forum group (negative for a supergroup)'),
+  instanceId: z.string().description('Optional node id; defaults to the computer name'),
+  pollTimeoutSec: z
+    .number()
+    .min(1)
+    .max(60)
+    .step(1)
+    .description('getUpdates long-poll timeout in seconds'),
+  debounceMs: z
+    .number()
+    .min(0)
+    .step(1)
+    .description('Quiet window before a typed prompt is admitted'),
+  maxTextChars: z
+    .number()
+    .min(1)
+    .max(4096)
+    .step(1)
+    .description('Per-part assistant-message budget'),
+  approvalWaitMs: z
+    .number()
+    .min(1)
+    .max(MAX_TIMER_MS)
+    .step(1)
+    .description('Bounded approval wait before a fail-closed outcome'),
+  questionTtlMs: z
+    .number()
+    .min(1)
+    .max(MAX_TIMER_MS)
+    .step(1)
+    .description('How long an actionable question stays answerable'),
+  mesh: z
+    .any()
+    .description(
+      'Omit for automatic LAN mesh, false for the local bridge, or an object for static certificate mesh',
+    ),
+})
+
+/** Cordis schema hook consumed by the Plugins page configuration form. */
+export const Config: ReturnType<typeof z.object> = configSchema
