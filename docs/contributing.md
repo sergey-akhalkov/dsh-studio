@@ -38,33 +38,34 @@ rebuild (`git diff --exit-code` after `pnpm build`, plus `pnpm gen:check`).
 
 ## Commands reference
 
-| Command                                       | Effect                                                                                                                                      | Run after                                                                             |
-| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `pnpm gen`                                    | Rewrites per-plugin `cordis.patch.yml`, `packages/setup/{package.json,cordis.patch.yml}`, vendored tree; removes stale vendored files       | fragment, plugin manifest/`files`, `defaults.yml`, or `dsh.json` engines change       |
-| `pnpm gen:check`                              | Byte-compares generated files and reports missing/changed/unexpected; exits 1 on drift                                                      | before committing                                                                     |
-| `pnpm ponytail:update --version X.Y.Z`        | Refreshes the vendored Ponytail prompt and lock from a pinned upstream release                                                              | updating the vendored prompt                                                          |
-| `pnpm openspec:update --version X.Y.Z`        | Regenerates the vendored OpenSpec core skills and lock from a pinned upstream release                                                       | updating the vendored skills                                                          |
-| `pnpm build`                                  | `tsc -b` Host output + esbuild Client bundles                                                                                               | any `src/**` change                                                                   |
-| `pnpm build:watch`                            | Rebuild Host (tsc watch) and Client bundles on change                                                                                       | plugin development loop                                                               |
-| `pnpm dev`                                    | Run the Web development host in an isolated `${DSH_HOME}-dev` home with a fresh Desktop settings copy (`--plugin <name>` links one package) | plugin development loop                                                               |
-| `pnpm typecheck`                              | `tsc -p tsconfig.check.json` (packages src+test, scripts, DOM/react libs)                                                                   | any TS change                                                                         |
-| `pnpm lint` / `pnpm lint:fix` / `pnpm format` | Biome check / autofix / format                                                                                                              | before commit                                                                         |
-| `pnpm test`                                   | Vitest (all `packages/*/test/**` and `scripts/test/**`)                                                                                     | inside the integration-batch `pnpm check`                                             |
-| `pnpm exec vitest run <file>`                 | One test file                                                                                                                               | focused work                                                                          |
-| `pnpm exec vitest run <file> -t "<name>"`     | One test by name in one file                                                                                                                | focused work                                                                          |
-| `pnpm check`                                  | The full local suite: `typecheck` -> `lint` -> `build` -> `test` for every package                                                          | shared root configuration changes or an explicit full run                             |
-| `pnpm validate`                               | `check` -> `gen:check` -> `validate:repo`; the two standalone compatibility validators stay explicit                                        | explicit full validation                                                              |
-| `pnpm verify:changed`                         | Repository-wide `typecheck`/`lint`/`build`/`gen:check`/`validate:repo`, plus Vitest only for modules changed since `origin/main`            | every release, and an integration batch with changed modules                          |
-| `pnpm test:runtime <file>`                    | Per-file Vitest runtime, slowest first, against the configured budget (the package script lands with this change)                           | a change touching a dominant suite                                                    |
-| `pnpm validate:repo`                          | Static manifests, fragments, defaults, installer metadata copy, machine-path/secret scan, `AGENTS.md` budget                                | before commit                                                                         |
-| `pnpm validate:composition`                   | Installs `packages/setup` into a throwaway `ci` profile with the published DSH CLI and checks the composed `--dump-config`                  | setup/plugin composition change                                                       |
-| `pnpm validate:installer`                     | Runs `install.ps1` against a throwaway profile (Windows only; skipped elsewhere)                                                            | installer or composition change                                                       |
-| `pnpm dogfood`                                | Runs `install.ps1` against a throwaway copy of the live `desktop` profile and proves the live profile is unchanged (Windows only)           | every release before the live rollout; installer/composition changes; manual installs |
-| `pnpm generate:market`                        | Builds the gitignored `market/` artifact from HEAD (or `--commit`/`--timestamp`); needs a git commit                                        | verifying release output                                                              |
-| `pnpm release:prepare --version X.Y.Z`        | Sets one version in root, every plugin, setup, pinned workspace deps and lockfile importers, then runs `pnpm gen` + `verify:changed`        | starting a release                                                                    |
-| `pnpm reviews:check --change <name>`          | Audits one change's checked tasks against the committed `reviews/` PASS records                                                             | before archiving a change                                                             |
-| `pnpm reviews:check --all`                    | Audits every archived change against the marker cutoff, the v0.12.0 exception, and the pre-cutoff baseline                                  | before release; CI                                                                    |
-| `pnpm reviews:check --push`                   | Audits the archived changes the push adds (reads the pre-push refs from stdin)                                                              | automatically from the pre-push hook                                                  |
+| Command                                       | Effect                                                                                                                                                                   | Run after                                                                             |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
+| `pnpm gen`                                    | Rewrites per-plugin `cordis.patch.yml`, `packages/setup/{package.json,cordis.patch.yml}`, vendored tree; removes stale vendored files                                    | fragment, plugin manifest/`files`, `defaults.yml`, or `dsh.json` engines change       |
+| `pnpm gen:check`                              | Byte-compares generated files and reports missing/changed/unexpected; exits 1 on drift                                                                                   | before committing                                                                     |
+| `pnpm ponytail:update --version X.Y.Z`        | Refreshes the vendored Ponytail prompt and lock from a pinned upstream release                                                                                           | updating the vendored prompt                                                          |
+| `pnpm openspec:update --version X.Y.Z`        | Regenerates the vendored OpenSpec core skills and lock from a pinned upstream release                                                                                    | updating the vendored skills                                                          |
+| `pnpm build`                                  | `tsc -b` Host output + esbuild Client bundles                                                                                                                            | any `src/**` change                                                                   |
+| `pnpm build:watch`                            | Rebuild Host (tsc watch) and Client bundles on change                                                                                                                    | plugin development loop                                                               |
+| `pnpm dev`                                    | Run the Web development host in an isolated `${DSH_HOME}-dev` home with a fresh Desktop settings copy (`--plugin <name>` links one package)                              | plugin development loop                                                               |
+| `pnpm typecheck`                              | `tsc -p tsconfig.check.json` (packages src+test, scripts, DOM/react libs)                                                                                                | any TS change                                                                         |
+| `pnpm lint` / `pnpm lint:fix` / `pnpm format` | Biome check / autofix / format                                                                                                                                           | before commit                                                                         |
+| `pnpm test`                                   | Vitest (all `packages/*/test/**` and `scripts/test/**`)                                                                                                                  | inside the integration-batch `pnpm check`                                             |
+| `pnpm exec vitest run <file>`                 | One test file                                                                                                                                                            | focused work                                                                          |
+| `pnpm exec vitest run <file> -t "<name>"`     | One test by name in one file                                                                                                                                             | focused work                                                                          |
+| `pnpm check`                                  | The full local suite: `typecheck` -> `lint` -> `build` -> `test` for every package                                                                                       | shared root configuration changes or an explicit full run                             |
+| `pnpm validate`                               | `check` -> `gen:check` -> `validate:repo`; the two standalone compatibility validators stay explicit                                                                     | explicit full validation                                                              |
+| `pnpm verify:changed`                         | Repository-wide `typecheck`/`lint`/`build`/`gen:check`/`validate:repo`, plus Vitest only for modules changed since `origin/main`                                         | every stable release, and an integration batch with changed modules                   |
+| `pnpm verify:changed:static`                  | The same repository-wide static checks without affected-module Vitest                                                                                                    | rc releases (chosen automatically by `release:prepare`), and static-only revalidation |
+| `pnpm test:runtime <file>`                    | Per-file Vitest runtime, slowest first, against the configured budget (the package script lands with this change)                                                        | a change touching a dominant suite                                                    |
+| `pnpm validate:repo`                          | Static manifests, fragments, defaults, installer metadata copy, machine-path/secret scan, `AGENTS.md` budget                                                             | before commit                                                                         |
+| `pnpm validate:composition`                   | Installs `packages/setup` into a throwaway `ci` profile with the published DSH CLI and checks the composed `--dump-config`                                               | setup/plugin composition change                                                       |
+| `pnpm validate:installer`                     | Runs `install.ps1` against a throwaway profile (Windows only; skipped elsewhere)                                                                                         | installer or composition change                                                       |
+| `pnpm dogfood`                                | Runs `install.ps1` against a throwaway copy of the live `desktop` profile and proves the live profile is unchanged (Windows only)                                        | every release before the live rollout; installer/composition changes; manual installs |
+| `pnpm generate:market`                        | Builds the gitignored `market/` artifact from HEAD (or `--commit`/`--timestamp`); needs a git commit                                                                     | verifying release output                                                              |
+| `pnpm release:prepare --version X.Y.Z`        | Sets one version in root, every plugin, setup, pinned workspace deps and lockfile importers, then runs `pnpm gen` + `verify:changed` (or `verify:changed:static` for rc) | starting a release                                                                    |
+| `pnpm reviews:check --change <name>`          | Audits one change's checked tasks against the committed `reviews/` PASS records                                                                                          | before archiving a change                                                             |
+| `pnpm reviews:check --all`                    | Audits every archived change against the marker cutoff, the v0.12.0 exception, and the pre-cutoff baseline                                                               | before release; CI                                                                    |
+| `pnpm reviews:check --push`                   | Audits the archived changes the push adds (reads the pre-push refs from stdin)                                                                                           | automatically from the pre-push hook                                                  |
 
 Useful environment variables: `DSH_CLI` (CLI command to use instead of `pnpm dlx @deepseek-ai/dsh@<runtime>`),
 `DSH_KEEP=1` (keep throwaway Harness homes), `DSH_VERSION` (`validate:installer` DSH version),
@@ -101,8 +102,9 @@ a lane branch without a pull request gets no run and its local checks are its au
 checks for an intermediate commit and every lane handoff, shared-code and plugin-only alike. An
 authorized release runs `pnpm verify:changed` on the prepared tree (via `release:prepare`), plus
 `pnpm validate:composition` and `pnpm validate:installer` only when setup or composition inputs
-changed; the same affected-module selection runs in CI. A command the profile requires in the
-foreground wins over this cadence.
+changed. An rc release runs `pnpm verify:changed:static` instead and skips affected-module Vitest
+both locally and in CI; stable releases keep the same affected-module selection in CI. A command
+the profile requires in the foreground wins over this cadence.
 
 The full gate runs at the configured pool: leave `VITEST_MAX_WORKERS` unset so the repository's
 four-worker cap applies. A timing failure (a wait condition or a timeout in a timing-sensitive suite)
@@ -660,7 +662,9 @@ One version identifies the whole set; the tag must be exactly `v<version>`.
 pnpm release:prepare --version X.Y.Z
 git status --short
 git add package.json packages/*/package.json packages/setup
+# revalidate: stable uses the first line, rc uses the second
 pnpm verify:changed
+pnpm verify:changed:static
 # run the next three only when setup or composition inputs changed
 pnpm validate:composition
 pnpm validate:installer
@@ -677,6 +681,12 @@ legitimate tracked output from the build or validation steps and repeat until th
 `pnpm gen:check` catches generated drift. The pushed commit is the release request; CI tags
 `v<version>`, publishes, and closes the fixed issues. Never push a tag by hand.
 
+`release:prepare` selects the gate from the requested version: `pnpm verify:changed` for a stable
+release, or `pnpm verify:changed:static` for an rc release. The rc path skips affected-module Vitest
+locally and in CI; it still runs the static checks and the conditional setup validators described
+below. Pull requests, ordinary pushes, and manual validation dispatches always run tests. See
+[Release candidate test policy](releasing.md#release-candidate-test-policy).
+
 Re-check `install.ps1` before releasing. It resolves the setup version from the market index or the
 newest `v*` tag at run time, so a normal release needs no version edit there; do not add a setup
 version constant. Include it in the release commit only when `dsh.json` changes (the
@@ -691,7 +701,8 @@ refusal and migration there, and resume the over-the-previous-release check for 
 releases.
 
 The release workflow validates the affected modules and repository-wide static checks on
-`windows-latest`, then (only if validation passes)
+`windows-latest` for a stable release; an rc release skips only affected-module Vitest. Then (only
+if validation passes)
 checks the tag, builds, fetches the previously published index with
 `node scripts/fetch-previous-index.ts .tmp/previous-index.json`, runs
 `node scripts/generate-market.ts --previous .tmp/previous-index.json`, uploads `market/`, and deploys
@@ -747,6 +758,14 @@ pnpm validate:repo
 pnpm validate:composition   # only when setup/composition inputs changed
 pnpm validate:installer     # only when setup/composition inputs changed
 ```
+
+The `versions` job classifies the event before validation. A `main` push that changes the shared
+version to an rc prerelease, or a recovery dispatch naming such a release commit, sets
+`skip_tests=true` and the one unit-test step is omitted. Its affected-module detection, build/drift,
+`gen:check`, typecheck, lint, parity, repository validation, review audit, and conditional
+composition/installer validators still run. Pull requests, ordinary pushes, manual validation
+dispatches, and stable releases always run the affected-module Vitest step; no commit marker or
+manual skip input can enable the rc exception.
 
 Any failing step fails the job (the merge gate when branch protection requires this check). A push to
 `main` then runs the `gate` job: when `packages/setup/package.json` names a version whose `v<version>`

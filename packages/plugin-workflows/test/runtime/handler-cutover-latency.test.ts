@@ -562,7 +562,9 @@ describe('handler cutover latency', () => {
           agent: host.agent,
           turn: 1,
           step: 1,
-          messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'work' }] }],
+          messages: [
+            { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'work' }] },
+          ],
           signal: stopOne.signal,
         },
         async () => ({ kind: 'continue' }),
@@ -602,7 +604,9 @@ describe('handler cutover latency', () => {
           agent: host.agent,
           turn: 2,
           step: 1,
-          messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'next' }] }],
+          messages: [
+            { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'next' }] },
+          ],
           signal: stopTwo.signal,
         },
         async () => ({ kind: 'continue' }),
@@ -678,7 +682,9 @@ describe('handler cutover latency', () => {
           agent: host.agent,
           turn: 1,
           step: 1,
-          messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'finish' }] }],
+          messages: [
+            { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'finish' }] },
+          ],
           signal: new AbortController().signal,
         },
         async () => ({ kind: 'continue' }),

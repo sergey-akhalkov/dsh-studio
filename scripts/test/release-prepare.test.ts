@@ -102,4 +102,39 @@ describe('release-prepare closeout preview', () => {
       await rm(root, { recursive: true, force: true })
     }
   })
+
+  it('skips affected-module tests and runs the static gate for an rc release', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-release-prepare-'))
+    const argv = process.argv
+    const exitCode = process.exitCode
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      await writeFile(join(root, 'package.json'), '{"name":"fixture","version":"0.1.0"}\n', 'utf8')
+      await mkdir(join(root, 'scripts'), { recursive: true })
+      await writeFile(join(root, 'scripts', 'validate-repo.ts'), '', 'utf8')
+      workspace.rootDir = root
+      workspace.setupDir = join(root, 'packages', 'setup')
+
+      process.argv = ['node', 'scripts/release-prepare.ts', '--version', '9.9.9-rc1']
+      await import('../release-prepare.ts')
+
+      const output = log.mock.calls.flat().join('\n')
+      expect(output).toContain('release-prepare: rc release; skipping affected-module tests')
+      expect(vi.mocked(execFileSync)).toHaveBeenCalledWith(
+        process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm',
+        ['run', 'verify:changed:static'],
+        { cwd: root, stdio: 'inherit', shell: process.platform === 'win32' },
+      )
+      expect(vi.mocked(execFileSync)).not.toHaveBeenCalledWith(
+        process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm',
+        ['run', 'verify:changed'],
+        expect.anything(),
+      )
+    } finally {
+      process.argv = argv
+      process.exitCode = exitCode
+      log.mockRestore()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
 })

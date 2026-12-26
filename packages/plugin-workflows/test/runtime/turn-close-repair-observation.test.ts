@@ -249,7 +249,9 @@ async function emitPreStep(host: ReturnType<typeof fakeHost>): Promise<void> {
       agent: host.agent,
       turn: 1,
       step: 1,
-      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'implement' }] }],
+      messages: [
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'implement' }] },
+      ],
       signal: new AbortController().signal,
     },
     async () => ({ kind: 'continue' }),

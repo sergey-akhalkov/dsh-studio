@@ -340,7 +340,11 @@ describe('turn-close repair queue', () => {
       try {
         await host.emit('agent/created', { agent: host.agent, source: 'fresh' })
         await emitPreStep(host, 1, 1, [
-          { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'implement' }] },
+          {
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'implement' }],
+          },
         ])
         release = await acquireFileLock(workspace, 'admission', {
           timeoutMs: 5_000,
@@ -412,7 +416,11 @@ describe('turn-close repair queue', () => {
           'first real stop run applied after admission release',
         )
         await emitPreStep(host, 2, 1, [
-          { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'new genuine work' }] },
+          {
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'new genuine work' }],
+          },
         ])
         await host.emit('agent/turn-stopping', {
           agent: host.agent,
@@ -571,7 +579,11 @@ describe('turn-close repair queue', () => {
       )
       await emitPreStep(host, 1, 2, [
         gateMessage(message),
-        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'a newer real user message' }] },
+        {
+          role: 'user',
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: 'a newer real user message' }],
+        },
       ])
       await host.emit('agent/turn-stopping', {
         agent: host.agent,
