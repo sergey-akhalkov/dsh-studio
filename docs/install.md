@@ -255,10 +255,10 @@ Use this path when you cannot run the installer, for example on a CLI-only machi
 
 ![DeepSeek Harness Discover tab showing the dsh-setup market index with the setup bundle and plugin entries](images/discover-market.png)
 
-The full setup also ships two guidance bundles. The packaged Ponytail prompt is always on by default
-with its skill available on demand, and the first-party working contract is always on by default with
-two skills on demand. See [ponytail.md](ponytail.md) and [principles.md](principles.md) for the prompt
-cost, the `alwaysOn: false` opt-outs, and removal.
+The full setup also ships two guidance bundles. The full packaged Ponytail prompt is always on by
+default and its skill remains available on demand, and the first-party working contract is always on
+by default with two skills on demand. See [ponytail.md](ponytail.md) and [principles.md](principles.md)
+for the prompt cost, the `alwaysOn: false` opt-outs, and removal.
 
 Individual plugins are listed as their own entries. Installing one mounts only that plugin; use either
 the full setup or individual plugins for a given plugin, not both. The Ponytail entry behaves the same

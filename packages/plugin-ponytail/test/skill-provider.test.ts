@@ -6,7 +6,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 const packageDir = fileURLToPath(new URL('..', import.meta.url))
 const assetsDir = join(packageDir, 'assets', 'ponytail')
 const skillAsset = readFileSync(join(assetsDir, 'SKILL.md'), 'utf8')
-const rulesAsset = readFileSync(join(assetsDir, 'AGENTS.md'), 'utf8')
 
 interface LockFile {
   upstream: { version: string; tag: string; repository: string }
@@ -133,7 +132,7 @@ describe('ponytail plugin', () => {
     expect(String(candidate?.locator).replaceAll('\\', '/')).toMatch(/assets\/ponytail\/SKILL\.md$/)
   })
 
-  it('registers the always-on ruleset by default with the pinned adapter footer', async () => {
+  it('registers the full skill by default with the pinned adapter footer', async () => {
     const plugin = await loadPlugin()
     const { ctx, sections } = createContext()
     plugin.apply(ctx)
@@ -143,15 +142,17 @@ describe('ponytail plugin', () => {
     expect(section?.name).toBe('dsh-studio:ponytail')
     expect(section?.order).toBe(100)
     expect(section?.interpolate).toBe(false)
-    expect(section?.text.startsWith(rulesAsset)).toBe(true)
-    const footer = section?.text.slice(rulesAsset.length) ?? ''
+    expect(section?.text.startsWith(skillAsset)).toBe(true)
+    expect(section?.text).toContain('| **full** | The rules above. Default. |')
+    const footer = section?.text.slice(skillAsset.length) ?? ''
     expect(footer).toContain(lock.upstream.version)
     expect(footer).toContain(lock.upstream.repository)
     expect(footer).toContain('MIT')
     expect(footer).toContain('stop ponytail')
     expect(footer).toContain('normal mode')
     expect(footer).toContain('lite, full, ultra')
-    expect(footer).toContain('no /ponytail command')
+    expect(footer).toContain('full is the default')
+    expect(footer).toContain('no level state')
   })
 
   it('skips only the always-on section when asked to via configuration', async () => {
@@ -179,7 +180,7 @@ describe('ponytail plugin', () => {
       '',
       '---',
       '',
-      `DeepSeek Harness adapter: this skill was loaded from the packaged Ponytail prompt pinned at ${lock.upstream.tag} (${lock.upstream.repository}, MIT). Request a level in words ("ponytail lite", "ponytail ultra"); there is no /ponytail command in DeepSeek Harness.`,
+      `DeepSeek Harness adapter: this skill was loaded from the packaged Ponytail prompt pinned at ${lock.upstream.tag} (${lock.upstream.repository}, MIT). Full is the default level. Request a level in words ("ponytail lite", "ponytail ultra"); this adapter keeps no level state.`,
     ].join('\n')
     expect(definition?.content).toBe(`${skillAsset}${expectedNote}`)
   })
