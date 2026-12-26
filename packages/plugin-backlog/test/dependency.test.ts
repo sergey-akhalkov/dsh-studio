@@ -5243,9 +5243,7 @@ describe('dependency R3 repair regressions', () => {
         }),
       ).toMatchObject({ ok: true, applied: [{ row: 'dsh-engine' }] })
       expect(await readFile(join(root, DSH_JSON), 'utf8')).toContain('"runtime": "0.3.1"')
-      expect(await readFile(join(root, DSH_JSON), 'utf8')).toContain(
-        '"enginesDsh": ">=0.3.1"',
-      )
+      expect(await readFile(join(root, DSH_JSON), 'utf8')).toContain('"enginesDsh": ">=0.3.1"')
       expect(await readFile(join(root, 'install.ps1'), 'utf8')).toContain(
         "$DshEngineRange = '>=0.3.1'",
       )
