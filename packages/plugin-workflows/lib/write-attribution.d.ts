@@ -33,6 +33,11 @@ export declare function confirmedShellWritePaths(workspace: string, exec: {
     readonly paths: readonly string[];
     readonly escaped: boolean;
 };
+/** Whether a successful foreground shell result confirmed a new Git revision. */
+export declare function confirmedGitCommit(exec: {
+    readonly name: string;
+    readonly arguments?: unknown;
+}): boolean;
 /**
  * Every change this turn made, from successful write/edit observations and the
  * documented creation and shell-write commands. A turn may touch more than one.

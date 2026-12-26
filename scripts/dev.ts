@@ -1,10 +1,21 @@
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process'
 import type { Dirent } from 'node:fs'
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import {
+  copyFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
+import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { checkCli, cliSpawnLine, quoteShellArgument, resolveDshCli } from './lib/cli.ts'
 import {
+  assertDevHome,
   classifyArtifacts,
   cliDisplay,
   DEV_PROFILE,
@@ -15,19 +26,25 @@ import {
   installArgs,
   linkSpec,
   managedNames,
+  mirrorDependencyRemovals,
   mirroredInstallSpec,
   mirrorPlan,
+  PROFILE_MANAGED_FILES,
   parseDevArgs,
   patchBaseText,
   patchText,
   profileRelativeSpec,
+  ROOT_SETTING_DIRS,
+  ROOT_SETTING_FILES,
   recompositionTrigger,
   reconcilePlan,
   removeArgs,
+  resolveDevHome,
   resolveHome,
   runHoldsHostUpdate,
   setupRowIds,
   staleRowTargets,
+  withPinnedBundles,
   workspaceDevPlugins,
 } from './lib/dev-loop.ts'
 import { dependencyNameBySpec } from './lib/install-bundles.ts'
@@ -71,6 +88,8 @@ export interface DevRunOptions {
   env: NodeJS.ProcessEnv
   cwd: string
   home?: string
+  /** Test seam: the dedicated development home; defaults to `resolveDevHome`. */
+  devHome?: string
   packages?: WorkspacePackage[]
   runtimeVersion?: string
   setupPackageDir?: string
@@ -136,6 +155,48 @@ export function runHindsightSetup(options: HindsightSetupOptions): void {
   const status = run(shell, args, childEnv)
   if (status !== 0) {
     options.log(`Hindsight phase exited with ${String(status)}; the host starts without memory`)
+  }
+}
+
+/**
+ * Copy the allow-listed live-home settings into the development home. Files
+ * removed from the live home are removed from the development copy too, so a
+ * moved credential or instruction file does not linger. The user-level skills
+ * directory is copied additively; it is never a source of session data.
+ */
+export function copyRootSettings(liveHome: string, devHome: string): void {
+  mkdirSync(devHome, { recursive: true })
+  for (const name of ROOT_SETTING_FILES) {
+    const source = join(liveHome, name)
+    const target = join(devHome, name)
+    if (existsSync(source)) {
+      copyFileSync(source, target)
+    } else if (existsSync(target)) {
+      rmSync(target, { force: true })
+    }
+  }
+  for (const name of ROOT_SETTING_DIRS) {
+    const source = join(liveHome, name)
+    if (existsSync(source)) {
+      cpSync(source, join(devHome, name), { recursive: true, force: true })
+    }
+  }
+}
+
+const PROFILE_MANAGED = new Set<string>(PROFILE_MANAGED_FILES)
+
+/**
+ * Copy the Desktop profile's configuration files into the development profile.
+ * The manifest, patch, and lockfile are owned by the runner or the package
+ * manager; dependency directories and plugin-manager runtime state are never
+ * copied.
+ */
+export function copyProfileSettings(desktopDir: string, profileDir: string): void {
+  if (!existsSync(desktopDir)) return
+  mkdirSync(profileDir, { recursive: true })
+  for (const entry of readdirSync(desktopDir, { withFileTypes: true })) {
+    if (!entry.isFile() || PROFILE_MANAGED.has(entry.name)) continue
+    copyFileSync(join(desktopDir, entry.name), join(profileDir, entry.name))
   }
 }
 
@@ -311,14 +372,25 @@ export async function runDev(options: DevRunOptions): Promise<number> {
   const env = options.env
   const cwd = options.cwd
   const parsed = parseDevArgs(options.argv)
-  const home = options.home ?? resolveHome(env)
-  const paths = devProfilePaths(home)
+  const liveHome = resolve(options.home ?? resolveHome(env))
+  const devHome =
+    options.devHome === undefined
+      ? resolveDevHome(env, liveHome)
+      : assertDevHome(liveHome, options.devHome)
+  const paths = devProfilePaths(devHome)
   const packages = options.packages ?? listPluginPackages()
   const plugins = workspaceDevPlugins(packages)
+  const managed = managedNames(plugins)
   const runtimeVersion = options.runtimeVersion ?? readDshVersions().runtime
   const setupPackageDir = options.setupPackageDir ?? setupDir
   const genCommand = options.genCommand ?? 'pnpm gen'
   const watcherCommand = options.watcherCommand ?? 'pnpm build:watch'
+  // Every profile command and the host itself run against the development
+  // home. Inherited profile markers from a running Desktop shell would
+  // otherwise name the live profile in child diagnostics or plugin state.
+  const devEnv: NodeJS.ProcessEnv = { ...env, DSH_HOME: devHome }
+  delete devEnv.DSH_PROFILE
+  delete devEnv.DSH_PROFILE_DIR
 
   const target =
     parsed.mode === 'plugin'
@@ -329,11 +401,11 @@ export async function runDev(options: DevRunOptions): Promise<number> {
       : { name: SETUP_PACKAGE_NAME, spec: linkSpec(setupPackageDir) }
   const pinnedGitBundles = options.gitBundles ?? readDshVersions().installBundles.git
 
-  // A wrapping CLI writes its shim below the Harness home, which may not exist yet.
-  mkdirSync(home, { recursive: true })
-  const cli = resolveDshCli(runtimeVersion, { home, env })
+  // A wrapping CLI writes its shim below the development home, never the live one.
+  mkdirSync(devHome, { recursive: true })
+  const cli = resolveDshCli(runtimeVersion, { home: devHome, env })
   const probe = checkCli(cli, (line) => {
-    const result = runCommand(line, cwd, env)
+    const result = runCommand(line, cwd, devEnv)
     return { status: result.status, stdout: result.stdout, stderr: result.stderr }
   })
   if (!probe.ok) {
@@ -341,18 +413,22 @@ export async function runDev(options: DevRunOptions): Promise<number> {
     return 1
   }
   log(cliDisplay(cli, probe.version))
+  log(`development home: ${devHome}`)
 
-  const desktopDir = join(home, 'profiles', 'desktop')
+  const desktopDir = join(liveHome, 'profiles', 'desktop')
   const desktopManifestPath = join(desktopDir, 'package.json')
   const desktopPatchPath = join(desktopDir, 'cordis.patch.yml')
   const setupPatchPath = join(setupPackageDir, 'cordis.patch.yml')
   const readProfileText = (path: string): string | undefined =>
     existsSync(path) ? readFileSync(path, 'utf8') : undefined
 
-  // Check the effective patch before the profile is initialized: a refused first
-  // launch must not create the development profile or write its patch, and the
-  // seed check still has to see a legacy Desktop patch.
+  // Check the patch source before the development profile is initialized: a
+  // refused launch must not create the development profile or write its patch.
+  // A Desktop profile's current patch (or its absence = empty) is the source on
+  // every start; without one the existing development patch is the fallback.
+  const desktopExists = existsSync(desktopManifestPath)
   const desktopPatch = readProfileText(desktopPatchPath)
+  const desktopPatchSeed = desktopExists ? (desktopPatch ?? '[]\n') : undefined
   const refuseStaleTargets = (base: string | undefined): boolean => {
     const stale = staleRowTargets(base, setupRowIds(readProfileText(setupPatchPath) ?? ''))
     for (const staleTarget of stale) {
@@ -362,17 +438,22 @@ export async function runDev(options: DevRunOptions): Promise<number> {
     }
     return stale.length > 0
   }
-  if (refuseStaleTargets(patchBaseText(readProfileText(paths.patchPath), desktopPatch))) return 1
+  if (refuseStaleTargets(patchBaseText(readProfileText(paths.patchPath), desktopPatchSeed)))
+    return 1
+
+  copyRootSettings(liveHome, devHome)
+  if (desktopExists) log(`mirroring Desktop settings from ${liveHome} (read-only)`)
 
   const manifestExists = existsSync(paths.manifestPath)
   if (!manifestExists || parsed.refresh) {
     if (manifestExists) log(`replacing the ${DEV_PROFILE} profile from the shipped template`)
-    const init = runCommand(cliSpawnLine(cli, initArgs()), cwd, env)
+    const init = runCommand(cliSpawnLine(cli, initArgs()), cwd, devEnv)
     if (init.status !== 0) {
       log(`cannot create the ${DEV_PROFILE} profile: ${detail(init)}`)
       return 1
     }
   }
+  copyProfileSettings(desktopDir, paths.profileDir)
 
   const manifest = readJson<{
     dependencies?: Record<string, string>
@@ -380,12 +461,7 @@ export async function runDev(options: DevRunOptions): Promise<number> {
     devDependencies?: Record<string, string>
     dsh?: { profile?: { bundles?: string[] } }
   }>(paths.manifestPath)
-  const plan = reconcilePlan(
-    manifest,
-    manifest.dsh?.profile?.bundles,
-    target.name,
-    managedNames(plugins),
-  )
+  const plan = reconcilePlan(manifest, manifest.dsh?.profile?.bundles, target.name, managed)
   if (plan.bundleRemovals.length > 0) {
     for (const name of plan.bundleRemovals) {
       log(`dropping ${name} from the ${DEV_PROFILE} profile bundles`)
@@ -400,7 +476,7 @@ export async function runDev(options: DevRunOptions): Promise<number> {
   }
   for (const name of plan.removals) {
     log(`removing ${name} from the ${DEV_PROFILE} profile`)
-    const removal = runCommand(cliSpawnLine(cli, removeArgs(DEV_PROFILE, name)), cwd, env)
+    const removal = runCommand(cliSpawnLine(cli, removeArgs(DEV_PROFILE, name)), cwd, devEnv)
     if (removal.status !== 0) {
       log(`cannot remove ${name}: ${detail(removal)}`)
       return 1
@@ -408,100 +484,112 @@ export async function runDev(options: DevRunOptions): Promise<number> {
   }
 
   log(`linking ${target.name} from the checkout`)
-  const install = runCommand(cliSpawnLine(cli, installArgs(DEV_PROFILE, target.spec)), cwd, env)
+  const install = runCommand(cliSpawnLine(cli, installArgs(DEV_PROFILE, target.spec)), cwd, devEnv)
   if (install.status !== 0) {
     log(`cannot link ${target.name}: ${detail(install)}`)
     return 1
   }
 
-  // Mirror the desktop profile's selection so the web host mounts the same
-  // bundles. The desktop profile is read only; it is never written here.
-  const desktop = existsSync(desktopManifestPath)
+  // Mirror the Desktop profile's selection on every start so the Web host
+  // mounts the current Desktop bundles. The Desktop profile is read only.
+  const desktop = desktopExists
     ? readJson<{
         dependencies?: Record<string, string>
         dsh?: { profile?: { bundles?: string[] } }
       }>(desktopManifestPath)
     : undefined
+
+  // The development host does not run the installer, and the Desktop profile
+  // may be stale. Resolve or install the installer's pinned third-party bundles
+  // in the development home, then include them in the mirrored desired state so
+  // the Desktop-authoritative reconciliation does not remove them on the next
+  // start. A failed optional fetch warns and leaves development usable.
+  let devDependencies = readJson<{
+    dependencies?: Record<string, string>
+  }>(paths.manifestPath)
+  const pinned: Array<{ name: string; spec: string }> = []
+  for (const spec of pinnedGitBundles) {
+    let name =
+      dependencyNameBySpec(devDependencies.dependencies, spec) ??
+      dependencyNameBySpec(desktop?.dependencies, spec)
+    if (name === undefined) {
+      log(`installing pinned bundle ${spec} into the ${DEV_PROFILE} profile`)
+      const added = runCommand(cliSpawnLine(cli, installArgs(DEV_PROFILE, spec)), cwd, devEnv)
+      if (added.status !== 0) {
+        log(`cannot install pinned bundle ${spec}: ${detail(added)}`)
+        continue
+      }
+      devDependencies = readJson(paths.manifestPath)
+      name = dependencyNameBySpec(devDependencies.dependencies, spec)
+      if (name === undefined) {
+        log(
+          `pinned bundle ${spec} was installed but the profile does not record that spec; selection skipped`,
+        )
+        continue
+      }
+    }
+    pinned.push({ name, spec })
+  }
+
   const current = readJson<{
     dependencies?: Record<string, string>
     dsh?: { profile?: { bundles?: string[] } }
   }>(paths.manifestPath)
-  const mirror = mirrorPlan(
-    desktop,
-    target.name,
-    managedNames(plugins),
-    current.dsh?.profile?.bundles,
-  )
+  const baseMirror = mirrorPlan(desktop, target.name, managed)
+  const mirror =
+    baseMirror === undefined ? undefined : withPinnedBundles(baseMirror, pinned, target.name)
   if (mirror !== undefined) {
+    // A Desktop profile is authoritative: remove development-only
+    // dependencies the previous run installed or selected, except the pinned
+    // third-party bundles above. Managed packages were already reconciled, so
+    // only the remaining stale names need another CLI removal.
+    const stale = mirrorDependencyRemovals(current, mirror, target.name).filter(
+      (name) => !managed.includes(name),
+    )
+    let refreshed = current
+    for (const name of stale) {
+      log(`removing ${name} from the ${DEV_PROFILE} profile`)
+      const removal = runCommand(cliSpawnLine(cli, removeArgs(DEV_PROFILE, name)), cwd, devEnv)
+      if (removal.status !== 0) {
+        log(`cannot remove ${name}: ${detail(removal)}`)
+        return 1
+      }
+    }
+    if (stale.length > 0) {
+      refreshed = readJson<typeof current>(paths.manifestPath)
+    }
     log(`mirroring the desktop profile selection (${String(mirror.bundles.length)} bundles)`)
-    current.dsh = current.dsh ?? {}
-    current.dsh.profile = current.dsh.profile ?? {}
-    current.dsh.profile.bundles = mirror.bundles
-    writeFileSync(paths.manifestPath, `${JSON.stringify(current, null, 2)}\n`, 'utf8')
+    refreshed.dsh = refreshed.dsh ?? {}
+    refreshed.dsh.profile = refreshed.dsh.profile ?? {}
+    refreshed.dsh.profile.bundles = mirror.bundles
+    writeFileSync(paths.manifestPath, `${JSON.stringify(refreshed, null, 2)}\n`, 'utf8')
     for (const entry of mirror.installs) {
       const spec = mirroredInstallSpec(entry.name, profileRelativeSpec(entry.spec, desktopDir))
-      if (current.dependencies?.[entry.name] === entry.spec) continue
-      if (current.dependencies?.[entry.name] === spec) continue
-      const added = runCommand(cliSpawnLine(cli, installArgs(DEV_PROFILE, spec)), cwd, env)
+      if (refreshed.dependencies?.[entry.name] === entry.spec) continue
+      if (refreshed.dependencies?.[entry.name] === spec) continue
+      const added = runCommand(cliSpawnLine(cli, installArgs(DEV_PROFILE, spec)), cwd, devEnv)
       if (added.status !== 0) {
         log(`cannot install ${entry.name}: ${detail(added)}`)
         return 1
       }
     }
-  }
-
-  // The development host does not run the installer, and the Desktop mirror can
-  // be stale. Ensure the installer's pinned third-party bundles exist in this
-  // profile so their skills are available by default; failed optional fetches
-  // warn and leave the rest of development usable.
-  if (pinnedGitBundles.length > 0) {
-    let devManifest = readJson<{
-      dependencies?: Record<string, string>
-      dsh?: { profile?: { bundles?: string[] } }
-    }>(paths.manifestPath)
-    for (const spec of pinnedGitBundles) {
-      let name = dependencyNameBySpec(devManifest.dependencies, spec)
-      if (name === undefined) {
-        log(`installing pinned bundle ${spec} into the ${DEV_PROFILE} profile`)
-        const added = runCommand(cliSpawnLine(cli, installArgs(DEV_PROFILE, spec)), cwd, env)
-        if (added.status !== 0) {
-          log(`cannot install pinned bundle ${spec}: ${detail(added)}`)
-          continue
-        }
-        devManifest = readJson(paths.manifestPath)
-        name = dependencyNameBySpec(devManifest.dependencies, spec)
-        if (name === undefined) {
-          log(
-            `pinned bundle ${spec} was installed but the profile does not record that spec; selection skipped`,
-          )
-          continue
-        }
-      }
-      devManifest.dsh = devManifest.dsh ?? {}
-      devManifest.dsh.profile = devManifest.dsh.profile ?? {}
-      const bundles = devManifest.dsh.profile.bundles ?? []
-      if (!bundles.includes(name)) {
-        devManifest.dsh.profile.bundles = [...bundles, name]
-        log(`selected pinned bundle ${name} in the ${DEV_PROFILE} profile`)
-      } else {
-        devManifest.dsh.profile.bundles = bundles
-      }
-    }
-    const profileManifest = devManifest.dsh?.profile
-    const bundles = profileManifest?.bundles
-    if (profileManifest !== undefined && bundles !== undefined) {
-      const reordered = [...bundles.filter((name) => name !== target.name), target.name]
-      if (reordered.some((name, index) => name !== bundles[index])) {
-        profileManifest.bundles = reordered
-      }
-    }
-    writeFileSync(paths.manifestPath, `${JSON.stringify(devManifest, null, 2)}\n`, 'utf8')
+  } else if (pinned.length > 0) {
+    // Without a Desktop profile the existing development selections are user
+    // state; add only the pinned bundles, ahead of the requested target.
+    current.dsh = current.dsh ?? {}
+    current.dsh.profile = current.dsh.profile ?? {}
+    const names = new Set(pinned.map((entry) => entry.name))
+    const bundles = (current.dsh.profile.bundles ?? []).filter(
+      (name) => name !== target.name && !names.has(name),
+    )
+    current.dsh.profile.bundles = [...bundles, ...pinned.map((entry) => entry.name), target.name]
+    writeFileSync(paths.manifestPath, `${JSON.stringify(current, null, 2)}\n`, 'utf8')
   }
 
   const existingPatch = readProfileText(paths.patchPath)
-  // Only a development profile with no entries of its own is seeded from the
-  // Desktop patch; a later start keeps the entries the running page wrote here.
-  const patchBase = patchBaseText(existingPatch, desktopPatch)
+  // The current Desktop patch is the base on every start; page-written
+  // development entries are not preserved when a Desktop profile exists.
+  const patchBase = patchBaseText(existingPatch, desktopPatchSeed)
   // A refresh may have replaced the patch after the pre-init check.
   if (refuseStaleTargets(patchBase)) return 1
   const patch =
@@ -518,7 +606,9 @@ export async function runDev(options: DevRunOptions): Promise<number> {
   }
 
   if (options.hindsight !== false) {
-    runHindsightSetup({ scriptPath: join(rootDir, 'install.ps1'), home, log })
+    // Hindsight is a machine-level daemon; its readiness and export config live
+    // in the live home, so the existing provisioning phase keeps that target.
+    runHindsightSetup({ scriptPath: join(rootDir, 'install.ps1'), home: liveHome, log })
   }
 
   const children: OwnedChild[] = []
@@ -533,11 +623,11 @@ export async function runDev(options: DevRunOptions): Promise<number> {
     resolveDone = resolve
   })
 
-  const start = (line: string, label: string): OwnedChild => {
+  const start = (line: string, label: string, childEnv: NodeJS.ProcessEnv = env): OwnedChild => {
     const child = spawn(line, {
       shell: true,
       cwd,
-      env,
+      env: childEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
     })
@@ -590,7 +680,7 @@ export async function runDev(options: DevRunOptions): Promise<number> {
   }
 
   const startHost = (): void => {
-    host = start(cliSpawnLine(cli, hostArgs()), 'host')
+    host = start(cliSpawnLine(cli, hostArgs()), 'host', devEnv)
   }
 
   const restartHost = (): void => {

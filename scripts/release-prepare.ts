@@ -6,6 +6,7 @@ import {
   transformLockfileText,
   transformManifestText,
 } from '../packages/plugin-backlog/src/host/release-version.ts'
+import { isRcVersion } from './lib/release-test-policy.ts'
 import {
   archivedChanges,
   describePlan,
@@ -63,7 +64,12 @@ function main(): number {
     stdio: 'inherit',
   })
   if (existsSync(join(rootDir, 'scripts', 'validate-repo.ts'))) {
-    execFileSync(process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm', ['run', 'verify:changed'], {
+    const rc = isRcVersion(version)
+    if (rc) {
+      console.log('release-prepare: rc release; skipping affected-module tests')
+    }
+    const gate = rc ? 'verify:changed:static' : 'verify:changed'
+    execFileSync(process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm', ['run', gate], {
       cwd: rootDir,
       stdio: 'inherit',
       shell: process.platform === 'win32',

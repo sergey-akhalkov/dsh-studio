@@ -11,24 +11,26 @@ no status bar, no slash commands, and none of the twenty agent adapters.
 
 ## What the plugin ships
 
-Two contributions, both read from the vendored files pinned in `ponytail.lock.json`:
+Two contributions, both built from the vendored files pinned in `ponytail.lock.json`:
 
-- **An always-on ruleset, enabled by default.** The compact upstream `AGENTS.md` is registered as an
+- **An always-on full skill, enabled by default.** The full upstream `SKILL.md` is registered as an
   always-on system-prompt section, so sessions in a profile where the row is active follow Ponytail's
-  rules without invoking anything. The section appends a short adapter footer that names the pinned
-  upstream version and license, explains that levels are requested in words, and tells the agent that
-  "stop ponytail" or "normal mode" suspends the rules for the rest of the session.
-- **An on-demand skill.** The full upstream `SKILL.md` is listed in the agent skill catalog. Its body
-  is loaded only when the model or the user invokes it, so the longer skill text costs nothing until
-  it is used.
+  rules, including the `lite`/`full`/`ultra` levels, without invoking anything. The section appends a
+  short adapter footer that names the pinned upstream version and license, records that `full` is the
+  default level and that levels are requested in words, and tells the agent that "stop ponytail" or
+  "normal mode" suspends the rules for the rest of the session. DSH rebuilds the active system-prompt
+  sections after context compaction, so the full prompt returns with the next request.
+- **An on-demand skill.** The same full upstream `SKILL.md` is listed in the agent skill catalog and
+  remains loadable when the model or the user invokes it. With `alwaysOn: false` the always-on section
+  is dropped and this is the only way the full body enters the conversation.
 
 The plugin makes no network request at installation or at runtime, and it executes no upstream code:
-it only reads the two vendored Markdown files and the license that ship inside the package.
+it reads only the vendored prompt and provenance files that ship inside the package.
 
 ## Prompt cost
 
-The always-on section adds roughly 0.7 thousand tokens to the system prompt of every model step while
-the row is active (the rules file is 2,721 bytes plus the footer). Turn it off if that trade is not
+The always-on section adds roughly 0.9 thousand tokens to the system prompt of every model step while
+the row is active (the full skill is 3,496 bytes plus the footer). Turn it off if that trade is not
 worth it; the on-demand skill remains available.
 
 ## Install

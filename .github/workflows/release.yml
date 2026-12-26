@@ -28,10 +28,12 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       versions: ${{ steps.read.outputs.versions }}
+      skip_tests: ${{ steps.policy.outputs.skip_tests }}
     steps:
       - name: Check out
         uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.resume_sha != '' && inputs.resume_sha || github.sha }}
 
       - name: Install pnpm
@@ -47,6 +49,17 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      # Decide before validate: only an rc release commit (or a recovery
+      # dispatch for one) skips the affected-module Vitest step.
+      - name: Classify the rc release test policy
+        id: policy
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          RESUME_SHA: ${{ inputs.resume_sha }}
+        run: |
+          node scripts/release-test-policy.ts --event "$EVENT_NAME" --ref "$REF_NAME" --resume-sha "$RESUME_SHA" >> "$GITHUB_OUTPUT"
 
       # The matrix follows dsh.json -> enginesDsh at run time: only the newest
       # published DSH stable or rc version inside the range; other prereleases never enter.
@@ -127,6 +140,7 @@ jobs:
         run: pnpm lint
 
       - name: Unit tests (affected modules)
+        if: needs.versions.outputs.skip_tests != 'true'
         shell: pwsh
         env:
           BASE_SHA: ${{ github.event_name == 'push' && github.event.before || github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}

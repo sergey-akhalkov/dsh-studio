@@ -252,8 +252,8 @@ setup or the individual adapter for this package, never both: installing both mo
 adapter row twice.
 
 `pnpm dev` ensures every commit-pinned bundle from `dsh.json` → `installBundles.git` is installed and
-selected in its `dev` profile, so the development host gets the native bundle without mirroring a
-current Desktop profile or running the installer.
+selected in its isolated development profile, so the development host gets the native bundle without
+depending on a current Desktop profile or running the installer.
 
 Keep the installed skill and adapter, and drop only the always-on section, by overriding the row in the profile's
 `cordis.patch.yml`:

@@ -150,6 +150,10 @@ describe('release workflow', () => {
       const checkout = jobs[job]?.steps?.find((step) => step.uses === 'actions/checkout@v4')
       expect(checkout?.with?.ref).toBe('${{ needs.gate.outputs.release_sha }}')
     }
+    const versionsCheckout = jobs.versions?.steps?.find(
+      (step) => step.uses === 'actions/checkout@v4',
+    )
+    expect(versionsCheckout?.with?.['fetch-depth']).toBe(0)
     expect(runOf('gate', 'git fetch --tags')).toMatch(/origin\s+main/u)
   })
 
@@ -301,14 +305,27 @@ describe('release workflow', () => {
     expect(jobs.release?.permissions).toEqual({ contents: 'write' })
   })
 
-  it('runs affected-module tests in the validate job and gates setup validators by affected input', () => {
+  it('runs affected-module tests only outside an rc release and gates setup validators by affected input', () => {
+    const versions = jobs.versions
+    expect(versions?.outputs?.skip_tests).toBe('${{ steps.policy.outputs.skip_tests }}')
+    const policy = versions?.steps?.find((step) => step.id === 'policy')
+    expect(policy?.run).toContain('scripts/release-test-policy.ts')
+    expect(policy?.run).toContain('--event "$EVENT_NAME"')
+    expect(policy?.run).toContain('--ref "$REF_NAME"')
+    expect(policy?.run).toContain('--resume-sha "$RESUME_SHA"')
+    expect(policy?.run).toContain('>> "$GITHUB_OUTPUT"')
+    expect(policy?.env).toMatchObject({
+      EVENT_NAME: '${{ github.event_name }}',
+      REF_NAME: '${{ github.ref }}',
+      RESUME_SHA: '${{ inputs.resume_sha }}',
+    })
     const detect = jobs.validate?.steps?.find((step) => step.id === 'affected')
     expect(detect?.run).toContain('scripts/affected-tests.ts')
     expect(detect?.run).toContain('--github-output')
     const unit = jobs.validate?.steps?.find((step) => step.name === 'Unit tests (affected modules)')
     expect(unit?.run).toContain('scripts/affected-tests.ts')
     expect(unit?.run).not.toContain('pnpm test')
-    expect(unit?.if).toBeUndefined()
+    expect(unit?.if).toBe("needs.versions.outputs.skip_tests != 'true'")
     expect(jobs.validate?.if).toBeUndefined()
     for (const name of [
       'Validate the composed profile with the published DSH CLI',
@@ -317,6 +334,7 @@ describe('release workflow', () => {
       const step = jobs.validate?.steps?.find((entry) => entry.name === name)
       expect(step?.if).toContain("steps.affected.outputs.setup == 'true'")
       expect(step?.if).toContain("steps.affected.outputs.full == 'true'")
+      expect(step?.if).not.toContain('skip_tests')
     }
     expect(readFileSync(join(workflowDir, 'release.yml'), 'utf8')).not.toContain('skip-validate')
     expect(readFileSync(join(workflowDir, 'release.yml'), 'utf8')).not.toContain('skip-tests')

@@ -237,11 +237,11 @@ section. To move this pin, change the commit in `dsh.json` and `install.ps1`, co
 run `pnpm build`, `pnpm gen`, and `pnpm validate:repo`. Removing the native bundle with
 `dsh plugin --profile desktop remove answer-me-with-html` leaves the adapter with no skill to list.
 
-The development host does not run the installer and normally mirrors the Desktop profile, which may
-be stale or lack third-party bundles. `pnpm dev` therefore also installs and selects every
-commit-pinned spec in `dsh.json` → `installBundles.git` in the `dev` profile, including
-`answer-me-with-html` and `huashu-design`; a failed fetch warns and the requested setup target stays
-last.
+The development host does not run the installer and mirrors a Desktop profile that may be stale or
+lack third-party bundles. `pnpm dev` therefore also installs and selects every commit-pinned spec in
+`dsh.json` → `installBundles.git` in the isolated development profile, including `answer-me-with-html`
+and `huashu-design`; a failed fetch warns, stale Desktop pins are replaced, and the requested setup
+target stays last.
 
 ## Manual install
 
@@ -261,10 +261,10 @@ Use this path when you cannot run the installer, for example on a CLI-only machi
 
 ![DeepSeek Harness Discover tab showing the dsh-setup market index with the setup bundle and plugin entries](images/discover-market.png)
 
-The full setup also ships two guidance bundles. The packaged Ponytail prompt is always on by default
-with its skill available on demand, and the first-party working contract is always on by default with
-two skills on demand. See [ponytail.md](ponytail.md) and [principles.md](principles.md) for the prompt
-cost, the `alwaysOn: false` opt-outs, and removal.
+The full setup also ships two guidance bundles. The full packaged Ponytail prompt is always on by
+default and its skill remains available on demand, and the first-party working contract is always on
+by default with two skills on demand. See [ponytail.md](ponytail.md) and [principles.md](principles.md)
+for the prompt cost, the `alwaysOn: false` opt-outs, and removal.
 
 Individual plugins are listed as their own entries. Installing one mounts only that plugin; use either
 the full setup or individual plugins for a given plugin, not both. The Ponytail entry behaves the same

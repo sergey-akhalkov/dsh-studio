@@ -16,7 +16,7 @@ interface PonytailConfig {
 }
 /**
  * Register the on-demand skill and, unless the row configures
- * `alwaysOn: false`, the always-on system-prompt section.
+ * `alwaysOn: false`, the always-on full-skill system-prompt section.
  */
 export declare function apply(ctx: Context, config?: PonytailConfig): void;
 export {};
