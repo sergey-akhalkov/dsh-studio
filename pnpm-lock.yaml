@@ -99,7 +99,7 @@ importers:
   packages/plugin-backlog:
     dependencies:
       '@dsh-studio/plugin-dependencies':
-        specifier: 11.0.0-rc7
+        specifier: 11.0.0-rc8
         version: link:../plugin-dependencies
       yaml:
         specifier: 2.9.1

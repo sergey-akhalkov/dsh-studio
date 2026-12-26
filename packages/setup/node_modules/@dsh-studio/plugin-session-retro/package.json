@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-session-retro",
-  "version": "11.0.0-rc7",
+  "version": "11.0.0-rc8",
   "description": "Opt-in weekly retrospective: a Host evidence tool reduces completed repository sessions, review records, and checkpoints into one bounded digest, and one synthesis turns it into publication-safe process improvement issues",
   "license": "MIT",
   "icon": "./icon.svg",
