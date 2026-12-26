@@ -1,0 +1,11 @@
+# Opt-in full-access preset for the stock @deepseek-ai/dsh-subagent-codex bundle.
+#
+# This file is documentation only. install.ps1, @dsh-studio/setup defaults, and
+# pnpm gen never read or apply it, so installing dsh-studio on another PC leaves
+# that PC unchanged. Apply this entry deliberately to one profile's
+# cordis.patch.yml after installing and enabling the stock Codex subagent bundle.
+# If that profile already overrides subagent-codex, merge permissionMode into
+# its existing config entry instead of adding a second one.
+- id: subagent-codex
+  config:
+    permissionMode: dangerously-bypass-approvals-and-sandbox
