@@ -14233,8 +14233,11 @@ export function apply(
               : []
         const priorIds = selectedIds(prior.context)
         if (priorIds.length > 0) {
-          const live = await listAuthenticatedRuns(workspace, auth).catch(() => [])
-          const overlap = live.some((run) => {
+          const reported = await listAuthenticatedRunsReporting(workspace, auth).catch(
+            () => undefined,
+          )
+          if (reported === undefined || !reported.complete) return undefined
+          const overlap = reported.runs.some((run) => {
             if (
               run.id === prior.id ||
               run.context.name !== change ||
