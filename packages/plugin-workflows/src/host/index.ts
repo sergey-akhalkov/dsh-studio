@@ -26879,7 +26879,7 @@ export function apply(
     readonly deadline: number
     readonly requiredBoundary: number
     revision: string
-    readonly coreRevision: string
+    coreRevision: string
     readonly controller: AbortController
     readonly observationController?: AbortController
     readonly token: number
@@ -27603,13 +27603,15 @@ export function apply(
                   return
                 }
                 const finalExternal = closeExternalRevision(workspace, sessionId, turn)
-                if (finalExternal !== revisionAtStart) {
-                  // Checkpoint applicability moved during evaluation: re-check
-                  // current obligations inside the original deadline.
-                  if (Date.now() >= deadline) {
-                    expire()
-                    return
-                  }
+                // Checkpoint applicability may have moved before this evaluation
+                // or during it: apply every missing obligation before publishing.
+                if (finalExternal !== revisionAtStart && Date.now() >= deadline) {
+                  expire()
+                  return
+                }
+                {
+                  let lateBlocked = false
+                  let lateStarted = false
                   const lateDefinitions = await definitionsFor(workspace)
                   const lateMetrics = turnMetrics.get(sessionId)
                   const lateFacts = closeTurnFacts.get(
@@ -27681,7 +27683,11 @@ export function apply(
                         ? {}
                         : { trace: closeAdmissionTraces.get(baseKey) }),
                     }).catch(() => undefined)
-                    if (releaseLate === undefined) continue
+                    if (releaseLate === undefined) {
+                      if (stopped()) break
+                      lateBlocked = true
+                      continue
+                    }
                     try {
                       if (stopped() || Date.now() >= deadline) break
                       const extraContext =
@@ -27700,6 +27706,9 @@ export function apply(
                       )
                       if (lateOutcome.ok && lateKey !== undefined) {
                         lateSeen.set(lateKey, journal.time())
+                        lateStarted = true
+                      } else if (!lateOutcome.ok) {
+                        lateBlocked = true
                       }
                     } finally {
                       await releaseLate().catch(() => undefined)
@@ -27709,8 +27718,22 @@ export function apply(
                     if (Date.now() >= deadline) expire()
                     return
                   }
+                  if (lateBlocked) {
+                    await new Promise<void>((resolve) => {
+                      const timer = setTimeout(resolve, 25)
+                      timer.unref?.()
+                    })
+                    continue
+                  }
                   coreRevision = closeCoreRevision(workspace, sessionId, turn)
-                  if (!preparedTurnCloses.rebase(baseKey, token, { generation, revision: finalExternal })) {
+                  prepared.coreRevision = coreRevision
+                  if (
+                    finalExternal !== revisionAtStart &&
+                    !preparedTurnCloses.rebase(baseKey, token, {
+                      generation,
+                      revision: finalExternal,
+                    })
+                  ) {
                     if (
                       closePreparations.get(baseKey) === prepared &&
                       prepared.state === 'preparing'
@@ -27719,7 +27742,7 @@ export function apply(
                     }
                     return
                   }
-                  continue
+                  if (lateStarted || finalExternal !== revisionAtStart) continue
                 }
                 if (Date.now() >= deadline) {
                   expire()
