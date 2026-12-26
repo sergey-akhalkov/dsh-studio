@@ -2223,6 +2223,51 @@ Disabling the row or downgrading the set turns the page off while written values
 exact record shape, refusal matrix, and file semantics are in
 [packages/plugin-settings/docs/DETAIL.md](../packages/plugin-settings/docs/DETAIL.md).
 
+## Profile plugin selection sync
+
+[`packages/plugin-selection-sync`](../packages/plugin-selection-sync) keeps the Desktop profile's
+saved plugin selection in Git. It is opt-in per machine: without a `repository` in the row's
+profile configuration the plugin is inert, and the generated setup defaults ship no path.
+
+```yaml
+- id: dsh-studio-selection-sync
+  config:
+    repository: <absolute path of a local dsh-studio checkout>
+```
+
+The checkout's `origin` remote and `main` branch are the defaults (`remote`, `branch`, and
+`stateFile` override them). Only the configured profile, `desktop` by default, is synchronised;
+the mirrored `dev` profile stays inert even though it copies the row configuration.
+
+On startup and after each `plugin-manager/changed` event the plugin reads the saved profile files,
+never the runtime status or plugin configuration. It writes a deterministic
+`profiles/desktop.plugins.json` to the remote branch:
+
+```json
+{
+  "schemaVersion": 1,
+  "profile": "desktop",
+  "bundles": ["@deepseek-ai/dsh-base", "@dsh-studio/setup"],
+  "plugins": {
+    "dsh-studio-admin-indicator": true,
+    "dsh-studio-ponytail": true
+  }
+}
+```
+
+`bundles` is the profile's ordered selection. `plugins` contains every row inserted by the
+installed setup bundle, with shipped defaults and then the profile's literal `disabled` toggles
+applied in order. Expressions, unrelated rows, option values, credentials, and machine paths never
+enter the tracked document. A removed toggle falls back to the shipped state just as it does on
+restart.
+
+The plugin publishes through Git plumbing: it fetches the remote branch, builds a commit containing
+only the snapshot file, and pushes that commit to the branch tip. It does not touch the checkout's
+working tree, index, or local branch. An identical remote file is a no-op; a rejected push refetches
+the new tip and retries, preserving concurrent commits. Push and fetch failures are logged and never
+block plugin management. The configured remote branch therefore receives each changed selection
+automatically, without interleaving unrelated local edits or moving the local checkout.
+
 ## Adding a package
 
 1. Copy the closest existing package shape (`packages/plugin-rust` for a Host-only bundle,
@@ -2268,8 +2313,11 @@ and the Desktop profile's current bundle selection, non-managed dependencies, an
 patch. The requested workspace package is then linked from this checkout, last. The development
 profile is created from the shipped `web` template when it is absent (or on `--refresh`), reconciled
 when reused, and its `hmr` entry is the only patch entry the runner owns. Without a Desktop profile
-the existing development profile or `web` template is the fallback. Settings the Web page writes are
-not written back: the next start replaces them with the current Desktop copy.
+the existing development profile or `web` template is the fallback. The Desktop patch remains the
+base and an explicit Desktop value wins. The Web page's own language preference and preview-notice
+acknowledgement are retained from the previous development patch when the Desktop copy has no value
+for them, because the native Desktop shell does not expose those two Web settings. Other
+development-only patch entries are replaced by the current Desktop copy.
 
 The runner also installs and selects every commit-pinned third-party bundle declared in
 [`dsh.json`](../dsh.json) under `installBundles.git` in the development profile, even when Desktop is

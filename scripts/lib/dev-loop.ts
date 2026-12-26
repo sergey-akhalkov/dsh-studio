@@ -607,22 +607,96 @@ export function patchText(existing: string | undefined, mode: 'setup' | 'plugin'
   return `${text}${separator}${entryText()}\n`
 }
 
+/** Browser-written fields the Desktop native shell does not persist for the Web host. */
+const WEB_OWNED_SETTINGS = [
+  {
+    id: 'locale',
+    name: '@deepseek-ai/dsh-client-locale',
+    field: 'preference',
+  },
+  {
+    id: 'ui-settings-general',
+    name: '@deepseek-ai/dsh-client-ui-settings-general',
+    field: 'welcomeNoticeVersion',
+  },
+] as const
+
+/**
+ * Read one page-written setting from a patch. Only the exact owning row and
+ * field count; unrelated user configuration is never carried from the old
+ * development patch into the Desktop copy.
+ */
+function webOwnedSetting(document: Document, id: string, name: string, field: string): unknown {
+  if (!isSeq(document.contents)) return undefined
+  for (let index = document.contents.items.length - 1; index >= 0; index -= 1) {
+    const item = document.contents.items[index]
+    if (!isMap(item) || item.get('id') !== id || item.get('name') !== name) continue
+    const value = document.getIn([index, 'config', field])
+    if (value !== undefined && value !== null) return value
+  }
+  return undefined
+}
+
 /**
  * The patch the development profile is rewritten from. When the Desktop
- * profile exists its current patch is the source on every start, even when it
- * is empty or the development profile already holds page-written entries: the
- * Web host is meant to carry a fresh copy of the Desktop settings. Without a
- * Desktop profile the existing development patch (or the template) is used.
- * The chosen source must be a YAML array before the runner rewrites it.
+ * profile exists its current patch is the base on every start, so later
+ * Desktop settings still reach the Web host. The browser-owned language and
+ * preview-notice acknowledgement survive because the Desktop native shell
+ * never exposes them there: a value the Desktop copy does not carry is filled
+ * from the existing development patch. Without a Desktop profile the existing
+ * development patch (or the template) is used. The chosen source must be a
+ * YAML array before the runner rewrites it.
  */
 export function patchBaseText(
   existing: string | undefined,
   desktop: string | undefined,
 ): string | undefined {
-  const source = desktop !== undefined ? desktop : existing
-  if (source === undefined) return undefined
-  parsePatch(source.replaceAll('\r\n', '\n'))
-  return source
+  if (desktop === undefined) {
+    if (existing === undefined) return undefined
+    parsePatch(existing.replaceAll('\r\n', '\n'))
+    return existing
+  }
+  const desktopText = desktop.replaceAll('\r\n', '\n')
+  const base = parsePatch(desktopText)
+  if (existing === undefined) return desktop
+  const current = parsePatch(existing.replaceAll('\r\n', '\n'))
+  const additions: Array<{ id: string; name: string; config: Record<string, unknown> }> = []
+  const pending = new Map<string, { id: string; name: string; config: Record<string, unknown> }>()
+  let changed = false
+
+  for (const setting of WEB_OWNED_SETTINGS) {
+    const value = webOwnedSetting(current, setting.id, setting.name, setting.field)
+    if (value === undefined) continue
+    const items = isSeq(base.contents) ? base.contents.items : []
+    let target = -1
+    for (let index = items.length - 1; index >= 0; index -= 1) {
+      const item = items[index]
+      if (isMap(item) && item.get('id') === setting.id && item.get('name') === setting.name) {
+        target = index
+        break
+      }
+    }
+    if (target >= 0) {
+      const config = base.getIn([target, 'config'])
+      if (config === undefined || config === null) {
+        base.setIn([target, 'config'], { [setting.field]: value })
+        changed = true
+      } else if (isMap(config)) {
+        if (base.getIn([target, 'config', setting.field]) === undefined) {
+          base.setIn([target, 'config', setting.field], value)
+          changed = true
+        }
+      }
+      continue
+    }
+    const entry = pending.get(setting.id) ?? { id: setting.id, name: setting.name, config: {} }
+    entry.config[setting.field] = value
+    pending.set(setting.id, entry)
+  }
+  additions.push(...pending.values())
+  if (additions.length > 0) changed = true
+  for (const entry of additions) base.add(entry)
+  return changed ? withFinalNewline(String(base)) : desktop
 }
 
 /** Launcher arguments that boot the development host without opening a browser. */

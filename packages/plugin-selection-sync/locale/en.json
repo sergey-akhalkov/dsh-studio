@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Profile plugin selection sync",
+    "description": "Records which setup plugins and bundles the desktop profile enables and pushes the deterministic snapshot to the configured Git branch"
+  }
+}

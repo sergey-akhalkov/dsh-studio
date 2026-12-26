@@ -1,0 +1,5 @@
+# Generated from cordis.fragment.yml by scripts/generate.ts; do not edit.
+# Bundle layer for @dsh-studio/plugin-selection-sync.
+- insert:
+    - id: dsh-studio-selection-sync
+      name: "@dsh-studio/plugin-selection-sync"
