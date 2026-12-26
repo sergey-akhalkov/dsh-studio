@@ -26,7 +26,7 @@
     "dsh-studio-admin-indicator": true,
     "dsh-studio-answer-page": true,
     "dsh-studio-backlog": false,
-    "dsh-studio-coordinator": false,
+    "dsh-studio-coordinator": true,
     "dsh-studio-dependencies": false,
     "dsh-studio-exploratory-testing": false,
     "dsh-studio-goal-loop": true,
