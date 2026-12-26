@@ -20,3 +20,6 @@
   `pnpm validate:repo`, `pnpm validate:composition`, `pnpm exec biome check` on touched files, and
   `pnpm exec vitest run scripts/test/dev-loop.test.ts packages/plugin-selection-sync/test`
   (138 tests across 4 files).
+- [x] 2.4 Classify `profiles/<name>.plugins.json` as data-only in `scripts/affected-tests.ts` with
+  coverage in `scripts/test/affected-tests.test.ts`, and document that automatic snapshot commits
+  select no test suite in CI or `pnpm verify:changed`.

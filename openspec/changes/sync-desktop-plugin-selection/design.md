@@ -35,6 +35,11 @@ Only that file differs from the tip. A rejected push is retried after another fe
 attempts), so a concurrent push to `main` is preserved. The user's working tree, real index, and
 local branch are never changed. A missing file at the tip is a first snapshot.
 
+`profiles/<profile>.plugins.json` is tracked runtime data, not a code or configuration input.
+`scripts/affected-tests.ts` classifies it as data-only, so a snapshot commit neither selects a
+module suite in CI nor starts Vitest through `pnpm verify:changed`. It therefore does not trigger a
+test run after an rc release; actual code or shipped-asset commits keep their normal selection.
+
 ### D4. Bounded, non-blocking behavior
 
 Commands use fixed argv without a shell, hide the Windows console, disable terminal/credential

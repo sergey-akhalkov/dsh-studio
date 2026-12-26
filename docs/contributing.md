@@ -82,7 +82,8 @@ it belongs to the repository-wide check rather than the narrow check; `pnpm lint
 file and is not a narrow check. `pnpm verify:changed` covers an integration batch or release: it
 always runs the repository-wide static checks and selects only modules whose code changed since
 `origin/main` (ignoring version-only manifest and lockfile edits), running their complete package
-suites. Shared root configuration changes fall back to the full suite; a separate repository's
+suites. Documentation-only edits and tracked `profiles/<name>.plugins.json` selection snapshots are
+data-only and select no tests. Shared root configuration changes fall back to the full suite; a separate repository's
 unchanged plugin does not run for another plugin's change. The batch is every merge to `main`,
 including another session's, after the last passing batch through the commit the integrator pins,
 and a merge that lands after the pin awaits the next batch gate. The handoff names the pinned
@@ -769,7 +770,9 @@ version to an rc prerelease, or a recovery dispatch naming such a release commit
 `gen:check`, typecheck, lint, parity, repository validation, review audit, and conditional
 composition/installer validators still run. Pull requests, ordinary pushes, manual validation
 dispatches, and stable releases always run the affected-module Vitest step; no commit marker or
-manual skip input can enable the rc exception.
+manual skip input can enable the rc exception. A data-only selection snapshot written by the
+Desktop sync plugin selects no module tests, so its push does not start a suite in CI or through
+`pnpm verify:changed`.
 
 Any failing step fails the job (the merge gate when branch protection requires this check). A push to
 `main` then runs the `gate` job: when `packages/setup/package.json` names a version whose `v<version>`
