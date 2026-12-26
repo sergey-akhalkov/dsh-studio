@@ -10497,6 +10497,10 @@ export function apply(ctx, config = {}, observers) {
             if (agent.session.header.origin === 'subagent')
                 return;
             const sessionId = String(agent.session.id);
+            const boundGeneration = agentCloseGenerations.get(agent);
+            if (boundGeneration !== undefined && boundGeneration !== sessionGeneration(sessionId)) {
+                return;
+            }
             const turn = turns.get(sessionId) ?? recoveredTurns.get(sessionId);
             if (turn === undefined)
                 return;
@@ -19758,12 +19762,15 @@ export function apply(ctx, config = {}, observers) {
                     : AbortSignal.any(attemptSignals);
             const stopKey = `${String(payload.agent.session.id)}\u0000${String(payload.turn)}`;
             const stopSessionId = String(payload.agent.session.id);
+            const stopGeneration = sessionGeneration(stopSessionId);
             const stopWorkspace = workspaceFor(services, payload.agent.session);
             const stopManagedForTurn = () => {
                 if (stopWorkspace !== undefined)
                     stopManagedExecution(stopWorkspace, stopSessionId);
             };
             const markTurnStopped = () => {
+                if (sessionGeneration(stopSessionId) !== stopGeneration)
+                    return;
                 markStopped(stopKey);
                 stopManagedForTurn();
             };
@@ -22062,8 +22069,11 @@ export function apply(ctx, config = {}, observers) {
             const sessionId = String(payload.agent.session.id);
             const turn = payload.turn;
             const stopKey = `${sessionId}\u0000${String(turn)}`;
+            const stopGeneration = sessionGeneration(sessionId);
             const workspace = workspaceFor(services, payload.agent.session);
             const markTurnStopped = () => {
+                if (sessionGeneration(sessionId) !== stopGeneration)
+                    return;
                 markStopped(stopKey);
                 if (workspace !== undefined)
                     stopManagedExecution(workspace, sessionId);
