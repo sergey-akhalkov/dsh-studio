@@ -3386,9 +3386,6 @@ export function apply(ctx, config = {}, observers) {
     };
     const timeoutRetroUnfulfilled = async (obligation, facts) => {
         const turnKey = timeoutTurnKey(obligation.workspace, obligation.session, obligation.turn);
-        const cached = checkpointVerdictByTurn.get(turnKey);
-        if (cached !== undefined)
-            return cached;
         const metrics = turnMetrics.get(obligation.session);
         const liveSameTurn = metrics !== undefined && metrics.turn === obligation.turn;
         const current = liveSameTurn ? metrics : facts;
@@ -3403,6 +3400,11 @@ export function apply(ctx, config = {}, observers) {
         const lastCheckpoint = checkpointCalls.at(-1);
         if (lastCheckpoint === undefined)
             return true;
+        if (steps - (lastCheckpoint.step ?? 0) >= checkpointApplicability.stepInterval)
+            return true;
+        const cached = checkpointVerdictByTurn.get(turnKey);
+        if (cached !== undefined)
+            return cached;
         const checkpoint = typeof obligation.context.checkpoint === 'string'
             ? obligation.context.checkpoint
             : `.dsh/work-checkpoints/${sessionHash(obligation.session)}/${String(obligation.turn)}.json`;
@@ -9858,6 +9860,7 @@ export function apply(ctx, config = {}, observers) {
                 rememberCloseTurnFacts(workspace, sessionId, timeoutTurn);
             }
             if (exec.name === 'work_checkpoint' && observation.ok && timeoutTurn !== undefined) {
+                checkpointVerdictByTurn.delete(timeoutTurnKey(workspace, sessionId, timeoutTurn));
                 const checkpointTurn = timeoutTurn;
                 const checkpointTimer = setTimeout(() => {
                     void refreshUserDecisionCheckpoint(activeWorkspace, sessionId, checkpointTurn)

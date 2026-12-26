@@ -512,13 +512,18 @@ function maskBashExpressions(text: string): string {
     }
     const conditional = char === '[' && text[index + 1] === '['
     const arithmetic = char === '(' && text[index + 1] === '('
-    if (!conditional && !arithmetic) {
+    const before = text.slice(0, index)
+    const commandStart = /(?:^|[;&|()\n\r]|\b(?:if|elif|while|until|then|else|do)\s+)\s*$/u.test(
+      before,
+    )
+    if ((!conditional && !arithmetic) || !commandStart) {
       output += char
       continue
     }
-    let depth = 2
+    let depth = 0
     let innerQuote: string | undefined
     let cursor = index + 2
+    let closed = false
     for (; cursor < text.length; cursor += 1) {
       const current = text[cursor] ?? ''
       if (isEscape(text, cursor, innerQuote, false)) {
@@ -533,15 +538,29 @@ function maskBashExpressions(text: string): string {
         innerQuote = current
         continue
       }
-      if (arithmetic && current === '(') depth += 1
-      if (arithmetic && current === ')') depth -= 1
-      if (
-        (conditional && current === ']' && text[cursor + 1] === ']') ||
-        (arithmetic && depth <= 0)
-      ) {
-        cursor += conditional ? 1 : 0
-        break
+      if (conditional) {
+        if (current === '[') depth += 1
+        else if (current === ']' && depth > 0) depth -= 1
+        else if (current === ']' && text[cursor + 1] === ']' && depth === 0) {
+          cursor += 1
+          closed = true
+          break
+        }
+      } else {
+        if (current === '(') depth += 1
+        else if (current === ')') {
+          if (depth === 0 && text[cursor + 1] === ')') {
+            cursor += 1
+            closed = true
+            break
+          }
+          if (depth > 0) depth -= 1
+        }
       }
+    }
+    if (!closed) {
+      output += char
+      continue
     }
     output += ' '.repeat(Math.max(0, cursor - index + 1))
     index = cursor
