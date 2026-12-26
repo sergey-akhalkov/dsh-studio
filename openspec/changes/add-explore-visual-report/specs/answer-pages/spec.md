@@ -141,10 +141,11 @@ The agent MUST render a draft by its workspace file path to avoid saved copies. 
 
 ### Requirement: Always-on trigger section
 
-The plugin SHALL register one always-on system-prompt section `dsh-studio:answer-page` at order 140. Before composing a reply it SHALL direct the agent to load `answer-me-with-html` and render one page automatically for a flow, architecture, request path, comparison of three or more options, hierarchy, ranked findings, or state machine. It MUST defer to Explore's automatic exclusions and exclude delegated reports to a parent. With `alwaysOn: false` the plugin SHALL register only the skill.
+The plugin SHALL register one always-on system-prompt section `dsh-studio:answer-page` at order 140. Before composing a reply it SHALL direct the agent to load `answer-me-with-html` and render one page automatically for a flow, architecture, request path, comparison of three or more options, hierarchy, ranked findings, or state machine. It MUST defer to Explore's automatic exclusions and exclude delegated reports to a parent. With `alwaysOn: false` the plugin SHALL register only its adapter over the installed native skill and no section.
 
 #### Scenario: Default prompt
 
+- **GIVEN** the native `answer-me-with-html` bundle is installed
 - **WHEN** the answer-page row is active with default configuration
 - **THEN** the assembled system prompt contains the section and the skill catalog lists `answer-me-with-html`
 
@@ -169,8 +170,9 @@ The plugin SHALL register one always-on system-prompt section `dsh-studio:answer
 
 #### Scenario: Configuration opt-out
 
+- **GIVEN** the native `answer-me-with-html` bundle is installed
 - **WHEN** the row is configured with `alwaysOn: false`
-- **THEN** the prompt contains no section and the skill remains cataloged and loadable
+- **THEN** the prompt contains no section and the installed skill remains cataloged and loadable through the adapter
 
 #### Scenario: The trigger distinguishes the recipient of a delegated report
 
