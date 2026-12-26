@@ -68,7 +68,7 @@ describe('session history resolver', () => {
 
   it('warns once and returns undefined when the cold read fails', async () => {
     const sessionQuery = new FakeSessionQuery()
-    sessionQuery.inspectSession = () => Promise.reject(new Error('stored log is gone'))
+    sessionQuery.readSession = () => Promise.reject(new Error('stored log is gone'))
     const warnings: string[] = []
     const history = new HistorySource({
       sessions: new FakeSessions(),

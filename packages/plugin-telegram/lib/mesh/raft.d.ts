@@ -1,0 +1,226 @@
+export type RaftRole = 'follower' | 'candidate' | 'leader';
+export type RaftErrorCode = 'invalid-config' | 'invalid-state' | 'invalid-rpc' | 'storage' | 'apply' | 'not-leader' | 'handoff' | 'lease-expired' | 'leadership-lost' | 'stopped' | 'timeout';
+export declare class RaftError extends Error {
+    readonly code: RaftErrorCode;
+    readonly name = "RaftError";
+    constructor(code: RaftErrorCode, message: string, options?: {
+        cause?: unknown;
+    });
+}
+export interface LogEntry {
+    readonly index: number;
+    readonly term: number;
+    readonly command: unknown;
+    readonly noop?: true;
+}
+export interface ProposalResult {
+    readonly index: number;
+    readonly term: number;
+}
+export interface RequestVoteRequest {
+    readonly term: number;
+    readonly candidateId: string;
+    readonly lastLogIndex: number;
+    readonly lastLogTerm: number;
+}
+export interface RequestVoteResponse {
+    readonly term: number;
+    readonly voteGranted: boolean;
+}
+export interface AppendEntriesRequest {
+    readonly term: number;
+    readonly leaderId: string;
+    readonly prevLogIndex: number;
+    readonly prevLogTerm: number;
+    readonly entries: readonly LogEntry[];
+    readonly leaderCommit: number;
+}
+export interface AppendEntriesResponse {
+    readonly term: number;
+    readonly success: boolean;
+    readonly conflictIndex?: number;
+    readonly matchIndex?: number;
+}
+/** Raft peer RPCs; `raft-transport.ts` adapts the authenticated mesh transport. */
+export interface RaftTransport {
+    requestVote(peer: string, request: RequestVoteRequest, signal?: AbortSignal): Promise<RequestVoteResponse>;
+    appendEntries(peer: string, request: AppendEntriesRequest, signal?: AbortSignal): Promise<AppendEntriesResponse>;
+}
+/** Monotonic clock and timer seam. Tests inject a manual implementation. */
+export interface RaftClock {
+    now(): number;
+    setTimeout(callback: () => void, delayMs: number): unknown;
+    clearTimeout(handle: unknown): void;
+}
+/** Production clock: monotonic time and unref'd timers so Raft never pins a process. */
+export declare const systemRaftClock: RaftClock;
+/** The durable slice the injected storage must round-trip as JSON. */
+export interface RaftPersistedState {
+    readonly currentTerm: number;
+    readonly votedFor: string | null;
+    readonly log: readonly LogEntry[];
+    readonly commitIndex: number;
+}
+export interface RaftStorage {
+    load(): RaftPersistedState | null | Promise<RaftPersistedState | null>;
+    save(state: RaftPersistedState): void | Promise<void>;
+}
+/** Fencing lease held only while this node is the active leader. */
+export interface LeaderLease {
+    readonly leaderId: string;
+    readonly term: number;
+    /** Strictly increasing on every activation of this node; compare across I/O. */
+    readonly epoch: number;
+    /** Monotonic time at which the current activation was observed. */
+    readonly acquiredAt: number;
+    /** Monotonic deadline after which the lease is void without a new quorum contact. */
+    readonly expiresAt: number;
+}
+export interface RaftStatus {
+    readonly id: string;
+    readonly role: RaftRole;
+    readonly term: number;
+    readonly leaderId: string | null;
+    readonly voters: readonly string[];
+    readonly quorum: number;
+    readonly commitIndex: number;
+    readonly lastApplied: number;
+    readonly lastLogIndex: number;
+    readonly activeLeader: boolean;
+    readonly lease: LeaderLease | null;
+    /** Monotonic time when the handoff delay ends; null when not leader. */
+    readonly handoffUntil: number | null;
+    readonly stopped: boolean;
+}
+export interface RaftOptions<TState> {
+    readonly id: string;
+    readonly voters: readonly string[];
+    readonly transport: RaftTransport;
+    readonly storage: RaftStorage;
+    /** Builds the empty replicated state; committed entries are replayed onto it. */
+    readonly initialState: () => TState | Promise<TState>;
+    /** Deterministic reducer for committed, non-no-op entries in index order. */
+    readonly onApply: (state: TState, entry: LogEntry) => TState | Promise<TState>;
+    readonly clock?: RaftClock;
+    readonly random?: () => number;
+    readonly heartbeatIntervalMs?: number;
+    readonly electionTimeoutMs?: number;
+    readonly leaseDurationMs?: number;
+    readonly handoffDelayMs?: number;
+    readonly rpcTimeoutMs?: number;
+    readonly maxEntriesPerAppend?: number;
+    /** Observes fatal storage/apply/protocol errors; never pass secrets to a logger. */
+    readonly onError?: (error: unknown) => void;
+}
+export declare class RaftNode<TState> {
+    readonly id: string;
+    readonly voters: readonly string[];
+    readonly quorum: number;
+    private readonly transport;
+    private readonly storage;
+    private readonly initialState;
+    private readonly onApply;
+    private readonly clock;
+    private readonly random;
+    private readonly heartbeatIntervalMs;
+    private readonly electionTimeoutMs;
+    private readonly leaseDurationMs;
+    private readonly handoffDelayMs;
+    private readonly rpcTimeoutMs;
+    private readonly maxEntriesPerAppend;
+    private readonly onError;
+    private roleValue;
+    private currentTerm;
+    private votedForValue;
+    private log;
+    /** Log entries known to be durable; leaders never replicate or count beyond this. */
+    private durableLogLength;
+    private commitIndexValue;
+    private lastAppliedValue;
+    private leaderIdValue;
+    private stateValue;
+    private started;
+    private stopped;
+    private startPromise;
+    private stopPromise;
+    private fatalError;
+    private persistChain;
+    private applyingTask;
+    private electionTimer;
+    private heartbeatTimer;
+    private leaseTimer;
+    private electionToken;
+    private electionVotes;
+    private electedAt;
+    private active;
+    private leaseEpoch;
+    private activeSince;
+    private readonly peerState;
+    private readonly contacts;
+    private readonly pending;
+    private readonly rpcCancels;
+    constructor(options: RaftOptions<TState>);
+    get role(): RaftRole;
+    get term(): number;
+    get leaderId(): string | null;
+    get commitIndex(): number;
+    get lastApplied(): number;
+    get lastLogIndex(): number;
+    get state(): TState;
+    get isStopped(): boolean;
+    /** Loads durable state, applies committed entries, then starts election timers. */
+    start(): Promise<void>;
+    /** Cancels timers and RPCs and rejects every pending proposal deterministically. */
+    stop(): Promise<void>;
+    /**
+     * Committed by a majority and applied locally. Rejects with `not-leader`,
+     * `handoff`, `lease-expired`, `leadership-lost`, `stopped` or `storage`.
+     * A rejected proposal may still be in the replicated log if leadership was
+     * lost after it was appended; callers should make commands idempotent.
+     */
+    propose(command: unknown): Promise<ProposalResult>;
+    isActiveLeader(): boolean;
+    /** Current fencing lease, or null when this node is not the active leader. */
+    activeLease(): LeaderLease | null;
+    /**
+     * Throws unless this node is the active leader. Capture the returned lease
+     * before external I/O and require the same `epoch` and `term` after it.
+     */
+    assertActiveLeader(): LeaderLease;
+    status(): RaftStatus;
+    /** Inbound authenticated RequestVote handler for Raft peers. */
+    handleRequestVote(input: RequestVoteRequest): Promise<RequestVoteResponse>;
+    /** Inbound authenticated AppendEntries handler for Raft leaders. */
+    handleAppendEntries(input: AppendEntriesRequest): Promise<AppendEntriesResponse>;
+    private doStart;
+    private loadPersistedState;
+    private persist;
+    private failFatal;
+    private rejectAllPending;
+    private rejectPendingUncommitted;
+    private resolveApplied;
+    private kickApply;
+    private applyLoop;
+    private otherVoters;
+    private handoffDelayForCluster;
+    private termAt;
+    private quorumContactAt;
+    private refreshActivity;
+    private scheduleLeaseTimer;
+    private scheduleHeartbeat;
+    private resetElectionTimer;
+    private clearElectionTimer;
+    private clearHeartbeatTimer;
+    private clearLeaseTimer;
+    private abortRpcs;
+    private reportError;
+    private callWithTimeout;
+    private startElection;
+    private onRequestVoteResponse;
+    private becomeLeader;
+    private stepDown;
+    private advanceCommit;
+    private kickPeer;
+    private pumpPeer;
+    private onAppendEntriesResponse;
+}

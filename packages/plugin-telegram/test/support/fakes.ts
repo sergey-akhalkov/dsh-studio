@@ -14,6 +14,7 @@ import type {
   AgentLike,
   AskUserQuestionAnswerLike,
   BridgeLogger,
+  ColdSessionLogLike,
   SessionControllerLike,
   SessionEventLike,
   SessionLike,
@@ -498,21 +499,29 @@ export class FakeSessionQuery implements SessionQueryLike {
   readonly cold = new Map<string, FakeSession>()
   /** Sessions reported as definitively missing instead of empty. */
   readonly missing = new Set<string>()
+  /** Session ids requested through the real `readSession` contract, in call order. */
+  readonly reads: string[] = []
 
   add(session: FakeSession): FakeSession {
     this.cold.set(session.id, session)
     return session
   }
 
-  async inspectSession<T>(
-    sessionId: string,
-    read: (session: SessionLike) => T,
-    _signal?: AbortSignal,
-  ): Promise<T> {
+  async readSession(sessionId: string): Promise<ColdSessionLogLike> {
+    this.reads.push(sessionId)
     if (this.missing.has(sessionId)) {
       throw { code: 'SESSION_QUERY_SESSION_NOT_FOUND', message: 'not found' }
     }
-    return read(this.cold.get(sessionId) ?? new FakeSession(sessionId))
+    return snapshotOf(this.cold.get(sessionId) ?? new FakeSession(sessionId))
+  }
+}
+
+/** Build the cold log snapshot the real `session-query.readSession` returns. */
+export function snapshotOf(session: FakeSession): ColdSessionLogLike {
+  return {
+    session: { id: session.id, ...session.header },
+    events: [...session.snapshotEvents()],
+    inheritedEventCount: 0,
   }
 }
 

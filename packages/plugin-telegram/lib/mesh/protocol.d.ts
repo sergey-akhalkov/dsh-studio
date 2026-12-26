@@ -1,0 +1,335 @@
+/** Wire and state-machine types shared by LAN connectors and the elected Hub. */
+import type { InlineKeyboard, TelegramUpdate } from '../telegram-client.js';
+/** Workspace a machine can use for a new session. */
+export interface MeshWorkspace {
+    readonly id: string;
+    readonly title: string;
+    readonly path?: string;
+}
+/** Connector capabilities shown by the Hub pickers. */
+export interface ConnectorStatus {
+    readonly nodeId: string;
+    readonly label: string;
+    readonly workspaces: readonly MeshWorkspace[];
+    readonly presets: readonly string[];
+}
+/** Root session row returned by a Connector. */
+export interface MeshSessionRow {
+    readonly sessionId: string;
+    readonly title: string;
+    readonly running: boolean;
+    readonly archived: boolean;
+    readonly cwd?: string;
+}
+/** Durable event emitted by a machine for the Hub. */
+export type ConnectorEventKind = 'assistant' | 'error' | 'turn-end' | 'session-created' | 'session-archived';
+/** One connector-originated event; `id` is stable across retries and failover. */
+export interface ConnectorEvent {
+    readonly id: string;
+    readonly nodeId: string;
+    readonly kind: ConnectorEventKind;
+    readonly sessionId: string;
+    readonly seq: number;
+    readonly title?: string;
+    readonly text?: string;
+    readonly turn?: number;
+    readonly createdAt: number;
+}
+/** One option of a relayed user question. */
+export interface MeshQuestionOption {
+    readonly label: string;
+    readonly description?: string;
+}
+/** One relayed user question. */
+export interface MeshQuestion {
+    readonly id: string;
+    readonly question: string;
+    readonly detail?: string;
+    readonly header?: string;
+    readonly options: readonly MeshQuestionOption[];
+    readonly multiSelect: boolean;
+    readonly approvalIntent: boolean;
+}
+/** Payload for one interactive request that remains authoritative on its node. */
+export type InteractionPayload = {
+    readonly kind: 'question';
+    readonly questions: readonly MeshQuestion[];
+} | {
+    readonly kind: 'approval';
+    readonly toolName: string;
+    readonly reason?: string;
+};
+/** Answer selected by the owner; mirrors the DSH question answer shape. */
+export interface MeshQuestionAnswer {
+    readonly answers: readonly {
+        readonly id: string;
+        readonly selected: readonly string[];
+        readonly custom?: string;
+    }[];
+}
+/** Outcome returned to a waiting node. */
+export type InteractionDecision = {
+    readonly kind: 'question';
+    readonly answer: MeshQuestionAnswer;
+} | {
+    readonly kind: 'approval';
+    readonly outcome: 'allowed-once' | 'rejected';
+};
+/** Node-to-Hub report of an open interactive request. */
+export interface InteractionReport {
+    readonly nodeId: string;
+    readonly sessionId: string;
+    readonly title?: string;
+    readonly callRef: string;
+    readonly copyId: string;
+    readonly payload: InteractionPayload;
+    readonly createdAt: number;
+    readonly expiresAt: number;
+}
+/** Current Hub view of an interaction, returned to its owning node. */
+export interface InteractionView {
+    readonly state: 'open' | 'answered' | 'expired' | 'closed';
+    readonly decision?: InteractionDecision;
+    readonly copyId: string;
+}
+/** Parameters for creating one root session on a selected machine. */
+export interface ConnectorCreateRequest {
+    readonly requestId: string;
+    readonly workspaceId?: string;
+    readonly cwd?: string;
+    readonly agentPreset?: string;
+}
+/** Result of creating a root session. */
+export interface ConnectorCreateResult {
+    readonly sessionId: string;
+}
+/** Result of a prompt admission. */
+export interface ConnectorPromptResult {
+    readonly accepted: true;
+    readonly outcome: 'delivered' | 'rejected' | 'unavailable';
+    readonly notice?: string;
+}
+/** Result of a stop request. */
+export interface ConnectorStopResult {
+    readonly stopped: boolean;
+    readonly notice?: string;
+}
+/** Result of a connector-side question answer. */
+export type ConnectorQuestionResult = {
+    readonly accepted: true;
+} | {
+    readonly accepted: false;
+    readonly notice: string;
+};
+/** RPC methods served by a Connector on every machine. */
+export declare const CONNECTOR_METHODS: readonly ["connector.status", "connector.list", "connector.create", "connector.prompt", "connector.stop"];
+/** RPC methods served by the active Hub. */
+export declare const HUB_METHODS: readonly ["hub.events", "hub.interactionReport", "hub.interactionPoll", "hub.interactionClose", "hub.heartbeat"];
+/** One callback action stored in replicated Hub state. */
+export type HubAction = {
+    readonly kind: 'select-session';
+    readonly nodeId: string;
+    readonly sessionId: string;
+} | {
+    readonly kind: 'new-machine';
+    readonly nodeId: string;
+} | {
+    readonly kind: 'new-workspace';
+    readonly nodeId: string;
+    readonly workspaceId?: string;
+} | {
+    readonly kind: 'new-preset';
+    readonly nodeId: string;
+    readonly workspaceId?: string;
+    readonly agentPreset?: string;
+} | {
+    readonly kind: 'page';
+    readonly offset: number;
+    readonly scope: 'sessions' | 'machines' | 'inbox';
+};
+/** Replicated draft of the `/new` wizard. */
+export interface NewDraft {
+    readonly id: string;
+    readonly stage: 'machine' | 'workspace' | 'preset' | 'idea' | 'creating';
+    readonly nodeId?: string;
+    readonly workspaceId?: string;
+    readonly agentPreset?: string;
+    readonly requestId?: string;
+    readonly sessionId?: string;
+    readonly updatedAt: number;
+}
+/** Outbox item replicated before a Telegram send or edit. */
+export interface HubOutboxItem {
+    readonly id: string;
+    readonly kind: 'send' | 'edit';
+    readonly chatId: number;
+    readonly threadId?: number;
+    readonly messageId?: number;
+    readonly text: string;
+    readonly replyMarkup?: InlineKeyboard;
+    readonly purpose: 'message' | 'card' | 'card-outcome' | 'panel' | 'notice';
+    readonly interactionKey?: string;
+    readonly priority: number;
+    readonly createdAt: number;
+    readonly notBefore?: number;
+}
+/** Delivery state of one outbox item. */
+export type HubOutboxStatus = 'pending' | 'sending' | 'sent' | 'unknown' | 'failed';
+/** Stored outbox item including its delivery state. */
+export interface StoredOutboxItem extends HubOutboxItem {
+    readonly status: HubOutboxStatus;
+    readonly claimedBy?: string;
+    readonly claimedTerm?: number;
+    readonly claimedEpoch?: number;
+    readonly error?: string;
+    readonly attempts: number;
+}
+/** Replicated interaction record. */
+export interface StoredInteraction {
+    readonly key: string;
+    readonly callRef: string;
+    readonly copyId: string;
+    readonly nodeId: string;
+    readonly sessionId: string;
+    readonly title?: string;
+    readonly payload: InteractionPayload;
+    readonly state: 'open' | 'answered' | 'expired' | 'closed';
+    readonly decision?: InteractionDecision;
+    readonly copyIds: readonly string[];
+    readonly currentCopyId: string;
+    readonly selections: Readonly<Record<string, readonly string[]>>;
+    readonly messageId?: number;
+    readonly threadId?: number;
+    readonly createdAt: number;
+    readonly expiresAt: number;
+    readonly outcomeText?: string;
+}
+/** Inbox attention item for `/inbox`. */
+export interface HubAttention {
+    readonly id: string;
+    readonly kind: 'question' | 'approval' | 'error' | 'unknown';
+    readonly nodeId: string;
+    readonly sessionId?: string;
+    readonly text: string;
+    readonly createdAt: number;
+    readonly resolved?: boolean;
+}
+/** Topic mapping keyed by machine and local session. */
+export interface HubTopic {
+    readonly nodeId: string;
+    readonly sessionId: string;
+    readonly threadId: number;
+    readonly title: string;
+    readonly createdAt: number;
+}
+/** Complete replicated Hub state; every mutation is a deterministic command. */
+export interface HubState {
+    readonly schema: 1;
+    readonly boundChatId?: number;
+    readonly boundOwnerId?: number;
+    readonly telegramFetchOffset?: number;
+    readonly pendingUpdates: readonly import('../telegram-client.js').TelegramUpdate[];
+    readonly consumedUpdateIds: readonly number[];
+    readonly pendingEvents: readonly ConnectorEvent[];
+    readonly seenEventIds: readonly string[];
+    readonly topics: Readonly<Record<string, HubTopic>>;
+    readonly interactions: Readonly<Record<string, StoredInteraction>>;
+    readonly actions: Readonly<Record<string, HubAction>>;
+    readonly outbox: readonly StoredOutboxItem[];
+    readonly completedOutboxIds: readonly string[];
+    readonly attention: readonly HubAttention[];
+    readonly drafts: Readonly<Record<string, NewDraft>>;
+}
+/** Initial empty replicated state. */
+export declare function emptyHubState(): HubState;
+/** Stable topic key. */
+export declare function topicKey(nodeId: string, sessionId: string): string;
+/** Stable interaction key. */
+export declare function interactionKey(nodeId: string, callRef: string): string;
+/** One deterministic state-machine command committed through Raft. */
+export type HubCommand = {
+    readonly type: 'tg.receive';
+    readonly updates: readonly TelegramUpdate[];
+    readonly nextOffset: number;
+} | {
+    readonly type: 'tg.consume';
+    readonly updateIds: readonly number[];
+} | {
+    readonly type: 'events.ingest';
+    readonly events: readonly ConnectorEvent[];
+} | {
+    readonly type: 'events.consume';
+    readonly ids: readonly string[];
+} | {
+    readonly type: 'hub.bind';
+    readonly chatId: number;
+    readonly ownerId: number;
+} | {
+    readonly type: 'hub.unbind';
+} | {
+    readonly type: 'topic.bind';
+    readonly topic: HubTopic;
+} | {
+    readonly type: 'actions.register';
+    readonly actions: Readonly<Record<string, HubAction>>;
+} | {
+    readonly type: 'outbox.enqueue';
+    readonly items: readonly HubOutboxItem[];
+} | {
+    readonly type: 'outbox.claim';
+    readonly id: string;
+    readonly nodeId: string;
+    readonly term: number;
+    readonly epoch: number;
+} | {
+    readonly type: 'outbox.settle';
+    readonly id: string;
+    readonly status: 'sent' | 'unknown' | 'failed' | 'pending';
+    readonly messageId?: number;
+    readonly error?: string;
+    readonly notBefore?: number;
+} | {
+    readonly type: 'outbox.recover';
+    readonly nodeId: string;
+    readonly term: number;
+    readonly epoch: number;
+} | {
+    readonly type: 'attention.add';
+    readonly item: HubAttention;
+} | {
+    readonly type: 'attention.resolve';
+    readonly id: string;
+} | {
+    readonly type: 'interaction.report';
+    readonly report: InteractionReport;
+    readonly threadId?: number;
+    readonly title?: string;
+} | {
+    readonly type: 'interaction.decide';
+    readonly nodeId: string;
+    readonly callRef: string;
+    readonly decision: InteractionDecision;
+    readonly outcomeText: string;
+} | {
+    readonly type: 'interaction.close';
+    readonly nodeId: string;
+    readonly callRef: string;
+    readonly state: 'closed' | 'expired';
+    readonly outcomeText: string;
+} | {
+    readonly type: 'interaction.selection';
+    readonly nodeId: string;
+    readonly callRef: string;
+    readonly copyId: string;
+    readonly questionIndex: number;
+    readonly optionIndex: number;
+} | {
+    readonly type: 'interaction.done';
+    readonly nodeId: string;
+    readonly callRef: string;
+    readonly copyId: string;
+} | {
+    readonly type: 'draft.set';
+    readonly key: string;
+    readonly draft?: NewDraft;
+};

@@ -113,10 +113,14 @@ export declare class Bridge {
     private readonly deferredThisDrain;
     /** Actions already handled in this drain; a blocked prefix must not loop them. */
     private readonly processedThisDrain;
+    /** Sessions with an earlier prompt still unadmitted this drain; later prompts wait. */
+    private readonly blockedSessionsThisDrain;
     /** Sessions announced in General during this process; a restart never replays. */
     private readonly announced;
-    /** Set while the bridge itself creates a `/new` session: no start notice. */
-    private creatingNewSession;
+    /** Sessions created by this bridge's `/new`: their start notice stays silent. */
+    private readonly newSessionIds;
+    /** Start notices observed while a `/new` create is pending its returned identity. */
+    private pendingStartNotices;
     constructor(options: BridgeOptions);
     /** `active` once bound and verified, `binding-only` while waiting to bind. */
     get stateMode(): string;
@@ -128,6 +132,14 @@ export declare class Bridge {
      * or suspended delivery is skipped; the notice never creates a topic.
      */
     sessionStarted(session: SessionLike): Promise<void>;
+    /** Announce one root session unless it is a `/new` session or already handled. */
+    private announceSessionStart;
+    /**
+     * Correlate the start notices observed during one `/new` create with its
+     * returned identity: only that session stays silent; every other observed
+     * session is announced. Without a returned identity nothing can be correlated.
+     */
+    private releaseStartNotices;
     /** Report a 403 from an outbound call: group rights were lost. */
     onForbidden(): void;
     /** Confirm identity, reconcile archives, gate delivery, and start polling. */
@@ -139,12 +151,12 @@ export declare class Bridge {
      * membership change immediately, then drain in Telegram order.
      */
     handleUpdates(updates: readonly TelegramUpdate[]): Promise<void>;
-    /** Drain staged actions in update-id order; a retryable prompt stops the drain. */
+    /** Drain staged actions in update-id order; a retryable prompt defers only its session. */
     drain(): Promise<void>;
     private drainOnce;
-    /** Try one staged prompt; `false` stops the drain without settling anything. */
+    /** Try one staged prompt; `false` keeps it staged for a later drain. */
     private admitPrompt;
-    /** Keep one unverified prompt staged but behind later actions this drain. */
+    /** Keep one prompt staged and hold its session's later prompts for this drain. */
     private deferPrompt;
     /**
      * Retire an archived prompt from durable evidence: delivered when the request

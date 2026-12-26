@@ -1,10 +1,28 @@
 /**
  * The narrow DSH surfaces the bridge uses, declared structurally so the plugin
  * depends only on `@deepseek-ai/cordis` at type-check time. The event and
- * service shapes mirror DSH 0.2.2 (`dsh-session`, `dsh-user-questions`,
- * `dsh-user-approval`, `dsh-workspace`, `dsh-api-session-controller`,
- * `dsh-typert-protocol`, `dsh-session-title`) and are faked in tests.
+ * service shapes mirror the pinned DSH 0.3.0-rc.5 runtime (`dsh-session`,
+ * `dsh-session-query`, `dsh-user-questions`, `dsh-user-approval`,
+ * `dsh-workspace`, `dsh-api-session-controller`, `dsh-typert-protocol`,
+ * `dsh-session-title`) and are faked in tests.
  */
+/**
+ * Adapt one cold `readSession` snapshot to the `SessionLike` surface the root
+ * and title checks read. The events are already a detached snapshot.
+ */
+export function coldSessionOf(snapshot) {
+    const header = snapshot.session;
+    const events = snapshot.events;
+    return {
+        id: header.id,
+        header: {
+            ...(header.origin === undefined ? {} : { origin: header.origin }),
+            ...(header.isSeeded === undefined ? {} : { isSeeded: header.isSeeded }),
+            ...(header.parentSession === undefined ? {} : { parentSession: header.parentSession }),
+        },
+        snapshotEvents: () => events,
+    };
+}
 /** Narrow an unknown to a plain record. */
 export function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);

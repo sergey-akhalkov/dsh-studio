@@ -1,0 +1,638 @@
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  Hub,
+  type HubLeadership,
+  type HubPeers,
+  type HubProposer,
+  type HubTelegram,
+} from '../src/host/mesh/hub.js'
+import { applyHubCommand, HubStateMachine } from '../src/host/mesh/model.js'
+import {
+  type ConnectorEvent,
+  type ConnectorStatus,
+  emptyHubState,
+  type HubCommand,
+  type HubState,
+  type InteractionReport,
+  interactionKey,
+} from '../src/host/mesh/protocol.js'
+import {
+  type InlineKeyboard,
+  TelegramError,
+  type TelegramMessage,
+  type TelegramUpdate,
+} from '../src/host/telegram-client.js'
+
+const OWNER = 7
+const BOT = 99
+const CHAT = -1001
+
+class FakeLeadership implements HubLeadership {
+  active = true
+  currentTerm = 1
+  epoch = 1
+  isActiveLeader(): boolean {
+    return this.active
+  }
+  activeLease(): { term: number; epoch: number } | undefined {
+    return this.active ? { term: this.currentTerm, epoch: this.epoch } : undefined
+  }
+  term(): number {
+    return this.currentTerm
+  }
+}
+
+class FakeProposer implements HubProposer {
+  readonly commands: HubCommand[] = []
+  constructor(
+    readonly machine: HubStateMachine,
+    readonly leadership: FakeLeadership,
+  ) {}
+  async propose(command: HubCommand): Promise<void> {
+    if (!this.leadership.active)
+      throw Object.assign(new Error('not leader'), { code: 'not-leader' })
+    this.machine.apply(0, this.leadership.currentTerm, command)
+    this.commands.push(command)
+  }
+}
+
+class FakeTelegram implements HubTelegram {
+  readonly updates: TelegramUpdate[] = []
+  readonly calls: string[] = []
+  readonly sent: {
+    text: string
+    threadId?: number
+    replyMarkup?: InlineKeyboard | null
+    messageId: number
+  }[] = []
+  readonly edits: { messageId: number; text: string; replyMarkup?: InlineKeyboard | null }[] = []
+  readonly offsets: (number | undefined)[] = []
+  readonly topics: string[] = []
+  nextMessageId = 500
+  nextThreadId = 100
+  private waiters: (() => void)[] = []
+
+  queue(update: TelegramUpdate): void {
+    this.updates.push(update)
+    for (const wake of this.waiters.splice(0)) wake()
+  }
+  async getMe(): Promise<{ id: number; username?: string }> {
+    this.calls.push('getMe')
+    return { id: BOT, username: 'dsh_mesh_bot' }
+  }
+  async getChatMemberCount(chatId: number): Promise<number> {
+    this.calls.push('getChatMemberCount')
+    expect(chatId).toBe(CHAT)
+    return 2
+  }
+  async getChatMember(
+    _chatId: number,
+    userId: number,
+  ): Promise<{ status: string; user: { id: number } }> {
+    this.calls.push('getChatMember')
+    return { status: userId === BOT ? 'administrator' : 'member', user: { id: userId } }
+  }
+  async getUpdates(
+    offset: number | undefined,
+    _timeoutSec: number,
+    signal?: AbortSignal,
+  ): Promise<TelegramUpdate[]> {
+    this.calls.push('getUpdates')
+    this.offsets.push(offset)
+    if (this.updates.length > 0) return this.updates.splice(0)
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(resolve, 15)
+      const wake = (): void => {
+        clearTimeout(timer)
+        resolve()
+      }
+      this.waiters.push(wake)
+      const abort = (): void => {
+        clearTimeout(timer)
+        reject(Object.assign(new Error('poll aborted'), { code: 'aborted' }))
+      }
+      if (signal?.aborted) abort()
+      else signal?.addEventListener('abort', abort, { once: true })
+    })
+    return this.updates.splice(0)
+  }
+  async sendMessage(
+    chatId: number,
+    text: string,
+    options: { readonly threadId?: number; readonly replyMarkup?: InlineKeyboard | null } = {},
+  ): Promise<TelegramMessage> {
+    this.calls.push('sendMessage')
+    expect(chatId).toBe(CHAT)
+    const messageId = this.nextMessageId++
+    this.sent.push({
+      text,
+      messageId,
+      ...(options.threadId === undefined ? {} : { threadId: options.threadId }),
+      ...(options.replyMarkup === undefined ? {} : { replyMarkup: options.replyMarkup }),
+    })
+    return {
+      message_id: messageId,
+      chat: { id: CHAT },
+      ...(options.threadId === undefined ? {} : { message_thread_id: options.threadId }),
+    }
+  }
+  async editMessageText(
+    _chatId: number,
+    messageId: number,
+    text: string,
+    options: { readonly replyMarkup?: InlineKeyboard | null } = {},
+  ): Promise<boolean> {
+    this.calls.push('editMessageText')
+    this.edits.push({
+      messageId,
+      text,
+      ...(options.replyMarkup === undefined ? {} : { replyMarkup: options.replyMarkup }),
+    })
+    return true
+  }
+  async answerCallbackQuery(): Promise<boolean> {
+    this.calls.push('answerCallbackQuery')
+    return true
+  }
+  async createForumTopic(_chatId: number, name: string): Promise<{ message_thread_id: number }> {
+    this.calls.push('createForumTopic')
+    this.topics.push(name)
+    return { message_thread_id: this.nextThreadId++ }
+  }
+  async editForumTopic(): Promise<boolean> {
+    this.calls.push('editForumTopic')
+    return true
+  }
+}
+
+class FakePeers implements HubPeers {
+  readonly localNodeId = 'desk'
+  readonly calls: { nodeId: string; method: string; params: unknown }[] = []
+  readonly statuses: Record<string, ConnectorStatus> = {
+    desk: {
+      nodeId: 'desk',
+      label: 'Desk',
+      workspaces: [{ id: 'w-desk', title: 'Desk project' }],
+      presets: ['standard'],
+    },
+    laptop: {
+      nodeId: 'laptop',
+      label: 'Laptop',
+      workspaces: [{ id: 'w-laptop', title: 'Laptop project' }],
+      presets: ['chat'],
+    },
+  }
+  readonly sessions = {
+    desk: [{ sessionId: 's-desk', title: 'Desk task', running: false, archived: false }],
+    laptop: [{ sessionId: 's-laptop', title: 'Laptop task', running: true, archived: false }],
+  }
+  readonly prompts: { nodeId: string; sessionId: string; text: string; requestId: string }[] = []
+  readonly creates: { nodeId: string; params: Record<string, unknown> }[] = []
+  offline = new Set<string>()
+  nodeIds(): readonly string[] {
+    return ['desk', 'laptop']
+  }
+  async call<T>(nodeId: string, method: string, params: unknown): Promise<T> {
+    this.calls.push({ nodeId, method, params })
+    if (this.offline.has(nodeId))
+      throw Object.assign(new Error(`machine ${nodeId} is offline`), { code: 'network' })
+    const p = (params ?? {}) as Record<string, unknown>
+    switch (method) {
+      case 'connector.status':
+        return this.statuses[nodeId] as T
+      case 'connector.list':
+        return { sessions: this.sessions[nodeId as keyof typeof this.sessions] ?? [] } as T
+      case 'connector.create':
+        this.creates.push({ nodeId, params: p })
+        return { sessionId: `created-${this.creates.length}` } as T
+      case 'connector.prompt':
+        this.prompts.push({
+          nodeId,
+          sessionId: String(p.sessionId),
+          text: String(p.text),
+          requestId: String(p.requestId),
+        })
+        return { accepted: true, outcome: 'delivered' } as T
+      case 'connector.stop':
+        return { stopped: true, notice: 'Stop requested.' } as T
+      default:
+        throw new Error(`unexpected ${method}`)
+    }
+  }
+}
+
+const cleanups: (() => void)[] = []
+afterEach(() => {
+  for (const stop of cleanups.splice(0)) stop()
+})
+
+function messageUpdate(updateId: number, text: string, threadId?: number): TelegramUpdate {
+  return {
+    update_id: updateId,
+    message: {
+      message_id: updateId,
+      chat: { id: CHAT, type: 'supergroup' },
+      from: { id: OWNER },
+      text,
+      ...(threadId === undefined ? {} : { message_thread_id: threadId }),
+    },
+  }
+}
+
+function callbackUpdate(updateId: number, data: string, threadId?: number): TelegramUpdate {
+  return {
+    update_id: updateId,
+    callback_query: {
+      id: `cb-${updateId}`,
+      from: { id: OWNER },
+      data,
+      message: {
+        message_id: 1,
+        chat: { id: CHAT, type: 'supergroup' },
+        ...(threadId === undefined ? {} : { message_thread_id: threadId }),
+      },
+    },
+  }
+}
+
+function setup(options: { bound?: boolean; topics?: HubState['topics'] } = {}) {
+  let initial = emptyHubState()
+  if (options.bound !== false)
+    initial = applyHubCommand(initial, { type: 'hub.bind', chatId: CHAT, ownerId: OWNER })
+  if (options.topics !== undefined) initial = { ...initial, topics: options.topics }
+  const machine = new HubStateMachine(initial)
+  const leadership = new FakeLeadership()
+  const proposer = new FakeProposer(machine, leadership)
+  const telegram = new FakeTelegram()
+  const peers = new FakePeers()
+  const hub = new Hub({
+    nodeId: 'desk',
+    ownerId: OWNER,
+    chatId: CHAT,
+    pollTimeoutSec: 1,
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 8))),
+    state: machine,
+    leadership,
+    proposer,
+    peers,
+    telegram,
+  })
+  cleanups.push(() => hub.stop())
+  return { hub, machine, leadership, proposer, telegram, peers }
+}
+
+async function waitFor(condition: () => boolean, timeoutMs = 2500): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error('waitFor timed out')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+}
+
+function lastButtons(telegram: FakeTelegram): { text: string; callback_data: string }[] {
+  const last = telegram.sent.at(-1)
+  return (
+    last?.replyMarkup
+      ?.flat()
+      .filter(
+        (button): button is { text: string; callback_data: string } => 'callback_data' in button,
+      ) ?? []
+  )
+}
+
+function must<T>(value: T | undefined, label: string): T {
+  if (value === undefined) throw new Error(`missing ${label}`)
+  return value
+}
+
+describe('mesh Hub', () => {
+  it('binds only after owner /start and real audience verification, then drains durable outbox', async () => {
+    const { hub, machine, telegram } = setup({ bound: false })
+    telegram.queue(messageUpdate(1, '/start'))
+    hub.start()
+    await waitFor(() => telegram.sent.some((entry) => entry.text.includes('Hub connected')))
+    expect(machine.state.boundChatId).toBe(CHAT)
+    expect(machine.state.boundOwnerId).toBe(OWNER)
+    expect(machine.state.outbox).toHaveLength(0)
+    expect(machine.state.telegramFetchOffset).toBe(2)
+    expect(telegram.calls).toContain('getChatMemberCount')
+    expect(telegram.offsets[0]).toBeUndefined()
+    expect(telegram.offsets.some((offset) => offset === 2)).toBe(true)
+    hub.stop()
+  })
+
+  it('does not accept content commands before binding', async () => {
+    const { hub, machine, telegram } = setup({ bound: false })
+    telegram.queue(messageUpdate(1, '/sessions'))
+    hub.start()
+    await waitFor(() => machine.state.consumedUpdateIds.includes(1))
+    expect(telegram.sent).toHaveLength(0)
+    expect(machine.state.boundChatId).toBeUndefined()
+    hub.stop()
+  })
+
+  it('lists root sessions from all machines with machine-grouped actions', async () => {
+    const { hub, machine, telegram, peers } = setup()
+    telegram.queue(messageUpdate(1, '/sessions'))
+    hub.start()
+    await waitFor(() => telegram.sent.some((entry) => entry.text.startsWith('Sessions')))
+    const panel = must(
+      telegram.sent.find((entry) => entry.text.startsWith('Sessions')),
+      'sessions panel',
+    )
+    expect(panel.text).toContain('Desk — 1')
+    expect(panel.text).toContain('Laptop — 1')
+    expect(panel.replyMarkup?.flat().some((button) => button.text.includes('Laptop task'))).toBe(
+      true,
+    )
+    expect(peers.calls.filter((call) => call.method === 'connector.list')).toHaveLength(2)
+    expect(machine.state.outbox).toHaveLength(0)
+    hub.stop()
+  })
+
+  it('creates a session on the selected machine through /new wizard and queues the idea', async () => {
+    const { hub, machine, telegram, peers } = setup()
+    telegram.queue(messageUpdate(1, '/new'))
+    hub.start()
+    await waitFor(() => telegram.sent.some((entry) => entry.text.includes('Choose a machine')))
+    let buttons = lastButtons(telegram)
+    const laptop = must(
+      buttons.find((button) => button.text.includes('Laptop')),
+      'laptop button',
+    )
+    telegram.queue(callbackUpdate(2, laptop.callback_data))
+    await waitFor(() => telegram.sent.some((entry) => entry.text.includes('Choose a project')))
+    buttons = lastButtons(telegram)
+    const workspace = must(
+      buttons.find((button) => button.text.includes('Laptop project')),
+      'laptop workspace button',
+    )
+    telegram.queue(callbackUpdate(3, workspace.callback_data))
+    await waitFor(() =>
+      telegram.sent.some((entry) => entry.text.includes('Choose an agent preset')),
+    )
+    buttons = lastButtons(telegram)
+    const preset = must(
+      buttons.find((button) => button.text.includes('chat')),
+      'laptop preset button',
+    )
+    telegram.queue(callbackUpdate(4, preset.callback_data))
+    await waitFor(() => telegram.sent.some((entry) => entry.text.includes('Send the idea')))
+    expect(machine.state.drafts.owner?.stage).toBe('idea')
+    telegram.queue(messageUpdate(5, 'Fix the build on laptop'))
+    await waitFor(() =>
+      telegram.sent.some((entry) => entry.text.includes('Session created on laptop')),
+    )
+    expect(peers.creates).toEqual([
+      {
+        nodeId: 'laptop',
+        params: { requestId: 'mesh-new-1001-5-5', workspaceId: 'w-laptop', agentPreset: 'chat' },
+      },
+    ])
+    expect(peers.prompts).toEqual([
+      {
+        nodeId: 'laptop',
+        sessionId: 'created-1',
+        text: 'Fix the build on laptop',
+        requestId: 'mesh-new-1001-5-5:idea',
+      },
+    ])
+    expect(telegram.topics[0]).toContain('laptop')
+    const createdMessage = must(
+      telegram.sent.find((entry) => entry.text.includes('Session created on laptop')),
+      'created confirmation',
+    )
+    expect(createdMessage.threadId).toBeTypeOf('number')
+    expect(machine.state.drafts.owner).toBeUndefined()
+    hub.stop()
+  })
+
+  it('routes a topic prompt once to the owning machine with a stable request id', async () => {
+    const topics = {
+      'laptop\u0000s-laptop': {
+        nodeId: 'laptop',
+        sessionId: 's-laptop',
+        threadId: 77,
+        title: 'Laptop task',
+        createdAt: 1,
+      },
+    }
+    const { hub, machine, telegram, peers } = setup({ topics })
+    telegram.queue(messageUpdate(1, 'Run the tests', 77))
+    hub.start()
+    await waitFor(() => peers.prompts.length === 1)
+    expect(peers.prompts[0]).toEqual({
+      nodeId: 'laptop',
+      sessionId: 's-laptop',
+      text: 'Run the tests',
+      requestId: 'mesh-prompt-1001-1-1',
+    })
+    await waitFor(() => machine.state.pendingUpdates.length === 0)
+    expect(peers.creates).toHaveLength(0)
+    hub.stop()
+  })
+
+  it('renders a remote question card and returns the first button answer to its node', async () => {
+    const topics = {
+      'desk\u0000s-desk': {
+        nodeId: 'desk',
+        sessionId: 's-desk',
+        threadId: 55,
+        title: 'Desk task',
+        createdAt: 1,
+      },
+    }
+    const { hub, machine, telegram } = setup({ topics })
+    const report: InteractionReport = {
+      nodeId: 'desk',
+      sessionId: 's-desk',
+      title: 'Desk task',
+      callRef: '0123456789abcdef',
+      copyId: 'abcdef',
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+      payload: {
+        kind: 'question',
+        questions: [
+          {
+            id: 'q1',
+            question: 'Which branch?',
+            options: [{ label: 'main' }, { label: 'feature' }],
+            multiSelect: false,
+            approvalIntent: false,
+          },
+        ],
+      },
+    }
+    hub.start()
+    await waitFor(() => machine.state.boundChatId === CHAT)
+    const view = await hub.handleRpc('desk', 'hub.interactionReport', {
+      report,
+      title: 'Desk task',
+    })
+    expect(view).toMatchObject({ state: 'open', copyId: 'abcdef' })
+    await waitFor(() => telegram.sent.some((entry) => entry.text.includes('Which branch?')))
+    const card = must(
+      telegram.sent.find((entry) => entry.text.includes('Which branch?')),
+      'question card',
+    )
+    expect(card.threadId).toBe(55)
+    const option = must(
+      card.replyMarkup?.flat().find((button) => button.text.includes('feature')),
+      'feature button',
+    )
+    telegram.queue(callbackUpdate(1, option.callback_data, 55))
+    await waitFor(
+      () =>
+        machine.state.interactions[interactionKey('desk', report.callRef)]?.state === 'answered',
+    )
+    await expect(
+      hub.handleRpc('desk', 'hub.interactionPoll', { nodeId: 'desk', callRef: report.callRef }),
+    ).resolves.toMatchObject({
+      state: 'answered',
+      decision: { kind: 'question', answer: { answers: [{ id: 'q1', selected: ['feature'] }] } },
+    })
+    await waitFor(() =>
+      telegram.edits.some(
+        (entry) => entry.text.includes('Answered: feature') && entry.replyMarkup === null,
+      ),
+    )
+    hub.stop()
+  })
+
+  it('self-fences on lease loss: no further Telegram calls happen in flight or after it', async () => {
+    const { hub, telegram, leadership, machine } = setup()
+    hub.start()
+    await waitFor(() => telegram.calls.filter((call) => call === 'getUpdates').length >= 1)
+    await waitFor(() => machine.state.boundChatId === CHAT)
+    leadership.active = false
+    await new Promise((resolve) => setTimeout(resolve, 15))
+    const callsAtFence = telegram.calls.length
+    await new Promise((resolve) => setTimeout(resolve, 180))
+    expect(telegram.calls.length).toBe(callsAtFence)
+    expect(machine.state.outbox).toHaveLength(0)
+    hub.stop()
+  })
+
+  it('records an outbox item with unknown outcome when Telegram loses the send response', async () => {
+    const { hub, machine, telegram, leadership } = setup()
+    telegram.sendMessage = async () => {
+      throw new TelegramError('network', 'lost response')
+    }
+    await hub.handleRpc('desk', 'hub.events', {
+      nodeId: 'desk',
+      events: [
+        {
+          id: 'desk:event-1',
+          nodeId: 'desk',
+          kind: 'assistant',
+          sessionId: 's-desk',
+          seq: 1,
+          text: 'hello',
+          title: 'Desk task',
+          createdAt: 1,
+        } satisfies ConnectorEvent,
+      ],
+    })
+    hub.start()
+    await waitFor(() => machine.state.attention.some((item) => item.kind === 'unknown'))
+    expect(machine.state.outbox).toHaveLength(0)
+    expect(telegram.calls.includes('createForumTopic')).toBe(true)
+    leadership.active = false
+    hub.stop()
+  })
+
+  it('recovers a sending item when the same node regains a new lease epoch in the same term', async () => {
+    const { hub, machine, telegram, leadership, proposer } = setup()
+    machine.apply(1, 1, {
+      type: 'outbox.enqueue',
+      items: [
+        {
+          id: 'sending-before-fence',
+          kind: 'send',
+          chatId: CHAT,
+          text: 'hello',
+          purpose: 'message',
+          priority: 2,
+          createdAt: 1,
+        },
+      ],
+    })
+    machine.apply(2, 1, {
+      type: 'outbox.claim',
+      id: 'sending-before-fence',
+      nodeId: 'desk',
+      term: 1,
+      epoch: 1,
+    })
+    hub.start()
+    await waitFor(() =>
+      proposer.commands.some((command) => command.type === 'outbox.recover' && command.epoch === 1),
+    )
+    expect(machine.state.outbox.some((item) => item.id === 'sending-before-fence')).toBe(true)
+    leadership.active = false
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    leadership.epoch = 2
+    leadership.active = true
+    await waitFor(() =>
+      machine.state.attention.some((item) => item.id === 'delivery:sending-before-fence'),
+    )
+    expect(machine.state.outbox.some((item) => item.id === 'sending-before-fence')).toBe(false)
+    expect(telegram.calls).toContain('getUpdates')
+    hub.stop()
+  })
+
+  it('posts a follow-up outcome notice when the original card message id is unknown', async () => {
+    const { hub, machine, telegram } = setup()
+    const callRef = '1111222233334444'
+    const report: InteractionReport = {
+      nodeId: 'desk',
+      sessionId: 's-desk',
+      title: 'Desk task',
+      callRef,
+      copyId: 'abcdef',
+      createdAt: 1,
+      expiresAt: 60_000,
+      payload: {
+        kind: 'question',
+        questions: [
+          {
+            id: 'q1',
+            question: 'Choose?',
+            options: [{ label: 'A' }, { label: 'B' }],
+            multiSelect: false,
+            approvalIntent: false,
+          },
+        ],
+      },
+    }
+    machine.apply(1, 1, { type: 'interaction.report', report, threadId: 55, title: 'Desk task' })
+    machine.apply(2, 1, {
+      type: 'outbox.claim',
+      id: `card:${callRef}`,
+      nodeId: 'desk',
+      term: 1,
+      epoch: 1,
+    })
+    machine.apply(3, 1, { type: 'outbox.recover', nodeId: 'desk', term: 2, epoch: 1 })
+    machine.apply(4, 2, {
+      type: 'interaction.decide',
+      nodeId: 'desk',
+      callRef,
+      decision: { kind: 'question', answer: { answers: [{ id: 'q1', selected: ['A'] }] } },
+      outcomeText: 'Answered: A',
+    })
+    expect(machine.state.interactions[interactionKey('desk', callRef)]?.messageId).toBeUndefined()
+    hub.start()
+    await waitFor(() =>
+      telegram.sent.some((entry) => entry.threadId === 55 && entry.text.includes('Answered: A')),
+    )
+    expect(machine.state.outbox).toHaveLength(0)
+    expect(
+      machine.state.attention.some(
+        (item) => item.kind === 'unknown' && item.id === `delivery:outcome:${callRef}`,
+      ),
+    ).toBe(true)
+    hub.stop()
+  })
+})

@@ -1,9 +1,10 @@
 /**
  * The narrow DSH surfaces the bridge uses, declared structurally so the plugin
  * depends only on `@deepseek-ai/cordis` at type-check time. The event and
- * service shapes mirror DSH 0.2.2 (`dsh-session`, `dsh-user-questions`,
- * `dsh-user-approval`, `dsh-workspace`, `dsh-api-session-controller`,
- * `dsh-typert-protocol`, `dsh-session-title`) and are faked in tests.
+ * service shapes mirror the pinned DSH 0.3.0-rc.5 runtime (`dsh-session`,
+ * `dsh-session-query`, `dsh-user-questions`, `dsh-user-approval`,
+ * `dsh-workspace`, `dsh-api-session-controller`, `dsh-typert-protocol`,
+ * `dsh-session-title`) and are faked in tests.
  */
 
 /** One text block as the session log carries it. */
@@ -24,11 +25,26 @@ export interface SessionEventLike {
 export interface SessionLike {
   readonly id: string
   readonly header: {
-    readonly origin?: 'subagent'
+    readonly origin?: 'subagent' | 'side' | 'rewind'
     readonly isSeeded?: boolean
     readonly parentSession?: string
   }
   snapshotEvents(): readonly SessionEventLike[]
+}
+
+/** The stored header of one cold session log read by `session-query`. */
+export interface ColdSessionHeaderLike {
+  readonly id: string
+  readonly origin?: 'subagent' | 'side' | 'rewind'
+  readonly isSeeded?: boolean
+  readonly parentSession?: string
+}
+
+/** One validated cold log snapshot as `session-query.readSession` returns it. */
+export interface ColdSessionLogLike {
+  readonly session: ColdSessionHeaderLike
+  readonly events: readonly SessionEventLike[]
+  readonly inheritedEventCount?: number
 }
 
 /** One live agent. */
@@ -56,7 +72,7 @@ export interface SessionSummaryLike {
   readonly projections?: SessionProjectionsLike
 }
 
-/** The creation request DSH 0.2.2-rc.5 accepts; the bridge sends no requested id. */
+/** The creation request the pinned Host accepts; the bridge sends no requested id. */
 export interface SessionCreateRequestLike {
   readonly workspaceId?: string
   readonly cwd?: string
@@ -86,7 +102,7 @@ export interface SessionControllerLike {
   resolveAgent(
     sessionId: string,
   ): Promise<{ readonly agent: AgentLike } | { readonly error: unknown }>
-  /** New-conversation entry; absent on a host older than DSH 0.2.2-rc.5. */
+  /** New-conversation entry; the pinned Host exposes it. */
   create?(request: SessionCreateRequestLike): Promise<SessionCreateValueLike>
 }
 
@@ -190,13 +206,28 @@ export interface WorkspaceRegistryLike {
   readonly archivedSessionIds: readonly string[]
 }
 
-/** The subset of the session-query service that can read a cold stored log. */
+/** The subset of the session-query service that reads a cold stored log. */
 export interface SessionQueryLike {
-  inspectSession<T>(
-    sessionId: string,
-    read: (session: SessionLike) => T,
-    signal?: AbortSignal,
-  ): Promise<T>
+  /** Read one complete logical session log without making it live. */
+  readSession(sessionId: string): Promise<ColdSessionLogLike>
+}
+
+/**
+ * Adapt one cold `readSession` snapshot to the `SessionLike` surface the root
+ * and title checks read. The events are already a detached snapshot.
+ */
+export function coldSessionOf(snapshot: ColdSessionLogLike): SessionLike {
+  const header = snapshot.session
+  const events = snapshot.events
+  return {
+    id: header.id,
+    header: {
+      ...(header.origin === undefined ? {} : { origin: header.origin }),
+      ...(header.isSeeded === undefined ? {} : { isSeeded: header.isSeeded }),
+      ...(header.parentSession === undefined ? {} : { parentSession: header.parentSession }),
+    },
+    snapshotEvents: () => events,
+  }
 }
 
 /** The logger facade the bridge writes through. */

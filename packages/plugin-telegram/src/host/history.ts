@@ -55,10 +55,8 @@ export class HistorySource implements HistorySourceLike {
       return undefined
     }
     try {
-      const events = await query.inspectSession(sessionId, (session) => [
-        ...session.snapshotEvents(),
-      ])
-      return historyOf(events, belowSeq)
+      const snapshot = await query.readSession(sessionId)
+      return historyOf(snapshot.events, belowSeq)
     } catch (error) {
       this.options.warn?.(
         `history read failed for ${sessionId.slice(0, 8)}: ${errorMessageOf(error)}`,
