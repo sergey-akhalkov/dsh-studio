@@ -1,7 +1,7 @@
 {
   "name": "@dsh-studio/plugin-question-timeout",
-  "version": "11.0.0-rc18",
-  "description": "Configurable question timeout and bounded skill-filesystem watch cache: the setup derives the timed ask_user_question row and watchMaxProjects limit of every preset from a watched settings file",
+  "version": "11.0.0-rc26",
+  "description": "Configurable question timeout: the setup derives the timed ask_user_question row of every preset from a watched settings file",
   "license": "MIT",
   "icon": "./icon.svg",
   "type": "module",
@@ -27,13 +27,13 @@
     "cordis.fragment.yml"
   ],
   "engines": {
-    "dsh": ">=0.3.0-rc.5"
+    "dsh": ">=0.4.0-rc.1"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.2.1"
+    "@deepseek-ai/cordis": "~4.3.0"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.2.1"
+    "@deepseek-ai/cordis": "4.3.0"
   },
   "dsh": {
     "bundle": {

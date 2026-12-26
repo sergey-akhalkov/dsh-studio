@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-issue-triage",
-  "version": "11.0.0-rc18",
+  "version": "11.0.0-rc26",
   "description": "Opt-in issue triage: turns open GitHub issues into evidence-backed verdicts, closes duplicates and already-fixed issues with a comment, clusters the valid ones into at most three change drafts, and reports one summary table",
   "license": "MIT",
   "icon": "./icon.svg",
@@ -28,14 +28,14 @@
     "assets/issue-triage/SKILL.md"
   ],
   "engines": {
-    "dsh": ">=0.3.0-rc.5"
+    "dsh": ">=0.4.0-rc.1"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.2.1"
+    "@deepseek-ai/cordis": "~4.3.0"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.2.1",
-    "@deepseek-ai/dsh-skill": "0.3.0-rc.5"
+    "@deepseek-ai/cordis": "4.3.0",
+    "@deepseek-ai/dsh-skill": "0.4.0-rc.1"
   },
   "dsh": {
     "bundle": {

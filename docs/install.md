@@ -163,7 +163,6 @@ These are optional bundles shipped with DSH versions inside the supported `engin
 installer selects them; the setup bundle does not duplicate their rows or add them itself.
 
 - **Tool worktree** — `@deepseek-ai/dsh-experimental-tool-worktree`
-- **Ralph** — `@deepseek-ai/dsh-experimental-ralph-bundle`
 - **Custom plugin markets** — `@deepseek-ai/dsh-experimental-plugin-market-bundle`
 - **Session search** — `@deepseek-ai/dsh-experimental-session-search`
 - **Terminal** — `@deepseek-ai/dsh-experimental-terminal-bundle`
@@ -178,7 +177,8 @@ It registers the `subagent-codex` row, the native `codex` subagent provider, and
 `subagent_codex` tool, and supplies its own pinned Codex CLI payload; native Codex login and
 settings remain authoritative. The OpenSpec change-delegation guidance calls `subagent_codex`. The setup bundle does not depend on or
 vendor the native plugin, so a standalone setup install enables **Codex subagent** separately from
-the Plugins page (or `dsh plugin add @deepseek-ai/dsh-subagent-codex@<dshVersion>`). Installing it
+the Plugins page (or `dsh plugin add @deepseek-ai/dsh-subagent-codex@<dshVersion>`). A registry
+bundle already pinned to another DSH version is updated to the running runtime version. Installing it
 does not enable the optional full-access profile override documented in
 [native-codex-full-access.md](native-codex-full-access.md). If the registry install fails, the
 installer warns and finishes the rest of the setup; rerun it to retry the Codex bundle.
@@ -536,7 +536,6 @@ id not listed here in its old spelling.
 | `dsh-setup-rust`                | `dsh-studio-rust`                |
 | `dsh-setup-telegram`            | `dsh-studio-telegram`            |
 | `dsh-setup-working-principles`  | `dsh-studio-working-principles`  |
-| `dsh-setup-worktrees`           | `dsh-studio-worktrees`           |
 
 If the patch copies the shipped observability map, also replace its three `mounted.section` values:
 `dsh-setup:ponytail` → `dsh-studio:ponytail`, `dsh-setup:working-principles` →
@@ -567,6 +566,9 @@ id. The setup never rewrites the profile patch:
 - `dsh-setup-settings` and `dsh-studio-settings` were removed with the `DSH setup` settings page
   plugin. Both ids are inert without that package. Plugin settings live in the profile patch: remove
   any leftover override for the removed page and edit the affected plugin row there instead.
+- `dsh-setup-worktrees` and `dsh-studio-worktrees` were removed with the Worktrees plugin. Both ids
+  are inert without that package. Remove any leftover override for the removed row; the former
+  scheduled sweep and sidebar no longer ship. Existing sweep reports remain on disk.
 - `dsh-studio-live-jobs` was removed with the live background jobs plugin. The id is inert without
   that package. Remove any leftover override for the removed row.
 - `dsh-setup-workflows` and `dsh-studio-workflows` were removed with the Workflows plugin. Both ids

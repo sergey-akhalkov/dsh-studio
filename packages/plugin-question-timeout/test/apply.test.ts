@@ -164,11 +164,11 @@ describe('question timeout derivation', () => {
     )
   })
 
-  it('bounds the skill-filesystem watch cache and preserves its other config', async () => {
+  it('leaves the skill-filesystem row untouched when deriving the ask row', async () => {
     const skillRow = {
       id: 'skill-filesystem',
       name: '@deepseek-ai/dsh-skill-filesystem',
-      config: { customSkillDirs: ['/skills'], watch: true },
+      config: { customSkillDirs: ['/skills'], watch: true, watchMaxProjects: 128 },
     }
     const editor = createEditor([
       preset('preset-cordis', standard([askRow, skillRow, { id: 'tool-skill' }])),
@@ -178,24 +178,31 @@ describe('question timeout derivation', () => {
     expect(rows.find((row) => row.id === 'skill-filesystem')?.config).toEqual({
       customSkillDirs: ['/skills'],
       watch: true,
-      watchMaxProjects: 4,
+      watchMaxProjects: 128,
     })
     expect(askConfig(editor.writes[0]?.next ?? {})).toEqual({ mode: 'timed', timeout: 240 })
   })
 
-  it('bounds skill-filesystem even when the preset has no ask row', () => {
-    const derived = derivedConfig(
-      standard([
-        {
-          id: 'skill-filesystem',
-          name: '@deepseek-ai/dsh-skill-filesystem',
-          config: { customSkillDirs: ['/skills'] },
-        },
-      ]),
-      options,
-    ) as Row
-    const rows = derived.plugins as Array<Row & { config?: Row }>
-    expect(rows[0]?.config).toEqual({ customSkillDirs: ['/skills'], watchMaxProjects: 4 })
+  it('restores a skill-filesystem-only preset managed by an older plugin version', async () => {
+    const skillRow = {
+      id: 'skill-filesystem',
+      name: '@deepseek-ai/dsh-skill-filesystem',
+      config: { customSkillDirs: ['/skills'] },
+    }
+    const inherited = standard([skillRow])
+    const legacy = standard([{ ...skillRow, config: { ...skillRow.config, watchMaxProjects: 4 } }])
+    const target = preset('preset-cordis', inherited, legacy)
+    target.composed = legacy
+    const editor = createEditor([target])
+    const { persisted } = await run(editor, options, {
+      managed: {
+        'preset-cordis': { wrote: configHash(legacy), from: configHash(inherited) },
+      },
+    })
+    expect(editor.writes.map((write) => write.id)).toEqual(['preset-cordis'])
+    expect(editor.writes[0]?.next).toEqual(inherited)
+    expect(target.override).toEqual({})
+    expect(persisted.at(-1) ?? {}).toEqual({})
   })
 
   it('is idempotent across a restart through the ownership record', async () => {
@@ -209,11 +216,7 @@ describe('question timeout derivation', () => {
   it('re-derives when the configured wait changes', async () => {
     const editor = createEditor([preset('preset-standard', standard([askRow]))])
     const first = await run(editor, options)
-    await run(
-      editor,
-      { timed: true, timeout: 30, skillWatchMaxProjects: 4 },
-      { managed: first.persisted.at(-1) },
-    )
+    await run(editor, { timed: true, timeout: 30 }, { managed: first.persisted.at(-1) })
     expect(askConfig(editor.writes[1]?.next ?? {})).toEqual({ mode: 'timed', timeout: 30 })
   })
 
@@ -244,16 +247,12 @@ describe('question timeout derivation', () => {
     const first = await run(editor)
     const second = await run(
       editor,
-      { timed: false, timeout: 240, skillWatchMaxProjects: 4 },
+      { timed: false, timeout: 240 },
       { managed: first.persisted.at(-1) },
     )
     expect(editor.writes[1]?.next).toEqual(inherited)
     expect(second.persisted.at(-1) ?? {}).toEqual({})
-    const stable = await run(
-      editor,
-      { timed: false, timeout: 240, skillWatchMaxProjects: 4 },
-      { managed: {} },
-    )
+    const stable = await run(editor, { timed: false, timeout: 240 }, { managed: {} })
     expect(stable.persisted).toHaveLength(0)
     expect(editor.writes).toHaveLength(2)
   })
@@ -515,21 +514,18 @@ describe('question timeout helpers', () => {
     expect(optionsFrom({ timeout: 45 }, { timeout: 300 })).toEqual({
       timed: true,
       timeout: 45,
-      skillWatchMaxProjects: 4,
     })
     expect(optionsFrom({}, { timed: false, timeout: 300 })).toEqual({
       timed: false,
       timeout: 300,
-      skillWatchMaxProjects: 4,
     })
   })
 
   it('defaults the options and reports no row or ownership', () => {
-    expect(resolveOptions()).toEqual({ timed: true, timeout: 300, skillWatchMaxProjects: 4 })
+    expect(resolveOptions()).toEqual({ timed: true, timeout: 300 })
     expect(resolveOptions({ timed: false, timeout: 0 })).toEqual({
       timed: false,
       timeout: 300,
-      skillWatchMaxProjects: 4,
     })
     expect(derivedConfig(standard([{ id: 'tool-fs' }]), options)).toBeUndefined()
     expect(timedPlugins('not-a-list', options)).toBeUndefined()

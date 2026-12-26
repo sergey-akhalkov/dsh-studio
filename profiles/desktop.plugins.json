@@ -6,7 +6,6 @@
     "@deepseek-ai/dsh-web-app",
     "@deepseek-ai/dsh-desktop-host",
     "@deepseek-ai/dsh-experimental-tool-worktree",
-    "@deepseek-ai/dsh-experimental-ralph-bundle",
     "@deepseek-ai/dsh-experimental-plugin-market-bundle",
     "@deepseek-ai/dsh-experimental-session-search",
     "@deepseek-ai/dsh-experimental-terminal-bundle",
@@ -17,11 +16,11 @@
     "@deepseek-ai/dsh-experimental-inspector-profile",
     "@deepseek-ai/dsh-timeline",
     "@deepseek-ai/dsh-session-auto-resume",
-    "@deepseek-ai/dsh-subagent-codex",
     "huashu-design",
     "answer-me-with-html",
+    "dsh-notify-me",
     "@dsh-studio/setup",
-    "dsh-notify-me"
+    "@deepseek-ai/dsh-subagent-codex"
   ],
   "plugins": {
     "dsh-studio-admin-indicator": true,
@@ -34,7 +33,7 @@
     "dsh-studio-hindsight": false,
     "dsh-studio-huashu-design": true,
     "dsh-studio-issue-triage": false,
-    "dsh-studio-loop-guard": false,
+    "dsh-studio-loop-guard": true,
     "dsh-studio-mcp-lazy": false,
     "dsh-studio-observability": false,
     "dsh-studio-openspec": false,
@@ -42,12 +41,13 @@
     "dsh-studio-question-timeout": false,
     "dsh-studio-refactoring": false,
     "dsh-studio-rtk": true,
-    "dsh-studio-rust": false,
+    "dsh-studio-rust": true,
     "dsh-studio-selection-sync": true,
     "dsh-studio-session-retro": false,
     "dsh-studio-telegram": false,
+    "dsh-studio-weekly-git-cleanup": false,
+    "dsh-studio-weekly-git-cleanup-lifecycle": true,
     "dsh-studio-working-principles": false,
-    "dsh-studio-worktrees": false,
     "preset-goal-validator": true
   }
 }

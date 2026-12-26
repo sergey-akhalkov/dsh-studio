@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-mcp-lazy",
-  "version": "11.0.0-rc18",
+  "version": "11.0.0-rc26",
   "description": "Lazy MCP: dormant stdio MCP servers behind two proxy tools, so a session pays no tool-schema cost for servers it never uses",
   "license": "MIT",
   "icon": "./icon.svg",
@@ -27,18 +27,18 @@
     "cordis.fragment.yml"
   ],
   "engines": {
-    "dsh": ">=0.3.0-rc.5"
+    "dsh": ">=0.4.0-rc.1"
   },
   "dependencies": {
     "@modelcontextprotocol/client": "2.2.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.2.1",
-    "@deepseek-ai/dsh-tools": "0.3.0-rc.5"
+    "@deepseek-ai/cordis": "~4.3.0",
+    "@deepseek-ai/dsh-tools": "0.4.0-rc.1"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.2.1",
-    "@deepseek-ai/dsh-tools": "0.3.0-rc.5"
+    "@deepseek-ai/cordis": "4.3.0",
+    "@deepseek-ai/dsh-tools": "0.4.0-rc.1"
   },
   "dsh": {
     "bundle": {

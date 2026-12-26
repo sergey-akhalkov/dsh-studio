@@ -349,7 +349,6 @@ function main(): number {
           'dsh-studio-goal-loop',
           'preset-goal-validator',
           'goal-round-driver',
-          'provider: codex',
           'preference: dark',
           'selectedDefault: cordis',
         ]) {

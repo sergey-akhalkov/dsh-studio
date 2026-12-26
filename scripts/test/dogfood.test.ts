@@ -401,6 +401,16 @@ describe('checkOwnerRowsPreserved retired owner rows', () => {
     expect(checkOwnerRowsPreserved(ids, '', '', new Set(), RETIRED_OWNER_ROWS)).toEqual([])
   })
 
+  it('accepts both retired worktrees row ids when they disappear or stay absent', () => {
+    const ids = ['dsh-setup-worktrees', 'dsh-studio-worktrees']
+    const worktreesRow =
+      "- id: dsh-studio-worktrees\n  name: '@dsh-studio/plugin-worktrees'\n  disabled: true\n"
+    expect(checkOwnerRowsPreserved(ids, worktreesRow, '', new Set(), RETIRED_OWNER_ROWS)).toEqual(
+      [],
+    )
+    expect(checkOwnerRowsPreserved(ids, '', '', new Set(), RETIRED_OWNER_ROWS)).toEqual([])
+  })
+
   it('accepts the retired live-jobs row when it disappears or stays absent', () => {
     const ids = ['dsh-studio-live-jobs']
     const liveJobsRow =

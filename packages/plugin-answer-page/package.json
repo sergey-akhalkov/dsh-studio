@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-answer-page",
-  "version": "11.0.0-rc18",
+  "version": "11.0.0-rc26",
   "description": "DSH adapter for the separately installed answer-me-with-html bundle: proactive trigger and offline workspace policy over the native skill and renderer",
   "license": "MIT",
   "icon": "./icon.svg",
@@ -27,15 +27,15 @@
     "cordis.fragment.yml"
   ],
   "engines": {
-    "dsh": ">=0.3.0-rc.5"
+    "dsh": ">=0.4.0-rc.1"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.2.1"
+    "@deepseek-ai/cordis": "~4.3.0"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.2.1",
-    "@deepseek-ai/dsh-skill": "0.3.0-rc.5",
-    "@deepseek-ai/dsh-system-prompt": "0.3.0-rc.5"
+    "@deepseek-ai/cordis": "4.3.0",
+    "@deepseek-ai/dsh-skill": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-system-prompt": "0.4.0-rc.1"
   },
   "dsh": {
     "bundle": {

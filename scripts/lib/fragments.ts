@@ -6,8 +6,10 @@ export interface FragmentRow {
   id: string
   /** Module specifier mounted by the row: the owning package or an approved adapter target. */
   name: string
-  /** Optional loader configuration for the row. */
-  config?: Record<string, unknown>
+  /** Optional loader configuration; a group row holds its nested entry list instead. */
+  config?: Record<string, unknown> | unknown[]
+  /** Mark the row as an always-active Cordis group, which plugin inventory omits from the Plugins page. */
+  group?: boolean
   /** Ship the row inactive; a profile patch enables it with `disabled: false`. */
   disabled?: boolean
 }
@@ -78,7 +80,13 @@ export function parseCompositionFragment(text: string, packageName: string): Com
     const at = `rows[${index}]`
     if (!isRecord(row)) throw new FragmentError(`${at} must be a mapping`)
     for (const key of Object.keys(row)) {
-      if (key !== 'id' && key !== 'name' && key !== 'config' && key !== 'disabled') {
+      if (
+        key !== 'id' &&
+        key !== 'name' &&
+        key !== 'config' &&
+        key !== 'group' &&
+        key !== 'disabled'
+      ) {
         throw new FragmentError(`${at}: unknown field "${key}"`)
       }
     }
@@ -100,9 +108,22 @@ export function parseCompositionFragment(text: string, packageName: string): Com
     if (seen.has(row.id)) throw new FragmentError(`${at}.id "${row.id}" is not unique`)
     seen.add(row.id)
     const generated: FragmentRow = { id: row.id, name: rowName }
+    if (row.group !== undefined) {
+      if (typeof row.group !== 'boolean') throw new FragmentError(`${at}.group must be a boolean`)
+      if (row.group) generated.group = true
+    }
     if (row.config !== undefined) {
-      if (!isRecord(row.config)) throw new FragmentError(`${at}.config must be a mapping`)
-      generated.config = row.config
+      if (row.group === true) {
+        if (!Array.isArray(row.config)) {
+          throw new FragmentError(`${at}.config must be an array for a group row`)
+        }
+        generated.config = row.config
+      } else {
+        if (!isRecord(row.config)) throw new FragmentError(`${at}.config must be a mapping`)
+        generated.config = row.config
+      }
+    } else if (row.group === true) {
+      throw new FragmentError(`${at}.config must be an array for a group row`)
     }
     if (row.disabled !== undefined) {
       if (typeof row.disabled !== 'boolean') {

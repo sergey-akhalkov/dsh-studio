@@ -406,7 +406,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "schemastery",
       "name": "Schemastery",
-      "usedBy": "Worktrees",
+      "usedBy": "Coordinator",
       "group": "bundled",
       "shape": "release",
       "pinned": "3.18.5",
@@ -416,12 +416,12 @@ export const INVENTORY: Inventory = {
         "package": "@deepseek-ai/schemastery"
       },
       "owner": {
-        "document": "packages/plugin-worktrees/package.json",
+        "document": "packages/plugin-coordinator/package.json",
         "field": "dependencies"
       },
       "update": {
         "class": "edit",
-        "command": "Edit the `@deepseek-ai/schemastery` range to `~{target}` in the worktrees and coordinator plugin manifests, then run `pnpm install`",
+        "command": "Edit the `@deepseek-ai/schemastery` range to `~{target}` in the coordinator plugin manifest, then run `pnpm install`",
         "followUp": [
           "Set the `schemastery` entry in `packages/plugin-dependencies/dependencies.yml` to `{target}` with range `~{target}` before regenerating.",
           "Run `pnpm build`, `pnpm gen`, and `pnpm validate:repo`."
@@ -436,7 +436,7 @@ export const INVENTORY: Inventory = {
       "group": "engine",
       "shape": "range",
       "pinned": null,
-      "range": ">=0.3.0-rc.5",
+      "range": ">=0.4.0-rc.1",
       "includePrerelease": true,
       "runtime": "dsh",
       "source": {
@@ -457,8 +457,8 @@ export const INVENTORY: Inventory = {
       },
       "risk": "The app owns the runtime; an update outside the window is unsupported and is reported as needs attention, never as current.",
       "covers": {
-        "@deepseek-ai/dsh-brand": "0.3.0-rc.5",
-        "@deepseek-ai/dsh-sdk-protocol": "0.3.0-rc.5"
+        "@deepseek-ai/dsh-brand": "0.4.0-rc.1",
+        "@deepseek-ai/dsh-sdk-protocol": "0.4.0-rc.1"
       }
     },
     {

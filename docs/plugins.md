@@ -1453,121 +1453,66 @@ The mockup check requires `pnpm design:mockups:check <name>` for every change.
 The validator is the repository script, not a tool the plugin installs; a project that installs the
 plugin without providing that repository command cannot complete the mockup check.
 
-## Worktrees panel
+## Removed worktrees plugin
 
-[`packages/plugin-worktrees`](../packages/plugin-worktrees) contributes one right-sidebar tab type
-(`sidebar://worktrees`) with a Start-page guide card. It opens on the current workspace's
-cleanup-first view: a measured linked size with a safe/review/in-use bar, a protected primary strip,
-selectable rows, and a bulk bar. `All workspaces` opens a vertical overview with per-workspace sizes
-and counts; `History` holds the sweep log and `Sweep now`; there is no peer `Report` segment and no
-horizontal workspace tab strip. `View changes` opens a read-only review of the commits outside the
-base branch and the working-tree changes, capped at 256 KiB / 2000 lines / 50 files across the
-response. The Host reads `git worktree list --porcelain` plus each checkout's status, merge-base,
-log, and birth time for the panel; the flagged-file, submodule, ignored-file, and nested-checkout
-proof is the deferred deep read. A per-workspace cache answers `list` and `overview` from a display
-snapshot, refreshed in the background after 30 s, and a deep snapshot, refreshed after 5 min, so a
-row carries `deep: false` until the deep facts land; such a row is review-only and never safe,
-eligible, or confirmable. The deep refresh excludes the display snapshot's paths that its fresh
-registration no longer lists, and a checkout containing one keeps `deep: false` without being read; it
-keeps the paths captured when the request answered, the paths an earlier list replacement dropped, the
-paths a reset after another removal or a manual sweep cleared, and the tombstones of every other
-repository that owns a checkout nested in this one; it reconciles those other registrations before its
-walk, so neither a list refresh landing during its identity check nor a replacement, reset, or
-cross-repository move that already dropped the snapshot can unlearn an old path. Reconciliation compares the fresh registration with every
-saved record, keeps `prunable` paths excluded, temporarily excludes an unreadable registration's whole
-last-known set (cleared only when a registration read re-confirms it, never by a display snapshot), and
-re-measures only the roots whose walk bounds moved. Agent pre-step admission only registers the workspace
-identity with no full facts read, and the routes-host list fallback without the inventory view reads fresh
-facts on every call; only the inventory cache serves `list` and `overview`. When the display snapshot is newer than the deep one, its
-status inventory is
-overlaid on the deep row, so a stale deep read cannot hide a detected edit; a deep row measured against
-another base is not merged. Every removal route verifies
-the path against a fresh registration read and reads its one candidate completely, and a turn that
-starts during the fingerprint withholds the confirmation, so the cached list is only a hint. No
-plugin-owned registry is authoritative, so a checkout changed outside DSH is reflected on the next
-read. It never modifies the existing workflow or OpenSpec plugins.
+The former in-repo `@dsh-studio/plugin-worktrees` bundle and its `dsh-studio-worktrees` row are
+removed. A profile patch entry on that row is inert; a profile that selected the standalone bundle
+removes it with `dsh plugin --profile <name> remove @dsh-studio/plugin-worktrees`. Its sweep reports
+already written under `~/.dsh-setup/worktree-reports/` are retained as history.
 
-The short version is here; the exact configuration, protection matrix, report format, delete
-contract, size cache, and routes are in [DETAIL.md](DETAIL.md).
+## Weekly Git cleanup
 
-| Key              | Default   | Meaning                                                        |
-| ---------------- | --------- | -------------------------------------------------------------- |
-| `staleDays`      | `7`       | Days without activity after which unfinished work is `stalled` |
-| `sweepAt`        | `"04:00"` | Local wall-clock time of the daily sweep                       |
-| `autoRemove`     | `managed` | `managed` (lane worktrees), `all`, or `off`                    |
-| `minIdleMinutes` | `15`      | Coupling window after creation or last activity                |
+[`packages/plugin-weekly-git-cleanup`](../packages/plugin-weekly-git-cleanup) is a Host-only,
+opt-in bootstrap for one Automation task. The setup mounts its `dsh-studio-weekly-git-cleanup` row
+disabled; enabling the row creates one active weekly Schedule task with a reused Session and the
+packaged Russian prompt. The plugin has no Client half, own timer, route, model tool, or Git
+cleanup code.
 
-**Disk usage.** The scan takes its checkout list from the workspace's cached display snapshot,
-verifies each path against a fresh registration read, and drops a moved path before the walk. The
-walk's roots and exclusions come from the one final listing the identity proof read, and a path the
-fresh registration no longer lists — including one nested inside a checkout the scan still measures, one
-an earlier list replacement dropped, one a reset after another removal cleared, or one another saved
-repository's tombstone remembers (its registration reconciliation also compares the saved display
-snapshot, and the record exists even for an enrolled repository without a list read) — is excluded
-from the parent walk, so its old directory is never opened. The walk records its last verified
-registration list, so a path that vanishes before any snapshot or reconciliation names it, or one
-first seen `prunable`, stays excluded on the next measurement. Every final-registration path is
-excluded too, so a checkout moved into the parent between the
-reads is counted once, and a path the final listing marks `prunable` is never a root and its old
-directory is never opened. The Host measures each checkout without following symlinks or junctions. It
-stops descending into another registered checkout root (that subtree belongs to its own workspace) and
-continues with the remaining files; a file count, elapsed-time limit, or unreadable directory marks the
-scan partial with its reason and never reports it as zero. Nested ownership alone does not. Measurements
-are cached per repository, so a pathname another repository measured neither serves nor retires them. The
-last value stays visible until `Rescan sizes` replaces it. Per-workspace totals sum linked checkouts
-only — the primary checkout has its own size and is never part of a reclaimable total.
+| Key                     | Default                                       | Meaning                                                                          |
+| ----------------------- | --------------------------------------------- | -------------------------------------------------------------------------------- |
+| `weekday`               | `1` (Monday)                                  | ISO weekday 1-7 of the weekly rule                                               |
+| `time`                  | `"04:00:00"`                                  | Local wall-clock time, `HH:MM` or `HH:MM:SS`                                     |
+| `timeZone`              | `"Europe/Moscow"`                             | IANA time zone of the weekly rule                                                |
+| `cwd`                   | omitted                                       | Directory of the first created Session; omission uses the Host project directory |
+| `agentPreset`           | omitted                                       | Preset of the first created Session; omission uses the Host default              |
+| `workspaceRegistryFile` | effective `$DSH_HOME/storages/workspace.json` | Absolute DSH JSON Workspace registry path rendered into the prompt               |
 
-**Safe automatic removal.** A sweep removes a checkout only when every commit of its branch is
-reachable from the base branch (`main`, else the primary checkout's branch), the status read is
-complete (`--untracked-files=all`, a bounded read that proves exhaustion, a per-command timeout),
-there is no uncommitted or untracked file, no populated submodule, and no `assume-unchanged` or
-`skip-worktree` file that differs from the index. It re-reads every condition immediately before each
-`git worktree remove`, never passes `--force`, and leaves the branch and its commits in place. A
-timed-out or truncated read, a populated submodule, and an unverified flagged file are unsafe: the
-checkout is kept, never treated as clean. Ignored files (for example a local `.env` or database) are
-not part of the status read and are not fingerprinted; an automatic sweep keeps a checkout that
-contains one, and removing it requires an explicitly acknowledged force delete. The default
-`managed` scope limits that exposure to agent-created lane worktrees, while `autoRemove: all`
-extends it to manual worktrees.
+The task target is `new_once`: the first delivery creates one conversation and every later weekly
+delivery reuses it. The prompt audits every Workspace registered in the current Host, removes only
+confirmed stalled (30 days), merged, clean and unprotected worktrees or local branches with
+`git worktree remove` without `--force` and `git branch -d` without `-D`, and escalates unmerged or
+ambiguous work to the owner in the same conversation with a recommendation to finish or consider
+deleting it. It never force-removes a dirty worktree, never deletes remote branches, and protects
+the primary and current checkouts, locked and detached worktrees, `.dsh/workflows/snapshots/`, and
+`.agents/worktrees/`.
 
-**Permanent versus advisory protection.** Permanent protections refuse every removal, including a
-confirmed manual delete: the primary checkout, a checkout under `.agents/worktrees/`, a Git-locked
-checkout, a workflow review snapshot under `.dsh/workflows/snapshots/` (detached ones included), a
-checkout whose directory contains another registered worktree or an independent Git checkout,
-including one under an ignored directory (an incomplete containment scan also refuses), and a
-workspace where an agent is executing a turn in this Host. A turn that starts after a confirmation
-was issued also refuses the removal; the check runs again before every direct removal. Advisory
-protections block only the automatic sweep and leave the explicit manual path: the `minIdleMinutes`
-window, a detached checkout, and the `managed` scope for a non-`lane-` branch.
+**Ownership and lifecycle.** The plugin records its binding in the machine-local
+`~/.dsh-setup/weekly-git-cleanup/` store. With the live Desktop/Web profile, disabling the plugin
+row pauses the task and marks it `paused-by-plugin`; re-enabling the row resumes the same task and
+its reused Session. Deselecting or removing the bundle, including uninstalling it, pauses an
+active task immediately and marks it `removing`; after a five-minute grace window without the
+bundle returning, the task and binding are deleted, and reinstalling later creates a fresh task
+and Session. The grace lets a live Plugin Manager update (remove, then install the replacement)
+reattach to the same task, reused Session, delivery history, and owner settings; the replacement
+prompt is still applied by compare-and-swap. The package also contributes the always-active
+`dsh-studio-weekly-git-cleanup-lifecycle` companion row, shipped as a Cordis group row with an
+empty entry list so the Plugins page lists only the opt-in worker row. It owns a root-scoped
+Loader observer and the removal grace timer, so removing a bundle whose worker row is already
+disabled, or removing it after a Host restart with that row disabled, still deletes the paused
+task. If an update installs a disabled replacement row, the companion sees that entry return,
+cancels the delete, and keeps the paused task for a later row enable. Normal Host shutdown and HMR/code replacement leave the task
+alone for the next activation. Deleting the task or editing its prompt in Automation tasks is
+respected: the plugin does not recreate a missing bound task or overwrite a prompt it adopted
+without proof of authorship. A failed removal deletion is retried on the next activation. If a
+live update's install phase outlasts the grace window, the old task is deleted and the new
+installation starts with a fresh task and Session.
 
-**Report path.** Every sweep attempts one report under the machine-local Host state directory
-`~/.dsh-setup/worktree-reports/<stable repository id>/<YYYYMMDDTHHMMSSmmmZ>.json` (the full local
-timestamp is in `at`, so the name is valid on Windows) with the trigger, base, and the removed, kept,
-and failed worktrees with the reason for each. The stable id combines the enrolled Git common
-directory's canonical path and filesystem identity; the Host writes no report files inside a checkout,
-so no checkout path or junction can redirect publication, pruning, or History. The last 14 recognized
-regular files are retained; a repository whose identity cannot be established writes nothing. A
-failed write is logged, never changes a removal
-decision, and stays in memory for the Host lifetime; History shows it even when no report file exists.
-
-**Review and delete.** `View changes` lists the commits outside the base branch and the working-tree
-changes with file stats and a unified diff, separates staged from unstaged content, marks truncated
-output, and names files it cannot review (a binary, a submodule, or a path that escapes the checkout
-through a symlink or junction). The review never writes to the checkout and stays readable when the
-loss set cannot be fingerprinted (unknown base, over-limit content, or an unverifiable file); force
-delete is then unavailable. A safe row — merged, clean, and outside every advisory protection — is
-preselected in the cleanup preview and removed by its final Remove action. A review row whose cached
-facts carry no deep read is resolved by the same complete candidate read; when it proves safe, the
-preview leads to the unconfirmed removal. Any other removable row
-opens the preview too: selecting it loads its review loss, the owner acknowledges the named loss, and
-the final action is the fingerprint-bound force delete. A row with no changed files or unmerged
-commits (for example a clean manual checkout) has no `View changes` control; select it in the preview
-and acknowledge the loss there. The confirmation names its commits outside the base branch and its
-uncommitted files, states that ignored files are also deleted, and warns when a detached checkout has
-no branch to keep its commits. The Host recomputes the fingerprint and refuses a mismatch with
-refreshed details. A permanent protection is applied before the confirmation and refuses even a
-matching one. The preview preselects safe rows, leaves review rows explicit, disables in-use and
-permanently protected rows, and reports each row's outcome for a partial bulk removal.
+The prompt is best-effort model behavior, not a deterministic Git safety gate: a model can make a
+mistake, another process can start work between check and removal, only JSON Workspace storage in
+the current Host is read, and current Session occupancy cannot be proven without a read-only
+helper. If a startup-only profile or its package is edited/removed while no Host is running, no
+plugin code executes to pause or delete the task; it must be paused or deleted in Automation tasks
+manually.
 
 ## Dependencies dashboard
 

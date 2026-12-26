@@ -25,6 +25,25 @@ describe('parseCompositionFragment', () => {
     expect(fragment.rows[0]?.disabled).toBe(true)
   })
 
+  it('keeps an always-active group row and its empty entry list', () => {
+    const fragment = parseCompositionFragment(
+      'rows:\n  - id: dsh-studio-example\n    group: true\n    config: []\n',
+      PACKAGE,
+    )
+    expect(fragment.rows).toEqual([
+      { id: 'dsh-studio-example', name: PACKAGE, group: true, config: [] },
+    ])
+  })
+
+  it('rejects a group row without an entry list', () => {
+    expect(() =>
+      parseCompositionFragment(
+        'rows:\n  - id: dsh-studio-example\n    group: true\n    config:\n      role: lifecycle\n',
+        PACKAGE,
+      ),
+    ).toThrow(/config must be an array for a group row/)
+  })
+
   it('rejects a non-boolean disabled flag', () => {
     expect(() =>
       parseCompositionFragment('rows:\n  - id: dsh-studio-example\n    disabled: 5\n', PACKAGE),

@@ -8,7 +8,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { dirname, join, relative, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 import { parse, stringify } from 'yaml'
 import { type FragmentRow, isHarnessRowName } from './fragments.ts'
 import { HINDSIGHT_PACKAGE } from './hindsight.ts'
@@ -361,12 +361,17 @@ export function computeGenerated(
     const manifest = JSON.parse(
       readFileSync(join(resolved, 'package.json'), 'utf8'),
     ) as PackageManifest
+    // In pnpm's virtual store a scoped package sits one level below its scope
+    // directory; sibling dependencies live beside that scope, not inside it.
+    const modulesDirectory = basename(dirname(resolved)).startsWith('@')
+      ? dirname(dirname(resolved))
+      : dirname(resolved)
     for (const child of Object.keys(manifest.dependencies ?? {})) {
       if (registryInstalled(child)) continue
       addRuntimeDependency(
         child,
         [
-          join(dirname(resolved), child),
+          join(modulesDirectory, child),
           join(resolved, 'node_modules', child),
           join('node_modules', child),
         ],
