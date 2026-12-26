@@ -10554,6 +10554,36 @@ export function apply(
               .then(async () => {
                 let outcome: RecordApplyOutcome
                 try {
+                  let attempts = 0
+                  for (;;) {
+                    const earlier = [
+                      ...(failedRecordApplications.get(inputSession)?.values() ?? []),
+                    ]
+                      .filter((entry) => entry.ticket < ticket && entry.workspace === workspace)
+                      .sort((left, right) => left.ticket - right.ticket)
+                    if (earlier.length === 0 || isCancelled()) break
+                    for (const entry of earlier) {
+                      const replayOutcome = await entry.replay(signal).catch(() => 'failed' as const)
+                      if (replayOutcome === 'applied' || replayOutcome === 'skipped') {
+                        forgetFailedRecordApplication(inputSession, entry.ticket)
+                      } else {
+                        break
+                      }
+                    }
+                    if (
+                      [...(failedRecordApplications.get(inputSession)?.values() ?? [])].every(
+                        (entry) => entry.ticket >= ticket || entry.workspace !== workspace,
+                      )
+                    ) {
+                      break
+                    }
+                    attempts += 1
+                    if (attempts >= 120) break
+                    await new Promise<void>((resolve) => {
+                      const timer = setTimeout(resolve, 25)
+                      timer.unref?.()
+                    })
+                  }
                   outcome = await runApplication(resolvedInput, deferredStop, signal, isCancelled)
                 } catch (error) {
                   publishListenerError(workspace, error)
