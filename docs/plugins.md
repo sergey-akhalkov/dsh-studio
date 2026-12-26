@@ -1463,7 +1463,7 @@ removed. A profile patch entry on that row is inert; a profile that selected the
 removes it with `dsh plugin --profile <name> remove @dsh-studio/plugin-worktrees`. Its sweep reports
 already written under `~/.dsh-setup/worktree-reports/` are retained as history.
 
-## Weekly Git cleanup
+## Git cleanup
 
 [`packages/plugin-weekly-git-cleanup`](../packages/plugin-weekly-git-cleanup) is a Host-only,
 opt-in bootstrap for one Automation task. The setup mounts its `dsh-studio-weekly-git-cleanup` row

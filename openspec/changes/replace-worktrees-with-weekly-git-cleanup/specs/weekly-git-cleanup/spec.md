@@ -57,10 +57,10 @@ as a plugin. Disabling the worker row SHALL pause its bound task. Bundle deselec
 SHALL pause immediately and delete after a grace window unless the worker entry returns. Host
 shutdown and HMR replacement SHALL leave the task for the next activation.
 
-#### Scenario: Plugins page shows one Weekly Git cleanup row
+#### Scenario: Plugins page shows one Git cleanup row
 
 - **WHEN** the setup bundle is installed and the Plugins page lists plugin rows
-- **THEN** only the opt-in worker row appears as Weekly Git cleanup, and the lifecycle companion
+- **THEN** only the opt-in worker row appears as Git cleanup, and the lifecycle companion
   runs as a group row that the inventory omits from that list
 
 #### Scenario: Plugin row is disabled and re-enabled
