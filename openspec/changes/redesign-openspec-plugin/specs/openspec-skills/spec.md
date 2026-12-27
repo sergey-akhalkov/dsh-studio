@@ -426,6 +426,21 @@ The managed block SHALL describe optional report/prototype use through the effec
 - **THEN** the current answer remains in chat
 - **AND** an earlier report is not presented as the current result
 
+### Requirement: Persistent page suspension through managed context
+
+The managed block SHALL persist an acknowledged `stop answer pages` control in a session-scoped marker under `<workspace>/.tmp/answers/.controls/`, keyed by `DSH_SESSION_ID`, and MUST consult it before every later report write, card, or link. An explicit one-reply page request renders only that reply and leaves the marker intact.
+
+#### Scenario: Context reset keeps suspension
+
+- **WHEN** a later reply in the same session no longer has the original control message in context
+- **THEN** the lead checks the session-scoped marker before planning a report
+- **AND** an existing marker keeps the reply text-only without report rewrites, cards, or links
+
+#### Scenario: One-reply request does not clear suspension
+
+- **WHEN** an explicit one-reply page request is served during suspension
+- **THEN** the marker remains and later replies still obey the suspension
+
 ### Requirement: Confined verified illustrative reports
 
 The managed report guidance SHALL restrict lead-authored drafts, HTML, and renderer state to `<workspace>/.tmp/answers/`, with containment checks and sanitization of visible and embedded source. It MUST require project-faithful, synthetic, labelled prototypes with bounded predetermined states where useful, and verification before claiming successful presentation. It MUST NOT authorize implementation or Codex writes.

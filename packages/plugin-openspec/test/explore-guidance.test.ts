@@ -49,6 +49,18 @@ describe('managed Explore guidance asset', () => {
     expect(guidance).toContain(
       'Re-check the conversation for an earlier `stop answer pages` before planning any report write',
     )
+    expect(guidance).toContain(
+      'create a session-scoped marker at `<workspace>/.tmp/answers/.controls/<DSH_SESSION_ID>.pages-suspended`',
+    )
+    expect(guidance).toContain('require the session id to contain no path separators or `..`')
+    expect(guidance).toContain('read `DSH_SESSION_ID` and check that marker')
+    expect(guidance).toContain(
+      'automatic pages stay suspended even when earlier chat turns are no longer in your context',
+    )
+    expect(guidance).toContain('leaves the marker in place')
+    expect(guidance).toContain(
+      'Do not remove the marker after that reply; a new session has a different id',
+    )
     expect(guidance).toContain('Do not start implementation during Explore')
     expect(guidance).toContain(
       'If Codex is unavailable, fails, times out, or returns no usable answer',

@@ -386,6 +386,28 @@ The block SHALL require the complete usable Codex draft verbatim beneath a Codex
 - **WHEN** the guidance requests a Codex call
 - **THEN** model selection remains with native route configuration rather than being embedded in the guidance
 
+### Requirement: Persistent page suspension control
+
+The block SHALL persist an acknowledged `stop answer pages` control in a session-scoped marker at `<workspace>/.tmp/answers/.controls/<DSH_SESSION_ID>.pages-suspended` so suspension survives context changes or compaction. Every later Explore reply MUST check that marker before planning any report write, card, or link. An explicit one-reply page request renders only that reply and MUST leave the marker in place.
+
+#### Scenario: Suspension is recorded
+
+- **WHEN** the user says `stop answer pages`
+- **THEN** the lead creates the session-scoped marker, rejecting path separators or `..` in the session id
+- **AND** it acknowledges that automatic pages remain suspended until the session ends
+
+#### Scenario: Earlier suspension survives lost chat context
+
+- **WHEN** a later Explore reply in the same session plans a report while earlier chat turns are no longer in context
+- **THEN** the lead reads `DSH_SESSION_ID` and checks the marker before writing, presenting, or linking anything
+- **AND** an existing marker keeps that reply text-only without a report rewrite, card, or link
+
+#### Scenario: One-reply page keeps the marker
+
+- **WHEN** automatic pages are suspended and the current reply explicitly requests one page
+- **THEN** the lead may render only that reply
+- **AND** the marker remains for later replies
+
 ### Requirement: Optional compatible HTML reports
 
 The block SHALL permit optional lead-owned `answer-me-with-html` reports and prototypes only when the resolved skill is compatible with offline, confined, bounded rendering. It MUST respect local precedence and page controls, preserve chat on incompatibility, and leave reports untouched for text-only, minor, or suspended-page replies unless the current reply itself explicitly requests a page.
