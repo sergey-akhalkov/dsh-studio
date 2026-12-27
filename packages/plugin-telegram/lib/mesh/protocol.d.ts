@@ -33,6 +33,7 @@ export interface ConnectorEvent {
     readonly title?: string;
     readonly text?: string;
     readonly turn?: number;
+    readonly notify?: boolean;
     readonly createdAt: number;
 }
 /** One option of a relayed user question. */
