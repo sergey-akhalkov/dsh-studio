@@ -1,5 +1,4 @@
 import { execFileSync, spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -2683,10 +2682,14 @@ describe('session-retro publication', () => {
 })
 
 describe('session-retro quiet-window safety', () => {
-  it('does not close an issue when the fourth window has only a portable approval', async () => {
+  it('closes a quiet issue when only removed Workflows review records exist', async () => {
     const root = await tempRepo()
     const fake = new FakeGitHub()
-    const issue = fake.seed({ number: 11, labels: ['retro'], body: '' })
+    const issue = fake.seed({
+      number: 11,
+      labels: ['retro'],
+      body: '<!-- dsh-studio:retro-key=idea-quiet-review-gap -->',
+    })
     const window = firstWindow()
     await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
     await writeRepoFile(
@@ -2694,7 +2697,6 @@ describe('session-retro quiet-window safety', () => {
       'openspec/changes/change-a/tasks.md',
       '# Tasks\n\n- [x] 1.1 Add a test\n',
     )
-    const taskId = createHash('sha256').update('Add a test').digest('hex').slice(0, 16)
     await writeRepoFile(
       root,
       'openspec/changes/change-a/reviews/approval.json',
@@ -2702,12 +2704,17 @@ describe('session-retro quiet-window safety', () => {
         rule: 'task-review',
         change: 'change-a',
         scope: 'task',
-        taskId,
+        taskId: 't1',
         digest: 'a'.repeat(64),
         verdict: 'PASS',
         findings: [],
         time: '2026-12-06T10:00:00.000Z',
       })}\n`,
+    )
+    await writeRepoFile(
+      root,
+      '.dsh/workflows/records/task-review/change-a/tasks/finding.json',
+      '{ not json',
     )
     fake.changes = ['change-a']
     quietProgress(root, window)
@@ -2718,205 +2725,16 @@ describe('session-retro quiet-window safety', () => {
         until: Date.parse(window.to),
       })
     ).digest
-    expect(digest.complete).toBe(false)
-    expect(digest.gaps.join(' ')).toContain('portable approval only')
+    expect(digest.complete).toBe(true)
+    expect(digest.gaps).toEqual([])
 
     const planFile = await writePlan(root, planFor(window, [], { fullyObserved: digest.complete }))
     const { result, error } = runPublish(fake, root, planFile)
     expect(error).toBeUndefined()
-    expect(result?.closed).toEqual([])
-    expect(issue.state).toBe('OPEN')
-    expect(issue.comments).toEqual([])
-  })
-
-  it('does not close when a full record covers one task and another task has only its approval', async () => {
-    const root = await tempRepo()
-    const fake = new FakeGitHub()
-    const issue = fake.seed({ number: 11, labels: ['retro'], body: '' })
-    const window = firstWindow()
-    await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
-    await writeRepoFile(
-      root,
-      'openspec/changes/change-a/tasks.md',
-      '# Tasks\n\n- [x] 1.1 Add a test\n- [x] 1.2 Add a fixture\n',
-    )
-    const taskOf = (text: string): string =>
-      createHash('sha256').update(text).digest('hex').slice(0, 16)
-    const digestValue = 'a'.repeat(64)
-    const record = (taskId: string): string =>
-      `${JSON.stringify({
-        rule: 'task-review',
-        change: 'change-a',
-        scope: 'task',
-        taskId,
-        digest: digestValue,
-        verdict: 'PASS',
-        findings: [],
-        time: '2026-12-06T10:00:00.000Z',
-      })}\n`
-    // Task A has only its committed approval; task B also keeps its full local
-    // record. A window-wide full-review flag would accept the pair.
-    await writeRepoFile(
-      root,
-      'openspec/changes/change-a/reviews/a.json',
-      record(taskOf('Add a test')),
-    )
-    await writeRepoFile(
-      root,
-      '.dsh/workflows/records/task-review/change-a/tasks/b.json',
-      record(taskOf('Add a fixture')),
-    )
-    quietProgress(root, window)
-
-    const digest = (
-      await collectEvidence(completedSessionsQuery(root, []), {
-        repoRoot: root,
-        until: Date.parse(window.to),
-      })
-    ).digest
-    expect(digest.complete).toBe(false)
-    expect(digest.gaps.join(' ')).toContain('portable approval only')
-
-    const planFile = await writePlan(root, planFor(window, [], { fullyObserved: digest.complete }))
-    const { result, error } = runPublish(fake, root, planFile)
-    expect(error).toBeUndefined()
-    expect(result?.closed).toEqual([])
-    expect(issue.state).toBe('OPEN')
-    expect(issue.comments).toEqual([])
-  })
-
-  it('does not close when bounding makes two distinct review findings indistinguishable', async () => {
-    const root = await tempRepo()
-    const fake = new FakeGitHub()
-    const issue = fake.seed({ number: 11, labels: ['retro'], body: '' })
-    const window = firstWindow()
-    const prefix = 'The same finding text up to the detail bound '.padEnd(210, 'x')
-    await writeRepoFile(
-      root,
-      '.dsh/workflows/records/task-review/change-x/tasks/t1.json',
-      `${JSON.stringify({
-        rule: 'task-review',
-        change: 'change-x',
-        scope: 'task',
-        taskId: 't1',
-        digest: 'b'.repeat(64),
-        verdict: 'FINDINGS',
-        findings: [
-          {
-            class: 'missing-test',
-            title: 'A shared prefix',
-            evidence: `${prefix} first.`,
-            fix: 'Same fix.',
-          },
-          {
-            class: 'missing-test',
-            title: 'A shared prefix',
-            evidence: `${prefix} renewed.`,
-            fix: 'Same fix.',
-          },
-        ],
-        time: '2026-12-06T10:00:00.000Z',
-      })}\n`,
-    )
-    quietProgress(root, window)
-
-    const digest = (
-      await collectEvidence(completedSessionsQuery(root, []), {
-        repoRoot: root,
-        until: Date.parse(window.to),
-      })
-    ).digest
-    expect(digest.complete).toBe(false)
-    expect(digest.gaps.join(' ')).toContain('indistinguishable after bounding')
-
-    const planFile = await writePlan(root, planFor(window, [], { fullyObserved: digest.complete }))
-    const { result, error } = runPublish(fake, root, planFile)
-    expect(error).toBeUndefined()
-    expect(result?.closed).toEqual([])
-    expect(issue.state).toBe('OPEN')
-    expect(issue.comments).toEqual([])
-  })
-
-  it('does not close on an undated review that may belong to the window', async () => {
-    const root = await tempRepo()
-    const fake = new FakeGitHub()
-    const issue = fake.seed({ number: 11, labels: ['retro'], body: '' })
-    const window = firstWindow()
-    await writeRepoFile(
-      root,
-      '.dsh/workflows/records/task-review/change-x/tasks/undated.json',
-      `${JSON.stringify({
-        rule: 'task-review',
-        change: 'change-x',
-        scope: 'task',
-        taskId: 't1',
-        digest: 'c'.repeat(64),
-        verdict: 'FINDINGS',
-        findings: [{ class: 'missing-test', title: 'A repeat that cannot be dated' }],
-      })}\n`,
-    )
-    quietProgress(root, window)
-
-    const digest = (
-      await collectEvidence(completedSessionsQuery(root, []), {
-        repoRoot: root,
-        until: Date.parse(window.to),
-      })
-    ).digest
-    expect(digest.complete).toBe(false)
-    expect(digest.gaps.join(' ')).toContain('may belong to this window')
-
-    const planFile = await writePlan(root, planFor(window, [], { fullyObserved: digest.complete }))
-    const { result, error } = runPublish(fake, root, planFile)
-    expect(error).toBeUndefined()
-    expect(result?.closed).toEqual([])
-    expect(issue.state).toBe('OPEN')
-    expect(issue.comments).toEqual([])
-  })
-
-  it('does not close an issue when the only repeat example was dropped from its class', async () => {
-    const root = await tempRepo()
-    const fake = new FakeGitHub()
-    const issue = fake.seed({ number: 11, labels: ['retro'], body: '' })
-    const window = firstWindow()
-    const findings = ['A', 'B', 'C', 'D'].map((title) => ({
-      severity: 'P1',
-      class: 'missing-test',
-      title,
-      evidence: 'e',
-      fix: 'f',
-    }))
-    await writeRepoFile(
-      root,
-      '.dsh/workflows/records/task-review/change-x/tasks/t1.json',
-      `${JSON.stringify({
-        rule: 'task-review',
-        change: 'change-x',
-        scope: 'task',
-        taskId: 't1',
-        digest: 'b'.repeat(64),
-        verdict: 'FINDINGS',
-        findings,
-        time: '2026-12-06T10:00:00.000Z',
-      })}\n`,
-    )
-    quietProgress(root, window)
-
-    const digest = (
-      await collectEvidence(completedSessionsQuery(root, []), {
-        repoRoot: root,
-        until: Date.parse(window.to),
-      })
-    ).digest
-    expect(digest.complete).toBe(false)
-    expect(digest.gaps.join(' ')).toContain('dropped from their class')
-
-    const planFile = await writePlan(root, planFor(window, [], { fullyObserved: digest.complete }))
-    const { result, error } = runPublish(fake, root, planFile)
-    expect(error).toBeUndefined()
-    expect(result?.closed).toEqual([])
-    expect(issue.state).toBe('OPEN')
-    expect(issue.comments).toEqual([])
+    expect(result?.closed).toEqual([11])
+    expect(issue.state).toBe('CLOSED')
+    expect(issue.comments).toHaveLength(1)
+    expect(issue.comments[0]).toContain('retro:one-off')
   })
 
   it('does not close an issue when the only repeat is beyond the owner excerpt bound', async () => {

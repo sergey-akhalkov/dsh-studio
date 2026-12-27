@@ -12,7 +12,7 @@ description: >
 Issue triage is one run over the open issue backlog: check the tools, read the issues, attach
 evidence to one verdict each, close only what is provably done, cluster the rest into a bounded set
 of change drafts, and report. It never implements a fix and never opens a change on its own: the
-owner promotes a draft, and the normal intake decides the spec.
+owner promotes a draft, and the normal OpenSpec propose workflow decides readiness.
 
 ## When to use it
 
@@ -121,7 +121,7 @@ A proposal is a draft, not a change. Write `requirements.md` (users, problem, ou
 constraints, and acceptance criteria), `architecture.md` (the architecture and its decisions, with
 alternatives and trade-offs), `interface.md` (the exact commands, paths, inputs, outputs, and failure
 shapes), `proposal.md`, `design.md`, `specs/<capability>/spec.md`, and `tasks.md` under
-`.dsh/workflows/drafts/<name>/`, and write nothing under `openspec/changes/`. Each draft's
+`.dsh/issue-triage/drafts/<name>/`, and write nothing under `openspec/changes/`. Each draft's
 `proposal.md` carries one `Fixes #<n>` line per issue, on its own line; that line is what closes the
 issue at the later release.
 
@@ -135,7 +135,7 @@ You are preparing one change draft for the issue-triage run.
 Cluster: <cluster name>. Issues: #<n>, #<n>.
 Lead's evidence (do not re-verify GitHub): <verdicts and the commands behind them>.
 Read-only inputs: the issue bodies below, the repository, and the existing `openspec/specs/`.
-Write exactly these files under `.dsh/workflows/drafts/<name>/`:
+Write exactly these files under `.dsh/issue-triage/drafts/<name>/`:
 - requirements.md: users, problem, outcomes, non-goals, constraints, and acceptance criteria (at least 200 bytes).
 - architecture.md: the architecture and the decisions that shape it, with alternatives and their trade-offs.
 - interface.md: the exact commands, paths, inputs, outputs, and failure shapes.
@@ -195,10 +195,9 @@ Deferred: the triage run drafts at most three changes. Verdict `deferred`; rank 
 This issue stays open and is next in line when a slot frees.
 ```
 
-Promotion is the owner's decision, taken after the report. The agent then invokes
-`openspec new change <name>` through the Harness shell tool, because that call is what the intake
-gate matches; a direct CLI invocation outside the Harness session does not start the intake and is
-not the promotion path. The intake's approval decides the spec before implementation.
+Promotion is the owner's decision, taken after the report. The lead then invokes the packaged
+OpenSpec propose workflow (`openspec-propose`) and carries the draft into its artifacts. The propose
+workflow's independent spec review decides readiness before implementation.
 
 ## Report
 
@@ -219,8 +218,8 @@ deferred, C closed`), and the decisions the owner must make: which drafts to pro
 - No implementation inside the run: a fix is a promoted change, never an ad-hoc edit.
 - Do not open a change for an `invalid`, `needs-info`, or `deferred` issue, and do not close an
   `invalid` one without the owner's recorded answer.
-- A draft lives under `.dsh/workflows/drafts/` until the owner promotes it; deleting it is safe and
-  never touches a change.
+- A draft lives under `.dsh/issue-triage/drafts/` until the owner promotes it; deleting it is safe
+  and never touches a change.
 
 ## Failure modes
 
@@ -232,8 +231,8 @@ deferred, C closed`), and the decisions the owner must make: which drafts to pro
 | The inventory returns exactly the limit | raise the limit and read again; judge only the complete backlog       |
 | More valid issues than the cap            | draft three, defer the rest with deferral comments                            |
 | The marker already exists                 | skip the comment; the run is idempotent                                       |
-| A worker proposes a change directory      | discard it; drafts live only under `.dsh/workflows/drafts/`                   |
-| Intake refuses the promotion              | record the refusal; the owner's approval decides the spec, not the run        |
+| A worker proposes a change directory      | discard it; drafts live only under `.dsh/issue-triage/drafts/`                |
+| Spec review finds blocking gaps           | record the findings; independent spec review decides readiness, not the run   |
 | A verdict rests on a text claim           | downgrade to `needs-info` and name the missing command                        |
 | A duplicate's canonical issue is closed   | keep it open as `needs-change` and name the release that fixed it, or ask     |
 

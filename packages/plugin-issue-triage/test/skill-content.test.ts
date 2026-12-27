@@ -104,19 +104,22 @@ describe('issue-triage skill content', () => {
     )
   })
 
-  it('writes drafts instead of changes and promotes through the Harness shell intake', () => {
+  it('writes drafts instead of changes and promotes through the packaged OpenSpec propose workflow', () => {
     expect(prose).toContain('A proposal is a draft, not a change')
     for (const draft of ['requirements.md', 'architecture.md', 'interface.md']) {
       expect(prose, draft).toContain(draft)
     }
     expect(prose).toContain(
-      'under `.dsh/workflows/drafts/<name>/`, and write nothing under `openspec/changes/`',
+      'under `.dsh/issue-triage/drafts/<name>/`, and write nothing under `openspec/changes/`',
     )
-    expect(prose).toContain('invokes `openspec new change <name>` through the Harness shell tool')
+    expect(prose).toContain('invokes the packaged OpenSpec propose workflow')
+    expect(prose).toContain('carries the draft into its artifacts')
     expect(prose).toContain(
-      'a direct CLI invocation outside the Harness session does not start the intake',
+      "The propose workflow's independent spec review decides readiness before implementation",
     )
-    expect(prose).toContain("The intake's approval decides the spec before implementation")
+    expect(skill).not.toContain('.dsh/workflows/drafts')
+    expect(prose).not.toContain('intake gate')
+    expect(skill).not.toContain('openspec new change')
   })
 
   it('makes every GitHub write lead-only, marked, and idempotent', () => {
@@ -136,7 +139,7 @@ describe('issue-triage skill content', () => {
     const brief = skill.slice(start, end)
     expect(brief).toContain('```text')
     expect(brief).toContain('Forbidden: any `gh` command, any GitHub write')
-    expect(brief).toContain('`.dsh/workflows/drafts/<name>/`')
+    expect(brief).toContain('`.dsh/issue-triage/drafts/<name>/`')
     expect(brief).toContain('any file under `openspec/changes/`')
     for (const draft of ['requirements.md', 'architecture.md', 'interface.md']) {
       expect(brief, draft).toContain(draft)

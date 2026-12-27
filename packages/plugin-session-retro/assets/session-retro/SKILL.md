@@ -93,21 +93,19 @@ It has these fields:
 
 - `window` — the frozen window;
 - `complete` and `gaps` — whether every source was readable and joinable;
-- `coverage` — per source (`sessions`, `reviews`, `checkpoints`, `changes`): examined, empty,
-  missing, unreadable, omitted, and, for checkpoints, unbound records and for reviews, undated ones;
+- `coverage` — per source (`sessions`, `checkpoints`, `changes`): examined, empty, missing,
+  unreadable, omitted, and, for checkpoints, unbound records;
 - `sessions` — selection counters, skipped inherited and processed events, recorded usage;
 - `ownerFeedback` — bounded direct-owner excerpts with an opaque session reference;
 - `injectedMessages` — non-owner messages counted, never quoted;
 - `toolErrors` — failed tool calls linked by call id, with a bounded per-tool count;
-- `findings` — review-finding classes with counts and bounded distinct examples carrying the change,
-  the review phase, evidence, and fix;
 - `checkpoints` — session reference, outcome, bottleneck action, remedy targets, and turn;
-- `changes` — active and archived changes with `Fixes`, active scope, and review completeness;
+- `changes` — active and archived changes with `Fixes`, active scope, and checked-task counts;
 - `omitted` — examples dropped by the 32 KiB bound.
 
 Read it once. Do not search the session corpus yourself, do not ask for a transcript, and do not treat
-one finding class as a cause: `missing-test (142)` is not a proposal until the evidence shows the
-shared trigger, the intervention, and what could have caught it earlier.
+a count, a shared file, or a single excerpt as a cause: an aggregate alone is not a proposal until the
+evidence shows the shared trigger, the intervention, and what could have caught it earlier.
 
 The public Evidence section may contain only aggregate counts, repository facts, and a synthetic
 example. Never put a session quote in it. The publisher rejects any paired quotation — straight or
@@ -126,9 +124,9 @@ One synthesis over the whole digest. For each candidate, state:
 3. an acceptance check — a fixture or action and its expected result — including the case that
    previously escaped.
 
-Drop a candidate whose public facts cannot be established without local sessions, review records, or
-`.dsh` state: withhold it and report it privately. A finding class, a shared file, or a count alone
-never justifies a proposal; the evidence must show the cause the intervention addresses.
+Drop a candidate whose public facts cannot be established without local sessions or `.dsh` state:
+withhold it and report it privately. A count, a shared file, or a single excerpt alone never justifies
+a proposal; the evidence must show the cause the intervention addresses.
 
 Merge candidates with the same cause and intervention. Rank them by observed user impact,
 independent support, and avoidable rework. Use time or token figures only when the digest recorded
@@ -214,7 +212,7 @@ window, so a reader cannot tell an undeclared window from an unloaded panel.
 
 ## Evidence
 
-Two completed windows and three review findings of class `missing-test` name the same trigger. The
+Two completed windows and three direct owner corrections name the same trigger. The
 synthetic condition: a manifest without an `engines.node` field renders the blank cell.
 
 ## Proposed change

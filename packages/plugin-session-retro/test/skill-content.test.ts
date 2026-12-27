@@ -71,21 +71,22 @@ describe('session-retro skill content', () => {
     expect(prose).toContain('Do not search the session corpus yourself')
     expect(prose).toContain('do not ask for a transcript')
     expect(prose).toContain('`complete` and `gaps`')
-    expect(prose).toContain('per source (`sessions`, `reviews`, `checkpoints`, `changes`)')
+    expect(prose).toContain('per source (`sessions`, `checkpoints`, `changes`)')
+    expect(prose).not.toContain('undated')
     expect(prose).toContain('only aggregate counts, repository facts, and a synthetic')
     expect(prose).toContain('The publisher rejects any paired quotation')
   })
 
-  it('requires one synthesis and refuses a finding class as a proposal', () => {
+  it('requires one synthesis and refuses an aggregate as a proposal', () => {
     expect(prose).toContain('One synthesis over the whole digest')
     expect(prose).toContain(
       'the earliest practical intervention, its trigger, and the repository component it touches',
     )
     expect(prose).toContain('an acceptance check — a fixture or action and its expected result')
     expect(prose).toContain(
-      'A finding class, a shared file, or a count alone never justifies a proposal',
+      'A count, a shared file, or a single excerpt alone never justifies a proposal',
     )
-    expect(prose).toContain('`missing-test (142)` is not a proposal')
+    expect(prose).toContain('an aggregate alone is not a proposal')
     expect(prose).toContain('Merge candidates with the same cause and intervention')
     expect(prose).toContain('Rank them by observed user impact')
   })

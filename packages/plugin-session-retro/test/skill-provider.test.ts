@@ -334,7 +334,7 @@ describe('session-retro plugin', () => {
       processed?: unknown
     }
     expect(digest.window.to).toBe('2026-12-08T00:00:00.000Z')
-    expect(digest.coverage).toHaveLength(4)
+    expect(digest.coverage).toHaveLength(3)
     expect(digest.sessions.examined).toBe(0)
     // Positions stay out of the digest and out of the rendered model text.
     expect(digest.processed).toBeUndefined()

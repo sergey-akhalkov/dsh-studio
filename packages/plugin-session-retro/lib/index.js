@@ -302,7 +302,7 @@ const OUTPUT = {
 export function buildEvidenceTool(query) {
     return {
         name: EVIDENCE_TOOL,
-        description: 'Collect the bounded evidence digest for one session-retrospective window. Returns session coverage counters, direct owner-message excerpts (redacted and truncated), tool-error counts, review-finding classes with bounded examples, checkpoints, change context, and coverage gaps. Stores the event positions for the next run privately, outside the model text; the bundled publisher consumes them. Never returns a transcript. Call once per window; do not call it during registration.',
+        description: 'Collect the bounded evidence digest for one session-retrospective window. Returns session coverage counters, direct owner-message excerpts (redacted and truncated), tool-error counts, checkpoints, change context, and coverage gaps. Stores the event positions for the next run privately, outside the model text; the bundled publisher consumes them. Never returns a transcript. Call once per window; do not call it during registration.',
         parameters: {
             type: 'object',
             properties: {
