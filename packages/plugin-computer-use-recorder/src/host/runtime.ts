@@ -4,7 +4,13 @@ import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promis
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
-import type { ProcessRunner, RecordingConfig, RuntimePaths, RuntimeProvider } from './contracts.js'
+import type {
+  ProcessResult,
+  ProcessRunner,
+  RecordingConfig,
+  RuntimePaths,
+  RuntimeProvider,
+} from './contracts.js'
 import { RecorderError } from './errors.js'
 
 interface RuntimeAsset {
@@ -50,8 +56,8 @@ export function resolveRuntimePaths(
 
 /** Verify the pinned executables actually expose the capture and encoder contract. */
 export async function qualifyRuntime(paths: RuntimePaths, runner: ProcessRunner): Promise<void> {
-  let ffmpeg
-  let gifski
+  let ffmpeg: ProcessResult
+  let gifski: ProcessResult
   try {
     ffmpeg = await runner.run(paths.ffmpeg, ['-hide_banner', '-h', 'filter=gfxcapture'], {
       timeoutMs: 5_000,
