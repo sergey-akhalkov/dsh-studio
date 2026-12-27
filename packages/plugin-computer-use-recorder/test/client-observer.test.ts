@@ -170,7 +170,7 @@ describe('recorder Client observer', () => {
     expect(preview.presentedFps!).toBeGreaterThan(25)
     expect(preview.presentedFps!).toBeLessThan(35)
     expect(preview.maxGapMs).toBe(33)
-    expect(preview.sampleMs).toBeGreaterThan(1_500)
+    expect(preview.sampleMs).toBeGreaterThanOrEqual(2_000)
     panel.advanceClock(3_000)
     await new Promise((resolve) => setTimeout(resolve, 280))
     const stalled = panel.calls[panel.calls.length - 1] as {

@@ -1,5 +1,6 @@
 import {
   type ClientReport,
+  MIN_PREFLIGHT_MS,
   type PreviewReport,
   REPORT_PATH,
   REPORT_PROTOCOL,
@@ -61,7 +62,8 @@ function telemetrySample(
 ): { presentedFps: number | null; maxGapMs: number | null; sampleMs: number } {
   const current = telemetryOf(video)
   ensureFrameLoop(video)
-  const windowStart = now - 2_000
+  // Keep enough history that pruning still leaves the required minimum sample span.
+  const windowStart = now - (MIN_PREFLIGHT_MS + 1_000)
   while (current.stamps.length > 0 && current.stamps[0]! < windowStart) current.stamps.shift()
   if (current.stamps.length < 2) return { presentedFps: null, maxGapMs: null, sampleMs: 0 }
   const first = current.stamps[0]!
