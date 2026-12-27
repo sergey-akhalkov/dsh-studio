@@ -229,8 +229,9 @@ One run turns the open GitHub issues into one verdict each — `tracked`, `shipp
 command or the canonical issue number that proves it. Only duplicates and already-fixed issues close,
 each with a comment; an `invalid` verdict waits for the owner's recorded answer. The valid
 `needs-change` issues are clustered by the paths they touch and capped at three change drafts per
-run, written under `.dsh/workflows/drafts/`; promotion invokes `openspec new change <name>` through
-the Harness shell, so the normal intake decides the spec before implementation. The lead makes every
+run, written under `.dsh/issue-triage/drafts/<name>/`; after the owner promotes a draft, the lead
+invokes the packaged OpenSpec propose workflow and carries the draft into its artifacts, where the
+independent spec review decides readiness before implementation. The lead makes every
 GitHub write, marked `<!-- dsh-studio:change=<name> -->` and skipped on a rerun (a legacy
 `<!-- dsh-setup:change=<name> -->` comment counts as the same marker); a subagent writes
 only its own draft directory. The run needs an authenticated `gh` and the `openspec` CLI, and stops
@@ -573,24 +574,23 @@ profile's `cordis.patch.yml`, then start a fresh session. The run needs an authe
 `root` object), and the three labels `retro`, `retro:repeat`, and `retro:hot`. Create each missing
 label once with `gh label create <name> --description "Session retrospective"`. The
 `session_retro_publish(action: "preflight")` call checks all of these and prints one remedy
-without writing anything to GitHub.
+without writing anything to GitHub. App-authored access reads the machine-local
+`.dsh/session-retro/config.json`: `app.appId`, `app.installationId`, optional `app.privateKeySecret`
+(default `dsh-studio-session-retro/github-app`) and optional `retro.cap` (default 3, effective
+ceiling 3).
 
-**The scheduled run.** The cadence is the `retro` job in the automation registry
-(`.dsh/backlog.json`), which ships **disabled by default** with the rrule
-`DTSTART:20260101T010000Z` + `RRULE:FREQ=DAILY` (daily 01:00 UTC) and cap `3`; the backlog bootstrap
-or sync turns it into one Harness task. The setup itself installs no timer, so a profile without the
-backlog bundle keeps the manual weekly task. Before enabling the `retro` job and running bootstrap
-or sync, the owner must disable the old weekly `session-retro` task; the automation never edits or
-disables it, reports it once, and withholds the daily `Backlog: retro` task while that old weekly
-task is active. The first run covers retained eligible history; every later run covers `[previous
-cutoff, run time - 24 hours)`. A session is eligible only after 24 hours without activity, and a run
-that failed or was interrupted reuses its pending window instead of moving the cutoff. The retro
-job reads evidence from the owner's main checkout and keeps its progress in the main checkout's
-`.dsh/session-retro` even when the run itself happens in the automation checkout.
+**The scheduled run.** The setup installs no timer. The owner creates one weekly Harness task that
+starts a fresh session in this repository and invokes the skill; machine-local settings such as the
+app identity and `retro.cap` live in `.dsh/session-retro/config.json`. The first run covers retained eligible
+history; every later run covers `[previous cutoff, run time - 24 hours)`. A session is eligible only
+after 24 hours without activity, and a run that failed or was interrupted reuses its pending window
+instead of moving the cutoff. The tools read evidence from the owner's main checkout and keep
+progress in the main checkout's `.dsh/session-retro` even when the run itself happens in another
+checkout.
 
 **Evidence and publication.** The skill calls `session_retro_evidence` once with the frozen window
 and the processed positions. The Host returns one digest bounded at 32 KiB: explicit coverage per
-source, bounded direct-owner excerpts, review-finding counts, checkpoints, and change context. It
+source, bounded direct-owner excerpts, tool-error summaries, checkpoints, and change context. It
 never returns a transcript. One synthesis then reads the canonical inventory
 (`session_retro_publish(action: "inventory")`, every open and closed issue with comments) and the
 active changes from `openspec list --json`, matches by hidden key and by meaning, and proposes at most
@@ -622,338 +622,21 @@ before closing anything.
 
 **Quiet windows and the cap.** After four consecutive fully observed windows without recurrence the
 run closes the open `retro` issue with one `retro:one-off` comment. An interrupted run, a coverage
-gap, or an incomplete window does not count; an empty but complete window does. An open issue
-awaiting backlog release closeout does not count as quiet and is not closed: pending release is
-recognized from the configured completion label or a confirmed implementation merge recorded in
-backlog state, including an interrupted label update, and the exclusion ends once release closeout
-completes, so a released issue reopened by a recurrence closes after four new quiet windows. At most
+gap, or an incomplete window does not count; an empty but complete window does. At most
 three new issues are created per window, including retries, and overflow or withheld candidates are reported
 only in the private run report; the configured `retro.cap` is frozen into the pending window at
 preflight and applies through its retries. The only public write scope is retro issues and their
 comments, labels, and open/closed state in the repository reported by
 `gh repo view --json nameWithOwner` in the main checkout.
 
-**How to stop.** Disable the `retro` job in `.dsh/backlog.json` and run `sync` (which removes the
-`Backlog: retro` task), or delete that task, and set the row back to `disabled: true`. Existing
-issues keep their evidence and history.
+**How to stop.** Delete or disable the owner-created weekly Harness task, and set the row back to
+`disabled: true`. Existing issues keep their evidence and history.
 
 Coverage lives in [`packages/plugin-session-retro/test`](../packages/plugin-session-retro/test): the
 window and digest against a fake session-query service, the skill text, and the publication plan
 against an in-memory `gh` stub (pagination, comment-only and closed matches, `Fixes` versus `Refs`,
 the create cap, recurrence labels, quiet closes, replay, a lost create response, and an
 interrupted write).
-
-## Backlog automation
-
-[`packages/plugin-backlog`](../packages/plugin-backlog) is a Host-only bundle that turns approved
-issues into reviewable change pull requests and merged changes into batches. It ships one row,
-**disabled**, and no timer of its own.
-
-| Bundle                                                     | Row                  | Setup default | Guide                                          |
-| ---------------------------------------------------------- | -------------------- | ------------- | ---------------------------------------------- |
-| [`@dsh-studio/plugin-backlog`](../packages/plugin-backlog) | `dsh-studio-backlog` | disabled      | [backlog-automation.md](backlog-automation.md) |
-
-The machine-local registry `.dsh/backlog.json` declares the four discovery jobs (triage,
-retrospective, exploratory, refactoring), the implementation job, the optional dependency-update and
-daily release jobs, and exactly one monitor, each with its labels, caps and schedule. A bootstrap
-creates one Harness task per enabled job plus the monitor
-inside one dedicated clean automation checkout and copies the registry there; the owner's main
-checkout is not written, and its `.dsh/backlog.json` stays the source the bootstrap reads. Every
-automation write is authored by the GitHub App whose private key lives in a profile secret, never in
-the repository, so the owner's own credentials are never used and the app cannot approve its own pull
-request. The owner approves with a standard GitHub review: the Host signs an approval receipt for the
-plan digest of that exact approved commit, the archive gate refuses a receipt whose digest differs
-from the current `PASS`, and one approval of the implementation head H1 authorizes archiving H1 and
-merging its verified archive-only successor H2 while that H1 approval remains valid; H2 is never
-presented for a second approval, and repository protection that would dismiss H1 blocks the
-transition. The read-only owner board lists both pull requests of a change, its state and the next
-owner action. Full setup, limits and rollback are in
-[backlog-automation.md](backlog-automation.md).
-
-The same bundle carries the issue-driven OpenSpec lifecycle: authenticated owner stage labels
-(`openspec-explore`, `openspec-propose`, `openspec-apply`, and their done/ready status labels),
-one persistent `new_once` session per participating issue with an optional Host-written `sessionId`
-routing marker, shared-change coordination, direct apply entry, one owner approval of the
-implementation head H1 that authorizes the verified archive-only H2 merge without a second
-approval, and release pull-request updates in place. The row remains disabled until explicit
-owner activation after #55 closes; installation creates no schedules.
-
-The optional daily `release` job ships **disabled** by default with id `release`, skill
-`backlog-release`, `cap: 1`, and the recurrence `DTSTART:20260101T061500Z` /
-`RRULE:FREQ=DAILY` (daily 06:15 UTC). The `backlog_release` Host tool provides read-only `plan`
-before activation plus guarded `prepare`, `publish`, and `status`; automated releases consume
-tracked `docs/release-notes/v<V>.md`, push only the validated release commit through the GitHub App
-after the complete local gate, and leave tags, Pages, GitHub Releases, and issue closeout to the
-existing CI workflow. Enabling it is an explicit owner act on one designated machine after #55 and
-the prerequisite backlog automation are verified; set `enabled: true` for the `release` entry in
-`.dsh/backlog.json` and run a `backlog_admin` bootstrap or sync to create or update its scheduled
-task. The plugin row stays disabled and installation creates no release task; disabling the job
-and running sync removes the owned task as the kill switch for new initiation while
-reconciliation of an already accepted release continues. Recovery, the two-hour escalation, and
-rollback are documented in [backlog-automation.md](backlog-automation.md) and
-[releasing.md](releasing.md).
-
-### Performance tuning
-
-The `performance-tuning` discovery job ships **disabled** by default with skill
-`backlog-performance-tuning`, rrule `DTSTART:20260101T030000Z\nRRULE:FREQ=DAILY`, and cap `1`.
-Enabling it requires the `performance-optimization` label, the installed `openspec-explore` method,
-and the `performance_evidence`, `performance_window`, and `backlog_publish` tools; the existing
-registry label map is unchanged and the label is passed as a draft label. The required label is the
-exact lower-case `performance-optimization`; preflight reports a case variant as a rename. If
-`labels.approval`, `labels.explore`, `labels.propose`, or `labels.apply` equals it case-insensitively,
-the enabled job stops with the configuration as the remedy before any token or label inventory call,
-and a draft carrying an owner label is refused. Install adds no task;
-bootstrap creates exactly one `Backlog: performance-tuning` task in the automation checkout and sync
-updates or removes only its owned task.
-
-Each run claims its derived daily UTC window and collects one bounded, read-only evidence bundle
-from the bound main project through the observability evidence service; the caller must carry the
-scheduled-job marker and the job must be enabled. The seven read-only sources are sessions,
-workflows, reviews, builds, tests, CI, and interactions. Available sources preserve provenance;
-missing or unavailable sources remain explicitly `unknown` rather than zero, and no transcript,
-session id, path, or quote enters a public finding. Investigation is read-only, uses passive
-analysis or re-analysis, and permits at most one isolated reproduction of the selected candidate
-with up to three repetitions and a five-minute experiment budget inside the 30-minute investigation
-budget, using a throwaway environment and never disturbing live reviews or production services.
-
-Ranking keeps confirmed and estimated owner wait, engineering task-minutes, and native resource
-impacts separate and selects one mode (`confirmed`, `estimated`, or `insufficient`) for the whole
-comparison. Initial calibration values are 1 current observation, 3 independent direct observations
-within seven days, 10 per side for comparative claims, 20 per side for statistical claims, 80%
-coverage, at most 25% relative uncertainty, and `Q`/`A` of at least 2 for an optimization
-publication. These values live in one tested policy constant; the job ships disabled so they can be
-calibrated on representative samples later. Calibration status: representative independent workload
-samples are not yet available (only repository fixtures and synthetic measurements exist), so no
-threshold change is justified and the initial values stay; unavailable source areas such as builds,
-tests, CI timing, or interaction evidence remain explicitly unknown with their coverage limitation,
-and the private report records the investigation cost and uncertainty. Only a verified optimization is published as an
-optimization, preferring it over an actionable measurement gap; missing telemetry alone, an
-unsupported cause, or a failed evidence gate produces a quiet window with no issue.
-
-At most one public finding is published per observation window through the Host publisher with the
-`performance-optimization` label. The bound main project is only the read-only measurement source:
-the window journal `.dsh/backlog/performance/<UTC>.json` and the shared publisher record
-`.dsh/backlog/publications/performance-tuning.json` live in the automation checkout. Before the
-first write the Host freezes the full selection, occurrence bound to the window key, canonical
-fingerprint, and exact body/metadata digests; `backlog_publish` checks that frozen intent and the
-concrete operation kind before any token or GitHub call. Enabling the job also fails when
-`labels.approval` equals `performance-optimization` case-insensitively, before any label inventory
-or publication call. Freezing atomically stores the verified safe body and labels with the digests so
-a fresh session can replay the exact draft; a trailing-space title is refused. The draft passes the
-existing sanitizer; a pre-write sanitizer refusal moves the window to terminal `rejected`, keeps the
-selection and reason privately, sends nothing, and lets the next scheduled window proceed. The next
-window also proceeds after a criteria conflict with an existing same-fingerprint issue. One occurrence comment is added
-only for a new unconfirmed occurrence; a confirmed occurrence or reconciled lost create adds none.
-A confirmed `published` window and a `quiet` window are terminal; an uncertain GitHub result stays
-`pending` and retries the same frozen intent. Claiming an unfinished window resumes it: `claimed`
-continues with the owner attempt, `pending` replays the same frozen intent, while the explicit
-`recover` action is only for missed recurrence periods when no claimed or pending window exists and
-writes `discarded` cursor marks atomically without touching existing outcomes or publishing. Follow-up verification
-compares comparable subsequent observations and never auto-closes an issue or grants approval.
-
-To stop the job, disable `performance-tuning` in `.dsh/backlog.json` and run `sync`; this removes its
-owned task while historical issues, private window records, and unrelated schedules remain. A
-package downgrade follows the setup's existing rollback procedure. Enabling the job in a real
-profile, creating the label, and the first production-publishing run remain owner decisions.
-
-### Tokenomics
-
-The `tokenomics` discovery job ships **disabled** by default with skill `backlog-tokenomics`, rrule
-`DTSTART:20260101T040000Z\nRRULE:FREQ=DAILY` (daily 04:00 UTC), and cap `1`. The backlog row stays
-disabled while issue #55 restricts activation; install creates no schedule and tokenomics
-activation remains independent of `performance-tuning` and other optional discovery jobs. Enabling
-the job requires the owner-provisioned exact lower-case `tokenomics` label, the
-`backlog-tokenomics` and installed `openspec-explore` skills, and the `tokenomics_evidence`,
-`tokenomics_window`, and `backlog_publish` tools through the observability evidence service. The
-label is passed as a draft label and the existing registry label map and job keys are unchanged.
-Preflight reports a case variant as a rename, requires the exact label without creating it, and
-stops with the registry configuration as the remedy when `labels.approval`, `labels.explore`,
-`labels.propose`, or `labels.apply` collides case-insensitively. Missing `.dsh/tokenomics.json`
-permits resource analysis. Bootstrap creates exactly one `Backlog: tokenomics` task with a
-fresh-session target in the automation checkout and the bound main-project context; repeated
-bootstrap is idempotent and sync updates or removes only its owned task.
-
-Each run claims its derived daily UTC window, resumes claimed or pending occurrences, replays a
-terminal `quiet`, `published`, or `withheld` outcome without reconsidering selection, and treats
-multiple unmatched missed recurrences as ambiguous with a remedy. Collection uses the bounded
-read-only `tokenomics_evidence` tool over the bound main project and explicit half-open selectors
-`current` `[T-24h, T)`, `previous` `[T-48h, T-24h)`, `recent` `[T-7d, T)`, and `historical`
-`[T-30d, T)`, with attempt, route, component, and outcome coverage explicit. It preserves
-`billed`, `estimated`, and `resource` modes separately: confirmed attributable charges take
-precedence over estimates, four components (`inputTokens`, `cacheReadTokens`, `cacheWriteTokens`,
-`outputTokens`) are priced independently as `(I * Pi + R * Pr + W * Pw + O * Po) / 1000000`, and
-`totalTokens` is never a pricing input. Absent fields, invalid counts, and unknown prices leave the
-complete estimate unknown; explicit zeros contribute zero and are never substituted for missing
-data. The execution route comes from `assistant/message.data.message.source`, not a title route,
-and a sentinel such as `codex-default` stays unresolved without explicit evidence or an applicable
-owner tariff. Subscription allocation requires the fixed amount, `allocationBasis`, complete
-`[billingPeriodFrom, billingPeriodTo)`, positive `billingPeriodQuotaUnits`, and compatible task
-quota units; it is only an allocation and never a confirmed payment saving. Unsuccessful
-attempts, retries, cancellations, rework, and attributed children count once; copied prefixes,
-ambiguous attempts, unlinked children, and work outside episodes remain explicit separate
-categories. Effectiveness uses `CostPerVerifiedResult` over comparable seven- to thirty-day
-cohorts with a completed episode and verified `done` checkpoint; zero verified results or
-incompatible bases stay unknown. Cohort efficiency and component coverage use the same start-time
-eligible episodes, so incomplete crossing work stays a separate window diagnostic. Confirmed charge
-populations and measured routes or attributed attempts must match in both directions before monetary
-effectiveness is complete; an extra unmatched charge leaves monetary effectiveness unknown beside
-native resource metrics. Overlapping general and route-detail charges that reference the same
-expenses count once; when references and totals cannot prove duplication or independence, monetary
-effectiveness stays unknown and no combined total is fabricated.
-
-Initial policy is one tested constant: 1 current observation, 3 independent direct observations
-within seven days, 10 per side for comparative claims, 20 per side for statistical claims, 80%
-coverage, at most 25% relative uncertainty, 7- to 30-day effectiveness horizons, a 30-minute
-investigation budget, one isolated experiment, up to three repetitions, and a five-minute
-combined experiment budget. Ranking uses current exposure and conservative daily saving within
-comparable populations, counts actual current-window eligible firings (not matched sample size) for
-confirmed current exposure, and sums comparative per-episode cost differences over those current
-executions while keeping the median difference as the comparative metric. Comparability uses the
-actual measured population and basis rather than signal id, so different signals over one measured
-population and resource basis rank together while truly different populations remain incompatible. It prefers controlled,
-comparable, historical, then demonstrably attainable
-budget baselines, and requires preserved verified and overall completion, failures/cuts, active
-time p50/p90, verification, owner autonomy, and process effort. Scorecards establish association
-only; unavailable material guardrails block a verified optimization. Research sessions,
-descendants, and experiment activity are excluded from every workload window and accounted
-separately through their own cutoff with a partial flag. The investigation never installs
-dependencies, edits production files or configuration, adds instrumentation, starts production
-workflows, rebuilds live, creates a change, commits, or approves work, and skips experiments when a
-live review or production intervention would be needed. Calibration status: representative
-independent workload samples are not yet available, only synthetic fixtures; thresholds remain
-unchanged and unsupported comparisons stay unknown.
-
-The canonical public titles are `[Tokenomics][Optimize] <component> - <stable mechanism>` and
-`[Tokenomics][Measure] <component> - <missing measurement>`. Both finding types use the
-owner-provisioned `tokenomics` label and an eight-section body in fixed order: expected daily
-impact, selection rationale and anonymized comparison, measurement evidence, mechanism or
-measured gap, direction or smallest measurement, acceptance criteria and verification,
-quality/speed/verification/autonomy/privacy guardrails, and related work. Recurrence preserves
-that order with previous/current/delta metrics. Measurement gaps require measured exposure, the
-exact missing relationship or measurement, a specific blocked decision, checked existing
-sources, bounded acceptance criteria, and explicitly unknown recoverable savings; missing
-tariffs or telemetry alone create no issue. Existing issues, pull requests, active changes,
-private records, and performance findings with a different fingerprint are reconciled before
-selection. Reconcile with the latest confirmed follow-up verdict for the identity before merged,
-archived, or implemented flags: improved suppresses action, pending keeps the existing issue
-unchanged, and missed-target or regressed findings stay eligible even after a merged implementing
-pull request. Measurement requests apply reconciliation eligibility after original ranking, preserve
-the next eligible request's actual rank, and return quiet when none is eligible. The commercial disclosure check runs before the publisher sanitizer and rejects
-private identifiers, machine paths, session material, secrets, hidden markers, tariffs, billing
-records, and reconstructible combinations; public bodies use disclosure-safe resource or relative
-values and never include a tariff table.
-
-Private state lives only in the automation checkout under `.dsh/backlog/tokenomics/` with
-`YYYYMMDDTHHMMSSZ.json` occurrence records and `.dsh/backlog/publications/tokenomics.json`. Only the
-live claim holder freezes or completes; the complete frozen intent includes bounds, mode, type,
-identity, canonical title, fingerprint, occurrence, run identity, body/metadata digests, body, and
-labels. At most one finding is published per fixed window, independently of a configured new-issue
-cap; a canonical comment or reopen with its occurrence comment consumes the same allowance. A
-definitive pre-send sanitizer or commercial rejection becomes terminal `withheld`, keeps the
-draft and diagnostics private, sends nothing, and permits neither retry nor substitute for that
-occurrence; the next daily occurrence may start. An uncertain GitHub result stays `pending` and
-replays the same intent. Recovery reconciles a claimed or pending window without selecting a new
-candidate, and `withheld` never reopens that occurrence. To stop the job, disable `tokenomics` and
-run sync, preserving issues, publication records, window history, and owner tariffs; package
-downgrade follows the rollback procedure. Never close issue #55, enable the row, or create the
-label from the automation.
-
-Optional `.dsh/tokenomics.json` in the bound main checkout is owner-managed, git-ignored, and
-independent of `.dsh/backlog.json`; no commercial rates ship with the setup. It contains
-`{ "tariffs": [ ... ] }`. Each entry has non-empty `provider` and `model`, `billingMode`
-(`metered`, `subscription`, `quota`, or `unknown`), optional `currency`, inclusive
-`effectiveFrom`, optional exclusive `effectiveTo`, optional finite non-negative
-`inputPerMillion`, `cacheReadPerMillion`, `cacheWritePerMillion`, `outputPerMillion`,
-`subscriptionAmount`, optional non-empty `quotaUnit`, `allocationBasis`, `billingPeriodFrom`,
-`billingPeriodTo`, and positive `billingPeriodQuotaUnits`. Monetary values require a currency;
-inverted or overlapping intervals, invalid timestamps, negative/non-finite values, unknown keys,
-and unsupported modes are rejected with field-path diagnostics that never echo private values.
-Resolution uses provider, model, and consumption time at inclusive start/exclusive end boundaries;
-no route inherits another provider's or model's rate. Missing configuration or an unmatched route
-permits resource-only operation; read or format errors affect only the affected monetary
-calculation. Removing the file disables estimates without altering provider configuration,
-billing arrangements, or published findings. Privacy requires keeping the tariff table and
-commercial calculations out of prompts, tool responses, and public findings.
-### Dependency updates
-
-The `dependency-update` job kind ships **disabled** by default with skill
-`backlog-dependency-update`, rrule `DTSTART:20260101T000000Z\nRRULE:FREQ=DAILY` (`00:00Z`, `03:00`
-Europe/Moscow), and cap `1`. Enabling it requires the `labels.dependencies` label (default
-`dependencies-updates`), a readable inventory in the fetched target checkout, and the GitHub App
-installation; a missing label stops before any write with the remedy
-`gh label create "dependencies-updates"`. The bootstrap creates one `Backlog: dependency-update`
-task and sync edits or removes only that task. The periodic monitor also ticks at `00:00Z`; the
-existing checkout lock serializes a coincident run.
-
-Each run fetches `origin/main`, checks every row of `packages/plugin-dependencies/dependencies.yml`
-in the automation checkout through the shared read-only check, and selects only admissible
-updates: stable releases inside the declared range, commit rows whose release tag is a descendant
-of the pin, and fork rows whose upstream package is newer. Every inventory row has one Host-owned
-procedure: repository pin and owning-document edits (packages, `package.json`, `NOTICE`,
-`dsh.json`, `install.ps1`, `defaults.yml`, docs, and the lockfile only where that row manages it),
-the `pnpm ponytail:update` script, the machine-effect commands declared by rows such as `pnpm`
-(npm global install) only for a confirmed allowed target, and the `huashu-design` and configured
-fork-row repository procedures. The OpenSpec runtime is an unpinned presence row observed from the
-OpenSpec plugin's selected runtime service. It is never selected for an update plan, and the
-automation neither installs nor refreshes it. The running DeepSeek Harness application, the
-`hindsight-embed` installer, and
-documentation-only `uv`, `rtk`, `python`, `playwright`, and `ffmpeg` rows are reported as owner
-actions and never guessed or run by the session; `latest` never executes a command and a missing
-owner tool never blocks publication of independent routine rows. Every script or machine command
-runs as fixed argv, its result is recorded, and a failure stops the batch with the command and
-first error.
-
-Before any routine edit or machine command, the skill's research assessments bind the fetched SHA,
-row, current value, and target; each selected row records its source references and explicit
-`no-overlap` or a justified `retire`/`retain` decision per finding. Missing, stale, or incomplete
-evidence blocks preparation, publication, merge, and completion even without a pull request.
-Retirements and their dependent rows are deferred to the normal OpenSpec process with a separate
-change and implementation pull request, reused when one already exists; the job never uninstalls a
-plugin.
-
-Publication runs the ordered gate in the automation checkout: `pnpm gen`, `pnpm check`,
-`pnpm gen:check`, `pnpm validate:repo`, `pnpm validate:composition`,
-`pnpm validate:installer`, then each selected row's verification. The first non-zero exits leaves
-the edits uncommitted, records the failed command and first error, and opens nothing. After the
-gate passes the Host commits only dependency-owned paths, pushes the normal branch, and opens at
-most one app-authored pull request on `automation/dependencies/<YYYY-MM-DD>` (UTC report date) with
-the configured labels (defaults `automation` and `dependencies-updates`), base `main`, title
-`chore(deps): update plugin dependencies — <date>`, and body sections `## Updated`, `## Checks`,
-`## Machine actions`, `## Skipped`, and `## Risks`. The read-back verifies the app author, labels,
-branch, base, and body; a lost create response is reconciled through the publication journal
-without a duplicate, and the verified commit is journaled before push so a failed push retries
-without a second commit. The shared setup version is never bumped and no release notes or
-issue-closing references such as `Fixes #N`/`Closes #N` are added; ordinary technical prose is
-allowed. A body carrying private local paths, credentials, or session data is refused before commit
-and publication, and public skipped reasons carry state only rather than local executable paths.
-
-The existing monitor recognizes `automation/dependencies/` as a third pull-request kind. It
-presents the head and merges only after the owner's `APPROVED` review on that presented head and
-green CI, using the app token; no receipt and no whole-spec `PASS` are required, a new head
-invalidates the approval, a refreshed head is rebound to intact saved evidence under the checkout
-lock before presentation or merge through a report write authorized by the monitor's live lease
-attempt and compare-and-set under that lease's state lock, recording its writer identity with
-post-write evidence proof, and app or foreign reviews are ignored. A remark requiring a change
-updates the branch while an answer-only question keeps the head, routed to the original issue
-session only when the pull request carries an issue binding and through the monitor's owner-reply
-confirmation for a standalone dependency pull request; a conflict is resolved by
-merging the base with a normal push and re-running checks, never with a force-push. A stall or two
-consecutive failed attempts escalates once. The owner board
-lists every open dependency pull request outside the change rows with its state and next owner
-action (`awaiting owner review`, `approved; merge pending`, or `checks failed; monitor waiting`).
-A merged dependency pull request never by itself opens a managed release pull request; the shared
-release planner includes merged compatible dependency updates in the unreleased window as
-compatible maintenance classified as a patch together with implementation commits, and an enabled
-daily release job may prepare that patch from the shared plan. Run state, target SHA, selection,
-assessments, applied edits, gate results, machine and owner actions, and the pull-request number
-live in the automation checkout under `.dsh/backlog/dependency/`.
-
-Rollback is disabling `dependency-update` in `.dsh/backlog.json` and running `sync`; its owned task
-is removed while unrelated schedules and history remain, and an already open dependency pull
-request stays open for the owner to close or merge. The shipped `dsh-studio-backlog` row stays
-`disabled`; enabling the job, creating the label, and installing a future release remain owner
-decisions.
 
 ## Goal Loop
 
@@ -974,8 +657,8 @@ unavailability never authorizes a stop; a periodic audit stays disarmed and retr
 rounds. There is no heuristic progress detector or signature cache. See [docs/autonomy.md](autonomy.md).
 
 Only the prompt and validation preset remain: `preset-goal-validator` is read-only and additionally
-restricted to `read`, `grep`, `glob`. The optional Loop Guard and Workflows hooks still read the
-compatibility service name `goalController`; no old goal package, evaluator preset, reviewer preset,
+restricted to `read`, `grep`, `glob`. The optional Loop Guard hook still reads the compatibility
+service name `goalController`; no old goal package, evaluator preset, reviewer preset,
 `work_checkpoint` tool, or legacy state directory is mounted.
 
 ## Session coordinator
@@ -1409,9 +1092,9 @@ versioned copies and a last-good selection, and checks for updates periodically.
 automatic npm fallback and no global installation; the existing global npm OpenSpec 1.15.0
 installation and its shims are untouched. The row options are `autoInstall` (default `true`), an
 absolute `cacheDir`, an absolute native `executable` override (not a shell shim), and
-`updateIntervalHours` (1–168, default 6). The obsolete `alwaysOn` value is tolerated with one
-diagnostic and has no effect. An invalid executable override is a configuration error and never
-falls back.
+`updateIntervalHours` (1–168, default 6). `alwaysOn: false` hides the change-delegation prompt
+section while keeping the delivered skills. An invalid executable override is a configuration
+error and never falls back.
 
 Host and panel operations call the selected absolute executable. For a managed selection the plugin
 prepends the current managed directory to the Host process `PATH`, so newly launched DSH commands,
@@ -1424,13 +1107,18 @@ change shell resolution. The cache roots are `%LOCALAPPDATA%/dsh-studio/openspec
 `${XDG_CACHE_HOME:-~/.cache}/dsh-studio/openspec` on Linux, unless an absolute `cacheDir` overrides
 the root.
 
-The plugin registers no workflow skills, skill provider, alias or replacement command, always-on
-prompt section, or root-guidance prompt loader. The `/openspec-apply` command and picker are removed.
-Official OpenSpec workflow skills (`openspec-explore`, `openspec-propose`,
-`openspec-apply-change`, and the other official skills) are independent upstream/user/project
-skills. Install and update them explicitly through official upstream OpenSpec tooling; normal user
-and project precedence applies, and the panel reports missing skills and local overrides without
-auto-repairing them. See [openspec.md](openspec.md) for the runtime contract, official skill setup,
+The plugin materializes the six official upstream workflow skills (`openspec-explore`,
+`openspec-propose`, `openspec-apply-change`, `openspec-update-change`, `openspec-sync-specs`, and
+`openspec-archive-change`) from the selected managed CLI into its private
+`<cacheRoot>/skill-cache/<version>/` staging directory and delivers them as on-demand catalog
+entries. The materialization runs only in that private directory with an isolated home environment
+and refreshes whenever the runtime selection changes; it never installs or rewrites project or
+user-level skill files. The plugin appends its delivery guidance to `openspec-propose`,
+`openspec-update-change`, and `openspec-apply-change`, keeps Explore collaboration guidance in the
+managed project context, and registers a short always-on `dsh-studio:change-delegation` section
+(order 130). The `/openspec-apply` command and picker remain removed. Normal user and project skill
+precedence applies; local copies win, and the panel reports missing skills and local overrides
+without overwriting them. See [openspec.md](openspec.md) for the runtime contract, skill delivery,
 Explore collaboration, optional report policy, and removal behavior.
 
 ## OpenSpec panel
@@ -1446,71 +1134,22 @@ missing total arrives independently, and a failed total keeps its successful sib
 Retry. `Specs` and `Archive` load their inventories lazily on first open; `Archive` loads full
 archived cards only when opened, while the empty `Changes` view paints immediately and previews the
 three most recent archived rows once that after-paint read settles.
-
-The panel reports observational diagnostics for the managed runtime (phase, selected version and
-source, and `PATH` exposure), Explore context state for the confirmed workspace (`not-checked`,
-`updated`, `unchanged`, `skipped`, `error`, or `unavailable`), and official workflow skill
-availability (`available`, `missing`, or locally overridden). Browsing, Retry, and draft insertion
-never write context, initialize projects, or install skills. All CLI operations use the selected
-absolute executable; a runtime change invalidates CLI-derived reads, and responses from the previous
-generation cannot populate the new one.
-
-`Changes` lists the workspace's active changes, unfinished first. Each card sets a fixed readiness
-gutter beside the body: the percentile, centred in the free space above the two counts it
-is made of — `58%` over `4/12 implemented` and `10/12 reviewed by AI`, each with a status dot and
-aligned with the body row it answers (`implemented` with the facts row, `reviewed by AI` with the
-navigation row) — or the plain `4/12` over `tasks` when this clone has no task-review state, or a
-dash before any task is written. Every task counts twice in that percent: once for being checked in
-`tasks.md` and once for carrying a task-review `PASS`, so only a fully implemented and fully reviewed
-change reads 100%; the reviewed line names its missing task numbers in a tooltip. The body holds the
-change name with its relative last-modified time, the proposal's `## Why` clamped to two lines with the
-full text on its title, one facts row, and one navigation row. Every fact in that row is a static
-status dot plus a neutral label: the colour lives in the dot alone, and it names one disposition —
-green for a done state, amber for one that waits on the reader, red for a failed one, neutral for a
-running or waiting one. The derived status (`planning`, `ready to apply`, `applying` or `complete`)
-keeps its own dot and label. The whole-spec record reads `AI spec review passed` while the record
-still matches the change artifacts, `AI spec review outdated` after a plan edit, `AI spec review: N
-findings`, `AI spec review failed`, or `AI spec review not run` when this clone has no local record.
-Every fact with the warning or error dot is a button whose tooltip names its click action; the click
-fills the composer with a repair request for that change, without submitting it: `planning` asks for
-the plan to be finished, `AI spec review outdated` for the review to be refreshed, `AI spec review:
-N findings` for the findings to be fixed and the review re-run, `AI spec review failed` for the
-review to be retried, and `AI spec review not run` for it to be started (archive still needs that
-review). A passed review and the informational statuses stay plain facts. After the whole-spec unit,
-the integration record reads `AI integration review passed`, `AI integration review not run`,
-`AI integration review outdated`, `AI integration review: N findings`, or
-`AI integration review failed`: passed carries the green success dot, not run and outdated the amber
-warning dot, and findings and failed the red error dot. The unit appears only while the change's task
-list is non-empty and fully checked and the workspace's `integration-review` definition is installed
-and owned; an open task, an empty plan, or a missing, foreign, or disabled definition omits it.
-Warning and error integration facts are buttons whose click fills the composer with a draft naming
-`integration-review` for the start, refresh, fix-findings-and-re-run, or retry request, without
-starting or submitting it; their tooltip names the action, and not run and outdated also state that
-archive needs the review. A passed integration review is not a button. While an integration review
-is live its unit keeps the existing `AI code review · N` name (or `Waiting for the AI reviewer` while
-waiting), replaces only that integration unit, and the settled integration fact returns when the
-live review ends. The row keeps one uniform gap between facts. The navigation row holds one text
-button per artifact
-the change carries (`proposal`, `design`, `specs N`, `tasks N`) beside both actions: `Apply` while the
-change is not complete and `Archive` once every task is done, with the inapplicable one disabled and
-its reason on the control. An active row states no commit fact — the change detail header carries it —
-and draws no progress bar: the readiness percent is the progress fact. An archived card wears the same
-skeleton — the gutter, the two-line purpose, the neutral `archived` dot and label, and the artifact
-entries as text buttons — with its last commit where the actions sit, and shows no review state. The
-line reads the optional `workflowsReviewStatus` service when a profile provides one: a profile
-without it, or a failed read, renders the card from the change list alone. While a review of one of the workspace's
-changes is live, the facts row replaces that unit with its own label beside the shipped loading
-spinner (`AI spec review running · N`, `AI task review · <unit>`, `AI code review · N`, or `Waiting
-for the AI reviewer`), truncated to one line with the full label in its tooltip. The panel reads the
-engine's live route every four seconds while `Changes` is visible, stops when that route is absent,
-and performs one debounced change-list re-read when a previously live review settles so the new
-verdict replaces the spinner without a manual refresh; that settlement forces fresh review summaries
-for the affected row rather than joining a cached verdict. A visible change detail shares the same
-four-second session poll when no visible list is polling, and its fast response reports engine
-availability so a directly opened card can start the poll without a prior list load. The change
-list itself is never polled. An empty change list repeats both actions, shows the
-workspace totals, and lists the three most recently archived changes with a link to the full archive.
-The `Specs` segment (`dsh-resource://openspec/specs`, the address that opens the same root on that
+`Changes` lists the workspace's active changes, unfinished first. Each card sets a fixed-width 84px
+task-count gutter beside the body: `4/12` over `tasks`, a green success dot when every task is
+checked, or a dash before any task is written. It shows no readiness percentage, review count, review
+badge or tracking bar; task completion is not archive eligibility. The body holds the change name with
+its relative last-modified time, the proposal's `## Why` clamped to two lines with the full text on
+its title, one facts row, and one navigation row. The facts row carries the derived status (`planning`,
+`ready to apply`, `applying` or `complete`) as a static status dot plus label; `planning` is also a
+repair action that fills the composer with a request to finish the plan. The navigation row holds one
+text button per artifact the change carries (`proposal`, `design`, `specs N`, `tasks N`) beside both
+actions: `Apply` while the change is not complete and `Archive` once every task is done, with the
+inapplicable one disabled and its reason on the control. An active row states no commit fact — the
+change detail header carries it — and draws no progress bar. An archived card wears the same skeleton
+— the gutter, the two-line purpose, the neutral `archived` dot and label, and the artifact entries as
+text buttons — with its last commit where the actions sit. An empty change list repeats both actions,
+shows the workspace totals, and lists the three most recently archived changes with a link to the full
+archive.The `Specs` segment (`dsh-resource://openspec/specs`, the address that opens the same root on that
 segment) lists the accepted capabilities with their purpose, requirement count and provenance — the
 newest archived change that touched the capability, its archive date and task completion, and the
 spec file's last commit. Spec and Archive rows are filtered in memory by name or purpose. `Archive`
@@ -1523,20 +1162,16 @@ change with the same name keep separate tabs and separate content. The change vi
 derived status, purpose, overall task progress, last-updated time and last commit, with one
 state-dependent action: `Apply change` while the change is not complete, and `Archive` once every
 task is done. `Apply change` writes `/openspec-apply-change <name>` into the composer draft without
-submitting. `Archive` is the click-as-authorization write: the panel POSTs one request for that
-change, the Host refuses a change that is not complete, and the workflows engine's
-`workflowsArchiveGate` service (when the engine is installed) verifies the change artifacts — the
-three plan files plus a delta spec or the `skip_specs: true` marker — and the
-current whole-spec `PASS`, writes the host-signed adoption receipt for the click, and reports
-success. The click is the final authorization: an open run step, a missing portable task approval,
-or a deferred/malformed review marker does not block it; the agent's chat command still passes the
-full archive gate (authenticated completed intake run or receipt, current whole-spec `PASS`, an
-eligible artifact set, no open required run step, and portable task-review coverage). A refusal
-names its cause inline, the action stays available for a retry, and the change stays active; a
-success clears the busy state, opens the CLI-reported archived tab when the Host can identify the
-new row, and otherwise refreshes the list without opening a fabricated address. The same action appears on each active change card in the
-`Changes` list (the card's click still opens the change), and a successful archive re-reads the list
-so the change leaves `Changes` and appears in `Archive`. Its
+submitting. `Archive` is the click-as-authorization write: the panel POSTs one request for that change, the Host
+refuses a change that is not complete, and runs the bounded `openspec archive <name> --yes` CLI
+after validating the CLI-reported active change. It does not consult a review gate, whole-spec PASS
+or portable task approval. A refusal names its cause inline, the action stays available for a retry,
+and the change stays active; a success clears the busy state, opens the CLI-reported archived tab
+when the Host can identify the new row, and otherwise refreshes the list without opening a
+fabricated address. The same action appears on each active change card in the `Changes` list (the
+card's click still opens the change), and a successful archive re-reads the list so the change leaves
+`Changes` and appears in `Archive`.
+
 `Why | Design | Specs (N) | Tasks` tabs follow the shipped keyboard model:
 proposal and design render through the shared Markdown renderer, a missing artifact states that it is
 not written yet, delta specs render one card per requirement with `ADDED`/`MODIFIED`/`REMOVED`/
@@ -1556,8 +1191,7 @@ read-only except for the `Archive` action: it never syncs, validates, ticks a ta
 archives a change that is not complete.
 
 The three read routes are `GET /api/plugins/dsh-studio-openspec/changes?session=<id>` (`active=1`
-with active `changes`, additive `archived`, `counts` and `pending`; an active row carries the optional
-`review` field when the workflows engine is installed; `row=<name>` rechecks one affected active row,
+with active `changes`, additive `archived`, `counts` and `pending`; `row=<name>` rechecks one affected active row,
 `totals=1&segment=archive|specs` fills one missing total, `preview=1` and `archive=1` serve the
 empty-Changes preview and full Archive cards, and the unparameterized route keeps the legacy full
 shape), `GET /api/plugins/dsh-studio-openspec/change?session=<id>&name=<change>` (add `&archived=1`
@@ -1573,10 +1207,10 @@ and deterministic opaque identifiers derived from the workspace-relative paths t
 batch; the token itself carries no file path. The one write route is
 `POST /api/plugins/dsh-studio-openspec/archive` with
 `{ session, name }`: it resolves the workspace from the live session, requires a CLI-reported active
-change whose tasks are all done, asks the engine gate when present, and runs the bounded
+change whose tasks are all done, and runs the bounded
 `openspec archive <name> --yes` CLI (no shell built from the name) before returning the CLI-reported
 archived name. A CLI-reported name that a Windows `cmd.exe` could re-parse (`%VAR%`, quotes, other
-punctuation outside the slug grammar) is refused before the CLI runs, with or without the engine.
+punctuation outside the slug grammar) is refused before the CLI runs.
 After the CLI succeeds the route names only a row that was not in the pre-archive archive list and
 whose date-stripped name matches; when it cannot identify one, the response is a success without an
 address. All routes stay additive: the `changes` array keeps its active-only legacy contract and
@@ -1740,14 +1374,15 @@ thirty-second failure backoff), and the current runtime summary (phase, selected
 executable/version/source, private cache path, `autoInstall`, `updateIntervalHours`, PATH exposure,
 and `lastError`).
 
-It also lists all four workflow rules: Explore uses the managed project context and the official
-`openspec-explore` skill with `/openspec-explore `; Propose uses the official `openspec-propose`
-skill with `/openspec-propose `; Apply uses the official `openspec-apply-change` skill with
-`/openspec-apply-change <name>` only for an incomplete change; Archive uses the official
-`openspec-archive-change` skill, has no draft, and keeps the panel `Archive` action's completion,
-current artifact, whole-spec `PASS`, and user-click safeguards. Propose, Apply, and Archive use the
-official skills unchanged and carry no plugin-owned instructions; the project-wide Explore block is
-inactive outside Explore.
+It also lists all four workflow rules: Explore uses the managed project context and the delivered
+`openspec-explore` skill with `/openspec-explore `; Propose uses the
+delivered `openspec-propose` skill with the plugin-owned delivery guidance and `/openspec-propose `;
+Apply uses the delivered `openspec-apply-change` skill with the delivery guidance and
+`/openspec-apply-change <name>` only for an incomplete change; Archive uses the delivered
+`openspec-archive-change` skill unchanged, has no draft, and keeps the panel `Archive` action's
+completion and user-click safeguards. Propose and Apply include the PR branch-freshness rule that
+syncs the working branch with the current target branch and verifies the PR has no merge conflicts;
+the project-wide Explore block is inactive outside Explore.
 
 The view is read-only: it cannot edit anything, write configuration, install or refresh the runtime,
 install skills, or trigger context synchronization. Retry after a read error only fetches the
@@ -1757,8 +1392,9 @@ rulebook again. Runtime settings remain profile configuration and are not editab
 
 For a workspace that already has its own `openspec/` root and an existing `openspec/config.yaml`
 (or `config.yml` only when `config.yaml` is absent), `@dsh-studio/plugin-openspec` maintains one
-marked, plugin-owned block in the `context` string. It never creates a missing root or config and
-never runs `openspec init` or `openspec update` automatically. The exact markers are
+marked, plugin-owned block in the `context` string. It never creates a missing workspace root or
+config; it runs `openspec init` only in its private skill-cache staging directory to materialize
+skills. The exact markers are
 `<!-- dsh-studio:openspec-explore:begin -->` and `<!-- dsh-studio:openspec-explore:end -->`; the
 block carries `policy-revision: 1` and Explore-conditional guidance that applies only to the
 official Explore workflow or an explicit Explore request.
@@ -1807,7 +1443,7 @@ and [answer-pages.md](answer-pages.md).
 ## OpenSpec mockups
 
 The repository also validates an owner-approved design mockup. The interface draft
-(`.dsh/workflows/drafts/<name>/interface.md`) records `mockup: <path>` or `mockup: none`, and that draft
+(`.dsh/issue-triage/drafts/<name>/interface.md`) records `mockup: <path>` or `mockup: none`, and that draft
 decides whether a capture is required: a path must have the tracked
 `openspec/changes/<name>/mockups/README.md` machine lines `mockup: mockups/<tracked file>` (required) and
 `source: <original path>` (optional), while `mockup: none` passes without a copy. Each machine line is exactly one
@@ -1859,8 +1495,7 @@ confirmed stalled (30 days), merged, clean and unprotected worktrees or local br
 `git worktree remove` without `--force` and `git branch -d` without `-D`, and escalates unmerged or
 ambiguous work to the owner in the same conversation with a recommendation to finish or consider
 deleting it. It never force-removes a dirty worktree, never deletes remote branches, and protects
-the primary and current checkouts, locked and detached worktrees, `.dsh/workflows/snapshots/`, and
-`.agents/worktrees/`.
+the primary and current checkouts, locked and detached worktrees, and `.agents/worktrees/`.
 
 **Ownership and lifecycle.** The plugin records its binding in the machine-local
 `~/.dsh-setup/weekly-git-cleanup/` store. With the live Desktop/Web profile, disabling the plugin
@@ -2178,43 +1813,15 @@ loads the vendored copies under `packages/setup/node_modules`; the recomposition
 modules too, so a Host edit still applies in place instead of restarting the host.
 
 The `hmr` entry the command writes into the development profile keeps an empty module-watch root, so
-the profile presents no second Host reload path: only the runner's trigger applies Host changes. Before
-a Host rebuild, the runner reads `.dsh/workflows/runs` in its checkout and holds the update while any
-`task-review`, `spec-review`, or `integration-review` run there is `running` or `blocked` — from any
-session, and including the review and owner-approval steps of a `change-intake` run. A held update logs
-`host rebuild deferred` and applies nothing, while a Client-only or mixed rebuild still publishes its
-Client half to the open page. When the last review settles, the runner scans once more and appends one
-`# dev rebuild <n>` comment with the latest Host output, logged as `deferred host rebuild applied`. The
-run records are a scheduling signal only, never approval evidence.
+the profile presents no second Host reload path: only the runner's trigger applies Host changes. On a
+Host rebuild the runner writes the recomposition trigger and applies the latest pending Host output
+in place, including the Client half of a mixed rebuild; stale review-run files are ignored.
+A failed `pnpm gen` leaves the update pending and never applies stale output.
 
-The restart path is the fallback when the trigger cannot be written; a review that appears before that
-fallback still defers it. If a run file or the run directory cannot be read, the update stays pending
-and the command retries, with the log naming the blocking run or file. A failed `pnpm gen` also leaves
-the update pending and never applies stale output.
+The restart path is the fallback when the trigger cannot be written.
 
 A failed Host replacement stays inactive until the next successful rebuild; the host keeps running and
 does not print the failure itself, so watch the page, fix the error, and let the next rebuild recover it.
 A Client swap drops the plugin's React state. Interrupting the command stops its host and watcher trees;
 to reset the development sandbox, close it and rename the development home (for example
 `Rename-Item ~/.dsh-dev ~/.dsh-dev.bak-<timestamp>`). Never delete the live `~/.dsh`.
-
-### Performance evidence round-four/five hardening
-
-- performance_evidence accepts optional structured confirmations keyed by measured candidate ids to supply investigation evidence fragments; the Host recomputes verified optimizations in confirmed/estimated modes and explicit D8 measurement gaps without accepting prebuilt candidates. Raw durations alone never trigger a gap, and exposure is the measured duration sum.
-- Performance research excludes Vitest runs with matching session origin (unknown-origin reports are skipped while exclusions exist) and fails closed when session hierarchy lookup fails. Repeat reviews match runId.
-- Performance freeze validates canonical title and label structure, stores label order, and publisher guards recheck window owner/lease before every external write. Ambiguous accepted creates and lost comments with incomplete author data remain pending instead of duplicating. Reconciliation checks full coverage across all work sources before partial remainders, requires distinguishing mechanism tokens and numeric token boundaries, and suppresses conflicting canonical PR criteria.
-
-### Performance round-six hardening
-
-- Publisher authorization now reads the clock at every external write (not once at tool entry), so an expired lease refuses create/reopen/label/comment even if it expires during GitHub reads.
-- Performance evidence confirmations require proven critical-path impact, bind each owner wait to its engineering task and cap it by that task's critical-path reduction before unioning intervals (unbound waits stay unknown), preserve interval/acceptance with explicit conflicts, clip owner waits to the window, count recent direct repeats against confirmed baselines, and ignore unconfirmed gap exposure numbers. Registered Vitest evidence applies expanded session exclusions and unknown-origin reports fail closed when exclusions exist. Canonical titles use ASCII - consistently and freeze rejects date/version/percent suffixes; numeric boundaries include decimals; remainder reconciliation updates gap criteria; minimum phrases accept E2E/p95 modifiers.
-
-
-### Performance section3 follow-through
-
-- Marker-lost pending creates survive for app or unknown authors (only confirmed foreign authors are ignored), and incomplete body/author comments keep pendingEvents without duplicates. Remainder reconciliation updates gap missingMeasurement/acceptance and checks PRs and foreign measurement issues. Freeze rejects dates, ranks, durations, versions, and percentages in either title part. Minimum parsing handles shared/mixed operators across digits and words (minimum 3 observations and 5 runs, t least 3 observations and no fewer than five runs).
-
-
-### Performance final section3 hardening
-
-- Incomplete app/ and bare app-login authors stay unknown until confirmed; comments with viewerDidAuthor confirm the original CLI app login, unknown pending comments are preserved, and confirmed foreign comments remain foreign. Expired pending recovery and terminal completion preserve report references and merge researchSessions. Measurement-gap remainders require non-blank acceptance/mechanism and re-check D8 materiality against all existing-work sources. Minimum parsing supports no fewer than/not less than, minimum:, and mixed digit/word coordinated counts.

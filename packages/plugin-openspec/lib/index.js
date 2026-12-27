@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { assertReportedCapability, capabilitySpecVersion, limitConcurrency, listWorkspaceCapabilityRows, readCapabilityOverview, readWorkspaceCapability, readWorkspaceCapabilityExtra, readWorkspaceCapabilityHeader, readWorkspaceChange, readWorkspaceChangeBodies, readWorkspaceChangeCommit, readWorkspaceChangeDeltas, readWorkspaceChangeExtra, readWorkspaceChangeHeader, readWorkspaceChangeTasks, UnreportedItemError, unreportedArchivedChangeMessage, unreportedChangeMessage, } from './change-detail.js';
 import { archiveWorkspaceChange, changePhase, enrichActiveChanges, enrichArchivedChanges, listWorkspaceCapabilities, listWorkspaceChanges, NO_LOCAL_ROOT_MESSAGE, readActiveWorkspaceRows, readWorkspaceChangeRows, scanArchiveProducers, } from './change-list.js';
@@ -8,15 +8,18 @@ import { loadExploreContextGuidance } from './explore-guidance.js';
 import { registerExploreContextSync } from './explore-sync.js';
 import { buildOpenSpecRulebook } from './rulebook.js';
 import { OpenSpecRuntimeError, OpenSpecRuntimeManager } from './runtime.js';
+import { registerOpenSpecSkills } from './skills.js';
 import { observeWorkflowAvailability } from './workflows.js';
 import { WorkspaceReads } from './workspace-reads.js';
 /**
  * OpenSpec plugin: manages a verified standalone OpenSpec CLI in a private
- * cache, exposes its selected executable to the retained right-sidebar panel,
- * and keeps the selected command directory in the Host process PATH so newly
- * launched DSH commands and terminals resolve the managed CLI. The six packed
- * skills, always-on change-delegation section, and Apply picker were removed;
- * official upstream workflow skills remain the workflow definitions.
+ * cache and exposes its selected executable to the retained right-sidebar panel
+ * and to newly launched DSH children. The plugin also provides the official
+ * upstream OpenSpec skills as on-demand catalog entries, materialized from
+ * the selected managed CLI and refreshed automatically when the runtime
+ * selection changes; the task-lifecycle skills carry plugin-owned delivery
+ * guidance, `openspec-explore` carries the explore handoff, and a short
+ * always-on change-delegation section points at that guidance.
  */
 /** Cordis plugin name, equal to the package name. */
 export const name = '@dsh-studio/plugin-openspec';
@@ -25,9 +28,6 @@ export function apply(ctx, config = {}) {
     const log = (message) => {
         ctx.logger?.warn(message);
     };
-    if (config.alwaysOn !== undefined) {
-        log('OpenSpec plugin: the alwaysOn setting is obsolete and ignored; the always-on delegation section was removed.');
-    }
     const runtime = new OpenSpecRuntimeManager({
         ...(config.autoInstall === undefined ? {} : { autoInstall: config.autoInstall }),
         ...(config.cacheDir === undefined ? {} : { cacheDir: config.cacheDir }),
@@ -36,6 +36,9 @@ export function apply(ctx, config = {}) {
             ? {}
             : { updateIntervalHours: config.updateIntervalHours }),
         log,
+    });
+    const skills = registerOpenSpecSkills(ctx, runtime, log, {
+        ...(config.alwaysOn === undefined ? {} : { alwaysOn: config.alwaysOn }),
     });
     let guidance = '';
     try {
@@ -56,14 +59,26 @@ export function apply(ctx, config = {}) {
     registerRulebookRoute(ctx, runtime, guidance);
     registerChangeRoute(ctx, runtime, contextStatus);
     ctx.effect(() => {
-        void runtime.start();
+        const stopSkills = runtime.onChange(() => {
+            const selection = runtime.selectionNow();
+            if (selection !== undefined)
+                void skills.sync(selection);
+        });
+        void runtime.start().then(() => {
+            const selection = runtime.selectionNow();
+            if (selection !== undefined)
+                return skills.sync(selection);
+            return undefined;
+        });
         const timer = setInterval(() => {
             void runtime.refresh();
         }, runtime.status().updateIntervalHours * 60 * 60 * 1000);
         timer.unref();
         return () => {
+            stopSkills();
             clearInterval(timer);
             runtime.dispose();
+            skills.dispose();
         };
     });
 }
@@ -208,125 +223,6 @@ function liveWorkspace(services, sessionId) {
 }
 function sessionWorkspace(services, request) {
     return liveWorkspace(services, new URL(request.url).searchParams.get('session'));
-}
-/** Read the optional engine service at request time; a host without it skips the engine checks. */
-function archiveGateOf(ctx) {
-    try {
-        const gate = ctx.get('workflowsArchiveGate');
-        return gate !== undefined && typeof gate.authorizeAndCheck === 'function' ? gate : undefined;
-    }
-    catch {
-        return undefined;
-    }
-}
-/**
- * Pending exceptional-publication rollback data is a workspace-local journal
- * owned by the workflows plugin. The archive route must fail closed on it even
- * when the engine service is absent; a missing journal blocks nothing, while
- * malformed data or an entry for this change refuses the move.
- */
-function pendingRollbackRefusal(workspace, change) {
-    const journal = join(workspace, '.dsh', 'workflows', 'pending-publications.json');
-    let raw;
-    try {
-        raw = readFileSync(journal, 'utf8');
-    }
-    catch (error) {
-        if (error.code === 'ENOENT')
-            return undefined;
-        return 'pending exceptional-publication rollback data is unreadable';
-    }
-    try {
-        const parsed = JSON.parse(raw);
-        if (typeof parsed !== 'object' ||
-            parsed === null ||
-            Array.isArray(parsed) ||
-            parsed.v !== 1 ||
-            !Array.isArray(parsed.publications)) {
-            return 'pending exceptional-publication rollback data is malformed';
-        }
-        const publications = parsed.publications;
-        let pending = false;
-        for (const candidate of publications) {
-            if (typeof candidate !== 'object' || candidate === null || Array.isArray(candidate)) {
-                return 'pending exceptional-publication rollback data is malformed';
-            }
-            const entry = candidate;
-            if (typeof entry.change !== 'string' ||
-                entry.change === '' ||
-                typeof entry.runId !== 'string' ||
-                entry.runId === '' ||
-                !Array.isArray(entry.paths) ||
-                (entry.recordPath !== undefined && typeof entry.recordPath !== 'string') ||
-                (entry.approvalTime !== undefined && typeof entry.approvalTime !== 'string')) {
-                return 'pending exceptional-publication rollback data is malformed';
-            }
-            for (const rawPath of entry.paths) {
-                if (typeof rawPath !== 'object' || rawPath === null || Array.isArray(rawPath)) {
-                    return 'pending exceptional-publication rollback data is malformed';
-                }
-                const pathEntry = rawPath;
-                if (typeof pathEntry.path !== 'string' ||
-                    !/^openspec\/changes\/[A-Za-z0-9._-]+\/reviews\/[0-9a-f]{16}\.json$/u.test(pathEntry.path.replaceAll('\\', '/')) ||
-                    pathEntry.path.replaceAll('\\', '/').split('/').includes('..') ||
-                    (pathEntry.prior !== undefined && typeof pathEntry.prior !== 'string')) {
-                    return 'pending exceptional-publication rollback data is malformed';
-                }
-            }
-            if (entry.change === change)
-                pending = true;
-        }
-        return pending
-            ? `an exceptional publication rollback is pending for change "${change}"`
-            : undefined;
-    }
-    catch {
-        return 'pending exceptional-publication rollback data is malformed';
-    }
-}
-/** Read the optional review service at request time; absent means no review field. */
-function reviewStatusOf(ctx) {
-    try {
-        const status = ctx.get('workflowsReviewStatus');
-        return status !== undefined && typeof status.summaries === 'function' ? status : undefined;
-    }
-    catch {
-        return undefined;
-    }
-}
-/**
- * Attach the engine's static review facts to the active and archived rows. A
- * host without the workflows plugin, a failed summary, or an unknown row
- * leaves the list exactly as it was.
- */
-function startReviewFacts(workspace, status, names) {
-    if (status === undefined)
-        return undefined;
-    // The engine is present, so the live route is available even when the static
-    // summaries below fail; the panel must keep polling it either way.
-    try {
-        return Promise.resolve(status.summaries(workspace, names)).catch(() => undefined);
-    }
-    catch {
-        return Promise.resolve(undefined);
-    }
-}
-async function attachReviewFacts(list, status, facts) {
-    if (status === undefined || facts === undefined)
-        return list;
-    const summaries = await facts;
-    const withReviews = (rows) => rows.map((row) => summaries?.[row.name] === undefined ? row : { ...row, review: summaries[row.name] });
-    return {
-        ...list,
-        reviewAvailable: true,
-        changes: withReviews(list.changes),
-        archived: withReviews(list.archived),
-    };
-}
-async function withReviewFacts(list, workspace, status) {
-    if (status === undefined)
-        return list;
-    return attachReviewFacts(list, status, startReviewFacts(workspace, status, [...list.changes, ...list.archived].map((row) => row.name)));
 }
 /** A bounded one-line reason, never the whole request body. */
 function boundedReason(text) {
@@ -568,22 +464,8 @@ function registerRoutes(ctx, runtime, contextStatus) {
                             const row = rows.value.find((entry) => entry.name === rowName);
                             if (row === undefined)
                                 return { row: null, removed: true };
-                            const status = reviewStatusOf(ctx);
-                            const reviewFacts = startReviewFacts(workspace, status, [row.name]);
                             const [enriched] = await enrichActiveChanges(workspace, [row]);
-                            const listed = await attachReviewFacts({
-                                changes: enriched === undefined ? [] : [enriched],
-                                archived: [],
-                                counts: {
-                                    active: rows.value.length,
-                                    archived: 0,
-                                    capabilities: 0,
-                                },
-                            }, status, reviewFacts);
-                            return {
-                                row: listed.changes[0] ?? null,
-                                ...(status === undefined ? {} : { reviewAvailable: true }),
-                            };
+                            return { row: enriched ?? null };
                         }, 
                         // One active row's files changed; the archive tree and accepted
                         // capabilities did not, so those retained reads stay valid.
@@ -611,7 +493,7 @@ function registerRoutes(ctx, runtime, contextStatus) {
                         const result = await routeRead(reads, workspace, request, 'changes', async (fresh) => {
                             const rows = workspaceMembership(reads, workspace, fresh).then((read) => read.value);
                             const capabilities = workspaceCapabilities(reads, workspace, fresh).then((read) => read.value);
-                            return withReviewFacts(await listWorkspaceChanges(workspace, { rows, capabilities }), workspace, reviewStatusOf(ctx));
+                            return listWorkspaceChanges(workspace, { rows, capabilities });
                         });
                         return jsonResponse(200, {
                             ...result.value,
@@ -662,17 +544,14 @@ function registerRoutes(ctx, runtime, contextStatus) {
                                 },
                                 pending: [],
                             };
-                            return {
-                                ...(await withReviewFacts(list, workspace, reviewStatusOf(ctx))),
-                                preview: true,
-                            };
+                            return { ...list, preview: true };
                         }
                         if (mode === 'archive') {
                             const [rows, capabilities] = await Promise.all([
                                 workspaceMembership(reads, workspace, fresh),
                                 workspaceCapabilities(reads, workspace, fresh),
                             ]);
-                            return withReviewFacts({
+                            return {
                                 changes: [],
                                 archived: await enrichArchivedChanges(workspace, rows.value.archived),
                                 counts: {
@@ -681,15 +560,13 @@ function registerRoutes(ctx, runtime, contextStatus) {
                                     capabilities: capabilities.value.length,
                                 },
                                 pending: [],
-                            }, workspace, reviewStatusOf(ctx));
+                            };
                         }
                         // Active paint: one active CLI list and active-row file facts. A
                         // known total is used as is; an unknown one is reported as pending
                         // and loaded by its own totals read after paint. The empty view's
                         // archive preview is another after-paint read, never a wait here.
                         const active = await workspaceActiveRows(reads, workspace, fresh);
-                        const status = reviewStatusOf(ctx);
-                        const reviewFacts = startReviewFacts(workspace, status, active.value.map((row) => row.name));
                         const changes = await enrichActiveChanges(workspace, active.value);
                         const archivedKnown = reads.retained(workspace, 'rows');
                         const capabilitiesKnown = reads.retained(workspace, 'capabilities');
@@ -699,7 +576,7 @@ function registerRoutes(ctx, runtime, contextStatus) {
                             pending.push('archive');
                         if (capabilitiesKnown === undefined)
                             pending.push('specs');
-                        return attachReviewFacts({
+                        return {
                             changes,
                             archived: [],
                             counts: {
@@ -708,7 +585,7 @@ function registerRoutes(ctx, runtime, contextStatus) {
                                 capabilities: capabilitiesKnown?.value.length ?? 0,
                             },
                             pending,
-                        }, status, reviewFacts);
+                        };
                     });
                     return jsonResponse(200, {
                         ...result.value,
@@ -814,7 +691,6 @@ function registerRoutes(ctx, runtime, contextStatus) {
                         return jsonResponse(200, {
                             ...result.value,
                             ...readResponse(workspace, result.version),
-                            ...(reviewStatusOf(ctx) === undefined ? {} : { reviewAvailable: true }),
                         });
                     }
                     if (params.get('rest') === '1') {
@@ -902,7 +778,6 @@ function registerRoutes(ctx, runtime, contextStatus) {
                     return jsonResponse(200, {
                         ...result.value,
                         ...readResponse(workspace, result.version),
-                        ...(reviewStatusOf(ctx) === undefined ? {} : { reviewAvailable: true }),
                     });
                 }
                 catch (error) {
@@ -1048,27 +923,6 @@ function registerRoutes(ctx, runtime, contextStatus) {
                 if (change.totalTasks === 0 || change.completedTasks !== change.totalTasks) {
                     return jsonResponse(409, {
                         error: boundedReason(`The change "${name}" is not complete (${String(change.completedTasks)}/${String(change.totalTasks)} tasks done); every task must be complete before it can be archived.`),
-                    });
-                }
-                const gate = archiveGateOf(ctx);
-                if (gate !== undefined) {
-                    let decision;
-                    try {
-                        decision = await gate.authorizeAndCheck(workspace, name);
-                    }
-                    catch (error) {
-                        return errorResponse(error, 'The archive gate could not be evaluated.');
-                    }
-                    if (!decision.ok)
-                        return jsonResponse(409, { error: boundedReason(decision.reason) });
-                }
-                // The engine gate above may have completed pending rollback recovery.
-                // Any remaining pending/malformed journal data, or the same guard when
-                // the engine service is absent, refuses the move here.
-                const pendingRefusal = pendingRollbackRefusal(workspace, name);
-                if (pendingRefusal !== undefined) {
-                    return jsonResponse(409, {
-                        error: boundedReason(`The archive of "${name}" is refused: ${pendingRefusal}.`),
                     });
                 }
                 // The archive family before the CLI call distinguishes the newly added

@@ -113,9 +113,9 @@ function workspaceOf(exec) {
     return typeof cwd === 'string' && cwd.trim() !== '' ? cwd : process.cwd();
 }
 /**
- * The optional checkout a call targets. When the retro job runs in another
- * checkout (the backlog automation checkout), the owner's main checkout is
- * passed explicitly so evidence and progress stay there.
+ * The optional checkout a call targets. When the retrospective runs in another
+ * checkout, the owner's main checkout is passed explicitly so evidence and
+ * progress stay there.
  */
 function rootArgument(args) {
     const value = args.root;
@@ -302,7 +302,7 @@ const OUTPUT = {
 export function buildEvidenceTool(query) {
     return {
         name: EVIDENCE_TOOL,
-        description: 'Collect the bounded evidence digest for one session-retrospective window. Returns session coverage counters, direct owner-message excerpts (redacted and truncated), tool-error counts, review-finding classes with bounded examples, checkpoints, change context, and coverage gaps. Stores the event positions for the next run privately, outside the model text; the bundled publisher consumes them. Never returns a transcript. Call once per window; do not call it during registration.',
+        description: 'Collect the bounded evidence digest for one session-retrospective window. Returns session coverage counters, direct owner-message excerpts (redacted and truncated), tool-error counts, checkpoints, change context, and coverage gaps. Stores the event positions for the next run privately, outside the model text; the bundled publisher consumes them. Never returns a transcript. Call once per window; do not call it during registration.',
         parameters: {
             type: 'object',
             properties: {
@@ -321,7 +321,7 @@ export function buildEvidenceTool(query) {
                 },
                 root: {
                     type: 'string',
-                    description: 'Absolute path of the checkout to read evidence from. Omit in an ordinary session; the backlog retro job passes the owner main checkout, because the job itself runs in the automation checkout.',
+                    description: "Absolute path of the checkout to read evidence from. Omit in an ordinary session; a weekly task running in another checkout passes the owner's main checkout.",
                 },
             },
             additionalProperties: false,
@@ -360,7 +360,7 @@ const MAX_PLAN_BYTES = 256 * 1024;
 /** Mint the token or refuse the call with one remedy; no fallback identity exists. */
 async function installationToken(deps, root) {
     if (deps.token === undefined) {
-        throw new Error('session-retro: the GitHub App installation token is unavailable: configure app.appId and app.installationId in .dsh/backlog.json and store the private key in its profile secret');
+        throw new Error('session-retro: the GitHub App installation token is unavailable: configure app.appId and app.installationId in .dsh/session-retro/config.json and store the private key in its profile secret');
     }
     try {
         return await deps.token(root);
@@ -441,7 +441,7 @@ export function buildPublishTool(deps) {
                 },
                 root: {
                     type: 'string',
-                    description: 'Absolute checkout to run the publisher in. Omit in an ordinary session; the backlog retro job passes the owner main checkout.',
+                    description: "Absolute checkout to run the publisher in. Omit in an ordinary session; a weekly task running in another checkout passes the owner's main checkout.",
                 },
                 plan: {
                     type: 'string',

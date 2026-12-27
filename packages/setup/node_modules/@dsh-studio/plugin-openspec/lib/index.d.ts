@@ -3,15 +3,17 @@ import { type ContextSyncMonitor } from './explore-sync.js';
 import { OpenSpecRuntimeManager } from './runtime.js';
 /**
  * OpenSpec plugin: manages a verified standalone OpenSpec CLI in a private
- * cache, exposes its selected executable to the retained right-sidebar panel,
- * and keeps the selected command directory in the Host process PATH so newly
- * launched DSH commands and terminals resolve the managed CLI. The six packed
- * skills, always-on change-delegation section, and Apply picker were removed;
- * official upstream workflow skills remain the workflow definitions.
+ * cache and exposes its selected executable to the retained right-sidebar panel
+ * and to newly launched DSH children. The plugin also provides the official
+ * upstream OpenSpec skills as on-demand catalog entries, materialized from
+ * the selected managed CLI and refreshed automatically when the runtime
+ * selection changes; the task-lifecycle skills carry plugin-owned delivery
+ * guidance, `openspec-explore` carries the explore handoff, and a short
+ * always-on change-delegation section points at that guidance.
  */
 /** Cordis plugin name, equal to the package name. */
 export declare const name = "@dsh-studio/plugin-openspec";
-/** Row configuration; legacy alwaysOn values are reported once and ignored. */
+/** Row configuration; `alwaysOn: false` hides the change-delegation section. */
 interface BundleConfig {
     autoInstall?: boolean;
     cacheDir?: string;

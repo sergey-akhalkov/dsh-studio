@@ -71,21 +71,22 @@ describe('session-retro skill content', () => {
     expect(prose).toContain('Do not search the session corpus yourself')
     expect(prose).toContain('do not ask for a transcript')
     expect(prose).toContain('`complete` and `gaps`')
-    expect(prose).toContain('per source (`sessions`, `reviews`, `checkpoints`, `changes`)')
+    expect(prose).toContain('per source (`sessions`, `checkpoints`, `changes`)')
+    expect(prose).not.toContain('undated')
     expect(prose).toContain('only aggregate counts, repository facts, and a synthetic')
     expect(prose).toContain('The publisher rejects any paired quotation')
   })
 
-  it('requires one synthesis and refuses a finding class as a proposal', () => {
+  it('requires one synthesis and refuses an aggregate as a proposal', () => {
     expect(prose).toContain('One synthesis over the whole digest')
     expect(prose).toContain(
       'the earliest practical intervention, its trigger, and the repository component it touches',
     )
     expect(prose).toContain('an acceptance check — a fixture or action and its expected result')
     expect(prose).toContain(
-      'A finding class, a shared file, or a count alone never justifies a proposal',
+      'A count, a shared file, or a single excerpt alone never justifies a proposal',
     )
-    expect(prose).toContain('`missing-test (142)` is not a proposal')
+    expect(prose).toContain('an aggregate alone is not a proposal')
     expect(prose).toContain('Merge candidates with the same cause and intervention')
     expect(prose).toContain('Rank them by observed user impact')
   })
@@ -199,16 +200,13 @@ describe('session-retro skill content', () => {
       'An empty successful window counts as quiet when the digest is complete.',
     )
     expect(prose).toContain('cannot close an issue and does not count as a quiet window')
-    expect(prose).toContain(
-      'awaiting backlog release closeout is not counted as quiet or closed automatically',
-    )
   })
 
-  it('caps creates at the configured job limit and never above three', () => {
-    expect(prose).toContain('At most the configured job cap of new issues per window')
+  it('caps creates at the configured retro limit and never above three', () => {
+    expect(prose).toContain('At most the configured retro cap of new issues per window')
     expect(prose).toContain('never more than three, including retries')
     expect(prose).toContain(
-      'the publisher applies the smaller of `retro.cap` in `.dsh/backlog.json` and that global ceiling',
+      'the publisher applies the smaller of `retro.cap` in `.dsh/session-retro/config.json` and that global ceiling',
     )
     expect(prose).toContain('Count issues already created in the pending window against the cap.')
     expect(prose).toContain('Report every remaining candidate privately')
@@ -222,7 +220,7 @@ describe('session-retro skill content', () => {
     )
     expect(prose).toContain('Never create an OpenSpec change')
     expect(prose).toContain('including hidden HTML comments')
-    expect(prose).toContain('disable the scheduled backlog retro job')
+    expect(prose).toContain("delete or disable the owner's Harness task")
   })
 
   it('documents recovery for a lost response, a partial write, and the publisher lock', () => {

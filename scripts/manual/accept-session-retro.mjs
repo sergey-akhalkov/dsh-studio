@@ -125,7 +125,7 @@ function safeBody(variant) {
     '',
     '## Evidence',
     '',
-    'One retrospective window observed the condition; two review findings name the same trigger. The synthetic condition: a manifest without an `engines.node` field renders the blank cell.',
+    'One retrospective window observed the condition; two recorded checkpoints name the same trigger. The synthetic condition: a manifest without an `engines.node` field renders the blank cell.',
     '',
     '## Proposed change',
     '',
@@ -460,31 +460,13 @@ function writeFixtureRepo(workspace) {
   if (committed.status !== 0) throw failure('git commit', committed)
 }
 
-/** Private fixture evidence for the first window: one review record and one checkpoint. */
-function writeEvidenceRecords(workspace, window) {
+/** Private fixture evidence for the first window: one checkpoint. */
+function writeCheckpoint(workspace, window) {
   const write = (path, content) => {
     const file = join(workspace, path)
     mkdirSync(dirname(file), { recursive: true })
     writeFileSync(file, `${JSON.stringify(content, undefined, 2)}\n`, 'utf8')
   }
-  write('.dsh/workflows/records/task-review/fixture-review/tasks/range-cell.json', {
-    rule: 'task-review',
-    change: 'fixture-review',
-    scope: 'task',
-    taskId: 'range-cell',
-    phase: 'implementation',
-    verdict: 'FINDINGS',
-    digest: 'a'.repeat(64),
-    findings: [
-      {
-        class: 'missing-test',
-        title: 'Range cell has no missing-window case',
-        evidence: 'A design added a range cell without the undeclared-window fixture.',
-        fix: 'Add the undeclared-window case to the acceptance fixture.',
-      },
-    ],
-    time: new Date(Date.parse(window.to) - 3 * DAY).toISOString(),
-  })
   write('.dsh/work-checkpoints/session-1/1.json', {
     session: 'session-1',
     turn: 1,
@@ -1359,7 +1341,7 @@ async function main() {
   const windows = [w1]
   for (let index = 1; index < 9; index += 1) windows.push(windowAfter(windows.at(-1)))
 
-  writeEvidenceRecords(report.workspace, w1)
+  writeCheckpoint(report.workspace, w1)
   const corpus = buildCorpus(report.workspace, windows)
   const inventoryOne = inventory('main', report.workspace)
   check(
@@ -1399,10 +1381,8 @@ async function main() {
     { owner: digestOne.ownerFeedback, injected: digestOne.injectedMessages },
   )
   check(
-    'review findings and checkpoints are joined with attributable facts',
-    digestOne.findings.length === 1 &&
-      digestOne.findings[0].class === 'missing-test' &&
-      digestOne.findings[0].count === 1 &&
+    'checkpoints are joined with attributable facts and no review findings remain',
+    digestOne.findings === undefined &&
       digestOne.checkpoints.length === 1 &&
       digestOne.checkpoints[0].remedy?.includes('scripts/x.ts') === true,
     { findings: digestOne.findings, checkpoints: digestOne.checkpoints },

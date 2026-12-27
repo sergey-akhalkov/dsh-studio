@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { markdownProseLines } from '../../packages/plugin-backlog/src/host/release-markdown.ts'
+import { markdownProseLines } from './release-markdown.ts'
 
 /**
  * The one completed-issue collector and release-window read.

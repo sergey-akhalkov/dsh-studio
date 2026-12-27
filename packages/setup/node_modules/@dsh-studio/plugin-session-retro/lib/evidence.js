@@ -1,23 +1,21 @@
 /**
  * Deterministic evidence collection for the session retrospective.
  *
- * The tool reduces completed repository sessions, review records, checkpoints,
- * and change artifacts into one JSON digest. It never returns a transcript: a
- * session contributes only bounded, redacted owner-message excerpts, counts, and
- * usage totals. The digest fields are:
+ * The tool reduces completed repository sessions, checkpoints, and change
+ * artifacts into one JSON digest. It never returns a transcript: a session
+ * contributes only bounded, redacted owner-message excerpts, counts, and usage
+ * totals. The digest fields are:
  *
  * - `window` — frozen eligibility window (`from` absent on the first run);
  * - `complete` — whether every input source was fully readable and joinable;
  * - `coverage` — per source: examined, empty, missing, unreadable, omitted, plus
- *   unbound checkpoints and undated review records;
+ *   unbound checkpoints;
  * - `sessions` — selection counters, skipped inherited/processed events, usage;
  * - `ownerFeedback` — bounded direct-owner excerpts with an opaque session ref;
  * - `injectedMessages` — non-owner user messages, counted but never quoted;
  * - `toolErrors` — failed tool calls linked by call id, summarized per tool;
- * - `findings` — review-finding classes with counts and bounded distinct examples
- *   that carry the change and review phase;
  * - `checkpoints` — session ref, outcome, bottleneck action, remedy targets, turn;
- * - `changes` — active/archived changes with fixes, scope, review completeness;
+ * - `changes` — active/archived changes with fixes, scope, checked-task counts;
  * - `omitted` — examples dropped by the 32 KiB bound, per list;
  * - `gaps` — concrete reasons the window cannot prove a quiet absence.
  *
@@ -28,7 +26,6 @@
  * Every read is sized before it is opened and every snapshot is reduced inside
  * the read handler, so no full transcript is retained.
  */
-import { createHash } from 'node:crypto';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 /** Default combined serialized bound, in bytes. */
@@ -41,12 +38,6 @@ const SNAPSHOT_CONCURRENCY = 2;
 const EVENT_CONCURRENCY = 8;
 /** Bound for one owner excerpt, in characters. */
 const OWNER_EXCERPT_CHARS = 280;
-/** Bound for the example title of one finding class, in characters. */
-const FINDING_EXAMPLE_CHARS = 160;
-/** Bound for one example's evidence and fix, in characters each. */
-const FINDING_DETAIL_CHARS = 200;
-/** Distinct examples kept per finding class. */
-const FINDING_EXAMPLES_PER_CLASS = 3;
 /** Distinct tools named in the tool-error summary. */
 const TOOL_ERROR_TOOLS = 8;
 /** Bound for one checkpoint remedy string, in characters. */
@@ -312,89 +303,9 @@ function reduceSnapshot(snapshot, processedSeq, options) {
         maxSeq,
     };
 }
-/** Review finding classes the workflows engine emits; unknown classes stay bounded text. */
-const FINDING_CLASS = /^[a-z][a-z0-9-]{0,40}$/u;
-/** Parse one review record; a malformed record contributes nothing. */
-function parseReview(record) {
-    const rule = text(record.rule);
-    const change = text(record.change);
-    const verdict = text(record.verdict);
-    if (rule === undefined || rule === '' || change === undefined || change === '')
-        return undefined;
-    if (verdict !== 'PASS' && verdict !== 'FINDINGS' && verdict !== 'ERROR')
-        return undefined;
-    if (!Array.isArray(record.findings))
-        return undefined;
-    const findings = [];
-    for (const finding of record.findings) {
-        if (!isRecord(finding))
-            continue;
-        const findingClass = text(finding.class);
-        if (findingClass === undefined || !FINDING_CLASS.test(findingClass))
-            continue;
-        const title = text(finding.title);
-        const evidence = text(finding.evidence);
-        const fix = text(finding.fix);
-        findings.push({
-            class: findingClass,
-            ...(title === undefined ? {} : { title }),
-            ...(evidence === undefined ? {} : { evidence }),
-            ...(fix === undefined ? {} : { fix }),
-        });
-    }
-    const digest = text(record.digest);
-    const taskId = text(record.taskId);
-    const section = text(record.section);
-    const phase = text(record.phase);
-    const taskIds = Array.isArray(record.taskIds)
-        ? record.taskIds.filter((entry) => typeof entry === 'string' && entry !== '')
-        : [];
-    return {
-        identity: [rule, change, taskId ?? section ?? '', phase ?? '', digest ?? ''].join('\u0000'),
-        change,
-        ...(phase === undefined ? {} : { phase }),
-        verdict,
-        ...(taskId === undefined ? {} : { taskId }),
-        ...(digest === undefined ? {} : { digest }),
-        taskIds,
-        findings,
-    };
-}
-/** Review record times are compared only when the record carries a valid one. */
-function reviewTime(record) {
-    const value = record.time;
-    if (typeof value === 'string') {
-        const parsed = Date.parse(value);
-        return Number.isNaN(parsed) ? undefined : parsed;
-    }
-    return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
-}
-/**
- * Whether a record is fresh window evidence. A record without a usable time
- * cannot be bound to any window: counting it as fresh in every window would
- * turn one observation into several independent recurrences.
- */
-function reviewWindow(record, since, until) {
-    const time = reviewTime(record);
-    if (time === undefined)
-        return 'undated';
-    if (since !== undefined && time < since)
-        return 'stale';
-    if (until !== undefined && time >= until)
-        return 'stale';
-    return 'fresh';
-}
-/**
- * The checked task ids of a tasks.md body. The 16-hex id matches the workflows
- * engine's `taskIdOf`: sha256 of the whitespace-normalized numbered task text.
- */
-function checkedTaskIds(tasks) {
-    const ids = [];
-    for (const match of tasks.matchAll(/^\s*-\s*\[[xX]\]\s+(\d+(?:\.\d+)*)\s+(\S.*?)\s*$/gmu)) {
-        const body = (match[2] ?? '').replace(/\s+/gu, ' ').trim();
-        ids.push(createHash('sha256').update(body).digest('hex').slice(0, 16));
-    }
-    return ids;
+/** Number of checked numbered tasks in a tasks.md body. */
+function checkedTaskCount(tasks) {
+    return [...tasks.matchAll(/^\s*-\s*\[[xX]\]\s+\d+(?:\.\d+)*\s+\S/gmu)].length;
 }
 /** Repository-relative paths the tasks name in code spans. */
 function taskScope(tasks) {
@@ -447,212 +358,14 @@ async function listChanges(repoRoot, gaps, onFailure) {
         })),
     ];
 }
-/** Read every review record, checkpoint, and change artifact the window covers. */
-async function collectRecordFacts(repoRoot, since, until, gaps, sessionRefs, firstProcessed, freshTurns) {
-    const recordsRoot = repoPath(repoRoot, '.dsh', 'workflows', 'records');
-    const reviewFiles = [];
-    let reviewsUnreadable = 0;
-    try {
-        for (const file of await listJsonFiles(recordsRoot)) {
-            reviewFiles.push({ file: join(recordsRoot, file), full: true });
-        }
-    }
-    catch {
-        reviewsUnreadable += 1;
-        gaps.push('the workflow review record directory is unreadable');
-    }
+/** Read every checkpoint and change artifact the window covers. */
+async function collectRecordFacts(repoRoot, gaps, sessionRefs, freshTurns) {
     let changesDirectoriesUnreadable = 0;
     const changeDirectories = await listChanges(repoRoot, gaps, () => {
         changesDirectoriesUnreadable += 1;
     });
-    for (const change of changeDirectories) {
-        try {
-            for (const file of await listDirectory(join(change.directory, 'reviews'))) {
-                if (file.endsWith('.json')) {
-                    reviewFiles.push({ file: join(change.directory, 'reviews', file), full: false });
-                }
-            }
-        }
-        catch {
-            reviewsUnreadable += 1;
-            gaps.push(`the review directory of change "${change.name}" is unreadable`);
-        }
-    }
-    reviewFiles.sort((left, right) => left.file.localeCompare(right.file));
-    const parsed = new Map();
-    const fresh = [];
-    const freshIdentities = new Set();
-    const freshFullReviews = [];
-    const freshApprovals = [];
-    const approvalIdentities = new Set();
-    let reviewsUndated = 0;
-    let undatedMayBelong = 0;
-    for (const entry of reviewFiles) {
-        const record = await readJsonRecord(entry.file);
-        if (record === undefined) {
-            reviewsUnreadable += 1;
-            continue;
-        }
-        const review = parseReview(record);
-        if (review === undefined) {
-            reviewsUnreadable += 1;
-            continue;
-        }
-        parsed.set(review.identity, review);
-        const state = reviewWindow(record, since, until);
-        if (state === 'stale')
-            continue;
-        if (state === 'undated') {
-            reviewsUndated += 1;
-            // A record without a time belongs to the window that first processed its
-            // session. A resumed session is read again, and the same review must not
-            // be counted in both windows. Any other undated record may also belong
-            // here and cannot be proven either way, so the window is not quiet.
-            const session = text(record.session);
-            if (session !== undefined && sessionRefs.has(session) && !firstProcessed.has(session)) {
-                continue;
-            }
-            if (session === undefined || !sessionRefs.has(session)) {
-                undatedMayBelong += 1;
-                continue;
-            }
-        }
-        // A failed attempt observed nothing, so it can never stand behind a gate
-        // approval of the same digest.
-        if (entry.full) {
-            if (review.verdict !== 'ERROR')
-                freshFullReviews.push(review);
-        }
-        else if (review.verdict === 'PASS' && !approvalIdentities.has(review.identity)) {
-            approvalIdentities.add(review.identity);
-            freshApprovals.push(review);
-        }
-        if (!freshIdentities.has(review.identity)) {
-            freshIdentities.add(review.identity);
-            fresh.push(review);
-        }
-    }
-    if (reviewsUnreadable > 0) {
-        gaps.push(`${String(reviewsUnreadable)} review record(s) unreadable or malformed`);
-    }
-    if (undatedMayBelong > 0) {
-        gaps.push(`${String(undatedMayBelong)} review record(s) have no usable time and may belong to this window; the window cannot prove a quiet absence`);
-    }
-    // A portable task approval is gate state, not a review observation. Each fresh
-    // approval needs the successful full record of the same change and digest that
-    // read its task: the record's own `taskId` for a task review, or the covered
-    // `taskIds` of a section review. A full record for another task proves
-    // nothing about this approval's task, and a failed retry proves nothing at all.
-    const coversApproval = (full, approval) => {
-        const taskId = approval.taskId;
-        return (taskId !== undefined &&
-            full.verdict === 'PASS' &&
-            full.change === approval.change &&
-            full.digest !== undefined &&
-            full.digest === approval.digest &&
-            (full.taskId === taskId || full.taskIds.includes(taskId)));
-    };
-    const unmatchedApprovals = freshApprovals.filter((approval) => !freshFullReviews.some((full) => coversApproval(full, approval)));
-    if (unmatchedApprovals.length > 0) {
-        gaps.push(`${String(unmatchedApprovals.length)} review record(s) are a portable approval only; the full review of the same change and digest is missing`);
-    }
-    const classCounts = new Map();
-    let droppedExamples = 0;
-    let collapsedExamples = 0;
-    let truncatedExamples = 0;
-    for (const review of fresh) {
-        for (const finding of review.findings) {
-            const entry = classCounts.get(finding.class) ?? {
-                count: 0,
-                examples: [],
-                seen: new Set(),
-                projected: new Map(),
-            };
-            entry.count += 1;
-            // Deduplicate on the source fields, before bounding can collapse two
-            // distinct findings into the same rendered text.
-            const identity = [
-                review.change,
-                review.phase ?? '',
-                (finding.title ?? '').trim(),
-                (finding.evidence ?? '').trim(),
-                (finding.fix ?? '').trim(),
-            ].join('\u0000');
-            // Bounding drops text per field, so a single example can lose the part
-            // that named the recurrence; waiting for two identical bounded examples
-            // misses that. Every cut field makes the window incomplete.
-            const title = finding.title === undefined ? undefined : bound(finding.title, FINDING_EXAMPLE_CHARS);
-            const evidence = finding.evidence === undefined ? undefined : bound(finding.evidence, FINDING_DETAIL_CHARS);
-            const fix = finding.fix === undefined ? undefined : bound(finding.fix, FINDING_DETAIL_CHARS);
-            const example = {
-                change: review.change,
-                ...(review.phase === undefined ? {} : { phase: review.phase }),
-                ...(title === undefined ? {} : { title: title.text }),
-                ...(evidence === undefined ? {} : { evidence: evidence.text }),
-                ...(fix === undefined ? {} : { fix: fix.text }),
-            };
-            if (!entry.seen.has(identity)) {
-                entry.seen.add(identity);
-                if (title?.truncated === true || evidence?.truncated === true || fix?.truncated === true) {
-                    truncatedExamples += 1;
-                }
-                // Two distinct findings that bound to the same visible example cannot
-                // be told apart in the digest, so a possible repeat stays unproven.
-                const projected = JSON.stringify([
-                    example.change,
-                    example.phase ?? '',
-                    example.title ?? '',
-                    example.evidence ?? '',
-                    example.fix ?? '',
-                ]);
-                const previous = entry.projected.get(projected);
-                if (previous !== undefined && previous !== identity)
-                    collapsedExamples += 1;
-                else
-                    entry.projected.set(projected, identity);
-                if (entry.examples.length < FINDING_EXAMPLES_PER_CLASS)
-                    entry.examples.push(example);
-                // A repeat that only the dropped example carried would stay invisible,
-                // so a dropped distinct example makes the window incomplete.
-                else
-                    droppedExamples += 1;
-            }
-            classCounts.set(finding.class, entry);
-        }
-    }
-    if (droppedExamples > 0) {
-        gaps.push(`${String(droppedExamples)} distinct finding example(s) were dropped from their class; the window cannot prove a quiet absence`);
-    }
-    if (collapsedExamples > 0) {
-        gaps.push(`${String(collapsedExamples)} distinct finding example(s) became indistinguishable after bounding; the window cannot prove a quiet absence`);
-    }
-    if (truncatedExamples > 0) {
-        gaps.push(`${String(truncatedExamples)} finding example(s) were truncated; the window cannot prove a quiet absence`);
-    }
-    const findings = [...classCounts.entries()]
-        .map(([name, entry]) => ({
-        class: name,
-        count: entry.count,
-        examples: entry.examples,
-    }))
-        .sort((left, right) => right.count - left.count || left.class.localeCompare(right.class));
-    // Completeness counts readable review records; the verdict stays separate and
-    // a failed review (ERROR) observed nothing. A section review names every task
-    // it covered in `taskIds`, so one such record can cover several checked tasks.
-    const reviewedTasksByChange = new Map();
-    for (const review of parsed.values()) {
-        if (review.verdict === 'ERROR')
-            continue;
-        const set = reviewedTasksByChange.get(review.change) ?? new Set();
-        if (review.taskId !== undefined)
-            set.add(review.taskId);
-        for (const id of review.taskIds)
-            set.add(id);
-        reviewedTasksByChange.set(review.change, set);
-    }
     const changes = [];
     let changesUnreadable = changesDirectoriesUnreadable;
-    let missingReviewRecords = 0;
     for (const change of changeDirectories) {
         let tasks = '';
         try {
@@ -669,28 +382,14 @@ async function collectRecordFacts(repoRoot, since, until, gaps, sessionRefs, fir
             if (error.code !== 'ENOENT')
                 changesUnreadable += 1;
         }
-        const checkedIds = checkedTaskIds(tasks);
-        const reviewed = reviewedTasksByChange.get(change.name) ?? new Set();
-        // Completeness is expected of active work; an archived change keeps its
-        // historical context and is not a window coverage gap. Comparing the current
-        // checked ids with the reviewed task ids catches a stale record whose count
-        // matches but whose tasks differ.
-        const covered = checkedIds.filter((id) => reviewed.has(id)).length;
-        const missing = change.state === 'active' ? checkedIds.length - covered : 0;
-        missingReviewRecords += missing;
         const fixes = [...proposal.matchAll(/^Fixes #(\d+)$/gmu)].map((match) => Number(match[1]));
         changes.push({
             name: change.name,
             state: change.state,
-            checkedTasks: checkedIds.length,
-            reviewRecords: covered,
-            missingReviewRecords: missing,
+            checkedTasks: checkedTaskCount(tasks),
             fixes: [...new Set(fixes)].sort((left, right) => left - right),
             scope: change.state === 'active' ? taskScope(tasks) : [],
         });
-    }
-    if (missingReviewRecords > 0) {
-        gaps.push(`${String(missingReviewRecords)} checked task(s) have no readable review record`);
     }
     const checkpoints = [];
     let checkpointsUnreadable = 0;
@@ -751,16 +450,6 @@ async function collectRecordFacts(repoRoot, since, until, gaps, sessionRefs, fir
         left.turn - right.turn ||
         left.outcome.localeCompare(right.outcome));
     return {
-        findings,
-        reviews: {
-            source: 'reviews',
-            examined: reviewFiles.length,
-            empty: reviewFiles.length === 0 && reviewsUnreadable === 0,
-            missing: missingReviewRecords,
-            unreadable: reviewsUnreadable,
-            omitted: 0,
-            ...(reviewsUndated === 0 ? {} : { undated: reviewsUndated }),
-        },
         changes,
         changesCoverage: {
             source: 'changes',
@@ -811,14 +500,12 @@ function toolErrorSummary(byTool, unattributed) {
 /** Build one digest with explicit empty sources and a bounded example set. */
 function assembleDigest(window, sessions, reduced, facts, gaps, maxBytes, sessionCoverage) {
     const ownerFeedback = [];
-    const findings = [];
     const checkpoints = [];
     const changes = [];
-    const omitted = { ownerFeedback: 0, findings: 0, checkpoints: 0, changes: 0 };
+    const omitted = { ownerFeedback: 0, checkpoints: 0, changes: 0 };
     let freshDropped = 0;
     const lists = [
         { list: ownerFeedback, name: 'ownerFeedback', items: reduced.owner, fresh },
-        { list: findings, name: 'findings', items: facts.findings, fresh },
         { list: checkpoints, name: 'checkpoints', items: facts.checkpoints, fresh },
         // Archived changes are retained context; trimming one is not a lost fresh
         // observation, so it never marks the window incomplete.
@@ -829,7 +516,6 @@ function assembleDigest(window, sessions, reduced, facts, gaps, maxBytes, sessio
         complete: gaps.length === 0 && freshDropped === 0,
         coverage: [
             { ...sessionCoverage, omitted: omitted.ownerFeedback },
-            { ...facts.reviews, omitted: omitted.findings },
             { ...facts.checkpointsCoverage, omitted: omitted.checkpoints },
             { ...facts.changesCoverage, omitted: omitted.changes },
         ],
@@ -837,7 +523,6 @@ function assembleDigest(window, sessions, reduced, facts, gaps, maxBytes, sessio
         ownerFeedback,
         injectedMessages: reduced.injected,
         toolErrors: reduced.toolErrors,
-        findings,
         checkpoints,
         changes,
         omitted: { ...omitted },
@@ -967,8 +652,6 @@ export async function collectEvidence(query, options) {
     const owner = [];
     const toolErrors = new Map();
     const sessionRefs = new Map();
-    /** Sessions this window read without any earlier processed position. */
-    const firstProcessed = new Set();
     const freshTurns = new Map();
     let unattributedToolErrors = 0;
     let injected = 0;
@@ -1010,8 +693,6 @@ export async function collectEvidence(query, options) {
             eligible += 1;
             const sessionId = String(result.entry.record.header.id);
             sessionRefs.set(sessionId, result.ref);
-            if (options.processed?.[sessionId] === undefined)
-                firstProcessed.add(sessionId);
             freshTurns.set(sessionId, result.reduced.freshTurns);
             for (const entry of result.reduced.owner) {
                 owner.push(entry);
@@ -1041,7 +722,7 @@ export async function collectEvidence(query, options) {
     if (truncatedOwner > 0) {
         gaps.push(`${String(truncatedOwner)} owner message(s) were truncated; the window cannot prove a quiet absence`);
     }
-    const facts = await collectRecordFacts(options.repoRoot, options.since, options.until, gaps, sessionRefs, firstProcessed, freshTurns);
+    const facts = await collectRecordFacts(options.repoRoot, gaps, sessionRefs, freshTurns);
     const unreadable = (corpusUnreadable ? 1 : 0) + eventsUnreadable + snapshotsUnreadable;
     const sessions = {
         examined: records.length,

@@ -3,8 +3,9 @@ const COMMON_TARGET = 'openspec/config.yaml context (openspec/config.yml only wh
 /**
  * The single read-only description of every business rule the plugin applies
  * to each OpenSpec workflow. The Explore instructions are the exact managed
- * block written to project context; the other workflows use official skills
- * unchanged and carry no plugin-owned prompt text.
+ * block written to project context; propose and apply use the official skills
+ * with the plugin-owned delivery guidance appended, while archive uses the
+ * official skill unchanged.
  */
 export function buildOpenSpecRulebook(guidance, runtime) {
     const exploreBlock = guidance.trim() === ''
@@ -54,11 +55,12 @@ export function buildOpenSpecRulebook(guidance, runtime) {
                 label: 'Propose',
                 skill: 'openspec-propose',
                 draft: '/openspec-propose ',
-                custom: false,
+                custom: true,
                 source: 'none',
-                instructions: 'No plugin-owned instructions. The official openspec-propose skill is used unchanged. The managed Explore block is project-wide, but its wording applies only to Explore and is inactive in this workflow.',
+                instructions: 'The official openspec-propose skill is loaded with the plugin-owned delivery guidance: scope and consent, model spec review before human handoff, executable tasks and lane reviews, conformance and the full gate, integration review, GIF evidence, and the PR task including updating the branch from the current target branch and verifying no merge conflicts. The project-wide Explore block is inactive in this workflow.',
                 notes: [
-                    'Official skills keep normal user/project precedence; missing or overridden skills are reported, never installed or rewritten.',
+                    'Official skills are materialized from the selected managed OpenSpec CLI into the plugin cache and refreshed automatically when the runtime selection changes.',
+                    'Local user/project skills keep normal precedence; missing or overridden skills are reported, and local files are never overwritten.',
                     'The panel draft keeps its literal trailing space and is never submitted.',
                 ],
             },
@@ -67,12 +69,13 @@ export function buildOpenSpecRulebook(guidance, runtime) {
                 label: 'Apply',
                 skill: 'openspec-apply-change',
                 draft: '/openspec-apply-change <name>',
-                custom: false,
+                custom: true,
                 source: 'none',
-                instructions: 'No plugin-owned instructions. The official openspec-apply-change skill is used unchanged. The managed Explore block is project-wide, but its wording applies only to Explore and is inactive in this workflow.',
+                instructions: 'The official openspec-apply-change skill is loaded with the plugin-owned delivery guidance: scope and consent, executable tasks, lane review, conformance, full gate, integration review, GIF evidence, and the PR task including updating the branch from the current target branch and verifying no merge conflicts. The project-wide Explore block is inactive in this workflow.',
                 notes: [
+                    'Official skills are materialized from the selected managed OpenSpec CLI and refreshed automatically with the runtime; local user/project skills keep precedence.',
                     'The panel fills /openspec-apply-change <name> only for an incomplete change and never submits it.',
-                    'The agent archive command and the panel Archive action keep their completion, review, whole-spec PASS, and authorization gates.',
+                    'The panel Archive action keeps its completion and user-click authorization checks; it does not consult review records or a whole-spec PASS.',
                 ],
             },
             {
@@ -85,7 +88,7 @@ export function buildOpenSpecRulebook(guidance, runtime) {
                 instructions: 'No plugin-owned instructions. The official openspec-archive-change skill is used unchanged. The managed Explore block is project-wide, but its wording applies only to Explore and is inactive in this workflow.',
                 notes: [
                     'Panel Archive is the only project mutation initiated by the panel.',
-                    'It runs only for a completed change after current artifact checks, whole-spec PASS, and user-clicked authorization.',
+                    'It runs only for a completed change after current artifact checks and user-clicked authorization; review records and whole-spec PASS are not required.',
                     'Runtime refresh or selection changes do not restart or duplicate an in-flight Archive.',
                 ],
             },

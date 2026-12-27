@@ -10,9 +10,6 @@
       name: "@dsh-studio/plugin-admin-indicator"
     - id: dsh-studio-answer-page
       name: "@dsh-studio/plugin-answer-page"
-    - id: dsh-studio-backlog
-      name: "@dsh-studio/plugin-backlog"
-      disabled: true
     - id: dsh-studio-computer-use-recorder
       name: "@dsh-studio/plugin-computer-use-recorder"
     - id: dsh-studio-coordinator
@@ -204,11 +201,11 @@
       - id: working-principles
         label: Working principles
         kind: guidance
-        trigger: the working contract is assembled or one of its skills is loaded
-        goal: scope, evidence, and handoff rules are followed
+        trigger: the fallback contract is assembled or verify-change is loaded
+        goal: scope, evidence, and worktree guards are followed
         mounted:
           section: dsh-studio:working-principles
-          skill: working-principles
+          skill: verify-change
       - id: rtk
         label: RTK
         kind: guidance

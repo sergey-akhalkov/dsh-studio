@@ -53,7 +53,7 @@ export function evidenceDistribution(values) {
         return { n };
     return { n, p50, p90, p95: percentile(values, 0.95) };
 }
-/** The Cordis service name observability provides and backlog reads optionally. */
+/** The Cordis service name observability provides for optional evidence consumers. */
 export const PROJECT_EVIDENCE_SERVICE = 'observabilityEvidence';
 function refusal(reason, remedy) {
     return { ok: false, reason, remedy };
@@ -65,7 +65,7 @@ function refusal(reason, remedy) {
  */
 function resolveProjectScope(listed, rootInput, exclude) {
     if (rootInput.trim() === '') {
-        return refusal('invalid root', 'Pass the absolute main-project root the backlog registry binds.');
+        return refusal('invalid root', 'Pass the absolute main-project root.');
     }
     // A drive-relative Windows path such as "D:" is not absolute; normalizedPath
     // would turn it into a root-like form and broaden the population.

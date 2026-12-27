@@ -1,0 +1,425 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { afterEach, describe, expect, it } from 'vitest'
+import { OPENSPEC_SKILL_NAMES, OpenSpecSkills, registerOpenSpecSkills } from '../src/host/skills.ts'
+
+const packageDir = fileURLToPath(new URL('..', import.meta.url))
+const guidancePath = join(packageDir, 'assets', 'guidance', 'delivery-guidance.md')
+const guidance = readFileSync(guidancePath, 'utf8')
+const exploreGuidancePath = join(packageDir, 'assets', 'guidance', 'explore-context.md')
+const exploreGuidance = readFileSync(exploreGuidancePath, 'utf8')
+const guidanceSkills = new Set([
+  'openspec-apply-change',
+  'openspec-propose',
+  'openspec-update-change',
+])
+const exploreSkill = 'openspec-explore'
+const tempDirs: string[] = []
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+function tempCache(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-openspec-skills-'))
+  tempDirs.push(dir)
+  return dir
+}
+
+function selection(version = '2.4.2') {
+  return {
+    executable: join(tempCache(), 'openspec.exe'),
+    version,
+    source: 'managed' as const,
+    generation: 1,
+  }
+}
+
+type Runner = NonNullable<ConstructorParameters<typeof OpenSpecSkills>[0]['runner']>
+
+function writeMockSkills(cwd: string, version: string): void {
+  for (const name of OPENSPEC_SKILL_NAMES) {
+    const directory = join(cwd, '.agents', 'skills', name)
+    mkdirSync(directory, { recursive: true })
+    writeFileSync(
+      join(directory, 'SKILL.md'),
+      `---\nname: ${name}\ndescription: ${name} description for ${version}\n---\n\nBody for ${name} at ${version}.\n`,
+    )
+  }
+  mkdirSync(join(cwd, 'openspec'), { recursive: true })
+  writeFileSync(join(cwd, 'openspec', 'config.yaml'), 'schema: spec-driven\n')
+}
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve: () => void = () => {}
+  const promise = new Promise<void>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
+
+function makeRunner(
+  calls: Array<{ args: readonly string[]; cwd?: string; env?: NodeJS.ProcessEnv }>,
+  options: { fail?: () => boolean; version?: () => string } = {},
+): Runner {
+  return async (_executable, args, processOptions) => {
+    calls.push({ args, cwd: processOptions.cwd, env: processOptions.env })
+    if (options.fail?.() === true) {
+      return {
+        exitCode: 1,
+        stdout: Buffer.from(''),
+        stderr: Buffer.from('failed'),
+        timedOut: false,
+        overflowed: false,
+      }
+    }
+    const cwd = processOptions.cwd
+    if (cwd === undefined) throw new Error('missing cwd')
+    const version = options.version?.() ?? '2.4.2'
+    writeMockSkills(cwd, version)
+    return {
+      exitCode: 0,
+      stdout: Buffer.alloc(0),
+      stderr: Buffer.alloc(0),
+      timedOut: false,
+      overflowed: false,
+    }
+  }
+}
+
+interface CandidateShape {
+  name: string
+  description: string
+  provider: string
+  source: string
+  rank: number
+  resourceBase?: { kind: string; path: string }
+  locator?: unknown
+}
+
+interface DefinitionShape {
+  name: string
+  description: string
+  content: string
+}
+
+interface SectionShape {
+  name: string
+  order: number
+  text: string
+}
+
+describe('openspec plugin skills', () => {
+  it('registers the provider and change-delegation section only when services exist', () => {
+    const cacheDir = tempCache()
+    const runtime = {
+      status: () => ({ cacheDir }),
+      config: { cacheDir },
+    } as never
+    const providers: Array<() => unknown> = []
+    const sections: SectionShape[] = []
+    const ctx = {
+      skills: {
+        registerProvider(create: () => unknown) {
+          providers.push(create)
+        },
+      },
+      systemPrompt: {
+        section(section: SectionShape) {
+          sections.push(section)
+        },
+      },
+      get: () => undefined,
+    } as never
+    const handle = registerOpenSpecSkills(ctx, runtime, () => {})
+    expect(providers).toHaveLength(1)
+    expect(sections).toHaveLength(1)
+    expect(sections[0]).toMatchObject({ name: 'dsh-studio:change-delegation', order: 130 })
+    expect(sections[0]?.text).toContain(
+      'OpenSpec change work follows the packaged delivery guidance',
+    )
+    handle.dispose()
+
+    const hiddenSections: SectionShape[] = []
+    const hiddenCtx = {
+      skills: { registerProvider() {} },
+      systemPrompt: {
+        section(section: SectionShape) {
+          hiddenSections.push(section)
+        },
+      },
+      get: () => undefined,
+    } as never
+    registerOpenSpecSkills(hiddenCtx, runtime, () => {}, { alwaysOn: false }).dispose()
+    expect(hiddenSections).toHaveLength(0)
+  })
+
+  it('resolves optional services through ctx.get when direct access requires injection', () => {
+    const cacheDir = tempCache()
+    const runtime = {
+      status: () => ({ cacheDir }),
+      config: { cacheDir },
+    } as never
+    const providers: Array<() => unknown> = []
+    const sections: SectionShape[] = []
+    const services: Record<string, unknown> = {
+      skills: {
+        registerProvider(create: () => unknown) {
+          providers.push(create)
+        },
+      },
+      systemPrompt: {
+        section(section: SectionShape) {
+          sections.push(section)
+        },
+      },
+    }
+    const ctx = {
+      get(name: string) {
+        return services[name]
+      },
+    }
+    Object.defineProperty(ctx, 'skills', {
+      get() {
+        throw new Error('cannot get property "skills" without inject')
+      },
+    })
+    Object.defineProperty(ctx, 'systemPrompt', {
+      get() {
+        throw new Error('cannot get property "systemPrompt" without inject')
+      },
+    })
+    registerOpenSpecSkills(ctx as never, runtime, () => {}).dispose()
+    expect(providers).toHaveLength(1)
+    expect(sections).toHaveLength(1)
+  })
+
+  it('materializes the six official skills from the selected managed CLI', async () => {
+    const cacheDir = tempCache()
+    const calls: Array<{ args: readonly string[]; cwd?: string; env?: NodeJS.ProcessEnv }> = []
+    const logs: string[] = []
+    const skills = new OpenSpecSkills({
+      cacheDir,
+      log: (message) => logs.push(message),
+      runner: makeRunner(calls),
+    })
+    const provider = skills.provider()
+    expect(await provider.list({} as never)).toEqual([])
+    await skills.sync(selection('2.4.2'))
+    const candidates = (await provider.list({} as never)) as unknown as CandidateShape[]
+    expect(candidates.map((candidate) => candidate.name)).toEqual([...OPENSPEC_SKILL_NAMES])
+    for (const candidate of candidates) {
+      expect(candidate).toMatchObject({
+        provider: 'dsh-studio-openspec',
+        source: 'bundled',
+        rank: 600,
+        resourceBase: { kind: 'directory' },
+      })
+      expect(candidate.resourceBase?.path.replaceAll('\\', '/')).toContain('skill-cache')
+      expect(String(candidate.locator).replaceAll('\\', '/')).toMatch(
+        /skill-cache\/2\.4\.2\/\.agents\/skills\/openspec-[a-z-]+\/SKILL\.md$/,
+      )
+    }
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.args).toEqual([
+      'init',
+      '--tools',
+      'dsh',
+      '--scope',
+      'project',
+      '--no-animation',
+      '--no-copilot-cloud',
+    ])
+    expect(calls[0]?.env).toMatchObject({ OPENSPEC_TELEMETRY: '0' })
+    expect(calls[0]?.env?.HOME).not.toBe(process.env.HOME ?? process.env.USERPROFILE)
+    expect(logs).toEqual([])
+    expect(existsSync(join(cacheDir, 'skill-cache', '2.4.2', '.agents', 'skills'))).toBe(true)
+  })
+
+  it('appends guidance only to the task-skills and explore handoff only to explore', async () => {
+    const cacheDir = tempCache()
+    const calls: Array<{ args: readonly string[]; cwd?: string; env?: NodeJS.ProcessEnv }> = []
+    const skills = new OpenSpecSkills({
+      cacheDir,
+      log: () => {},
+      runner: makeRunner(calls),
+    })
+    await skills.sync(selection('2.4.2'))
+    const provider = skills.provider()
+    const candidates = (await provider.list({} as never)) as unknown as CandidateShape[]
+    for (const candidate of candidates) {
+      const definition = (await provider.get(candidate as never, {})) as DefinitionShape
+      expect(definition.name).toBe(candidate.name)
+      expect(definition.content.startsWith('---')).toBe(false)
+      expect(definition.content).toContain(`managed OpenSpec 2.4.2 CLI`)
+      expect(definition.content).toContain('openspec init --tools none')
+      if (guidanceSkills.has(candidate.name)) {
+        expect(definition.content).toContain('## OpenSpec delivery guidance (dsh-studio)')
+        expect(definition.content).toContain(guidance.trim())
+        expect(
+          definition.content.indexOf('## OpenSpec delivery guidance (dsh-studio)'),
+        ).toBeLessThan(definition.content.indexOf('DeepSeek Harness adapter:'))
+      } else {
+        expect(definition.content).not.toContain('## OpenSpec delivery guidance (dsh-studio)')
+      }
+      if (candidate.name === exploreSkill) {
+        expect(definition.content).toContain('## DSH Explore collaboration')
+        expect(definition.content).toContain(exploreGuidance.trim())
+        expect(definition.content.indexOf('## DSH Explore collaboration')).toBeLessThan(
+          definition.content.indexOf('DeepSeek Harness adapter:'),
+        )
+      } else {
+        expect(definition.content).not.toContain('## DSH Explore collaboration')
+      }
+    }
+  })
+
+  it('reuses the cached skills and refreshes them when the runtime version changes', async () => {
+    const cacheDir = tempCache()
+    const calls: Array<{ args: readonly string[]; cwd?: string; env?: NodeJS.ProcessEnv }> = []
+    let version = '2.4.2'
+    const skills = new OpenSpecSkills({
+      cacheDir,
+      log: () => {},
+      runner: makeRunner(calls, { version: () => version }),
+    })
+    await skills.sync(selection('2.4.2'))
+    await skills.sync(selection('2.4.2'))
+    expect(calls).toHaveLength(1)
+
+    version = '2.4.3'
+    await skills.sync(selection('2.4.3'))
+    expect(calls).toHaveLength(2)
+    const candidates = (await skills.provider().list({} as never)) as unknown as CandidateShape[]
+    expect(candidates[0]?.description).toContain('2.4.3')
+    const definition = (await skills.provider().get(candidates[0] as never, {})) as DefinitionShape
+    expect(definition.content).toContain('managed OpenSpec 2.4.3 CLI')
+
+    const cachedCalls: Array<{ args: readonly string[]; cwd?: string; env?: NodeJS.ProcessEnv }> =
+      []
+    const cached = new OpenSpecSkills({
+      cacheDir,
+      log: () => {},
+      runner: makeRunner(cachedCalls),
+    })
+    await cached.sync(selection('2.4.3'))
+    expect(cachedCalls).toHaveLength(0)
+    expect(
+      ((await cached.provider().list({} as never)) as unknown as CandidateShape[]).map(
+        (item) => item.name,
+      ),
+    ).toEqual([...OPENSPEC_SKILL_NAMES])
+  })
+
+  it('keeps the previous catalog and logs a warning when materialization fails', async () => {
+    const cacheDir = tempCache()
+    let fail = false
+    const calls: Array<{ args: readonly string[]; cwd?: string; env?: NodeJS.ProcessEnv }> = []
+    const logs: string[] = []
+    const skills = new OpenSpecSkills({
+      cacheDir,
+      log: (message) => logs.push(message),
+      runner: makeRunner(calls, { fail: () => fail }),
+    })
+    await skills.sync(selection('2.4.2'))
+    fail = true
+    await skills.sync(selection('2.4.3'))
+    const candidates = (await skills.provider().list({} as never)) as unknown as CandidateShape[]
+    expect(candidates).toHaveLength(6)
+    expect(candidates[0]?.description).toContain('2.4.2')
+    expect(logs.join(' ')).toContain('OpenSpec skill sync failed')
+  })
+
+  it('publishes only the latest requested runtime version during concurrent syncs', async () => {
+    const cacheDir = tempCache()
+    const gates = new Map<string, { promise: Promise<void>; resolve: () => void }>()
+    gates.set('2.4.2', deferred())
+    gates.set('2.4.3', deferred())
+    const runner: Runner = async (_executable, _args, options) => {
+      const cwd = options.cwd
+      if (cwd === undefined) throw new Error('missing cwd')
+      const version = cwd.includes('2.4.2-') ? '2.4.2' : '2.4.3'
+      await gates.get(version)?.promise
+      writeMockSkills(cwd, version)
+      return {
+        exitCode: 0,
+        stdout: Buffer.alloc(0),
+        stderr: Buffer.alloc(0),
+        timedOut: false,
+        overflowed: false,
+      }
+    }
+    const skills = new OpenSpecSkills({ cacheDir, log: () => {}, runner })
+    const older = skills.sync(selection('2.4.2'))
+    const newer = skills.sync(selection('2.4.3'))
+    gates.get('2.4.3')?.resolve()
+    await newer
+    gates.get('2.4.2')?.resolve()
+    await older
+    const candidates = (await skills.provider().list({} as never)) as unknown as CandidateShape[]
+    expect(candidates[0]?.description).toContain('2.4.3')
+  })
+
+  it('keeps a cached selection when a superseded materialization finishes later', async () => {
+    const cacheDir = tempCache()
+    const initialCalls: Array<{ args: readonly string[]; cwd?: string; env?: NodeJS.ProcessEnv }> =
+      []
+    await new OpenSpecSkills({
+      cacheDir,
+      log: () => {},
+      runner: makeRunner(initialCalls),
+    }).sync(selection('2.4.2'))
+    const gate = deferred()
+    const runner: Runner = async (_executable, _args, options) => {
+      const cwd = options.cwd
+      if (cwd === undefined) throw new Error('missing cwd')
+      await gate.promise
+      writeMockSkills(cwd, '2.4.3')
+      return {
+        exitCode: 0,
+        stdout: Buffer.alloc(0),
+        stderr: Buffer.alloc(0),
+        timedOut: false,
+        overflowed: false,
+      }
+    }
+    const skills = new OpenSpecSkills({ cacheDir, log: () => {}, runner })
+    const newer = skills.sync(selection('2.4.3'))
+    await skills.sync(selection('2.4.2'))
+    gate.resolve()
+    await newer
+    const candidates = (await skills.provider().list({} as never)) as unknown as CandidateShape[]
+    expect(candidates[0]?.description).toContain('2.4.2')
+  })
+
+  it('keeps delivery guidance within the documented budget and includes the PR rule', () => {
+    expect(Buffer.byteLength(guidance, 'utf8')).toBeLessThanOrEqual(10240)
+    expect(guidance).not.toContain('\r')
+    expect(guidance.endsWith('\n')).toBe(true)
+    const text = guidance.replace(/\s+/gu, ' ')
+    expect(text).toContain('fetch the target branch')
+    expect(text).toContain('merge or rebase it into the working branch')
+    expect(text).toContain('confirm the PR is mergeable with no merge conflicts')
+    expect(text).toContain(
+      'final serial group MUST include this branch-update and mergeability task',
+    )
+  })
+
+  it('keeps guidance assets in the package and returns nothing for unknown names', async () => {
+    const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8')) as {
+      files: string[]
+    }
+    expect(manifest.files).toContain('assets/guidance/delivery-guidance.md')
+    expect(manifest.files).toContain('assets/guidance/change-delegation.md')
+    expect(manifest.files.some((file) => file.startsWith('assets/openspec/'))).toBe(false)
+
+    const skills = new OpenSpecSkills({
+      cacheDir: tempCache(),
+      log: () => {},
+      runner: makeRunner([]),
+    })
+    expect(await skills.provider().get({ name: 'missing' } as never, {})).toBeUndefined()
+  })
+})

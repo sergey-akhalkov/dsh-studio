@@ -189,7 +189,7 @@ export interface ProjectEvidenceApi {
   collectProjectEvidence(query: ProjectEvidenceQuery): Promise<ProjectEvidenceResult>
 }
 
-/** The Cordis service name observability provides and backlog reads optionally. */
+/** The Cordis service name observability provides for optional evidence consumers. */
 export const PROJECT_EVIDENCE_SERVICE = 'observabilityEvidence'
 
 /** What one collection reads; nothing here is written anywhere. */
@@ -230,10 +230,7 @@ function resolveProjectScope(
   exclude: readonly string[],
 ): ScopeResolution {
   if (rootInput.trim() === '') {
-    return refusal(
-      'invalid root',
-      'Pass the absolute main-project root the backlog registry binds.',
-    )
+    return refusal('invalid root', 'Pass the absolute main-project root.')
   }
   // A drive-relative Windows path such as "D:" is not absolute; normalizedPath
   // would turn it into a root-like form and broaden the population.

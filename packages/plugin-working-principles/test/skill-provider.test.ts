@@ -6,10 +6,7 @@ import { describe, expect, it, vi } from 'vitest'
 const packageDir = fileURLToPath(new URL('..', import.meta.url))
 const assetsDir = join(packageDir, 'assets')
 const contractAsset = readFileSync(join(assetsDir, 'working-principles', 'contract.md'), 'utf8')
-const principleAsset = readFileSync(join(assetsDir, 'working-principles', 'SKILL.md'), 'utf8')
 const verifyAsset = readFileSync(join(assetsDir, 'verify-change', 'SKILL.md'), 'utf8')
-const budgetAsset = readFileSync(join(assetsDir, 'instruction-budget', 'SKILL.md'), 'utf8')
-const interfaceDesignAsset = readFileSync(join(assetsDir, 'interface-design', 'SKILL.md'), 'utf8')
 
 interface SkillInvocationShape {
   modelInvocable: boolean
@@ -55,7 +52,6 @@ interface FakeContext {
     section: (section: PromptSectionShape) => void
     variable: (name: string, provider: () => string | undefined) => void
   }
-  get?: (name: string) => unknown
 }
 
 interface PluginModule {
@@ -70,13 +66,11 @@ async function loadPlugin(): Promise<PluginModule> {
   return (await import(pathToFileURL(file).href)) as unknown as PluginModule
 }
 
-interface ContextHarness {
+function createContext(): {
   ctx: FakeContext
   providers: SkillProviderShape[]
   sections: PromptSectionShape[]
-}
-
-function createContext(): ContextHarness {
+} {
   const providers: SkillProviderShape[] = []
   const sections: PromptSectionShape[] = []
   const ctx: FakeContext = {
@@ -90,14 +84,13 @@ function createContext(): ContextHarness {
         sections.push(section)
       },
       variable(): void {
-        // The policy variable is exercised by the prompt test.
+        // The fallback section has no prompt variables.
       },
     },
   }
   return { ctx, providers, sections }
 }
 
-/** Read `name` and the folded `description` from an asset's frontmatter. */
 function frontmatter(asset: string): { name: string; description: string } {
   const block = /^---\n([\s\S]*?)\n---\n/.exec(asset)?.[1] ?? ''
   const name = /^name:\s*(.+)$/m.exec(block)?.[1]?.trim() ?? ''
@@ -119,7 +112,7 @@ describe('working-principles plugin', () => {
     expect(plugin.inject).toEqual(['skills', 'systemPrompt'])
   })
 
-  it('lists every candidate under one bundled provider', async () => {
+  it('lists only verify-change under its bundled provider', async () => {
     const plugin = await loadPlugin()
     const { ctx, providers } = createContext()
     plugin.apply(ctx)
@@ -128,12 +121,7 @@ describe('working-principles plugin', () => {
     const provider = providers[0]
     expect(provider?.name).toBe('dsh-studio-working-principles')
     const candidates = (await provider?.list()) ?? []
-    expect(candidates.map((candidate) => candidate.name)).toEqual([
-      'working-principles',
-      'verify-change',
-      'instruction-budget',
-      'interface-design',
-    ])
+    expect(candidates.map((candidate) => candidate.name)).toEqual(['verify-change'])
     for (const candidate of candidates) {
       expect(candidate).toMatchObject({
         invocation: { modelInvocable: true, userInvocable: true },
@@ -146,27 +134,18 @@ describe('working-principles plugin', () => {
     }
   })
 
-  it('keeps every catalog description identical to its asset frontmatter', async () => {
+  it('keeps the catalog description identical to verify-change frontmatter', async () => {
     const plugin = await loadPlugin()
     const { ctx, providers } = createContext()
     plugin.apply(ctx)
-    const candidates = (await providers[0]?.list()) ?? []
-    const assets = new Map([
-      ['working-principles', principleAsset],
-      ['verify-change', verifyAsset],
-      ['instruction-budget', budgetAsset],
-      ['interface-design', interfaceDesignAsset],
-    ])
-    for (const candidate of candidates) {
-      const asset = assets.get(candidate.name)
-      expect(asset, `missing asset for ${candidate.name}`).toBeDefined()
-      if (asset === undefined) continue
-      expect(collapse(candidate.description)).toBe(collapse(frontmatter(asset).description))
-      expect(frontmatter(asset).name).toBe(candidate.name)
-    }
+    const candidate = (await providers[0]?.list())?.[0]
+    expect(candidate).toBeDefined()
+    if (candidate === undefined) return
+    expect(collapse(candidate.description)).toBe(collapse(frontmatter(verifyAsset).description))
+    expect(frontmatter(verifyAsset).name).toBe('verify-change')
   })
 
-  it('registers the contract as an always-on section after the packaged ruleset', async () => {
+  it('registers the short fallback contract as an always-on section', async () => {
     const plugin = await loadPlugin()
     const { ctx, sections } = createContext()
     plugin.apply(ctx)
@@ -175,23 +154,30 @@ describe('working-principles plugin', () => {
     const section = sections[0]
     expect(section?.name).toBe('dsh-studio:working-principles')
     expect(section?.order).toBe(110)
-    expect(section?.interpolate).not.toBe(false)
     expect(section?.text.startsWith(contractAsset)).toBe(true)
     const footer = section?.text.slice(contractAsset.length) ?? ''
     expect(footer).toContain('stop working principles')
     expect(footer).toContain('normal mode')
     expect(footer).toContain('alwaysOn: false')
     expect(footer).not.toContain('/working-principles')
+    expect(Buffer.byteLength(section?.text ?? '', 'utf8')).toBeLessThanOrEqual(1600)
+    const text = collapse(section?.text ?? '')
+    expect(text).not.toContain(['workflows', '('].join(''))
+    expect(text).not.toContain('job_output')
+    expect(text).not.toContain('goal_creation_policy')
+    expect(text).not.toContain('work_checkpoint')
   })
 
-  it('includes the goal-round policy in the assembled always-on section', async () => {
+  it('has no goal-policy prompt variables after the simplification', async () => {
     const plugin = await loadPlugin()
     const { ctx, sections } = createContext()
+    const variables: string[] = []
+    ctx.systemPrompt.variable = (name: string): void => {
+      variables.push(name)
+    }
     plugin.apply(ctx)
-    const text = sections[0]?.text ?? ''
-    expect(text).toContain('`job_output(wait: true)`')
-    expect(text).toContain('goal_creation_policy')
-    expect(text).toContain('independent validator')
+    expect(variables).toEqual([])
+    expect(sections).toHaveLength(1)
   })
 
   it('skips only the always-on section when asked to via configuration', async () => {
@@ -203,7 +189,7 @@ describe('working-principles plugin', () => {
     expect(providers).toHaveLength(1)
   })
 
-  it('loads a body followed exactly by the adapter note', async () => {
+  it('loads a verify-change body followed by the adapter note', async () => {
     const plugin = await loadPlugin()
     const { ctx, providers } = createContext()
     plugin.apply(ctx)
@@ -217,119 +203,54 @@ describe('working-principles plugin', () => {
     expect(definition?.name).toBe('verify-change')
     expect(definition?.content.startsWith(verifyAsset)).toBe(true)
     expect(definition?.content).toContain('first-party guidance adapted for this Harness')
+    expect(definition?.content).toContain('fallback contract')
   })
 
-  it('loads review guidance with the repair order, bounded budget, and deferral timing', async () => {
+  it('does not ship the removed rationale, budget, or interface-design skills', async () => {
     const plugin = await loadPlugin()
     const { ctx, providers } = createContext()
     plugin.apply(ctx)
     const provider = providers[0]
-    const candidate = (await provider?.list())?.find((entry) => entry.name === 'working-principles')
-    expect(provider).toBeDefined()
-    expect(candidate).toBeDefined()
-    if (provider === undefined || candidate === undefined) return
-
-    const definition = await provider.get(candidate, {})
-    expect(definition?.name).toBe('working-principles')
-    const guidance = collapse(definition?.content ?? '')
-    const repairedInOrder = [
-      'remove the unnecessary path',
-      'eliminate the state that permits the failure',
-      'simplify or tighten the contract',
-      'reuse or consolidate an existing mechanism',
-      'repair the shared root cause',
-      'add a local guard only when the earlier options cannot satisfy the approved contract',
-    ]
-    const positions = repairedInOrder.map((step) => guidance.toLowerCase().indexOf(step))
-    expect(positions.every((position) => position >= 0)).toBe(true)
-    expect(positions).toEqual([...positions].sort((left, right) => left - right))
-
-    expect(guidance).toContain('one initial review and at most one repair and re-review')
-    expect(guidance).toContain('only a current `PASS` ends the obligation')
-    expect(guidance).toContain('send the work back to design or park the change')
-    expect(guidance).toContain("never edit the active change's `issues.md` to record a deferral")
-    expect(guidance).toContain('before archive without editing the reviewed inputs')
-    expect(guidance).toContain(
-      'After the standard archive and any managed merge relying on that integration evidence have completed',
-    )
-    expect(guidance).toContain("archived change's `issues.md`")
-    expect(guidance).toContain('preserving existing entries and avoiding duplicates')
-    expect(guidance).not.toContain('Three rounds is enough')
-    expect(guidance).not.toContain("deferred to the change's `issues.md`")
+    if (provider === undefined) return
+    const listed = ((await provider.list()) ?? []).map((candidate) => candidate.name)
+    for (const name of ['working-principles', 'instruction-budget', 'interface-design']) {
+      expect(listed).not.toContain(name)
+      const definition = await provider.get(
+        {
+          name,
+          description: '',
+          invocation: { modelInvocable: true, userInvocable: true },
+          provider: 'x',
+          source: 'bundled',
+          rank: 600,
+        },
+        {},
+      )
+      expect(definition).toBeUndefined()
+    }
+    expect(existsSync(join(assetsDir, 'working-principles', 'SKILL.md'))).toBe(false)
+    expect(existsSync(join(assetsDir, 'instruction-budget'))).toBe(false)
+    expect(existsSync(join(assetsDir, 'interface-design'))).toBe(false)
+    const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8')) as {
+      files: string[]
+    }
+    expect(manifest.files).toContain('assets/working-principles/contract.md')
+    expect(manifest.files).toContain('assets/verify-change/SKILL.md')
+    for (const removed of [
+      'assets/working-principles/SKILL.md',
+      'assets/instruction-budget/SKILL.md',
+      'assets/interface-design/SKILL.md',
+      'assets/interface-design/references/ui.md',
+      'assets/interface-design/references/cli.md',
+      'assets/interface-design/references/api.md',
+      'assets/interface-design/references/agent-tools.md',
+      'assets/interface-design/references/sources.md',
+    ]) {
+      expect(manifest.files).not.toContain(removed)
+    }
   })
 
-  it('loads the laser focus rationale and preserves review obligations', async () => {
-    const plugin = await loadPlugin()
-    const { ctx, providers } = createContext()
-    plugin.apply(ctx)
-    const provider = providers[0]
-    const candidate = (await provider?.list())?.find((entry) => entry.name === 'working-principles')
-    if (provider === undefined || candidate === undefined) return
-
-    const definition = await provider.get(candidate, {})
-    const guidance = collapse(definition?.content ?? '')
-    expect(guidance).toContain('Keep the same set across checkpoints, handoffs and review rounds.')
-    expect(guidance).toContain(
-      'A single change already able to use all available capacity is that set; do not add another just because another executor is free.',
-    )
-    expect(guidance).toContain('An idle worker alone is no reason to open another change.')
-    expect(guidance).toContain('Direct freed capacity to the remaining changes.')
-    expect(guidance).toContain(
-      'Carry each change through every required review, verification and integration gate.',
-    )
-    expect(guidance).toContain(
-      'If a resource cannot help the set now, use it for the smallest useful piece of other ready, authorized work, even while the set is progressing.',
-    )
-    expect(guidance).toContain(
-      'As soon as the set can use that resource again, return it at the first safe handoff.',
-    )
-    expect(guidance).toContain(
-      'An active review or other running operation is not a safe handoff: do not interrupt it; wait for it to finish before returning the resource.',
-    )
-    expect(guidance).toContain('Avoidable idle time is an anti-pattern.')
-    expect(guidance).toContain(
-      'A resource is needlessly idle when it could safely advance useful, authorized work that is ready now.',
-    )
-    expect(guidance).toContain('Apply each restriction only to the work it excludes.')
-    expect(guidance).toContain(
-      'While one operation is pending, assign all available resources to compatible work.',
-    )
-    expect(guidance).toContain(
-      'Before each wait, at checkpoints and whenever work or capacity changes,',
-    )
-    expect(guidance).toContain(
-      'When no compatible work is ready, observe the existing job or wait for the dependency to clear.',
-    )
-    expect(guidance).toContain('Never invent work, repeat a check or poll just to appear busy.')
-    expect(guidance).toContain('Never cancel a valid review merely to rearrange priorities.')
-    expect(guidance).not.toContain('Default to one active change.')
-  })
-
-  it('explains switching the session into the harness worktree on any project', async () => {
-    const plugin = await loadPlugin()
-    const { ctx, providers } = createContext()
-    plugin.apply(ctx)
-    const provider = providers[0]
-    const candidate = (await provider?.list())?.find((entry) => entry.name === 'working-principles')
-    if (provider === undefined || candidate === undefined) return
-
-    const definition = await provider.get(candidate, {})
-    const guidance = collapse(definition?.content ?? '')
-    expect(guidance).toContain(
-      'Create or enter it with the harness `enter_worktree` tool before the first edit',
-    )
-    expect(guidance).toContain(
-      'without an existing name it creates the branch and worktree and switches into it',
-    )
-    expect(guidance).toContain('handoff worktree is entered by name')
-    expect(guidance).toContain("moves the session's working directory")
-    expect(guidance).toContain('Environment panel follow the worktree')
-    expect(guidance).toContain(
-      'Shell `workdir` or `git -C` changes only one command and leaves the session and Environment panel in the old checkout.',
-    )
-  })
-
-  it('returns nothing for a name it does not ship', async () => {
+  it('returns nothing for an unknown name', async () => {
     const plugin = await loadPlugin()
     const { ctx, providers } = createContext()
     plugin.apply(ctx)

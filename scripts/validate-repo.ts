@@ -16,7 +16,17 @@ import {
   validateHindsightPin,
 } from './lib/hindsight.ts'
 import { validatePackageManifest } from './lib/manifest.ts'
-import { readRepositoryFiles, scanMachinePaths, scanSecrets } from './lib/scan.ts'
+import {
+  REMOVED_BACKLOG_DIRS,
+  scanOpenSpecConfigPolicy,
+  scanRemovedDependencies,
+} from './lib/openspec-guard.ts'
+import {
+  type RepositoryFile,
+  readRepositoryFiles,
+  scanMachinePaths,
+  scanSecrets,
+} from './lib/scan.ts'
 import {
   checkInstructionBudget,
   type InstructionBudget,
@@ -258,6 +268,26 @@ function checkProjectReferences(problems: string[]): void {
   }
 }
 
+/** Keep removed engine policy and Backlog out of the active tree and OpenSpec config. */
+function checkOpenSpecPolicy(problems: string[], files: readonly RepositoryFile[]): void {
+  for (const path of REMOVED_BACKLOG_DIRS) {
+    if (existsSync(join(rootDir, path))) {
+      problems.push(`${path}: removed Backlog package must not be reinstated`)
+    }
+  }
+
+  const configPath = join(rootDir, 'openspec', 'config.yaml')
+  if (existsSync(configPath)) {
+    for (const problem of scanOpenSpecConfigPolicy(readFileSync(configPath, 'utf8'))) {
+      problems.push(`${problem.path}: ${problem.message}`)
+    }
+  }
+
+  for (const problem of scanRemovedDependencies(files)) {
+    problems.push(`${problem.path}: ${problem.message}`)
+  }
+}
+
 function main(): number {
   const problems: string[] = []
   checkManifests(problems)
@@ -268,6 +298,7 @@ function main(): number {
   const instructionFile = checkInstructionFile(problems)
 
   const files = readRepositoryFiles()
+  checkOpenSpecPolicy(problems, files)
   for (const problem of scanMachinePaths(files)) {
     problems.push(`${problem.path}: ${problem.message}`)
   }

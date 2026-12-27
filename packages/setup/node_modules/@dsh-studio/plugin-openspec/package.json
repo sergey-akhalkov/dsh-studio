@@ -1,7 +1,7 @@
 {
   "name": "@dsh-studio/plugin-openspec",
-  "version": "11.0.0-rc61",
-  "description": "OpenSpec spec-driven workflow: a private managed official standalone CLI runtime with DSH child-process exposure, automatic project-context guidance for the official Explore skill, and a read-only right-sidebar panel for changes, capability specs, history and git provenance",
+  "version": "11.0.0-rc64",
+  "description": "OpenSpec spec-driven workflow: a private managed official standalone CLI runtime with automatic DSH skill delivery, plugin-owned delivery guidance, Explore context guidance, and a read-only right-sidebar panel",
   "license": "MIT",
   "icon": "./icon.svg",
   "type": "module",
@@ -48,10 +48,14 @@
     "lib/workflows.d.ts",
     "lib/rulebook.js",
     "lib/rulebook.d.ts",
+    "lib/skills.js",
+    "lib/skills.d.ts",
     "lib/client.js",
     "cordis.patch.yml",
     "cordis.fragment.yml",
-    "assets/guidance/explore-context.md"
+    "assets/guidance/explore-context.md",
+    "assets/guidance/delivery-guidance.md",
+    "assets/guidance/change-delegation.md"
   ],
   "engines": {
     "dsh": ">=0.4.0-rc.1"
@@ -66,7 +70,9 @@
   "devDependencies": {
     "@deepseek-ai/cordis": "4.3.0",
     "@deepseek-ai/dsh-agent": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-client-ui-primitives": "0.4.0-rc.1"
+    "@deepseek-ai/dsh-client-ui-primitives": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-skill": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-system-prompt": "0.4.0-rc.1"
   },
   "dsh": {
     "bundle": {

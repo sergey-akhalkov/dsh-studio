@@ -6,37 +6,40 @@ agent from proposal to implementation, spec sync, and archive. Upstream is MIT l
 OpenSpec Contributors.
 
 `@dsh-studio/plugin-openspec` is the DeepSeek Harness integration for OpenSpec. It privately manages the
-official standalone OpenSpec CLI, keeps Explore guidance in an existing project's OpenSpec configuration,
-and contributes one read-only right-sidebar panel. It does **not** ship or register OpenSpec workflow
-skills, a skill provider, an alias or replacement command such as `/openspec-apply`, an always-on prompt
-section, or a root-guidance prompt loader.
+official standalone OpenSpec CLI, materializes the official workflow skills from the selected CLI into
+its private cache, delivers them to every session with the plugin-owned delivery and Explore guidance,
+keeps Explore guidance in an existing project's OpenSpec configuration, and contributes one read-only
+right-sidebar panel.
 
 ## Official workflow skills
 
-The official OpenSpec workflow skills — `openspec-explore`, `openspec-propose`,
+The six official OpenSpec workflow skills — `openspec-explore`, `openspec-propose`,
 `openspec-apply-change`, `openspec-update-change`, `openspec-sync-specs`, and
-`openspec-archive-change` — are independent upstream skills. They are not part of this plugin. Install
-and update them explicitly through the official upstream OpenSpec tooling; the plugin never installs,
-rewrites, deletes, or overrides them, and never runs `openspec init` or `openspec update` on its own.
+`openspec-archive-change` — are delivered as on-demand catalog entries by the plugin. When a managed
+CLI selection becomes available, and again after a runtime update, the plugin runs the selected
+executable's `openspec init --tools dsh --scope project` in a private staging directory under
+`<cacheRoot>/skill-cache/` with an isolated home environment. It validates the six generated
+`SKILL.md` files and publishes them under `<cacheRoot>/skill-cache/<version>/`; it never installs or
+rewrites skills in the workspace or in user-level skill directories. The loaded bodies are taken
+from the selected CLI version, so the catalog is refreshed automatically with the managed runtime.
 
-Normal DSH user and project skill precedence applies. A project or user skill can replace an official
-skill; the panel reports the effective skill as missing or locally overridden and never repairs it
-automatically. Existing local copies are user-owned: update or remove them through your own tooling.
-The repository requirements workflow uses the installed official skills when available and otherwise
-follows the same proposal -> design/delta specs/tasks -> apply -> sync -> archive flow manually; this
-plugin does not supply the skills.
+The plugin appends `assets/guidance/delivery-guidance.md` to the loaded bodies of
+`openspec-propose`, `openspec-update-change`, and `openspec-apply-change`. The guidance covers scope
+and consent, author/reviewer independence, model spec review before human handoff, executable tasks
+and lane reviews, conformance and the full gate, integration review, GIF evidence, and the PR task.
+That PR task requires fetching the current target branch (`origin/main` or the repository default),
+merging or rebasing it into the working branch, resolving every conflict, rerunning the gate and
+integration review when code or the base changed, and confirming the GitHub PR is mergeable with no
+conflicts. Explore-specific collaboration guidance remains in the managed project context block
+described below; a short always-on `dsh-studio:change-delegation` section (order 130) points at the
+delivery guidance and can be hidden with `alwaysOn: false`.
 
-With the managed CLI available to a new DSH terminal, an explicit project-scoped setup in the
-intended workspace is:
-
-```sh
-openspec init --tools dsh --scope project
-```
-
-In the verified 2.4.2 release this creates the workspace's `openspec/` structure and writes the
-official skills under `.agents/skills/`. `--scope global` would install user-level skills for every
-project instead. The plugin never runs either command; choose the scope and workspace deliberately
-and review the files the upstream command creates.
+Normal DSH user and project skill precedence applies. A local project or user skill can override an
+official name; the plugin reports such overrides and never overwrites or deletes local files. If you
+previously installed upstream skills under `~/.agents/skills`, those local copies keep precedence;
+remove them when you want the plugin-delivered, guidance-augmented copies to win. The plugin runs
+`openspec init` only in its private staging directory; it never initializes the user's workspace or
+modifies their OpenSpec configuration for skill delivery.
 
 ## Managed runtime
 
@@ -71,6 +74,8 @@ An explicit absolute `cacheDir` replaces that root. The plugin keeps:
   digests, and a generation number.
 - `staging/` for unpublished candidates and `.lock` for serializing runtime publishers.
 - `project-context/<workspace-key>/<config-key>/` for ownership metadata and configuration backups.
+- `skill-cache/<version>/.agents/skills/` for the official skills materialized from the selected
+  managed CLI, with `openspec/` inside the same private staging directory.
 
 Local recovery runs at startup before any network work. It validates `current` first and then
 `lastGood`: the path must stay inside the cache, be a regular non-linked file, match its recorded
@@ -86,13 +91,13 @@ asynchronously when `autoInstall` is enabled and no explicit executable is confi
 The `dsh-studio-openspec` row accepts these options. A profile patch replaces the whole `config` object,
 so restate every value the row needs.
 
-| Option                | Default  | Meaning                                                                                                                                                                                          |
-| --------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `autoInstall`         | `true`   | Download and update the managed runtime. `false` disables managed downloads and updates; an already-validated cached selection remains usable.                                                   |
-| `cacheDir`            | OS root  | Absolute directory for the managed runtime, metadata, and backups. A non-absolute value is a configuration error.                                                                                |
-| `executable`          | omitted  | Absolute path to a native regular executable, not a symlink or shell shim (`.cmd`, `.bat`, `.ps1`), that reports a valid `--version`. Invalid values are a configuration error with no fallback. |
-| `updateIntervalHours` | `6`      | Period between managed update checks; a finite number from 1 to 168.                                                                                                                             |
-| `alwaysOn`            | obsolete | Tolerated only for old profile patches: the plugin logs one diagnostic and ignores it.                                                                                                           |
+| Option                | Default | Meaning                                                                                                                                                                                          |
+| --------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `autoInstall`         | `true`  | Download and update the managed runtime. `false` disables managed downloads and updates; an already-validated cached selection remains usable.                                                   |
+| `cacheDir`            | OS root | Absolute directory for the managed runtime, metadata, and backups. A non-absolute value is a configuration error.                                                                                |
+| `executable`          | omitted | Absolute path to a native regular executable, not a symlink or shell shim (`.cmd`, `.bat`, `.ps1`), that reports a valid `--version`. Invalid values are a configuration error with no fallback. |
+| `updateIntervalHours` | `6`     | Period between managed update checks; a finite number from 1 to 168.                                                                                                                             |
+| `alwaysOn`            | `true`  | When `false`, hides the always-on `dsh-studio:change-delegation` prompt section while keeping the delivered skills.                                                                              |
 
 ```yaml
 - id: dsh-studio-openspec
@@ -109,8 +114,8 @@ falls back to the managed runtime or to a global `openspec` command. An invalid 
 `updateIntervalHours` is also a configuration error.
 
 To opt out of managed downloads while keeping the plugin, set `autoInstall: false`; to stop the plugin
-entirely, disable its row or uninstall its bundle. The legacy `alwaysOn` setting is not an opt-out: it
-is ignored.
+entirely, disable its row or uninstall its bundle. `alwaysOn: false` hides only the
+change-delegation prompt section.
 
 ## How the CLI resolves
 
@@ -134,10 +139,11 @@ generation.
 ## Projects and configuration
 
 OpenSpec keeps its project-local model: a workspace's own `openspec/` root owns its specs and changes,
-and this setup has no global or shared spec root. The plugin never creates a missing OpenSpec root or
-configuration file, never initializes a project, and never runs `openspec init` or `openspec update`
-automatically. When you want a project root or freshly installed workflow skills, run the official
-tooling yourself as an explicit action. The managed CLI is available to newly launched DSH terminals
+and this setup has no global or shared spec root. The plugin never creates a missing workspace
+OpenSpec root or configuration file and never initializes the user's project. It runs the selected
+CLI's `openspec init --tools dsh --scope project` only inside its private skill-cache staging
+directory to materialize the delivered skills. When you want a workspace root, run the official
+tooling yourself as an explicit action; the managed CLI is available to newly launched DSH terminals
 through the PATH exposure above.
 
 ## Explore context
@@ -160,8 +166,9 @@ policy-revision: 1
 ```
 
 The guidance is Explore-conditional: it applies only during the official OpenSpec Explore workflow or
-an explicit Explore request and is ignored in other workflows. It never registers an always-on prompt
-section.
+an explicit Explore request and is ignored in other workflows. The managed context block itself is
+never an always-on prompt section; the plugin's separate `dsh-studio:change-delegation` pointer is
+the only always-on section.
 
 The manager preserves existing user context, comments, field order, unrelated values, untouched bytes,
 BOM, and line endings. It changes only the context scalar and revalidates that every unrelated parsed
@@ -262,8 +269,8 @@ links and cards. Prototype rules, sanitization, verification, and fallbacks are 
 
 [`packages/plugin-openspec`](../packages/plugin-openspec) contributes one native right-sidebar tab.
 It browses the workspace's active and archived changes, accepted capability specs, specification
-history, review facts, and git provenance. It is read-only except for the authorized `Archive` action
-on a completed change with a current whole-spec `PASS` and the existing safeguards. See
+history, and git provenance. It is read-only except for the authorized `Archive` action on a
+completed change with the existing safeguards. See
 [plugins.md](plugins.md#openspec-panel) for the views, routes, and archive behavior.
 
 The `Explore` and `Propose` actions and the change view's `Apply change` action insert literal composer
@@ -297,14 +304,14 @@ The row summary and page show:
   five-second bound, the five-minute success recheck, and the thirty-second failure backoff;
 - the current runtime summary: phase, selected executable, version and source, private cache path,
   `autoInstall`, `updateIntervalHours`, PATH exposure, and the last error when present; and
-- all four workflow rules: **Explore** uses the managed project context and the official
-  `openspec-explore` skill with the literal `/openspec-explore ` draft; **Propose** uses the official
-  `openspec-propose` skill unchanged with the literal `/openspec-propose ` draft; **Apply** uses the
-  official `openspec-apply-change` skill unchanged with the literal `/openspec-apply-change <name>`
-  draft only for an incomplete change; **Archive** uses the official `openspec-archive-change` skill
-  unchanged, has no composer draft, and keeps the panel `Archive` action's completion, current
-  artifact, whole-spec `PASS`, and user-click authorization safeguards. Propose, Apply, and Archive
-  carry no plugin-owned instructions; the project-wide Explore block is inactive outside Explore.
+  - all four workflow rules: **Explore** uses the managed project context, the delivered
+    `openspec-explore` skill with the literal `/openspec-explore ` draft;
+    **Propose** uses the delivered `openspec-propose` skill with the plugin-owned delivery guidance and
+    the literal `/openspec-propose ` draft; **Apply** uses the delivered `openspec-apply-change` skill
+    with the delivery guidance and the literal `/openspec-apply-change <name>` draft only for an
+    incomplete change; **Archive** uses the delivered `openspec-archive-change` skill unchanged, has no
+    composer draft, and keeps the panel `Archive` action's completion and user-click authorization
+    safeguards. The project-wide Explore block is inactive outside Explore.
 
 The view is read-only: it offers no editing controls, writes no configuration, installs or refreshes
 no runtime, installs no skills, and triggers no context synchronization. Loading it, or Retry after
@@ -349,12 +356,12 @@ global npm OpenSpec installation is also left untouched; manage it separately if
 
 ## Repository provenance and updates
 
-The repository no longer vendors OpenSpec skill assets, a provenance lock, or the old task-lane and
-Explore-handoff guidance, and no longer provides `pnpm openspec:update`. Only Ponytail keeps a
-vendored updater (`pnpm ponytail:update` and `packages/plugin-ponytail/ponytail.lock.json`). The
-OpenSpec standalone runtime is downloaded and verified at runtime from official releases, so a managed
-runtime update needs no setup release. Official workflow skills are updated explicitly through
-upstream OpenSpec tooling.
+The repository no longer vendors upstream OpenSpec skill files, a provenance lock, or `pnpm
+openspec:update`. It keeps the handwritten plugin-owned guidance assets
+(`assets/guidance/delivery-guidance.md` and `change-delegation.md`). The
+OpenSpec standalone runtime is downloaded and verified at runtime from official releases, so a
+managed runtime update needs no setup release; the plugin materializes the matching official skills
+from that selected CLI into its private cache and refreshes them when the selection changes.
 
 The plugin's new runtime-management dependencies, `fflate` and `yaml`, ship inside the existing plugin
 package and setup delivery. No new plugin package, setup row, market entry, or install script was
@@ -365,7 +372,7 @@ added, and all package versions still share the repository version.
 | Symptom                                                           | What to check                                                                                                                                                                                                                                        |
 | ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Runtime unavailable, configuration error, or unsupported platform | Fix `autoInstall`, absolute `cacheDir`, native `executable`, or `updateIntervalHours`; on an unsupported platform configure a native override. The panel only observes and rechecks.                                                                 |
-| Official workflow skill is missing or overridden                  | Install or update the official skills through upstream OpenSpec tooling, and review local user/project copies. The panel never auto-repairs them.                                                                                                    |
+| Official workflow skill is missing or overridden                  | Check whether the selected runtime is ready and review local user/project copies (a local copy wins); the plugin materializes skills from the selected CLI automatically and never overwrites local files.                                           |
 | Explore context is skipped or reports an error                    | Verify the workspace has its own `openspec/` root and existing `config.yaml`/`config.yml`, then fix the reported YAML, marker, ownership, path, permission, size, or cache issue. Retry reads only; the next eligible agent step retries the update. |
-| Legacy `alwaysOn` warning                                         | Remove the obsolete value from the row config; it has no runtime effect.                                                                                                                                                                             |
+| `alwaysOn: false` hides the change-delegation pointer             | Set `alwaysOn: true` or remove it to restore the always-on section; skills remain available either way.                                                                                                                                              |
 | A shell still resolves a different `openspec`                     | Old shells keep their inherited environment; external terminals, aliases, functions, startup config, caches, or explicit environment overrides can also win. Open a new DSH terminal.                                                                |

@@ -823,16 +823,13 @@ interface RouteHarness {
   readonly route: FetchRoute
   /** One request to any registered route, for a view this file does not own. */
   request(path: string, query: string): Promise<Response>
+  readonly removedServiceReads: string[]
 }
 
 /** A desktop shell host has `connection.fetch` but no `webServer` service. */
-function routeHarness(
-  workspaces: ReadonlyMap<string, string>,
-  reviewStatus?: {
-    summaries(workspace: string, changes: readonly string[]): Promise<Record<string, unknown>>
-  },
-): RouteHarness {
+function routeHarness(workspaces: ReadonlyMap<string, string>): RouteHarness {
   const routes = new Map<string, FetchRoute>()
+  const removedServiceReads: string[] = []
   const services: Record<string, unknown> = {
     connection: {
       fetch: {
@@ -858,10 +855,15 @@ function routeHarness(
         throw new Error('the change list route must not depend on webServer')
       },
     },
-    ...(reviewStatus === undefined ? {} : { workflowsReviewStatus: reviewStatus }),
   }
   const ctx = {
     get(name: string) {
+      if (
+        name === ['workflows', 'ReviewStatus'].join('') ||
+        name === ['workflows', 'ArchiveGate'].join('')
+      ) {
+        removedServiceReads.push(name)
+      }
       return services[name]
     },
   }
@@ -873,6 +875,7 @@ function routeHarness(
   }
   return {
     route: routeOf(CHANGES_ROUTE),
+    removedServiceReads,
     request(path, query) {
       return routeOf(path).fetch(new Request(`http://localhost${path}${query}`, { method: 'GET' }))
     },
@@ -959,59 +962,7 @@ describe('change list route', () => {
     })
   })
 
-  it('attaches the engine review facts to active and archived rows', async () => {
-    const cwd = workspace(true)
-    writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive work.\n' })
-    writeChange(cwd, '2026-10-27-old', { proposal: '# Why\n\nOld work.\n' }, true)
-    const calls: { workspace: string; changes: readonly string[] }[] = []
-    const review = {
-      spec: {
-        verdict: 'PASS',
-        current: true,
-        at: '2026-11-18T20:55:00.000Z',
-        findings: 0,
-        reviewer: 'codex',
-      },
-      tasks: { checked: 16, passed: 14, missing: ['2.3', '4.1'] },
-    }
-    const harness = routeHarness(new Map([['s1', cwd]]), {
-      async summaries(workspace, changes) {
-        calls.push({ workspace, changes })
-        return { 'add-auth': review, '2026-10-27-old': review }
-      },
-    })
-    const children = spawnQueue()
-    const pending = harness.route.fetch(
-      new Request(`http://localhost${CHANGES_ROUTE}?session=s1`, { method: 'GET' }),
-    )
-    answerList(
-      children,
-      listOutput(cwd, [
-        { name: 'add-auth', completedTasks: 0, totalTasks: 0, status: 'no-tasks' },
-        {
-          name: '2026-10-27-old',
-          completedTasks: 1,
-          totalTasks: 1,
-          status: 'complete',
-          archived: true,
-        },
-      ]),
-      specsOutput(cwd, []),
-    )
-    const response = await pending
-    expect(response.status).toBe(200)
-    const body = (await response.json()) as {
-      changes: { name: string; review?: unknown }[]
-      archived: { name: string; review?: unknown }[]
-      reviewAvailable?: boolean
-    }
-    expect(body.changes[0]?.review).toEqual(review)
-    expect(body.archived[0]?.review).toEqual(review)
-    expect(body.reviewAvailable).toBe(true)
-    expect(calls).toEqual([{ workspace: cwd, changes: ['add-auth', '2026-10-27-old'] }])
-  })
-
-  it('omits the review field on a host without the workflows engine', async () => {
+  it('omits review state and review availability from the change list', async () => {
     const cwd = workspace(true)
     writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive work.\n' })
     const harness = routeHarness(new Map([['s1', cwd]]))
@@ -1024,88 +975,15 @@ describe('change list route', () => {
       listOutput(cwd, [{ name: 'add-auth', completedTasks: 0, totalTasks: 0, status: 'no-tasks' }]),
       specsOutput(cwd, []),
     )
-    const body = (await (await pending).json()) as {
-      changes: { review?: unknown }[]
+    const response = await pending
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as {
+      changes: Array<Record<string, unknown>>
       reviewAvailable?: boolean
     }
     expect(body.changes[0]).not.toHaveProperty('review')
     expect(body).not.toHaveProperty('reviewAvailable')
-  })
-
-  it('attaches review facts to the Archive segment read', async () => {
-    const cwd = workspace(true)
-    const archivedName = '2026-10-27-old'
-    writeChange(cwd, archivedName, { proposal: '# Why\n\nOld work.\n' }, true)
-    const review = {
-      spec: {
-        verdict: 'PASS',
-        current: true,
-        at: '2026-11-18T20:55:00.000Z',
-        findings: 0,
-        reviewer: 'codex',
-      },
-      tasks: { checked: 1, passed: 1, missing: [] },
-    }
-    const calls: string[][] = []
-    const harness = routeHarness(new Map([['s1', cwd]]), {
-      async summaries(_workspace, changes) {
-        calls.push([...changes])
-        return { [archivedName]: review }
-      },
-    })
-    const children = spawnQueue()
-    const pending = harness.route.fetch(
-      new Request(`http://localhost${CHANGES_ROUTE}?session=s1&archive=1`, { method: 'GET' }),
-    )
-    answerList(
-      children,
-      listOutput(cwd, [
-        {
-          name: archivedName,
-          completedTasks: 1,
-          totalTasks: 1,
-          status: 'complete',
-          archived: true,
-        },
-      ]),
-      specsOutput(cwd, []),
-    )
-    const body = (await (await pending).json()) as {
-      archived: Array<{ name: string; review?: unknown }>
-      reviewAvailable?: boolean
-    }
-    expect(body.archived[0]?.review).toEqual(review)
-    expect(body.reviewAvailable).toBe(true)
-    expect(calls).toEqual([[archivedName]])
-  })
-
-  it('keeps the list when the review summary fails', async () => {
-    const cwd = workspace(true)
-    writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive work.\n' })
-    const harness = routeHarness(new Map([['s1', cwd]]), {
-      async summaries() {
-        throw new Error('the review read failed')
-      },
-    })
-    const children = spawnQueue()
-    const pending = harness.route.fetch(
-      new Request(`http://localhost${CHANGES_ROUTE}?session=s1`, { method: 'GET' }),
-    )
-    answerList(
-      children,
-      listOutput(cwd, [{ name: 'add-auth', completedTasks: 0, totalTasks: 0, status: 'no-tasks' }]),
-      specsOutput(cwd, []),
-    )
-    const response = await pending
-    expect(response.status).toBe(200)
-    const body = (await response.json()) as {
-      changes: { name: string; review?: unknown }[]
-      reviewAvailable?: boolean
-    }
-    expect(body.changes.map((row) => row.name)).toEqual(['add-auth'])
-    expect(body.changes[0]).not.toHaveProperty('review')
-    // The live route is still available even though the static summaries failed.
-    expect(body.reviewAvailable).toBe(true)
+    expect(harness.removedServiceReads).toEqual([])
   })
 
   it('scopes each session to its own workspace', async () => {
@@ -1233,152 +1111,6 @@ describe('change list route', () => {
     expect(execFileMock).not.toHaveBeenCalled()
     // The active paint never walks the archive directory.
     expect(archiveAccess()).toEqual([])
-  })
-
-  it('starts active-row review summaries alongside row file enrichment', async () => {
-    const cwd = workspace(true)
-    writeChange(cwd, 'add-auth', { proposal: '# Proposal\n\n## Why\n\nActive.\n' })
-    const review = {
-      spec: {
-        verdict: 'PASS',
-        current: true,
-        at: '2026-12-14T00:00:00.000Z',
-        findings: 0,
-        reviewer: 'codex',
-      },
-      tasks: { checked: 0, passed: 0, missing: [] },
-    }
-    const summaryCalls: string[][] = []
-    let holdSummaries = true
-    let releaseSummaries: (() => void) | undefined
-    const harness = routeHarness(new Map([['s1', cwd]]), {
-      summaries(_workspace, changes) {
-        summaryCalls.push([...changes])
-        if (!holdSummaries) return Promise.resolve({ 'add-auth': review })
-        return new Promise((resolve) => {
-          releaseSummaries = () => resolve({ 'add-auth': review })
-        })
-      },
-    })
-    let markProposalRead!: () => void
-    const proposalReadStarted = new Promise<void>((resolve) => {
-      markProposalRead = resolve
-    })
-    let releaseProposal: (() => void) | undefined
-    const actualReadFile = actualFs.readFile as (...args: unknown[]) => Promise<unknown>
-    readFileMock.mockImplementation((...args: unknown[]) => {
-      if (String(args[0]) === join(cwd, 'openspec', 'changes', 'add-auth', 'proposal.md')) {
-        markProposalRead()
-        return new Promise((resolve) => {
-          releaseProposal = () => resolve(actualReadFile(...args))
-        })
-      }
-      return actualReadFile(...args)
-    })
-    try {
-      const children = spawnQueue()
-      const pending = harness.route.fetch(
-        new Request(`http://localhost${CHANGES_ROUTE}?session=s1&active=1`, { method: 'GET' }),
-      )
-      complete(
-        children[0],
-        0,
-        listOutput(cwd, [
-          { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
-        ]),
-      )
-      await proposalReadStarted
-      // The summaries start as soon as the CLI rows settle, before the row's
-      // proposal read returns.
-      expect(summaryCalls).toEqual([['add-auth']])
-      releaseSummaries?.()
-      releaseProposal?.()
-      const response = await pending
-      expect(response.status).toBe(200)
-      const body = (await response.json()) as {
-        changes: Array<{ review?: unknown }>
-        reviewAvailable?: boolean
-      }
-      expect(body.changes[0]?.review).toEqual(review)
-      expect(body.reviewAvailable).toBe(true)
-    } finally {
-      holdSummaries = false
-      releaseSummaries?.()
-      releaseProposal?.()
-      readFileMock.mockImplementation((...args: unknown[]) => actualReadFile(...args))
-    }
-  })
-
-  it('starts a saved row’s review summary alongside its file enrichment', async () => {
-    const cwd = workspace(true)
-    writeChange(cwd, 'add-auth', { proposal: '# Proposal\n\n## Why\n\nActive.\n' })
-    const review = {
-      spec: {
-        verdict: 'PASS',
-        current: true,
-        at: '2026-12-14T00:00:00.000Z',
-        findings: 0,
-        reviewer: 'codex',
-      },
-      tasks: { checked: 0, passed: 0, missing: [] },
-    }
-    const summaryCalls: string[][] = []
-    let holdSummaries = true
-    let releaseSummaries: (() => void) | undefined
-    const harness = routeHarness(new Map([['s1', cwd]]), {
-      summaries(_workspace, changes) {
-        summaryCalls.push([...changes])
-        if (!holdSummaries) return Promise.resolve({ 'add-auth': review })
-        return new Promise((resolve) => {
-          releaseSummaries = () => resolve({ 'add-auth': review })
-        })
-      },
-    })
-    let markProposalRead!: () => void
-    const proposalReadStarted = new Promise<void>((resolve) => {
-      markProposalRead = resolve
-    })
-    let releaseProposal: (() => void) | undefined
-    const actualReadFile = actualFs.readFile as (...args: unknown[]) => Promise<unknown>
-    readFileMock.mockImplementation((...args: unknown[]) => {
-      if (String(args[0]) === join(cwd, 'openspec', 'changes', 'add-auth', 'proposal.md')) {
-        markProposalRead()
-        return new Promise((resolve) => {
-          releaseProposal = () => resolve(actualReadFile(...args))
-        })
-      }
-      return actualReadFile(...args)
-    })
-    try {
-      const children = spawnQueue()
-      const pending = harness.route.fetch(
-        new Request(`http://localhost${CHANGES_ROUTE}?session=s1&row=add-auth`, { method: 'GET' }),
-      )
-      complete(
-        children[0],
-        0,
-        listOutput(cwd, [
-          { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
-        ]),
-      )
-      await proposalReadStarted
-      expect(summaryCalls).toEqual([['add-auth']])
-      releaseSummaries?.()
-      releaseProposal?.()
-      const response = await pending
-      expect(response.status).toBe(200)
-      const body = (await response.json()) as {
-        row: { review?: unknown }
-        reviewAvailable?: boolean
-      }
-      expect(body.row.review).toEqual(review)
-      expect(body.reviewAvailable).toBe(true)
-    } finally {
-      holdSummaries = false
-      releaseSummaries?.()
-      releaseProposal?.()
-      readFileMock.mockImplementation((...args: unknown[]) => actualReadFile(...args))
-    }
   })
 
   it('keeps the archive producer index across one active-row update', async () => {

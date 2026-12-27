@@ -114,7 +114,7 @@ export interface ProjectEvidenceQuery {
 export interface ProjectEvidenceApi {
     collectProjectEvidence(query: ProjectEvidenceQuery): Promise<ProjectEvidenceResult>;
 }
-/** The Cordis service name observability provides and backlog reads optionally. */
+/** The Cordis service name observability provides for optional evidence consumers. */
 export declare const PROJECT_EVIDENCE_SERVICE = "observabilityEvidence";
 /** What one collection reads; nothing here is written anywhere. */
 export interface ProjectEvidenceOptions {

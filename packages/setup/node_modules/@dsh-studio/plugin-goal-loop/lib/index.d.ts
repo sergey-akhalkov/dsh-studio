@@ -153,7 +153,7 @@ export declare class GoalLoopRuntime {
     }): void;
     onSessionEvent(sessionId: string, event: SessionEvent): void;
     preTool(exec: ToolExecution, next: () => Promise<PreToolDecision>): Promise<PreToolDecision>;
-    /** Read-only compatibility surface for optional Loop Guard and Workflows hooks. */
+    /** Read-only compatibility surface for the optional Loop Guard hook. */
     service(): {
         status(sessionId: string): {
             state: string;

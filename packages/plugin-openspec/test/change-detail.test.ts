@@ -1682,16 +1682,13 @@ interface FetchRoute {
 interface RouteHarness {
   readonly routes: Map<string, FetchRoute>
   request(path: string, query: string): Promise<Response>
+  readonly removedServiceReads: string[]
 }
 
 /** A desktop shell host has `connection.fetch` but no `webServer` service. */
-function routeHarness(
-  workspaces: ReadonlyMap<string, string>,
-  reviewStatus?: {
-    summaries(workspace: string, changes: readonly string[]): Promise<Record<string, unknown>>
-  },
-): RouteHarness {
+function routeHarness(workspaces: ReadonlyMap<string, string>): RouteHarness {
   const routes = new Map<string, FetchRoute>()
+  const removedServiceReads: string[] = []
   const services: Record<string, unknown> = {
     connection: {
       fetch: {
@@ -1719,10 +1716,15 @@ function routeHarness(
         throw new Error('the OpenSpec read routes must not depend on webServer')
       },
     },
-    ...(reviewStatus === undefined ? {} : { workflowsReviewStatus: reviewStatus }),
   }
   const ctx = {
     get(name: string) {
+      if (
+        name === ['workflows', 'ReviewStatus'].join('') ||
+        name === ['workflows', 'ArchiveGate'].join('')
+      ) {
+        removedServiceReads.push(name)
+      }
       return services[name]
     },
     effect(callback: () => () => void) {
@@ -1732,6 +1734,7 @@ function routeHarness(
   registerChangeRoute(ctx as never, testRuntime(), testContextStatus)
   return {
     routes,
+    removedServiceReads,
     request(path, query) {
       const route = routes.get(path)
       if (route === undefined) throw new Error(`route ${path} not registered`)
@@ -1855,6 +1858,7 @@ describe('openspec read routes', () => {
     })
     expect(body.archived.map((row) => row.name)).toEqual(['2026-10-27-old'])
     expect(body.counts).toEqual({ active: 1, archived: 1, capabilities: 1 })
+    expect(harness.removedServiceReads).toEqual([])
   })
 
   it('serves one active change with its deltas and task files', async () => {
@@ -1893,6 +1897,7 @@ describe('openspec read routes', () => {
     ])
     expect(body.change.taskFiles).toHaveLength(1)
     expect(body.change.archived).toBe(false)
+    expect(harness.removedServiceReads).toEqual([])
     expect(spawnMock.mock.calls.length).toBeGreaterThan(0)
     for (const call of spawnMock.mock.calls) {
       expect(call[0]).toBe(process.execPath)
@@ -4461,40 +4466,6 @@ describe('spec-review regressions', () => {
     const progressBody = (await (await progress).json()) as { progress: { completedTasks: number } }
     expect(progressBody.progress.completedTasks).toBe(2)
     expect((await (await list).json()) as { version: number }).toMatchObject({ version: 1 })
-  })
-
-  it('reports engine availability with a direct change detail', async () => {
-    const cwd = workspace()
-    writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive.\n' })
-    autoCli((args) => {
-      const command = commandOf(args)
-      if (command[0] === 'list' && command[1] === '--json') {
-        return {
-          stdout: listOutput(cwd, [
-            { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
-          ]),
-        }
-      }
-      return undefined
-    })
-    const withEngine = routeHarness(new Map([['s1', cwd]]), {
-      async summaries() {
-        return {}
-      },
-    })
-    const enriched = await withEngine.request(
-      CHANGE_DETAIL_ROUTE,
-      '?session=s1&name=add-auth&fast=1&artifact=proposal',
-    )
-    expect(enriched.status).toBe(200)
-    expect(((await enriched.json()) as { reviewAvailable?: boolean }).reviewAvailable).toBe(true)
-    const withoutEngine = await routeHarness(new Map([['s1', cwd]])).request(
-      CHANGE_DETAIL_ROUTE,
-      '?session=s1&name=add-auth&fast=1&artifact=proposal',
-    )
-    expect(
-      ((await withoutEngine.json()) as { reviewAvailable?: boolean }).reviewAvailable,
-    ).toBeUndefined()
   })
 
   it('returns the root loss marker from an archive POST without running the CLI', async () => {

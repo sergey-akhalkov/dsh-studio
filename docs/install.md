@@ -735,18 +735,21 @@ locations and retention/recovery behavior.
 
 Accepted executable selections: Windows x64/arm64, macOS x64/arm64, and Linux x64/arm64 on glibc or
 musl. The row accepts `autoInstall` (default `true`), an absolute `cacheDir`, an absolute native
-`executable` override (not a shell shim), and `updateIntervalHours` (1–168, default 6). The obsolete
-`alwaysOn` value is tolerated with one diagnostic and has no effect.
+`executable` override (not a shell shim), `updateIntervalHours` (1–168, default 6), and `alwaysOn`
+(default `true`; `false` hides the change-delegation prompt section while keeping the delivered
+skills).
 
-The plugin registers no OpenSpec skills, skill provider, alias or replacement command, always-on
-prompt section, or root-guidance prompt loader, and the `/openspec-apply` picker is removed. Official
-OpenSpec workflow skills are independent upstream/user/project skills: install and update them
-explicitly through official upstream OpenSpec tooling. Normal user/project precedence applies; the
-panel reports missing skills and local overrides and never auto-repairs them.
-For example, after the managed CLI is ready, a new DSH terminal can run
-`openspec init --tools dsh --scope project` in the intended workspace to create its `openspec/`
-structure and write the six official skills under `.agents/skills/`. The plugin does not run this
-command for you.
+The plugin materializes the six official OpenSpec workflow skills from the selected managed CLI into
+its private `<cacheRoot>/skill-cache/<version>/` staging directory with an isolated home
+environment and delivers them as on-demand catalog entries for every session. It refreshes them
+when the runtime selection changes and never installs or rewrites skills in a workspace or
+user-level skill directory. The plugin appends its plugin-owned delivery guidance to
+`openspec-propose`, `openspec-update-change`, and `openspec-apply-change` (including the rule that
+the PR task must sync the branch with the current target branch and verify it has no merge
+conflicts), keeps Explore collaboration guidance in existing project context, and contributes a
+short always-on change-delegation pointer. The `/openspec-apply` picker remains removed. Normal
+user/project skill precedence applies; local copies win, and the panel reports overrides without
+overwriting them.
 
 Host and panel operations use the selected absolute executable. For a managed selection the plugin
 prepends the current managed directory to the Host process `PATH`, so newly launched DSH commands,
@@ -756,9 +759,10 @@ persistent `PATH` or shell-profile edits and no changes to external terminals; s
 functions, startup configuration, command caches, or explicit environment overrides can still change
 resolution. An invalid explicit override reports a configuration error without falling back.
 
-The plugin never creates a missing `openspec/` root or configuration file and never runs
-`openspec init` or `openspec update` automatically. For a workspace with an existing OpenSpec root
-and an existing `openspec/config.yaml` (or `config.yml` only when `config.yaml` is absent), it
+The plugin never creates a missing workspace `openspec/` root or configuration file and never
+initializes the user's project; it runs `openspec init` only inside its private skill-cache staging
+directory to materialize skills. For a workspace with an existing OpenSpec root and an existing
+`openspec/config.yaml` (or `config.yml` only when `config.yaml` is absent), it
 maintains a marked Explore-conditional guidance block in the project `context` field, preserving
 existing context, comments, field order, unrelated values, untouched bytes, BOM, and line endings.
 Ownership metadata and content-addressed backups live under the plugin cache; unsupported YAML,
