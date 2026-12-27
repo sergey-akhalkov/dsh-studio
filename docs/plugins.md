@@ -299,7 +299,7 @@ owner-terminal command, by default:
 ```
 
 On Windows the returned command uses PowerShell call-operator syntax with a single-quoted
-executable path (`& 'C:\Program Files\GitHub CLI\gh.exe' auth login ...`).
+executable path (`& '<selected-gh>' auth login ...`).
 
 The owner completes the browser/device flow and the agent rechecks `gh_status`. Login, logout,
 account switching, and secret setting remain owner-operated. Existing account selection is

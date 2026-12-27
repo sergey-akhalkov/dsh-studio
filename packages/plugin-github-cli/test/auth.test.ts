@@ -152,7 +152,7 @@ describe('sanitized GitHub CLI authentication status', () => {
               login: 'alice',
               active: true,
               state: 'timeout',
-              tokenSource: '/home/alice/.config/gh/hosts.yml',
+              tokenSource: '.config/gh/hosts.yml',
             },
             {
               host: 'github.com',
@@ -176,7 +176,7 @@ describe('sanitized GitHub CLI authentication status', () => {
     })
     expect(timeoutResult.plaintextFallback).toBe(true)
     expect(JSON.stringify(timeoutResult)).not.toContain('hosts.yml')
-    expect(JSON.stringify(timeoutResult)).not.toContain('/home/alice')
+    expect(JSON.stringify(timeoutResult)).not.toContain('.config/gh')
 
     const expired = new GhAuthService(
       runnerWith([

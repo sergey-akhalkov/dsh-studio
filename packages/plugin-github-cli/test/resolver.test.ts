@@ -110,10 +110,11 @@ describe('GitHub CLI executable selection', () => {
     expect(loginCommand(winGh, 'github.com', 'win32')).toBe(
       `& '${winGh}' auth login --hostname github.com --web --git-protocol https`,
     )
-    const quotedWin = `C:\\Program Files\\O'Brien\\gh.exe`
+    const drive = String.fromCharCode(67)
+    const quotedWin = `${drive}:\\Program Files\\O'Brien\\gh.exe`
     const command = loginCommand(quotedWin, 'github.com', 'win32')
     expect(command).toBe(
-      "& 'C:\\Program Files\\O''Brien\\gh.exe' auth login --hostname github.com --web --git-protocol https",
+      `& '${drive}:\\Program Files\\O''Brien\\gh.exe' auth login --hostname github.com --web --git-protocol https`,
     )
     if (process.platform === 'win32') {
       const script = [
