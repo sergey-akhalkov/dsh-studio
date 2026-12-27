@@ -1,0 +1,37 @@
+# Windows acceptance workflow
+
+Use a throwaway DSH profile and a disposable local test window. Never use a work account, real inbox or production
+data for acceptance. No step changes DSH source, grants an application automatically or requests a new permission.
+
+## Preconditions
+
+1. Install the complete `win32-x64` runtime assets and verify `runtime.provenance.json` matches the extracted
+   executables in the per-user cache.
+2. Start DSH on a supported Windows x64 Desktop build with the setup bundle or the individual recorder bundle.
+3. Open a session and its right-sidebar preview for an already-authorized disposable application.
+4. Drag the preview near its 720 CSS-pixel long edge, move the real pointer away from it and remove focus so chrome
+   stays hidden. Keep the DSH window visible, unminimized and unobstructed by DSH dialogs.
+5. Confirm `app-cast` is effectively at 30 fps and the test application has visible moving state.
+
+## Acceptance matrix
+
+| Area                   | Procedure                                                                                    | Evidence                                                                                         |
+| ---------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| Availability           | Call `computer_recording status`; check target list, platform and runtime diagnostics        | unavailable/success response                                                                     |
+| Start/stop             | Start with a unique requestId, wait for `recording`, run a 2–3 s demonstration, stop         | saved GIF, metadata, byte count                                                                  |
+| Pointer/click feedback | Move, single-click, double-click, drag and scroll in the test app                            | decoded playback shows pointer travel, press/ripple, both clicks, drag trace and scroll movement |
+| Reduced motion         | Enable DSH reduced-motion/static feedback and repeat a short click/drag                      | static pointer and click/trace feedback still appear                                             |
+| Static window          | Keep the preview unchanged for 2 s                                                           | GIF duration covers the interval; one coalesced image is acceptable                              |
+| Cadence                | Compare presentation reports with decoded duration and inspect stalls                        | no unexplained gap above 80 ms; a 15 fps profile is refused                                      |
+| Crop/DPI               | Repeat at 100%, 125%, 150% and 200% scaling and with browser zoom                            | no chat pixels; preview edges aligned                                                            |
+| Geometry loss          | Move/resize the preview, hover it, open a DSH dialog over it, minimize or switch the session | recording fails without a partial GIF                                                            |
+| Limits                 | Request a lower duration/byte cap; try a high-entropy recording                              | explicit failure when no candidate fits; never shortened/silent truncation                       |
+| Cancellation           | Cancel during capture and during finalization                                                | no published GIF; owned staging removed                                                          |
+| Isolation              | Run two sessions/windows and use a foreign recording ID                                      | foreign access denied; independent recordings                                                    |
+| Offline/runtime        | Disable networking; run from installed layout; remove/corrupt one runtime                    | local recording succeeds; bad runtime reports unavailable, no download/PATH fallback             |
+| Unsupported            | Invoke status/fixtures for macOS/Linux/Windows ARM64/Web/headless                            | loadable plugin, explicit unsupported/unavailable, no capture process                            |
+
+Record OS build/architecture, DSH and media-runtime versions, DPI/zoom, crop geometry, presentation cadence,
+encoding attempts, final dimensions/bytes/duration, cancellation outcome and whether each check was observed,
+failed or not run. Windows success does not verify macOS. Do not run this matrix against the live profile from a
+hosted session; use a separately authorized test environment.

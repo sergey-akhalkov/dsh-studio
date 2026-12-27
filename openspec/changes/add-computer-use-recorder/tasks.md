@@ -27,7 +27,7 @@ Owned paths: `packages/plugin-computer-use-recorder/src/client/**`, `packages/pl
 - [ ] 2.3 Implement fixed-geometry monitoring for preview/window movement, resize, zoom, DPI, visibility, and clipping changes; verify each fixture produces the specified invalidation without moving or restyling DSH elements.
 - [ ] 2.4 Implement supported overlap and chrome checks using layout/stacking evidence as well as hit testing; test dialogs, menus, notifications, other previews, pointer-events-disabled overlays, caption transitions, and focus/hover refusal.
 - [ ] 2.5 Implement video presentation telemetry and bounded report delivery; test healthy identical frames, 15 fps delivery, stalls, unavailable telemetry, missing leases, and disposal without leaked callbacks or timers.
-- [ ] 2.6 Document supported DOM structure, session visibility, preview size limits, chrome policy, and fail-closed behavior; verify examples against the Client fixtures and run scoped Markdown checks after edits.
+- [x] 2.6 Document supported DOM structure, session visibility, preview size limits, chrome policy, and fail-closed behavior; verify examples against the Client fixtures and run scoped Markdown checks after edits.
 
 ## 3. Lane B — Host lifecycle, WGC capture, media, and storage
 
@@ -42,7 +42,7 @@ Owned paths: `packages/plugin-computer-use-recorder/src/host/control/**`, `src/h
 - [ ] 3.7 Implement workspace-bound staging, metadata serialization, no-replace atomic save, and minimal diagnostics; test traversal, reparse points, collisions, disk exhaustion, metadata exclusions, and preservation of existing artifacts.
 - [ ] 3.8 Implement cancellation and process-tree cleanup for capture, encoding, turn completion, disposal, and replacement; verify cancellation wins before save commit, late generations cannot publish, and saved artifacts survive later cancel requests.
 - [ ] 3.9 Implement safe abandoned-staging recovery and cleanup-failure reporting; test active-owner protection, uncertain ownership, locked files, and refusal to delete unrelated directories.
-- [ ] 3.10 Document lifecycle semantics, resource bounds, timing, adaptation, metadata, and failure behavior; verify documentation against Host fixtures and run scoped Markdown checks.
+- [x] 3.10 Document lifecycle semantics, resource bounds, timing, adaptation, metadata, and failure behavior; verify documentation against Host fixtures and run scoped Markdown checks.
 
 ## 4. Lane C — Runtime assets and lazy workflow
 
@@ -55,7 +55,7 @@ Owned paths: `packages/plugin-computer-use-recorder/src/host/skill.ts`, `src/hos
 - [x] 4.5 Implement the lazy `computer-use-recording` skill provider and bundled workflow; test model/user invocation, local override precedence, catalog/body consistency, offline loading, and removal on disable without an always-on prompt.
 - [x] 4.6 Document preview preparation, enlargement toward 720 CSS pixels, no hover/focus, no recording consent prompt, same-turn stop/cancel, app-cast cadence dependence, and failure recovery; verify workflow examples use only the single lifecycle tool and do not require recording blocks or screenshot sampling.
 - [x] 4.7 Document local artifact review and separately authorized publication; verify examples require authorization before upload, check destination limits, use actual resulting URLs, and report local-only output when publication is unavailable.
-- [ ] 4.8 Write the sanitized Windows acceptance procedure and unsupported-platform checks; verify coverage includes decoded interaction feedback, continuous timing, crop/DPI cases, source loss, adaptation, runtime availability, and explicit recording of unverified configurations, then run scoped Markdown checks.
+- [x] 4.8 Write the sanitized Windows acceptance procedure and unsupported-platform checks; verify coverage includes decoded interaction feedback, continuous timing, crop/DPI cases, source loss, adaptation, runtime availability, and explicit recording of unverified configurations, then run scoped Markdown checks.
 
 ## 5. Serial integration tail — composition and cross-lane acceptance
 

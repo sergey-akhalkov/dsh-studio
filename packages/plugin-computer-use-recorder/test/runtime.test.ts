@@ -56,4 +56,42 @@ describe('packaged runtime provider', () => {
     const provider = new PackagedRuntimeProvider('unused', resolveConfig({}), 'linux', {})
     await expect(provider.resolve()).rejects.toThrow(/only on Windows Desktop/)
   })
+
+  it('reports missing and corrupt packaged assets as unavailable', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'recorder-runtime-bad-'))
+    await mkdir(join(root, 'runtime', 'win32-x64'), { recursive: true })
+    const missing = new PackagedRuntimeProvider(root, resolveConfig({}), 'win32', {
+      LOCALAPPDATA: join(root, 'cache'),
+    })
+    await expect(missing.resolve()).rejects.toThrow(/runtime lock is missing/)
+
+    const content = Buffer.from('runtime')
+    const compressed = gzipSync(content)
+    const entry = {
+      compressed: 'runtime/win32-x64/ffmpeg.exe.gz',
+      compressedSha256: hash(compressed),
+      executable: 'ffmpeg.exe',
+      executableSha256: hash(content),
+    }
+    await writeFile(join(root, entry.compressed), Buffer.from('corrupt'))
+    await writeFile(
+      join(root, 'runtime.provenance.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        platform: 'win32-x64',
+        assets: {
+          ffmpeg: entry,
+          gifski: {
+            ...entry,
+            compressed: 'runtime/win32-x64/gifski.exe.gz',
+            executable: 'gifski.exe',
+          },
+        },
+      }),
+    )
+    const corrupt = new PackagedRuntimeProvider(root, resolveConfig({}), 'win32', {
+      LOCALAPPDATA: join(root, 'cache'),
+    })
+    await expect(corrupt.resolve()).rejects.toThrow(/checksum mismatch/)
+  })
 })

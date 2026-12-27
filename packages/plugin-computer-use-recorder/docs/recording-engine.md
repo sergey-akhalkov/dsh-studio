@@ -1,0 +1,72 @@
+# Recording engine
+
+## Lifecycle
+
+`computer_recording` is the only direct tool. Its operations are `start`, `status`, `stop` and `cancel`.
+
+- `start` validates invocation ownership, effective limits, runtime assets and preview eligibility. It waits for a
+  stable healthy preview (at least 2 s of presentation telemetry, at least 24.5 presented fps and a maximum gap of
+  80 ms), correlates the native DSH window, creates private staging and starts FFmpeg `gfxcapture`.
+- `status` reports availability and fresh eligible previews, or one owned recording's state and limits.
+- `stop` is idempotent, ends capture at a 40 ms boundary, probes the staged Matroska duration, encodes candidates,
+  validates the GIF and atomically publishes the output directory.
+- `cancel` stops capture, rejects late publication and removes unpublished owned staging. A saved artifact is never
+  deleted by cancel.
+
+The Host derives ownership from the invoking DSH agent/session. A recording ID is a reference, not bearer authority.
+One unfinished recording is admitted per session and per renderer, with at most two per Host. Turn end, agent
+disposal and plugin disposal cancel unfinished recordings.
+
+## Capture and encoding
+
+The capture command uses an explicit HWND and the filter chain:
+
+`gfxcapture` → `hwdownload`/`bgra` → `fps=25` → `crop` → `yuv444p` → FFV1/Matroska
+
+The crop is applied before the FFV1 encoder, so surrounding chat is never written as persistent media. The real system
+cursor is excluded; DSH's rendered pointer and click overlay remain in the captured window pixels. The configured
+runtime is a pinned FFmpeg build with the `dup_frames` option, which keeps static windows flowing; a static recording
+may therefore contain one coalesced GIF image that represents the full logical duration.
+
+On stop, FFmpeg decodes the complete stage, scales to each candidate dimension and pipes YUV4MPEG to gifski. Candidate
+dimensions start at the smaller of the captured long edge and 1440 px, then 1.0, 0.85, 0.70, 0.55, 0.40 and a 240 px
+floor, with quality levels 100, 90 and 80 at each dimension. Motion and lossy quality stay at 100. Every candidate is
+closed, measured against the effective cap (default 20,000,000 bytes), parsed as a complete GIF and checked for the
+expected dimensions, non-looping output and full duration. The first valid candidate is published; if none fits,
+`size_budget_unreachable` is returned without a shortened or oversized file.
+
+## Limits
+
+Defaults and ceilings are in `src/host/config.ts`: 30 s default / 60 s hard duration, 20,000,000 output bytes,
+1440 px maximum output long edge, 2 concurrent recordings, 1 GiB staging per recording, 8,294,400 capture pixels and
+18 encode attempts. The `-t` capture bound stops FFmpeg at the duration limit. A recording that hits a bound fails;
+it is never reported as a partial success.
+
+## Storage and cleanup
+
+Paths are resolved from the invoking workspace:
+
+`.dsh/design/recordings/<id>/recording.gif`
+
+`.dsh/design/recordings/<id>/recording.json`
+
+Staging uses a hidden sibling directory and an atomic no-replace rename. Path traversal, invalid recording IDs,
+collisions, unsafe symbolic links and missing workspace context are refused. Metadata contains media/timing/cadence,
+adaptation attempts, runtime versions and `captureMethod: "wgc-dsh-preview"`, but no window titles, HWNDs, session
+text, action arguments, credentials or absolute machine paths. Cleanup only touches verified owned staging under the
+workspace.
+
+## Failure model
+
+Readiness failures (`runtime_unavailable`, `preview_unavailable`, `window_mapping_unavailable`,
+`unsupported_platform`, `capture_timeout`) happen before demonstration actions. Active failures (`preview_changed`,
+`geometry_changed`, `capture_failed`, `duration_limit`, `cadence_*`) stop capture and discard unpublished media.
+Publication failures (`size_budget_unreachable`, `encoding_timeout`, `invalid_gif`, `output_collision`) return no
+successful artifact.
+
+## Verification status
+
+The Host lifecycle, GIF parser, candidate ladder, storage and packaged runtime resolution have unit coverage. A
+disposable WinForms window was captured end to end through the real packaged FFmpeg/gifski pipeline (moving and
+static 2 s clips). Live DSH preview correlation, DPI/zoom crop accuracy, multi-session acceptance and the full
+Windows matrix remain pending; see [workflow.md](workflow.md).
