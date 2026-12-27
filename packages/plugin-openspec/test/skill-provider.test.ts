@@ -36,6 +36,27 @@ function selection(version = '2.4.2') {
 
 type Runner = NonNullable<ConstructorParameters<typeof OpenSpecSkills>[0]['runner']>
 
+function writeMockSkills(cwd: string, version: string): void {
+  for (const name of OPENSPEC_SKILL_NAMES) {
+    const directory = join(cwd, '.agents', 'skills', name)
+    mkdirSync(directory, { recursive: true })
+    writeFileSync(
+      join(directory, 'SKILL.md'),
+      `---\nname: ${name}\ndescription: ${name} description for ${version}\n---\n\nBody for ${name} at ${version}.\n`,
+    )
+  }
+  mkdirSync(join(cwd, 'openspec'), { recursive: true })
+  writeFileSync(join(cwd, 'openspec', 'config.yaml'), 'schema: spec-driven\n')
+}
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve: () => void = () => {}
+  const promise = new Promise<void>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
+
 function makeRunner(
   calls: Array<{ args: readonly string[]; cwd?: string; env?: NodeJS.ProcessEnv }>,
   options: { fail?: () => boolean; version?: () => string } = {},
@@ -54,16 +75,7 @@ function makeRunner(
     const cwd = processOptions.cwd
     if (cwd === undefined) throw new Error('missing cwd')
     const version = options.version?.() ?? '2.4.2'
-    for (const name of OPENSPEC_SKILL_NAMES) {
-      const directory = join(cwd, '.agents', 'skills', name)
-      mkdirSync(directory, { recursive: true })
-      writeFileSync(
-        join(directory, 'SKILL.md'),
-        `---\nname: ${name}\ndescription: ${name} description for ${version}\n---\n\nBody for ${name} at ${version}.\n`,
-      )
-    }
-    mkdirSync(join(cwd, 'openspec'), { recursive: true })
-    writeFileSync(join(cwd, 'openspec', 'config.yaml'), 'schema: spec-driven\n')
+    writeMockSkills(cwd, version)
     return {
       exitCode: 0,
       stdout: Buffer.alloc(0),
@@ -267,6 +279,68 @@ describe('openspec plugin skills', () => {
     expect(candidates).toHaveLength(6)
     expect(candidates[0]?.description).toContain('2.4.2')
     expect(logs.join(' ')).toContain('OpenSpec skill sync failed')
+  })
+
+  it('publishes only the latest requested runtime version during concurrent syncs', async () => {
+    const cacheDir = tempCache()
+    const gates = new Map<string, { promise: Promise<void>; resolve: () => void }>()
+    gates.set('2.4.2', deferred())
+    gates.set('2.4.3', deferred())
+    const runner: Runner = async (_executable, _args, options) => {
+      const cwd = options.cwd
+      if (cwd === undefined) throw new Error('missing cwd')
+      const version = cwd.includes('2.4.2-') ? '2.4.2' : '2.4.3'
+      await gates.get(version)?.promise
+      writeMockSkills(cwd, version)
+      return {
+        exitCode: 0,
+        stdout: Buffer.alloc(0),
+        stderr: Buffer.alloc(0),
+        timedOut: false,
+        overflowed: false,
+      }
+    }
+    const skills = new OpenSpecSkills({ cacheDir, log: () => {}, runner })
+    const older = skills.sync(selection('2.4.2'))
+    const newer = skills.sync(selection('2.4.3'))
+    gates.get('2.4.3')?.resolve()
+    await newer
+    gates.get('2.4.2')?.resolve()
+    await older
+    const candidates = (await skills.provider().list({} as never)) as unknown as CandidateShape[]
+    expect(candidates[0]?.description).toContain('2.4.3')
+  })
+
+  it('keeps a cached selection when a superseded materialization finishes later', async () => {
+    const cacheDir = tempCache()
+    const initialCalls: Array<{ args: readonly string[]; cwd?: string; env?: NodeJS.ProcessEnv }> =
+      []
+    await new OpenSpecSkills({
+      cacheDir,
+      log: () => {},
+      runner: makeRunner(initialCalls),
+    }).sync(selection('2.4.2'))
+    const gate = deferred()
+    const runner: Runner = async (_executable, _args, options) => {
+      const cwd = options.cwd
+      if (cwd === undefined) throw new Error('missing cwd')
+      await gate.promise
+      writeMockSkills(cwd, '2.4.3')
+      return {
+        exitCode: 0,
+        stdout: Buffer.alloc(0),
+        stderr: Buffer.alloc(0),
+        timedOut: false,
+        overflowed: false,
+      }
+    }
+    const skills = new OpenSpecSkills({ cacheDir, log: () => {}, runner })
+    const newer = skills.sync(selection('2.4.3'))
+    await skills.sync(selection('2.4.2'))
+    gate.resolve()
+    await newer
+    const candidates = (await skills.provider().list({} as never)) as unknown as CandidateShape[]
+    expect(candidates[0]?.description).toContain('2.4.2')
   })
 
   it('keeps delivery guidance within the documented budget and includes the PR rule', () => {

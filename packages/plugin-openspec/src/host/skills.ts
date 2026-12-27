@@ -254,6 +254,7 @@ async function materializeSkills(
 export class OpenSpecSkills {
   private catalog: SkillCatalog | undefined
   private pending: { readonly key: string; readonly promise: Promise<void> } | undefined
+  private latestKey: string | undefined
   private disposed = false
   private readonly abort = new AbortController()
   private readonly cacheDir: string
@@ -274,8 +275,10 @@ export class OpenSpecSkills {
   }
 
   sync(selection: RuntimeSelection): Promise<void> {
-    if (this.disposed || this.catalog?.version === selection.version) return Promise.resolve()
+    if (this.disposed) return Promise.resolve()
     const key = `${selection.version}\0${selection.executable}`
+    this.latestKey = key
+    if (this.catalog?.version === selection.version) return Promise.resolve()
     if (this.pending?.key === key) return this.pending.promise
     const promise = (async () => {
       try {
@@ -285,9 +288,9 @@ export class OpenSpecSkills {
           this.cacheDir,
           this.abort.signal,
         )
-        if (!this.disposed) this.catalog = catalog
+        if (!this.disposed && this.latestKey === key) this.catalog = catalog
       } catch (error: unknown) {
-        if (!this.disposed) {
+        if (!this.disposed && this.latestKey === key) {
           this.log(
             `OpenSpec skill sync failed: ${error instanceof Error ? error.message : String(error)}`,
           )
@@ -306,6 +309,7 @@ export class OpenSpecSkills {
     this.disposed = true
     this.abort.abort()
     this.pending = undefined
+    this.latestKey = undefined
   }
 
   provider(): SkillProvider {

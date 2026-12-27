@@ -75,7 +75,7 @@ export function buildOpenSpecRulebook(guidance, runtime) {
                 notes: [
                     'Official skills are materialized from the selected managed OpenSpec CLI and refreshed automatically with the runtime; local user/project skills keep precedence.',
                     'The panel fills /openspec-apply-change <name> only for an incomplete change and never submits it.',
-                    'The agent archive command and the panel Archive action keep their completion, review, whole-spec PASS, and authorization gates.',
+                    'The panel Archive action keeps its completion and user-click authorization checks; it does not consult review records or a whole-spec PASS.',
                 ],
             },
             {
@@ -88,7 +88,7 @@ export function buildOpenSpecRulebook(guidance, runtime) {
                 instructions: 'No plugin-owned instructions. The official openspec-archive-change skill is used unchanged. The managed Explore block is project-wide, but its wording applies only to Explore and is inactive in this workflow.',
                 notes: [
                     'Panel Archive is the only project mutation initiated by the panel.',
-                    'It runs only for a completed change after current artifact checks, whole-spec PASS, and user-clicked authorization.',
+                    'It runs only for a completed change after current artifact checks and user-clicked authorization; review records and whole-spec PASS are not required.',
                     'Runtime refresh or selection changes do not restart or duplicate an in-flight Archive.',
                 ],
             },

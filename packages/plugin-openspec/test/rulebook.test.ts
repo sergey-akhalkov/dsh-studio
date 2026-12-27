@@ -56,7 +56,11 @@ describe('OpenSpec rulebook', () => {
       expect(workflow.custom).toBe(false)
       expect(workflow.source).toBe('none')
       expect(workflow.instructions).toContain('No plugin-owned instructions')
+      expect(workflow.notes.join(' ')).toContain(
+        'review records and whole-spec PASS are not required',
+      )
     }
+    expect(apply?.notes.join(' ')).toContain('does not consult review records or a whole-spec PASS')
   })
 
   it('serves the rulebook without acquiring or refreshing the runtime', async () => {

@@ -197,6 +197,7 @@ async function materializeSkills(runner, selection, cacheDir, signal) {
 export class OpenSpecSkills {
     catalog;
     pending;
+    latestKey;
     disposed = false;
     abort = new AbortController();
     cacheDir;
@@ -211,19 +212,22 @@ export class OpenSpecSkills {
         this.catalog = loadCachedCatalog(options.cacheDir);
     }
     sync(selection) {
-        if (this.disposed || this.catalog?.version === selection.version)
+        if (this.disposed)
             return Promise.resolve();
         const key = `${selection.version}\0${selection.executable}`;
+        this.latestKey = key;
+        if (this.catalog?.version === selection.version)
+            return Promise.resolve();
         if (this.pending?.key === key)
             return this.pending.promise;
         const promise = (async () => {
             try {
                 const catalog = await materializeSkills(this.runner, selection, this.cacheDir, this.abort.signal);
-                if (!this.disposed)
+                if (!this.disposed && this.latestKey === key)
                     this.catalog = catalog;
             }
             catch (error) {
-                if (!this.disposed) {
+                if (!this.disposed && this.latestKey === key) {
                     this.log(`OpenSpec skill sync failed: ${error instanceof Error ? error.message : String(error)}`);
                 }
             }
@@ -241,6 +245,7 @@ export class OpenSpecSkills {
         this.disposed = true;
         this.abort.abort();
         this.pending = undefined;
+        this.latestKey = undefined;
     }
     provider() {
         const invocation = { modelInvocable: true, userInvocable: true };

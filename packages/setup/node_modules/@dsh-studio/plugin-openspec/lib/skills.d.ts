@@ -15,6 +15,7 @@ type ProcessRunner = (executable: string, args: readonly string[], options: {
 export declare class OpenSpecSkills {
     private catalog;
     private pending;
+    private latestKey;
     private disposed;
     private readonly abort;
     private readonly cacheDir;
