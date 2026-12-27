@@ -34,3 +34,19 @@
     removed; CI collects the canonical directives that exist in archived proposals.
 
 The final review round returned PASS with no blocking findings.
+
+## Amendment review — goal-continuity scope correction
+
+- Reviewer: Codex agent-19, fresh read-only session
+- Reviewed commit: `e0bb1ddbed993313a3165978b6bbb9246602963f`
+- Verdict: PASS
+- Date: 2026-12-27
+
+The conformance check found that `packages/plugin-goal-continuity` was already deleted in base commit
+`1219b7798` and replaced by the validated `goal-loop` wrapper, so the carried `goal-continuity`
+delta described nonexistent runtime and had no implementation task. This amendment removes that
+obsolete delta and the goal-continuity/goal-epoch references from `proposal.md` and `design.md`.
+
+The reviewer confirmed the removal closes the gap, all remaining proposal goals, 2 new and 7
+modified capabilities, D1–D9 and 9 delta specs stay consistent, and the change still needs no new
+implementation tasks. No blocking findings remain.

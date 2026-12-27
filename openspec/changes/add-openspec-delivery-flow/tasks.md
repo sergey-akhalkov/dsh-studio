@@ -130,11 +130,11 @@ lanes 1–3 are merged.
 No implementation changes follow this point. This group runs after lanes 1–4 have passed review
 and merged.
 
-- [ ] 5.1 Conformance check: map every delta requirement and scenario of this change, every
+- [x] 5.1 Conformance check: map every delta requirement and scenario of this change, every
   proposal goal and every design decision to concrete code and test/check evidence; fix every gap
   before the full gate. Verify the completed mapping and evidence are recorded in the final
   conformance notes.
-- [ ] 5.2 Full integrated gate on the current revision: `pnpm gen:check`, `pnpm build`,
+- [x] 5.2 Full integrated gate on the current revision: `pnpm gen:check`, `pnpm build`,
   `pnpm verify:changed`, `pnpm validate:composition` and `pnpm validate:installer` all pass. Fix
   any failure, commit generated output, and rerun affected checks until green.
 - [ ] 5.3 Integration review: a fresh read-only reviewer checks every requirement and scenario of
