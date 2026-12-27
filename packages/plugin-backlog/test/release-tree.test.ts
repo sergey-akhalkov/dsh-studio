@@ -181,10 +181,9 @@ async function dependencyWorkspace(): Promise<string> {
 async function hindsightWorkspace(): Promise<{ readonly root: string; readonly version: string }> {
   const root = await tempRoot()
   const source = join(PROJECT_ROOT, 'packages', 'plugin-hindsight')
-  const manifest = await readFile(join(source, 'package.json'), 'utf8')
-  const parsed = JSON.parse(manifest) as { readonly version?: unknown }
-  if (typeof parsed.version !== 'string') throw new Error('plugin-hindsight has no version')
-  const version = parsed.version
+  const sourceManifest = await readFile(join(source, 'package.json'), 'utf8')
+  const version = '6.1.1'
+  const manifest = `${JSON.stringify({ ...JSON.parse(sourceManifest), version }, null, 2)}\n`
   await writeManifest(root, 'package.json', version)
   await writeManifest(root, 'packages/setup/package.json', version)
   const target = join(root, 'packages', 'plugin-hindsight')

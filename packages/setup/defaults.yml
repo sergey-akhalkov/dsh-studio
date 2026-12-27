@@ -104,7 +104,6 @@
         trigger: the RTK rules are assembled or the rtk skill is loaded
         goal: bulky command output stays bounded and readable
         mounted:
-          section: "dsh-studio:rtk"
           skill: rtk
       - id: rust
         label: Rust Playbook
