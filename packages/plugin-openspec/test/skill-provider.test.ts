@@ -435,6 +435,8 @@ describe('openspec plugin', () => {
     const text = guidance.replace(/\s+/gu, ' ')
     expect(text).toContain('single source for the generic OpenSpec execution flow')
     expect(text).toContain('Model spec review before the human')
+    expect(text).toContain('For a change declaring `skip_specs: true`')
+    expect(text).toContain('without creating missing delta specs')
     expect(text).toContain('the reviewer must be a fresh read-only session')
     expect(text).toContain("never the plan's author")
     expect(text).toContain('Every implementation lane is a top-level `## N.` section')

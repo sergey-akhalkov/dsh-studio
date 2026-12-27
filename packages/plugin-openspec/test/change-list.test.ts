@@ -861,6 +861,9 @@ function routeHarness(workspaces: ReadonlyMap<string, string>): RouteHarness {
   }
   const ctx = {
     get(name: string) {
+      if (name === 'workflowsReviewStatus' || name === 'workflowsArchiveGate') {
+        throw new Error('removed Workflows service was read')
+      }
       return services[name]
     },
   }
@@ -921,6 +924,29 @@ describe('change list route', () => {
     expect(body.changes.map((row) => row.name)).toEqual(['add-auth'])
     expect(body.archived.map((row) => row.name)).toEqual(['2026-10-27-old'])
     expect(body.counts).toEqual({ active: 1, archived: 1, capabilities: 1 })
+  })
+
+  it('omits review state and review availability from the change list', async () => {
+    const cwd = workspace(true)
+    writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive work.\n' })
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    const children = spawnQueue()
+    const pending = harness.route.fetch(
+      new Request(`http://localhost${CHANGES_ROUTE}?session=s1`, { method: 'GET' }),
+    )
+    answerList(
+      children,
+      listOutput(cwd, [{ name: 'add-auth', completedTasks: 0, totalTasks: 0, status: 'no-tasks' }]),
+      specsOutput(cwd, []),
+    )
+    const response = await pending
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as {
+      changes: Array<Record<string, unknown>>
+      reviewAvailable?: boolean
+    }
+    expect(body.changes[0]).not.toHaveProperty('review')
+    expect(body).not.toHaveProperty('reviewAvailable')
   })
 
   it('scopes each session to its own workspace', async () => {

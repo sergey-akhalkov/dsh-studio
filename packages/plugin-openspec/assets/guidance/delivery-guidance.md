@@ -30,6 +30,8 @@ holds only repository facts and local checks.
 ### Model spec review before the human
 
 1. Complete proposal, design, every delta spec and `tasks.md`; commit the planning artifacts.
+   For a change declaring `skip_specs: true`, review proposal, design and tasks as the complete
+   plan without creating missing delta specs.
 2. Start a fresh read-only reviewer. It checks outcome and non-goals, observable requirements and
    failure paths, requirement-to-task traceability, pinned interfaces and values, lane shape, final
    conformance/review tasks, and relevant data, security, compatibility and migration risks. It does

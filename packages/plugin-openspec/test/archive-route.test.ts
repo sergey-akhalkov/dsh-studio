@@ -142,6 +142,9 @@ function harness(workspaces: ReadonlyMap<string, string>): Harness {
   }
   const ctx = {
     get(name: string) {
+      if (name === 'workflowsArchiveGate' || name === 'workflowsReviewStatus') {
+        throw new Error('removed Workflows service was read')
+      }
       return services[name]
     },
     effect(callback: () => () => void) {
@@ -247,6 +250,53 @@ describe('openspec archive route', () => {
     })
     expect(archiveMock).toHaveBeenCalledWith(canonicalWorkspace(cwd), 'add-auth')
     expect(rowsMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('archives despite a stale rollback journal and removed review services', async () => {
+    const cwd = workspace()
+    const journalDir = join(cwd, '.dsh', 'workflows')
+    mkdirSync(journalDir, { recursive: true })
+    writeFileSync(
+      join(journalDir, 'pending-publications.json'),
+      JSON.stringify({
+        v: 1,
+        publications: [
+          {
+            change: 'add-auth',
+            runId: 'run-1',
+            paths: [{ path: 'openspec/changes/add-auth/reviews/0123456789abcdef.json' }],
+          },
+        ],
+      }),
+      'utf8',
+    )
+    rowsMock
+      .mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
+      .mockResolvedValueOnce(
+        rowsOf([], [{ name: '2026-11-11-add-auth', completedTasks: 2, totalTasks: 2 }]),
+      )
+    archiveMock.mockResolvedValue(undefined)
+    const target = harness(new Map([['s1', cwd]]))
+    const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
+    expect(response.status).toBe(200)
+    expect(archiveMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('archives despite a malformed rollback journal', async () => {
+    const cwd = workspace()
+    const journalDir = join(cwd, '.dsh', 'workflows')
+    mkdirSync(journalDir, { recursive: true })
+    writeFileSync(join(journalDir, 'pending-publications.json'), '{not-json', 'utf8')
+    rowsMock
+      .mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
+      .mockResolvedValueOnce(
+        rowsOf([], [{ name: '2026-11-11-add-auth', completedTasks: 2, totalTasks: 2 }]),
+      )
+    archiveMock.mockResolvedValue(undefined)
+    const target = harness(new Map([['s1', cwd]]))
+    const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
+    expect(response.status).toBe(200)
+    expect(archiveMock).toHaveBeenCalledTimes(1)
   })
 
   it('returns the newly added row when a same-name change is already archived', async () => {

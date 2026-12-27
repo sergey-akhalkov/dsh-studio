@@ -1703,6 +1703,9 @@ function routeHarness(workspaces: ReadonlyMap<string, string>): RouteHarness {
   }
   const ctx = {
     get(name: string) {
+      if (name === 'workflowsReviewStatus' || name === 'workflowsArchiveGate') {
+        throw new Error('removed Workflows service was read')
+      }
       return services[name]
     },
     effect(callback: () => () => void) {
