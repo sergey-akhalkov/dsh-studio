@@ -131,16 +131,23 @@ describe('gh_run policy integration', () => {
 
   it('denies hard blocks before approval and repeats them monotonically in the guard', async () => {
     for (const writePolicy of ['allow', 'ask', 'deny'] as const) {
-      const { policy: ghPolicy } = policy(writePolicy)
-      const blocked = execWithArgs({ argv: ['auth', 'token'] })
-      let called = false
-      const next = async () => {
-        called = true
-        return { kind: 'allow' as const }
+      for (const argv of [
+        ['auth', 'token'],
+        ['--help', 'auth', 'token', '--help=false'],
+        ['--help', 'api', 'repos/o/r', '-X', 'DELETE', '--help=false'],
+      ]) {
+        const { policy: ghPolicy } = policy(writePolicy)
+        const blocked = execWithArgs({ argv })
+        let called = false
+        const next = async () => {
+          called = true
+          return { kind: 'allow' as const }
+        }
+        await expect(ghPolicy.preExecute(blocked, next)).resolves.toMatchObject({ kind: 'deny' })
+        expect(called).toBe(false)
+        expect(ghPolicy.guard(blocked)).toBeDefined()
+        if (argv[0] === 'auth') expect(ghPolicy.guard(blocked)?.reason).toContain('credential')
       }
-      await expect(ghPolicy.preExecute(blocked, next)).resolves.toMatchObject({ kind: 'deny' })
-      expect(called).toBe(false)
-      expect(ghPolicy.guard(blocked)?.reason).toContain('credential')
     }
   })
 

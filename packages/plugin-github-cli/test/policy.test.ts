@@ -165,6 +165,20 @@ describe('GitHub CLI command policy', () => {
     )
   })
 
+  it('rejects leading global flags before a command', () => {
+    for (const argv of [
+      ['--help', 'auth', 'token', '--help=false'],
+      ['--help', 'api', 'repos/o/r', '-X', 'DELETE', '--help=false'],
+      ['--repo', 'owner/repo', 'pr', 'view', '1'],
+      ['--version', 'auth', 'token'],
+    ]) {
+      expect(hardBlockForArgv(argv)?.code).toBeDefined()
+      expect(assessCommand(argv, builtins).kind).not.toBe('read')
+    }
+    expect(assessCommand(['--help'], builtins).kind).toBe('read')
+    expect(assessCommand(['--version'], builtins).kind).toBe('read')
+  })
+
   it('summarizes only the command label for policy reasons', () => {
     expect(summarizeArgv(['pr', 'comment', '1', '--body', 'secret prose'])).toBe('gh pr comment')
     expect(summarizeArgv(['--version'])).toBe('gh')

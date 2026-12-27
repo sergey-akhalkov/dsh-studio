@@ -261,6 +261,22 @@ describe('github-cli Host plugin wiring', () => {
     await context.cleanup()
   })
 
+  it('rejects leading global flags before gh_run dispatch under the default allow policy', async () => {
+    const root = await workspace()
+    const { context, subprocess } = await instance(root)
+    const runTool = toolByName(context, 'gh_run')
+    for (const argv of [
+      ['--help', 'auth', 'token', '--help=false'],
+      ['--help', 'api', 'repos/o/r', '-X', 'DELETE', '--help=false'],
+    ]) {
+      await expect(
+        runTool.execute({ argv }, runExec(new AbortController().signal, root, 'gh_run', { argv })),
+      ).rejects.toThrow('leading gh options')
+    }
+    expect(subprocess.specs).toHaveLength(0)
+    await context.cleanup()
+  })
+
   it('owns only its process PATH entry and honors pathMode none and executable overrides', async () => {
     const root = await workspace()
     const defaultBook = pathEnvironment()

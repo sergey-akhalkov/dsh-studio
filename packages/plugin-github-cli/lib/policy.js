@@ -121,6 +121,12 @@ export function hardBlockForArgv(argv) {
     if (argv.some((arg) => arg === '--show-token' || arg.startsWith('--show-token=')))
         return CREDENTIAL_BLOCK;
     const top = argv[0];
+    const informational = argv.length === 1 && ['--help', '-h', '--version'].includes(top);
+    if (top.startsWith('-') && !informational)
+        return {
+            code: 'invalid',
+            reason: 'leading gh options before a command are not accepted by gh_run; start argv with the command so credential and write policy apply (only a single --help, -h, or --version is allowed).',
+        };
     const parsed = parseGhArgs(argv.slice(1), top);
     const positionals = parsed.positionals;
     const sub = positionals[0];
