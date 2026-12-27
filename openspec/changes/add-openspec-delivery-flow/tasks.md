@@ -137,11 +137,11 @@ and merged.
 - [x] 5.2 Full integrated gate on the current revision: `pnpm gen:check`, `pnpm build`,
   `pnpm verify:changed`, `pnpm validate:composition` and `pnpm validate:installer` all pass. Fix
   any failure, commit generated output, and rerun affected checks until green.
-- [ ] 5.3 Integration review: a fresh read-only reviewer checks every requirement and scenario of
+- [x] 5.3 Integration review: a fresh read-only reviewer checks every requirement and scenario of
   this change, proposal goals and design decisions on the integrated tree; fix every blocking gap
   and re-review until PASS; record the conformance matrix and verdict in
   `reviews/integration-review.md`. No PR before PASS.
-- [ ] 5.4 If the panel's visible behavior changed, record and inspect a sanitized GIF showing a
+- [x] 5.4 If the panel's visible behavior changed, record and inspect a sanitized GIF showing a
   change card with plain task counts and no review state; otherwise record why GIF is not
   applicable. If recording exposes a defect, fix it and repeat 5.1–5.3 before PR.
 - [ ] 5.5 Open the PR with the change link, review records, gate results, GIF when applicable and
