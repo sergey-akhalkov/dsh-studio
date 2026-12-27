@@ -34,6 +34,7 @@ import {
   publishRecording,
   type RecordingPaths,
   recordingPaths,
+  recoverAbandonedStaging,
   writeMetadata,
 } from './storage.js'
 
@@ -161,6 +162,7 @@ export class RecordingManager {
       throw new RecorderError('capacity_exhausted', 'The Host recording limit is reached.')
     }
     const runtime = await this.#deps.runtime.resolve()
+    await recoverAbandonedStaging(workspace).catch(() => undefined)
     const selected = await this.#waitForPreflight(ownerId, args.target)
     const geometry = await this.#resolveGeometry(selected)
     if (this.#active().some((item) => item.rendererId === selected.report.rendererId)) {

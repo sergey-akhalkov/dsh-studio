@@ -1,0 +1,132 @@
+import { Window } from 'happy-dom'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { apply } from '../src/client/index.js'
+
+function previewMarkup(label = 'Demo · Window'): string {
+  return `<section aria-label="${label}">
+    <div><div></div><span></span></div>
+    <video></video>
+    <div data-corner="nw"></div><div data-corner="ne"></div>
+    <div data-corner="sw"></div><div data-corner="se"></div>
+  </section>`
+}
+
+async function harness(markup: string) {
+  const window = new Window({ url: 'http://127.0.0.1:64291' })
+  const document = window.document
+  document.body.innerHTML = markup
+  const video = document.querySelector('video')
+  if (video) {
+    Object.defineProperty(video, 'readyState', { configurable: true, value: 4 })
+    Object.defineProperty(video, 'paused', { configurable: true, value: false })
+    Object.defineProperty(video, 'videoWidth', { configurable: true, value: 640 })
+    Object.defineProperty(video, 'videoHeight', { configurable: true, value: 360 })
+  }
+  for (const panel of document.querySelectorAll('section')) {
+    Object.defineProperty(panel, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => ({
+        x: 100,
+        y: 100,
+        left: 100,
+        top: 100,
+        width: 640,
+        height: 360,
+        right: 740,
+        bottom: 460,
+        toJSON: () => ({}),
+      }),
+    })
+  }
+  document.elementFromPoint = () => document.querySelector('section')
+  const calls: Array<Record<string, unknown>> = []
+  vi.stubGlobal('window', window)
+  vi.stubGlobal('document', document)
+  vi.stubGlobal('getComputedStyle', window.getComputedStyle.bind(window))
+  vi.stubGlobal('fetch', async (_url: string, init?: RequestInit) => {
+    calls.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+    return { ok: true, status: 204 } as Response
+  })
+  const disposers: Array<() => void> = []
+  let effectCallback: (() => () => void) | undefined
+  apply({
+    effect(callback: () => () => void) {
+      effectCallback = callback
+      return () => undefined
+    },
+    get(name: string) {
+      if (name === 'uiSession') {
+        return { adapter: { current: { getSnapshot: () => ({ key: 'session-1' }) } } }
+      }
+      return undefined
+    },
+  })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  return {
+    calls,
+    dispose() {
+      disposers.push(effectCallback?.() ?? (() => undefined))
+      for (const dispose of disposers) dispose()
+      window.close()
+    },
+  }
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
+describe('recorder Client observer', () => {
+  it('reports a visible preview, its label and session without touching the preview', async () => {
+    const panel = await harness(previewMarkup())
+    const report = panel.calls[0] as {
+      protocol: number
+      sessionId: string
+      previews: Array<Record<string, unknown>>
+    }
+    expect(report.protocol).toBe(1)
+    expect(report.sessionId).toBe('session-1')
+    expect(report.previews).toHaveLength(1)
+    expect(report.previews[0]).toMatchObject({
+      label: 'Demo · Window',
+      visible: true,
+      chromeHidden: true,
+      occluded: false,
+      streaming: true,
+      rect: { x: 100, y: 100, width: 640, height: 360 },
+    })
+    expect(typeof report.previews[0]!.selector).toBe('string')
+    panel.dispose()
+  })
+
+  it('reports duplicates separately and ignores markup without a video or all resize handles', async () => {
+    const noVideo = previewMarkup('No video').replace('<video></video>', '')
+    const noCorner = previewMarkup('No corner').replace('<div data-corner="se"></div>', '')
+    const panel = await harness(
+      `${previewMarkup('Same · Label')}${previewMarkup('Same · Label')}${noVideo}${noCorner}`,
+    )
+    const report = panel.calls[0] as { previews: Array<{ label: string; selector: string }> }
+    expect(report.previews).toHaveLength(2)
+    expect(new Set(report.previews.map((item) => item.selector)).size).toBe(2)
+    panel.dispose()
+  })
+
+  it('marks chrome visible on hover and occlusion when another element is on top', async () => {
+    const panel = await harness(previewMarkup())
+    const section = document.querySelector('section')!
+    section.matches = (selector: string) => selector === ':hover'
+    await new Promise((resolve) => setTimeout(resolve, 260))
+    const latest = panel.calls[panel.calls.length - 1] as {
+      previews: Array<Record<string, unknown>>
+    }
+    expect(latest.previews[0]!.chromeHidden).toBe(false)
+    section.matches = () => false
+    document.elementFromPoint = () => document.createElement('div')
+    await new Promise((resolve) => setTimeout(resolve, 260))
+    const occluded = panel.calls[panel.calls.length - 1] as {
+      previews: Array<Record<string, unknown>>
+    }
+    expect(occluded.previews[0]!.occluded).toBe(true)
+    panel.dispose()
+  })
+})

@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -7,6 +7,7 @@ import {
   prepareRecordingDirs,
   publishRecording,
   recordingPaths,
+  recoverAbandonedStaging,
   writeMetadata,
 } from '../src/host/storage.js'
 
@@ -58,5 +59,64 @@ describe('recording storage', () => {
     await publishRecording(paths)
     const next = recordingPaths(workspace, id)
     await expect(prepareRecordingDirs(next)).rejects.toThrow(/already exists/)
+  })
+
+  it('recovers only provably dead owned staging and preserves uncertain directories', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'recorder-recovery-'))
+    const root = join(workspace, '.dsh', 'design', 'recordings')
+    const make = async (id: string, marker: unknown) => {
+      const directory = join(root, `.${id}.staging`)
+      await mkdir(directory, { recursive: true })
+      if (marker !== undefined) {
+        await writeFile(join(directory, '.owner.json'), JSON.stringify(marker))
+      }
+      return directory
+    }
+    const deadId = '33333333-3333-4333-8333-333333333333'
+    const activeId = '44444444-4444-4444-8444-444444444444'
+    const missingId = '55555555-5555-4555-8555-555555555555'
+    const foreignId = '66666666-6666-4666-8666-666666666666'
+    const dead = await make(deadId, {
+      schemaVersion: 1,
+      recordingId: deadId,
+      pid: 999999,
+      hostname: 'test-host',
+    })
+    const active = await make(activeId, {
+      schemaVersion: 1,
+      recordingId: activeId,
+      pid: 4242,
+      hostname: 'test-host',
+    })
+    const missing = await make(missingId, undefined)
+    const foreign = await make(foreignId, {
+      schemaVersion: 1,
+      recordingId: foreignId,
+      pid: 999999,
+      hostname: 'other-host',
+    })
+    const result = await recoverAbandonedStaging(workspace, {
+      hostname: 'test-host',
+      isProcessAlive: (pid) => pid === 4242,
+    })
+    expect(result.removed).toEqual([dead])
+    expect(result.errors).toEqual([])
+    expect(result.preserved.sort()).toEqual([active, foreign, missing].sort())
+
+    const locked = await make('77777777-7777-4777-8777-777777777777', {
+      schemaVersion: 1,
+      recordingId: '77777777-7777-4777-8777-777777777777',
+      pid: 999999,
+      hostname: 'test-host',
+    })
+    const failed = await recoverAbandonedStaging(workspace, {
+      hostname: 'test-host',
+      isProcessAlive: () => false,
+      remove: async () => {
+        throw new Error('file is locked')
+      },
+    })
+    expect(failed.errors.some((item) => item.includes('file is locked'))).toBe(true)
+    expect(failed.preserved).toContain(locked)
   })
 })

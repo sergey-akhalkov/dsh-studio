@@ -242,6 +242,9 @@ describe('recorder config and preview selection', () => {
     first.previews.push(second)
     store.ingest(first, 1000)
     expect(previewHealthy(first.previews[0]!)).toBe(true)
+    expect(choosePreview(store.latest('session-1', 1000, 1100), 'other-session', 1100)).toEqual({
+      kind: 'none',
+    })
     expect(choosePreview(store.latest('session-1', 1000, 1100), 'session-1', 1100)).toMatchObject({
       kind: 'target_required',
     })

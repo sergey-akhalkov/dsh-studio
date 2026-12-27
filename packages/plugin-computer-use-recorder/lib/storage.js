@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { access, lstat, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import { join, relative, resolve, sep } from 'node:path';
+import { access, lstat, mkdir, readdir, readFile, rename, rm, unlink, writeFile, } from 'node:fs/promises';
+import { hostname as osHostname } from 'node:os';
+import { basename, join, relative, resolve, sep } from 'node:path';
 import { RecorderError } from './errors.js';
 export function newRecordingId() {
     return randomUUID();
@@ -37,6 +38,13 @@ export async function prepareRecordingDirs(paths) {
         throw new RecorderError('unsafe_output', 'Recording root is a symbolic link.');
     }
     await mkdir(paths.stagingDir, { recursive: false });
+    await writeFile(join(paths.stagingDir, '.owner.json'), `${JSON.stringify({
+        schemaVersion: 1,
+        recordingId: basename(paths.stagingDir).slice(1, -'.staging'.length),
+        pid: process.pid,
+        hostname: osHostname(),
+        createdAt: Date.now(),
+    })}\n`, { encoding: 'utf8', flag: 'wx' });
     try {
         await access(paths.finalDir, constants.F_OK);
         throw new RecorderError('output_collision', 'Recording output directory already exists.');
@@ -60,6 +68,7 @@ export async function publishRecording(paths) {
         throw new RecorderError('invalid_gif', 'Staged GIF is missing or malformed.');
     }
     await lstat(paths.metadata);
+    await unlink(join(paths.stagingDir, '.owner.json')).catch(() => undefined);
     try {
         await access(paths.finalDir, constants.F_OK);
         throw new RecorderError('output_collision', 'Recording output directory already exists.');
@@ -84,10 +93,80 @@ export async function discardStaging(paths) {
         return errors;
     }
     try {
-        await import('node:fs/promises').then(({ rm }) => rm(paths.stagingDir, { recursive: true, force: true }));
+        await rm(paths.stagingDir, { recursive: true, force: true });
     }
     catch (error) {
         errors.push(`${paths.stagingDir}: ${error instanceof Error ? error.message : String(error)}`);
     }
     return errors;
+}
+function processAlive(pid) {
+    if (!Number.isInteger(pid) || pid <= 0)
+        return false;
+    try {
+        process.kill(pid, 0);
+        return true;
+    }
+    catch (error) {
+        return error.code !== 'ESRCH';
+    }
+}
+/**
+ * Remove only staging directories whose ownership marker names a dead process on this host.
+ * Missing, malformed, foreign or active-owner markers are preserved.
+ */
+export async function recoverAbandonedStaging(workspaceInput, options = {}) {
+    const workspace = resolve(workspaceInput);
+    const root = join(workspace, '.dsh', 'design', 'recordings');
+    const result = { removed: [], preserved: [], errors: [] };
+    let entries;
+    try {
+        entries = await readdir(root);
+    }
+    catch (error) {
+        if (error.code === 'ENOENT')
+            return result;
+        result.errors.push(`${root}: ${error instanceof Error ? error.message : String(error)}`);
+        return result;
+    }
+    const alive = options.isProcessAlive ?? processAlive;
+    const hostLabel = options.hostname ?? osHostname();
+    const remove = options.remove ?? ((directory) => rm(directory, { recursive: true, force: false }));
+    for (const entry of entries) {
+        if (!/^\.[0-9a-f-]{36}\.staging$/u.test(entry))
+            continue;
+        const directory = join(root, entry);
+        if (!inside(workspace, directory))
+            continue;
+        const recordingId = entry.slice(1, -'.staging'.length);
+        let marker;
+        try {
+            marker = JSON.parse(await readFile(join(directory, '.owner.json'), 'utf8'));
+        }
+        catch {
+            result.preserved.push(directory);
+            continue;
+        }
+        const valid = marker.schemaVersion === 1 &&
+            marker.recordingId === recordingId &&
+            typeof marker.pid === 'number' &&
+            typeof marker.hostname === 'string';
+        if (!valid || marker.hostname !== hostLabel) {
+            result.preserved.push(directory);
+            continue;
+        }
+        if (alive(marker.pid)) {
+            result.preserved.push(directory);
+            continue;
+        }
+        try {
+            await remove(directory);
+            result.removed.push(directory);
+        }
+        catch (error) {
+            result.errors.push(`${directory}: ${error instanceof Error ? error.message : String(error)}`);
+            result.preserved.push(directory);
+        }
+    }
+    return result;
 }

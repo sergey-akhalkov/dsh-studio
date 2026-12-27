@@ -45,7 +45,8 @@
     "@deepseek-ai/cordis": "4.3.0",
     "@deepseek-ai/dsh-host-webserver": "0.4.0-rc.1",
     "@deepseek-ai/dsh-skill": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-tools": "0.4.0-rc.1"
+    "@deepseek-ai/dsh-tools": "0.4.0-rc.1",
+    "happy-dom": "21.0.4"
   },
   "dsh": {
     "bundle": {
