@@ -141,8 +141,11 @@ sessions, report events and relay interactive requests; they never poll the shar
 - The mesh supports text chat, root-session discovery and selection, `/new` with machine, workspace
   and preset selection, `/stop`, `/inbox`, relayed questions (buttons, custom reply for one
   ordinary single-select question, multi-select and multi-question Done batches), and approvals.
-  Attachments, voice, tool-call/reasoning display, model switching, queue editing, unarchive,
-  fork/rename and rich formatting are not part of the mesh interface.
+  Assistant messages use the same Markdown-to-Telegram-HTML formatting, splitting, and plain-text
+  fallback as the local bridge. Direct GUI owner prompts are echoed once as a quoted
+  `<blockquote>You: …</blockquote>` in the session topic; prompts admitted from Telegram are not
+  echoed. Attachments, voice, tool-call/reasoning display, model switching, queue editing,
+  unarchive, and fork/rename are not part of the mesh interface.
 - The Raft log is durable but currently unbounded: it is not compacted or snapshotted. Back up the
   mesh state directory and add compaction before high-volume long-term use. Raft safety also
   assumes bounded clock drift and process pauses; the runtime enforces a handoff delay of at least

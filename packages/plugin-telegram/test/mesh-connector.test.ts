@@ -402,6 +402,40 @@ describe('mesh Connector', () => {
     void sessions
   })
 
+  it('queues direct GUI owner prompts once and skips bridge-originated prompts', () => {
+    const { make, live } = setup()
+    const connector = make()
+    const gui = {
+      type: 'user/message',
+      seq: 10,
+      time: 20,
+      data: {
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: 'From **GUI**' }],
+        id: 'gui-1',
+      },
+    }
+    connector.observeEvent(live, gui)
+    connector.observeEvent(live, gui)
+    connector.observeEvent(live, {
+      ...gui,
+      seq: 11,
+      data: {
+        ...gui.data,
+        source: { kind: 'user', rpcId: 'mesh-prompt-1001-1-1' },
+      },
+    })
+    const events = (connector as unknown as { store: { events: ConnectorEvent[] } }).store.events
+    expect(events.map((event) => event.kind)).toEqual(['prompt'])
+    expect(events[0]).toMatchObject({
+      kind: 'prompt',
+      sessionId: live.id,
+      seq: 10,
+      text: 'From **GUI**',
+      title: 'Live task',
+    })
+  })
+
   it('flushes durable events to the Hub and removes only acknowledged ids', async () => {
     const { make, live, calls } = setup()
     const connector = make()

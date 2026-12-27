@@ -39,6 +39,7 @@ export interface HubTelegram {
     sendMessage(chatId: number, text: string, options?: {
         readonly threadId?: number;
         readonly replyMarkup?: InlineKeyboard | null;
+        readonly parseMode?: 'HTML';
     }): Promise<TelegramMessage>;
     editMessageText(chatId: number, messageId: number, text: string, options?: {
         readonly replyMarkup?: InlineKeyboard | null;

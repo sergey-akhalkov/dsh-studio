@@ -64,6 +64,7 @@ class FakeTelegram implements HubTelegram {
     threadId?: number
     replyMarkup?: InlineKeyboard | null
     messageId: number
+    parseMode?: 'HTML'
   }[] = []
   readonly edits: { messageId: number; text: string; replyMarkup?: InlineKeyboard | null }[] = []
   readonly offsets: (number | undefined)[] = []
@@ -119,7 +120,11 @@ class FakeTelegram implements HubTelegram {
   async sendMessage(
     chatId: number,
     text: string,
-    options: { readonly threadId?: number; readonly replyMarkup?: InlineKeyboard | null } = {},
+    options: {
+      readonly threadId?: number
+      readonly replyMarkup?: InlineKeyboard | null
+      readonly parseMode?: 'HTML'
+    } = {},
   ): Promise<TelegramMessage> {
     this.calls.push('sendMessage')
     expect(chatId).toBe(CHAT)
@@ -129,6 +134,7 @@ class FakeTelegram implements HubTelegram {
       messageId,
       ...(options.threadId === undefined ? {} : { threadId: options.threadId }),
       ...(options.replyMarkup === undefined ? {} : { replyMarkup: options.replyMarkup }),
+      ...(options.parseMode === undefined ? {} : { parseMode: options.parseMode }),
     })
     return {
       message_id: messageId,
@@ -329,6 +335,137 @@ describe('mesh Hub', () => {
     expect(telegram.sent).toHaveLength(0)
     expect(machine.state.boundChatId).toBeUndefined()
     hub.stop()
+  })
+
+  it('renders assistant Markdown as Telegram HTML and splits long messages', async () => {
+    const { hub, telegram } = setup()
+    await hub.handleRpc('desk', 'hub.events', {
+      nodeId: 'desk',
+      events: [
+        {
+          id: 'desk:event-markdown',
+          nodeId: 'desk',
+          kind: 'assistant',
+          sessionId: 's-desk',
+          seq: 1,
+          text: '**bold** and [docs](https://example.com)',
+          title: 'Desk task',
+          createdAt: 1,
+        } satisfies ConnectorEvent,
+        {
+          id: 'desk:event-long',
+          nodeId: 'desk',
+          kind: 'assistant',
+          sessionId: 's-long',
+          seq: 2,
+          text: '**bold** '.repeat(900),
+          title: 'Long task',
+          createdAt: 2,
+        } satisfies ConnectorEvent,
+      ],
+    })
+    hub.start()
+    await waitFor(() => telegram.sent.some((entry) => entry.text.includes('<b>bold</b> and')))
+    const formatted = must(
+      telegram.sent.find((entry) => entry.text.includes('<b>bold</b> and')),
+      'formatted assistant',
+    )
+    expect(formatted.parseMode).toBe('HTML')
+    expect(formatted.text).toBe('<b>bold</b> and <a href="https://example.com">docs</a>')
+    expect(formatted.threadId).toBeTypeOf('number')
+    await waitFor(
+      () =>
+        telegram.sent.filter(
+          (entry) => entry.parseMode === 'HTML' && entry.threadId !== formatted.threadId,
+        ).length > 1,
+    )
+    const parts = telegram.sent.filter(
+      (entry) => entry.parseMode === 'HTML' && entry.threadId !== formatted.threadId,
+    )
+    expect(parts.length).toBeGreaterThan(1)
+    for (const part of parts) {
+      expect(part.text).toContain('<b>bold</b>')
+      expect(part.text).not.toContain('**')
+    }
+  })
+
+  it('renders connector owner prompts as quoted HTML before the reply', async () => {
+    const { hub, telegram } = setup()
+    await hub.handleRpc('desk', 'hub.events', {
+      nodeId: 'desk',
+      events: [
+        {
+          id: 'desk:s-desk:seq:1:prompt',
+          nodeId: 'desk',
+          kind: 'prompt',
+          sessionId: 's-desk',
+          seq: 1,
+          text: 'Check **this** <now>',
+          title: 'Desk task',
+          createdAt: 1,
+        } satisfies ConnectorEvent,
+        {
+          id: 'desk:s-desk:seq:2:assistant',
+          nodeId: 'desk',
+          kind: 'assistant',
+          sessionId: 's-desk',
+          seq: 2,
+          text: '**Done**',
+          title: 'Desk task',
+          createdAt: 2,
+        } satisfies ConnectorEvent,
+      ],
+    })
+    hub.start()
+    await waitFor(() => telegram.sent.some((entry) => entry.text.includes('<b>Done</b>')))
+    const quote = must(
+      telegram.sent.find((entry) => entry.text.includes('<blockquote>')),
+      'owner quote',
+    )
+    const reply = must(
+      telegram.sent.find((entry) => entry.text.includes('<b>Done</b>')),
+      'assistant reply',
+    )
+    expect(quote.parseMode).toBe('HTML')
+    expect(quote.text).toBe('<blockquote>You: Check **this** &lt;now&gt;</blockquote>')
+    expect(quote.threadId).toBe(reply.threadId)
+    expect(telegram.sent.indexOf(quote)).toBeLessThan(telegram.sent.indexOf(reply))
+  })
+
+  it('falls back to plain text when Telegram rejects mesh HTML entities', async () => {
+    const { hub, telegram } = setup()
+    const original = telegram.sendMessage.bind(telegram)
+    let rejected = 0
+    telegram.sendMessage = async (chatId, text, options = {}) => {
+      if (options.parseMode === 'HTML') {
+        rejected += 1
+        throw new TelegramError('bad-request', "Bad Request: can't parse entities: unsupported")
+      }
+      return original(chatId, text, options)
+    }
+    await hub.handleRpc('desk', 'hub.events', {
+      nodeId: 'desk',
+      events: [
+        {
+          id: 'desk:event-fallback',
+          nodeId: 'desk',
+          kind: 'assistant',
+          sessionId: 's-desk',
+          seq: 3,
+          text: '**bold** & <tag>',
+          title: 'Desk task',
+          createdAt: 3,
+        } satisfies ConnectorEvent,
+      ],
+    })
+    hub.start()
+    await waitFor(() => telegram.sent.some((entry) => entry.text === 'bold & <tag>'))
+    expect(rejected).toBe(1)
+    const fallback = must(
+      telegram.sent.find((entry) => entry.text === 'bold & <tag>'),
+      'plain fallback',
+    )
+    expect(fallback.parseMode).toBeUndefined()
   })
 
   it('lists root sessions from all machines with machine-grouped actions', async () => {

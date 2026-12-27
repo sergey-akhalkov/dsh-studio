@@ -12,6 +12,7 @@ import {
   type BridgeLogger,
   isRootSession,
   openTurnOf,
+  ownerPromptMessageOf,
   type SessionControllerLike,
   type SessionEventLike,
   type SessionLike,
@@ -526,6 +527,22 @@ export class Connector {
   observeEvent(session: SessionLike, event: SessionEventLike): void {
     if (this.stopped || !isRootSession(session)) return
     const title = this.options.sessionTitle?.get(session)?.title
+    const prompt = ownerPromptMessageOf(event, 'mesh-')
+    if (prompt !== undefined) {
+      if (!this.options.workspaceRegistry?.archivedSessionIds.includes(session.id)) {
+        this.enqueue({
+          id: `${this.nodeId}:${session.id}:seq:${event.seq}:prompt`,
+          nodeId: this.nodeId,
+          kind: 'prompt',
+          sessionId: session.id,
+          seq: event.seq,
+          text: prompt.text,
+          ...(title === undefined ? {} : { title }),
+          createdAt: event.time,
+        })
+      }
+      return
+    }
     const assistant = assistantTextMessageOf(event)
     if (assistant !== undefined) {
       this.enqueue({

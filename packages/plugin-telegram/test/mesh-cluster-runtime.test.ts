@@ -100,7 +100,11 @@ class ClusterTelegram implements HubTelegram {
   async sendMessage(
     chatId: number,
     text: string,
-    options: { threadId?: number; replyMarkup?: InlineKeyboard | null } = {},
+    options: {
+      threadId?: number
+      replyMarkup?: InlineKeyboard | null
+      parseMode?: 'HTML'
+    } = {},
   ): Promise<TelegramMessage> {
     this.sent.push({
       text,

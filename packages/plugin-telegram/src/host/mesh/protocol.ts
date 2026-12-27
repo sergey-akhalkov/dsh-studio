@@ -28,6 +28,7 @@ export interface MeshSessionRow {
 /** Durable event emitted by a machine for the Hub. */
 export type ConnectorEventKind =
   | 'assistant'
+  | 'prompt'
   | 'error'
   | 'turn-end'
   | 'session-created'
@@ -198,6 +199,8 @@ export interface HubOutboxItem {
   readonly threadId?: number
   readonly messageId?: number
   readonly text: string
+  /** Pre-rendered Telegram HTML for assistant text and quoted owner prompts. */
+  readonly format?: 'html'
   readonly replyMarkup?: InlineKeyboard
   readonly purpose: 'message' | 'card' | 'card-outcome' | 'panel' | 'notice'
   readonly interactionKey?: string

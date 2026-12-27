@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { assistantTextMessageOf, assistantTextMessageOfTurn, isRootSession, openTurnOf, turnEndOf, } from '../surfaces.js';
+import { assistantTextMessageOf, assistantTextMessageOfTurn, isRootSession, openTurnOf, ownerPromptMessageOf, turnEndOf, } from '../surfaces.js';
 import { ConnectorInteractions } from './connector-interactions.js';
 import { MeshRpcError } from './raft-transport.js';
 const MAX_EVENTS = 2000;
@@ -425,6 +425,22 @@ export class Connector {
         if (this.stopped || !isRootSession(session))
             return;
         const title = this.options.sessionTitle?.get(session)?.title;
+        const prompt = ownerPromptMessageOf(event, 'mesh-');
+        if (prompt !== undefined) {
+            if (!this.options.workspaceRegistry?.archivedSessionIds.includes(session.id)) {
+                this.enqueue({
+                    id: `${this.nodeId}:${session.id}:seq:${event.seq}:prompt`,
+                    nodeId: this.nodeId,
+                    kind: 'prompt',
+                    sessionId: session.id,
+                    seq: event.seq,
+                    text: prompt.text,
+                    ...(title === undefined ? {} : { title }),
+                    createdAt: event.time,
+                });
+            }
+            return;
+        }
         const assistant = assistantTextMessageOf(event);
         if (assistant !== undefined) {
             this.enqueue({

@@ -1,5 +1,13 @@
 /** Active elected Hub: single Telegram poller, replicated state driver and outbox sender. */
 
+import {
+  formatOwnerQuote,
+  formatTelegramHtml,
+  isParseEntitiesError,
+  splitFormattedHtml,
+  stripTelegramHtml,
+  trimFormattedHtml,
+} from '../format.js'
 import type { BridgeLogger } from '../surfaces.js'
 import {
   type InlineKeyboard,
@@ -91,7 +99,11 @@ export interface HubTelegram {
   sendMessage(
     chatId: number,
     text: string,
-    options?: { readonly threadId?: number; readonly replyMarkup?: InlineKeyboard | null },
+    options?: {
+      readonly threadId?: number
+      readonly replyMarkup?: InlineKeyboard | null
+      readonly parseMode?: 'HTML'
+    },
   ): Promise<TelegramMessage>
   editMessageText(
     chatId: number,
@@ -150,26 +162,6 @@ function isTransient(error: unknown): boolean {
   return /network|timeout|aborted|server|unavailable|temporar|transport|connector-error|not-leader|no-leader|not-ready|gateway\/(internal|unavailable)/i.test(
     `${code} ${messageOf(error)}`,
   )
-}
-
-function codePointChunks(text: string, limit = MAX_TEXT): string[] {
-  const chunks: string[] = []
-  let current = ''
-  let codePoints = 0
-  let units = 0
-  for (const character of text) {
-    if (current.length > 0 && (codePoints + 1 > limit || units + character.length > 4000)) {
-      if (current.length > 0) chunks.push(current)
-      current = ''
-      codePoints = 0
-      units = 0
-    }
-    current += character
-    codePoints += 1
-    units += character.length
-  }
-  if (current.length > 0) chunks.push(current)
-  return chunks.length === 0 ? [''] : chunks
 }
 
 function shortError(error: unknown): string {
@@ -557,6 +549,7 @@ export class Hub {
       readonly priority?: number
       readonly purpose?: HubOutboxItem['purpose']
       readonly interactionKey?: string
+      readonly format?: HubOutboxItem['format']
     } = {},
   ): HubOutboxItem {
     return {
@@ -570,6 +563,7 @@ export class Hub {
       ...(options.threadId === undefined ? {} : { threadId: options.threadId }),
       ...(options.replyMarkup === undefined ? {} : { replyMarkup: options.replyMarkup }),
       ...(options.interactionKey === undefined ? {} : { interactionKey: options.interactionKey }),
+      ...(options.format === undefined ? {} : { format: options.format }),
     }
   }
 
@@ -1444,14 +1438,28 @@ export class Hub {
       }
       case 'assistant': {
         const topic = await this.ensureTopic(event.nodeId, event.sessionId, event.title)
-        const chunks = codePointChunks(event.text ?? '')
-        const items = chunks.map((text, index) =>
+        const parts = splitFormattedHtml(formatTelegramHtml(event.text ?? ''), MAX_TEXT)
+        const items = parts.map((text, index) =>
           this.messageItem(`message:${event.id}:${index}`, text, {
             threadId: topic.threadId,
             priority: 2,
+            format: 'html',
           }),
         )
         await this.enqueue(items)
+        return
+      }
+      case 'prompt': {
+        if ((event.text ?? '').trim() === '') return
+        const topic = await this.ensureTopic(event.nodeId, event.sessionId, event.title)
+        const text = trimFormattedHtml(formatOwnerQuote(event.text ?? ''), MAX_TEXT, '…')
+        await this.enqueue([
+          this.messageItem(`prompt:${event.id}`, text, {
+            threadId: topic.threadId,
+            priority: 2,
+            format: 'html',
+          }),
+        ])
         return
       }
       case 'error': {
@@ -1580,12 +1588,34 @@ export class Hub {
       }
       try {
         if (item.kind === 'send') {
-          const message = await this.gated(() =>
-            this.options.telegram.sendMessage(this.options.chatId, text.slice(0, 4096), {
-              ...(item.threadId === undefined ? {} : { threadId: item.threadId }),
-              ...(markup === undefined ? {} : { replyMarkup: markup }),
-            }),
-          )
+          const options = {
+            ...(item.threadId === undefined ? {} : { threadId: item.threadId }),
+            ...(markup === undefined ? {} : { replyMarkup: markup }),
+          }
+          let message: TelegramMessage
+          if (item.format === 'html') {
+            try {
+              message = await this.gated(() =>
+                this.options.telegram.sendMessage(this.options.chatId, text, {
+                  ...options,
+                  parseMode: 'HTML' as const,
+                }),
+              )
+            } catch (error) {
+              if (!isParseEntitiesError(error)) throw error
+              message = await this.gated(() =>
+                this.options.telegram.sendMessage(
+                  this.options.chatId,
+                  stripTelegramHtml(text).slice(0, 4096),
+                  options,
+                ),
+              )
+            }
+          } else {
+            message = await this.gated(() =>
+              this.options.telegram.sendMessage(this.options.chatId, text.slice(0, 4096), options),
+            )
+          }
           await this.propose({
             type: 'outbox.settle',
             id: item.id,

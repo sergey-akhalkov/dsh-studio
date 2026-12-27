@@ -20,7 +20,9 @@ The default **automatic LAN mesh** keeps the same row and bot commands while run
 Connector + Raft voter + standby Hub. One configured Hub discovers enabled PCs on the LAN and offers
 them in Telegram; selected PCs receive the bot token, owner/chat ids and cluster roster encrypted and
 join as full Hub candidates through Raft joint consensus. One quorum-elected leader with a renewable
-lease is the only Telegram consumer. See [LAN mesh mode](../../docs/telegram.md#lan-mesh-mode) for
+lease is the only Telegram consumer. Assistant replies are rendered as Telegram HTML, and direct
+GUI prompts are echoed once as a quoted `You:` message; prompts admitted from Telegram are not
+echoed. See [LAN mesh mode](../../docs/telegram.md#lan-mesh-mode) for
 firewall ports, enrollment security, unified `/machines`, `/sessions`, `/new` wizard, `/stop`,
 `/inbox`, failover and its limits. An explicit `mesh` object keeps the advanced static mutual-TLS
 mode (`node scripts/telegram-mesh-cluster.ts init` and `install.ps1 -TelegramMeshBundle`).
