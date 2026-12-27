@@ -318,6 +318,23 @@ export class RecordingManager {
           capture?.stderr.trim() || 'Capture process ended without a complete file.',
         )
       }
+      const finalReports = this.#deps.reports.latest(record.sessionId, REPORT_LEASE_MS, this.#now())
+      const finalStored = finalReports.find((item) => item.report.rendererId === record.rendererId)
+      const finalPreview = finalStored?.report.previews.find(
+        (item) => item.selector === record.targetSelector,
+      )
+      if (
+        !finalStored ||
+        !finalStored.report.documentVisible ||
+        !finalPreview ||
+        !previewHealthy(finalPreview) ||
+        (record.preview !== undefined && !samePreview(record.preview, finalPreview))
+      ) {
+        throw new RecorderError(
+          'preview_changed',
+          'Preview health could not be confirmed before finalization.',
+        )
+      }
       const stagePart = join(record.paths.stagingDir, 'capture.mkv.part')
       const stage = join(record.paths.stagingDir, 'capture.mkv')
       const info = await stat(stagePart).catch(() => undefined)

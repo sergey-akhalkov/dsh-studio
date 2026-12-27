@@ -140,8 +140,15 @@ async function makeHarness(
   } = {},
 ) {
   const workspace = await mkdtemp(join(tmpdir(), 'recorder-test-'))
-  const reports = new ReportStore()
   let now = 10_000
+  const storedReport = (options.report ?? report(now)) as unknown as ClientReport
+  const reports = {
+    latest(sessionId: string, _maxAgeMs: number, currentNow: number) {
+      return sessionId === storedReport.sessionId
+        ? [{ report: storedReport, receivedAt: currentNow }]
+        : []
+    },
+  }
   const fakeProcess = { current: undefined as FakeProcess | undefined }
   const spawnCalls: string[][] = []
   let encoderRequest: EncodeRequest | undefined
@@ -205,7 +212,6 @@ async function makeHarness(
       }
     },
   }
-  reports.ingest((options.report ?? report(now)) as never, now)
   const config = resolveConfig({
     maxDurationSeconds: 30,
     ...(options.maxConcurrentRecordings === undefined
@@ -234,6 +240,7 @@ async function makeHarness(
   return {
     manager,
     reports,
+    report: storedReport,
     workspace,
     fakeProcess,
     spawnCalls,
@@ -474,6 +481,53 @@ describe('RecordingManager lifecycle', () => {
       { agent: harness.agent },
     )
     expect(status.state).toBe('cancelled')
+    await expect(
+      readFile(
+        join(
+          harness.workspace,
+          '.dsh',
+          'design',
+          'recordings',
+          started.recordingId!,
+          'recording.gif',
+        ),
+      ),
+    ).rejects.toThrow()
+  })
+
+  it.each([
+    [
+      'visibility',
+      (value: ClientReport) => {
+        value.previews[0]!.visible = false
+      },
+    ],
+    [
+      'cadence',
+      (value: ClientReport) => {
+        value.previews[0]!.presentedFps = 15
+      },
+    ],
+    [
+      'geometry',
+      (value: ClientReport) => {
+        const preview = value.previews[0]!
+        value.previews[0] = { ...preview, rect: { ...preview.rect, x: preview.rect.x + 10 } }
+      },
+    ],
+  ])('fails finalization when preview %s is lost before save', async (_name, mutate) => {
+    const harness = await makeHarness()
+    const started = await harness.manager.execute(
+      { operation: 'start', requestId: 'health' },
+      { agent: harness.agent },
+    )
+    mutate(harness.report)
+    const stopped = await harness.manager.execute(
+      { operation: 'stop', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    expect(stopped.state).toBe('failed')
+    expect(stopped.error?.code).toBe('preview_changed')
     await expect(
       readFile(
         join(
