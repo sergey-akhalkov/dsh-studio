@@ -8,11 +8,14 @@ import { OPENSPEC_SKILL_NAMES, OpenSpecSkills, registerOpenSpecSkills } from '..
 const packageDir = fileURLToPath(new URL('..', import.meta.url))
 const guidancePath = join(packageDir, 'assets', 'guidance', 'delivery-guidance.md')
 const guidance = readFileSync(guidancePath, 'utf8')
+const exploreGuidancePath = join(packageDir, 'assets', 'guidance', 'explore-context.md')
+const exploreGuidance = readFileSync(exploreGuidancePath, 'utf8')
 const guidanceSkills = new Set([
   'openspec-apply-change',
   'openspec-propose',
   'openspec-update-change',
 ])
+const exploreSkill = 'openspec-explore'
 const tempDirs: string[] = []
 
 afterEach(() => {
@@ -261,7 +264,15 @@ describe('openspec plugin skills', () => {
       } else {
         expect(definition.content).not.toContain('## OpenSpec delivery guidance (dsh-studio)')
       }
-      expect(definition.content).not.toContain('## Explore handoff (dsh-studio guidance)')
+      if (candidate.name === exploreSkill) {
+        expect(definition.content).toContain('## DSH Explore collaboration')
+        expect(definition.content).toContain(exploreGuidance.trim())
+        expect(definition.content.indexOf('## DSH Explore collaboration')).toBeLessThan(
+          definition.content.indexOf('DeepSeek Harness adapter:'),
+        )
+      } else {
+        expect(definition.content).not.toContain('## DSH Explore collaboration')
+      }
     }
   })
 
