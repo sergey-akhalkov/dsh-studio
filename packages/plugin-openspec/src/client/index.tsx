@@ -3381,8 +3381,17 @@ function activeChangeCard(props: ChangeCardProps): ReactNode {
         >
           {row.totalTasks > 0 ? (
             <>
-              {String(row.completedTasks)}
-              <span className="dsh-openspec-change-count-total">{`/${String(row.totalTasks)}`}</span>
+              <span>
+                {String(row.completedTasks)}
+                <span className="dsh-openspec-change-count-total">{`/${String(row.totalTasks)}`}</span>
+              </span>
+              {complete ? (
+                <span
+                  className="dsh-openspec-change-dot"
+                  data-phase="complete"
+                  aria-hidden="true"
+                />
+              ) : null}
             </>
           ) : (
             '—'
@@ -4603,6 +4612,9 @@ export const PANEL_CSS = `
   padding: 10px;
 }
 .dsh-openspec-change-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font: var(--dsw-font-s-strong-14);
   font-variant-numeric: tabular-nums;
   color: var(--dsw-alias-label-primary);

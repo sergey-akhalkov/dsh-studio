@@ -9505,22 +9505,26 @@ describe('OpenSpec panel visual contract', () => {
   })
 
   it('shows plain completed and total counts for every task state', () => {
-    const cases: ReadonlyArray<{ row: ChangeRow; text: string }> = [
+    const cases: ReadonlyArray<{ row: ChangeRow; text: string; completeDot: boolean }> = [
       {
         row: row('no-tasks', 'no-tasks', 0, 0, EMPTY_PRESENCE, { phase: 'planning' }),
         text: '—',
+        completeDot: false,
       },
       {
         row: row('ready', 'in-progress', 0, 12, EMPTY_PRESENCE, { phase: 'ready-to-apply' }),
         text: '0/12',
+        completeDot: false,
       },
       {
         row: row('done', 'complete', 9, 9, EMPTY_PRESENCE, { phase: 'complete' }),
         text: '9/9',
+        completeDot: true,
       },
       {
         row: row('hundred', 'complete', 100, 100, EMPTY_PRESENCE, { phase: 'complete' }),
         text: '100/100',
+        completeDot: true,
       },
     ]
     for (const entry of cases) {
@@ -9538,6 +9542,11 @@ describe('OpenSpec panel visual contract', () => {
       if (gutter === undefined) throw new Error('gutter missing')
       expect(textOf(gutter)).toContain(entry.text)
       expect(textOf(gutter)).toContain('tasks')
+      expect(
+        nodes(gutter)
+          .filter((node) => node.props.className === 'dsh-openspec-change-dot')
+          .map((node) => node.props['data-phase']),
+      ).toEqual(entry.completeDot ? ['complete'] : [])
       expect(textOf(card)).not.toContain('%')
       expect(textOf(card)).not.toContain('reviewed by AI')
       expect(nodes(card).filter((node) => node.props.role === 'progressbar')).toHaveLength(0)
