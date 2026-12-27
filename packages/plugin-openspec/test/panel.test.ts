@@ -2127,7 +2127,7 @@ describe('OpenSpec root view', () => {
     body.destroy()
   })
 
-  it('shows observational runtime, context, and official workflow diagnostics', () => {
+  it('shows observational runtime and official workflow diagnostics', () => {
     const tree = RootView(
       rootProps({
         changes: {
@@ -2147,7 +2147,6 @@ describe('OpenSpec root view', () => {
               lastError: 'refresh failed',
               exposure: 'active',
             },
-            context: { state: 'error', message: 'managed block was modified' },
             workflows: {
               complete: true,
               workflows: {
@@ -2169,7 +2168,7 @@ describe('OpenSpec root view', () => {
     expect(text).toContain('Runtime: Ready')
     expect(text).toContain('managed 2.4.2')
     expect(text).toContain('/opt/openspec/openspec')
-    expect(text).toContain('Explore context: Needs attention')
+    expect(text).not.toContain('Explore context')
     expect(text).toContain('refresh failed')
     expect(text).toContain('official Explore skill is missing')
     expect(text).toContain('uses a local skill from filesystem')
@@ -2243,39 +2242,10 @@ describe('OpenSpec root view', () => {
     expect(text).not.toContain('The last runtime update failed')
   })
 
-  it('distinguishes every recorded Explore context state', () => {
-    const labels: Record<string, string> = {
-      'not-checked': 'Not checked',
-      updated: 'Updated',
-      unchanged: 'Current',
-      skipped: 'Skipped',
-      error: 'Needs attention',
-      unavailable: 'Unavailable',
-    }
-    for (const [state, label] of Object.entries(labels)) {
-      const tree = RootView(
-        rootProps({
-          changes: {
-            phase: 'ready',
-            value: { ...listOf([]), context: { state: state as never } },
-          },
-        }),
-      )
-      expect(textOf(tree)).toContain(`Explore context: ${label}`)
-    }
-  })
-
   it('renders the full read-only rulebook with runtime settings and every workflow', () => {
     const tree = RulebookView({
       t,
       rulebook: {
-        policyRevision: 1,
-        sync: {
-          trigger: 'optional Host agent/pre-step hook before next()',
-          timeoutSeconds: 5,
-          successRecheck: '5 minutes',
-          failureBackoff: '30 seconds',
-        },
         runtime: {
           phase: 'ready',
           selection: {
@@ -2297,11 +2267,8 @@ describe('OpenSpec root view', () => {
             skill: 'openspec-explore',
             draft: '/openspec-explore ',
             custom: true,
-            source: 'managed-project-context',
-            target: 'openspec/config.yaml context',
-            instructions:
-              '<!-- dsh-studio:openspec-explore:begin -->\npolicy-revision: 1\n\nTwo independent drafts.\n<!-- dsh-studio:openspec-explore:end -->',
-            notes: ['The managed block remains after plugin removal.'],
+            instructions: 'Two independent drafts.',
+            notes: ['Appended to the delivered skill body at load time.'],
           },
           {
             id: 'propose',
@@ -2309,7 +2276,6 @@ describe('OpenSpec root view', () => {
             skill: 'openspec-propose',
             draft: '/openspec-propose ',
             custom: false,
-            source: 'none',
             instructions: 'No plugin-owned instructions for Propose.',
             notes: [],
           },
@@ -2319,7 +2285,6 @@ describe('OpenSpec root view', () => {
             skill: 'openspec-apply-change',
             draft: '/openspec-apply-change <name>',
             custom: false,
-            source: 'none',
             instructions: 'No plugin-owned instructions for Apply.',
             notes: [],
           },
@@ -2329,7 +2294,6 @@ describe('OpenSpec root view', () => {
             skill: 'openspec-archive-change',
             draft: null,
             custom: false,
-            source: 'none',
             instructions: 'No plugin-owned instructions for Archive.',
             notes: ['Panel Archive is the only panel-initiated project write.'],
           },
@@ -2338,15 +2302,14 @@ describe('OpenSpec root view', () => {
     })
     const text = textOf(tree)
     expect(text).toContain('OpenSpec rules')
-    expect(text).toContain('Policy revision 1')
-    expect(text).toContain('optional Host agent/pre-step hook before next()')
+    expect(text).not.toContain('Policy revision')
+    expect(text).not.toContain('Context synchronization')
     expect(text).toContain('Runtime configuration')
     expect(text).toContain('managed 2.4.2')
     expect(text).toContain('/opt/cache/dsh-studio/openspec')
     expect(text).toContain('Explore')
     expect(text).toContain('Two independent drafts.')
-    expect(text).toContain('The managed block remains after plugin removal.')
-    expect(text).toContain('Managed project context')
+    expect(text).toContain('Appended to the delivered skill body at load time.')
     expect(text).toContain('Official skill only')
     expect(text).toContain('No plugin-owned instructions for Propose.')
     expect(text).toContain('/openspec-apply-change <name>')

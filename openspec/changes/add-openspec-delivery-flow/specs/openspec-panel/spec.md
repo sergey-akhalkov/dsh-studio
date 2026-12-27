@@ -56,7 +56,7 @@ a task, edit any file, or archive a change that is not complete.
 
 - **WHEN** the user browses changes, archives, capabilities, artifacts, and history or closes the panel
 - **THEN** no workspace file changes and no CLI command that writes project data is run
-- **AND** observing context status does not invoke context validation or synchronization
+- **AND** no Explore context state is written or synchronized into the workspace
 
 #### Scenario: Nothing else mutates
 

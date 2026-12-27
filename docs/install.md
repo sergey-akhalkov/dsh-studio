@@ -746,8 +746,9 @@ when the runtime selection changes and never installs or rewrites skills in a wo
 user-level skill directory. The plugin appends its plugin-owned delivery guidance to
 `openspec-propose`, `openspec-update-change`, and `openspec-apply-change` (including the rule that
 the PR task must sync the branch with the current target branch and verify it has no merge
-conflicts), keeps Explore collaboration guidance in existing project context, and contributes a
-short always-on change-delegation pointer. The `/openspec-apply` picker remains removed. Normal
+conflicts), appends Explore collaboration guidance to the delivered `openspec-explore` body, and
+contributes a short always-on change-delegation pointer. The `/openspec-apply` picker remains
+removed. Normal
 user/project skill precedence applies; local copies win, and the panel reports overrides without
 overwriting them.
 
@@ -761,27 +762,22 @@ resolution. An invalid explicit override reports a configuration error without f
 
 The plugin never creates a missing workspace `openspec/` root or configuration file and never
 initializes the user's project; it runs `openspec init` only inside its private skill-cache staging
-directory to materialize skills. For a workspace with an existing OpenSpec root and an existing
-`openspec/config.yaml` (or `config.yml` only when `config.yaml` is absent), it
-maintains a marked Explore-conditional guidance block in the project `context` field, preserving
-existing context, comments, field order, unrelated values, untouched bytes, BOM, and line endings.
-Ownership metadata and content-addressed backups live under the plugin cache; unsupported YAML,
-unsafe link/file targets, duplicate or incomplete markers, and manually edited or unowned managed
-blocks are rejected without overwriting. Browsing, Retry, and draft insertion never write context.
+directory to materialize skills. It never writes Explore guidance or any other plugin policy into
+workspace files, including `openspec/config.yaml`; the guidance is appended to the delivered skill
+body at load time. Agent steps and panel browsing create or modify no project files.
 
 The plugin contributes one native right-sidebar panel, read-only except authorized `Archive` for a
 completed change with a current whole-spec `PASS` and the existing safeguards. Its `Explore`,
 `Propose`, and `Apply change` actions insert literal composer drafts (`/openspec-explore `,
 `/openspec-propose `, `/openspec-apply-change <name>`) without submitting; there is no picker and no
 new command. The panel reports runtime, Explore context, and official workflow skill diagnostics.
-The plugin row's Plugins-page settings view is a read-only rulebook (the exact Explore context
-block, synchronization facts, runtime summary, and the four workflow rules); it cannot edit
-configuration or install, refresh, or synchronize anything. Runtime options remain profile
-configuration.
-Disabling or uninstalling the plugin leaves the managed context block, its backups and ownership
-metadata, user skills, the runtime cache, and the existing global npm installation in place; no
-automatic rollback or cleanup runs. See [openspec.md](openspec.md) for the full runtime, context,
-collaboration, panel, and manual-restoration contract.
+new command. The panel reports runtime and official workflow skill diagnostics. The plugin row's
+Plugins-page settings view is a read-only rulebook (the exact Explore guidance appended to the
+delivered skill, runtime summary, and the four workflow rules); it cannot edit configuration or
+install, refresh, or change anything. Runtime options remain profile configuration.
+Disabling or uninstalling the plugin leaves user skills, the runtime cache, and the existing global
+npm installation in place; no automatic rollback or cleanup runs. See [openspec.md](openspec.md)
+for the full runtime, skill delivery, collaboration, and panel contract.
 
 ## Hindsight memory
 
@@ -923,6 +919,6 @@ a take. See [plugins](plugins.md#computer-use-recorder).
 - Your own agent skills and instructions: they live in `~/.agents` and are consumed independently.
   The setup does ship packaged third-party content: the Ponytail prompt, whose vendored bytes and
   upstream pin are documented in [ponytail.md](ponytail.md). The OpenSpec plugin no longer ships
-  workflow skills; it manages its standalone CLI privately and its Explore context guidance is
+  workflow skills; it manages its standalone CLI privately and its delivered Explore guidance is
   documented in [openspec.md](openspec.md). The installer additionally installs the pinned
   third-party bundles described above. Removal steps for every opt-out are in those sections.

@@ -1421,7 +1421,6 @@ window.__ModuleLoader__.load({
       "state.refreshing": "Updating\u2026",
       "state.retry": "Retry",
       "status.runtime": "Runtime",
-      "status.context": "Explore context",
       "status.starting": "Starting",
       "status.installing": "Installing",
       "status.updating": "Updating",
@@ -1429,11 +1428,6 @@ window.__ModuleLoader__.load({
       "status.unavailable": "Unavailable",
       "status.unsupported": "Unsupported platform",
       "status.configurationError": "Configuration error",
-      "status.notChecked": "Not checked",
-      "status.unchanged": "Current",
-      "status.updated": "Updated",
-      "status.skipped": "Skipped",
-      "status.error": "Needs attention",
       "status.managed": "managed",
       "status.external": "external",
       "status.exposure.active": "new DSH commands inherit it",
@@ -1446,7 +1440,6 @@ window.__ModuleLoader__.load({
       "rulebook.summary": "Managed rules for Explore, Propose, Apply, and Archive \xB7 read-only",
       "rulebook.title": "OpenSpec rules",
       "rulebook.readOnly": "Read-only preview of the exact rules the plugin applies.",
-      "rulebook.policy": "Policy revision",
       "rulebook.runtime": "Runtime configuration",
       "rulebook.runtimeUnavailable": "Runtime status is unavailable.",
       "rulebook.status": "Status",
@@ -1457,15 +1450,9 @@ window.__ModuleLoader__.load({
       "rulebook.exposure": "DSH command exposure",
       "rulebook.on": "On",
       "rulebook.off": "Off",
-      "rulebook.sync": "Context synchronization",
-      "rulebook.syncTrigger": "Trigger",
-      "rulebook.timeout": "Timeout",
-      "rulebook.successRecheck": "Success recheck",
-      "rulebook.failureBackoff": "Failure backoff",
       "rulebook.skill": "Skill",
       "rulebook.draft": "Panel draft",
       "rulebook.noDraft": "Panel Archive action",
-      "rulebook.target": "Applied to",
       "rulebook.custom": "Plugin-managed rules",
       "rulebook.officialOnly": "Official skill only",
       "rulebook.instructions": "Custom instructions",
@@ -1613,8 +1600,7 @@ window.__ModuleLoader__.load({
     function decodeRulebook(value) {
       if (typeof value !== "object" || value === null || Array.isArray(value)) return void 0;
       const record = value;
-      if (typeof record.policyRevision !== "number" || !Array.isArray(record.workflows))
-        return void 0;
+      if (!Array.isArray(record.workflows)) return void 0;
       return value;
     }
     function RulebookSettings(props) {
@@ -1698,11 +1684,7 @@ window.__ModuleLoader__.load({
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("rulebook.skill") }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: workflow.skill }) }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("rulebook.draft") }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: workflow.draft === null ? t("rulebook.noDraft") : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: workflow.draft }) }),
-          workflow.target === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("rulebook.target") }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: workflow.target }) })
-          ] })
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: workflow.draft === null ? t("rulebook.noDraft") : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: workflow.draft }) })
         ] }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h5", { children: workflow.custom ? t("rulebook.instructions") : t("rulebook.noCustom") }),
         workflow.custom ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("pre", { className: "dsh-openspec-rule-code", children: workflow.instructions }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-rule-text", children: workflow.instructions }),
@@ -1714,33 +1696,12 @@ window.__ModuleLoader__.load({
     }
     function RulebookView(props) {
       const { rulebook, t } = props;
-      const sync = rulebook.sync;
       return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-rulebook", children: [
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: PANEL_CSS }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("header", { className: "dsh-openspec-rulebook-header", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", { children: t("rulebook.title") }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { children: t("rulebook.readOnly") })
-          ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-rule-badge", children: [
-            t("rulebook.policy"),
-            " ",
-            String(rulebook.policyRevision)
-          ] })
-        ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "dsh-openspec-rule-card", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h4", { children: t("rulebook.sync") }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("dl", { className: "dsh-openspec-rule-facts", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("rulebook.syncTrigger") }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: sync.trigger }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("rulebook.timeout") }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: `${String(sync.timeoutSeconds)} s` }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("rulebook.successRecheck") }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: sync.successRecheck }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("rulebook.failureBackoff") }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: sync.failureBackoff })
-          ] })
-        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("header", { className: "dsh-openspec-rulebook-header", children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", { children: t("rulebook.title") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { children: t("rulebook.readOnly") })
+        ] }) }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "dsh-openspec-rule-card", children: [
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h4", { children: t("rulebook.runtime") }),
           rulebook.runtime === null ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-rule-text", children: t("rulebook.runtimeUnavailable") }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dl", { className: "dsh-openspec-rule-facts", children: runtimeSummary(rulebook.runtime, t).map(([label, value]) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [
@@ -3467,28 +3428,12 @@ window.__ModuleLoader__.load({
           return t("status.configurationError");
       }
     }
-    function contextStateLabel(state, t) {
-      switch (state) {
-        case "not-checked":
-          return t("status.notChecked");
-        case "unchanged":
-          return t("status.unchanged");
-        case "updated":
-          return t("status.updated");
-        case "skipped":
-          return t("status.skipped");
-        case "unavailable":
-          return t("status.unavailable");
-        case "error":
-          return t("status.error");
-      }
-    }
     function workflowLabel(name, t) {
       return name === "explore" ? t("workflow.explore") : name === "propose" ? t("workflow.propose") : t("workflow.applyChange");
     }
     function diagnosticsWarnings(diagnostics, t) {
       const warnings = [];
-      const { runtime, context, workflows } = diagnostics;
+      const { runtime, workflows } = diagnostics;
       if (runtime !== void 0) {
         if (runtime.phase === "installing" || runtime.phase === "updating" || runtime.phase === "starting") {
           warnings.push(
@@ -3529,7 +3474,7 @@ window.__ModuleLoader__.load({
             );
           } else if (observation.state === "overridden") {
             warnings.push(
-              `${label} uses a local skill from ${observation.provider ?? "an unknown provider"} instead of the official ${observation.skill}; it may not read the managed project context.`
+              `${label} uses a local skill from ${observation.provider ?? "an unknown provider"} instead of the official ${observation.skill}; it may not include the plugin's guidance.`
             );
           } else if (observation.state === "unknown" && !unknownReported) {
             unknownReported = true;
@@ -3539,16 +3484,11 @@ window.__ModuleLoader__.load({
           }
         }
       }
-      if (context !== void 0 && (context.state === "error" || context.state === "unavailable" || context.state === "skipped")) {
-        warnings.push(
-          `Explore context is ${contextStateLabel(context.state, t).toLowerCase()}${context.message === void 0 ? "" : `: ${context.message}`}. Browsing and Retry never write project files; fix the reported prerequisite and Retry.`
-        );
-      }
       return warnings;
     }
     function diagnosticsLines(diagnostics, t) {
       const lines = [];
-      const { runtime, context } = diagnostics;
+      const { runtime } = diagnostics;
       if (runtime !== void 0) {
         const selection = runtime.selection;
         const parts = [`${t("status.runtime")}: ${runtimePhaseLabel(runtime.phase, t)}`];
@@ -3560,10 +3500,6 @@ window.__ModuleLoader__.load({
           parts.push(selection.executable);
         }
         lines.push(parts.join(" \xB7 "));
-      }
-      if (context !== void 0) {
-        const detail = context.message === void 0 ? "" : ` \xB7 ${context.message}`;
-        lines.push(`${t("status.context")}: ${contextStateLabel(context.state, t)}${detail}`);
       }
       return lines;
     }
@@ -3588,7 +3524,6 @@ window.__ModuleLoader__.load({
       const list = props.changes.phase === "ready" ? props.changes.value : void 0;
       const diagnostics = props.diagnostics ?? (list === void 0 ? void 0 : {
         ...list.runtime === void 0 ? {} : { runtime: list.runtime },
-        ...list.context === void 0 ? {} : { context: list.context },
         ...list.workflows === void 0 ? {} : { workflows: list.workflows }
       });
       const inventory = props.capabilities.phase === "ready" ? props.capabilities.value : void 0;

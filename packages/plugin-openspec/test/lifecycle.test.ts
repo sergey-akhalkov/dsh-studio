@@ -93,9 +93,11 @@ function fakeContext(): {
   ctx: Record<string, unknown>
   cleanups: Array<() => void>
   provided: Map<string, unknown>
+  events: string[]
 } {
   const cleanups: Array<() => void> = []
   const provided = new Map<string, unknown>()
+  const events: string[] = []
   const ctx = {
     effect(callback: () => () => void) {
       const cleanup = callback()
@@ -108,9 +110,13 @@ function fakeContext(): {
     get() {
       return undefined
     },
+    on(event: string) {
+      events.push(event)
+      return () => {}
+    },
     logger: { warn() {} },
   }
-  return { ctx, cleanups, provided }
+  return { ctx, cleanups, provided, events }
 }
 
 describe('Host lifecycle integration', () => {
@@ -129,7 +135,7 @@ describe('Host lifecycle integration', () => {
       return timer as unknown as ReturnType<typeof setInterval>
     }) as unknown as typeof setInterval)
     const clear = vi.spyOn(globalThis, 'clearInterval').mockImplementation(() => {})
-    const { ctx, cleanups, provided } = fakeContext()
+    const { ctx, cleanups, provided, events } = fakeContext()
 
     const mounted = apply(ctx as never, { autoInstall: false, updateIntervalHours: 3 })
 
@@ -142,6 +148,7 @@ describe('Host lifecycle integration', () => {
     expect(timers[0]?.ms).toBe(3 * 60 * 60 * 1000)
     expect(timers[0]?.timer.unref).toHaveBeenCalledTimes(1)
     expect(interval).toHaveBeenCalledTimes(1)
+    expect(events).not.toContain('agent/pre-step')
 
     const service = provided.get('openspecRuntime') as { status(): unknown } | undefined
     expect(service?.status()).toMatchObject({

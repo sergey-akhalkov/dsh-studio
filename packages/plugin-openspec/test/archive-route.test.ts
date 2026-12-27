@@ -37,7 +37,7 @@ import {
   SPECS_ROUTE,
   workspaceIdentity,
 } from '../src/host/index.ts'
-import { testContextStatus, testRuntime } from './helpers/runtime.ts'
+import { testRuntime } from './helpers/runtime.ts'
 
 interface FetchRoute {
   readonly path: string
@@ -157,7 +157,7 @@ function harness(workspaces: ReadonlyMap<string, string>): Harness {
       return callback()
     },
   }
-  registerChangeRoute(ctx as never, testRuntime(), testContextStatus)
+  registerChangeRoute(ctx as never, testRuntime())
   const route = routes.get(ARCHIVE_ROUTE)
   if (route === undefined) throw new Error('archive route not registered')
   return { route, routes, removedServiceReads }
