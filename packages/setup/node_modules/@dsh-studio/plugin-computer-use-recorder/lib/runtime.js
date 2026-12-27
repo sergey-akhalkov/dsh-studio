@@ -22,18 +22,48 @@ export function resolveRuntimePaths(packageDir, config, platform = process.platf
         gifski: config.gifskiPath ?? env.DSH_RECORDER_GIFSKI ?? join(runtimeDir, 'gifski.exe'),
     };
 }
+/** Verify the pinned executables actually expose the capture and encoder contract. */
+export async function qualifyRuntime(paths, runner) {
+    let ffmpeg;
+    let gifski;
+    try {
+        ffmpeg = await runner.run(paths.ffmpeg, ['-hide_banner', '-h', 'filter=gfxcapture'], {
+            timeoutMs: 5_000,
+        });
+        gifski = await runner.run(paths.gifski, ['--version'], { timeoutMs: 5_000 });
+    }
+    catch (error) {
+        throw new RecorderError('runtime_unavailable', `Recorder runtime could not start: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    const ffmpegText = `${ffmpeg.stdout ?? ''}\n${ffmpeg.stderr}`;
+    if (ffmpeg.code !== 0 ||
+        ffmpeg.timedOut ||
+        !ffmpegText.includes('gfxcapture') ||
+        !ffmpegText.includes('Capture graphics/screen content')) {
+        throw new RecorderError('runtime_unavailable', 'Packaged FFmpeg does not provide the required gfxcapture source.');
+    }
+    const gifskiText = `${gifski.stdout ?? ''}\n${gifski.stderr}`;
+    if (gifski.code !== 0 || gifski.timedOut || !/gifski\s+1\.34\./iu.test(gifskiText)) {
+        throw new RecorderError('runtime_unavailable', 'Packaged gifski is not the expected 1.34.x runtime.');
+    }
+}
 export class PackagedRuntimeProvider {
     platform;
     #packageDir;
     #config;
     #env;
-    constructor(packageDir, config, platform = process.platform, env = process.env) {
+    #arch;
+    constructor(packageDir, config, platform = process.platform, env = process.env, arch = process.arch) {
         this.#packageDir = packageDir;
         this.#config = config;
         this.platform = platform;
         this.#env = env;
+        this.#arch = arch;
     }
     async resolve() {
+        if (this.platform === 'win32' && this.#arch !== 'x64') {
+            throw new RecorderError('unsupported_platform', 'Computer Use recording is available only on Windows x64 Desktop.');
+        }
         const paths = resolveRuntimePaths(this.#packageDir, this.#config, this.platform, this.#env);
         if (this.#config.ffmpegPath ||
             this.#config.gifskiPath ||

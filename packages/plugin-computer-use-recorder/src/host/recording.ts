@@ -27,6 +27,7 @@ import {
   type SelectedPreview,
   samePreview,
 } from './preview.js'
+import { qualifyRuntime } from './runtime.js'
 import {
   discardStaging,
   newRecordingId,
@@ -162,6 +163,7 @@ export class RecordingManager {
       throw new RecorderError('capacity_exhausted', 'The Host recording limit is reached.')
     }
     const runtime = await this.#deps.runtime.resolve()
+    await qualifyRuntime(runtime, this.#deps.runner)
     await recoverAbandonedStaging(workspace).catch(() => undefined)
     const selected = await this.#waitForPreflight(ownerId, args.target)
     const geometry = await this.#resolveGeometry(selected)

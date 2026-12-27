@@ -158,8 +158,20 @@ async function makeHarness(
       fakeProcess.current = new FakeProcess(args[args.length - 1]!)
       return fakeProcess.current
     },
-    async run() {
-      return { code: 0, signal: null, stderr: '', timedOut: false }
+    async run(file, args) {
+      if (args.includes('filter=gfxcapture')) {
+        return {
+          code: 0,
+          signal: null,
+          stderr: '',
+          stdout: 'Filter gfxcapture\n  Capture graphics/screen content',
+          timedOut: false,
+        }
+      }
+      if (file.includes('gifski') && args.includes('--version')) {
+        return { code: 0, signal: null, stderr: '', stdout: 'gifski 1.34.0', timedOut: false }
+      }
+      return { code: 0, signal: null, stderr: '', stdout: '', timedOut: false }
     },
   }
   const runtime: RuntimeProvider = {
@@ -651,8 +663,20 @@ describe('RecordingManager lifecycle', () => {
         spawnCalls.push(args)
         return new FakeProcess(args[args.length - 1]!)
       },
-      async run() {
-        return { code: 0, signal: null, stderr: '', timedOut: false }
+      async run(file, args) {
+        if (args.includes('filter=gfxcapture')) {
+          return {
+            code: 0,
+            signal: null,
+            stderr: '',
+            stdout: 'Filter gfxcapture\n  Capture graphics/screen content',
+            timedOut: false,
+          }
+        }
+        if (file.includes('gifski') && args.includes('--version')) {
+          return { code: 0, signal: null, stderr: '', stdout: 'gifski 1.34.0', timedOut: false }
+        }
+        return { code: 0, signal: null, stderr: '', stdout: '', timedOut: false }
       },
     }
     const windows: NativeWindow[] = [

@@ -5,7 +5,8 @@ import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
 import { resolveConfig } from '../src/host/config.js'
-import { PackagedRuntimeProvider } from '../src/host/runtime.js'
+import type { ProcessRunner } from '../src/host/contracts.js'
+import { PackagedRuntimeProvider, qualifyRuntime } from '../src/host/runtime.js'
 
 function hash(data: Buffer): string {
   return createHash('sha256').update(data).digest('hex')
@@ -55,6 +56,8 @@ describe('packaged runtime provider', () => {
   it('reports unsupported platforms without requesting a runtime', async () => {
     const provider = new PackagedRuntimeProvider('unused', resolveConfig({}), 'linux', {})
     await expect(provider.resolve()).rejects.toThrow(/only on Windows Desktop/)
+    const arm = new PackagedRuntimeProvider('unused', resolveConfig({}), 'win32', {}, 'arm64')
+    await expect(arm.resolve()).rejects.toThrow(/only on Windows x64 Desktop/)
   })
 
   it('reports missing and corrupt packaged assets as unavailable', async () => {
@@ -93,5 +96,70 @@ describe('packaged runtime provider', () => {
       LOCALAPPDATA: join(root, 'cache'),
     })
     await expect(corrupt.resolve()).rejects.toThrow(/checksum mismatch/)
+  })
+})
+
+describe('recorder runtime qualification', () => {
+  const runner = (
+    ffmpeg: { code: number | null; stdout?: string; stderr?: string },
+    gifski: { code: number | null; stdout?: string; stderr?: string },
+  ): ProcessRunner => ({
+    spawn() {
+      throw new Error('qualification must not spawn a long-lived process')
+    },
+    async run(_file, args) {
+      const selected = args.includes('filter=gfxcapture') ? ffmpeg : gifski
+      return {
+        code: selected.code,
+        signal: null,
+        stderr: selected.stderr ?? '',
+        stdout: selected.stdout ?? '',
+        timedOut: false,
+      }
+    },
+  })
+
+  it('accepts an FFmpeg build with gfxcapture and gifski 1.34.x', async () => {
+    await expect(
+      qualifyRuntime(
+        { ffmpeg: 'ffmpeg.exe', gifski: 'gifski.exe' },
+        runner(
+          { code: 0, stdout: 'Filter gfxcapture\n  Capture graphics/screen content' },
+          { code: 0, stdout: 'gifski 1.34.0' },
+        ),
+      ),
+    ).resolves.toBeUndefined()
+  })
+
+  it('rejects an incompatible FFmpeg, gifski version or blocked executable', async () => {
+    await expect(
+      qualifyRuntime(
+        { ffmpeg: 'ffmpeg.exe', gifski: 'gifski.exe' },
+        runner(
+          { code: 0, stdout: 'Capture graphics/screen content' },
+          { code: 0, stdout: 'gifski 1.34.0' },
+        ),
+      ),
+    ).rejects.toThrow(/does not provide the required gfxcapture/)
+    await expect(
+      qualifyRuntime(
+        { ffmpeg: 'ffmpeg.exe', gifski: 'gifski.exe' },
+        runner(
+          { code: 0, stdout: 'Filter gfxcapture\n  Capture graphics/screen content' },
+          { code: 0, stdout: 'gifski 2.0.0' },
+        ),
+      ),
+    ).rejects.toThrow(/not the expected 1.34/)
+    const blocked: ProcessRunner = {
+      spawn() {
+        throw new Error('not spawned')
+      },
+      async run() {
+        throw new Error('EACCES: access denied')
+      },
+    }
+    await expect(
+      qualifyRuntime({ ffmpeg: 'ffmpeg.exe', gifski: 'gifski.exe' }, blocked),
+    ).rejects.toThrow(/could not start/)
   })
 })

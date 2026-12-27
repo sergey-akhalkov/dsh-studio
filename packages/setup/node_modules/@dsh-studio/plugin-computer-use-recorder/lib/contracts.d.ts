@@ -221,6 +221,7 @@ export interface ProcessResult {
     signal: NodeJS.Signals | null;
     stderr: string;
     timedOut: boolean;
+    stdout?: string;
 }
 export interface SpawnedProcess {
     readonly pid?: number;

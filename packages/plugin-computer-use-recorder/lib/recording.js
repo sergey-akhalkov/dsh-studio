@@ -4,6 +4,7 @@ import { CAPTURE_METHOD, FRAME_MS, OUTPUT_FPS, REPORT_LEASE_MS, } from './contra
 import { errorView, RecorderError } from './errors.js';
 import { buildCaptureArgs, probeStageDurationMs } from './media.js';
 import { choosePreview, eligiblePreviews, previewHealthy, samePreview, } from './preview.js';
+import { qualifyRuntime } from './runtime.js';
 import { discardStaging, newRecordingId, prepareRecordingDirs, publishRecording, recordingPaths, recoverAbandonedStaging, writeMetadata, } from './storage.js';
 function ownerOf(exec) {
     const agent = exec?.agent;
@@ -82,6 +83,7 @@ export class RecordingManager {
             throw new RecorderError('capacity_exhausted', 'The Host recording limit is reached.');
         }
         const runtime = await this.#deps.runtime.resolve();
+        await qualifyRuntime(runtime, this.#deps.runner);
         await recoverAbandonedStaging(workspace).catch(() => undefined);
         const selected = await this.#waitForPreflight(ownerId, args.target);
         const geometry = await this.#resolveGeometry(selected);

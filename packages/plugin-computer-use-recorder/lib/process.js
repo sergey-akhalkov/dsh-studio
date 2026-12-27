@@ -78,14 +78,14 @@ export class NodeProcessRunner {
         const result = await new Promise((resolve) => {
             child.once('error', (error) => {
                 stderr = `${stderr}\n${error.message}`.slice(-STDERR_LIMIT);
-                resolve({ code: null, signal: null, stderr, timedOut });
+                resolve({ code: null, signal: null, stderr, timedOut, stdout });
             });
             child.once('close', (code, signal) => {
-                resolve({ code, signal, stderr: stderr.slice(-STDERR_LIMIT), timedOut });
+                resolve({ code, signal, stderr: stderr.slice(-STDERR_LIMIT), timedOut, stdout });
             });
         });
         if (timer)
             clearTimeout(timer);
-        return { ...result, stderr: `${result.stderr}${stdout ? '' : ''}`.slice(-STDERR_LIMIT) };
+        return result;
     }
 }
