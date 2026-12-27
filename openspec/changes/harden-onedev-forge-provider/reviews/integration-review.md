@@ -74,14 +74,14 @@ and the config was restored to `origin/main` (local backup retained at
 
 ## Independent Integration Review
 
-**Superseded:** the prior PASS on `212ffc3af` was invalidated by the base merge to `5d5a8e2ac`;
-a fresh independent read-only review of the merged tree is pending.
-
-- **Reviewer / session:** `integration-reviewer`, fresh independent read-only subagent of lead
-  session `session-d716ebcc-7784-477d-bd50-24b746455399` (tree `tree-ee0ef0a8dfc21ab7`)
-- **Reviewed commit:** `212ffc3af` (change base `b2727230c`)
+- **Reviewer / session:** `integration-reviewer-merged`, fresh independent read-only subagent of
+  lead session `session-d716ebcc-7784-477d-bd50-24b746455399` (tree `tree-ee0ef0a8dfc21ab7`)
+- **Reviewed commit:** `0adc9e9bd` (merged base `5d5a8e2ac`; merge parents `6344e5072` and
+  `f30dc83e3` = `v11.0.0-rc64`; change base `b2727230c`)
 - **Verdict:** **PASS**
 - **Blocking findings:** None.
+- **Earlier pass:** integration review on `212ffc3af` also returned PASS, but was invalidated by
+  the base merge to `5d5a8e2ac` and superseded by this review.
 
 ### Scenario matrix
 
@@ -98,32 +98,57 @@ requirement `OneDev head-branch lookup pagination` returned **met**:
   verified. Non-blocking note: `sourceProject` and non-open exclusions are verified by code
   inspection without a dedicated test assertion.
 
+### Merge and integrity verification
+
+- `git merge-tree` showed conflicts only in the two OneDev manifests; resolution kept version
+  `11.0.0-rc64` and the branch description.
+- Every file changed only by the branch matches the branch, and every file changed only by
+  `origin/main` matches main. The overlap (`docs/plugins.md`, the two OneDev manifests,
+  `pnpm-lock.yaml`) was resolved correctly: `docs/plugins.md` adds only the branch's OneDev
+  additions over main (+27/−1), and the lockfile adds only the forge devDependencies (+64/−0).
+- `forge.ts` and `forge.test.ts` are unchanged since lane commit `a33efda27`.
+
 ### Verification performed by reviewer
 
 - `pnpm exec vitest run packages/plugin-onedev-cli/test/forge.test.ts --retry=0` — 22/22 passed.
+- Full OneDev plugin suite — 17 files, 164 tests passed.
 - `openspec validate harden-onedev-forge-provider --strict` — valid.
-- `pnpm gen:check` — 946 generated files match across 26 plugins.
-- `pnpm validate:repo` — 2,173 files scanned, no problems.
+- `pnpm gen:check` — 805 generated files match for 25 plugins.
 - `pnpm validate:composition` — passed for DSH `0.4.0-rc.1`.
-- `pnpm exec biome check` on `forge.ts`, `forge.test.ts`, `docs/plugins.md` — clean.
-- Fresh `tsc` emit matches committed `lib/` files; both `forge.js` copies hash `09A8D037E413…94FE2`.
+- `pnpm typecheck`, `pnpm lint`, and `biome check` on the three touched files — exit 0 (existing
+  lint warnings only).
+- In-memory TypeScript emit matches all 44 committed host files under `lib/`; the setup-vendored
+  copy's 45 files match the canonical `lib/`. Both `forge.js` copies hash
+  `09A8D037E4134CE26F1157114F36AFC54248ACAFA12E00A56504906EF7994FE2`.
+- Scoped `git diff --exit-code -- packages/plugin-onedev-cli/lib packages/setup/node_modules/@dsh-studio/plugin-onedev-cli`
+  — exit 0.
+- Recorded clean-tree `pnpm verify:changed` log shows 226 files, 3,249 tests passed, 3 skipped:
+  the reviewer independently reproduced 225 files/3,238 passed/3 skipped without the policy test
+  file, which only failed against the post-commit working-tree `openspec/config.yaml` drift
+  described below; `validate:repo` passed on the clean commit (`1,825` files, no problems).
 
 ### Review and gate validity
 
-- Lane review `reviews/lane-1.md` is valid: PASS on `a33efda27` (code from `380ba7c11`); commits
-  after it changed only review records and `tasks.md`.
+- Lane review `reviews/lane-1.md` is valid in substance: PASS on `a33efda27` (code from
+  `380ba7c11`); lane source, tests, and generated output are unchanged since then. Its
+  pre-merge `docs/plugins.md:385-390` / `:555-558` references are superseded by current
+  `:386-391` / `:558-560` used in the matrix.
 - Spec review `reviews/spec-review.md` is valid: PASS on `c298d8fdc`; proposal, design, and delta
   spec are unchanged since that commit.
-- Full gate record matches independent spot checks; generated output is fresh-build reproducible.
+- Merged full gate record matches independent spot checks; generated output is fresh-build
+  reproducible.
 - Proposal/design consistency and task traceability: no contradictions. The ordered `Map` described
   in design is implemented as an array plus `Set`, preserving host order and deduplication.
   Optional identity fields fall back to empty strings rather than failing snapshots.
 - Security/compatibility: no new dependencies, endpoints, or config keys; bearer token handling is
   unchanged; pagination is bounded to 10 requests of 100 rows; cache stores only successful or
   over-cap counts under the ref/head/target tuple with a generation guard.
-- Non-blocking note addressed: the proposal-goal row no longer labels completed task 2.2 as pending.
-  The pre-existing uncommitted `openspec/config.yaml` change was not part of the reviewed diff and
-  remains untouched.
+- Non-blocking note: design's historical `rc61`/`rc63` delivery context predates the merged
+  `rc64` base; the combined PR's forge devDependencies come from the branch's original provider
+  commit, not the hardening diff.
+- Working-tree drift: the live OpenSpec plugin rewrote `openspec/config.yaml` after the commit,
+  adding the plugin-owned Explore block. The committed blob and recorded gate are clean; the file
+  must be restored to `HEAD` before rerunning any local validator and must never be committed.
 
 New code, merges, conflicts, or base updates invalidate this PASS and require rerunning the full
 gate and integration review.
