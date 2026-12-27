@@ -1,3 +1,10 @@
+# Spec Delta
+
+## Purpose
+
+Give every session a verified, current GitHub CLI runtime, sanitized login onboarding, and
+discoverable bounded access to the installed CLI's commands and workflows.
+
 ## ADDED Requirements
 
 ### Requirement: Verified managed GitHub CLI runtime
