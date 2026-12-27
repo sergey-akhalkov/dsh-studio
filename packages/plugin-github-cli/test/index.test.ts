@@ -174,11 +174,15 @@ describe('github-cli Host plugin wiring', () => {
       expect(tool.guidance?.text).toContain('gh_run')
     }
     expect(context.providers).toHaveLength(1)
-    const provider = context.providers[0]
+    const provider = context.providers[0] as unknown as {
+      name: string
+      list(): Promise<Array<{ name: string }>>
+      get(candidate: unknown, options: unknown): Promise<{ content: string } | undefined>
+    }
     expect(provider?.name).toBe('dsh-studio-github-cli')
-    const candidates = (await provider?.list()) ?? []
+    const candidates = await provider.list()
     expect(candidates.map((candidate) => candidate.name)).toEqual(['github-cli'])
-    const loaded = await provider?.get(candidates[0] as never, {})
+    const loaded = await provider.get(candidates[0], {})
     expect(loaded?.content).toContain('Capability map')
     expect(loaded?.content).toContain('pr')
     expect((context.ctx as unknown as { systemPrompt?: unknown }).systemPrompt).toBeUndefined()

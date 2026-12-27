@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { SkillProvider } from '@deepseek-ai/dsh-skill'
-import type { ToolDefinition, ToolExecution, ToolGuard } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition, ToolGuard, ToolRunContext } from '@deepseek-ai/dsh-tools'
 
 export interface TestContextHarness {
   ctx: Context
@@ -94,7 +94,7 @@ export function runExec(
   cwd: string,
   name: string,
   args: unknown,
-): ToolExecution {
+): ToolRunContext {
   return {
     name,
     arguments: args,
@@ -102,5 +102,7 @@ export function runExec(
     rootCallId: 'call-1',
     signal,
     agent: { session: { id: 'session-1', header: { cwd } } },
-  } as unknown as ToolExecution
+    deferContext() {},
+    concludeTurn() {},
+  } as unknown as ToolRunContext
 }

@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { checksumFor, GhRuntimeManager, scheduledDelayMs } from '../src/host/runtime.js'
 import { assetFor, releaseAsset, stableVersion } from '../src/host/version.js'
-import { deferred, makeGhZip, releaseFetch, waitFor } from './helpers.js'
+import { deferred, makeGhZip, type ReleaseState, releaseFetch, waitFor } from './helpers.js'
 
 const HOUR = 60 * 60 * 1000
 const tempDirs: string[] = []
@@ -88,7 +88,7 @@ describe('GitHub CLI release metadata', () => {
 describe('managed runtime activation and retention', () => {
   it('installs a checksum-verified runtime once for concurrent callers', async () => {
     const cacheDir = await workspace()
-    const state = {
+    const state: ReleaseState = {
       version: '2.10.0',
       archiveName: 'gh_2.10.0_windows_amd64.zip',
       archive: archiveOf('2.10.0'),
@@ -111,7 +111,7 @@ describe('managed runtime activation and retention', () => {
 
   it('rejects a checksum mismatch, preserves last-good, and clears the error on success', async () => {
     const cacheDir = await workspace()
-    const state = {
+    const state: ReleaseState = {
       version: '2.10.0',
       archiveName: 'gh_2.10.0_windows_amd64.zip',
       archive: archiveOf('2.10.0'),
