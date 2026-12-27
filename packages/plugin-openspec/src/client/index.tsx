@@ -4586,7 +4586,7 @@ export const PANEL_CSS = `
 }
 .dsh-openspec-change-row {
   display: grid;
-  grid-template-columns: 52px minmax(0, 1fr);
+  grid-template-columns: 84px minmax(0, 1fr);
   box-sizing: border-box;
   width: 100%;
   min-width: 0;

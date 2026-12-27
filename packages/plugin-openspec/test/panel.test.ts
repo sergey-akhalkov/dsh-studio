@@ -9490,7 +9490,7 @@ describe('OpenSpec panel visual contract', () => {
     )
     // The fixed-width gutter is separated from the body by a hairline; no review layout remains.
     const rowCss = /\.dsh-openspec-change-row \{([^}]*)\}/.exec(PANEL_CSS)?.[1] ?? ''
-    expect(rowCss).toContain('grid-template-columns: 52px minmax(0, 1fr)')
+    expect(rowCss).toContain('grid-template-columns: 84px minmax(0, 1fr)')
     const bodyCss = /\.dsh-openspec-change-body \{([^}]*)\}/.exec(PANEL_CSS)?.[1] ?? ''
     expect(bodyCss).toContain('border-left: 1px solid var(--dsw-alias-border-l1)')
     expect(PANEL_CSS).not.toContain('.dsh-openspec-change-row-review')

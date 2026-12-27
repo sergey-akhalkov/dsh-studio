@@ -3651,8 +3651,18 @@ window.__ModuleLoader__.load({
                   {
                     className: `dsh-openspec-change-count${row.totalTasks > 0 ? "" : " dsh-openspec-change-count-none"}`,
                     children: row.totalTasks > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-                      String(row.completedTasks),
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-count-total", children: `/${String(row.totalTasks)}` })
+                      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
+                        String(row.completedTasks),
+                        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-count-total", children: `/${String(row.totalTasks)}` })
+                      ] }),
+                      complete ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                        "span",
+                        {
+                          className: "dsh-openspec-change-dot",
+                          "data-phase": "complete",
+                          "aria-hidden": "true"
+                        }
+                      ) : null
                     ] }) : "\u2014"
                   }
                 ),
@@ -4516,7 +4526,7 @@ window.__ModuleLoader__.load({
     }
     .dsh-openspec-change-row {
       display: grid;
-      grid-template-columns: 52px minmax(0, 1fr);
+      grid-template-columns: 84px minmax(0, 1fr);
       box-sizing: border-box;
       width: 100%;
       min-width: 0;
@@ -4542,6 +4552,9 @@ window.__ModuleLoader__.load({
       padding: 10px;
     }
     .dsh-openspec-change-count {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
       font: var(--dsw-font-s-strong-14);
       font-variant-numeric: tabular-nums;
       color: var(--dsw-alias-label-primary);
