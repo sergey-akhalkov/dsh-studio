@@ -433,14 +433,18 @@ from this design.
   `pnpm gen:check` (868 generated files match), `pnpm validate:repo` (1951 files, no problems),
   `pnpm validate:composition`, `pnpm validate:installer`, and `pnpm build` followed by
   `git diff --exit-code`.
-- The full `pnpm verify:changed` ran all 249 selected test files because the root `tsconfig.json`
-  change is a shared input. All 84 `github-cli` tests passed, but seven files in unrelated
-  modules failed: OpenSpec panel, backlog dependency/release-tree/command, observability
-  aggregate/signal-map, and weekly-git-cleanup prompt fixture. Those modules and fixtures are not
-  changed by this change. Task 8.2 therefore stays open; archive waits on that gate and authorized
-  review.
+- The full `pnpm verify:changed` initially failed in seven existing test files outside this change:
+  OpenSpec panel, backlog dependency/release-tree/command, observability aggregate/signal-map,
+  and the weekly-git-cleanup prompt fixture. The failures were stale fixtures after removed
+  plugins, a missing `dsh-notify-me` dependency procedure, a pre-1.0 release-version fixture, a
+  Windows absolute-command misuse, and shared `sessionStorage` leaking between panel tests.
+  Commits `fdb7d2487`, `b6fdadd0d`, and `e03cfda2e` repaired those causes without changing the
+  github-cli implementation. On `e03cfda2e`, `DSH_SKIP_UPDATE=1 pnpm verify:changed` exited 0:
+  249 test files passed, 4839 tests passed and 3 were skipped; `gen:check` matched 868 files and
+  `validate:repo` scanned 1951 files without problems.
 - The accepted requirement set was synced into `openspec/specs/github-cli/spec.md` in commit
-  `d8088fc0b`. The live profile was not modified and no release was performed.
+  `d8088fc0b`. The live profile was not modified and no release was performed. Archive still
+  requires the authorized review step.
 
 ## Deferred work
 

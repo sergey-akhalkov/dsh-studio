@@ -1,6 +1,6 @@
 # Tasks
 
-Implementation is complete except for the open integration-gate, archive, and release items below.
+Implementation is complete except for the open archive and release items below.
 Checked work is verified by the commits and commands recorded in `design.md` and the task history.
 
 ## 1. Establish package and contracts
@@ -56,7 +56,7 @@ Checked work is verified by the commits and commands recorded in `design.md` and
 ## 8. Verify implementation and close out
 
 - [x] 8.1 Run the narrow plugin suites with `pnpm exec vitest run packages/plugin-github-cli/test` against built logic and isolated fixtures; record actual command results and commit identity when marking behavior complete.
-- [ ] 8.2 Run affected repository integration suites and `pnpm verify:changed` at the configured pool; run checks after implementation stabilizes and rerun only failures or checks affected by later edits.
+- [x] 8.2 Run affected repository integration suites and `pnpm verify:changed` at the configured pool; run checks after implementation stabilizes and rerun only failures or checks affected by later edits.
 - [x] 8.3 Run `pnpm gen:check`, `pnpm validate:repo`, `pnpm validate:composition`, and `pnpm validate:installer` for the setup integration; verify committed build/generation output is reproducible and record evidence.
 - [x] 8.4 Validate `add-github-cli-plugin` with the repository's OpenSpec strict validation command; reconcile implemented behavior with the design and delta scenarios.
 - [ ] 8.5 Archive the change according to the OpenSpec workflow after implementation verification and authorized review; the main spec was synced in commit `d8088fc0b`.

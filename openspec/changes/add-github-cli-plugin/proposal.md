@@ -12,7 +12,7 @@ existing GitHub CLI authentication, and discovery of the full installed CLI for 
 
 The design was reviewed before implementation. The package, tools, setup integration, tests, and
 documentation are now implemented in this change; verification evidence is recorded in `design.md`
-and `tasks.md`. Only the final integration-gate, archive, and release items remain open.
+and `tasks.md`. Only the archive and release items remain open.
 
 ## What Changes
 
