@@ -34,18 +34,21 @@ no native handles, no titles beyond the panel's own accessible label and no exec
 ## Geometry and chrome policy
 
 The Host multiplies CSS coordinates by the reported device-pixel ratio and correlates the result with a visible,
-unminimized DSH `Chrome_WidgetWin` window reported by the Windows locator. The crop is fixed for the whole recording.
+unminimized DSH `Chrome_WidgetWin` window reported by the Windows locator. It validates that the preview lies inside
+that client area, then captures the whole DSH window at its native physical pixel dimensions. The window rectangle is
+fixed for the whole recording.
 Moving, resizing, changing zoom/DPI, hiding, covering with DSH UI, or revealing caption/close chrome through hover or
 focus invalidates the recording. Chrome is not hidden with injected CSS.
 
 Presence, visibility, chrome/occlusion and streaming state decide eligibility and keep an active take alive. Measured
 presentation cadence is reported for status and recorded in metadata, but low cadence or presentation gaps never
-invalidate a preview, reject a take or fail finalization. The output defaults to 24 fps (configurable from 10 to 30 fps)
-and 720×576 (configurable even edges from 240 to 1440); the setup configures app-cast at 30 fps.
+invalidate a preview, reject a take or fail finalization. The output defaults to the native window pixels at 24 fps
+(configurable from 10 to 30 fps); fixed output mode can instead use even edges from 240 to 1440. The setup configures
+app-cast at 30 fps.
 
 The preview source is bounded by its own CSS size (360 px default, 240–720 px range, also constrained by the Desktop
-viewport). The skill asks the operator to enlarge it before recording. The observer does not move, resize or focus the
-preview.
+viewport). That CSS size bounds the preview's own rendered pixels, not the native full-window capture. The observer does
+not move, resize or focus the preview.
 
 ## Verification status
 

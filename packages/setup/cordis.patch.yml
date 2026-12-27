@@ -156,6 +156,7 @@
   config:
     frameRate: 24
     maxOutputBytes: 20000000
+    outputSizeMode: native
     outputWidth: 720
     outputHeight: 576
     maxConcurrentRecordings: 2

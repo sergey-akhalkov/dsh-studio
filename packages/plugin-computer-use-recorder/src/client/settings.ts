@@ -9,11 +9,19 @@ import {
   MIN_OUTPUT_BYTES,
   MIN_OUTPUT_EDGE,
   MIN_OUTPUT_FPS,
+  type OutputSizeMode,
 } from '../host/contracts.js'
 
-export type RecorderSettingsField = 'width' | 'height' | 'weight' | 'frameRate' | 'duration'
+export type RecorderSettingsField =
+  | 'sizeMode'
+  | 'width'
+  | 'height'
+  | 'weight'
+  | 'frameRate'
+  | 'duration'
 
 export interface RecorderSettingsDraft {
+  readonly sizeMode: OutputSizeMode
   readonly width: string
   readonly height: string
   readonly weight: string
@@ -22,6 +30,11 @@ export interface RecorderSettingsDraft {
 }
 
 export type RecorderSettingsOp =
+  | {
+      readonly op: 'set'
+      readonly path: readonly ['outputSizeMode']
+      readonly value: OutputSizeMode
+    }
   | {
       readonly op: 'set'
       readonly path: readonly [
@@ -54,6 +67,7 @@ function numericField(record: Record<string, unknown>, key: string, fallback: nu
 export function draftFromValues(value: unknown): RecorderSettingsDraft {
   const record = isRecord(value) ? value : {}
   return {
+    sizeMode: record.outputSizeMode === 'fixed' ? 'fixed' : 'native',
     width: numericField(record, 'outputWidth', DEFAULT_OUTPUT_WIDTH),
     height: numericField(record, 'outputHeight', DEFAULT_OUTPUT_HEIGHT),
     weight:
@@ -91,8 +105,10 @@ function evenEdgeInvalid(value: string): boolean {
 /** Validate only the fields the page edits; the Host validates the full config. */
 export function validateRecorderSettings(draft: RecorderSettingsDraft): RecorderSettingsErrors {
   const errors: RecorderSettingsErrors = {}
-  if (evenEdgeInvalid(draft.width.trim())) errors.width = true
-  if (evenEdgeInvalid(draft.height.trim())) errors.height = true
+  if (draft.sizeMode === 'fixed') {
+    if (evenEdgeInvalid(draft.width.trim())) errors.width = true
+    if (evenEdgeInvalid(draft.height.trim())) errors.height = true
+  }
   if (weightBytes(draft) === undefined) errors.weight = true
   const frameRate = draft.frameRate.trim()
   const frameRateNumber = Number(frameRate)
@@ -122,12 +138,15 @@ export function buildRecorderSettingsOps(
   const errors = validateRecorderSettings(draft)
   if (Object.keys(errors).length > 0) return { ok: false, errors }
   const ops: RecorderSettingsOp[] = []
+  if (draft.sizeMode !== initial.sizeMode) {
+    ops.push({ op: 'set', path: ['outputSizeMode'], value: draft.sizeMode })
+  }
   const width = Number(draft.width.trim())
-  if (width !== Number(initial.width.trim())) {
+  if (draft.sizeMode === 'fixed' && width !== Number(initial.width.trim())) {
     ops.push({ op: 'set', path: ['outputWidth'], value: width })
   }
   const height = Number(draft.height.trim())
-  if (height !== Number(initial.height.trim())) {
+  if (draft.sizeMode === 'fixed' && height !== Number(initial.height.trim())) {
     ops.push({ op: 'set', path: ['outputHeight'], value: height })
   }
   const bytes = weightBytes(draft)!
@@ -151,6 +170,7 @@ export function sameRecorderSettingsDraft(
   right: RecorderSettingsDraft,
 ): boolean {
   return (
+    left.sizeMode === right.sizeMode &&
     left.width.trim() === right.width.trim() &&
     left.height.trim() === right.height.trim() &&
     left.weight.trim() === right.weight.trim() &&

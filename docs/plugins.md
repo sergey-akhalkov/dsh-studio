@@ -1940,9 +1940,10 @@ automatically, without interleaving unrelated local edits or moving the local ch
 [`packages/plugin-computer-use-recorder`](../packages/plugin-computer-use-recorder)
 is a Windows-only Host+Client bundle. It does not change DSH or tap a private preview stream:
 the Host captures the existing DSH Desktop window with FFmpeg's Windows Graphics Capture
-source (`gfxcapture`), crops the visible preview picture, and keeps the already rendered
-video plus React/CSS pointer and click overlays. Only the cropped preview enters private
-FFV1/Matroska staging and the final gifski encode.
+source (`gfxcapture`) at the window's native pixel size. The whole visible DSH window,
+including its interface, preview, and rendered pointer/click overlays, enters private
+FFV1/Matroska staging and the final gifski encode. The preview remains the eligibility and
+session-health signal; it is no longer the only recorded region.
 
 The bundle enables one `computer_recording` lifecycle tool (`start`, `status`, `stop`,
 `cancel`) and the lazy `computer-use-recording` skill. It adds no recording-consent
@@ -1951,23 +1952,26 @@ session's preview must be visible, unobscured, unminimized and geometrically sta
 or focus that reveals preview chrome invalidates the recording. The setup default raises
 the existing `app-cast` `frameRate` to 30 fps. Recording settings live directly in the plugin
 page at **Settings → Plugins → Computer Use recorder**: GIF width and height in pixels
-(default 720×576, even edges 240–1440), maximum file weight in MB (default 20 MB, ceiling
-20,000,000 bytes), frame rate (default 24 fps, range 10–30), and optional maximum duration
-in seconds (empty by default, meaning no duration limit). Saved values are stored in the
-profile row and apply to new recordings without restarting DSH; clearing the duration field
-removes the limit. A tool call may set an explicit `maxDurationSeconds` when no limit is
-configured, or lower a configured limit. The GIF is rendered at the configured width×height;
-the DSH preview itself is not resized. Presentation cadence is measured for status and
-metadata, but low cadence or presentation gaps never reject a preview or destroy an active
-recording.
+(used in fixed mode, defaults 720×576, even edges 240–1440), output-size mode (**Window
+size (native)** by default, or **Specify resolution**), maximum file weight in MB (default
+20 MB, ceiling 20,000,000 bytes), frame rate (default 24 fps, range 10–30), and optional
+maximum duration in seconds (empty by default, meaning no duration limit). Native mode uses
+the DSH window's real pixel size for the GIF; fixed mode uses the configured width×height.
+The preview itself is not resized. Saved values are stored in the profile row and apply to
+new recordings without restarting DSH; clearing the duration field removes the limit. A tool
+call may set an explicit `maxDurationSeconds` when no limit is configured, or lower a
+configured limit. Presentation cadence is measured for status and metadata, but low cadence
+or presentation gaps never reject a preview or destroy an active recording.
 
 Output defaults to `.dsh/design/recordings/<id>/recording.gif` plus versioned
 `recording.json`. There is no default duration cutoff: recording continues until `stop`,
 preview loss, or an exhausted resource bound. An explicit duration limit fails the take at
-the limit without publishing a partial GIF. Output defaults to 720×576 at 24 fps and
-20,000,000 bytes. Spatial resolution and quality are reduced to fit the configured byte
-limit; the configured fps is never lowered and the clip is never shortened or accelerated.
-The GIF parser validates
+the limit without publishing a partial GIF. Output defaults to native window size at 24 fps
+and 20,000,000 bytes. The final GIF encoder starts with the full target size at quality 100
+and may reduce resolution and spatial quality to fit the configured byte limit; the
+configured fps is never lowered and the clip is never shortened or accelerated. Because the
+whole DSH window is recorded, keep secrets and unrelated private content out of view during
+a take. The GIF parser validates
 the complete stream, dimensions, timing and byte cap before publication. Saving is not
 publication authorization.
 

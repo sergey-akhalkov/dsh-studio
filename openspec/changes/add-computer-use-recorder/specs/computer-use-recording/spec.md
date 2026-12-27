@@ -80,20 +80,20 @@ The recorder SHALL select only an eligible preview visibly belonging to the invo
 - **WHEN** several DSH windows cannot be uniquely associated with the invoking renderer
 - **THEN** recording is unavailable rather than selecting the first match
 
-### Requirement: Capture only the composited preview picture
+### Requirement: Capture the DSH window natively
 
-The recorder SHALL continuously capture the DSH Desktop window and retain only the selected preview picture, including its rendered video and interaction overlays. Persistent media MUST exclude surrounding chat, other previews, and panel controls. No display, target-application, direct-video-stream, or screenshot fallback is permitted.
+The recorder SHALL continuously capture the visible DSH Desktop window client area at its native physical pixel dimensions, including the DSH interface, chat/sidebars, preview and interaction overlays. The preview SHALL validate the target and health. No display, target-application, direct-video-stream, or screenshot fallback is permitted.
 
-#### Scenario: Successful crop
+#### Scenario: Successful native capture
 
 - **WHEN** an eligible preview is recorded
-- **THEN** decoded output shows its picture and composited interaction feedback
-- **AND** no surrounding DSH conversation or unrelated preview is present
+- **THEN** decoded output shows the visible DSH window content and interaction feedback at native window pixel dimensions
+- **AND** the raw capture is not upscaled from the smaller preview panel
 
-#### Scenario: Intended crop cannot be established
+#### Scenario: Window mapping cannot be verified
 
-- **WHEN** picture boundaries, clipping, or coordinate conversion cannot be verified
-- **THEN** recording is refused without a broader capture artifact
+- **WHEN** window bounds, preview containment, clipping, or coordinate conversion cannot be verified
+- **THEN** recording is refused without a capture artifact
 
 ### Requirement: Stable and unobscured presentation
 
@@ -165,19 +165,25 @@ The setup SHALL configure the existing preview to 30 fps through complete owner 
 
 ### Requirement: In-plugin recorder settings
 
-The plugin SHALL expose a Configure page in Plugins for setup and standalone rows. It SHALL edit GIF width/height (even 240–1440, default 720×576), max bytes (0.1–20 MB, default 20 MB / 20,000,000 bytes), frame rate (10–30 fps, default 24 fps) and optional max duration (empty default = no limit). Saving SHALL persist changed fields for new recordings without restart and reject invalid values; clearing duration SHALL unset it. The GIF SHALL use the configured size without resizing the preview.
+The plugin SHALL expose a Configure page in Plugins for setup and standalone rows. It SHALL edit output mode (native window size or fixed), fixed width/height (even 240–1440, default 720×576), max bytes (default 20 MB), frame rate (default 24 fps) and optional max duration (empty default = no limit). Saving SHALL persist changed fields for new recordings without restart and reject invalid values; clearing duration SHALL unset it.
 
 #### Scenario: Defaults shown in the plugin settings
 
 - **WHEN** the recorder plugin page opens without saved overrides
-- **THEN** the width field shows 720, height 576, weight 20 MB and frame rate 24 fps
+- **THEN** output mode is native window size, the fixed fallback fields show width 720 and height 576, weight 20 MB and frame rate 24 fps
 - **AND** the maximum duration field is empty
 
 #### Scenario: Changed settings apply to the next take
 
-- **WHEN** the user saves valid changed width, height, weight, frame rate or duration
+- **WHEN** the user saves valid changed mode, fixed width/height, weight, frame rate or duration
 - **THEN** only changed fields are written to the row config
-- **AND** the next recording uses the new output dimensions, byte cap, frame rate and optional duration limit
+- **AND** the next recording uses native window pixels or the fixed dimensions, byte cap, frame rate and optional duration limit
+
+#### Scenario: Native window mode is selected
+
+- **WHEN** output mode is native window size
+- **THEN** the fixed width and height fields are disabled and ignored
+- **AND** the next take records the whole DSH window at its real pixel size, with only the final GIF compression allowed to adapt dimensions or quality to fit the byte cap
 
 #### Scenario: Saved duration is cleared
 
@@ -187,7 +193,7 @@ The plugin SHALL expose a Configure page in Plugins for setup and standalone row
 
 #### Scenario: Invalid settings are not saved
 
-- **WHEN** width or height is odd/out of range, weight is outside 0.1–20 MB, frame rate is outside 10–30 fps, or duration is non-empty and not a positive integer
+- **WHEN** fixed-mode width or height is odd/out of range, weight is outside 0.1–20 MB, frame rate is outside 10–30 fps, or duration is non-empty and not a positive integer
 - **THEN** the page reports the field error and does not call mutate
 
 ### Requirement: Configurable continuous playback
@@ -260,7 +266,7 @@ The recorder SHALL expose one lifecycle tool with start, status, stop, and cance
 
 ### Requirement: Bounded recording resources
 
-The recorder SHALL bound concurrency, staging, dimensions, queues, attempts and deadlines, but SHALL NOT apply a default duration cutoff. Defaults SHALL include unset `maxDurationSeconds` (no limit), 24 fps, 720×576, 20,000,000 bytes and two Host-wide recordings. A set `maxDurationSeconds` SHALL be a positive integer; a call MAY set one when none is configured or lower it. Any exhausted active bound SHALL fail without partial success.
+The recorder SHALL bound concurrency, staging, dimensions, queues, attempts and deadlines, but SHALL NOT apply a default duration cutoff. Defaults SHALL include unset `maxDurationSeconds` (no limit), native window output size, 24 fps, 20,000,000 bytes and two Host-wide recordings. A set `maxDurationSeconds` SHALL be a positive integer; a call MAY set one when none is configured or lower it. Any exhausted active bound SHALL fail without partial success.
 
 #### Scenario: Invalid request limits
 
@@ -344,7 +350,7 @@ Successful output SHALL be a non-looping `recording.gif` and versioned `recordin
 
 - **WHEN** finalization succeeds
 - **THEN** the tool returns full local paths, dimensions, size, duration, cadence, and adaptation information
-- **AND** metadata identifies `wgc-dsh-preview` as the capture method
+- **AND** metadata identifies `wgc-dsh-window` as the capture method
 
 #### Scenario: Unsafe destination
 

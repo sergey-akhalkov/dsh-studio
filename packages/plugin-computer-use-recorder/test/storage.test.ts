@@ -24,7 +24,7 @@ describe('recording storage', () => {
     await writeMetadata(paths, {
       schemaVersion: 1,
       recordingId: id,
-      captureMethod: 'wgc-dsh-preview',
+      captureMethod: 'wgc-dsh-window',
       artifact: 'recording.gif',
       mimeType: 'image/gif',
       width: 1,

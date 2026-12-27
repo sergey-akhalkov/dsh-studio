@@ -12,24 +12,26 @@ remains unverified; it does not mark the change archived or release-ready.
 - Host lifecycle with owner-derived access, idempotent starts/stops, conflicting-request rejection,
   bounded terminal cache, renderer/session capacity, cancellation, process-tree cleanup, disposed-plugin
   cleanup, and rolling/final preview-health checks.
-- FFmpeg `gfxcapture` command with explicit HWND, cursor exclusion, fixed crop, configured-fps FFV1/Matroska
-  staging (default 24 fps, range 10–30) and target output width×height (default 720×576, editable even
-  240–1440); packaged FFmpeg (including `dup_frames`) and gifski 1.34.0; runtime qualification and verified
-  unpacked cache.
+- FFmpeg `gfxcapture` command with explicit HWND, cursor exclusion, full matched DSH client-area capture at
+  native physical pixels, configured-fps FFV1/Matroska staging (default 24 fps, range 10–30) and GIF output mode
+  `native` by default or fixed width×height (fallback 720×576, editable even 240–1440); packaged FFmpeg
+  (including `dup_frames`) and gifski 1.34.0; runtime qualification and verified unpacked cache.
 - gifski candidate ladder, exact 20,000,000-byte admission, GIF structure/timing validation, coalesced
   static playback, no-fit cleanup and `recording.gif`/`recording.json` atomic publication.
 - Native in-plugin Configure settings page (registration for setup and standalone rows, en/ru labels,
-  width/height/weight/frame-rate/duration fields, validation, Save/Discard and changed-only set/unset profile
-  mutations) with volatile Host Config schema and per-recording config snapshots. `maxDurationSeconds` defaults
+  output-size mode native/fixed, fixed width/height, weight, frame-rate and duration fields, validation,
+  Save/Discard and changed-only set/unset profile mutations) with volatile Host Config schema and per-recording
+  config snapshots. `outputSizeMode` defaults to `native` (real DSH window pixels); `maxDurationSeconds` defaults
   to unset (no duration limit), is a positive integer when set, and clearing it restores no limit.
-- Setup defaults (`app-cast.frameRate: 30`, recorder `outputWidth: 720`, `outputHeight: 576`,
+- Setup defaults (`app-cast.frameRate: 30`, recorder `outputSizeMode: native`, fixed fallback `outputWidth: 720`, `outputHeight: 576`,
   `maxOutputBytes: 20000000`, `frameRate: 24`, no `maxDurationSeconds` and complete limits), generated setup files,
   README/plugin/install documentation, runtime provenance/license files and unit/fixture coverage.
 
 ## Checks run in this worktree
 
-- Narrow recorder suite: 12 test files, 66 tests passing at the time of the latest recorded run (including no
-  default duration cutoff, explicit per-call duration when unset, configured duration and lower per-call limit).
+- Narrow recorder suite: 12 test files, 67 tests passing at the time of the latest recorded run (including native
+  full-window capture, fixed-mode output, odd native edge rounding, no default duration cutoff, explicit per-call
+  duration when unset, configured duration and lower per-call limit).
 - `tsc -p tsconfig.check.json --noEmit`, `node scripts/build.ts`, `node scripts/generate.ts`,
   `node scripts/generate.ts --check`, `node scripts/validate-repo.ts`.
 - `validate:composition`, `dogfood` and `validate:installer` passed on the stabilized release tree for
@@ -40,6 +42,11 @@ remains unverified; it does not mark the change archived or release-ready.
   moving/static 2 s GIF outputs. Real `NativeEncoder` check on a 24 fps synthetic stage produced 720×576,
   48 image blocks, 2000 ms, 1,843,088 bytes at quality 100 (accepted first attempt). These are not
   DSH-preview acceptance.
+- Native readability experiment on the live DSH window (`hwnd 27002852`, client 1718×1391): real packaged
+  `gfxcapture` + FFV1 capture of the full window produced an 18.8 MB three-second stage; packaged gifski encoded
+  it at 1718×1390, 24 fps, 3000 ms, 71 image blocks, 1,139,276 bytes, quality 100 accepted first attempt. An
+  extracted 1718×1390 PNG showed the DSH session text, sidebar, preview and pointer legibly. This was a direct
+  runtime experiment, followed by the release/live verification below.
 
 ## Historical live DSH Desktop acceptance (2026-12-27, rc54)
 
@@ -67,7 +74,10 @@ remains unverified; it does not mark the change archived or release-ready.
 - Preview report route authentication and live report ingestion were confirmed on the invoking session;
   no recording-consent dialog was shown.
 
-## Live DSH Desktop acceptance (2026-12-27, rc56)
+## Historical rc56 preview-crop acceptance (2026-12-27)
+
+The following rc56 takes were recorded before the native-window change. Their 720×576 GIFs were upscaled from the
+360 px preview and were not readable enough; the current capture path supersedes them.
 
 - Environment: Windows 11 Pro 10.0.26300, AMD64; DSH Desktop 0.4.0-rc.1; setup and recorder plugin
   `11.0.0-rc56` installed in the live profile via `plugin_manager` from release commit `0abbe46b9` without

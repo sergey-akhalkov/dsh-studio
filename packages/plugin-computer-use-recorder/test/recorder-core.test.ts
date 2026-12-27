@@ -212,18 +212,18 @@ async function makeHarness(
   const encoder: Encoder = options.encoder ?? {
     async encode(request) {
       encoderRequest = request
-      const gif = gifBytes(2, 4, request.sourceWidth, request.sourceHeight)
+      const gif = gifBytes(2, 4, request.outputWidth, request.outputHeight)
       await writeFile(request.outputPath, gif)
       return {
         bytes: gif.length,
-        width: request.sourceWidth,
-        height: request.sourceHeight,
+        width: request.outputWidth,
+        height: request.outputHeight,
         durationMs: request.expectedDurationMs,
         imageBlocks: 2,
         attempts: [
           {
-            width: request.sourceWidth,
-            height: request.sourceHeight,
+            width: request.outputWidth,
+            height: request.outputHeight,
             quality: 100,
             bytes: gif.length,
             accepted: true,
@@ -291,6 +291,7 @@ describe('recorder config and preview selection', () => {
   it('validates defaults and rejects limit increases', () => {
     const config = resolveConfig({})
     expect(config.maxOutputBytes).toBe(20_000_000)
+    expect(config.outputSizeMode).toBe('native')
     expect(config.outputWidth).toBe(720)
     expect(config.outputHeight).toBe(576)
     expect(config.frameRate).toBe(24)
@@ -301,23 +302,30 @@ describe('recorder config and preview selection', () => {
     expect(() => resolveConfig({ maxDurationSeconds: 1.5 })).toThrow(/positive integer/)
     expect(() => resolveConfig({ frameRate: 31 })).toThrow(/frameRate must be an integer/)
     expect(() => resolveConfig({ outputWidth: 721 })).toThrow(/even integer/)
+    expect(() => resolveConfig({ outputSizeMode: 'custom' })).toThrow(/outputSizeMode/)
+    expect(resolveConfig({ outputSizeMode: 'fixed' }).outputSizeMode).toBe('fixed')
     expect(resolveConfig({ frameRate: 10 }).frameRate).toBe(10)
     expect(
       resolveConfig({
         frameRate: { get: () => 20 },
         outputWidth: { get: () => 1024 },
         outputHeight: { get: () => 768 },
+        outputSizeMode: { get: () => 'fixed' },
         maxDurationSeconds: { get: () => 45 },
       }).frameRate,
     ).toBe(20)
+    expect(resolveConfig({ outputSizeMode: { get: () => 'fixed' } }).outputSizeMode).toBe('fixed')
     expect(resolveConfig({ maxDurationSeconds: { get: () => 45 } }).maxDurationSeconds).toBe(45)
     const schemaDefaults = Config({})
     expect(schemaDefaults.frameRate.get()).toBe(24)
+    expect(schemaDefaults.outputSizeMode.get()).toBe('native')
     expect(schemaDefaults.outputWidth.get()).toBe(720)
     expect(schemaDefaults.outputHeight.get()).toBe(576)
     expect(schemaDefaults.maxDurationSeconds.get()).toBeUndefined()
     expect(Config({ maxDurationSeconds: 61 }).maxDurationSeconds.get()).toBe(61)
+    expect(Config({ outputSizeMode: 'fixed' }).outputSizeMode.get()).toBe('fixed')
     expect(() => Config({ frameRate: 31 })).toThrow()
+    expect(() => Config({ outputSizeMode: 'custom' })).toThrow()
     expect(() => Config({ maxDurationSeconds: 0 })).toThrow()
   })
 
@@ -479,8 +487,12 @@ describe('RecordingManager lifecycle', () => {
     expect(stopped.state).toBe('saved')
     expect(stopped.output?.gif).toContain(join('.dsh', 'design', 'recordings'))
     const metadata = JSON.parse(await readFile(stopped.output!.metadata!, 'utf8'))
-    expect(metadata.captureMethod).toBe('wgc-dsh-preview')
+    expect(metadata.captureMethod).toBe('wgc-dsh-window')
     expect(metadata.fps).toBe(24)
+    expect(metadata.width).toBe(1400)
+    expect(metadata.height).toBe(900)
+    expect(metadata.sourceWidth).toBe(1400)
+    expect(metadata.sourceHeight).toBe(900)
     expect(metadata.bytes).toBe(stopped.output?.bytes)
     const serialized = JSON.stringify(metadata)
     expect(serialized).not.toContain('Demo · Window')
@@ -490,8 +502,13 @@ describe('RecordingManager lifecycle', () => {
     expect(
       await readFile(stopped.output!.gif!).then((value) => value.subarray(0, 3).toString()),
     ).toBe('GIF')
-    expect(harness.getEncoderRequest()?.sourceWidth).toBe(640)
-    expect(harness.getEncoderRequest()?.sourceHeight).toBe(360)
+    expect(harness.spawnCalls[0]!.join(' ')).toContain('crop=1400:900:0:0')
+    expect(harness.getEncoderRequest()).toMatchObject({
+      sourceWidth: 1400,
+      sourceHeight: 900,
+      outputWidth: 1400,
+      outputHeight: 900,
+    })
     const again = await harness.manager.execute(
       { operation: 'stop', recordingId: started.recordingId },
       { agent: harness.agent },
@@ -507,8 +524,6 @@ describe('RecordingManager lifecycle', () => {
 
   it('applies live settings changes to subsequent recordings', async () => {
     let current = resolveConfig({
-      outputWidth: 720,
-      outputHeight: 576,
       maxOutputBytes: 20_000_000,
       frameRate: 24,
     })
@@ -524,13 +539,16 @@ describe('RecordingManager lifecycle', () => {
     )
     expect(first.state).toBe('saved')
     expect(harness.getEncoderRequest()).toMatchObject({
-      outputWidth: 720,
-      outputHeight: 576,
+      sourceWidth: 1400,
+      sourceHeight: 900,
+      outputWidth: 1400,
+      outputHeight: 900,
       maxOutputBytes: 20_000_000,
       frameRate: 24,
     })
     expect(harness.spawnCalls[0]).not.toContain('-t')
     current = resolveConfig({
+      outputSizeMode: 'fixed',
       outputWidth: 1024,
       outputHeight: 768,
       maxOutputBytes: 5_000_000,
@@ -558,6 +576,45 @@ describe('RecordingManager lifecycle', () => {
     })
     const metadata = JSON.parse(await readFile(stopped.output!.metadata!, 'utf8'))
     expect(metadata.fps).toBe(20)
+    expect(metadata.width).toBe(1024)
+    expect(metadata.height).toBe(768)
+    expect(metadata.sourceWidth).toBe(1400)
+    expect(metadata.sourceHeight).toBe(900)
+  })
+
+  it('captures full native window pixels and rounds odd native edges down to even', async () => {
+    const window: NativeWindow = {
+      hwnd: '4242',
+      title: 'DeepSeek Harness',
+      className: 'Chrome_WidgetWin_1',
+      processId: 1,
+      executablePath: process.execPath,
+      clientX: 0,
+      clientY: 0,
+      clientWidth: 1399,
+      clientHeight: 901,
+      visible: true,
+      minimized: false,
+    }
+    const harness = await makeHarness({ windows: [window] })
+    const started = await harness.manager.execute(
+      { operation: 'start', requestId: 'native-odd' },
+      { agent: harness.agent },
+    )
+    expect(started.state).toBe('recording')
+    expect(harness.spawnCalls[0]!.join(' ')).toContain('crop=1399:901:0:0')
+    const stopped = await harness.manager.execute(
+      { operation: 'stop', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    expect(stopped.state).toBe('saved')
+    expect(harness.getEncoderRequest()).toMatchObject({
+      sourceWidth: 1399,
+      sourceHeight: 901,
+      outputWidth: 1398,
+      outputHeight: 900,
+    })
+    expect(stopped.output).toMatchObject({ width: 1398, height: 900 })
   })
 
   it('keeps recording without a default duration cutoff', async () => {
@@ -1147,7 +1204,7 @@ describe('RecordingManager lifecycle', () => {
       { agent: harness.agent },
     )
     expect(started.state).toBe('recording')
-    expect(harness.spawnCalls[0]!.join(' ')).toContain('crop=1200:600:200:200')
+    expect(harness.spawnCalls[0]!.join(' ')).toContain('crop=2400:1600:0:0')
     const cancelled = await harness.manager.execute(
       { operation: 'cancel', recordingId: started.recordingId },
       { agent: harness.agent },

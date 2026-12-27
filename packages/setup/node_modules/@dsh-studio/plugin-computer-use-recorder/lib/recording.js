@@ -291,6 +291,13 @@ export class RecordingManager {
                 : elapsed - trimStartMs;
             const expectedDurationMs = Math.max(frameMs, Math.round(availableDurationMs / frameMs) * frameMs);
             const geometry = record.geometry;
+            const fixed = record.config.outputSizeMode === 'fixed';
+            const outputWidth = fixed
+                ? record.config.outputWidth
+                : Math.max(2, Math.floor(geometry.crop.width / 2) * 2);
+            const outputHeight = fixed
+                ? record.config.outputHeight
+                : Math.max(2, Math.floor(geometry.crop.height / 2) * 2);
             const encoded = await this.#deps.encoder.encode({
                 ffmpeg: record.runtime.ffmpeg,
                 gifski: record.runtime.gifski,
@@ -302,8 +309,8 @@ export class RecordingManager {
                 trimStartMs,
                 frameRate: record.config.frameRate,
                 maxOutputBytes: record.config.maxOutputBytes,
-                outputWidth: record.config.outputWidth,
-                outputHeight: record.config.outputHeight,
+                outputWidth,
+                outputHeight,
                 maxAttempts: record.config.maxEncodeAttempts,
                 deadlineMs: record.config.finalizationTimeoutMs,
             });
@@ -536,25 +543,31 @@ export class RecordingManager {
                 : 'Several DSH windows are ambiguous.');
         }
         const window = candidates[0];
-        const crop = {
+        const previewCrop = {
             x: Math.max(0, Math.round(rect.x * dpr)),
             y: Math.max(0, Math.round(rect.y * dpr)),
             width: Math.max(2, Math.round(rect.width * dpr)),
             height: Math.max(2, Math.round(rect.height * dpr)),
         };
+        if (previewCrop.x + previewCrop.width > window.clientWidth + 2 ||
+            previewCrop.y + previewCrop.height > window.clientHeight + 2) {
+            throw new RecorderError('geometry_unverifiable', 'Preview lies outside the DSH client area.');
+        }
+        const crop = {
+            x: 0,
+            y: 0,
+            width: window.clientWidth,
+            height: window.clientHeight,
+        };
         const pixels = crop.width * crop.height;
         if (pixels > this.#config().maxCapturePixels) {
-            throw new RecorderError('capture_too_large', 'Preview crop exceeds the capture pixel limit.');
-        }
-        if (crop.x + crop.width > window.clientWidth + 2 ||
-            crop.y + crop.height > window.clientHeight + 2) {
-            throw new RecorderError('geometry_unverifiable', 'Preview crop lies outside the DSH client area.');
+            throw new RecorderError('capture_too_large', 'Window exceeds the capture pixel limit.');
         }
         return {
             hwnd: window.hwnd,
             crop,
-            sourceWidth: window.clientWidth,
-            sourceHeight: window.clientHeight,
+            sourceWidth: crop.width,
+            sourceHeight: crop.height,
         };
     }
     async #tick(record) {

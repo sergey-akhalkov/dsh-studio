@@ -25,19 +25,23 @@ The capture command uses an explicit HWND and the filter chain:
 
 `gfxcapture` → `hwdownload`/`bgra` → `fps=<frameRate>` → `crop` → `yuv444p` → FFV1/Matroska
 
-The crop is applied before the FFV1 encoder, so surrounding chat is never written as persistent media. The real system
-cursor is excluded; DSH's rendered pointer and click overlay remain in the captured window pixels. The capture command
+It captures the whole DSH client area at its native physical pixel dimensions; the preview rectangle is used to locate
+and validate that window, not to crop the recording. The real system cursor is excluded; DSH's rendered preview,
+pointer and click overlays remain in the captured window pixels. Because chat and sidebars are part of the window,
+keep secrets and unrelated private content out of view during a take. The capture command
 sets `capture_border=0` so the client-area crop remains aligned, and `display_border=1` so the visible capture frame is
 retained rather than silently suppressed. The configured
 runtime is a pinned FFmpeg build with the `dup_frames` option, which keeps static windows flowing; a static recording
 may therefore contain one coalesced GIF image that represents the full logical duration.
 
 On stop, FFmpeg decodes the complete stage, scales to each candidate dimension and pipes YUV4MPEG to gifski. Candidate
-dimensions start at the configured output width×height (default 720×576), then 1.0, 0.85, 0.70, 0.55, 0.40 and a
-240 px long-edge floor, with quality levels 100, 90 and 80 at each dimension. Motion and lossy quality stay at 100. Every candidate is
-closed, measured against the effective cap (default 20,000,000 bytes), parsed as a complete GIF and checked for the
-expected dimensions, non-looping output and full duration. The first valid candidate is published; if none fits,
-`size_budget_unreachable` is returned without a shortened or oversized file.
+dimensions start at the effective output size: the native DSH window pixel dimensions by default, or the configured
+fixed width×height. From there they try 1.0, 0.85, 0.70, 0.55, 0.40 and a 240 px long-edge floor, with quality levels
+100, 90 and 80 at each dimension. Motion and lossy quality stay at 100. Every candidate is closed, measured against
+the effective cap (default 20,000,000 bytes), parsed as a complete GIF and checked for the expected dimensions,
+non-looping output and full duration. The first valid candidate is published; if none fits, `size_budget_unreachable`
+is returned without a shortened or oversized file. The raw capture is never pre-resized; only the final GIF is
+adapted, starting at full target size and quality 100.
 
 Before encoding, one bounded FFmpeg `blackdetect` pass inspects the closed stage. A leading all-black startup span is
 trimmed from the input and excluded from the expected duration; a stage that is black for its whole duration fails with
@@ -46,8 +50,9 @@ duration.
 
 ## Limits
 
-Defaults and ceilings are in `src/host/config.ts`: no default duration cutoff, 20,000,000 output bytes,
-720×576 default output (240–1440 even edges), 24 fps default output (10–30 fps), 2 concurrent recordings, 1 GiB
+Defaults and ceilings are in `src/host/config.ts`: native window output by default (fixed mode 720×576 with
+240–1440 even edges), no default duration cutoff, 20,000,000 output bytes, 24 fps default output (10–30 fps),
+2 concurrent recordings, 1 GiB
 staging per recording, 8,294,400 capture pixels and 18 encode attempts. An optional `maxDurationSeconds` setting
 takes a positive integer and is empty by default; clearing it removes the limit again. A per-call
 `maxDurationSeconds` may set a limit when none is configured or lower a configured limit. FFmpeg receives `-t`
@@ -57,13 +62,14 @@ as a partial success.
 ## Plugin settings
 
 The plugin detail page under **Settings → Plugins → Computer Use recorder** renders its own Configure form through
-the `plugins.row.config` slot for both the setup row and the standalone row. Width, height, maximum weight, frame
-rate and optional maximum duration are volatile profile-row fields. Defaults are 720 px width, 576 px height, 20 MB
-(20,000,000 bytes), 24 fps and empty duration (no limit); width and height accept even values 240–1440, weight
-accepts 0.1–20 MB, frame rate accepts 10–30 fps, and duration accepts a positive integer number of seconds or empty.
-Clearing a saved duration unsets the row field. Saving applies the new values to subsequent recordings without
-restarting DSH. The DSH preview keeps its own CSS size; only the encoded GIF is rendered at the configured
-width×height.
+the `plugins.row.config` slot for both the setup row and the standalone row. Output-size mode, fixed width/height,
+maximum weight, frame rate and optional maximum duration are volatile profile-row fields. Output-size mode defaults
+to `native` (the DSH window's real pixel dimensions); `fixed` uses width and height, whose defaults are 720×576.
+Other defaults are 20 MB (20,000,000 bytes), 24 fps and empty duration (no limit); width and height accept even
+values 240–1440, weight accepts 0.1–20 MB, frame rate accepts 10–30 fps, and duration accepts a positive integer
+number of seconds or empty. Clearing a saved duration unsets the row field. Saving applies the new values to
+subsequent recordings without restarting DSH. The DSH preview keeps its own CSS size; only the final GIF output is
+sized by the mode/fixed dimensions.
 
 ## Storage and cleanup
 
@@ -75,7 +81,7 @@ Paths are resolved from the invoking workspace:
 
 Staging uses a hidden sibling directory and an atomic no-replace rename. Path traversal, invalid recording IDs,
 collisions, unsafe symbolic links and missing workspace context are refused. Metadata contains media/timing/cadence,
-adaptation attempts, runtime versions and `captureMethod: "wgc-dsh-preview"`, but no window titles, HWNDs, session
+adaptation attempts, runtime versions and `captureMethod: "wgc-dsh-window"`, but no window titles, HWNDs, session
 text, action arguments, credentials or absolute machine paths. Cleanup only touches verified owned staging under the
 workspace.
 
@@ -93,7 +99,8 @@ successful artifact.
 The Host lifecycle, GIF parser, candidate ladder, storage and packaged runtime resolution have unit coverage. A
 disposable WinForms window was captured end to end through the real packaged FFmpeg/gifski pipeline (moving and
 static 2 s clips); a 24 fps stage encoded at 720×576 with exact 48-frame duration. Unit coverage includes the Config
-schema, no default duration cutoff, explicit configured and per-call limits, live per-recording settings snapshots,
-the settings page, and changed-only set/unset operations. A live DSH Desktop
-take on Windows 11 x64 saved a GIF with pointer, click, double-click, drag and scroll feedback; DPI/zoom variants,
-multi-session acceptance and the full Windows matrix remain pending; see [workflow.md](workflow.md).
+schema, native/fixed output modes, no default duration cutoff, explicit configured and per-call limits, live
+per-recording settings snapshots, the settings page, and changed-only set/unset operations. Live DSH Desktop takes
+saved GIFs with pointer/click feedback; an experimental native full-window capture of the live DSH window at
+1718×1391 encoded to a readable 1718×1390 GIF at quality 100. DPI/zoom variants, multi-session acceptance and the
+full Windows matrix remain pending; see [workflow.md](workflow.md).

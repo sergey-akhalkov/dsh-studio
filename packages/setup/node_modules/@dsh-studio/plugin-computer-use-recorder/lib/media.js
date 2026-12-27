@@ -48,7 +48,7 @@ function cropNumbers(crop) {
 export function buildCaptureArgs(hwnd, cropInput, stagePath, config, maxDurationSeconds = config.maxDurationSeconds) {
     const crop = cropNumbers(cropInput);
     const graph = [
-        // The preview rectangle is in client-area coordinates, so decorations stay excluded (capture_border=0).
+        // The client-area rectangle excludes window decorations (capture_border=0).
         // The visible capture frame is retained explicitly; no borderless-capture request is made.
         `gfxcapture=hwnd=${hwnd}:max_framerate=${config.frameRate}:capture_cursor=0:capture_border=0:display_border=1:dup_frames=1`,
         'hwdownload',

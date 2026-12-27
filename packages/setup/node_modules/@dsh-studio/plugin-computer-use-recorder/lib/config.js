@@ -1,5 +1,5 @@
 import z from '@deepseek-ai/schemastery';
-import { DEFAULT_CONFIG, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, HARD_MAX_OUTPUT_BYTES, MAX_OUTPUT_EDGE, MAX_OUTPUT_FPS, MIN_OUTPUT_BYTES, MIN_OUTPUT_EDGE, MIN_OUTPUT_FPS, OUTPUT_FPS, } from './contracts.js';
+import { DEFAULT_CONFIG, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_SIZE_MODE, DEFAULT_OUTPUT_WIDTH, HARD_MAX_OUTPUT_BYTES, MAX_OUTPUT_EDGE, MAX_OUTPUT_FPS, MIN_OUTPUT_BYTES, MIN_OUTPUT_EDGE, MIN_OUTPUT_FPS, OUTPUT_FPS, } from './contracts.js';
 function record(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value)
         ? value
@@ -39,12 +39,22 @@ export function unwrapRecordingConfig(rawInput) {
         'maxOutputBytes',
         'outputWidth',
         'outputHeight',
+        'outputSizeMode',
         'frameRate',
         'maxDurationSeconds',
     ]) {
         raw[key] = readVolatile(raw[key]);
     }
     return raw;
+}
+function outputSizeModeIn(raw) {
+    const value = raw.outputSizeMode;
+    if (value === undefined)
+        return DEFAULT_OUTPUT_SIZE_MODE;
+    if (value !== 'native' && value !== 'fixed') {
+        throw new Error("computer-use-recorder: outputSizeMode must be 'native' or 'fixed'");
+    }
+    return value;
 }
 function evenEdgeIn(raw, name, fallback) {
     const value = integerIn(raw, name, fallback, MIN_OUTPUT_EDGE, MAX_OUTPUT_EDGE);
@@ -59,6 +69,7 @@ export function resolveConfig(rawInput) {
     return {
         frameRate: integerIn(raw, 'frameRate', OUTPUT_FPS, MIN_OUTPUT_FPS, MAX_OUTPUT_FPS),
         maxDurationSeconds: optionalDurationIn(raw),
+        outputSizeMode: outputSizeModeIn(raw),
         maxOutputBytes: integerIn(raw, 'maxOutputBytes', DEFAULT_CONFIG.maxOutputBytes, MIN_OUTPUT_BYTES, HARD_MAX_OUTPUT_BYTES),
         outputWidth: evenEdgeIn(raw, 'outputWidth', DEFAULT_OUTPUT_WIDTH),
         outputHeight: evenEdgeIn(raw, 'outputHeight', DEFAULT_OUTPUT_HEIGHT),
@@ -77,6 +88,11 @@ export function resolveConfig(rawInput) {
  * volatile so they appear in the Plugins settings form and update live.
  */
 const configSchema = z.object({
+    outputSizeMode: z
+        .union([z.const('native'), z.const('fixed')])
+        .default(DEFAULT_OUTPUT_SIZE_MODE)
+        .volatile()
+        .description('GIF size: native uses the DSH window pixel size; fixed uses output width x height'),
     outputWidth: z
         .number()
         .step(2)

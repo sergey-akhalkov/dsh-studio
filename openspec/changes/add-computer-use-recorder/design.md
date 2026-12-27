@@ -4,7 +4,7 @@
 
 See `proposal.md` for motivation.
 
-This revision was prepared by Codex and is design-only. The selected architecture is Windows Graphics Capture of the existing DSH Desktop window, cropped to its visible preview picture. No implementation, capture PoC, benchmark, packaging validation, or platform acceptance has been performed.
+The selected architecture is Windows Graphics Capture of the existing DSH Desktop window at its native physical pixel dimensions. The visible DSH window, including chat/sidebars, the preview and pointer overlays, is recorded; only the final GIF is compressed/adapted to fit the byte cap.
 
 ### Evidence and its limits
 
@@ -33,16 +33,16 @@ Upstream documentation verifies the following component capabilities:
 - gifski accepts a YUV4MPEG pipe from FFmpeg and supports spatial and quality controls; its estimated output size is not a hard size guarantee. Release 1.34.0 is a concrete published baseline for qualification. [gifski usage](https://github.com/ImageOptim/gifski/blob/main/README.md), [gifski 1.34.0](https://github.com/ImageOptim/gifski/releases/tag/1.34.0).
 - Video-frame callbacks expose presentation-related counters and timing, but do not by themselves prove that native capture contains the complete composited window. [Video-frame callback API](https://developer.mozilla.org/en-US/docs/Web/API/HTMLVideoElement/requestVideoFrameCallback).
 
-The selected design follows from those facts. Reliable session mapping, complete occlusion detection for supported layouts, accurate physical crop coordinates, and sustained capture remain implementation acceptance gates.
+The selected design follows from those facts. Reliable session mapping, complete occlusion detection for supported layouts, accurate native window bounds, readable output and sustained capture remain implementation acceptance gates.
 
 ## Goals / Non-Goals
 
 **Goals:**
 
-- Preserve the visible preview composition, including pointer travel, single and double clicks, drag feedback, scroll-related feedback, and reduced-motion/static presentation.
+- Preserve readable visible DSH content and preview interaction presentation, including pointer travel, single and double clicks, drag feedback, scroll-related feedback, and reduced-motion/static presentation.
 - Capture continuously between successful start and explicit stop, including pauses between Computer Use calls within the same turn.
-- Produce a configurable logical timeline (default 24 fps, 10–30), default 720×576 output, and a GIF no larger than 20,000,000 bytes; expose these controls plus an optional maximum duration (empty by default = no limit) in the plugin's own Configure page.
-- Keep every persistent media intermediate restricted to the preview picture.
+- Produce a configurable logical timeline (default 24 fps, 10–30), native DSH window pixels by default (fixed output fallback 720×576), and a GIF no larger than 20,000,000 bytes; expose output mode/size, weight, cadence and optional maximum duration (empty by default = no limit) in the plugin's own Configure page.
+- Keep every persistent media intermediate local to the workspace and treat the whole DSH window as sensitive content.
 - Use normal plugin integration and setup/profile configuration with no DSH source changes.
 - Reject uncertain ownership, unsupported layouts, or capture restrictions rather than recording an unintended source; tolerate presentation cadence dips.
 
@@ -57,15 +57,15 @@ The selected design follows from those facts. Reliable session mapping, complete
 
 ## Decisions
 
-### 1. Capture the composited preview through the DSH window
+### 1. Capture the whole DSH window natively
 
 Use this pipeline:
 
-`DSH Desktop window → FFmpeg gfxcapture/WGC → fixed preview crop → configured-fps FFV1/Matroska staging → FFmpeg spatial conversion/Y4M pipe → gifski → independent validation → GIF and metadata`
+`DSH Desktop window → FFmpeg gfxcapture/WGC at native client pixels → configured-fps FFV1/Matroska staging → FFmpeg spatial conversion/Y4M pipe → gifski → independent validation → GIF and metadata`
 
-WGC records the window's rendered pixels. Within the preview picture, those pixels already combine the video and the React/CSS pointer and interaction layers. The recorder therefore preserves the built-in presentation without recreating its animation logic.
+WGC records the window's rendered pixels, including the DSH interface, preview and React/CSS pointer/interaction layers. The recorder preserves that presentation without upscaling the smaller preview panel and without recreating animation logic. The preview still supplies the session target and health signal.
 
-The full DSH window necessarily exists transiently in native capture surfaces. Crop before writing any media file; never persist or expose a full-window recording, full-window diagnostic image, or chat-area frame. Discard all unpublished output if the crop becomes invalid.
+The whole DSH window enters private workspace-local staging; only the encoded GIF and sanitized metadata are published. Recordings intentionally include visible DSH content, so chat and sidebars may contain secrets or unrelated private data: keep them out of view during a take. Discard all unpublished staging on failure/cancel.
 
 Disable capture of the real system cursor so it does not add a second pointer over the DSH-rendered pointer. Retain the operating-system capture indicator using the selected build's explicit border option. Do not request border suppression or additional capture access.
 
@@ -122,7 +122,7 @@ A compatibility adapter is accepted only with fixtures and Windows acceptance fo
 
 `start` accepts an optional opaque target selector or an exact visible label. With no selector, exactly one eligible preview must exist. Multiple matches return `target_required`; zero matches return `preview_unavailable`. Labels are not authorization credentials. Once selected, the preview's identity and observer generation remain fixed; never retarget after replacement or dismissal.
 
-### 4. Map HWND, DPI, zoom, and the crop explicitly
+### 4. Map HWND, DPI, zoom and native window bounds explicitly
 
 The native locator queries candidate top-level DSH windows, their process identity, client-area geometry, visibility, minimized state, and relevant display scaling. It performs no elevation or UI interaction.
 
@@ -136,18 +136,18 @@ The coordinate transform must account for:
 - The actual WGC frame origin and dimensions for the pinned capture configuration.
 - Fractional CSS coordinates and inward pixel rounding.
 
-Use the picture surface's supported clipping boundary, excluding panel shadow, resize handles, and controls outside the picture. Do not assume that multiplying by `devicePixelRatio` alone is correct.
+Use preview geometry to verify that the preview lies inside the matched DSH client area and to monitor its health. Capture the full client area at native physical pixels; do not assume that multiplying by `devicePixelRatio` alone is correct.
 
-The crop is fixed for the entire recording. Changing the preview rectangle, Desktop window position or size, display, DPI, zoom, fullscreen state, or relevant clipping geometry fails the recording. The initial implementation deliberately does not follow moving geometry.
+The capture rectangle is fixed for the entire recording. Changing the preview rectangle, Desktop window position or size, display, DPI, zoom, fullscreen state, or relevant clipping geometry fails the recording. The initial implementation deliberately does not follow moving geometry.
 
-A visible caption intersects the picture and cannot be removed by a rectangular crop without losing application content. Therefore:
+A visible caption signals preview hover/focus and invalidates preview health. Therefore:
 
 - Require the panel not to be hovered or focused at start.
 - Require caption/close chrome to remain hidden.
 - If hover or focus reveals chrome, fail and discard unpublished output.
-- Do not hide chrome with injected CSS or crop away the application's lower content.
+- Do not hide chrome with injected CSS or bypass preview health for capture.
 
-Preview dimensions are a source-quality limit. The skill recommends enlarging the preview toward its 720 CSS-pixel maximum before starting, while the encoded GIF uses its own width×height (default 720×576, configurable even edges 240–1440). The default 360 CSS-pixel preview may make text difficult to read. Physical pixels depend on scaling, and upscaling cannot restore detail absent from the preview.
+Preview CSS size no longer limits recorded resolution: the raw capture uses the DSH window's native physical pixels. Output mode defaults to native window size; fixed mode uses width×height (even edges 240–1440, fallback 720×576). The final GIF encoder starts at full target size, quality 100 and may adapt only its own output to fit the byte cap. This keeps DSH text readable instead of upscaling a 360 px preview.
 
 ### 5. Require visibility and continuous health
 
@@ -214,7 +214,7 @@ Do not impose hard cadence thresholds. Low cadence, presentation gaps or a trans
 
 Repeated pixels are valid for static content. Normal sampling of a healthy 30 fps preview into the configured frame rate is also valid. Repeating stale frames to conceal a stalled source, deleting slow intervals, or speeding playback is not.
 
-FFmpeg's duplicate-frame behavior must be explicitly understood for the pinned build. Do not count synthetic startup black frames as successful capture. Start the recording interval only after preflight and the first valid cropped frame. The tool returns that actual start time.
+FFmpeg's duplicate-frame behavior must be explicitly understood for the pinned build. Do not count synthetic startup black frames as successful capture. Start the recording interval only after preflight and the first valid captured frame. The tool returns that actual start time.
 
 Stop ends at the next configured frame boundary. Playback duration must match the admitted interval within one configured frame period. Do not add a final-frame hold, omit thinking pauses, or concatenate separate recording blocks.
 
@@ -222,7 +222,7 @@ Acceptance uses timed moving fixtures, not only file headers: inspect decoded GI
 
 ### 8. Stage losslessly and adapt only spatial properties
 
-Write cropped configured-fps video to FFV1 in Matroska using a lossless pixel format supported by the qualified build. Keep all timestamps and the full admitted duration. No PNG/JPEG frame files or screenshot attachment pipeline is involved.
+Write native-window configured-fps video to FFV1 in Matroska using a lossless pixel format supported by the qualified build. Keep all timestamps and the full admitted duration. No PNG/JPEG frame files or screenshot attachment pipeline is involved.
 
 On stop:
 
@@ -236,7 +236,7 @@ On stop:
 
 Use a bounded spatial ladder:
 
-- Begin at the configured output width×height (default 720×576), exactly as selected in plugin settings.
+- Begin at native DSH window pixels by default, or the configured fixed width×height when fixed output mode is selected.
 - Try each distinct dimension at multipliers `1.0`, `0.85`, `0.70`, `0.55`, `0.40`, and finally a 240-pixel long edge.
 - At each dimension try spatial/lossy quality levels 100, 90, and 80.
 - Keep motion quality at its maximum so adaptation does not intentionally smear interaction motion.
@@ -279,11 +279,12 @@ Defaults and hard bounds:
 | `frameRate` | 24 | Integer 10–30; volatile plugin setting; no per-call override |
 | `maxDurationSeconds` | empty (unset; no limit) | Optional positive integer, volatile plugin setting; blank unsets; calls may set a limit when unset or only lower the configured value |
 | `maxOutputBytes` | 20000000 | Integer 65536–20000000; volatile plugin setting (UI 0.1–20 MB); calls may only lower it |
-| `outputWidth` | 720 | Even integer 240–1440; volatile plugin setting |
-| `outputHeight` | 576 | Even integer 240–1440; volatile plugin setting |
+| `outputSizeMode` | native | `native` uses real DSH window pixel dimensions; `fixed` uses width×height |
+| `outputWidth` | 720 | Fixed-mode fallback; even integer 240–1440; volatile plugin setting |
+| `outputHeight` | 576 | Fixed-mode fallback; even integer 240–1440; volatile plugin setting |
 | `maxConcurrentRecordings` | 2 | Integer 1–2 per Host |
 | `maxStagingBytes` | 1073741824 | At most 1 GiB per recording |
-| `maxCapturePixels` | 8294400 | At most 8,294,400 cropped pixels per frame |
+| `maxCapturePixels` | 8294400 | At most 8,294,400 captured window pixels per frame |
 | `preflightTimeoutMs` | 10000 | Fixed initial implementation bound |
 | `finalizationTimeoutMs` | 120000 | Fixed initial implementation bound |
 | `reportIntervalMs` | 250 | Maximum normal health-report interval |
@@ -323,7 +324,7 @@ Use private, randomly named staging under the same output parent, with an owners
 
 Versioned metadata contains:
 
-- Recording ID and `captureMethod: "wgc-dsh-preview"`.
+- Recording ID and `captureMethod: "wgc-dsh-window"`.
 - Relative artifact filename and MIME type.
 - Source CSS/physical dimensions and final dimensions.
 - Logical fps, logical frame count, GIF image-block count, and playback duration.
@@ -403,7 +404,7 @@ Future Windows acceptance uses a disposable DSH profile and sanitized applicatio
 - App-cast 15 fps and 30 fps previews, source stalls, and renderer throttling; low cadence or gaps never reject a preview or destroy a take, and the output timeline stays at the configured frame rate (24 fps by default).
 - Continuous recording across Computer Use call boundaries.
 - Decoded pointer travel, single/double clicks, drag, scroll, and reduced-motion/static feedback.
-- Full-duration configured-fps playback, default 720×576 output, and measured output at or below 20,000,000 bytes.
+- Full-duration configured-fps playback, native DSH window pixels by default, readable decoded DSH text, fixed-mode output when selected, and measured output at or below 20,000,000 bytes.
 - Spatial adaptation and explicit failure when no candidate fits.
 - Offline packaged runtimes and missing/corrupt runtime diagnostics.
 - Cancellation, limits, atomic storage, ownership, and cleanup.

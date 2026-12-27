@@ -48,6 +48,7 @@ window.__ModuleLoader__.load({
     var MAX_OUTPUT_EDGE = 1440;
     var DEFAULT_OUTPUT_WIDTH = 720;
     var DEFAULT_OUTPUT_HEIGHT = 576;
+    var DEFAULT_OUTPUT_SIZE_MODE = "native";
     var DEFAULT_MAX_CONCURRENT = 2;
     var DEFAULT_MAX_STAGING_BYTES = 1073741824;
     var DEFAULT_MAX_CAPTURE_PIXELS = 8294400;
@@ -59,6 +60,7 @@ window.__ModuleLoader__.load({
     var DEFAULT_CONFIG = Object.freeze({
       frameRate: OUTPUT_FPS,
       maxOutputBytes: HARD_MAX_OUTPUT_BYTES,
+      outputSizeMode: DEFAULT_OUTPUT_SIZE_MODE,
       outputWidth: DEFAULT_OUTPUT_WIDTH,
       outputHeight: DEFAULT_OUTPUT_HEIGHT,
       maxConcurrentRecordings: DEFAULT_MAX_CONCURRENT,
@@ -286,6 +288,7 @@ window.__ModuleLoader__.load({
     function draftFromValues(value) {
       const record = isRecord(value) ? value : {};
       return {
+        sizeMode: record.outputSizeMode === "fixed" ? "fixed" : "native",
         width: numericField(record, "outputWidth", DEFAULT_OUTPUT_WIDTH),
         height: numericField(record, "outputHeight", DEFAULT_OUTPUT_HEIGHT),
         weight: typeof record.maxOutputBytes === "number" && Number.isFinite(record.maxOutputBytes) ? formatWeight(record.maxOutputBytes) : formatWeight(DEFAULT_CONFIG.maxOutputBytes),
@@ -307,8 +310,10 @@ window.__ModuleLoader__.load({
     }
     function validateRecorderSettings(draft) {
       const errors = {};
-      if (evenEdgeInvalid(draft.width.trim())) errors.width = true;
-      if (evenEdgeInvalid(draft.height.trim())) errors.height = true;
+      if (draft.sizeMode === "fixed") {
+        if (evenEdgeInvalid(draft.width.trim())) errors.width = true;
+        if (evenEdgeInvalid(draft.height.trim())) errors.height = true;
+      }
       if (weightBytes(draft) === void 0) errors.weight = true;
       const frameRate = draft.frameRate.trim();
       const frameRateNumber = Number(frameRate);
@@ -325,12 +330,15 @@ window.__ModuleLoader__.load({
       const errors = validateRecorderSettings(draft);
       if (Object.keys(errors).length > 0) return { ok: false, errors };
       const ops = [];
+      if (draft.sizeMode !== initial.sizeMode) {
+        ops.push({ op: "set", path: ["outputSizeMode"], value: draft.sizeMode });
+      }
       const width = Number(draft.width.trim());
-      if (width !== Number(initial.width.trim())) {
+      if (draft.sizeMode === "fixed" && width !== Number(initial.width.trim())) {
         ops.push({ op: "set", path: ["outputWidth"], value: width });
       }
       const height = Number(draft.height.trim());
-      if (height !== Number(initial.height.trim())) {
+      if (draft.sizeMode === "fixed" && height !== Number(initial.height.trim())) {
         ops.push({ op: "set", path: ["outputHeight"], value: height });
       }
       const bytes = weightBytes(draft);
@@ -349,7 +357,7 @@ window.__ModuleLoader__.load({
       return { ok: true, ops };
     }
     function sameRecorderSettingsDraft(left, right) {
-      return left.width.trim() === right.width.trim() && left.height.trim() === right.height.trim() && left.weight.trim() === right.weight.trim() && left.frameRate.trim() === right.frameRate.trim() && left.duration.trim() === right.duration.trim();
+      return left.sizeMode === right.sizeMode && left.width.trim() === right.width.trim() && left.height.trim() === right.height.trim() && left.weight.trim() === right.weight.trim() && left.frameRate.trim() === right.frameRate.trim() && left.duration.trim() === right.duration.trim();
     }
 
     // packages/plugin-computer-use-recorder/src/client/index.tsx
@@ -361,13 +369,17 @@ window.__ModuleLoader__.load({
       "@dsh-studio/plugin-computer-use-recorder#dsh-studio-computer-use-recorder"
     ];
     var EN = {
-      summary: "Resolution, file size, frame rate and duration for Computer Use recordings.",
+      summary: "Output size, file size, frame rate and duration for Computer Use recordings.",
       intro: "Recording settings for the Computer Use plugin. Saved values apply to new recordings without restarting DSH.",
+      sizeMode: "Output size",
+      sizeModeNative: "Window size (native)",
+      sizeModeFixed: "Specify resolution",
+      sizeModeHint: "Native records the whole DSH window at its actual pixel size. Fixed resolution uses the width and height below.",
       resolution: "Resolution",
       width: "Width, px",
-      widthHint: "GIF width in pixels, even number from 240 to 1440. Default: 720.",
+      widthHint: "Fixed-resolution GIF width in pixels, even number from 240 to 1440. Default: 720.",
       height: "Height, px",
-      heightHint: "GIF height in pixels, even number from 240 to 1440. Default: 576.",
+      heightHint: "Fixed-resolution GIF height in pixels, even number from 240 to 1440. Default: 576.",
       weight: "File size",
       weightHint: "Maximum GIF weight in megabytes, 0.1\u201320 MB. Default: 20 MB.",
       frameRate: "Frame rate",
@@ -382,7 +394,7 @@ window.__ModuleLoader__.load({
       unavailable: "The configuration form is not available. Reload the page and try again.",
       loading: "Loading settings\u2026",
       readOnly: "The profile is read-only; these settings cannot be changed here.",
-      note: "The GIF is rendered at the configured width \xD7 height; the DSH preview itself is not resized.",
+      note: "Native size records the whole DSH window at its physical pixel size; fixed mode uses width \xD7 height. The GIF encoder may compress or downscale the result to fit the weight limit.",
       "error.width": "Width must be an even integer from 240 to 1440 px.",
       "error.height": "Height must be an even integer from 240 to 1440 px.",
       "error.weight": "File size must be from 0.1 to 20 MB (for example 20 or 12.5).",
@@ -390,13 +402,17 @@ window.__ModuleLoader__.load({
       "error.duration": "Duration must be a positive integer number of seconds or empty."
     };
     var RU = {
-      summary: "\u0420\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u0435, \u0432\u0435\u0441, \u0444\u0440\u0435\u0439\u043C\u0440\u0435\u0439\u0442 \u0438 \u0434\u043B\u0438\u0442\u0435\u043B\u044C\u043D\u043E\u0441\u0442\u044C \u0437\u0430\u043F\u0438\u0441\u0435\u0439 Computer Use.",
+      summary: "\u0420\u0430\u0437\u043C\u0435\u0440 \u0432\u044B\u0432\u043E\u0434\u0430, \u0432\u0435\u0441, \u0444\u0440\u0435\u0439\u043C\u0440\u0435\u0439\u0442 \u0438 \u0434\u043B\u0438\u0442\u0435\u043B\u044C\u043D\u043E\u0441\u0442\u044C \u0437\u0430\u043F\u0438\u0441\u0435\u0439 Computer Use.",
       intro: "\u041D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u0437\u0430\u043F\u0438\u0441\u0438 \u043F\u043B\u0430\u0433\u0438\u043D\u0430 Computer Use. \u0421\u043E\u0445\u0440\u0430\u043D\u0451\u043D\u043D\u044B\u0435 \u0437\u043D\u0430\u0447\u0435\u043D\u0438\u044F \u043F\u0440\u0438\u043C\u0435\u043D\u044F\u044E\u0442\u0441\u044F \u043A \u043D\u043E\u0432\u044B\u043C \u0437\u0430\u043F\u0438\u0441\u044F\u043C \u0431\u0435\u0437 \u043F\u0435\u0440\u0435\u0437\u0430\u043F\u0443\u0441\u043A\u0430 DSH.",
+      sizeMode: "\u0420\u0430\u0437\u043C\u0435\u0440 GIF",
+      sizeModeNative: "\u0420\u0430\u0437\u043C\u0435\u0440 \u043E\u043A\u043D\u0430 (\u043D\u0430\u0442\u0438\u0432\u043D\u043E)",
+      sizeModeFixed: "\u0423\u043A\u0430\u0437\u0430\u0442\u044C \u0440\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u0435",
+      sizeModeHint: "\u041D\u0430\u0442\u0438\u0432\u043D\u043E \u0437\u0430\u043F\u0438\u0441\u044B\u0432\u0430\u0435\u0442 \u0432\u0441\u0451 \u043E\u043A\u043D\u043E DSH \u0432 \u0435\u0433\u043E \u0440\u0435\u0430\u043B\u044C\u043D\u044B\u0445 \u043F\u0438\u043A\u0441\u0435\u043B\u044F\u0445. \u042F\u0432\u043D\u043E\u0435 \u0440\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u0435 \u0438\u0441\u043F\u043E\u043B\u044C\u0437\u0443\u0435\u0442 \u0448\u0438\u0440\u0438\u043D\u0443 \u0438 \u0432\u044B\u0441\u043E\u0442\u0443 \u043D\u0438\u0436\u0435.",
       resolution: "\u0420\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u0435",
       width: "\u0428\u0438\u0440\u0438\u043D\u0430, px",
-      widthHint: "\u0428\u0438\u0440\u0438\u043D\u0430 GIF \u0432 \u043F\u0438\u043A\u0441\u0435\u043B\u044F\u0445, \u0447\u0451\u0442\u043D\u043E\u0435 \u0447\u0438\u0441\u043B\u043E \u043E\u0442 240 \u0434\u043E 1440. \u041F\u043E \u0443\u043C\u043E\u043B\u0447\u0430\u043D\u0438\u044E: 720.",
+      widthHint: "\u0428\u0438\u0440\u0438\u043D\u0430 GIF \u0432 \u0444\u0438\u043A\u0441\u0438\u0440\u043E\u0432\u0430\u043D\u043D\u043E\u043C \u0440\u0435\u0436\u0438\u043C\u0435, \u0447\u0451\u0442\u043D\u043E\u0435 \u0447\u0438\u0441\u043B\u043E \u043E\u0442 240 \u0434\u043E 1440. \u041F\u043E \u0443\u043C\u043E\u043B\u0447\u0430\u043D\u0438\u044E: 720.",
       height: "\u0412\u044B\u0441\u043E\u0442\u0430, px",
-      heightHint: "\u0412\u044B\u0441\u043E\u0442\u0430 GIF \u0432 \u043F\u0438\u043A\u0441\u0435\u043B\u044F\u0445, \u0447\u0451\u0442\u043D\u043E\u0435 \u0447\u0438\u0441\u043B\u043E \u043E\u0442 240 \u0434\u043E 1440. \u041F\u043E \u0443\u043C\u043E\u043B\u0447\u0430\u043D\u0438\u044E: 576.",
+      heightHint: "\u0412\u044B\u0441\u043E\u0442\u0430 GIF \u0432 \u0444\u0438\u043A\u0441\u0438\u0440\u043E\u0432\u0430\u043D\u043D\u043E\u043C \u0440\u0435\u0436\u0438\u043C\u0435, \u0447\u0451\u0442\u043D\u043E\u0435 \u0447\u0438\u0441\u043B\u043E \u043E\u0442 240 \u0434\u043E 1440. \u041F\u043E \u0443\u043C\u043E\u043B\u0447\u0430\u043D\u0438\u044E: 576.",
       weight: "\u0412\u0435\u0441 \u0444\u0430\u0439\u043B\u0430",
       weightHint: "\u041C\u0430\u043A\u0441\u0438\u043C\u0430\u043B\u044C\u043D\u044B\u0439 \u0432\u0435\u0441 GIF \u0432 \u043C\u0435\u0433\u0430\u0431\u0430\u0439\u0442\u0430\u0445, 0,1\u201320 \u041C\u0411. \u041F\u043E \u0443\u043C\u043E\u043B\u0447\u0430\u043D\u0438\u044E: 20 \u041C\u0411.",
       frameRate: "\u041A\u0430\u0434\u0440\u043E\u0432 \u0432 \u0441\u0435\u043A\u0443\u043D\u0434\u0443",
@@ -411,7 +427,7 @@ window.__ModuleLoader__.load({
       unavailable: "\u0424\u043E\u0440\u043C\u0430 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043A \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u0430. \u041E\u0431\u043D\u043E\u0432\u0438\u0442\u0435 \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0443 \u0438 \u043F\u043E\u043F\u0440\u043E\u0431\u0443\u0439\u0442\u0435 \u0441\u043D\u043E\u0432\u0430.",
       loading: "\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043A\u2026",
       readOnly: "\u041F\u0440\u043E\u0444\u0438\u043B\u044C \u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D \u0442\u043E\u043B\u044C\u043A\u043E \u0434\u043B\u044F \u0447\u0442\u0435\u043D\u0438\u044F; \u0438\u0437\u043C\u0435\u043D\u0438\u0442\u044C \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u0437\u0434\u0435\u0441\u044C \u043D\u0435\u043B\u044C\u0437\u044F.",
-      note: "GIF \u0444\u043E\u0440\u043C\u0438\u0440\u0443\u0435\u0442\u0441\u044F \u0432 \u0437\u0430\u0434\u0430\u043D\u043D\u043E\u043C \u0440\u0430\u0437\u043C\u0435\u0440\u0435 \u0448\u0438\u0440\u0438\u043D\u0430 \xD7 \u0432\u044B\u0441\u043E\u0442\u0430; \u0441\u0430\u043C\u043E \u043F\u0440\u0435\u0432\u044C\u044E DSH \u043D\u0435 \u0438\u0437\u043C\u0435\u043D\u044F\u0435\u0442\u0441\u044F.",
+      note: "\u041D\u0430\u0442\u0438\u0432\u043D\u044B\u0439 \u0440\u0435\u0436\u0438\u043C \u0437\u0430\u043F\u0438\u0441\u044B\u0432\u0430\u0435\u0442 \u0432\u0441\u0451 \u043E\u043A\u043D\u043E DSH \u0432 \u0435\u0433\u043E \u0444\u0438\u0437\u0438\u0447\u0435\u0441\u043A\u043E\u043C \u0440\u0430\u0437\u043C\u0435\u0440\u0435; \u0444\u0438\u043A\u0441\u0438\u0440\u043E\u0432\u0430\u043D\u043D\u044B\u0439 \u2014 \u0448\u0438\u0440\u0438\u043D\u0443 \xD7 \u0432\u044B\u0441\u043E\u0442\u0443. GIF-\u044D\u043D\u043A\u043E\u0434\u0435\u0440 \u043C\u043E\u0436\u0435\u0442 \u0441\u0436\u0438\u043C\u0430\u0442\u044C \u0438\u043B\u0438 \u0443\u043C\u0435\u043D\u044C\u0448\u0430\u0442\u044C \u0438\u0442\u043E\u0433\u043E\u0432\u044B\u0439 GIF, \u0447\u0442\u043E\u0431\u044B \u0443\u043B\u043E\u0436\u0438\u0442\u044C\u0441\u044F \u0432 \u043B\u0438\u043C\u0438\u0442 \u0432\u0435\u0441\u0430.",
       "error.width": "\u0428\u0438\u0440\u0438\u043D\u0430 \u0434\u043E\u043B\u0436\u043D\u0430 \u0431\u044B\u0442\u044C \u0447\u0451\u0442\u043D\u044B\u043C \u0446\u0435\u043B\u044B\u043C \u0447\u0438\u0441\u043B\u043E\u043C \u043E\u0442 240 \u0434\u043E 1440 px.",
       "error.height": "\u0412\u044B\u0441\u043E\u0442\u0430 \u0434\u043E\u043B\u0436\u043D\u0430 \u0431\u044B\u0442\u044C \u0447\u0451\u0442\u043D\u044B\u043C \u0446\u0435\u043B\u044B\u043C \u0447\u0438\u0441\u043B\u043E\u043C \u043E\u0442 240 \u0434\u043E 1440 px.",
       "error.weight": "\u0412\u0435\u0441 \u0444\u0430\u0439\u043B\u0430 \u0434\u043E\u043B\u0436\u0435\u043D \u0431\u044B\u0442\u044C \u043E\u0442 0,1 \u0434\u043E 20 \u041C\u0411 (\u043D\u0430\u043F\u0440\u0438\u043C\u0435\u0440 20 \u0438\u043B\u0438 12,5).",
@@ -491,6 +507,7 @@ window.__ModuleLoader__.load({
       const updateDraft = (field, value) => {
         setDraft((current) => ({ ...current, [field]: value }));
         setErrors((current) => {
+          if (field === "sizeMode") return {};
           if (current[field] === void 0) return current;
           const next = { ...current };
           delete next[field];
@@ -533,6 +550,25 @@ window.__ModuleLoader__.load({
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: CSS }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-recorder-settings__intro", children: t("intro") }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-recorder-settings__field", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", { className: "dsh-recorder-settings__label", htmlFor: fieldId("sizeMode"), children: t("sizeMode") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+            "select",
+            {
+              id: fieldId("sizeMode"),
+              className: "dsh-recorder-settings__input",
+              value: draft.sizeMode,
+              disabled,
+              "aria-describedby": `${fieldId("sizeMode")}-hint`,
+              onChange: (event) => updateDraft("sizeMode", event.target.value),
+              children: [
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: "native", children: t("sizeModeNative") }),
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", { value: "fixed", children: t("sizeModeFixed") })
+              ]
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { id: `${fieldId("sizeMode")}-hint`, className: "dsh-recorder-settings__hint", children: t("sizeModeHint") })
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-recorder-settings__field", children: [
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", { className: "dsh-recorder-settings__label", htmlFor: fieldId("width"), children: t("width") }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
             "input",
@@ -543,14 +579,14 @@ window.__ModuleLoader__.load({
               inputMode: "numeric",
               spellCheck: false,
               value: draft.width,
-              disabled,
+              disabled: disabled || draft.sizeMode === "native",
               "aria-invalid": errorField("width"),
               "aria-describedby": `${fieldId("width")}-hint`,
               onChange: (event) => updateDraft("width", event.target.value)
             }
           ),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { id: `${fieldId("width")}-hint`, className: "dsh-recorder-settings__hint", children: t("widthHint") }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FieldError, { field: "width", errors, t })
+          draft.sizeMode === "fixed" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FieldError, { field: "width", errors, t }) : null
         ] }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-recorder-settings__field", children: [
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", { className: "dsh-recorder-settings__label", htmlFor: fieldId("height"), children: t("height") }),
@@ -563,14 +599,14 @@ window.__ModuleLoader__.load({
               inputMode: "numeric",
               spellCheck: false,
               value: draft.height,
-              disabled,
+              disabled: disabled || draft.sizeMode === "native",
               "aria-invalid": errorField("height"),
               "aria-describedby": `${fieldId("height")}-hint`,
               onChange: (event) => updateDraft("height", event.target.value)
             }
           ),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { id: `${fieldId("height")}-hint`, className: "dsh-recorder-settings__hint", children: t("heightHint") }),
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FieldError, { field: "height", errors, t })
+          draft.sizeMode === "fixed" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FieldError, { field: "height", errors, t }) : null
         ] }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-recorder-settings__field", children: [
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", { className: "dsh-recorder-settings__label", htmlFor: fieldId("weight"), children: t("weight") }),

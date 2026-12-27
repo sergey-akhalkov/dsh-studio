@@ -847,17 +847,19 @@ are not reads, and DSH file confinement is enforced when the composition provide
 ## Computer Use recorder
 
 The setup includes the Windows-only Computer Use recorder bundle. It records the visible
-DSH Computer Use preview (video plus pointer, click and drag overlays) through Windows
-Graphics Capture and saves a size-bounded GIF; it adds no consent dialog or new permission
-request. The setup default configures the existing `app-cast` row to 30 fps. The preview
-for the invoking session must stay visible, unobscured, out of hover/focus and
+DSH Desktop window natively (the DSH interface, preview, and pointer/click overlays) through
+Windows Graphics Capture and saves a size-bounded GIF; it adds no consent dialog or new
+permission request. The setup default configures the existing `app-cast` row to 30 fps. The
+preview for the invoking session must stay visible, unobscured, out of hover/focus and
 geometrically stable during recording. Other platforms report unavailable. FFmpeg with
 `gfxcapture`, gifski and the window locator must be present in the package runtime
 directory; recording reports `runtime_unavailable` rather than downloading them at
-recording time. In **Settings → Plugins → Computer Use recorder**, set the GIF width and
-height (default 720×576), maximum weight (default 20 MB, cap 20,000,000 bytes), and frame
-rate (default 24 fps, 10–30); the optional maximum duration in seconds defaults to empty,
-which means no duration limit. See [plugins](plugins.md#computer-use-recorder).
+recording time. In **Settings → Plugins → Computer Use recorder**, choose native window
+size (default) or a fixed GIF width and height (defaults 720×576), set the maximum weight
+(default 20 MB, cap 20,000,000 bytes), and frame rate (default 24 fps, 10–30); the optional
+maximum duration in seconds defaults to empty, which means no duration limit. Since the
+whole DSH window is captured, keep secrets and unrelated private content out of view during
+a take. See [plugins](plugins.md#computer-use-recorder).
 
 ## What is not included
 

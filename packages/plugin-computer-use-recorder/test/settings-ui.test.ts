@@ -182,7 +182,8 @@ function page(props: RecorderSettingsProps): {
       const input = findAll(
         tree,
         (element) =>
-          element.type === 'input' && String(element.props.id ?? '').endsWith(`-${field}`),
+          (element.type === 'input' || element.type === 'select') &&
+          String(element.props.id ?? '').endsWith(`-${field}`),
       )[0]
       if (input === undefined) throw new Error(`input not found: ${field}`)
       return input
@@ -226,8 +227,9 @@ async function settled(): Promise<void> {
 }
 
 describe('recorder settings model', () => {
-  it('derives editable defaults and changed-only numeric operations', () => {
+  it('derives native defaults and changed-only mode/numeric operations', () => {
     expect(draftFromValues(undefined)).toEqual({
+      sizeMode: 'native',
       width: '720',
       height: '576',
       weight: '20',
@@ -235,6 +237,7 @@ describe('recorder settings model', () => {
       duration: '',
     })
     const initial = draftFromValues({
+      outputSizeMode: 'fixed',
       outputWidth: 1024,
       outputHeight: 768,
       maxOutputBytes: 12_500_000,
@@ -242,6 +245,7 @@ describe('recorder settings model', () => {
       maxDurationSeconds: 45,
     })
     expect(initial).toEqual({
+      sizeMode: 'fixed',
       width: '1024',
       height: '768',
       weight: '12.5',
@@ -250,7 +254,14 @@ describe('recorder settings model', () => {
     })
     expect(
       buildRecorderSettingsOps(
-        { width: '1440', height: '1080', weight: '15', frameRate: '10', duration: '60' },
+        {
+          sizeMode: 'fixed',
+          width: '1440',
+          height: '1080',
+          weight: '15',
+          frameRate: '10',
+          duration: '60',
+        },
         initial,
       ),
     ).toEqual({
@@ -267,14 +278,22 @@ describe('recorder settings model', () => {
       ok: true,
       ops: [{ op: 'unset', path: ['maxDurationSeconds'] }],
     })
+    expect(
+      buildRecorderSettingsOps(
+        { ...initial, sizeMode: 'native', width: '240', height: '240' },
+        initial,
+      ),
+    ).toEqual({ ok: true, ops: [{ op: 'set', path: ['outputSizeMode'], value: 'native' }] })
     expect(buildRecorderSettingsOps(initial, initial)).toEqual({ ok: true, ops: [] })
     expect(sameRecorderSettingsDraft(initial, { ...initial, weight: '12.50' })).toBe(false)
     expect(sameRecorderSettingsDraft(initial, { ...initial, duration: '60' })).toBe(false)
+    expect(sameRecorderSettingsDraft(initial, { ...initial, sizeMode: 'native' })).toBe(false)
   })
 
-  it('validates even resolution edges, weight, frame rate and optional duration', () => {
+  it('validates fixed resolution edges, weight, frame rate and optional duration', () => {
     expect(
       validateRecorderSettings({
+        sizeMode: 'fixed',
         width: '240',
         height: '240',
         weight: '0.1',
@@ -284,6 +303,7 @@ describe('recorder settings model', () => {
     ).toEqual({})
     expect(
       validateRecorderSettings({
+        sizeMode: 'fixed',
         width: '1440',
         height: '576',
         weight: '20',
@@ -293,6 +313,7 @@ describe('recorder settings model', () => {
     ).toEqual({})
     expect(
       validateRecorderSettings({
+        sizeMode: 'fixed',
         width: '239',
         height: '1001',
         weight: '0.05',
@@ -302,6 +323,7 @@ describe('recorder settings model', () => {
     ).toEqual({ width: true, height: true, weight: true, frameRate: true, duration: true })
     expect(
       validateRecorderSettings({
+        sizeMode: 'fixed',
         width: '720',
         height: '576',
         weight: '20',
@@ -310,7 +332,18 @@ describe('recorder settings model', () => {
       }),
     ).toEqual({ duration: true })
     expect(
+      validateRecorderSettings({
+        sizeMode: 'native',
+        width: '1',
+        height: '1',
+        weight: '20',
+        frameRate: '24',
+        duration: '',
+      }),
+    ).toEqual({})
+    expect(
       buildRecorderSettingsOps({
+        sizeMode: 'fixed',
         width: '721.5',
         height: '576',
         weight: '20',
@@ -370,20 +403,28 @@ describe('recorder native settings page', () => {
           entry.key.includes('dsh-studio-computer-use-recorder'),
       ),
     ).toBe(true)
-    expect(EN.summary).toContain('Resolution')
+    expect(EN.summary).toContain('Output size')
+    expect(EN.sizeModeNative).toContain('native')
     expect(RU.width).toBe('Ширина, px')
     for (const dispose of disposers) dispose()
   })
 
-  it('renders defaults and saves changed resolution, weight, frame rate and duration', async () => {
+  it('renders native defaults and saves switched fixed resolution and other changed fields', async () => {
     const { mutate, props } = readyProps()
     let view = page(props)
+    expect(view.input('sizeMode').props.value).toBe('native')
+    expect(view.input('width').props.disabled).toBe(true)
+    expect(view.input('height').props.disabled).toBe(true)
     expect(view.input('width').props.value).toBe('720')
     expect(view.input('height').props.value).toBe('576')
     expect(view.input('weight').props.value).toBe('20')
     expect(view.input('frameRate').props.value).toBe('24')
     expect(view.input('duration').props.value).toBe('')
     expect(view.button('Save').props.disabled).toBe(true)
+    change(view.input('sizeMode'), 'fixed')
+    view = page(props)
+    expect(view.input('width').props.disabled).toBe(false)
+    expect(view.input('height').props.disabled).toBe(false)
     change(view.input('width'), '1024')
     change(view.input('height'), '768')
     change(view.input('weight'), '12,5')
@@ -395,6 +436,7 @@ describe('recorder native settings page', () => {
     await settled()
     expect(mutate).toHaveBeenCalledWith(
       [
+        { op: 'set', path: ['outputSizeMode'], value: 'fixed' },
         { op: 'set', path: ['outputWidth'], value: 1024 },
         { op: 'set', path: ['outputHeight'], value: 768 },
         { op: 'set', path: ['maxOutputBytes'], value: 12_500_000 },
@@ -408,7 +450,13 @@ describe('recorder native settings page', () => {
 
   it('shows validation errors and never mutates for invalid values', async () => {
     const { mutate, props } = readyProps({
-      value: { outputWidth: 720, outputHeight: 576, maxOutputBytes: 20_000_000, frameRate: 24 },
+      value: {
+        outputSizeMode: 'fixed',
+        outputWidth: 720,
+        outputHeight: 576,
+        maxOutputBytes: 20_000_000,
+        frameRate: 24,
+      },
     })
     change(page(props).input('width'), '2000')
     change(page(props).input('height'), '1001')
@@ -435,6 +483,7 @@ describe('recorder native settings page', () => {
   it('disables editing in a read-only profile and renders a localized summary', () => {
     const readOnly = readyProps({ writable: false })
     const view = page(readOnly.props)
+    expect(view.input('sizeMode').props.disabled).toBe(true)
     expect(view.input('width').props.disabled).toBe(true)
     expect(view.input('duration').props.disabled).toBe(true)
     expect(view.button('Save').props.disabled).toBe(true)

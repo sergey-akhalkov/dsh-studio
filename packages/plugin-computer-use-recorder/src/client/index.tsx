@@ -22,14 +22,19 @@ export const ROW_CONFIG_KEYS = [
 ] as const
 
 export const EN: Readonly<Record<string, string>> = {
-  summary: 'Resolution, file size, frame rate and duration for Computer Use recordings.',
+  summary: 'Output size, file size, frame rate and duration for Computer Use recordings.',
   intro:
     'Recording settings for the Computer Use plugin. Saved values apply to new recordings without restarting DSH.',
+  sizeMode: 'Output size',
+  sizeModeNative: 'Window size (native)',
+  sizeModeFixed: 'Specify resolution',
+  sizeModeHint:
+    'Native records the whole DSH window at its actual pixel size. Fixed resolution uses the width and height below.',
   resolution: 'Resolution',
   width: 'Width, px',
-  widthHint: 'GIF width in pixels, even number from 240 to 1440. Default: 720.',
+  widthHint: 'Fixed-resolution GIF width in pixels, even number from 240 to 1440. Default: 720.',
   height: 'Height, px',
-  heightHint: 'GIF height in pixels, even number from 240 to 1440. Default: 576.',
+  heightHint: 'Fixed-resolution GIF height in pixels, even number from 240 to 1440. Default: 576.',
   weight: 'File size',
   weightHint: 'Maximum GIF weight in megabytes, 0.1–20 MB. Default: 20 MB.',
   frameRate: 'Frame rate',
@@ -45,7 +50,7 @@ export const EN: Readonly<Record<string, string>> = {
   unavailable: 'The configuration form is not available. Reload the page and try again.',
   loading: 'Loading settings…',
   readOnly: 'The profile is read-only; these settings cannot be changed here.',
-  note: 'The GIF is rendered at the configured width × height; the DSH preview itself is not resized.',
+  note: 'Native size records the whole DSH window at its physical pixel size; fixed mode uses width × height. The GIF encoder may compress or downscale the result to fit the weight limit.',
   'error.width': 'Width must be an even integer from 240 to 1440 px.',
   'error.height': 'Height must be an even integer from 240 to 1440 px.',
   'error.weight': 'File size must be from 0.1 to 20 MB (for example 20 or 12.5).',
@@ -54,14 +59,19 @@ export const EN: Readonly<Record<string, string>> = {
 }
 
 export const RU: Readonly<Record<string, string>> = {
-  summary: 'Разрешение, вес, фреймрейт и длительность записей Computer Use.',
+  summary: 'Размер вывода, вес, фреймрейт и длительность записей Computer Use.',
   intro:
     'Настройки записи плагина Computer Use. Сохранённые значения применяются к новым записям без перезапуска DSH.',
+  sizeMode: 'Размер GIF',
+  sizeModeNative: 'Размер окна (нативно)',
+  sizeModeFixed: 'Указать разрешение',
+  sizeModeHint:
+    'Нативно записывает всё окно DSH в его реальных пикселях. Явное разрешение использует ширину и высоту ниже.',
   resolution: 'Разрешение',
   width: 'Ширина, px',
-  widthHint: 'Ширина GIF в пикселях, чётное число от 240 до 1440. По умолчанию: 720.',
+  widthHint: 'Ширина GIF в фиксированном режиме, чётное число от 240 до 1440. По умолчанию: 720.',
   height: 'Высота, px',
-  heightHint: 'Высота GIF в пикселях, чётное число от 240 до 1440. По умолчанию: 576.',
+  heightHint: 'Высота GIF в фиксированном режиме, чётное число от 240 до 1440. По умолчанию: 576.',
   weight: 'Вес файла',
   weightHint: 'Максимальный вес GIF в мегабайтах, 0,1–20 МБ. По умолчанию: 20 МБ.',
   frameRate: 'Кадров в секунду',
@@ -77,7 +87,7 @@ export const RU: Readonly<Record<string, string>> = {
   unavailable: 'Форма настроек недоступна. Обновите страницу и попробуйте снова.',
   loading: 'Загрузка настроек…',
   readOnly: 'Профиль доступен только для чтения; изменить настройки здесь нельзя.',
-  note: 'GIF формируется в заданном размере ширина × высота; само превью DSH не изменяется.',
+  note: 'Нативный режим записывает всё окно DSH в его физическом размере; фиксированный — ширину × высоту. GIF-энкодер может сжимать или уменьшать итоговый GIF, чтобы уложиться в лимит веса.',
   'error.width': 'Ширина должна быть чётным целым числом от 240 до 1440 px.',
   'error.height': 'Высота должна быть чётным целым числом от 240 до 1440 px.',
   'error.weight': 'Вес файла должен быть от 0,1 до 20 МБ (например 20 или 12,5).',
@@ -206,8 +216,9 @@ export function RecorderSettingsPage(props: RecorderSettingsProps): ReactNode {
   const dirty = !sameRecorderSettingsDraft(draft, initialDraft)
   const disabled = saving || !writable
   const updateDraft = (field: RecorderSettingsField, value: string): void => {
-    setDraft((current) => ({ ...current, [field]: value }))
+    setDraft((current) => ({ ...current, [field]: value }) as RecorderSettingsDraft)
     setErrors((current) => {
+      if (field === 'sizeMode') return {}
       if (current[field] === undefined) return current
       const next = { ...current }
       delete next[field]
@@ -252,6 +263,25 @@ export function RecorderSettingsPage(props: RecorderSettingsProps): ReactNode {
       <style>{CSS}</style>
       <p className="dsh-recorder-settings__intro">{t('intro')}</p>
       <div className="dsh-recorder-settings__field">
+        <label className="dsh-recorder-settings__label" htmlFor={fieldId('sizeMode')}>
+          {t('sizeMode')}
+        </label>
+        <select
+          id={fieldId('sizeMode')}
+          className="dsh-recorder-settings__input"
+          value={draft.sizeMode}
+          disabled={disabled}
+          aria-describedby={`${fieldId('sizeMode')}-hint`}
+          onChange={(event) => updateDraft('sizeMode', event.target.value)}
+        >
+          <option value="native">{t('sizeModeNative')}</option>
+          <option value="fixed">{t('sizeModeFixed')}</option>
+        </select>
+        <p id={`${fieldId('sizeMode')}-hint`} className="dsh-recorder-settings__hint">
+          {t('sizeModeHint')}
+        </p>
+      </div>
+      <div className="dsh-recorder-settings__field">
         <label className="dsh-recorder-settings__label" htmlFor={fieldId('width')}>
           {t('width')}
         </label>
@@ -262,7 +292,7 @@ export function RecorderSettingsPage(props: RecorderSettingsProps): ReactNode {
           inputMode="numeric"
           spellCheck={false}
           value={draft.width}
-          disabled={disabled}
+          disabled={disabled || draft.sizeMode === 'native'}
           aria-invalid={errorField('width')}
           aria-describedby={`${fieldId('width')}-hint`}
           onChange={(event) => updateDraft('width', event.target.value)}
@@ -270,7 +300,7 @@ export function RecorderSettingsPage(props: RecorderSettingsProps): ReactNode {
         <p id={`${fieldId('width')}-hint`} className="dsh-recorder-settings__hint">
           {t('widthHint')}
         </p>
-        <FieldError field="width" errors={errors} t={t} />
+        {draft.sizeMode === 'fixed' ? <FieldError field="width" errors={errors} t={t} /> : null}
       </div>
       <div className="dsh-recorder-settings__field">
         <label className="dsh-recorder-settings__label" htmlFor={fieldId('height')}>
@@ -283,7 +313,7 @@ export function RecorderSettingsPage(props: RecorderSettingsProps): ReactNode {
           inputMode="numeric"
           spellCheck={false}
           value={draft.height}
-          disabled={disabled}
+          disabled={disabled || draft.sizeMode === 'native'}
           aria-invalid={errorField('height')}
           aria-describedby={`${fieldId('height')}-hint`}
           onChange={(event) => updateDraft('height', event.target.value)}
@@ -291,7 +321,7 @@ export function RecorderSettingsPage(props: RecorderSettingsProps): ReactNode {
         <p id={`${fieldId('height')}-hint`} className="dsh-recorder-settings__hint">
           {t('heightHint')}
         </p>
-        <FieldError field="height" errors={errors} t={t} />
+        {draft.sizeMode === 'fixed' ? <FieldError field="height" errors={errors} t={t} /> : null}
       </div>
       <div className="dsh-recorder-settings__field">
         <label className="dsh-recorder-settings__label" htmlFor={fieldId('weight')}>

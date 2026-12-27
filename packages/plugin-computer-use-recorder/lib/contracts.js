@@ -6,7 +6,7 @@ export const SKILL_NAME = 'computer-use-recording';
 export const PROVIDER_NAME = 'dsh-studio-computer-use-recorder';
 export const REPORT_PATH = '/plugins/dsh-studio-computer-use-recorder/report';
 export const REPORT_PROTOCOL = 1;
-export const CAPTURE_METHOD = 'wgc-dsh-preview';
+export const CAPTURE_METHOD = 'wgc-dsh-window';
 export const OUTPUT_FPS = 24;
 export const MIN_OUTPUT_FPS = 10;
 export const MAX_OUTPUT_FPS = 30;
@@ -16,6 +16,7 @@ export const MIN_OUTPUT_EDGE = 240;
 export const MAX_OUTPUT_EDGE = 1440;
 export const DEFAULT_OUTPUT_WIDTH = 720;
 export const DEFAULT_OUTPUT_HEIGHT = 576;
+export const DEFAULT_OUTPUT_SIZE_MODE = 'native';
 export const DEFAULT_MAX_CONCURRENT = 2;
 export const DEFAULT_MAX_STAGING_BYTES = 1_073_741_824;
 export const DEFAULT_MAX_CAPTURE_PIXELS = 8_294_400;
@@ -31,6 +32,7 @@ export function frameDurationMs(frameRate) {
 export const DEFAULT_CONFIG = Object.freeze({
     frameRate: OUTPUT_FPS,
     maxOutputBytes: HARD_MAX_OUTPUT_BYTES,
+    outputSizeMode: DEFAULT_OUTPUT_SIZE_MODE,
     outputWidth: DEFAULT_OUTPUT_WIDTH,
     outputHeight: DEFAULT_OUTPUT_HEIGHT,
     maxConcurrentRecordings: DEFAULT_MAX_CONCURRENT,
