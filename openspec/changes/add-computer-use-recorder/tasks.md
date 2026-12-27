@@ -40,7 +40,7 @@ Owned paths: `packages/plugin-computer-use-recorder/src/host/control/**`, `src/h
 - [x] 3.5 Implement bounded FFmpeg-to-gifski Y4M finalization and the spatial/quality ladder; verify each candidate derives from full lossless staging with unchanged duration and cadence, explicit dimensions, maximum motion quality, and bounded attempts/deadlines.
 - [ ] 3.6 Implement independent GIF decoding and final byte admission; test 40 ms logical timing, equivalent identical-frame coalescing, non-looping output, corrupt/truncated media, actual 20,000,000-byte boundaries, visible small feedback fixtures, and no-fit failure without truncation.
 - [ ] 3.7 Implement workspace-bound staging, metadata serialization, no-replace atomic save, and minimal diagnostics; test traversal, reparse points, collisions, disk exhaustion, metadata exclusions, and preservation of existing artifacts.
-- [ ] 3.8 Implement cancellation and process-tree cleanup for capture, encoding, turn completion, disposal, and replacement; verify cancellation wins before save commit, late generations cannot publish, and saved artifacts survive later cancel requests.
+- [x] 3.8 Implement cancellation and process-tree cleanup for capture, encoding, turn completion, disposal, and replacement; verify cancellation wins before save commit, late generations cannot publish, and saved artifacts survive later cancel requests.
 - [x] 3.9 Implement safe abandoned-staging recovery and cleanup-failure reporting; test active-owner protection, uncertain ownership, locked files, and refusal to delete unrelated directories.
 - [x] 3.10 Document lifecycle semantics, resource bounds, timing, adaptation, metadata, and failure behavior; verify documentation against Host fixtures and run scoped Markdown checks.
 

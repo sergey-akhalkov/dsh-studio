@@ -1,5 +1,22 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 const STDERR_LIMIT = 64 * 1024;
+function terminateTree(child) {
+    if (child.pid !== undefined && process.platform === 'win32') {
+        try {
+            const result = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+                windowsHide: true,
+                stdio: 'ignore',
+            });
+            if (result.status === 0)
+                return;
+        }
+        catch {
+            // Fall through to the direct child signal.
+        }
+    }
+    if (!child.killed)
+        child.kill();
+}
 export class NodeProcessRunner {
     spawn(file, args, options = {}) {
         const child = spawn(file, args, {
@@ -30,8 +47,7 @@ export class NodeProcessRunner {
             stderr: child.stderr,
             exited,
             kill: () => {
-                if (!child.killed)
-                    child.kill();
+                terminateTree(child);
             },
         };
     }
@@ -57,7 +73,7 @@ export class NodeProcessRunner {
             ? undefined
             : setTimeout(() => {
                 timedOut = true;
-                child.kill();
+                terminateTree(child);
             }, options.timeoutMs);
         const result = await new Promise((resolve) => {
             child.once('error', (error) => {

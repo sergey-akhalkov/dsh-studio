@@ -1,7 +1,22 @@
-import { spawn } from 'node:child_process'
+import { type ChildProcess, spawn, spawnSync } from 'node:child_process'
 import type { ProcessResult, ProcessRunner, SpawnedProcess } from './contracts.js'
 
 const STDERR_LIMIT = 64 * 1024
+
+function terminateTree(child: ChildProcess): void {
+  if (child.pid !== undefined && process.platform === 'win32') {
+    try {
+      const result = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+      })
+      if (result.status === 0) return
+    } catch {
+      // Fall through to the direct child signal.
+    }
+  }
+  if (!child.killed) child.kill()
+}
 
 export class NodeProcessRunner implements ProcessRunner {
   spawn(
@@ -37,7 +52,7 @@ export class NodeProcessRunner implements ProcessRunner {
       stderr: child.stderr,
       exited,
       kill: () => {
-        if (!child.killed) child.kill()
+        terminateTree(child)
       },
     }
   }
@@ -69,7 +84,7 @@ export class NodeProcessRunner implements ProcessRunner {
         ? undefined
         : setTimeout(() => {
             timedOut = true
-            child.kill()
+            terminateTree(child)
           }, options.timeoutMs)
     const result = await new Promise<ProcessResult>((resolve) => {
       child.once('error', (error) => {

@@ -462,6 +462,32 @@ describe('RecordingManager lifecycle', () => {
     ).rejects.toThrow()
   })
 
+  it('cancels an unfinished recording when the plugin is disposed', async () => {
+    const harness = await makeHarness()
+    const started = await harness.manager.execute(
+      { operation: 'start', requestId: 'dispose' },
+      { agent: harness.agent },
+    )
+    await harness.manager.dispose()
+    const status = await harness.manager.execute(
+      { operation: 'status', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    expect(status.state).toBe('cancelled')
+    await expect(
+      readFile(
+        join(
+          harness.workspace,
+          '.dsh',
+          'design',
+          'recordings',
+          started.recordingId!,
+          'recording.gif',
+        ),
+      ),
+    ).rejects.toThrow()
+  })
+
   it('converts the preview crop to physical pixels using devicePixelRatio', async () => {
     const scaled = report(10_000) as never as ClientReport
     scaled.window.dpr = 2
