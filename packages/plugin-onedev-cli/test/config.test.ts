@@ -112,11 +112,18 @@ describe('onedev-cli configuration', () => {
     expect(credentialSettingsOf(unwrapped)).toEqual({
       serverUrl: 'https://onedev.example.com',
       accessToken: 'first-token',
+      accessTokenSource: 'plugin-settings',
     })
     token = 'second-token'
     expect(credentialSettingsOf(unwrapTodConfig(raw)).accessToken).toBe('second-token')
     expect(sameCredentialSettings({ accessToken: 'a' }, { accessToken: 'a' })).toBe(true)
     expect(sameCredentialSettings({ accessToken: 'a' }, { accessToken: 'b' })).toBe(false)
+    expect(
+      sameCredentialSettings(
+        { accessToken: 'a', accessTokenSource: 'plugin-settings' },
+        { accessToken: 'a', accessTokenSource: 'dsh-credentials' },
+      ),
+    ).toBe(false)
   })
 
   it('exports a complete schema with volatile secret settings', () => {

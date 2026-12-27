@@ -1,4 +1,5 @@
 import z from '@deepseek-ai/schemastery'
+import { isValidTodAccessToken } from './shared.js'
 import { TodError } from './types.js'
 
 export const DEFAULT_REFRESH_HOURS = 6
@@ -22,7 +23,7 @@ export interface TodPluginConfig {
   maxOutputBytes?: number
   /** Owner-saved OneDev server URL; volatile native setting. */
   serverUrl?: string
-  /** Owner-saved OneDev personal access token; write-only native secret setting. */
+  /** Legacy owner-saved token; migrated to DSH credentials and hidden from the form. */
   accessToken?: string
   /** Optional trust-certs PEM file path; volatile native setting. */
   trustCertsFile?: string
@@ -47,8 +48,13 @@ export interface ResolvedTodConfig {
 export interface TodCredentialSettings {
   readonly serverUrl?: string
   readonly accessToken?: string
+  /** Where the effective token came from; omitted sources read as legacy plugin settings. */
+  readonly accessTokenSource?: 'dsh-credentials' | 'plugin-settings'
   readonly trustCertsFile?: string
 }
+
+/** Settings are read per child; legacy callers may return a direct object. */
+export type TodCredentialsProvider = () => TodCredentialSettings | Promise<TodCredentialSettings>
 
 const KNOWN_CONFIG_KEYS = new Set([
   'autoInstall',
@@ -140,7 +146,7 @@ export function resolveTodConfig(input: unknown = {}): ResolvedTodConfig {
     invalid('serverUrl must be an http(s) origin without credentials, path, query, or fragment')
   const rawAccessToken = optionalAuthString(raw.accessToken, 'accessToken')
   const accessToken = rawAccessToken === '' ? undefined : rawAccessToken
-  if (accessToken !== undefined && /[\s\0]/u.test(accessToken))
+  if (accessToken !== undefined && !isValidTodAccessToken(accessToken))
     invalid('accessToken must not contain whitespace or control characters')
   const rawTrustCertsFile = optionalAuthString(raw.trustCertsFile, 'trustCertsFile')
   const trustCertsFile = trimmed(rawTrustCertsFile)
@@ -209,7 +215,9 @@ export function credentialSettingsOf(config: Partial<TodPluginConfig>): TodCrede
   )
   return {
     ...(serverUrl === undefined ? {} : { serverUrl }),
-    ...(accessToken === undefined ? {} : { accessToken }),
+    ...(accessToken === undefined
+      ? {}
+      : { accessToken, accessTokenSource: 'plugin-settings' as const }),
     ...(trustCertsFile === undefined ? {} : { trustCertsFile }),
   }
 }
@@ -222,6 +230,8 @@ export function sameCredentialSettings(
   return (
     left.serverUrl === right.serverUrl &&
     left.accessToken === right.accessToken &&
+    (left.accessTokenSource ?? 'plugin-settings') ===
+      (right.accessTokenSource ?? 'plugin-settings') &&
     left.trustCertsFile === right.trustCertsFile
   )
 }
@@ -275,7 +285,10 @@ const configSchema: ReturnType<typeof z.object> = z.object({
     .pattern(/^[^\s\0]*$/u)
     .role('secret')
     .volatile()
-    .description('OneDev personal access token; stored only in machine-local profile settings'),
+    .hidden()
+    .description(
+      'Legacy OneDev token migrated to the DSH credentials store; replaced through Settings',
+    ),
   trustCertsFile: z
     .string()
     .pattern(/^[^\0\r\n]*$/u)

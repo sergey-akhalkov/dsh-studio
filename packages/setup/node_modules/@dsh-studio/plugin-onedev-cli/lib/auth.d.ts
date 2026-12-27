@@ -1,5 +1,5 @@
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
-import { type TodCredentialSettings } from './config.js';
+import { type TodCredentialsProvider } from './config.js';
 import type { AuthProjection, ExecutableInfo, TodRunOutput } from './types.js';
 export type TodAuthRunner = (exec: ToolExecution, executable: ExecutableInfo, args: string[], options: {
     timeoutMs: number;
@@ -7,7 +7,7 @@ export type TodAuthRunner = (exec: ToolExecution, executable: ExecutableInfo, ar
 }) => Promise<TodRunOutput>;
 export interface TodAuthServiceOptions {
     /** Read the current owner-saved connection settings. */
-    settings?: () => TodCredentialSettings;
+    settings?: TodCredentialsProvider;
 }
 /**
  * Fixed read-only configuration diagnostics. Only allowlisted fields cross

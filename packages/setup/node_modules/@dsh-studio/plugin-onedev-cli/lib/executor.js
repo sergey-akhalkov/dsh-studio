@@ -54,7 +54,7 @@ export class TodExecutor {
             throw new TodError(`working directory is not an accessible directory: ${requested ?? base}`, 'TOD_INVALID_ARGUMENT');
         }
     }
-    #environment() {
+    async #environment() {
         const env = {
             PAGER: 'cat',
             GIT_PAGER: 'cat',
@@ -70,7 +70,7 @@ export class TodExecutor {
         for (const key of Object.keys(process.env))
             if (/^ONEDEV_/iu.test(key))
                 env[key] = undefined;
-        const credentials = this.#options.credentials?.() ?? {};
+        const credentials = (await this.#options.credentials?.()) ?? {};
         if (credentials.serverUrl !== undefined)
             env.ONEDEV_SERVER_URL = credentials.serverUrl;
         if (credentials.accessToken !== undefined)
@@ -119,10 +119,11 @@ export class TodExecutor {
         const started = this.#now();
         let handle;
         let spawnError;
-        const childEnv = this.#environment();
-        const launchToken = childEnv.ONEDEV_ACCESS_TOKEN;
-        const secrets = launchToken === undefined ? [] : [launchToken];
+        let secrets = [];
         try {
+            const childEnv = await this.#environment();
+            const launchToken = childEnv.ONEDEV_ACCESS_TOKEN;
+            secrets = launchToken === undefined ? [] : [launchToken];
             let argv = [executable.path, ...args];
             let sandbox = { mode: 'unconfined', applied: false };
             const policyService = this.#options.sandboxPolicy?.();

@@ -36,6 +36,12 @@ window.__ModuleLoader__.load({
     module.exports = __toCommonJS(index_exports);
     var import_react = require("react");
 
+    // packages/plugin-onedev-cli/src/host/shared.ts
+    var ONEDEV_TOKEN_PATH = "/plugins/dsh-studio-onedev-cli/token";
+    function isValidTodAccessToken(value) {
+      return value !== "" && !/[\s\0]/u.test(value);
+    }
+
     // packages/plugin-onedev-cli/src/client/settings.ts
     function isRecord(value) {
       return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -62,7 +68,8 @@ window.__ModuleLoader__.load({
       const errors = {};
       const serverUrl = draft.serverUrl.trim();
       if (serverUrl !== "" && !validServerOrigin(serverUrl)) errors.serverUrl = true;
-      if (draft.accessToken !== "" && /[\s\0]/u.test(draft.accessToken)) errors.accessToken = true;
+      if (draft.accessToken !== "" && !isValidTodAccessToken(draft.accessToken))
+        errors.accessToken = true;
       const trustCertsFile = draft.trustCertsFile.trim();
       if (trustCertsFile !== "" && /[\0\r\n]/u.test(trustCertsFile)) errors.trustCertsFile = true;
       return errors;
@@ -75,9 +82,6 @@ window.__ModuleLoader__.load({
       if (serverUrl !== initial.serverUrl.trim()) {
         if (serverUrl === "") ops.push({ op: "unset", path: ["serverUrl"] });
         else ops.push({ op: "set", path: ["serverUrl"], value: serverUrl });
-      }
-      if (draft.accessToken !== "") {
-        ops.push({ op: "set", path: ["accessToken"], value: draft.accessToken });
       }
       const trustCertsFile = draft.trustCertsFile.trim();
       if (trustCertsFile !== initial.trustCertsFile.trim()) {
@@ -106,8 +110,12 @@ window.__ModuleLoader__.load({
       serverHint: "An http:// or https:// origin, for example https://onedev.example.com. Leave blank to use the tod config file.",
       serverPlaceholder: "https://onedev.example.com",
       token: "Personal access token",
-      tokenHint: "Write-only: leave blank to keep the current token, or enter a new one to replace it. It is stored only in these machine-local plugin settings.",
+      tokenHint: "Write-only: leave blank to keep the current token, or enter a new one to replace it. It is stored in the DSH credentials store.",
       tokenPlaceholder: "Leave blank to keep the current token",
+      tokenStatusLoading: "Checking the DSH credentials store\u2026",
+      tokenStored: "A token is stored in the DSH credentials store.",
+      tokenMissing: "No token is stored in the DSH credentials store yet.",
+      tokenStatusUnavailable: "Token storage status is unavailable.",
       trustCerts: "Trust certificates file",
       trustCertsHint: "Optional path on the Host to a PEM file for a private CA or self-signed server certificate. Leave blank to use the tod config file.",
       trustCertsPlaceholder: "Optional PEM certificate file path",
@@ -116,10 +124,11 @@ window.__ModuleLoader__.load({
       discard: "Discard",
       saved: "Saved. Subsequent OneDev CLI calls use the new settings.",
       saveFailed: "The Host refused the change or the settings changed elsewhere. Review the values and try again.",
+      tokenSaveFailed: "The server settings were saved if changed, but the DSH credentials store did not save the token. Try Save again.",
       unavailable: "The configuration form is not available. Reload the page and try again.",
       loading: "Loading settings\u2026",
       readOnly: "The profile is read-only; these settings cannot be changed here.",
-      note: "Saving applies the new settings to later OneDev CLI calls. An invalid saved token must be replaced here; terminal configuration updates only the fallback file.",
+      note: "Saving applies the new settings to later OneDev CLI calls. The token is stored in the DSH credentials store; server URL and trust-certs path stay in profile settings. An invalid saved token must be replaced here; terminal configuration updates only the fallback file.",
       "error.serverUrl": "Enter an http(s) origin without credentials, a path, query, or fragment.",
       "error.accessToken": "A token cannot contain spaces, line breaks, or control characters.",
       "error.trustCertsFile": "The trust-certs path cannot contain line breaks or NUL characters."
@@ -132,8 +141,12 @@ window.__ModuleLoader__.load({
       serverHint: "Origin \u0441 http:// \u0438\u043B\u0438 https://, \u043D\u0430\u043F\u0440\u0438\u043C\u0435\u0440 https://onedev.example.com. \u041E\u0441\u0442\u0430\u0432\u044C\u0442\u0435 \u043F\u0443\u0441\u0442\u044B\u043C, \u0447\u0442\u043E\u0431\u044B \u0438\u0441\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u044C \u0444\u0430\u0439\u043B \u043A\u043E\u043D\u0444\u0438\u0433\u0443\u0440\u0430\u0446\u0438\u0438 tod.",
       serverPlaceholder: "https://onedev.example.com",
       token: "\u041F\u0435\u0440\u0441\u043E\u043D\u0430\u043B\u044C\u043D\u044B\u0439 \u0442\u043E\u043A\u0435\u043D \u0434\u043E\u0441\u0442\u0443\u043F\u0430",
-      tokenHint: "\u0422\u043E\u043B\u044C\u043A\u043E \u0434\u043B\u044F \u0437\u0430\u043F\u0438\u0441\u0438: \u043E\u0441\u0442\u0430\u0432\u044C\u0442\u0435 \u043F\u0443\u0441\u0442\u044B\u043C, \u0447\u0442\u043E\u0431\u044B \u0441\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C \u0442\u0435\u043A\u0443\u0449\u0438\u0439 \u0442\u043E\u043A\u0435\u043D, \u0438\u043B\u0438 \u0432\u0432\u0435\u0434\u0438\u0442\u0435 \u043D\u043E\u0432\u044B\u0439, \u0447\u0442\u043E\u0431\u044B \u0437\u0430\u043C\u0435\u043D\u0438\u0442\u044C \u0435\u0433\u043E. \u0425\u0440\u0430\u043D\u0438\u0442\u0441\u044F \u0442\u043E\u043B\u044C\u043A\u043E \u0432 \u044D\u0442\u0438\u0445 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0445 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0430\u0445 \u043F\u043B\u0430\u0433\u0438\u043D\u0430.",
+      tokenHint: "\u0422\u043E\u043B\u044C\u043A\u043E \u0434\u043B\u044F \u0437\u0430\u043F\u0438\u0441\u0438: \u043E\u0441\u0442\u0430\u0432\u044C\u0442\u0435 \u043F\u0443\u0441\u0442\u044B\u043C, \u0447\u0442\u043E\u0431\u044B \u0441\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C \u0442\u0435\u043A\u0443\u0449\u0438\u0439 \u0442\u043E\u043A\u0435\u043D, \u0438\u043B\u0438 \u0432\u0432\u0435\u0434\u0438\u0442\u0435 \u043D\u043E\u0432\u044B\u0439, \u0447\u0442\u043E\u0431\u044B \u0437\u0430\u043C\u0435\u043D\u0438\u0442\u044C \u0435\u0433\u043E. \u0425\u0440\u0430\u043D\u0438\u0442\u0441\u044F \u0432 \u0445\u0440\u0430\u043D\u0438\u043B\u0438\u0449\u0435 \u0443\u0447\u0451\u0442\u043D\u044B\u0445 \u0434\u0430\u043D\u043D\u044B\u0445 DSH.",
       tokenPlaceholder: "\u041E\u0441\u0442\u0430\u0432\u044C\u0442\u0435 \u043F\u0443\u0441\u0442\u044B\u043C, \u0447\u0442\u043E\u0431\u044B \u0441\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C \u0442\u0435\u043A\u0443\u0449\u0438\u0439 \u0442\u043E\u043A\u0435\u043D",
+      tokenStatusLoading: "\u041F\u0440\u043E\u0432\u0435\u0440\u043A\u0430 \u0445\u0440\u0430\u043D\u0438\u043B\u0438\u0449\u0430 \u0443\u0447\u0451\u0442\u043D\u044B\u0445 \u0434\u0430\u043D\u043D\u044B\u0445 DSH\u2026",
+      tokenStored: "\u0422\u043E\u043A\u0435\u043D \u0441\u043E\u0445\u0440\u0430\u043D\u0451\u043D \u0432 \u0445\u0440\u0430\u043D\u0438\u043B\u0438\u0449\u0435 \u0443\u0447\u0451\u0442\u043D\u044B\u0445 \u0434\u0430\u043D\u043D\u044B\u0445 DSH.",
+      tokenMissing: "\u0412 \u0445\u0440\u0430\u043D\u0438\u043B\u0438\u0449\u0435 \u0443\u0447\u0451\u0442\u043D\u044B\u0445 \u0434\u0430\u043D\u043D\u044B\u0445 DSH \u0442\u043E\u043A\u0435\u043D\u0430 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442.",
+      tokenStatusUnavailable: "\u0421\u0442\u0430\u0442\u0443\u0441 \u0445\u0440\u0430\u043D\u0438\u043B\u0438\u0449\u0430 \u0442\u043E\u043A\u0435\u043D\u0430 \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D.",
       trustCerts: "\u0424\u0430\u0439\u043B \u0434\u043E\u0432\u0435\u0440\u0435\u043D\u043D\u044B\u0445 \u0441\u0435\u0440\u0442\u0438\u0444\u0438\u043A\u0430\u0442\u043E\u0432",
       trustCertsHint: "\u041D\u0435\u043E\u0431\u044F\u0437\u0430\u0442\u0435\u043B\u044C\u043D\u044B\u0439 \u043F\u0443\u0442\u044C \u043D\u0430 Host \u043A PEM-\u0444\u0430\u0439\u043B\u0443 \u0434\u043B\u044F \u043F\u0440\u0438\u0432\u0430\u0442\u043D\u043E\u0433\u043E CA \u0438\u043B\u0438 \u0441\u0430\u043C\u043E\u043F\u043E\u0434\u043F\u0438\u0441\u0430\u043D\u043D\u043E\u0433\u043E \u0441\u0435\u0440\u0442\u0438\u0444\u0438\u043A\u0430\u0442\u0430 \u0441\u0435\u0440\u0432\u0435\u0440\u0430. \u041E\u0441\u0442\u0430\u0432\u044C\u0442\u0435 \u043F\u0443\u0441\u0442\u044B\u043C, \u0447\u0442\u043E\u0431\u044B \u0438\u0441\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u044C \u0444\u0430\u0439\u043B \u043A\u043E\u043D\u0444\u0438\u0433\u0443\u0440\u0430\u0446\u0438\u0438 tod.",
       trustCertsPlaceholder: "\u041D\u0435\u043E\u0431\u044F\u0437\u0430\u0442\u0435\u043B\u044C\u043D\u044B\u0439 \u043F\u0443\u0442\u044C \u043A PEM-\u0444\u0430\u0439\u043B\u0443",
@@ -142,10 +155,11 @@ window.__ModuleLoader__.load({
       discard: "\u0421\u0431\u0440\u043E\u0441\u0438\u0442\u044C",
       saved: "\u0421\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u043E. \u0421\u043B\u0435\u0434\u0443\u044E\u0449\u0438\u0435 \u0432\u044B\u0437\u043E\u0432\u044B OneDev CLI \u0438\u0441\u043F\u043E\u043B\u044C\u0437\u0443\u044E\u0442 \u043D\u043E\u0432\u044B\u0435 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438.",
       saveFailed: "Host \u043E\u0442\u043A\u043B\u043E\u043D\u0438\u043B \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u0435 \u0438\u043B\u0438 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u0438\u0437\u043C\u0435\u043D\u0438\u043B\u0438\u0441\u044C \u0432 \u0434\u0440\u0443\u0433\u043E\u043C \u043C\u0435\u0441\u0442\u0435. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u0437\u043D\u0430\u0447\u0435\u043D\u0438\u044F \u0438 \u043F\u043E\u043F\u0440\u043E\u0431\u0443\u0439\u0442\u0435 \u0441\u043D\u043E\u0432\u0430.",
+      tokenSaveFailed: "\u041D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u0441\u0435\u0440\u0432\u0435\u0440\u0430 \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u044B (\u0435\u0441\u043B\u0438 \u043C\u0435\u043D\u044F\u043B\u0438\u0441\u044C), \u043D\u043E \u0445\u0440\u0430\u043D\u0438\u043B\u0438\u0449\u0435 \u0443\u0447\u0451\u0442\u043D\u044B\u0445 \u0434\u0430\u043D\u043D\u044B\u0445 DSH \u043D\u0435 \u0441\u043E\u0445\u0440\u0430\u043D\u0438\u043B\u043E \u0442\u043E\u043A\u0435\u043D. \u041D\u0430\u0436\u043C\u0438\u0442\u0435 \xAB\u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C\xBB \u0435\u0449\u0451 \u0440\u0430\u0437.",
       unavailable: "\u0424\u043E\u0440\u043C\u0430 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043A \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u0430. \u041E\u0431\u043D\u043E\u0432\u0438\u0442\u0435 \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0443 \u0438 \u043F\u043E\u043F\u0440\u043E\u0431\u0443\u0439\u0442\u0435 \u0441\u043D\u043E\u0432\u0430.",
       loading: "\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043A\u2026",
       readOnly: "\u041F\u0440\u043E\u0444\u0438\u043B\u044C \u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D \u0442\u043E\u043B\u044C\u043A\u043E \u0434\u043B\u044F \u0447\u0442\u0435\u043D\u0438\u044F; \u0438\u0437\u043C\u0435\u043D\u0438\u0442\u044C \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u0437\u0434\u0435\u0441\u044C \u043D\u0435\u043B\u044C\u0437\u044F.",
-      note: "\u0421\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u0438\u0435 \u043F\u0440\u0438\u043C\u0435\u043D\u044F\u0435\u0442 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u043A \u043F\u043E\u0441\u043B\u0435\u0434\u0443\u044E\u0449\u0438\u043C \u0432\u044B\u0437\u043E\u0432\u0430\u043C OneDev CLI. \u041D\u0435\u0432\u0435\u0440\u043D\u044B\u0439 \u0441\u043E\u0445\u0440\u0430\u043D\u0451\u043D\u043D\u044B\u0439 \u0442\u043E\u043A\u0435\u043D \u043D\u0443\u0436\u043D\u043E \u0437\u0430\u043C\u0435\u043D\u0438\u0442\u044C \u0437\u0434\u0435\u0441\u044C; \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0430 \u0432 \u0442\u0435\u0440\u043C\u0438\u043D\u0430\u043B\u0435 \u043E\u0431\u043D\u043E\u0432\u043B\u044F\u0435\u0442 \u0442\u043E\u043B\u044C\u043A\u043E fallback-\u0444\u0430\u0439\u043B.",
+      note: "\u0421\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u0438\u0435 \u043F\u0440\u0438\u043C\u0435\u043D\u044F\u0435\u0442 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u043A \u043F\u043E\u0441\u043B\u0435\u0434\u0443\u044E\u0449\u0438\u043C \u0432\u044B\u0437\u043E\u0432\u0430\u043C OneDev CLI. \u0422\u043E\u043A\u0435\u043D \u0445\u0440\u0430\u043D\u0438\u0442\u0441\u044F \u0432 \u0445\u0440\u0430\u043D\u0438\u043B\u0438\u0449\u0435 \u0443\u0447\u0451\u0442\u043D\u044B\u0445 \u0434\u0430\u043D\u043D\u044B\u0445 DSH; URL \u0441\u0435\u0440\u0432\u0435\u0440\u0430 \u0438 \u043F\u0443\u0442\u044C trust-certs \u043E\u0441\u0442\u0430\u044E\u0442\u0441\u044F \u0432 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0430\u0445 \u043F\u0440\u043E\u0444\u0438\u043B\u044F. \u041D\u0435\u0432\u0435\u0440\u043D\u044B\u0439 \u0441\u043E\u0445\u0440\u0430\u043D\u0451\u043D\u043D\u044B\u0439 \u0442\u043E\u043A\u0435\u043D \u043D\u0443\u0436\u043D\u043E \u0437\u0430\u043C\u0435\u043D\u0438\u0442\u044C \u0437\u0434\u0435\u0441\u044C; \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0430 \u0432 \u0442\u0435\u0440\u043C\u0438\u043D\u0430\u043B\u0435 \u043E\u0431\u043D\u043E\u0432\u043B\u044F\u0435\u0442 \u0442\u043E\u043B\u044C\u043A\u043E fallback-\u0444\u0430\u0439\u043B.",
       "error.serverUrl": "\u0423\u043A\u0430\u0436\u0438\u0442\u0435 origin http(s) \u0431\u0435\u0437 \u0443\u0447\u0451\u0442\u043D\u044B\u0445 \u0434\u0430\u043D\u043D\u044B\u0445, \u043F\u0443\u0442\u0438, query \u0438 fragment.",
       "error.accessToken": "\u0422\u043E\u043A\u0435\u043D \u043D\u0435 \u043C\u043E\u0436\u0435\u0442 \u0441\u043E\u0434\u0435\u0440\u0436\u0430\u0442\u044C \u043F\u0440\u043E\u0431\u0435\u043B\u044B, \u043F\u0435\u0440\u0435\u043D\u043E\u0441\u044B \u0441\u0442\u0440\u043E\u043A \u0438\u043B\u0438 \u0443\u043F\u0440\u0430\u0432\u043B\u044F\u044E\u0449\u0438\u0435 \u0441\u0438\u043C\u0432\u043E\u043B\u044B.",
       "error.trustCertsFile": "\u041F\u0443\u0442\u044C \u043A trust-certs \u043D\u0435 \u043C\u043E\u0436\u0435\u0442 \u0441\u043E\u0434\u0435\u0440\u0436\u0430\u0442\u044C \u043F\u0435\u0440\u0435\u043D\u043E\u0441\u044B \u0441\u0442\u0440\u043E\u043A \u0438\u043B\u0438 NUL-\u0441\u0438\u043C\u0432\u043E\u043B\u044B."
@@ -196,6 +210,8 @@ window.__ModuleLoader__.load({
       const [saving, setSaving] = (0, import_react.useState)(false);
       const [saved, setSaved] = (0, import_react.useState)(false);
       const [failed, setFailed] = (0, import_react.useState)(false);
+      const [tokenFailed, setTokenFailed] = (0, import_react.useState)(false);
+      const [tokenStatus, setTokenStatus] = (0, import_react.useState)("loading");
       const id = (0, import_react.useId)();
       const latestRevision = (0, import_react.useRef)(stableRevision);
       latestRevision.current = stableRevision;
@@ -213,6 +229,25 @@ window.__ModuleLoader__.load({
           return { ...previous, base: nextBase };
         });
       }, [stableRevision, stableStatus]);
+      (0, import_react.useEffect)(() => {
+        let active = true;
+        fetch(ONEDEV_TOKEN_PATH, {
+          headers: { accept: "application/json" },
+          credentials: "same-origin"
+        }).then(async (response) => {
+          if (!response.ok) throw new Error("token status unavailable");
+          const body = await response.json();
+          if (!active) return;
+          setTokenStatus(
+            body.configured === true ? "configured" : body.writable === false ? "unavailable" : "missing"
+          );
+        }).catch(() => {
+          if (active) setTokenStatus("unavailable");
+        });
+        return () => {
+          active = false;
+        };
+      }, []);
       if (props.view === "summary") return t("summary");
       if (form === void 0 || state === void 0 || form.mutate === void 0) {
         return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-onedev-settings", children: [
@@ -247,6 +282,7 @@ window.__ModuleLoader__.load({
         });
         setSaved(false);
         setFailed(false);
+        setTokenFailed(false);
       };
       const discard = () => {
         const base = draftFromValues(state.value);
@@ -258,16 +294,48 @@ window.__ModuleLoader__.load({
         setErrors({});
         setSaved(false);
         setFailed(false);
+        setTokenFailed(false);
       };
       const save = async () => {
-        if (!built.ok || built.ops.length === 0) return;
+        const tokenDraft = formState.draft.accessToken;
+        if (!built.ok || built.ops.length === 0 && tokenDraft === "") return;
         setErrors({});
         setSaving(true);
         setSaved(false);
         setFailed(false);
+        setTokenFailed(false);
+        let tokenPhase = false;
         try {
-          const accepted = await form.mutate?.(built.ops, formState.revision);
-          if (accepted === true) {
+          if (built.ops.length > 0) {
+            const accepted = await form.mutate?.(built.ops, formState.revision);
+            if (accepted !== true) {
+              setFailed(true);
+              return;
+            }
+            setFormState((previous) => {
+              const base = { ...previous.draft, accessToken: "" };
+              const revision = latestRevision.current ?? previous.revision;
+              return {
+                ...previous,
+                base,
+                ...revision === void 0 ? {} : { revision }
+              };
+            });
+          }
+          if (tokenDraft !== "") {
+            tokenPhase = true;
+            const response = await fetch(ONEDEV_TOKEN_PATH, {
+              method: "POST",
+              credentials: "same-origin",
+              headers: { "content-type": "application/json", accept: "application/json" },
+              body: JSON.stringify({ token: tokenDraft })
+            });
+            if (!response.ok) {
+              setFailed(true);
+              setTokenFailed(true);
+              return;
+            }
+            setTokenStatus("configured");
             setFormState((previous) => {
               const committed = { ...previous.draft, accessToken: "" };
               const revision = latestRevision.current ?? previous.revision;
@@ -277,12 +345,11 @@ window.__ModuleLoader__.load({
                 ...revision === void 0 ? {} : { revision }
               };
             });
-            setSaved(true);
-          } else {
-            setFailed(true);
           }
+          setSaved(true);
         } catch {
           setFailed(true);
+          setTokenFailed(tokenPhase);
         } finally {
           setSaving(false);
         }
@@ -333,6 +400,7 @@ window.__ModuleLoader__.load({
             }
           ),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { id: `${fieldId("accessToken")}-hint`, className: "dsh-onedev-settings__hint", children: t("tokenHint") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-onedev-settings__note", role: "status", children: tokenStatus === "loading" ? t("tokenStatusLoading") : tokenStatus === "configured" ? t("tokenStored") : tokenStatus === "missing" ? t("tokenMissing") : t("tokenStatusUnavailable") }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FieldError, { field: "accessToken", errors: shownErrors, t })
         ] }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-onedev-settings__field", children: [
@@ -359,14 +427,14 @@ window.__ModuleLoader__.load({
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-onedev-settings__note", children: t("note") }),
         !writable ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-onedev-settings__note", role: "status", children: t("readOnly") }) : null,
         saved ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-onedev-settings__ok", role: "status", children: t("saved") }) : null,
-        failed ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-onedev-settings__error", role: "alert", children: t("saveFailed") }) : null,
+        failed ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-onedev-settings__error", role: "alert", children: tokenFailed ? t("tokenSaveFailed") : t("saveFailed") }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-onedev-settings__actions", children: [
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
             "button",
             {
               type: "button",
               className: "dsh-onedev-settings__button dsh-onedev-settings__button--primary",
-              disabled: disabled || !dirty || !built.ok || built.ops.length === 0,
+              disabled: disabled || !dirty || !built.ok,
               onClick: () => {
                 void save();
               },

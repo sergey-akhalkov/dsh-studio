@@ -18,7 +18,7 @@ export interface TodPluginConfig {
     maxOutputBytes?: number;
     /** Owner-saved OneDev server URL; volatile native setting. */
     serverUrl?: string;
-    /** Owner-saved OneDev personal access token; write-only native secret setting. */
+    /** Legacy owner-saved token; migrated to DSH credentials and hidden from the form. */
     accessToken?: string;
     /** Optional trust-certs PEM file path; volatile native setting. */
     trustCertsFile?: string;
@@ -41,8 +41,12 @@ export interface ResolvedTodConfig {
 export interface TodCredentialSettings {
     readonly serverUrl?: string;
     readonly accessToken?: string;
+    /** Where the effective token came from; omitted sources read as legacy plugin settings. */
+    readonly accessTokenSource?: 'dsh-credentials' | 'plugin-settings';
     readonly trustCertsFile?: string;
 }
+/** Settings are read per child; legacy callers may return a direct object. */
+export type TodCredentialsProvider = () => TodCredentialSettings | Promise<TodCredentialSettings>;
 /** Normalize an http(s) origin; userinfo, paths, queries, and fragments are rejected. */
 export declare function normalizeServerOrigin(value: string): string | undefined;
 /** Validate the row configuration and fill the documented defaults. */

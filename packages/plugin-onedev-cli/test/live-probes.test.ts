@@ -63,7 +63,7 @@ describe('OneDev CLI live settings in runtime probes', () => {
       manager,
       configuredExecutable: configured,
       platform: process.platform,
-      credentials: () => settings,
+      credentials: async () => settings,
     })
     await expect(resolver.select()).resolves.toEqual({
       path: configured,
@@ -77,7 +77,7 @@ describe('OneDev CLI live settings in runtime probes', () => {
       manager,
       configuredExecutable: configured,
       platform: process.platform,
-      credentials: () => settings,
+      credentials: async () => settings,
     })
     await expect(next.select()).resolves.toMatchObject({ path: configured })
     expect(probes.versions[1]).toEqual({ executable: configured, credentials: settings })

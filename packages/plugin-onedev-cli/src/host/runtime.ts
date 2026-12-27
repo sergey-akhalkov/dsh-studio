@@ -13,7 +13,7 @@ import {
 } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve, sep } from 'node:path'
-import type { TodCredentialSettings } from './config.js'
+import type { TodCredentialsProvider } from './config.js'
 import { probeTod } from './process.js'
 import { redactSecrets } from './redact.js'
 import type { RuntimeFreshness } from './types.js'
@@ -201,7 +201,7 @@ export interface TodRuntimeManagerOptions {
   arch?: string
   fetch?: FetchLike
   probe?: (executable: string, version: string) => Promise<boolean>
-  credentials?: () => TodCredentialSettings
+  credentials?: TodCredentialsProvider
   log?: (message: string) => void
   now?: () => number
   random?: () => number
@@ -222,7 +222,7 @@ export class TodRuntimeManager {
   readonly #arch: string
   readonly #fetch: FetchLike
   readonly #probe: (executable: string, version: string) => Promise<boolean>
-  readonly #credentials: (() => TodCredentialSettings) | undefined
+  readonly #credentials: TodCredentialsProvider | undefined
   readonly #log: (message: string) => void
   readonly #now: () => number
   readonly #random: () => number
@@ -251,8 +251,8 @@ export class TodRuntimeManager {
     this.#credentials = options.credentials
     this.#probe =
       options.probe ??
-      ((executable, version) =>
-        probeTod(executable, version, { credentials: this.#credentials?.() }))
+      (async (executable, version) =>
+        probeTod(executable, version, { credentials: await this.#credentials?.() }))
     this.#log = options.log ?? (() => {})
     this.#now = options.now ?? Date.now
     this.#random = options.random ?? Math.random

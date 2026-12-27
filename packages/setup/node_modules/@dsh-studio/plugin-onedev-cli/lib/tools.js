@@ -7,7 +7,7 @@ const JSON_OUTPUT = {
     ],
 };
 export const TOD_GUIDANCE_TEXT = [
-    'OneDev CLI: check runtime and configuration with `tod_status`; never ask for a token in chat. Configure the server, write-only token, and optional trust-certs path in Settings → Plugins → OneDev CLI; the owner-terminal `tod config set` command is only a fallback for ~/.config/tod/config. Ambient ONEDEV_* variables remain ignored.',
+    'OneDev CLI: check runtime and configuration with `tod_status`; never ask for a token in chat. Configure the server, write-only token, and optional trust-certs path in Settings → Plugins → OneDev CLI; the token is stored in the DSH credentials store, while server URL and trust-certs path stay in profile settings. The owner-terminal `tod config set` command is only a fallback for ~/.config/tod/config. Ambient ONEDEV_* variables remain ignored.',
     'Discover the installed syntax with `tod_help` before guessing flags. `tod_run` takes argv without `tod`, uses no shell, and refuses credential/configuration commands and all `tod download` commands.',
     'Pass `--project` or a qualified reference outside a checkout. Outputs are bounded; a timeout or cancellation may already have reached OneDev, so verify remote state before retrying.',
 ].join('\n');
@@ -26,7 +26,7 @@ function recordOf(value) {
 export function createTodTools(deps) {
     const statusTool = {
         name: 'tod_status',
-        description: 'Report the selected OneDev CLI (tod) executable, managed/system versions, update freshness, and sanitized configuration state from saved plugin settings and the tod config file. When configuration is missing or invalid, directs the owner to Settings → Plugins → OneDev CLI and returns an owner-terminal `tod config set` fallback command. Never returns tokens and remains useful when tod is unavailable.',
+        description: 'Report the selected OneDev CLI (tod) executable, managed/system versions, update freshness, and sanitized configuration state from saved plugin settings, the DSH credentials store, and the tod config file. When configuration is missing or invalid, directs the owner to Settings → Plugins → OneDev CLI and returns an owner-terminal `tod config set` fallback command. Never returns tokens and remains useful when tod is unavailable.',
         parameters: {
             type: 'object',
             properties: {},

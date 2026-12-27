@@ -1,5 +1,6 @@
 /** Native Plugins-page settings for the OneDev CLI connection. */
 import { type ReactNode, useEffect, useId, useRef, useState } from 'react'
+import { ONEDEV_TOKEN_PATH } from '../host/shared.js'
 import {
   buildTodSettingsOps,
   draftFromValues,
@@ -32,8 +33,12 @@ export const EN: Readonly<Record<string, string>> = {
   serverPlaceholder: 'https://onedev.example.com',
   token: 'Personal access token',
   tokenHint:
-    'Write-only: leave blank to keep the current token, or enter a new one to replace it. It is stored only in these machine-local plugin settings.',
+    'Write-only: leave blank to keep the current token, or enter a new one to replace it. It is stored in the DSH credentials store.',
   tokenPlaceholder: 'Leave blank to keep the current token',
+  tokenStatusLoading: 'Checking the DSH credentials store…',
+  tokenStored: 'A token is stored in the DSH credentials store.',
+  tokenMissing: 'No token is stored in the DSH credentials store yet.',
+  tokenStatusUnavailable: 'Token storage status is unavailable.',
   trustCerts: 'Trust certificates file',
   trustCertsHint:
     'Optional path on the Host to a PEM file for a private CA or self-signed server certificate. Leave blank to use the tod config file.',
@@ -44,10 +49,12 @@ export const EN: Readonly<Record<string, string>> = {
   saved: 'Saved. Subsequent OneDev CLI calls use the new settings.',
   saveFailed:
     'The Host refused the change or the settings changed elsewhere. Review the values and try again.',
+  tokenSaveFailed:
+    'The server settings were saved if changed, but the DSH credentials store did not save the token. Try Save again.',
   unavailable: 'The configuration form is not available. Reload the page and try again.',
   loading: 'Loading settings…',
   readOnly: 'The profile is read-only; these settings cannot be changed here.',
-  note: 'Saving applies the new settings to later OneDev CLI calls. An invalid saved token must be replaced here; terminal configuration updates only the fallback file.',
+  note: 'Saving applies the new settings to later OneDev CLI calls. The token is stored in the DSH credentials store; server URL and trust-certs path stay in profile settings. An invalid saved token must be replaced here; terminal configuration updates only the fallback file.',
   'error.serverUrl': 'Enter an http(s) origin without credentials, a path, query, or fragment.',
   'error.accessToken': 'A token cannot contain spaces, line breaks, or control characters.',
   'error.trustCertsFile': 'The trust-certs path cannot contain line breaks or NUL characters.',
@@ -66,8 +73,12 @@ export const RU: Readonly<Record<string, string>> = {
   serverPlaceholder: 'https://onedev.example.com',
   token: 'Персональный токен доступа',
   tokenHint:
-    'Только для записи: оставьте пустым, чтобы сохранить текущий токен, или введите новый, чтобы заменить его. Хранится только в этих локальных настройках плагина.',
+    'Только для записи: оставьте пустым, чтобы сохранить текущий токен, или введите новый, чтобы заменить его. Хранится в хранилище учётных данных DSH.',
   tokenPlaceholder: 'Оставьте пустым, чтобы сохранить текущий токен',
+  tokenStatusLoading: 'Проверка хранилища учётных данных DSH…',
+  tokenStored: 'Токен сохранён в хранилище учётных данных DSH.',
+  tokenMissing: 'В хранилище учётных данных DSH токена пока нет.',
+  tokenStatusUnavailable: 'Статус хранилища токена недоступен.',
   trustCerts: 'Файл доверенных сертификатов',
   trustCertsHint:
     'Необязательный путь на Host к PEM-файлу для приватного CA или самоподписанного сертификата сервера. Оставьте пустым, чтобы использовать файл конфигурации tod.',
@@ -78,10 +89,12 @@ export const RU: Readonly<Record<string, string>> = {
   saved: 'Сохранено. Следующие вызовы OneDev CLI используют новые настройки.',
   saveFailed:
     'Host отклонил изменение или настройки изменились в другом месте. Проверьте значения и попробуйте снова.',
+  tokenSaveFailed:
+    'Настройки сервера сохранены (если менялись), но хранилище учётных данных DSH не сохранило токен. Нажмите «Сохранить» ещё раз.',
   unavailable: 'Форма настроек недоступна. Обновите страницу и попробуйте снова.',
   loading: 'Загрузка настроек…',
   readOnly: 'Профиль доступен только для чтения; изменить настройки здесь нельзя.',
-  note: 'Сохранение применяет настройки к последующим вызовам OneDev CLI. Неверный сохранённый токен нужно заменить здесь; настройка в терминале обновляет только fallback-файл.',
+  note: 'Сохранение применяет настройки к последующим вызовам OneDev CLI. Токен хранится в хранилище учётных данных DSH; URL сервера и путь trust-certs остаются в настройках профиля. Неверный сохранённый токен нужно заменить здесь; настройка в терминале обновляет только fallback-файл.',
   'error.serverUrl': 'Укажите origin http(s) без учётных данных, пути, query и fragment.',
   'error.accessToken': 'Токен не может содержать пробелы, переносы строк или управляющие символы.',
   'error.trustCertsFile': 'Путь к trust-certs не может содержать переносы строк или NUL-символы.',
@@ -133,6 +146,8 @@ interface SettingsFormState {
   readonly revision?: number
 }
 
+type TokenStatus = 'loading' | 'configured' | 'missing' | 'unavailable'
+
 const fallbackTranslate: Translate = (key) => EN[key] ?? key
 
 function FieldError({
@@ -171,6 +186,8 @@ export function TodSettingsPage(props: TodSettingsProps): ReactNode {
   const [saving, setSaving] = useState(false)
   const [saved, setSaved] = useState(false)
   const [failed, setFailed] = useState(false)
+  const [tokenFailed, setTokenFailed] = useState(false)
+  const [tokenStatus, setTokenStatus] = useState<TokenStatus>('loading')
   const id = useId()
   const latestRevision = useRef<number | undefined>(stableRevision)
   latestRevision.current = stableRevision
@@ -191,6 +208,32 @@ export function TodSettingsPage(props: TodSettingsProps): ReactNode {
       return { ...previous, base: nextBase }
     })
   }, [stableRevision, stableStatus])
+
+  useEffect(() => {
+    let active = true
+    fetch(ONEDEV_TOKEN_PATH, {
+      headers: { accept: 'application/json' },
+      credentials: 'same-origin',
+    })
+      .then(async (response) => {
+        if (!response.ok) throw new Error('token status unavailable')
+        const body = (await response.json()) as { configured?: unknown; writable?: unknown }
+        if (!active) return
+        setTokenStatus(
+          body.configured === true
+            ? 'configured'
+            : body.writable === false
+              ? 'unavailable'
+              : 'missing',
+        )
+      })
+      .catch(() => {
+        if (active) setTokenStatus('unavailable')
+      })
+    return () => {
+      active = false
+    }
+  }, [])
 
   if (props.view === 'summary') return t('summary')
   if (form === undefined || state === undefined || form.mutate === undefined) {
@@ -239,6 +282,7 @@ export function TodSettingsPage(props: TodSettingsProps): ReactNode {
     })
     setSaved(false)
     setFailed(false)
+    setTokenFailed(false)
   }
   const discard = (): void => {
     const base = draftFromValues(state.value)
@@ -250,16 +294,48 @@ export function TodSettingsPage(props: TodSettingsProps): ReactNode {
     setErrors({})
     setSaved(false)
     setFailed(false)
+    setTokenFailed(false)
   }
   const save = async (): Promise<void> => {
-    if (!built.ok || built.ops.length === 0) return
+    const tokenDraft = formState.draft.accessToken
+    if (!built.ok || (built.ops.length === 0 && tokenDraft === '')) return
     setErrors({})
     setSaving(true)
     setSaved(false)
     setFailed(false)
+    setTokenFailed(false)
+    let tokenPhase = false
     try {
-      const accepted = await form.mutate?.(built.ops, formState.revision)
-      if (accepted === true) {
+      if (built.ops.length > 0) {
+        const accepted = await form.mutate?.(built.ops, formState.revision)
+        if (accepted !== true) {
+          setFailed(true)
+          return
+        }
+        setFormState((previous) => {
+          const base: TodSettingsDraft = { ...previous.draft, accessToken: '' }
+          const revision = latestRevision.current ?? previous.revision
+          return {
+            ...previous,
+            base,
+            ...(revision === undefined ? {} : { revision }),
+          }
+        })
+      }
+      if (tokenDraft !== '') {
+        tokenPhase = true
+        const response = await fetch(ONEDEV_TOKEN_PATH, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify({ token: tokenDraft }),
+        })
+        if (!response.ok) {
+          setFailed(true)
+          setTokenFailed(true)
+          return
+        }
+        setTokenStatus('configured')
         setFormState((previous) => {
           const committed: TodSettingsDraft = { ...previous.draft, accessToken: '' }
           const revision = latestRevision.current ?? previous.revision
@@ -269,12 +345,11 @@ export function TodSettingsPage(props: TodSettingsProps): ReactNode {
             ...(revision === undefined ? {} : { revision }),
           }
         })
-        setSaved(true)
-      } else {
-        setFailed(true)
       }
+      setSaved(true)
     } catch {
       setFailed(true)
+      setTokenFailed(tokenPhase)
     } finally {
       setSaving(false)
     }
@@ -329,6 +404,15 @@ export function TodSettingsPage(props: TodSettingsProps): ReactNode {
         <p id={`${fieldId('accessToken')}-hint`} className="dsh-onedev-settings__hint">
           {t('tokenHint')}
         </p>
+        <p className="dsh-onedev-settings__note" role="status">
+          {tokenStatus === 'loading'
+            ? t('tokenStatusLoading')
+            : tokenStatus === 'configured'
+              ? t('tokenStored')
+              : tokenStatus === 'missing'
+                ? t('tokenMissing')
+                : t('tokenStatusUnavailable')}
+        </p>
         <FieldError field="accessToken" errors={shownErrors} t={t} />
       </div>
       <div className="dsh-onedev-settings__field">
@@ -366,14 +450,14 @@ export function TodSettingsPage(props: TodSettingsProps): ReactNode {
       ) : null}
       {failed ? (
         <p className="dsh-onedev-settings__error" role="alert">
-          {t('saveFailed')}
+          {tokenFailed ? t('tokenSaveFailed') : t('saveFailed')}
         </p>
       ) : null}
       <div className="dsh-onedev-settings__actions">
         <button
           type="button"
           className="dsh-onedev-settings__button dsh-onedev-settings__button--primary"
-          disabled={disabled || !dirty || !built.ok || built.ops.length === 0}
+          disabled={disabled || !dirty || !built.ok}
           onClick={() => {
             void save()
           }}

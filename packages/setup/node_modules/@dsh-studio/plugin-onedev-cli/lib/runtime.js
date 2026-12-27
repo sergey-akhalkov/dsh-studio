@@ -197,7 +197,7 @@ export class TodRuntimeManager {
         this.#credentials = options.credentials;
         this.#probe =
             options.probe ??
-                ((executable, version) => probeTod(executable, version, { credentials: this.#credentials?.() }));
+                (async (executable, version) => probeTod(executable, version, { credentials: await this.#credentials?.() }));
         this.#log = options.log ?? (() => { });
         this.#now = options.now ?? Date.now;
         this.#random = options.random ?? Math.random;

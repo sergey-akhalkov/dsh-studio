@@ -1,4 +1,4 @@
-import type { TodCredentialSettings } from './config.js';
+import type { TodCredentialsProvider } from './config.js';
 import type { TodRuntimeManager } from './runtime.js';
 import type { ExecutableInfo, RuntimeComparison, RuntimeCopyInfo, RuntimeFreshness } from './types.js';
 export interface TodResolverOptions {
@@ -6,7 +6,7 @@ export interface TodResolverOptions {
     configuredExecutable?: string;
     platform?: NodeJS.Platform;
     probeVersion?: (executable: string) => Promise<string | undefined>;
-    credentials?: () => TodCredentialSettings;
+    credentials?: TodCredentialsProvider;
     pathValue?: () => string | undefined;
 }
 /** Owner-run tod configuration command for the selected executable. */
