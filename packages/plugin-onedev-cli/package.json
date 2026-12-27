@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-onedev-cli",
-  "version": "11.0.0-rc62",
+  "version": "11.0.0-rc63",
   "description": "OneDev CLI workflow: managed tod runtime, sanitized configuration status, bounded argv execution and on-demand upstream capability guidance",
   "license": "MIT",
   "icon": "./icon.svg",
