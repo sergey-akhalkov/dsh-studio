@@ -231,6 +231,23 @@ describe('working-principles plugin', () => {
     expect(existsSync(join(assetsDir, 'working-principles', 'SKILL.md'))).toBe(false)
     expect(existsSync(join(assetsDir, 'instruction-budget'))).toBe(false)
     expect(existsSync(join(assetsDir, 'interface-design'))).toBe(false)
+    const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8')) as {
+      files: string[]
+    }
+    expect(manifest.files).toContain('assets/working-principles/contract.md')
+    expect(manifest.files).toContain('assets/verify-change/SKILL.md')
+    for (const removed of [
+      'assets/working-principles/SKILL.md',
+      'assets/instruction-budget/SKILL.md',
+      'assets/interface-design/SKILL.md',
+      'assets/interface-design/references/ui.md',
+      'assets/interface-design/references/cli.md',
+      'assets/interface-design/references/api.md',
+      'assets/interface-design/references/agent-tools.md',
+      'assets/interface-design/references/sources.md',
+    ]) {
+      expect(manifest.files).not.toContain(removed)
+    }
   })
 
   it('returns nothing for an unknown name', async () => {
