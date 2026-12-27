@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { resolveConfig } from '../src/host/config.js'
+import type { ClientReport, NativeWindow } from '../src/host/contracts.js'
 import {
   buildCaptureArgs,
   buildGifskiArgs,
@@ -130,14 +131,22 @@ class FakeProcess implements SpawnedProcess {
   }
 }
 
-async function makeHarness() {
+async function makeHarness(
+  options: {
+    report?: ClientReport
+    windows?: NativeWindow[]
+    maxConcurrentRecordings?: number
+  } = {},
+) {
   const workspace = await mkdtemp(join(tmpdir(), 'recorder-test-'))
   const reports = new ReportStore()
   let now = 10_000
   const fakeProcess = { current: undefined as FakeProcess | undefined }
+  const spawnCalls: string[][] = []
   let encoderRequest: EncodeRequest | undefined
   const runner: ProcessRunner = {
     spawn(_file, args) {
+      spawnCalls.push(args)
       fakeProcess.current = new FakeProcess(args[args.length - 1]!)
       return fakeProcess.current
     },
@@ -153,21 +162,23 @@ async function makeHarness() {
   }
   const locator: NativeLocator = {
     async listWindows() {
-      return [
-        {
-          hwnd: '4242',
-          title: 'DeepSeek Harness',
-          className: 'Chrome_WidgetWin_1',
-          processId: 1,
-          executablePath: process.execPath,
-          clientX: 0,
-          clientY: 0,
-          clientWidth: 1400,
-          clientHeight: 900,
-          visible: true,
-          minimized: false,
-        },
-      ]
+      return (
+        options.windows ?? [
+          {
+            hwnd: '4242',
+            title: 'DeepSeek Harness',
+            className: 'Chrome_WidgetWin_1',
+            processId: 1,
+            executablePath: process.execPath,
+            clientX: 0,
+            clientY: 0,
+            clientWidth: 1400,
+            clientHeight: 900,
+            visible: true,
+            minimized: false,
+          },
+        ]
+      )
     },
   }
   const encoder: Encoder = {
@@ -193,8 +204,13 @@ async function makeHarness() {
       }
     },
   }
-  reports.ingest(report(now) as never, now)
-  const config = resolveConfig({ maxDurationSeconds: 30 })
+  reports.ingest((options.report ?? report(now)) as never, now)
+  const config = resolveConfig({
+    maxDurationSeconds: 30,
+    ...(options.maxConcurrentRecordings === undefined
+      ? {}
+      : { maxConcurrentRecordings: options.maxConcurrentRecordings }),
+  })
   const manager = new RecordingManager({
     config,
     reports,
@@ -219,6 +235,7 @@ async function makeHarness() {
     reports,
     workspace,
     fakeProcess,
+    spawnCalls,
     agent,
     getEncoderRequest: () => encoderRequest,
   }
@@ -376,6 +393,217 @@ describe('RecordingManager lifecycle', () => {
         ),
       ),
     ).rejects.toThrow()
+  })
+
+  it('converts the preview crop to physical pixels using devicePixelRatio', async () => {
+    const scaled = report(10_000) as never as ClientReport
+    scaled.window.dpr = 2
+    scaled.window.screenX = 0
+    scaled.previews[0]!.rect = { x: 100, y: 100, width: 600, height: 300 }
+    const window: NativeWindow = {
+      hwnd: '4242',
+      title: 'DeepSeek Harness',
+      className: 'Chrome_WidgetWin_1',
+      processId: 1,
+      executablePath: process.execPath,
+      clientX: 0,
+      clientY: 0,
+      clientWidth: 2400,
+      clientHeight: 1600,
+      visible: true,
+      minimized: false,
+    }
+    const harness = await makeHarness({ report: scaled, windows: [window] })
+    const started = await harness.manager.execute(
+      { operation: 'start', requestId: 'scaled' },
+      { agent: harness.agent },
+    )
+    expect(started.state).toBe('recording')
+    expect(harness.spawnCalls[0]!.join(' ')).toContain('crop=1200:600:200:200')
+    const cancelled = await harness.manager.execute(
+      { operation: 'cancel', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    expect(cancelled.state).toBe('cancelled')
+  })
+
+  it('refuses to guess when two native windows match the renderer', async () => {
+    const window: NativeWindow = {
+      hwnd: '4242',
+      title: 'DeepSeek Harness',
+      className: 'Chrome_WidgetWin_1',
+      processId: 1,
+      executablePath: process.execPath,
+      clientX: 0,
+      clientY: 0,
+      clientWidth: 1400,
+      clientHeight: 900,
+      visible: true,
+      minimized: false,
+    }
+    const harness = await makeHarness({
+      windows: [window, { ...window, hwnd: '4243', title: 'DeepSeek Harness 2' }],
+    })
+    await expect(
+      harness.manager.execute(
+        { operation: 'start', requestId: 'ambiguous' },
+        { agent: harness.agent },
+      ),
+    ).rejects.toThrow(/ambiguous/)
+  })
+
+  it('rejects a window that does not belong to the DSH executable', async () => {
+    const harness = await makeHarness({
+      windows: [
+        {
+          hwnd: '4242',
+          title: 'DeepSeek Harness',
+          className: 'Chrome_WidgetWin_1',
+          processId: 1,
+          executablePath: 'notepad.exe',
+          clientX: 0,
+          clientY: 0,
+          clientWidth: 1400,
+          clientHeight: 900,
+          visible: true,
+          minimized: false,
+        },
+      ],
+    })
+    await expect(
+      harness.manager.execute(
+        { operation: 'start', requestId: 'wrong-exe' },
+        { agent: harness.agent },
+      ),
+    ).rejects.toThrow(/window_mapping_unavailable|No capturable/)
+  })
+
+  it('maps two DSH windows by screen position and isolates concurrent session recordings', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'recorder-multi-'))
+    const base = report(10_000) as never as ClientReport
+    const first = structuredClone(base)
+    first.sessionId = 'session-1'
+    first.rendererId = 'renderer-1'
+    first.window.screenX = 0
+    const second = structuredClone(base)
+    second.sessionId = 'session-2'
+    second.rendererId = 'renderer-2'
+    second.window.screenX = 1400
+    second.previews[0]!.selector = 'preview-2'
+    second.previews[0]!.label = 'Second · Window'
+    const reports = {
+      latest(sessionId: string, _maxAgeMs: number, now: number) {
+        const found = [first, second].filter((item) => item.sessionId === sessionId)
+        return found.map((item) => ({ report: item, receivedAt: now }))
+      },
+    }
+    let now = 10_000
+    const spawnCalls: string[][] = []
+    const runner: ProcessRunner = {
+      spawn(_file, args) {
+        spawnCalls.push(args)
+        return new FakeProcess(args[args.length - 1]!)
+      },
+      async run() {
+        return { code: 0, signal: null, stderr: '', timedOut: false }
+      },
+    }
+    const windows: NativeWindow[] = [
+      {
+        hwnd: '1111',
+        title: 'DSH One',
+        className: 'Chrome_WidgetWin_1',
+        processId: 1,
+        executablePath: process.execPath,
+        clientX: 0,
+        clientY: 0,
+        clientWidth: 1200,
+        clientHeight: 800,
+        visible: true,
+        minimized: false,
+      },
+      {
+        hwnd: '2222',
+        title: 'DSH Two',
+        className: 'Chrome_WidgetWin_1',
+        processId: 1,
+        executablePath: process.execPath,
+        clientX: 1400,
+        clientY: 0,
+        clientWidth: 1200,
+        clientHeight: 800,
+        visible: true,
+        minimized: false,
+      },
+    ]
+    const encoder: Encoder = {
+      async encode(request) {
+        const gif = gifBytes(2, 4, request.sourceWidth, request.sourceHeight)
+        await writeFile(request.outputPath, gif)
+        return {
+          bytes: gif.length,
+          width: request.sourceWidth,
+          height: request.sourceHeight,
+          durationMs: request.expectedDurationMs,
+          imageBlocks: 2,
+          attempts: [],
+        }
+      },
+    }
+    const manager = new RecordingManager({
+      config: resolveConfig({ maxConcurrentRecordings: 2 }),
+      reports,
+      locator: {
+        async listWindows() {
+          return windows
+        },
+      },
+      runtime: {
+        platform: 'win32',
+        async resolve() {
+          return { ffmpeg: 'ffmpeg.exe', gifski: 'gifski.exe' }
+        },
+      },
+      runner,
+      encoder,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms
+      },
+      workingDirectory: () => workspace,
+      version: 'test',
+      dshVersion: 'test',
+    })
+    const firstAgent = {
+      id: 'session-1',
+      session: { id: 'session-1', header: { cwd: workspace } },
+    } as never
+    const secondAgent = {
+      id: 'session-2',
+      session: { id: 'session-2', header: { cwd: workspace } },
+    } as never
+    const one = await manager.execute(
+      { operation: 'start', requestId: 'one' },
+      { agent: firstAgent },
+    )
+    const two = await manager.execute(
+      { operation: 'start', requestId: 'two' },
+      { agent: secondAgent },
+    )
+    expect(one.recordingId).not.toBe(two.recordingId)
+    expect(spawnCalls[0]!.join(' ')).toContain('hwnd=1111')
+    expect(spawnCalls[1]!.join(' ')).toContain('hwnd=2222')
+    const stoppedOne = await manager.execute(
+      { operation: 'stop', recordingId: one.recordingId },
+      { agent: firstAgent },
+    )
+    const stoppedTwo = await manager.execute(
+      { operation: 'stop', recordingId: two.recordingId },
+      { agent: secondAgent },
+    )
+    expect(stoppedOne.state).toBe('saved')
+    expect(stoppedTwo.state).toBe('saved')
+    expect(stoppedOne.output?.gif).not.toBe(stoppedTwo.output?.gif)
   })
 })
 

@@ -412,7 +412,13 @@ export class RecordingManager {
         const rect = selected.preview.rect;
         const expectedOuterW = report.window.outerWidth * dpr;
         const expectedOuterH = report.window.outerHeight * dpr;
+        const expectedX = report.window.screenX * dpr;
+        const expectedY = report.window.screenY * dpr;
         const expectedExe = basename(process.execPath).toLowerCase();
+        const isDshExecutable = (window) => {
+            const exe = basename(window.executablePath).toLowerCase();
+            return exe === expectedExe || exe.includes('deepseek');
+        };
         const matches = (window) => {
             if (!window.visible || window.minimized)
                 return false;
@@ -420,7 +426,6 @@ export class RecordingManager {
                 return false;
             if (window.clientHeight < rect.y * dpr + rect.height * dpr - 2)
                 return false;
-            const exe = basename(window.executablePath).toLowerCase();
             const chrome = window.className.includes('Chrome_WidgetWin');
             const sizeOk = Math.abs(window.clientWidth - expectedOuterW) <= Math.max(80, expectedOuterW * 0.25) ||
                 Math.abs(window.clientHeight - expectedOuterH) <= Math.max(80, expectedOuterH * 0.25) ||
@@ -428,15 +433,17 @@ export class RecordingManager {
                     Math.max(80, report.window.innerWidth * dpr * 0.25) ||
                 Math.abs(window.clientHeight - report.window.innerHeight * dpr) <=
                     Math.max(80, report.window.innerHeight * dpr * 0.25);
-            return (chrome &&
-                sizeOk &&
-                (exe === expectedExe || window.executablePath === '' || exe.includes('deepseek')));
+            const positionOk = Math.abs(window.clientX - expectedX) <= 160 && Math.abs(window.clientY - expectedY) <= 160;
+            return chrome && sizeOk && positionOk && isDshExecutable(window);
         };
         let candidates = windows.filter(matches);
         if (candidates.length === 0) {
             candidates = windows.filter((window) => window.visible &&
                 !window.minimized &&
                 window.className.includes('Chrome_WidgetWin') &&
+                isDshExecutable(window) &&
+                Math.abs(window.clientX - expectedX) <= 160 &&
+                Math.abs(window.clientY - expectedY) <= 160 &&
                 window.clientWidth >= rect.width * dpr &&
                 window.clientHeight >= rect.height * dpr);
         }
