@@ -41,6 +41,7 @@ window.__ModuleLoader__.load({
     var DEFAULT_PREFLIGHT_TIMEOUT_MS = 1e4;
     var DEFAULT_FINALIZATION_TIMEOUT_MS = 12e4;
     var DEFAULT_MAX_ENCODE_ATTEMPTS = 18;
+    var MIN_PREFLIGHT_MS = 2e3;
     var RUNTIME_MAX_BYTES = 16 * 1024 * 1024;
     var DEFAULT_CONFIG = Object.freeze({
       maxDurationSeconds: DEFAULT_MAX_DURATION_SECONDS,
@@ -89,7 +90,7 @@ window.__ModuleLoader__.load({
     function telemetrySample(video, now) {
       const current = telemetryOf(video);
       ensureFrameLoop(video);
-      const windowStart = now - 2e3;
+      const windowStart = now - (MIN_PREFLIGHT_MS + 1e3);
       while (current.stamps.length > 0 && current.stamps[0] < windowStart) current.stamps.shift();
       if (current.stamps.length < 2) return { presentedFps: null, maxGapMs: null, sampleMs: 0 };
       const first = current.stamps[0];
