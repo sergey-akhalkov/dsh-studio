@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const runtime = vi.hoisted(() => ({
   slots: [] as Array<{ value?: unknown }>,
+  refs: [] as Array<{ current?: unknown }>,
   effects: [] as Array<{ deps?: readonly unknown[]; cleanup?: () => void }>,
   pendingEffects: [] as Array<{ index: number; effect: () => void; deps?: readonly unknown[] }>,
   index: 0,
@@ -39,6 +40,11 @@ vi.mock('react', () => ({
   useId() {
     runtime.index++
     return 'test'
+  },
+  useRef(initial: unknown) {
+    const index = runtime.index++
+    runtime.refs[index] ??= { current: initial }
+    return runtime.refs[index]
   },
 }))
 vi.mock('react/jsx-runtime', () => ({
@@ -87,6 +93,7 @@ function copy(key: string): string {
 
 beforeEach(() => {
   runtime.slots.length = 0
+  runtime.refs.length = 0
   runtime.effects.length = 0
   runtime.pendingEffects.length = 0
   runtime.index = 0
@@ -566,6 +573,55 @@ describe('OneDev native settings page', () => {
     expect(view.input('trustCertsFile').props.value).toBe('/newer/ca.pem')
     expect(view.input('accessToken').props.value).toBe('')
     expect(mutate).toHaveBeenCalledTimes(1)
+  })
+
+  it('continues saving with the revision advanced while a mutation was pending', async () => {
+    const pending: Array<(accepted: boolean) => void> = []
+    const mutate = vi.fn<Mutate>(
+      () =>
+        new Promise<boolean>((resolve) => {
+          pending.push(resolve)
+        }),
+    )
+    const { props } = readyProps({}, mutate)
+    let view = page(props)
+    change(view.input('serverUrl'), 'https://first.example.com')
+    view = page(props)
+    ;(view.button(copy('save')).props.onClick as () => void)()
+    expect(mutate).toHaveBeenCalledTimes(1)
+    expect(mutate.mock.calls[0]?.[1]).toBe(1)
+
+    // The native form can advance its revision before the mutation resolves.
+    const advanced: TodSettingsProps = {
+      view: 'page',
+      form: {
+        ...props.form,
+        state: {
+          ...props.form?.state,
+          value: {
+            serverUrl: 'https://first.example.com',
+            trustCertsFile: '/certs/ca.pem',
+          },
+          revision: 2,
+        },
+      },
+    }
+    view = page(advanced)
+    pending[0]?.(true)
+    await settled()
+    view = page(advanced)
+    expect(view.text()).toContain(copy('saved'))
+    expect(view.input('accessToken').props.value).toBe('')
+
+    change(view.input('serverUrl'), 'https://second.example.com')
+    view = page(advanced)
+    ;(view.button(copy('save')).props.onClick as () => void)()
+    expect(mutate).toHaveBeenCalledTimes(2)
+    expect(mutate.mock.calls[1]?.[1]).toBe(2)
+    pending[1]?.(true)
+    await settled()
+    view = page(advanced)
+    expect(view.text()).toContain(copy('saved'))
   })
 
   it('loads the built Client bundle through the DSH module loader', () => {

@@ -1,5 +1,5 @@
 /** Native Plugins-page settings for the OneDev CLI connection. */
-import { type ReactNode, useEffect, useId, useState } from 'react'
+import { type ReactNode, useEffect, useId, useRef, useState } from 'react'
 import {
   buildTodSettingsOps,
   draftFromValues,
@@ -172,6 +172,8 @@ export function TodSettingsPage(props: TodSettingsProps): ReactNode {
   const [saved, setSaved] = useState(false)
   const [failed, setFailed] = useState(false)
   const id = useId()
+  const latestRevision = useRef<number | undefined>(stableRevision)
+  latestRevision.current = stableRevision
 
   useEffect(() => {
     setFormState((previous) => {
@@ -258,11 +260,14 @@ export function TodSettingsPage(props: TodSettingsProps): ReactNode {
     try {
       const accepted = await form.mutate?.(built.ops, formState.revision)
       if (accepted === true) {
-        const committed: TodSettingsDraft = { ...formState.draft, accessToken: '' }
-        setFormState({
-          draft: committed,
-          base: committed,
-          ...(formState.revision === undefined ? {} : { revision: formState.revision }),
+        setFormState((previous) => {
+          const committed: TodSettingsDraft = { ...previous.draft, accessToken: '' }
+          const revision = latestRevision.current ?? previous.revision
+          return {
+            draft: committed,
+            base: committed,
+            ...(revision === undefined ? {} : { revision }),
+          }
         })
         setSaved(true)
       } else {
