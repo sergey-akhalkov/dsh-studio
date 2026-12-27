@@ -261,6 +261,7 @@ export interface HubTopic {
   readonly threadId: number
   readonly title: string
   readonly createdAt: number
+  readonly pinnedMessageId?: number
 }
 
 /** Complete replicated Hub state; every mutation is a deterministic command. */

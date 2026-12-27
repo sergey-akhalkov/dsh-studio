@@ -417,6 +417,32 @@ export class TelegramClient {
     })
   }
 
+  /** Pin one message in a topic without a notification sound. */
+  pinChatMessage(chatId: number, messageId: number, disableNotification = true): Promise<boolean> {
+    return this.call<boolean>('pinChatMessage', {
+      chat_id: chatId,
+      message_id: messageId,
+      disable_notification: disableNotification,
+    })
+  }
+
+  /** Unpin one bot-managed message; omitted message ids unpin everything. */
+  unpinChatMessage(chatId: number, messageId?: number): Promise<boolean> {
+    return this.call<boolean>('unpinChatMessage', {
+      chat_id: chatId,
+      ...(messageId === undefined ? {} : { message_id: messageId }),
+    })
+  }
+
+  /** Replace the bot's reaction on one message (used as a read/processed marker). */
+  setMessageReaction(chatId: number, messageId: number, emoji: string | null): Promise<boolean> {
+    return this.call<boolean>('setMessageReaction', {
+      chat_id: chatId,
+      message_id: messageId,
+      reaction: emoji === null ? [] : [{ type: 'emoji', emoji }],
+    })
+  }
+
   /**
    * Create a forum topic. A network or 5xx outcome is reported as
    * `unknown-creation`, because Telegram offers neither an idempotency key nor

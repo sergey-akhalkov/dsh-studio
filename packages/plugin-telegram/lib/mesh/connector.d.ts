@@ -59,6 +59,9 @@ export declare class Connector {
     readonly interactions: ConnectorInteractions;
     private store;
     private readonly silentTurnNotices;
+    private readonly activeTurns;
+    private readonly typingSentAt;
+    private readonly typingInFlight;
     private ticking;
     private stopped;
     constructor(options: ConnectorOptions);
@@ -98,6 +101,7 @@ export declare class Connector {
     sessionArchived(sessionId: string): void;
     /** Flush events and interaction updates to the active Hub. */
     tick(): Promise<void>;
+    private pushTyping;
     onQuestion(request: AskUserQuestionRequestLike, next: () => Promise<AskUserQuestionAnswerLike>): Promise<AskUserQuestionAnswerLike>;
     onApproval(request: ApprovalRequestLike, next: () => Promise<ApprovalOutcomeLike>): Promise<ApprovalOutcomeLike>;
     /** RPC entry point for local connector operations. */

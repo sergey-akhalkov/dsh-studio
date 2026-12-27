@@ -65,6 +65,9 @@ export class Connector {
     interactions;
     store;
     silentTurnNotices = new Map();
+    activeTurns = new Set();
+    typingSentAt = new Map();
+    typingInFlight = new Set();
     ticking = false;
     stopped = false;
     constructor(options) {
@@ -426,6 +429,10 @@ export class Connector {
     observeEvent(session, event) {
         if (this.stopped || !isRootSession(session))
             return;
+        if (event.type === 'turn/end')
+            this.activeTurns.delete(session.id);
+        else if (event.type === 'turn/start' || openTurnOf(session.snapshotEvents()) !== undefined)
+            this.activeTurns.add(session.id);
         const title = sessionTitleOf(this.options.sessionTitle?.get(session)?.title);
         const prompt = ownerPromptMessageOf(event, 'mesh-');
         if (prompt !== undefined) {
@@ -529,6 +536,7 @@ export class Connector {
             return;
         this.ticking = true;
         try {
+            this.pushTyping();
             await this.interactions.sync();
             if (this.store.events.length === 0)
                 return;
@@ -548,6 +556,24 @@ export class Connector {
         }
         finally {
             this.ticking = false;
+        }
+    }
+    pushTyping() {
+        if (this.stopped || this.options.controller === undefined)
+            return;
+        const now = this.options.now?.() ?? Date.now();
+        for (const sessionId of this.activeTurns) {
+            if (this.typingInFlight.has(sessionId))
+                continue;
+            const previous = this.typingSentAt.get(sessionId);
+            if (previous !== undefined && now - previous < 4000)
+                continue;
+            this.typingSentAt.set(sessionId, now);
+            this.typingInFlight.add(sessionId);
+            void this.options.hub
+                .call('hub.typing', { nodeId: this.nodeId, sessionId })
+                .catch(() => undefined)
+                .finally(() => this.typingInFlight.delete(sessionId));
         }
     }
     onQuestion(request, next) {

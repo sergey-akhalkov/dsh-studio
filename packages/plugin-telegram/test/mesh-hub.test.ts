@@ -71,6 +71,10 @@ class FakeTelegram implements HubTelegram {
   readonly topics: string[] = []
   readonly topicEdits: { threadId: number; name: string }[] = []
   readonly answers: (string | undefined)[] = []
+  readonly typing: { chatId: number; threadId?: number }[] = []
+  readonly pins: { chatId: number; messageId: number }[] = []
+  readonly unpins: { chatId: number; messageId?: number }[] = []
+  readonly reactions: { messageId: number; emoji: string | null }[] = []
   nextMessageId = 500
   nextThreadId = 100
   private waiters: (() => void)[] = []
@@ -161,6 +165,37 @@ class FakeTelegram implements HubTelegram {
   async answerCallbackQuery(_id: string, text?: string): Promise<boolean> {
     this.calls.push('answerCallbackQuery')
     this.answers.push(text)
+    return true
+  }
+  async sendChatAction(chatId: number, threadId?: number): Promise<boolean> {
+    this.calls.push('sendChatAction')
+    this.typing.push({
+      chatId,
+      ...(threadId === undefined ? {} : { threadId }),
+    })
+    return true
+  }
+  async pinChatMessage(chatId: number, messageId: number): Promise<boolean> {
+    this.calls.push('pinChatMessage')
+    this.pins.push({ chatId, messageId })
+    return true
+  }
+  async unpinChatMessage(chatId: number, messageId?: number): Promise<boolean> {
+    this.calls.push('unpinChatMessage')
+    this.unpins.push({
+      chatId,
+      ...(messageId === undefined ? {} : { messageId }),
+    })
+    return true
+  }
+  async setMessageReaction(
+    chatId: number,
+    messageId: number,
+    emoji: string | null,
+  ): Promise<boolean> {
+    void chatId
+    this.calls.push('setMessageReaction')
+    this.reactions.push({ messageId, emoji })
     return true
   }
   async createForumTopic(_chatId: number, name: string): Promise<{ message_thread_id: number }> {
@@ -596,6 +631,30 @@ describe('mesh Hub', () => {
       text: 'Run the tests',
       requestId: 'mesh-prompt-1001-1-1',
     })
+    await waitFor(() => telegram.pins.length === 1)
+    expect(telegram.pins[0]).toEqual({ chatId: CHAT, messageId: 1 })
+    expect(telegram.reactions).toContainEqual({ messageId: 1, emoji: '👀' })
+    expect(machine.state.topics['laptop\u0000s-laptop']?.pinnedMessageId).toBe(1)
+    await hub.handleRpc('laptop', 'hub.events', {
+      nodeId: 'laptop',
+      events: [
+        {
+          id: 'laptop:s-laptop:turn:1:done',
+          nodeId: 'laptop',
+          kind: 'turn-end',
+          sessionId: 's-laptop',
+          seq: 2,
+          text: 'Turn completed.',
+          turn: 1,
+          createdAt: 2,
+        },
+      ],
+    })
+    await waitFor(() => telegram.reactions.some((entry) => entry.emoji === '✅'))
+    telegram.queue(messageUpdate(3, 'Run them again', 77))
+    await waitFor(() => telegram.pins.length === 2)
+    expect(telegram.unpins).toContainEqual({ chatId: CHAT, messageId: 1 })
+    expect(machine.state.topics['laptop\u0000s-laptop']?.pinnedMessageId).toBe(3)
     await waitFor(() => machine.state.pendingUpdates.length === 0)
     expect(peers.creates).toHaveLength(0)
     hub.stop()
@@ -1006,5 +1065,50 @@ describe('mesh Hub', () => {
     ).toBe(77)
     expect(machine.state.topics[`neuro\u0000${sessionId}`]?.title).toBe('Session 8793d514')
     hub.stop()
+  })
+
+  it('creates and links a new session topic without posting a General notice', async () => {
+    const { hub, machine, telegram } = setup()
+    const sessionId = 'session-8793d514-8bee-4c4d-ad1c-db7fb357b2cb'
+    await hub.handleRpc('neuro', 'hub.events', {
+      nodeId: 'neuro',
+      events: [
+        {
+          id: `neuro:${sessionId}:created`,
+          nodeId: 'neuro',
+          kind: 'session-created',
+          sessionId,
+          seq: 0,
+          createdAt: 1,
+        },
+      ],
+    })
+    hub.start()
+    await waitFor(() => telegram.topics.length === 1)
+    expect(telegram.topics[0]).toBe('neuro · Session 8793d514')
+    expect(telegram.sent.filter((entry) => entry.text.includes('New session'))).toHaveLength(0)
+    expect(machine.state.topics[`neuro\u0000${sessionId}`]?.threadId).toBeTypeOf('number')
+    hub.stop()
+  })
+
+  it('shows typing only for a known session topic', async () => {
+    const { hub, telegram } = setup({
+      topics: {
+        'desk\u0000s-desk': {
+          nodeId: 'desk',
+          sessionId: 's-desk',
+          threadId: 55,
+          title: 'Desk task',
+          createdAt: 1,
+        },
+      },
+    })
+    await expect(
+      hub.handleRpc('desk', 'hub.typing', { nodeId: 'desk', sessionId: 's-desk' }),
+    ).resolves.toEqual({ shown: true })
+    expect(telegram.typing).toEqual([{ chatId: CHAT, threadId: 55 }])
+    await expect(
+      hub.handleRpc('desk', 'hub.typing', { nodeId: 'desk', sessionId: 'missing' }),
+    ).resolves.toEqual({ shown: false })
   })
 })

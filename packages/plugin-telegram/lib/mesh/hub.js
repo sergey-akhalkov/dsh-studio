@@ -75,6 +75,7 @@ export class Hub {
     offerStream = randomUUID();
     acceptedTurnEnds = new Map();
     notifiedTurnEnds = new Map();
+    ownerPromptMessages = new Map();
     silentBacklogPruned = false;
     topicTitlesChecked = false;
     constructor(options) {
@@ -493,6 +494,64 @@ export class Hub {
             }
         }
     }
+    topicByThread(threadId) {
+        return Object.values(this.state.topics).find((topic) => topic.threadId === threadId);
+    }
+    async pinTopicMessage(topic, messageId) {
+        const telegram = this.options.telegram;
+        const pin = telegram.pinChatMessage;
+        if (pin === undefined)
+            return;
+        const current = this.state.topics[topicKey(topic.nodeId, topic.sessionId)] ?? topic;
+        if (current.pinnedMessageId === messageId)
+            return;
+        try {
+            const pinned = await this.gated(() => pin.call(telegram, this.options.chatId, messageId, true));
+            if (!pinned)
+                return;
+            const previous = current.pinnedMessageId;
+            const unpin = telegram.unpinChatMessage;
+            if (previous !== undefined && previous !== messageId && unpin !== undefined) {
+                await this.gated(() => unpin.call(telegram, this.options.chatId, previous)).catch((error) => {
+                    if (error instanceof LeaderFencedError)
+                        throw error;
+                });
+            }
+            const latest = this.state.topics[topicKey(current.nodeId, current.sessionId)] ?? current;
+            await this.propose({
+                type: 'topic.bind',
+                topic: { ...latest, pinnedMessageId: messageId },
+            });
+        }
+        catch (error) {
+            if (error instanceof LeaderFencedError)
+                throw error;
+            this.options.logger?.warn(`telegram mesh hub: could not pin the owner message: ${shortError(error)}`);
+        }
+    }
+    async setOwnerReaction(messageId, emoji) {
+        const telegram = this.options.telegram;
+        const react = telegram.setMessageReaction;
+        if (react === undefined)
+            return;
+        try {
+            await this.gated(() => react.call(telegram, this.options.chatId, messageId, emoji));
+        }
+        catch (error) {
+            if (error instanceof LeaderFencedError)
+                throw error;
+        }
+    }
+    async settleOwnerPrompt(key, emoji) {
+        const queue = this.ownerPromptMessages.get(key);
+        if (queue === undefined || queue.length === 0)
+            return;
+        const messageId = queue.shift();
+        if (queue.length === 0)
+            this.ownerPromptMessages.delete(key);
+        if (messageId !== undefined)
+            await this.setOwnerReaction(messageId, emoji);
+    }
     async ensureTopic(nodeId, sessionId, title) {
         const key = topicKey(nodeId, sessionId);
         const normalized = sessionTitleOf(title);
@@ -885,6 +944,22 @@ export class Hub {
             sessionId,
             text,
         });
+        const messageId = update.message?.message_id;
+        if (messageId !== undefined) {
+            if (result.outcome === 'delivered') {
+                const key = `${nodeId}:${sessionId}`;
+                const queue = this.ownerPromptMessages.get(key) ?? [];
+                queue.push(messageId);
+                this.ownerPromptMessages.set(key, queue);
+                const topic = this.state.topics[topicKey(nodeId, sessionId)];
+                if (topic !== undefined)
+                    await this.pinTopicMessage(topic, messageId);
+                await this.setOwnerReaction(messageId, '👀');
+            }
+            else {
+                await this.setOwnerReaction(messageId, '❌');
+            }
+        }
         if (result.notice !== undefined) {
             await this.enqueueMessage(`prompt-notice:${update.update_id}`, `⚠️ ${result.notice}`, {
                 priority: 0,
@@ -1240,18 +1315,7 @@ export class Hub {
     async deliverEvent(event) {
         switch (event.kind) {
             case 'session-created': {
-                const action = {
-                    kind: 'select-session',
-                    nodeId: event.nodeId,
-                    sessionId: event.sessionId,
-                };
-                if (this.state.topics[topicKey(event.nodeId, event.sessionId)] !== undefined)
-                    return;
-                const token = actionToken(action);
-                await this.registerActions({ [token]: action });
-                await this.enqueue([
-                    this.messageItem(`created-notice:${event.id}`, `🆕 New session on ${event.nodeId}: ${sessionDisplayTitle(event.sessionId, event.title)}`, { priority: 1, replyMarkup: [[{ text: 'Open', callback_data: `act:${token}` }]] }),
-                ]);
+                await this.ensureTopic(event.nodeId, event.sessionId, event.title);
                 return;
             }
             case 'session-archived': {
@@ -1302,11 +1366,13 @@ export class Hub {
                 await this.enqueue([
                     this.messageItem(`error:${event.id}`, text, { threadId: topic.threadId, priority: 1 }),
                 ]);
+                await this.settleOwnerPrompt(`${event.nodeId}:${event.sessionId}`, '❌');
                 return;
             }
             case 'turn-end': {
                 const key = `${event.nodeId}:${event.sessionId}`;
                 const topic = await this.ensureTopic(event.nodeId, event.sessionId, event.title);
+                await this.settleOwnerPrompt(key, '✅');
                 const pending = this.state.outbox.some((item) => item.text === SILENT_TURN_TEXT &&
                     item.id.startsWith(`done:${event.nodeId}:${event.sessionId}:turn:`));
                 const allowed = this.allowTurnEnd('notified', key);
@@ -1432,6 +1498,11 @@ export class Hub {
                         status: 'sent',
                         messageId: message.message_id,
                     });
+                    if (item.id.startsWith('prompt:') && item.threadId !== undefined) {
+                        const topic = this.topicByThread(item.threadId);
+                        if (topic !== undefined)
+                            await this.pinTopicMessage(topic, message.message_id);
+                    }
                 }
                 else {
                     if (messageId === undefined)
@@ -1512,6 +1583,19 @@ export class Hub {
             }
             case 'hub.heartbeat':
                 return { ok: true, nodeId: this.options.nodeId, term: this.term };
+            case 'hub.typing': {
+                if (p.nodeId !== from)
+                    throw new MeshRpcError('forbidden', 'typing nodeId does not match authenticated peer');
+                if (typeof p.sessionId !== 'string' || p.sessionId.length === 0)
+                    return { shown: false };
+                const topic = this.state.topics[topicKey(from, p.sessionId)];
+                const telegram = this.options.telegram;
+                const sendChatAction = telegram.sendChatAction;
+                if (topic === undefined || sendChatAction === undefined)
+                    return { shown: false };
+                const shown = await this.gated(() => sendChatAction.call(telegram, this.options.chatId, topic.threadId));
+                return { shown };
+            }
             case 'hub.interactionReport': {
                 if (this.state.boundChatId !== this.options.chatId || !(await this.prepareAudience())) {
                     throw new MeshRpcError('not-ready', 'Hub is not bound or audience is not verified');
