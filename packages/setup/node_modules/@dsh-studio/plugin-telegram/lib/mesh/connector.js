@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname } from 'node:path';
 import { assistantTextMessageOf, assistantTextMessageOfTurn, isRootSession, openTurnOf, ownerPromptMessageOf, turnEndOf, } from '../surfaces.js';
 import { ConnectorInteractions } from './connector-interactions.js';
+import { sessionDisplayTitle, sessionTitleOf } from './protocol.js';
 import { MeshRpcError } from './raft-transport.js';
 const MAX_EVENTS = 2000;
 const MAX_COMMANDS = 500;
@@ -157,7 +158,7 @@ export class Connector {
         const live = this.options.sessions?.get(sessionId);
         if (live === undefined)
             return undefined;
-        return this.options.sessionTitle?.get(live)?.title;
+        return sessionTitleOf(this.options.sessionTitle?.get(live)?.title);
     }
     coldSession(sessionId, snapshot) {
         return {
@@ -222,7 +223,7 @@ export class Connector {
             }
             rows.push({
                 sessionId: item.sessionId,
-                title: title ?? `Session ${item.sessionId.slice(0, 8)}`,
+                title: sessionDisplayTitle(item.sessionId, title),
                 running: item.running === true,
                 archived: archived.has(item.sessionId),
                 ...(cwd === undefined ? {} : { cwd }),
@@ -425,7 +426,7 @@ export class Connector {
     observeEvent(session, event) {
         if (this.stopped || !isRootSession(session))
             return;
-        const title = this.options.sessionTitle?.get(session)?.title;
+        const title = sessionTitleOf(this.options.sessionTitle?.get(session)?.title);
         const prompt = ownerPromptMessageOf(event, 'mesh-');
         if (prompt !== undefined) {
             if (!this.options.workspaceRegistry?.archivedSessionIds.includes(session.id)) {
@@ -498,7 +499,7 @@ export class Connector {
             return;
         if (session.snapshotEvents().some((event) => event.type === 'session/end-seed'))
             return;
-        const title = this.options.sessionTitle?.get(session)?.title;
+        const title = sessionTitleOf(this.options.sessionTitle?.get(session)?.title);
         this.enqueue({
             id: `${this.nodeId}:${session.id}:created`,
             nodeId: this.nodeId,

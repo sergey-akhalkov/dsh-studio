@@ -214,6 +214,16 @@ describe('mesh Connector', () => {
     ])
   })
 
+  it('uses a readable fallback label when a session has no title yet', async () => {
+    const { make, sessions, controller } = setup()
+    const sessionId = 'session-8793d514-8bee-4c4d-ad1c-db7fb357b2cb'
+    sessions.map.set(sessionId, new FakeSession(sessionId))
+    controller.rows.push({ sessionId, running: false, updatedAt: 0 })
+    const connector = make()
+    const rows = await connector.listSessions()
+    expect(rows.find((row) => row.sessionId === sessionId)?.title).toBe('Session 8793d514')
+  })
+
   it('does not publish a cold session as root when its stored log cannot be read', async () => {
     const { make, controller, query, live, cold } = setup()
     let failure = false

@@ -91,6 +91,7 @@ export declare class Hub {
     private readonly acceptedTurnEnds;
     private readonly notifiedTurnEnds;
     private silentBacklogPruned;
+    private topicTitlesChecked;
     constructor(options: HubOptions);
     private get state();
     private get term();
@@ -129,6 +130,8 @@ export declare class Hub {
     private messageItem;
     private enqueueMessage;
     private registerActions;
+    private updateTopicTitle;
+    private refreshProvisionalTopicTitles;
     private ensureTopic;
     private helperContext;
     private classifyUpdate;

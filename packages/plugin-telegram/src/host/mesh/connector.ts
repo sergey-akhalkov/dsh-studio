@@ -31,6 +31,7 @@ import type {
   MeshSessionRow,
   MeshWorkspace,
 } from './protocol.js'
+import { sessionDisplayTitle, sessionTitleOf } from './protocol.js'
 import { MeshRpcError } from './raft-transport.js'
 
 interface ColdSnapshot {
@@ -250,7 +251,7 @@ export class Connector {
   private titleOf(sessionId: string): string | undefined {
     const live = this.options.sessions?.get(sessionId)
     if (live === undefined) return undefined
-    return this.options.sessionTitle?.get(live)?.title
+    return sessionTitleOf(this.options.sessionTitle?.get(live)?.title)
   }
 
   private coldSession(sessionId: string, snapshot: ColdSnapshot): SessionLike {
@@ -312,7 +313,7 @@ export class Connector {
       }
       rows.push({
         sessionId: item.sessionId,
-        title: title ?? `Session ${item.sessionId.slice(0, 8)}`,
+        title: sessionDisplayTitle(item.sessionId, title),
         running: item.running === true,
         archived: archived.has(item.sessionId),
         ...(cwd === undefined ? {} : { cwd }),
@@ -527,7 +528,7 @@ export class Connector {
   /** Capture root-session assistant output, errors, empty-turn completions and creation notices. */
   observeEvent(session: SessionLike, event: SessionEventLike): void {
     if (this.stopped || !isRootSession(session)) return
-    const title = this.options.sessionTitle?.get(session)?.title
+    const title = sessionTitleOf(this.options.sessionTitle?.get(session)?.title)
     const prompt = ownerPromptMessageOf(event, 'mesh-')
     if (prompt !== undefined) {
       if (!this.options.workspaceRegistry?.archivedSessionIds.includes(session.id)) {
@@ -598,7 +599,7 @@ export class Connector {
   sessionStarted(session: SessionLike): void {
     if (this.stopped || !isRootSession(session)) return
     if (session.snapshotEvents().some((event) => event.type === 'session/end-seed')) return
-    const title = this.options.sessionTitle?.get(session)?.title
+    const title = sessionTitleOf(this.options.sessionTitle?.get(session)?.title)
     this.enqueue({
       id: `${this.nodeId}:${session.id}:created`,
       nodeId: this.nodeId,

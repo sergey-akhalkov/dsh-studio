@@ -249,6 +249,16 @@ export interface HubState {
 export declare function emptyHubState(): HubState;
 /** Stable topic key. */
 export declare function topicKey(nodeId: string, sessionId: string): string;
+/** Trim a session title; blank titles are treated as absent. */
+export declare function sessionTitleOf(title: string | undefined): string | undefined;
+/** Short readable suffix without the opaque `session-` UUID prefix. */
+export declare function shortSessionId(sessionId: string): string;
+/** Human-readable fallback when DSH has not produced a session title yet. */
+export declare function sessionFallbackTitle(sessionId: string): string;
+/** Resolve a display label without ever showing the bare `session-` prefix. */
+export declare function sessionDisplayTitle(sessionId: string, title?: string): string;
+/** Titles that may still be replaced by DSH once a real title exists. */
+export declare function isProvisionalSessionTitle(sessionId: string, title: string): boolean;
 /** Stable interaction key. */
 export declare function interactionKey(nodeId: string, callRef: string): string;
 /** One deterministic state-machine command committed through Raft. */

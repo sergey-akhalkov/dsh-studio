@@ -69,6 +69,7 @@ class FakeTelegram implements HubTelegram {
   readonly edits: { messageId: number; text: string; replyMarkup?: InlineKeyboard | null }[] = []
   readonly offsets: (number | undefined)[] = []
   readonly topics: string[] = []
+  readonly topicEdits: { threadId: number; name: string }[] = []
   readonly answers: (string | undefined)[] = []
   nextMessageId = 500
   nextThreadId = 100
@@ -167,8 +168,9 @@ class FakeTelegram implements HubTelegram {
     this.topics.push(name)
     return { message_thread_id: this.nextThreadId++ }
   }
-  async editForumTopic(): Promise<boolean> {
+  async editForumTopic(_chatId: number, threadId: number, name: string): Promise<boolean> {
     this.calls.push('editForumTopic')
+    this.topicEdits.push({ threadId, name })
     return true
   }
 }
@@ -944,6 +946,65 @@ describe('mesh Hub', () => {
       expect.arrayContaining(['done:neuro:s1:turn:0:done', 'done:neuro:s1:turn:1:done']),
     )
     expect(machine.state.attention).toHaveLength(0)
+    hub.stop()
+  })
+
+  it('uses a readable fallback topic title and renames it when the real title arrives', async () => {
+    const { hub, machine, telegram } = setup()
+    const sessionId = 'session-8793d514-8bee-4c4d-ad1c-db7fb357b2cb'
+    const first: ConnectorEvent = {
+      id: `neuro:${sessionId}:seq:1:assistant`,
+      nodeId: 'neuro',
+      kind: 'assistant',
+      sessionId,
+      seq: 1,
+      text: 'hello',
+      createdAt: 1,
+    }
+    await hub.handleRpc('neuro', 'hub.events', { nodeId: 'neuro', events: [first] })
+    hub.start()
+    await waitFor(() => telegram.sent.some((entry) => entry.text === 'hello'))
+    expect(telegram.topics[0]).toBe('neuro · Session 8793d514')
+    expect(machine.state.topics[`neuro\u0000${sessionId}`]?.title).toBe('Session 8793d514')
+
+    const second: ConnectorEvent = {
+      id: `neuro:${sessionId}:seq:2:assistant`,
+      nodeId: 'neuro',
+      kind: 'assistant',
+      sessionId,
+      seq: 2,
+      title: 'Real title',
+      text: 'again',
+      createdAt: 2,
+    }
+    await hub.handleRpc('neuro', 'hub.events', { nodeId: 'neuro', events: [second] })
+    await waitFor(() => telegram.sent.some((entry) => entry.text === 'again'))
+    await waitFor(() => telegram.topicEdits.some((entry) => entry.name === 'neuro · Real title'))
+    expect(machine.state.topics[`neuro\u0000${sessionId}`]?.title).toBe('Real title')
+    hub.stop()
+  })
+
+  it('repairs an existing malformed fallback topic title', async () => {
+    const sessionId = 'session-8793d514-8bee-4c4d-ad1c-db7fb357b2cb'
+    const { hub, machine, telegram } = setup({
+      topics: {
+        [`neuro\u0000${sessionId}`]: {
+          nodeId: 'neuro',
+          sessionId,
+          threadId: 77,
+          title: 'Session session-',
+          createdAt: 1,
+        },
+      },
+    })
+    hub.start()
+    await waitFor(() =>
+      telegram.topicEdits.some((entry) => entry.name === 'neuro · Session 8793d514'),
+    )
+    expect(
+      telegram.topicEdits.find((entry) => entry.name === 'neuro · Session 8793d514')?.threadId,
+    ).toBe(77)
+    expect(machine.state.topics[`neuro\u0000${sessionId}`]?.title).toBe('Session 8793d514')
     hub.stop()
   })
 })

@@ -4,7 +4,7 @@ import { formatOwnerQuote, formatTelegramHtml, isParseEntitiesError, splitFormat
 import { TelegramError, } from '../telegram-client.js';
 import { actionToken, classifyHubCallback, classifyHubMessage, findInteraction, renderInboxPanel, renderInteractionOutcome, renderMachinesPanel, renderNewMachines, renderNewPresets, renderNewWorkspaces, renderSessionsPanel, } from './hub-router.js';
 import { DRAFT_KEY, describeAnswer, renderInteractionCard } from './model.js';
-import { interactionKey, topicKey, } from './protocol.js';
+import { interactionKey, isProvisionalSessionTitle, sessionDisplayTitle, sessionFallbackTitle, sessionTitleOf, topicKey, } from './protocol.js';
 import { MeshRpcError } from './raft-transport.js';
 const MAX_TEXT = 3900;
 const SILENT_TURN_TEXT = '✅ Turn completed without assistant text.';
@@ -76,6 +76,7 @@ export class Hub {
     acceptedTurnEnds = new Map();
     notifiedTurnEnds = new Map();
     silentBacklogPruned = false;
+    topicTitlesChecked = false;
     constructor(options) {
         this.options = options;
         this.now = options.now ?? Date.now;
@@ -199,6 +200,14 @@ export class Hub {
                 if (this.active()) {
                     this.assertActive();
                     await this.recoverNewTerm();
+                    if (!this.topicTitlesChecked) {
+                        this.topicTitlesChecked = true;
+                        void this.refreshProvisionalTopicTitles().catch((error) => {
+                            if (!(error instanceof LeaderFencedError)) {
+                                this.options.logger?.warn(`telegram mesh hub: could not refresh topic titles: ${shortError(error)}`);
+                            }
+                        });
+                    }
                     if (!this.silentBacklogPruned) {
                         await this.discardSilentTurnBacklog();
                         this.silentBacklogPruned = true;
@@ -238,6 +247,7 @@ export class Hub {
         });
         this.recoveredToken = token;
         this.retries.clear();
+        this.topicTitlesChecked = false;
     }
     async ensureBotIdentity() {
         if (this.botCheckedTerm === this.term && this.botId !== undefined) {
@@ -431,35 +441,84 @@ export class Hub {
             return;
         await this.propose({ type: 'actions.register', actions });
     }
+    async updateTopicTitle(topic, title) {
+        const current = this.state.topics[topicKey(topic.nodeId, topic.sessionId)] ?? topic;
+        const threadId = current.threadId;
+        if (threadId === undefined || current.title === title)
+            return current;
+        if (!isProvisionalSessionTitle(current.sessionId, current.title))
+            return current;
+        try {
+            await this.gated(() => this.options.telegram.editForumTopic(this.options.chatId, threadId, topicName(current.nodeId, title)));
+        }
+        catch (error) {
+            if (error instanceof LeaderFencedError)
+                throw error;
+            return current;
+        }
+        const updated = { ...current, title };
+        await this.propose({ type: 'topic.bind', topic: updated });
+        return updated;
+    }
+    async refreshProvisionalTopicTitles() {
+        const provisional = Object.values(this.state.topics).filter((topic) => topic.threadId !== undefined && isProvisionalSessionTitle(topic.sessionId, topic.title));
+        if (provisional.length === 0)
+            return;
+        for (const topic of provisional) {
+            const oldFallback = `Session ${topic.sessionId.slice(0, 8)}`;
+            if (sessionTitleOf(topic.title) === undefined || topic.title === oldFallback) {
+                await this.updateTopicTitle(topic, sessionFallbackTitle(topic.sessionId));
+            }
+        }
+        const nodes = [...new Set(provisional.map((topic) => topic.nodeId))];
+        for (const nodeId of nodes) {
+            let sessions;
+            try {
+                const listed = await withTimeout(this.connectorCall(nodeId, 'connector.list', {}), 5000);
+                sessions = listed.sessions;
+            }
+            catch {
+                continue;
+            }
+            for (const row of sessions) {
+                const topic = this.state.topics[topicKey(nodeId, row.sessionId)];
+                if (topic?.threadId === undefined)
+                    continue;
+                if (!isProvisionalSessionTitle(row.sessionId, topic.title))
+                    continue;
+                const actual = sessionTitleOf(row.title);
+                if (actual !== undefined && !isProvisionalSessionTitle(row.sessionId, actual)) {
+                    await this.updateTopicTitle(topic, actual);
+                }
+            }
+        }
+    }
     async ensureTopic(nodeId, sessionId, title) {
         const key = topicKey(nodeId, sessionId);
+        const normalized = sessionTitleOf(title);
         const existing = this.state.topics[key];
-        if (existing !== undefined) {
-            if (existing.threadId !== undefined) {
-                if (title !== undefined &&
-                    title !== existing.title &&
-                    existing.title.startsWith('New session')) {
-                    await this.gated(() => this.options.telegram.editForumTopic(this.options.chatId, existing.threadId, topicName(nodeId, title))).catch(() => false);
-                    const updated = { ...existing, title };
-                    await this.propose({ type: 'topic.bind', topic: updated });
-                    return updated;
-                }
-                return existing;
+        if (existing?.threadId !== undefined) {
+            if (normalized !== undefined &&
+                normalized !== existing.title &&
+                isProvisionalSessionTitle(sessionId, existing.title)) {
+                return await this.updateTopicTitle(existing, normalized);
             }
+            return existing;
         }
         const pending = this.topicCreations.get(key);
         if (pending !== undefined)
             return await pending;
         const creation = (async () => {
             this.assertActive();
-            const labelTitle = topicName(nodeId, title ?? `Session ${sessionId.slice(0, 8)}`);
+            const displayTitle = sessionDisplayTitle(sessionId, title);
+            const labelTitle = topicName(nodeId, displayTitle);
             const created = await this.gated(() => this.options.telegram.createForumTopic(this.options.chatId, labelTitle));
             this.assertActive();
             const topic = {
                 nodeId,
                 sessionId,
                 threadId: created.message_thread_id,
-                title: title ?? `Session ${sessionId.slice(0, 8)}`,
+                title: displayTitle,
                 createdAt: this.now(),
             };
             await this.propose({ type: 'topic.bind', topic });
@@ -941,7 +1000,7 @@ export class Hub {
             case 'select-session': {
                 const session = await this.sessionRow(target.nodeId, target.sessionId);
                 const topic = await this.ensureTopic(target.nodeId, target.sessionId, session?.title);
-                await this.enqueueMessage(`linked:${updateId}`, `🔗 ${session?.archived ? 'Archived session — read-only' : 'Session linked'}: ${session?.title ?? target.sessionId.slice(0, 8)}\nSend text in this topic to continue it.`, { priority: 0, threadId: topic.threadId });
+                await this.enqueueMessage(`linked:${updateId}`, `🔗 ${session?.archived ? 'Archived session — read-only' : 'Session linked'}: ${sessionDisplayTitle(target.sessionId, session?.title)}\nSend text in this topic to continue it.`, { priority: 0, threadId: topic.threadId });
                 return;
             }
             case 'new-machine': {
@@ -1181,8 +1240,6 @@ export class Hub {
     async deliverEvent(event) {
         switch (event.kind) {
             case 'session-created': {
-                if (event.title !== undefined)
-                    void event.title;
                 const action = {
                     kind: 'select-session',
                     nodeId: event.nodeId,
@@ -1193,7 +1250,7 @@ export class Hub {
                 const token = actionToken(action);
                 await this.registerActions({ [token]: action });
                 await this.enqueue([
-                    this.messageItem(`created-notice:${event.id}`, `🆕 New session on ${event.nodeId}: ${event.title ?? `Session ${event.sessionId.slice(0, 8)}`}`, { priority: 1, replyMarkup: [[{ text: 'Open', callback_data: `act:${token}` }]] }),
+                    this.messageItem(`created-notice:${event.id}`, `🆕 New session on ${event.nodeId}: ${sessionDisplayTitle(event.sessionId, event.title)}`, { priority: 1, replyMarkup: [[{ text: 'Open', callback_data: `act:${token}` }]] }),
                 ]);
                 return;
             }
