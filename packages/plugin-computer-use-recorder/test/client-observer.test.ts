@@ -59,6 +59,7 @@ async function harness(markup: string) {
   let effectCallback: (() => () => void) | undefined
   let mockNow = 1_000
   vi.spyOn(performance, 'now').mockImplementation(() => mockNow)
+  const initialMarkup = document.body.innerHTML
   apply({
     effect(callback: () => () => void) {
       effectCallback = callback
@@ -74,6 +75,7 @@ async function harness(markup: string) {
   await new Promise((resolve) => setTimeout(resolve, 10))
   return {
     calls,
+    initialMarkup,
     dispose() {
       disposers.push(effectCallback?.() ?? (() => undefined))
       for (const dispose of disposers) dispose()
@@ -118,6 +120,7 @@ describe('recorder Client observer', () => {
       rect: { x: 100, y: 100, width: 640, height: 360 },
     })
     expect(typeof report.previews[0]!.selector).toBe('string')
+    expect(document.body.innerHTML).toBe(panel.initialMarkup)
     panel.dispose()
   })
 

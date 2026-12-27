@@ -659,6 +659,12 @@ describe('RecordingManager lifecycle', () => {
         value.window.outerWidth += 20
       },
     ],
+    [
+      'display scale',
+      (value: ClientReport) => {
+        value.window.dpr += 0.25
+      },
+    ],
   ])('fails finalization when preview %s is lost before save', async (_name, mutate) => {
     const harness = await makeHarness()
     const started = await harness.manager.execute(
