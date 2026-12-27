@@ -432,10 +432,10 @@ describe('page states', () => {
 describe('table anatomy', () => {
   it('renders name plus package, used by, current, latest, and the status word', () => {
     const release = wire({
-      id: 'mcp-client',
-      name: 'MCP client SDK',
-      usedBy: 'MCP lazy',
-      sourceLabel: '@modelcontextprotocol/client',
+      id: 'example-sdk',
+      name: 'Example SDK',
+      usedBy: 'Example plugin',
+      sourceLabel: '@example/sdk',
       shape: 'release',
       state: 'update',
       current: '2.2.0',
@@ -454,9 +454,9 @@ describe('table anatomy', () => {
       'package',
     )
     expect(pkg.type).toBe('code')
-    expect(pkg.props.title).toBe('@modelcontextprotocol/client')
-    expect(textOf(render.tree)).toContain('@modelcontextprotocol/client')
-    expect(text).toContain('MCP lazy')
+    expect(pkg.props.title).toBe('@example/sdk')
+    expect(textOf(render.tree)).toContain('@example/sdk')
+    expect(text).toContain('Example plugin')
     expect(text).toContain('2.2.0')
     expect(text).toContain('3.0.0')
     expect(text).toContain('state.update')
@@ -472,7 +472,7 @@ describe('table anatomy', () => {
       must(
         findAll(
           render.tree,
-          (element) => element.type === 'tr' && element.props['data-id'] === 'mcp-client',
+          (element) => element.type === 'tr' && element.props['data-id'] === 'example-sdk',
         )[0],
         'row',
       ).props['data-state'],
@@ -486,11 +486,11 @@ describe('table anatomy', () => {
           render.tree,
           (element) =>
             element.type === 'button' &&
-            element.props['aria-controls'] === 'dsh-deps-expand-mcp-client',
+            element.props['aria-controls'] === 'dsh-deps-expand-example-sdk',
         )[0],
         'row disclosure',
       ).props.title,
-    ).toBe('@modelcontextprotocol/client')
+    ).toBe('@example/sdk')
   })
 
   it('marks a prerelease fallback with Pre and explains it in the row detail', () => {

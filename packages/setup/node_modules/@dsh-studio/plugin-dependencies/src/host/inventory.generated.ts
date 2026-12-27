@@ -317,32 +317,6 @@ export const INVENTORY: Inventory = {
       "risk": "The Hindsight export decompresses with it; a regression breaks memory import."
     },
     {
-      "id": "mcp-client",
-      "name": "MCP client SDK",
-      "usedBy": "MCP lazy",
-      "group": "bundled",
-      "shape": "release",
-      "pinned": "2.2.0",
-      "source": {
-        "kind": "npm",
-        "package": "@modelcontextprotocol/client"
-      },
-      "owner": {
-        "document": "packages/plugin-mcp-lazy/package.json",
-        "field": "dependencies"
-      },
-      "update": {
-        "class": "edit",
-        "command": "Edit the `@modelcontextprotocol/client` pin to {target} in `packages/plugin-mcp-lazy/package.json`, then run `pnpm install`",
-        "followUp": [
-          "Set the `mcp-client` entry in `packages/plugin-dependencies/dependencies.yml` to `{target}` before regenerating.",
-          "Run `pnpm build`, `pnpm gen`, and `pnpm validate:repo`.",
-          "Verify the lazy proxy still discovers and calls one server."
-        ]
-      },
-      "risk": "The lazy MCP transport rides this SDK; a protocol change can break every MCP tool path."
-    },
-    {
       "id": "yaml",
       "name": "yaml",
       "usedBy": "Backlog",

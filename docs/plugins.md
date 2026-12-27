@@ -107,8 +107,8 @@ artifact.
 The adapter capability remains available. A bundle may ship a Host module that contributes guidance
 while the server itself is configured elsewhere, and a bundle that owns its server may combine the
 two row shapes: the adapter row mounts the approved package and the guidance row mounts its own
-module, and the rows stay independent. The setup's `dsh-studio-mcp-lazy` row ships disabled with no
-configured servers; a profile adds a lazy entry or a static adapter row when it needs one.
+module, and the rows stay independent. The setup ships no static adapter row; a profile adds its own
+`@deepseek-ai/dsh-mcp-client` row when it needs a server.
 
 The adapter's configuration is static and machine-independent: it names the executable and arguments,
 not a project path. Project activation happens at runtime, and the shared MCP client instance serves
@@ -129,11 +129,6 @@ Disabling it takes only the row id:
 
 Do not install the setup bundle and an individual plugin bundle for the same plugin at once: the same
 row id would mount twice.
-
-A server that should stay dormant until the model needs it has its own bundle instead of a static
-adapter row: [`packages/plugin-mcp-lazy`](../packages/plugin-mcp-lazy) mounts no per-server tools and
-reaches configured stdio servers through `mcp_tools` and `mcp_call`, so the model-facing tool set
-never grows with the server count. See [lazy-mcp.md](lazy-mcp.md).
 
 ## Host-only behavior bundle
 

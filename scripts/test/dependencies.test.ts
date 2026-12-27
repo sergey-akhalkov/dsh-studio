@@ -169,11 +169,11 @@ function baseInventory(): Inventory {
         owner: { document: 'packages/plugin-backlog/package.json' },
       }),
       row({
-        id: 'mcp-client',
+        id: 'example-sdk',
         shape: 'release',
-        pinned: '2.2.0',
-        source: { kind: 'npm', package: '@modelcontextprotocol/client' },
-        owner: { document: 'packages/plugin-mcp/package.json' },
+        pinned: '1.2.3',
+        source: { kind: 'npm', package: '@example/sdk' },
+        owner: { document: 'packages/plugin-example/package.json' },
       }),
       row({
         id: 'hindsight-embed',
@@ -278,9 +278,9 @@ function baseFiles(): Record<string, string> {
       name: '@dsh-studio/plugin-backlog',
       dependencies: { yaml: '2.9.1' },
     }),
-    'packages/plugin-mcp/package.json': JSON.stringify({
-      name: '@dsh-studio/plugin-mcp',
-      dependencies: { '@modelcontextprotocol/client': '2.2.0' },
+    'packages/plugin-example/package.json': JSON.stringify({
+      name: '@dsh-studio/plugin-example',
+      dependencies: { '@example/sdk': '1.2.3' },
     }),
     'packages/setup/node_modules/@deepseek-ai/schemastery/package.json': JSON.stringify({
       name: '@deepseek-ai/schemastery',

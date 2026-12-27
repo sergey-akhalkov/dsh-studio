@@ -45,7 +45,7 @@ const INVENTORY = 'packages/plugin-dependencies/dependencies.yml'
 const INVENTORY_MODULE = 'packages/plugin-dependencies/src/host/inventory.generated.ts'
 
 const HINDSIGHT_MANIFEST = 'packages/plugin-hindsight/package.json'
-const MCP_MANIFEST = 'packages/plugin-mcp-lazy/package.json'
+const YAML_MANIFEST = 'packages/plugin-backlog/package.json'
 const CODEX_MANIFEST = 'packages/plugin-codex-subagent/package.json'
 const CODEX_NOTICE = 'packages/plugin-codex-subagent/NOTICE'
 const ROOT_MANIFEST = 'package.json'
@@ -173,34 +173,17 @@ const ROW_CASES: readonly RowCase[] = [
     steps: MANIFEST_STEPS,
   },
   {
-    id: 'mcp-client',
-    current: '2.2.0',
-    target: '2.3.0',
-    fixtures: {
-      [MCP_MANIFEST]: `${JSON.stringify(
-        {
-          name: '@dsh-studio/plugin-mcp-lazy',
-          dependencies: { '@modelcontextprotocol/client': '2.2.0' },
-        },
-        null,
-        2,
-      )}\n`,
-    },
-    changed: [MCP_MANIFEST, INVENTORY],
-    steps: MANIFEST_STEPS,
-  },
-  {
     id: 'yaml',
     current: '2.9.1',
     target: '2.10.0',
     fixtures: {
-      'packages/plugin-backlog/package.json': `${JSON.stringify(
+      [YAML_MANIFEST]: `${JSON.stringify(
         { name: '@dsh-studio/plugin-backlog', dependencies: { yaml: '2.9.1' } },
         null,
         2,
       )}\n`,
     },
-    changed: ['packages/plugin-backlog/package.json', INVENTORY],
+    changed: [YAML_MANIFEST, INVENTORY],
     steps: MANIFEST_STEPS,
   },
   {
@@ -959,7 +942,7 @@ describe('dependency check', () => {
       rows: [
         { id: 'hindsight-package', shape: 'release', pinned: '0.8.2' },
         { id: 'yaml', shape: 'release', pinned: '2.9.1' },
-        { id: 'mcp-client', shape: 'release', pinned: '2.2.0' },
+        { id: 'fflate', shape: 'release', pinned: '0.8.3' },
       ],
     })
     const harnessed = harness(root, {
@@ -983,12 +966,12 @@ describe('dependency check', () => {
           releaseAvailable: true,
         },
         {
-          id: 'mcp-client',
+          id: 'fflate',
           state: 'could-not-check',
-          current: '2.2.0',
+          current: '0.8.3',
           target: null,
           latest: null,
-          detail: 'Could not check MCP client SDK: the source is unreachable.',
+          detail: 'Could not check fflate: the source is unreachable.',
           releaseAvailable: false,
         },
       ],
@@ -1009,9 +992,9 @@ describe('dependency check', () => {
         reason: 'The newest published release is not newer.',
       },
       {
-        id: 'mcp-client',
+        id: 'fflate',
         state: 'could-not-check',
-        reason: 'Could not check MCP client SDK: the source is unreachable.',
+        reason: 'Could not check fflate: the source is unreachable.',
       },
     ])
     // The shared check received the checkout's own inventory document.
@@ -1020,10 +1003,10 @@ describe('dependency check', () => {
       (harnessed.checkCalls[0] as { inventory: { rows: { id: string }[] } }).inventory.rows.map(
         (row) => row.id,
       ),
-    ).toEqual(['hindsight-package', 'yaml', 'mcp-client'])
+    ).toEqual(['hindsight-package', 'yaml', 'fflate'])
 
     const report = await reportOf(root)
-    expect(report.rows.map((row) => row.id)).toEqual(['hindsight-package', 'yaml', 'mcp-client'])
+    expect(report.rows.map((row) => row.id)).toEqual(['hindsight-package', 'yaml', 'fflate'])
     expect(report.selected).toEqual(['hindsight-package'])
     expect(report.sha).toBe(SHA)
     expect(report.gates).toEqual([])
@@ -3304,7 +3287,7 @@ describe('publication gate and aggregated pull request', () => {
       tool,
     } = await checkoutFor(testCase, {
       exits: { check: 1 },
-      dirty: [MCP_MANIFEST, INVENTORY],
+      dirty: [YAML_MANIFEST, INVENTORY],
     })
     await call(tool, { action: 'check', runId: 'run-1' })
     await call(tool, {
@@ -3347,7 +3330,7 @@ describe('publication gate and aggregated pull request', () => {
 
   it('commits only dependency-owned paths and opens one app-authored labelled pull request read back', async () => {
     const testCase = ROW_CASES[2] as RowCase
-    const dirty = [MCP_MANIFEST, INVENTORY, 'packages/plugin-mcp-lazy/src/unrelated.ts']
+    const dirty = [YAML_MANIFEST, INVENTORY, 'packages/plugin-backlog/src/unrelated.ts']
     const { root, harness: harnessed, tool } = await checkoutFor(testCase, { dirty })
     expect(
       await call(tool, {
@@ -3396,7 +3379,7 @@ describe('publication gate and aggregated pull request', () => {
       expect(body).toContain(heading)
     }
     expect(body).not.toMatch(/^(?:Fixes|Closes) #/mu)
-    expect(body).toContain('2.2.0 -> 2.3.0')
+    expect(body).toContain('2.9.1 -> 2.10.0')
     const add = harnessed.calls.find((line) => line.includes('git add') || line.includes(' add '))
     void add
     expect((await reportOf(root)).pullRequest).toBe(77)
@@ -3412,7 +3395,15 @@ describe('publication gate and aggregated pull request', () => {
     await writeCheckout(root, {
       fixtures: {
         ...testCase.fixtures,
-        [ROOT_MANIFEST]: JSON.stringify({ name: 'dsh-studio', version: '7.0.0-rc2' }),
+        [ROOT_MANIFEST]: JSON.stringify(
+          {
+            name: 'dsh-studio',
+            version: '7.0.0-rc2',
+            dependencies: { yaml: '2.9.1' },
+          },
+          null,
+          2,
+        ),
       },
       rows: [{ id: testCase.id, shape: 'release', pinned: testCase.current }],
     })
@@ -3425,8 +3416,18 @@ describe('publication gate and aggregated pull request', () => {
       pullRequests?: Array<{ number: number; headRefName: string }>
     } = {
       rows: [updateRow(testCase)],
-      dirty: [MCP_MANIFEST, INVENTORY, ROOT_MANIFEST],
-      originFiles: { 'package.json': JSON.stringify({ name: 'dsh-studio', version: '7.0.0-rc2' }) },
+      dirty: [YAML_MANIFEST, INVENTORY, ROOT_MANIFEST],
+      originFiles: {
+        'package.json': JSON.stringify(
+          {
+            name: 'dsh-studio',
+            version: '7.0.0-rc2',
+            dependencies: { yaml: '2.9.1' },
+          },
+          null,
+          2,
+        ),
+      },
     }
     const harnessed = harness(root, options)
     const tool = buildDependencyTool(harnessed.seams)
@@ -3438,7 +3439,15 @@ describe('publication gate and aggregated pull request', () => {
     })
     await writeFile(
       join(root, ROOT_MANIFEST),
-      JSON.stringify({ name: 'dsh-studio', version: '7.0.0-rc3' }),
+      JSON.stringify(
+        {
+          name: 'dsh-studio',
+          version: '7.0.0-rc3',
+          dependencies: { yaml: '2.10.0' },
+        },
+        null,
+        2,
+      ),
     )
     const bumped = await call(tool, { action: 'open', runId: 'run-1' })
     expect(bumped).toMatchObject({ ok: false, reason: 'version' })
@@ -3446,7 +3455,15 @@ describe('publication gate and aggregated pull request', () => {
 
     await writeFile(
       join(root, ROOT_MANIFEST),
-      JSON.stringify({ name: 'dsh-studio', version: '7.0.0-rc2' }),
+      JSON.stringify(
+        {
+          name: 'dsh-studio',
+          version: '7.0.0-rc2',
+          dependencies: { yaml: '2.10.0' },
+        },
+        null,
+        2,
+      ),
     )
     options.createExit = 1
     const lost = await call(tool, { action: 'open', runId: 'run-1' })
@@ -3626,7 +3643,7 @@ describe('dependency publication P0 regressions', () => {
     const testCase = ROW_CASES[2] as RowCase
     const { harness: harnessed, tool } = await checkoutFor(testCase, {
       exitFor: (_command, args) =>
-        args.join(' ').includes('packages/plugin-mcp-lazy/test') ? 1 : undefined,
+        args.join(' ').includes('packages/plugin-backlog/test') ? 1 : undefined,
     })
     await call(tool, { action: 'check', runId: 'run-1' })
     await call(tool, {
@@ -3637,7 +3654,7 @@ describe('dependency publication P0 regressions', () => {
     const start = harnessed.calls.length
     const opened = await call(tool, { action: 'open', runId: 'run-1' })
     expect(opened).toMatchObject({ ok: false, reason: 'command' })
-    expect(String(opened.remedy)).toMatch(/plugin-mcp-lazy/u)
+    expect(String(opened.remedy)).toMatch(/plugin-backlog/u)
     const openCalls = harnessed.calls.slice(start).map(normalization)
     expect(openCalls.slice(0, 6)).toEqual([
       'pnpm gen',
@@ -3647,16 +3664,14 @@ describe('dependency publication P0 regressions', () => {
       'pnpm validate:composition',
       'pnpm validate:installer',
     ])
-    expect(openCalls[6]).toContain(
-      'pnpm exec vitest run packages/plugin-mcp-lazy/test/lazy-mcp.test.ts',
-    )
+    expect(openCalls[6]).toContain('pnpm exec vitest run packages/plugin-backlog/test')
     expect(harnessed.ghCalls.some((args) => args[0] === 'pr' && args[1] === 'create')).toBe(false)
   })
 
   it('rejects pre-staged unrelated files before committing or publishing', async () => {
     const testCase = ROW_CASES[2] as RowCase
     const { harness: harnessed, tool } = await checkoutFor(testCase, {
-      dirty: [MCP_MANIFEST, INVENTORY],
+      dirty: [YAML_MANIFEST, INVENTORY],
       preStaged: ['docs/release-notes/7.0.0-rc7.md'],
     })
     await call(tool, { action: 'check', runId: 'run-1' })
@@ -3677,7 +3692,7 @@ describe('dependency publication P0 regressions', () => {
     const testCase = ROW_CASES[2] as RowCase
     const branch = 'automation/dependencies/2026-11-28'
     const { harness: harnessed, tool } = await checkoutFor(testCase, {
-      dirty: [MCP_MANIFEST, INVENTORY],
+      dirty: [YAML_MANIFEST, INVENTORY],
       existingBranches: [branch],
       branchHeads: { [branch]: OTHER_SHA },
     })
@@ -3710,7 +3725,7 @@ describe('dependency publication P0 regressions', () => {
       pullRequests?: Array<{ number: number; headRefName: string }>
     } = {
       rows: [updateRow(testCase)],
-      dirty: [MCP_MANIFEST, INVENTORY],
+      dirty: [YAML_MANIFEST, INVENTORY],
       omitLabels: ['dependencies-updates'],
     }
     const harnessed = harness(root, options)
@@ -3753,15 +3768,20 @@ describe('dependency publication P0 regressions', () => {
     const root = await tempRoot()
     await writeCheckout(root, {
       fixtures: {
-        [ROOT_MANIFEST]: JSON.stringify({
-          name: 'dsh-studio',
-          scripts: { 'codex-fork:rebase': 'node scripts/update-codex-fork.ts' },
-        }),
-        [CODEX_NOTICE]: CODEX_NOTICE_TEXT,
-        [MCP_MANIFEST]: JSON.stringify(
+        [ROOT_MANIFEST]: JSON.stringify(
           {
-            name: '@dsh-studio/plugin-mcp-lazy',
-            dependencies: { '@modelcontextprotocol/client': '2.2.0' },
+            name: 'dsh-studio',
+            scripts: { 'codex-fork:rebase': 'node scripts/update-codex-fork.ts' },
+            dependencies: { yaml: '2.9.1' },
+          },
+          null,
+          2,
+        ),
+        [CODEX_NOTICE]: CODEX_NOTICE_TEXT,
+        [YAML_MANIFEST]: JSON.stringify(
+          {
+            name: '@dsh-studio/plugin-backlog',
+            dependencies: { yaml: '2.9.1' },
           },
           null,
           2,
@@ -3771,7 +3791,7 @@ describe('dependency publication P0 regressions', () => {
         'packages/plugin-codex-subagent/lib/types/run.d.ts': 'local run\n',
         'packages/plugin-codex-subagent/lib/types/wire.d.ts': 'local wire\n',
       },
-      rows: [CODEX_FORK, { id: 'mcp-client', shape: 'release', pinned: '2.2.0' }],
+      rows: [CODEX_FORK, { id: 'yaml', shape: 'release', pinned: '2.9.1' }],
     })
     const rows: CheckedRow[] = [
       {
@@ -3784,11 +3804,11 @@ describe('dependency publication P0 regressions', () => {
         releaseAvailable: true,
       },
       {
-        id: 'mcp-client',
+        id: 'yaml',
         state: 'current',
-        current: '2.2.0',
+        current: '2.9.1',
         target: null,
-        latest: '2.2.0',
+        latest: '2.9.1',
         detail: 'Current.',
         releaseAvailable: true,
       },
@@ -3845,11 +3865,11 @@ describe('dependency publication P0 regressions', () => {
         releaseAvailable: true,
       },
       {
-        id: 'mcp-client',
+        id: 'yaml',
         state: 'update',
-        current: '2.2.0',
-        target: '2.3.0',
-        latest: '2.3.0',
+        current: '2.9.1',
+        target: '2.10.0',
+        latest: '2.10.0',
         detail: 'Update.',
         releaseAvailable: true,
       },
@@ -3860,19 +3880,16 @@ describe('dependency publication P0 regressions', () => {
       runId: 'run-1',
       assessments: [
         assessment('codex-fork', '0.2.1-rc.3', '0.2.2'),
-        assessment('mcp-client', '2.2.0', '2.3.0'),
+        assessment('yaml', '2.9.1', '2.10.0'),
       ],
     })
     expect(reprepared.ok, JSON.stringify(reprepared)).toBe(true)
     expect(reprepared).toMatchObject({ ok: true })
     const report = await reportOf(root)
-    expect(report.assessments.map((record) => record.row).sort()).toEqual([
-      'codex-fork',
-      'mcp-client',
-    ])
+    expect(report.assessments.map((record) => record.row).sort()).toEqual(['codex-fork', 'yaml'])
     expect(report.procedures.map((procedure) => procedure.row).sort()).toEqual([
       'codex-fork',
-      'mcp-client',
+      'yaml',
     ])
     const second = await call(tool, { action: 'open', runId: 'run-1' })
     expect(second).toMatchObject({ ok: false, reason: 'command' })
@@ -3886,30 +3903,30 @@ describe('dependency code P1 regressions', () => {
     const root = await tempRoot()
     await writeCheckout(root, {
       fixtures: {
-        [MCP_MANIFEST]: `${JSON.stringify(
+        [YAML_MANIFEST]: `${JSON.stringify(
           {
-            name: '@dsh-studio/plugin-mcp-lazy',
-            dependencies: { '@modelcontextprotocol/client': '2.2.0' },
+            name: '@dsh-studio/plugin-backlog',
+            dependencies: { yaml: '2.9.1' },
           },
           null,
           2,
         )}\n`,
       },
       rows: [
-        { id: 'mcp-client', shape: 'release', pinned: '2.2.0' },
+        { id: 'yaml', shape: 'release', pinned: '2.9.1' },
         { id: 'dsh-engine', shape: 'range', pinned: null },
         { id: 'nuphus-mcp', shape: 'presence', pinned: null },
       ],
     })
     const harnessed = harness(root, {
-      dirty: [MCP_MANIFEST, INVENTORY],
+      dirty: [YAML_MANIFEST, INVENTORY],
       rows: [
         {
-          id: 'mcp-client',
+          id: 'yaml',
           state: 'update',
-          current: '2.2.0',
-          target: '2.3.0',
-          latest: '2.3.0',
+          current: '2.9.1',
+          target: '2.10.0',
+          latest: '2.10.0',
           detail: 'Update.',
           releaseAvailable: true,
         },
@@ -3940,11 +3957,11 @@ describe('dependency code P1 regressions', () => {
         action: 'prepare',
         runId: 'run-1',
         assessments: [
-          assessment('mcp-client', '2.2.0', '2.3.0'),
+          assessment('yaml', '2.9.1', '2.10.0'),
           assessment('dsh-engine', '0.2.2-rc.2', '0.3.0', [retired()]),
         ],
       }),
-    ).toMatchObject({ ok: true, applied: [{ row: 'mcp-client' }] })
+    ).toMatchObject({ ok: true, applied: [{ row: 'yaml' }] })
     expect(await call(tool, { action: 'open', runId: 'run-1' })).toMatchObject({
       ok: true,
       pullRequest: 77,
@@ -4040,7 +4057,7 @@ describe('dependency code P1 regressions', () => {
     const generated = 'packages/plugin-dependencies/lib/inventory.generated.js'
     const testCase = ROW_CASES[2] as RowCase
     const { harness: harnessed, tool } = await checkoutFor(testCase, {
-      dirty: [MCP_MANIFEST, INVENTORY, generated],
+      dirty: [YAML_MANIFEST, INVENTORY, generated],
     })
     await call(tool, { action: 'check', runId: 'run-1' })
     await call(tool, {
@@ -4516,7 +4533,7 @@ describe('dependency R2 P0 regressions', () => {
       })
       const harnessed = harness(root, {
         rows: [updateRow(testCase)],
-        dirty: [MCP_MANIFEST, INVENTORY],
+        dirty: [YAML_MANIFEST, INVENTORY],
       })
       const tool = buildDependencyTool(harnessed.seams)
       await call(tool, { action: 'check', runId: 'run-1' })
@@ -4548,7 +4565,7 @@ describe('dependency R2 P0 regressions', () => {
     })
     const common = harness(root, {
       rows: [updateRow(testCase)],
-      dirty: [MCP_MANIFEST, INVENTORY],
+      dirty: [YAML_MANIFEST, INVENTORY],
       exits: { check: 1 },
       failureOutput: { stderr: '\nerror TS2307: File not found\nline', stdout: '' },
     })
@@ -4575,10 +4592,10 @@ describe('dependency R2 P0 regressions', () => {
     })
     const individual = harness(individualRoot, {
       rows: [updateRow(testCase)],
-      dirty: [MCP_MANIFEST, INVENTORY],
+      dirty: [YAML_MANIFEST, INVENTORY],
       exitFor: (_command, args) =>
-        args.join(' ').includes('packages/plugin-mcp-lazy/test') ? 1 : undefined,
-      failureOutput: { stderr: '\nTypeError: boom in lazy\nrest', stdout: 'ignored' },
+        args.join(' ').includes('packages/plugin-backlog/test') ? 1 : undefined,
+      failureOutput: { stderr: '\nTypeError: boom in yaml\nrest', stdout: 'ignored' },
     })
     const individualTool = buildDependencyTool(individual.seams)
     await call(individualTool, { action: 'check', runId: 'run-1' })
@@ -4589,10 +4606,10 @@ describe('dependency R2 P0 regressions', () => {
     })
     const individualFailed = await call(individualTool, { action: 'open', runId: 'run-1' })
     expect(individualFailed).toMatchObject({ ok: false, reason: 'command' })
-    expect(String(individualFailed.remedy)).toContain('TypeError: boom in lazy')
+    expect(String(individualFailed.remedy)).toContain('TypeError: boom in yaml')
     expect((await reportOf(individualRoot)).gates.at(-1)).toMatchObject({
       exitCode: 1,
-      firstError: 'TypeError: boom in lazy',
+      firstError: 'TypeError: boom in yaml',
     })
   })
 
@@ -5167,7 +5184,7 @@ describe('dependency R3 repair regressions', () => {
       })
       const harnessed = harness(root, {
         rows: [updateRow(testCase)],
-        dirty: [MCP_MANIFEST, INVENTORY],
+        dirty: [YAML_MANIFEST, INVENTORY],
       })
       const tool = buildDependencyTool(harnessed.seams)
       await call(tool, { action: 'check', runId: 'run-1' })
@@ -5213,11 +5230,11 @@ describe('dependency R3 repair regressions', () => {
       rows: CheckedRow[]
       dirty?: readonly string[]
       pullRequests?: Array<{ number: number; headRefName: string }>
-    } = { rows, dirty: [MCP_MANIFEST, INVENTORY] }
+    } = { rows, dirty: [YAML_MANIFEST, INVENTORY] }
     const harnessed = harness(root, options)
     const tool = buildDependencyTool(harnessed.seams)
     const original = new Map([
-      [MCP_MANIFEST, await readFile(join(root, MCP_MANIFEST), 'utf8')],
+      [YAML_MANIFEST, await readFile(join(root, YAML_MANIFEST), 'utf8')],
       [INVENTORY, await readFile(join(root, INVENTORY), 'utf8')],
     ])
     expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({ ok: true })
@@ -5244,8 +5261,8 @@ describe('dependency R3 repair regressions', () => {
       id: testCase.id,
       state: 'update',
       current: testCase.current,
-      target: '2.4.0',
-      latest: '2.4.0',
+      target: '2.11.0',
+      latest: '2.11.0',
       detail: 'Update.',
       releaseAvailable: true,
     })
@@ -5255,7 +5272,7 @@ describe('dependency R3 repair regressions', () => {
       (checkedAgain.selected as Array<{ id: string; target: string }>).find(
         (row) => row.id === testCase.id,
       ),
-    ).toMatchObject({ target: '2.4.0' })
+    ).toMatchObject({ target: '2.11.0' })
     const fresh = await reportOf(root)
     expect(fresh.procedures).toEqual([])
     expect(fresh.mismatches ?? []).toEqual([])
@@ -5265,9 +5282,9 @@ describe('dependency R3 repair regressions', () => {
       await call(tool, {
         action: 'prepare',
         runId: 'run-2',
-        assessments: [assessment(testCase.id, testCase.current, '2.4.0')],
+        assessments: [assessment(testCase.id, testCase.current, '2.11.0')],
       }),
-    ).toMatchObject({ ok: true, applied: [{ row: testCase.id, target: '2.4.0' }] })
+    ).toMatchObject({ ok: true, applied: [{ row: testCase.id, target: '2.11.0' }] })
   })
 
   it('journals the verified commit before pushing and retries the push without a second commit', async () => {
@@ -5279,7 +5296,7 @@ describe('dependency R3 repair regressions', () => {
     })
     const harnessed = harness(root, {
       rows: [updateRow(testCase)],
-      dirty: [MCP_MANIFEST, INVENTORY],
+      dirty: [YAML_MANIFEST, INVENTORY],
       pushExit: (attempt) => (attempt === 1 ? 1 : 0),
     })
     const tool = buildDependencyTool(harnessed.seams)
@@ -5314,7 +5331,7 @@ describe('dependency R3 repair regressions', () => {
     })
     const foreign = harness(foreignRoot, {
       rows: [updateRow(testCase)],
-      dirty: [MCP_MANIFEST, INVENTORY],
+      dirty: [YAML_MANIFEST, INVENTORY],
       authorLogin: 'other[bot]',
     })
     const foreignTool = buildDependencyTool(foreign.seams)
@@ -5334,7 +5351,7 @@ describe('dependency R3 repair regressions', () => {
     })
     const missing = harness(missingRoot, {
       rows: [updateRow(testCase)],
-      dirty: [MCP_MANIFEST, INVENTORY],
+      dirty: [YAML_MANIFEST, INVENTORY],
     })
     const missingTool = buildDependencyTool(missing.seams)
     await call(missingTool, { action: 'check', runId: 'run-1' })
@@ -5465,8 +5482,8 @@ describe('dependency R3 repair regressions', () => {
     expect(bound.gates).toEqual([])
     expect(await dependencyMergeGate(root, { number: 77, headRefOid: SHA })).toEqual({ ok: true })
     const beforeDrift = await readFile(path, 'utf8')
-    const manifest = await readFile(join(root, MCP_MANIFEST), 'utf8')
-    await writeFile(join(root, MCP_MANIFEST), manifest.replace(testCase.target, '9.9.9'), 'utf8')
+    const manifest = await readFile(join(root, YAML_MANIFEST), 'utf8')
+    await writeFile(join(root, YAML_MANIFEST), manifest.replace(testCase.target, '9.9.9'), 'utf8')
     harnessed.setHead(OTHER_SHA)
     const drifted = await confirmDependencyHead(root, {
       git: harnessed.seams.git,
@@ -5680,7 +5697,7 @@ describe('dependency R3 repair regressions', () => {
       tool,
     } = await checkoutFor(testCase, {
       branch: 'automation/dependencies/2026-11-28',
-      dirty: [MCP_MANIFEST, INVENTORY],
+      dirty: [YAML_MANIFEST, INVENTORY],
     })
     await call(tool, { action: 'check', runId: 'run-1' })
     await call(tool, {

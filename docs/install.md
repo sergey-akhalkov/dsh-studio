@@ -336,13 +336,14 @@ leaves the copied and live profile files unchanged, and points to the copy-only 
 legacy bundle or edits the copied patch.
 
 The owner-row check accepts the retired legacy row ids (`dsh-setup-nuphus-mcp`,
-`dsh-setup-nuphus-guidance`, `dsh-studio-nuphus-guidance`, `dsh-setup-delegation-rules`, and the
-pre-rebrand `dsh-setup-goal-continuity`) as absentable
+`dsh-setup-nuphus-guidance`, `dsh-studio-nuphus-guidance`, `dsh-setup-delegation-rules`,
+`dsh-setup-mcp-lazy`, `dsh-studio-mcp-lazy`, and the pre-rebrand `dsh-setup-goal-continuity`) as
+absentable
 no-ops only when the installed composition omits those rows; every active owner-patched row must
 still keep its effective config. Only for a surviving owner row whose patch sets just `disabled` on
-`dsh-studio-mcp-lazy` or `dsh-studio-observability` may the inherited setup config change while
-the owner flag is preserved; every other surviving owner row keeps strict comparison, and an
-explicitly owner-set `config` is compared strictly. Accepting `dsh-setup-goal-continuity` as
+`dsh-studio-observability` may the inherited setup config change while the owner flag is preserved;
+every other surviving owner row keeps strict comparison, and an explicitly owner-set `config` is
+compared strictly. Accepting `dsh-setup-goal-continuity` as
 retired does not migrate its owner config to `dsh-studio-goal-continuity`: the installer never
 edits the profile patch, so dogfood warns about the unmigrated config, and
 [Retarget profile-patch overrides](#retarget-profile-patch-overrides) remains the manual source.
@@ -531,7 +532,6 @@ id not listed here in its old spelling.
 | `dsh-setup-huashu-design`       | `dsh-studio-huashu-design`       |
 | `dsh-setup-issue-triage`        | `dsh-studio-issue-triage`        |
 | `dsh-setup-loop-guard`          | `dsh-studio-loop-guard`          |
-| `dsh-setup-mcp-lazy`            | `dsh-studio-mcp-lazy`            |
 | `dsh-setup-observability`       | `dsh-studio-observability`       |
 | `dsh-setup-openspec`            | `dsh-studio-openspec`            |
 | `dsh-setup-ponytail`            | `dsh-studio-ponytail`            |
@@ -551,12 +551,15 @@ The retired ids below have no current counterpart and keep their old spelling. L
 are; their overrides load as no-ops only while the installed composition contains no row with that
 id. The setup never rewrites the profile patch:
 
-- `dsh-setup-nuphus-mcp` is a retired static adapter row that configures nothing. Control servers
-  with the `dsh-studio-mcp-lazy` `servers` list or a profile-owned static
-  `@deepseek-ai/dsh-mcp-client` row, as [lazy-mcp.md](lazy-mcp.md) describes. Selecting both the
-  lazy entry and a static adapter row for one server makes the lazy call fail with the one-home
-  error, so keep one; an old opt-out on this row no longer disables the server, and the lazy list is
-  where the server is removed.
+- `dsh-setup-nuphus-mcp` is a retired static adapter row that configures nothing. The setup ships
+  no lazy proxy row; configure a server with a profile-owned static `@deepseek-ai/dsh-mcp-client`
+  row instead. An old opt-out on this row no longer disables the server, and the profile's own
+  adapter row is where the server is removed.
+- `dsh-setup-mcp-lazy` and `dsh-studio-mcp-lazy` were removed with the Lazy MCP plugin. Both ids
+  are inert without that package. Move each server to a profile-owned static
+  `@deepseek-ai/dsh-mcp-client` row, or remove an independently selected standalone package's
+  dependency and bundle selection; see
+  [Retired Lazy MCP integration](#retired-lazy-mcp-integration).
 - `dsh-setup-nuphus-guidance` and `dsh-studio-nuphus-guidance` were retired with the standalone
   desktop automation guidance bundle. They have no replacement first-party row or package. An
   override for either id is inert only when the installed composition contains no such row: if an
@@ -686,20 +689,21 @@ release), then install the new spec with the app fully closed from an external P
 installer against a copy of the profile with `pnpm dogfood` first. Do not run the live install from a
 shell hosted by the running app.
 
-## Lazy MCP
+## Retired Lazy MCP integration
 
-The setup ships `dsh-studio-mcp-lazy` disabled with an empty `servers` list. No proxy tools and no
-external MCP servers are active by default. A profile opts in with `disabled: false` and supplies
-the complete server list under `config`; see [lazy-mcp.md](lazy-mcp.md) for the fields, lifecycle,
-and limits. A profile can also add its own static `@deepseek-ai/dsh-mcp-client` row for a single
-server instead.
+The setup no longer ships `@dsh-studio/plugin-mcp-lazy`, the `dsh-studio-mcp-lazy` row, its
+`mcp_tools`/`mcp_call` proxy tools, or its dependency-inventory entry. A normal setup update removes
+only the setup-owned contribution: it never edits the profile patch or removes an independently
+selected standalone package and its dependency. Move every server a lazy entry used to carry to a
+profile-owned static `@deepseek-ai/dsh-mcp-client` row, or keep using the standalone plugin while
+that release remains installable. Retired `dsh-setup-mcp-lazy` and `dsh-studio-mcp-lazy` overrides
+become no-ops; rollback to a release that still ships the plugin is a version downgrade.
 
 ## Retired Nuphus integration
 
-The setup no longer ships Nuphus MCP guidance, its skill, the `nuphus-mcp` lazy server, its
-prerequisite coverage, or its Observability row. A normal setup update removes only that setup-owned
-contribution and never edits the profile patch, deletes global packages, or erases profile-owned MCP
-server definitions.
+The setup no longer ships Nuphus MCP guidance, its skill, its prerequisite coverage, or its
+Observability row. A normal setup update removes only that setup-owned contribution and never edits
+the profile patch, deletes global packages, or erases profile-owned MCP server definitions.
 
 An independently selected standalone package is user-owned. Its dependency and bundle selection are
 not removed by the setup, and while it remains selected its guidance row is still composed rather
@@ -712,10 +716,10 @@ longer needed. Other profile dependencies and bundle selections, including an in
 selected Computer use bundle, are unrelated and stay untouched.
 
 Profile-owned server definitions also stay in the profile patch until the user removes them: a
-`nuphus-mcp` entry in the complete lazy `servers` list or a user-authored
-`@deepseek-ai/dsh-mcp-client` static adapter remains effective if configured there. The setup does
-not remove or rewrite them. See [Retarget profile-patch overrides](#retarget-profile-patch-overrides)
-for the retired setup row ids, their inert override rule, and the manual verification procedure.
+user-authored `@deepseek-ai/dsh-mcp-client` static adapter remains effective if configured there.
+The setup does not remove or rewrite them. See
+[Retarget profile-patch overrides](#retarget-profile-patch-overrides) for the retired setup row ids,
+their inert override rule, and the manual verification procedure.
 
 ## OpenSpec
 

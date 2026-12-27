@@ -284,23 +284,23 @@ describe('dependencies list route', () => {
 
   it('carries the upstream package or repository in the wire row', async () => {
     const sdk = row({
-      id: 'mcp-client',
-      name: 'MCP client SDK',
+      id: 'example-sdk',
+      name: 'Example SDK',
       shape: 'release',
-      pinned: '2.2.0',
-      source: { kind: 'npm', package: '@modelcontextprotocol/client' },
+      pinned: '1.2.3',
+      source: { kind: 'npm', package: '@example/sdk' },
     })
     const host = createDependenciesRoute({
       inventory: inventory([sdk]),
       fetcher: fakeFetch({
-        'https://registry.npmjs.org/@modelcontextprotocol%2Fclient': {
-          versions: { '2.2.0': {} },
+        'https://registry.npmjs.org/@example%2Fsdk': {
+          versions: { '1.2.3': {} },
         },
       }).fetcher,
       now: () => NOW.getTime(),
     })
     const payload = await host.read()
-    expect(payload.rows[0]?.sourceLabel).toBe('@modelcontextprotocol/client')
+    expect(payload.rows[0]?.sourceLabel).toBe('@example/sdk')
     const decoded = decodeSnapshot({
       checkedAt: payload.checkedAt,
       lastAttemptAt: payload.lastAttemptAt,
@@ -309,7 +309,7 @@ describe('dependencies list route', () => {
       rows: payload.rows,
       previous: payload.previous,
     })
-    expect(decoded?.rows[0]?.sourceLabel).toBe('@modelcontextprotocol/client')
+    expect(decoded?.rows[0]?.sourceLabel).toBe('@example/sdk')
   })
 
   it('sanitizes an over-long upstream latest value at the row instead of rejecting the snapshot', async () => {

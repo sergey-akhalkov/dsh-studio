@@ -36,7 +36,6 @@
     "dsh-studio-huashu-design": true,
     "dsh-studio-issue-triage": false,
     "dsh-studio-loop-guard": true,
-    "dsh-studio-mcp-lazy": false,
     "dsh-studio-observability": false,
     "dsh-studio-onedev-cli": true,
     "dsh-studio-openspec": true,

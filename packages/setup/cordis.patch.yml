@@ -80,11 +80,6 @@
         maxResetsPerSession: 2
         previewChars: 80
         finalFallback: stop
-    - id: dsh-studio-mcp-lazy
-      name: "@dsh-studio/plugin-mcp-lazy"
-      config:
-        servers: []
-      disabled: true
     - id: dsh-studio-observability
       name: "@dsh-studio/plugin-observability"
     - id: dsh-studio-onedev-cli

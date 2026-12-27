@@ -335,10 +335,9 @@ export function computeGenerated(
   // The vendored plugin copies cannot resolve their own dependencies from the
   // setup's node_modules, so small runtime dependency trees are vendored beside
   // them. A large registry-only tree is declared in the setup manifest and
-  // installed by the profile instead: the MCP client SDK tree is large
+  // installed by the profile instead: the registry-only tree is large
   // third-party code.
-  const registryInstalled = (name: string): boolean =>
-    name.startsWith('@modelcontextprotocol/') || name === HINDSIGHT_PACKAGE
+  const registryInstalled = (name: string): boolean => name === HINDSIGHT_PACKAGE
   const runtimeDependencies = new Map<string, string>()
   const storeCandidates = (name: string): string[] => {
     const store = join('node_modules', '.pnpm')

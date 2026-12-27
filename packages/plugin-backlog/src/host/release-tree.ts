@@ -155,11 +155,7 @@ function packageFiles(directory: string, prefix = ''): string[] {
 }
 
 function registryInstalled(name: string): boolean {
-  return (
-    name.startsWith('@openai/') ||
-    name.startsWith('@modelcontextprotocol/') ||
-    name === HINDSIGHT_PACKAGE
-  )
+  return name.startsWith('@openai/') || name === HINDSIGHT_PACKAGE
 }
 
 interface RuntimeDependencyOutputs {

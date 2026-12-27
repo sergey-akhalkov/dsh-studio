@@ -112,9 +112,7 @@ function packageFiles(directory, prefix = '') {
     return found;
 }
 function registryInstalled(name) {
-    return (name.startsWith('@openai/') ||
-        name.startsWith('@modelcontextprotocol/') ||
-        name === HINDSIGHT_PACKAGE);
+    return name.startsWith('@openai/') || name === HINDSIGHT_PACKAGE;
 }
 /** Plugin packages as the generator selects them, from the current working tree. */
 function workingRuntimePlugins(root) {

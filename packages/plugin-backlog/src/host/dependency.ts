@@ -570,7 +570,6 @@ const VERIFIES: Readonly<Record<string, ProcedureCommand>> = {
   'hindsight-package': vitestVerify('packages/plugin-hindsight/test/host.test.ts'),
   'hindsight-embed': commandVerify('hindsight-embed', ['--version']),
   fflate: vitestVerify('packages/plugin-hindsight/test/export-zip.test.ts'),
-  'mcp-client': vitestVerify('packages/plugin-mcp-lazy/test/lazy-mcp.test.ts'),
   yaml: vitestVerify('packages/plugin-backlog/test'),
   schemastery: vitestVerify('packages/plugin-codex-subagent/test'),
   'openai-codex': vitestVerify('packages/plugin-codex-subagent/test'),
@@ -686,12 +685,6 @@ const PROCEDURES: ReadonlyMap<string, Procedure> = new Map(
       row: 'fflate',
       documents: [jsonPin('packages/plugin-hindsight/package.json', 'fflate')],
       inventory: [inventoryPin('fflate', 'pinned: ')],
-      steps: REPO_STEPS,
-    },
-    {
-      row: 'mcp-client',
-      documents: [jsonPin('packages/plugin-mcp-lazy/package.json', '@modelcontextprotocol/client')],
-      inventory: [inventoryPin('mcp-client', 'pinned: ')],
       steps: REPO_STEPS,
     },
     {

@@ -5,8 +5,8 @@ import { describe, expect, it } from 'vitest'
 import { rootDir } from '../lib/workspace.ts'
 import {
   assertGoalComposition,
-  assertNoLazyServersComposition,
-  assertNoRemovedNuphusPackage,
+  assertNoRemovedMcpComposition,
+  assertNoRemovedPackages,
   EXPECTED_GOAL_COMPOSITION,
   findPackageManifest,
   rowBlock,
@@ -67,13 +67,8 @@ describe('setup goal-loop composition', () => {
     )
   })
 })
-describe('setup empty lazy MCP composition validation', () => {
+describe('setup removed MCP composition validation', () => {
   const clean = [
-    '- id: dsh-studio-mcp-lazy',
-    "  name: '@dsh-studio/plugin-mcp-lazy'",
-    '  disabled: true',
-    '  config:',
-    '    servers: []',
     '- id: dsh-studio-observability',
     "  name: '@dsh-studio/plugin-observability'",
     '  config:',
@@ -81,37 +76,37 @@ describe('setup empty lazy MCP composition validation', () => {
     '',
   ].join('\n')
 
-  it('accepts a disabled proxy row with no servers and no static adapter', () => {
-    expect(() => assertNoLazyServersComposition(clean, 'fixture')).not.toThrow()
+  it('accepts a composition with no removed lazy row and no static adapter', () => {
+    expect(() => assertNoRemovedMcpComposition(clean, 'fixture')).not.toThrow()
   })
 
-  it('rejects an enabled lazy row, a configured server, or a missing row', () => {
+  it('rejects a mounted lazy row or a removed proxy tool mention', () => {
+    const lazyRow = [
+      '- id: dsh-studio-mcp-lazy',
+      "  name: '@dsh-studio/plugin-mcp-lazy'",
+      '  disabled: true',
+      '',
+    ].join('\n')
+    expect(() => assertNoRemovedMcpComposition(lazyRow, 'fixture')).toThrow(
+      /removed dsh-studio-mcp-lazy row is mounted/u,
+    )
     expect(() =>
-      assertNoLazyServersComposition(clean.replace('  disabled: true\n', ''), 'fixture'),
-    ).toThrow(/lazy MCP row is enabled/u)
-    expect(() =>
-      assertNoLazyServersComposition(
-        clean.replace(
-          '    servers: []',
-          '    servers:\n      - serverName: demo\n        transport: stdio\n        command: demo-mcp',
-        ),
+      assertNoRemovedMcpComposition(
+        `${clean}- id: custom\n  config:\n    tool: mcp_tools\n`,
         'fixture',
       ),
-    ).toThrow(/lazy MCP row configures servers/u)
-    expect(() => assertNoLazyServersComposition('', 'fixture')).toThrow(
-      /dsh-studio-mcp-lazy row is missing/u,
-    )
+    ).toThrow(/composed dump still mentions the removed Lazy MCP plugin/u)
   })
 
   it('rejects a static adapter or a removed Nuphus row', () => {
     expect(() =>
-      assertNoLazyServersComposition(
+      assertNoRemovedMcpComposition(
         `${clean}- id: custom-mcp\n  name: '@deepseek-ai/dsh-mcp-client'\n`,
         'fixture',
       ),
     ).toThrow(/mounts a static MCP adapter row/u)
     expect(() =>
-      assertNoLazyServersComposition(
+      assertNoRemovedMcpComposition(
         `${clean}- id: dsh-studio-nuphus-guidance\n  name: '@dsh-studio/plugin-nuphus-mcp'\n`,
         'fixture',
       ),
@@ -120,7 +115,11 @@ describe('setup empty lazy MCP composition validation', () => {
 })
 
 describe('setup installed package absence validation', () => {
-  const removed = '@dsh-studio/plugin-nuphus-mcp'
+  const removedPackages = [
+    '@dsh-studio/plugin-nuphus-mcp',
+    '@dsh-studio/plugin-mcp-lazy',
+    '@modelcontextprotocol/client',
+  ]
 
   function fixture(
     profileManifest: unknown = { name: 'fixture', dependencies: {} },
@@ -141,63 +140,68 @@ describe('setup installed package absence validation', () => {
   it('accepts an installed setup and profile without the removed package', () => {
     const profileDir = fixture()
     try {
-      expect(() => assertNoRemovedNuphusPackage(profileDir, 'fixture')).not.toThrow()
-      expect(findPackageManifest(profileDir, removed)).toBeUndefined()
+      expect(() => assertNoRemovedPackages(profileDir, 'fixture')).not.toThrow()
+      expect(findPackageManifest(profileDir, removedPackages[0] as string)).toBeUndefined()
     } finally {
       rmSync(profileDir, { recursive: true, force: true })
     }
   })
 
   it('rejects the removed package in profile or setup dependencies and bundleDependencies', () => {
-    const cases: Array<[string, unknown, unknown]> = [
-      [
-        'profile dependencies',
-        { name: 'fixture', dependencies: { [removed]: '7.0.0-rc2' } },
-        undefined,
-      ],
-      [
-        'profile optionalDependencies',
-        { name: 'fixture', optionalDependencies: { [removed]: '7.0.0-rc2' } },
-        undefined,
-      ],
-      [
-        'setup dependencies',
-        undefined,
-        { name: '@dsh-studio/setup', dependencies: { [removed]: '7.0.0-rc2' } },
-      ],
-      [
-        'setup bundleDependencies',
-        undefined,
-        { name: '@dsh-studio/setup', bundleDependencies: [removed] },
-      ],
-    ]
-    for (const [name, profileManifest, setupManifest] of cases) {
-      const profileDir =
-        profileManifest === undefined || setupManifest === undefined
-          ? fixture(profileManifest ?? { name: 'fixture' }, setupManifest ?? undefined)
-          : fixture(profileManifest, setupManifest)
-      try {
-        expect(() => assertNoRemovedNuphusPackage(profileDir, 'fixture'), name).toThrow(
-          /still declares removed package/u,
-        )
-      } finally {
-        rmSync(profileDir, { recursive: true, force: true })
+    for (const removed of removedPackages) {
+      const cases: Array<[string, unknown, unknown]> = [
+        [
+          'profile dependencies',
+          { name: 'fixture', dependencies: { [removed]: '7.0.0-rc2' } },
+          undefined,
+        ],
+        [
+          'profile optionalDependencies',
+          { name: 'fixture', optionalDependencies: { [removed]: '7.0.0-rc2' } },
+          undefined,
+        ],
+        [
+          'setup dependencies',
+          undefined,
+          { name: '@dsh-studio/setup', dependencies: { [removed]: '7.0.0-rc2' } },
+        ],
+        [
+          'setup bundleDependencies',
+          undefined,
+          { name: '@dsh-studio/setup', bundleDependencies: [removed] },
+        ],
+      ]
+      for (const [name, profileManifest, setupManifest] of cases) {
+        const profileDir =
+          profileManifest === undefined || setupManifest === undefined
+            ? fixture(profileManifest ?? { name: 'fixture' }, setupManifest ?? undefined)
+            : fixture(profileManifest, setupManifest)
+        try {
+          expect(
+            () => assertNoRemovedPackages(profileDir, 'fixture'),
+            `${removed}: ${name}`,
+          ).toThrow(/still declares removed package/u)
+        } finally {
+          rmSync(profileDir, { recursive: true, force: true })
+        }
       }
     }
   })
 
   it('rejects an installed removed package even when both manifests omit it', () => {
-    const profileDir = fixture()
-    try {
-      const installed = join(profileDir, 'node_modules', '@dsh-studio', 'plugin-nuphus-mcp')
-      mkdirSync(installed, { recursive: true })
-      writeFileSync(join(installed, 'package.json'), JSON.stringify({ name: removed }))
-      expect(findPackageManifest(profileDir, removed)).toBe(join(installed, 'package.json'))
-      expect(() => assertNoRemovedNuphusPackage(profileDir, 'fixture')).toThrow(
-        /is installed in the profile/u,
-      )
-    } finally {
-      rmSync(profileDir, { recursive: true, force: true })
+    for (const removed of removedPackages) {
+      const profileDir = fixture()
+      try {
+        const installed = join(profileDir, 'node_modules', removed)
+        mkdirSync(installed, { recursive: true })
+        writeFileSync(join(installed, 'package.json'), JSON.stringify({ name: removed }))
+        expect(findPackageManifest(profileDir, removed)).toBe(join(installed, 'package.json'))
+        expect(() => assertNoRemovedPackages(profileDir, 'fixture')).toThrow(
+          /is installed in the profile/u,
+        )
+      } finally {
+        rmSync(profileDir, { recursive: true, force: true })
+      }
     }
   })
 })

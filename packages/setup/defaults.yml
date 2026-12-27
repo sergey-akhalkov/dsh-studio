@@ -30,11 +30,6 @@
   config:
     defaultEnabled: true
     maxTasks: 256
-# Lazy MCP is opt-in: the setup configures no lazy servers and mounts the row
-# disabled, so no proxy tool schema is sent. A profile override sets
-# `disabled: false` and lists its own servers (see docs/lazy-mcp.md).
-- id: dsh-studio-mcp-lazy
-  disabled: true
 # Computer Use recording captures the visible DSH preview through Windows
 # Graphics Capture. The preview must supply enough source frames for a 25 fps
 # GIF, so its app-cast owner default is 30 fps. Profile overrides still win.

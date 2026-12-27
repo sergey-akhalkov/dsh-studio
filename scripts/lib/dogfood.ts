@@ -61,6 +61,9 @@ export const RETIRED_OWNER_ROWS: ReadonlySet<string> = new Set([
   'dsh-studio-live-jobs',
   // The workflows plugin was removed; overrides for its row are inert.
   'dsh-studio-workflows',
+  // The Lazy MCP plugin was removed; overrides for its row are inert.
+  'dsh-setup-mcp-lazy',
+  'dsh-studio-mcp-lazy',
 ])
 
 /** The pre-rebrand goal-continuity row id, accepted as retired without config migration. */
@@ -316,12 +319,11 @@ function quoteOrBare(value: string): string {
  * baseline; it only has to survive the installation.
  *
  * A setup migration may add a row-level `disabled: true` that the owner patch
- * did not set; that inherited state change alone is allowed. For lazy MCP and
- * observability, an owner patch that sets only `disabled` keeps that flag while
- * the inherited setup `config` may change; an explicitly owner-set `config`
- * stays strict. A retired owner row may disappear (or be absent from both
- * dumps): the caller reports the retirement instead of treating it as a lost
- * owner row.
+ * did not set; that inherited state change alone is allowed. For observability,
+ * an owner patch that sets only `disabled` keeps that flag while the inherited
+ * setup `config` may change; an explicitly owner-set `config` stays strict. A
+ * retired owner row may disappear (or be absent from both dumps): the caller
+ * reports the retirement instead of treating it as a lost owner row.
  */
 export function checkOwnerRowsPreserved(
   ownerRows: readonly string[],
@@ -360,10 +362,7 @@ export function checkOwnerRowsPreserved(
 }
 
 /** Active rows whose owner-only `disabled` override inherits setup configuration. */
-const OWNER_DISABLED_INHERITS_CONFIG: ReadonlySet<string> = new Set([
-  'dsh-studio-mcp-lazy',
-  'dsh-studio-observability',
-])
+const OWNER_DISABLED_INHERITS_CONFIG: ReadonlySet<string> = new Set(['dsh-studio-observability'])
 
 /**
  * Rows that Computer Use inserts only at runtime. They never appear in a static
@@ -436,9 +435,9 @@ function sameConfig(left: unknown, right: unknown): boolean {
  * the shipped config, so a changed tool name or a predicate moved to another
  * row fails. An owner patched row with its own config replaces the whole setup
  * config, so it is the owner's block, not this check, that proves precedence
- * there. For the two rows whose owner patch sets only `disabled`, the inherited
- * config still has to match the new shipped defaults. The owner's explicit
- * disabled flag wins, so it is not compared with the shipped default.
+ * there. For the observability row whose owner patch sets only `disabled`, the
+ * inherited config still has to match the new shipped defaults. The owner's
+ * explicit disabled flag wins, so it is not compared with the shipped default.
  */
 export function checkSetupDefaults(
   defaults: ReadonlyArray<{

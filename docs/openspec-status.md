@@ -47,12 +47,14 @@ future throwaway-profile session.
 The archived `2026-10-26-add-nuphus-mcp-plugin` (8/8 tasks) and
 `2026-10-28-lazy-only-mcp-servers` (25/26 tasks) entries above are historical records of what the
 setup shipped on those dates: a first-party Nuphus adapter and guidance bundle, then lazy MCP
-servers. Current setup behavior ships the lazy MCP row disabled with no servers and no MCP guidance
-plugin. The active `remove-nuphus-mcp-plugin` change retires the `@dsh-studio/plugin-nuphus-mcp`
-package, its skill, the `nuphus-mcp` lazy server, its dependency-inventory coverage, and the
-Observability signal; the retired row and package ids remain only as narrowly scoped compatibility
-data for reconciliation and regression tests. Archive dates, recorded task counts, archived
-artifacts, historical review records, and published release notes are not rewritten.
+servers. Current setup behavior ships no MCP server, guidance package, or lazy proxy bundle: the
+archived `remove-nuphus-mcp-plugin` change retired `@dsh-studio/plugin-nuphus-mcp` and its
+`nuphus-mcp` server coverage, and the archived `remove-lazy-mcp-plugin` change retired
+`@dsh-studio/plugin-mcp-lazy`, its `dsh-studio-mcp-lazy` row, its proxy tools, and its
+`@modelcontextprotocol/client` dependency-inventory row. The retired row and package ids remain only
+as narrowly scoped compatibility data for reconciliation and regression tests. Archive dates,
+recorded task counts, archived artifacts, historical review records, and published release notes
+are not rewritten.
 
 The latest archived changes on 2026-10-29 are `add-hindsight-memory`, which added the bundled Hindsight
 memory integration and the `hindsight-memory` spec, `add-goal-block-review`, which added the
@@ -1798,3 +1800,14 @@ the mutation-receipt API/UI with live host wiring. Verification: `pnpm build`, `
 pass and CI validate → gate → publish runs without skip markers.
 
 The `replace-session-notifications-with-notify-me` change removed the in-repo `@dsh-studio/plugin-notifications` bundle, its row, setup dependency, vendored copy, lockfile importer, docs, and the `session-notifications` capability. It pins the upstream `dsh-notify-me` bundle at commit `7c76c685f199935f6740e4923e992036bc34a37c` (1.28.19) in `dsh.json` → `installBundles.git` and `install.ps1` → `$GitBundles`, so the installer and `pnpm dev` install and select it by default alongside the other pinned third-party bundles, and records the pin in the dependency inventory. Dogfood now accepts the retired `dsh-studio-notifications` and `dsh-setup-notifications` owner rows. Verification: `pnpm verify:changed:static`, affected script and dependency-inventory suites (455 tests before the dogfood follow-up, plus 72 dogfood tests after it), `openspec validate --strict`, `pnpm validate:composition` on DSH 0.4.0-rc.1, `pnpm validate:installer` on pinned DSH 0.3.0-rc.5, and `pnpm dogfood` pass. The unpinned newest DSH 0.4.0-rc.1 installer run reports the upstream ralph-bundle removal and registry-bundle dump drift unrelated to this change.
+
+## remove-lazy-mcp-plugin (archived)
+
+The `remove-lazy-mcp-plugin` change was archived on 2026-12-27 after removing
+`@dsh-studio/plugin-mcp-lazy`, its `dsh-studio-mcp-lazy` row and proxy tools, its documentation and
+`lazy-mcp` capability, its `@modelcontextprotocol/client` dependency-inventory row, and its
+plugin-backlog update procedure. The setup now ships 26 plugin bundles; dogfood retires both lazy
+row ids and keeps the observability-only inherited-config exception. Verification: affected Vitest
+suites, TypeScript typecheck, Biome, `node scripts/build.ts`, `pnpm gen:check`,
+`pnpm validate:repo`, and strict OpenSpec validation passed; generated setup artifacts were
+regenerated. No version bump, tag, push, or release was performed.

@@ -27,7 +27,6 @@
     "@dsh-studio/plugin-huashu-design": "11.0.0-rc58",
     "@dsh-studio/plugin-issue-triage": "11.0.0-rc58",
     "@dsh-studio/plugin-loop-guard": "11.0.0-rc58",
-    "@dsh-studio/plugin-mcp-lazy": "11.0.0-rc58",
     "@dsh-studio/plugin-observability": "11.0.0-rc58",
     "@dsh-studio/plugin-onedev-cli": "11.0.0-rc58",
     "@dsh-studio/plugin-openspec": "11.0.0-rc58",
@@ -42,7 +41,6 @@
     "@dsh-studio/plugin-weekly-git-cleanup": "11.0.0-rc58",
     "@dsh-studio/plugin-working-principles": "11.0.0-rc58",
     "@deepseek-ai/schemastery": "~3.18.5",
-    "@modelcontextprotocol/client": "2.2.0",
     "@vectorize-io/hindsight-coding-agents": "0.8.2",
     "fflate": "0.8.3",
     "yaml": "2.9.1"
@@ -61,7 +59,6 @@
     "@dsh-studio/plugin-huashu-design",
     "@dsh-studio/plugin-issue-triage",
     "@dsh-studio/plugin-loop-guard",
-    "@dsh-studio/plugin-mcp-lazy",
     "@dsh-studio/plugin-observability",
     "@dsh-studio/plugin-onedev-cli",
     "@dsh-studio/plugin-openspec",

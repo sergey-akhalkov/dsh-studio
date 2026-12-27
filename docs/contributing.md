@@ -664,7 +664,7 @@ authorized release's prepared tree: see
 - **Row ids are global** and match `^dsh-studio-...$`; a `defaults.yml` id may name a setup row only if
   that row exists, and ids must be unique. Plugin fragments cannot mount another package's code,
   except the approved `@deepseek-ai/dsh-mcp-client` adapter row, which a code-bearing package may
-  declare beside its own. The setup ships no static adapter row and no enabled lazy MCP servers.
+  declare beside its own. The setup ships no static adapter row and no MCP server or proxy plugin.
 - **A configuration patch replaces the entire `config` object.** Every configuration default must
   restate the full config for its row; a disable default carries no config, and a setup-row disable
   is folded into the row's insert entry.
