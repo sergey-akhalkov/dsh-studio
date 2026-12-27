@@ -239,6 +239,117 @@ only its own draft directory. The run needs an authenticated `gh` and the `opens
 with one line naming the remedy when either is missing. Acceptance evidence:
 [issue-triage-acceptance.md](issue-triage-acceptance.md).
 
+## GitHub CLI
+
+[`packages/plugin-github-cli`](../packages/plugin-github-cli) is the Host-only GitHub CLI workflow
+bundle. Its `dsh-studio-github-cli` row is enabled by default and registers three tools plus the
+on-demand `github-cli` skill:
+
+| Tool        | Purpose                                                                                                                                                                                                                         |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `gh_status` | Reports the selected executable (configured, managed, or PATH fallback), its version and source, managed freshness, managed/system copies, and a sanitized login projection. It stays callable when no executable is available. |
+| `gh_help`   | Reads help from the installed executable for a command path without running that command. Results page by UTF-8 byte offset/limit and the cache is keyed by executable path/version and command.                                |
+| `gh_run`    | Runs explicit argv without the `gh` name and without a shell. It enforces workspace-relative `cwd`, optional `hostname`/`repo` context, deadlines, bounded combined output, cancellation, and the write policy.                 |
+
+The skill is the capability map: repositories, issues and labels, pull requests and reviews,
+releases, Actions runs/workflows/artifacts/caches, projects, search, gists, organizations,
+API/GraphQL, and eligible read-only administration. It teaches help-first flag discovery, JSON/jq,
+pagination, repository targeting, PR review, Actions diagnosis, owner login, and recovery after an
+uncertain write.
+
+### Managed runtime and PATH
+
+The managed copy comes from official `cli/cli` stable releases in the per-user cache
+(`%LOCALAPPDATA%\dsh-studio\github-cli` on Windows, `~/Library/Caches/dsh-studio/github-cli` on
+macOS, and `$XDG_CACHE_HOME/dsh-studio/github-cli` or `~/.cache/dsh-studio/github-cli` on Linux).
+The plugin resolves the latest stable tag dynamically, verifies the exact archive checksum, bounds
+download and unpacked sizes, extracts only `gh.exe`/`gh`, probes its version, and activates immutable
+version directories with an atomic record, a cross-process lock, retained last-good/previous
+versions, and deferred cleanup for locked Windows binaries. Interrupted staging never activates and
+is discarded under the lock on the next update.
+
+`pathMode: process` prepends the activated managed executable directory to the DSH process PATH
+only while that instance owns it. Newly spawned DSH children, including existing direct-`gh`
+consumers such as issue-triage, can therefore use the managed copy. Concurrent plugin instances share
+ownership and disposal preserves unrelated PATH edits. The setup never edits user PATH or shell
+startup files, never touches an existing system/package-manager `gh`, and gives no new environment
+to already-running external terminals. `pathMode: none` leaves PATH alone.
+
+An explicit `executable` override is probed and used instead of managed selection; an invalid
+override fails clearly. Without it, selection prefers the verified managed runtime, then a probed
+PATH copy (excluding the managed cache) as a reported fallback. With neither, `gh_status` returns
+diagnostics and guidance while `gh_help`/`gh_run` fail clearly. “Current” means convergence to the
+latest successfully verified stable release when network and storage permit; a fresh offline
+machine with no copy cannot install.
+
+### Login and credentials
+
+The plugin reuses `gh`'s own configuration and OS credential store. DSH configuration, runtime
+metadata, tool arguments, and results contain no credential copy. `gh_status` invokes fixed
+read-only checks, prefers `auth status --no-refresh` when that executable supports it, and returns
+only allowlisted fields: host, account login, active/valid state, credential-source category,
+plaintext-fallback warning, runtime selection, freshness, and diagnostics. It never forwards raw
+auth output and distinguishes invalid credentials from network failure.
+
+When the requested host is unauthenticated or invalid, status includes a correctly quoted
+owner-terminal command, by default:
+
+```text
+<selected-gh> auth login --hostname github.com --web --git-protocol https
+```
+
+The owner completes the browser/device flow and the agent rechecks `gh_status`. Login, logout,
+account switching, and secret setting remain owner-operated. Existing account selection is
+preserved; the plugin never enables insecure storage automatically.
+
+### Execution, write policy, and limits
+
+`gh_run` executes the fixed selected absolute executable with argv and no shell, closes stdin, turns
+off prompts, paging, debug, and browser/editor forms, clears ambient GitHub token variables, and
+does not expose an arbitrary environment map or approval flag. `gh_help` supplies the installed
+version's command syntax; aliases and extension commands are not treated as built-ins. Credential
+disclosure, authentication changes, `secret set`, token-bearing authorization headers, aliases and
+extension install/exec paths are blocked in every policy; interactive browser/editor/selector forms
+are refused with an owner-terminal instruction. Safe forms such as `secret list`, `ssh-key list`,
+`variable list`, and explicit-body PR/issue creation remain available.
+
+| Field            | Default                   | Meaning                                                                                                                              |
+| ---------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `autoInstall`    | `true`                    | Acquire a managed runtime when none is present                                                                                       |
+| `autoUpdate`     | `true`                    | Refresh an existing managed runtime                                                                                                  |
+| `refreshHours`   | `6`                       | Successful-check interval with jitter and bounded failure backoff                                                                    |
+| `executable`     | unset                     | Probed explicit override; disables managed selection/update for the row                                                              |
+| `cacheDir`       | platform-derived          | Machine-local cache override                                                                                                         |
+| `pathMode`       | `process`                 | `process` prepends only later DSH children; `none` leaves PATH unchanged                                                             |
+| `writePolicy`    | `allow` in setup defaults | `allow` runs verified built-ins; `ask` asks DSH approval for writes/unclassified; `deny` allows only conservatively classified reads |
+| `timeoutMs`      | `120000`                  | Default per-call deadline; hard maximum `900000`                                                                                     |
+| `maxOutputBytes` | `32768`                   | Default combined returned output; hard capture/return maximum `262144`                                                               |
+
+The default `allow` supports dense GitHub work (the setup already grants shell access). Under
+`ask`, the plugin returns a DSH pre-execute `ask` for mutations and unclassified operations and a
+monotonic guard repeats hard exclusions and fails closed if verification did not run. DSH approval
+may be answered by a human or machine; `never` and missing answerers fail closed. A human-only
+confirmation cannot be guaranteed in approval-disabled sessions, and this wrapper is a safer
+interface, not a security boundary against unrestricted shell access or malicious repository
+content. Direct `gh` use through PATH does not acquire the wrapper's policy.
+
+Execution resolves `ctx.sandboxPolicy` with the calling session and parent execution, then calls
+`ctx.sandbox.confine`; if a confined policy has no usable provider the call is refused before
+spawn. `danger-full-access` bypasses confinement and is reported as such. The executor enforces its
+own deadline, captures a head prefix within one combined hard cap while draining excess output
+without killing a command, reports observed/returned byte counts and per-stream truncation, and
+reports timeout/cancellation with possible remote side effects; it never retries an uncertain
+mutation. Raw output is not persisted by default.
+
+### Lifecycle and deferred scope
+
+Disposal unregisters the tools/listeners/guard/provider, cancels timers, downloads, and active
+subprocesses through the lifecycle signal, clears help state, removes only this instance's PATH
+contribution, and retains installed binaries and authentication. A Client settings page, private
+in-app login UI, account-switch UI, persistent external-shell PATH or system-`gh` updates,
+domain-specific wrappers, MCP composition, and automatic extension installation are deferred.
+To disable the bundle, disable `dsh-studio-github-cli` in the profile patch.
+
 ## Session retrospective
 
 [`packages/plugin-session-retro`](../packages/plugin-session-retro) is the opt-in session

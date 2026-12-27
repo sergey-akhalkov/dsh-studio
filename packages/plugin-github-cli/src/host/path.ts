@@ -20,12 +20,16 @@ export class ProcessPathBook {
   #inserted: string[] = []
   #revision = 0
 
-  constructor(environment: PathEnvironment = {
-    get: () => process.env.PATH,
-    set: (value) => { process.env.PATH = value },
-    platform: process.platform,
-    delimiter: process.platform === 'win32' ? ';' : ':',
-  }) {
+  constructor(
+    environment: PathEnvironment = {
+      get: () => process.env.PATH,
+      set: (value) => {
+        process.env.PATH = value
+      },
+      platform: process.platform,
+      delimiter: process.platform === 'win32' ? ';' : ':',
+    },
+  ) {
     this.#environment = environment
   }
 

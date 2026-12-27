@@ -9,7 +9,9 @@ export class ProcessPathBook {
     #revision = 0;
     constructor(environment = {
         get: () => process.env.PATH,
-        set: (value) => { process.env.PATH = value; },
+        set: (value) => {
+            process.env.PATH = value;
+        },
         platform: process.platform,
         delimiter: process.platform === 'win32' ? ';' : ':',
     }) {

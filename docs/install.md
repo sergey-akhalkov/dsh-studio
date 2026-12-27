@@ -24,6 +24,8 @@ to "fix" an install: it destroys every session;
   the `desktop` profile the installer writes to.
 - PowerShell 5.1 or newer (PowerShell 7 recommended).
 - Network access to GitHub and the plugin registry.
+- No separate `gh` installation is required for the setup's GitHub CLI tools: the GitHub CLI plugin
+  manages a private verified copy and leaves any system `gh` untouched.
 - A DSH version inside the supported `enginesDsh` range in [`dsh.json`](../dsh.json); the open floor
   admits newer releases, and the installer refuses anything below it before changing anything. The
   **Dependencies** right-sidebar tab reports the installed version against that range.
@@ -773,6 +775,30 @@ Hindsight-only URL still works. Use `-NoHindsight` to skip the phase, `-Hindsigh
 it, and `-RepairHindsight` to force it past the readiness check. See [Hindsight](hindsight.md) for
 the options, data locations, opt-out, costs, and the official-installer alternative that must not
 be combined with this row.
+
+## GitHub CLI
+
+The `dsh-studio-github-cli` row is enabled by default and adds `gh_status`, `gh_help`, `gh_run`, and
+the on-demand `github-cli` skill. It downloads the latest stable official `cli/cli` release into a
+private per-user cache, verifies its checksum, retains the last working version when offline or an
+update fails, and safely defers cleanup of locked versions. It does not require administrator
+rights and does not change a system or package-manager `gh`.
+
+With `pathMode: process` (default), the active managed directory is prepended only to the DSH
+process PATH while the plugin runs, so later DSH children and existing direct-`gh` plugins can use
+it. User PATH, shell startup files, and already-open external terminals are not changed; those
+terminals keep their own `gh`. Use `pathMode: none` to leave PATH unchanged, `executable` to pin a
+probed override, or `autoInstall: false`/`autoUpdate: false` to control acquisition and refresh.
+
+Run `gh_status` first in a session. If login is needed it returns an owner-terminal command
+(`auth login --hostname <host> --web --git-protocol https`); complete it in your terminal and ask
+the agent to recheck. The plugin reuses `gh`'s credential store and never puts tokens in DSH
+configuration or tool results. `gh_run` exposes the installed built-in CLI with argv (no shell);
+the setup's default `writePolicy: allow` permits routine writes, while `ask` uses DSH approval and
+`deny` allows only verified reads. Credential/auth commands, secret setting, aliases, extension
+execution, and browser/editor flows stay excluded or owner-operated; DSH file confinement is
+enforced when the composition provides it. See [plugins](plugins.md#github-cli) for the full
+contract, limits, and deferred scope.
 
 ## What is not included
 

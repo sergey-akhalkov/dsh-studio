@@ -44,9 +44,8 @@ export class GhResolver {
     #configuredChecked = false;
     constructor(options) {
         this.manager = options.manager;
-        this.#configured = options.configuredExecutable === undefined
-            ? undefined
-            : resolve(options.configuredExecutable);
+        this.#configured =
+            options.configuredExecutable === undefined ? undefined : resolve(options.configuredExecutable);
         this.#platform = options.platform ?? process.platform;
         this.#probeVersion = options.probeVersion ?? ((executable) => probeGhVersion(executable));
         this.#pathValue = options.pathValue ?? (() => process.env.PATH);

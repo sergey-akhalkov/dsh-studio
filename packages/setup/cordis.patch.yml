@@ -244,6 +244,15 @@
     timed: true
     timeout: 300
     skillWatchMaxProjects: 4
+- id: dsh-studio-github-cli
+  config:
+    autoInstall: true
+    autoUpdate: true
+    refreshHours: 6
+    pathMode: process
+    writePolicy: allow
+    timeoutMs: 120000
+    maxOutputBytes: 32768
 - id: dsh-studio-coordinator
   config:
     quietPressurePercent: 60

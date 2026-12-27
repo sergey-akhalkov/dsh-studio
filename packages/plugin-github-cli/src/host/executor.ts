@@ -87,7 +87,10 @@ function boundedInteger(
 ): number {
   const selected = value ?? fallback
   if (!Number.isInteger(selected) || selected <= 0 || selected > maximum)
-    throw new GhError(`${name} must be a positive integer no greater than ${maximum}`, 'GH_INVALID_ARGUMENT')
+    throw new GhError(
+      `${name} must be a positive integer no greater than ${maximum}`,
+      'GH_INVALID_ARGUMENT',
+    )
   return selected
 }
 
@@ -124,17 +127,26 @@ export class GhExecutor {
     }
     if (base === undefined && allowProcessFallback) base = process.cwd()
     if (base === undefined || !isAbsolute(base))
-      throw new GhError('this GitHub CLI call requires an invoking Agent session with an absolute workspace directory', 'GH_INVALID_ARGUMENT')
-    const candidate = requested === undefined
-      ? base
-      : isAbsolute(requested) ? requested : resolvePath(base, requested)
+      throw new GhError(
+        'this GitHub CLI call requires an invoking Agent session with an absolute workspace directory',
+        'GH_INVALID_ARGUMENT',
+      )
+    const candidate =
+      requested === undefined
+        ? base
+        : isAbsolute(requested)
+          ? requested
+          : resolvePath(base, requested)
     try {
       const canonical = await realpath(candidate)
       const info = await stat(canonical)
       if (!info.isDirectory()) throw new Error('not a directory')
       return canonical
     } catch {
-      throw new GhError(`working directory is not an accessible directory: ${requested ?? base}`, 'GH_INVALID_ARGUMENT')
+      throw new GhError(
+        `working directory is not an accessible directory: ${requested ?? base}`,
+        'GH_INVALID_ARGUMENT',
+      )
     }
   }
 
@@ -166,7 +178,10 @@ export class GhExecutor {
     if (this.#options.lifecycleSignal.aborted)
       throw new GhError('github-cli plugin is disposed', 'GH_RUNTIME')
     if (args.length === 0 || args.some((arg) => arg.includes('\0')))
-      throw new GhError('gh command requires a non-empty argv without NUL bytes', 'GH_INVALID_ARGUMENT')
+      throw new GhError(
+        'gh command requires a non-empty argv without NUL bytes',
+        'GH_INVALID_ARGUMENT',
+      )
     if (args.some((arg) => !arg.startsWith('-') && arg.length === 0 && arg === args[0]))
       throw new GhError('gh command name must not be empty', 'GH_INVALID_ARGUMENT')
     if (exec.signal.aborted) throw cancellationError('GitHub CLI call cancelled')
@@ -188,7 +203,10 @@ export class GhExecutor {
     if (exec.signal.aborted) throw cancellationError('GitHub CLI call cancelled')
     const subprocess = this.#options.subprocess()
     if (subprocess === undefined)
-      throw new GhError('DSH subprocess service is unavailable; refusing to run GitHub CLI', 'GH_RUNTIME')
+      throw new GhError(
+        'DSH subprocess service is unavailable; refusing to run GitHub CLI',
+        'GH_RUNTIME',
+      )
 
     const controller = new AbortController()
     let timedOut = false
@@ -200,10 +218,14 @@ export class GhExecutor {
       controller.abort(reason)
     }
     const onExecAbort = (): void => abortFrom('cancel', exec.signal.reason)
-    const onLifecycleAbort = (): void => abortFrom('cancel', new Error('GitHub CLI plugin disposed'))
+    const onLifecycleAbort = (): void =>
+      abortFrom('cancel', new Error('GitHub CLI plugin disposed'))
     exec.signal.addEventListener('abort', onExecAbort, { once: true })
     this.#options.lifecycleSignal.addEventListener('abort', onLifecycleAbort, { once: true })
-    const timer = setTimeout(() => abortFrom('timeout', new Error(`gh timed out after ${timeoutMs}ms`)), timeoutMs)
+    const timer = setTimeout(
+      () => abortFrom('timeout', new Error(`gh timed out after ${timeoutMs}ms`)),
+      timeoutMs,
+    )
     timer.unref()
 
     const started = this.#now()
@@ -231,7 +253,8 @@ export class GhExecutor {
           try {
             confined = await sandboxService.confine(argv, policy, controller.signal)
           } catch (error: unknown) {
-            if (controller.signal.aborted) throw cancellationError('GitHub CLI confinement cancelled')
+            if (controller.signal.aborted)
+              throw cancellationError('GitHub CLI confinement cancelled')
             throw new GhError(
               `cannot enforce DSH "${policy.mode}" file policy for GitHub CLI: ${redactSecrets(error instanceof Error ? error.message : String(error))}`,
               'GH_CONFINEMENT_UNAVAILABLE',
@@ -261,7 +284,10 @@ export class GhExecutor {
         captured[stream].push(bytes)
         remaining -= bytes.byteLength
       }
-      const drain = (stream: Readable | null | undefined, name: 'stdout' | 'stderr'): Promise<void> =>
+      const drain = (
+        stream: Readable | null | undefined,
+        name: 'stdout' | 'stderr',
+      ): Promise<void> =>
         new Promise((resolveDrain) => {
           if (stream === null || stream === undefined) {
             resolveDrain()
@@ -297,7 +323,8 @@ export class GhExecutor {
       ])
       if (timedOut || cancelled) {
         await Promise.race([
-          handle.waitForExit?.(AbortSignal.timeout(2000)).catch(() => false) ?? Promise.resolve(true),
+          handle.waitForExit?.(AbortSignal.timeout(2000)).catch(() => false) ??
+            Promise.resolve(true),
           new Promise<void>((resolveWait) => {
             const fallback = setTimeout(resolveWait, 2000)
             fallback.unref()
@@ -334,7 +361,8 @@ export class GhExecutor {
       }
     } catch (error: unknown) {
       if (error instanceof GhError) throw error
-      if (controller.signal.aborted && !timedOut) throw cancellationError('GitHub CLI call cancelled')
+      if (controller.signal.aborted && !timedOut)
+        throw cancellationError('GitHub CLI call cancelled')
       throw new GhError(
         `failed to run GitHub CLI: ${redactSecrets(error instanceof Error ? error.message : String(error))}`,
         'GH_RUNTIME',

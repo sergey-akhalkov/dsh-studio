@@ -15,7 +15,13 @@ function credentialSource(value) {
 function safeText(value, maximum) {
     if (typeof value !== 'string')
         return undefined;
-    const cleaned = value.replace(/[\u0000-\u001f\u007f]/gu, '').trim();
+    let cleaned = '';
+    for (const character of value) {
+        const code = character.codePointAt(0) ?? 0;
+        if (code >= 0x20 && code !== 0x7f)
+            cleaned += character;
+    }
+    cleaned = cleaned.trim();
     return cleaned.length === 0 ? undefined : cleaned.slice(0, maximum);
 }
 function parseAccounts(stdout) {
@@ -70,7 +76,9 @@ function projection(host, accounts) {
             ...(active === undefined ? {} : { activeAccount: active.login }),
             plaintextFallback,
             ...(plaintextFallback
-                ? { message: 'GitHub CLI reports plaintext credential fallback; secure storage is recommended.' }
+                ? {
+                    message: 'GitHub CLI reports plaintext credential fallback; secure storage is recommended.',
+                }
                 : {}),
         };
     }
@@ -132,14 +140,17 @@ export class GhAuthService {
         const supportsNoRefresh = this.#noRefresh.get(key);
         const baseArgs = ['auth', 'status', '--json', 'hosts'];
         let result = await this.#run(exec, executable, supportsNoRefresh === false ? baseArgs : [...baseArgs, '--no-refresh'], { timeoutMs: AUTH_TIMEOUT_MS, maxOutputBytes: AUTH_OUTPUT_BYTES });
-        if (supportsNoRefresh === undefined && result.exitCode !== 0 && /unknown flag:?\s+--no-refresh/iu.test(result.stderr)) {
+        if (supportsNoRefresh === undefined &&
+            result.exitCode !== 0 &&
+            /unknown flag:?\s+--no-refresh/iu.test(result.stderr)) {
             this.#noRefresh.set(key, false);
             result = await this.#run(exec, executable, baseArgs, {
                 timeoutMs: AUTH_TIMEOUT_MS,
                 maxOutputBytes: AUTH_OUTPUT_BYTES,
             });
         }
-        else if (supportsNoRefresh === undefined && (result.exitCode === 0 || !/unknown flag/iu.test(result.stderr))) {
+        else if (supportsNoRefresh === undefined &&
+            (result.exitCode === 0 || !/unknown flag/iu.test(result.stderr))) {
             this.#noRefresh.set(key, true);
         }
         if (result.cancelled)

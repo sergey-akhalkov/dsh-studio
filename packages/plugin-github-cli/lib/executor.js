@@ -39,7 +39,9 @@ export class GhExecutor {
             throw new GhError('this GitHub CLI call requires an invoking Agent session with an absolute workspace directory', 'GH_INVALID_ARGUMENT');
         const candidate = requested === undefined
             ? base
-            : isAbsolute(requested) ? requested : resolvePath(base, requested);
+            : isAbsolute(requested)
+                ? requested
+                : resolvePath(base, requested);
         try {
             const canonical = await realpath(candidate);
             const info = await stat(canonical);
@@ -197,7 +199,8 @@ export class GhExecutor {
             ]);
             if (timedOut || cancelled) {
                 await Promise.race([
-                    handle.waitForExit?.(AbortSignal.timeout(2000)).catch(() => false) ?? Promise.resolve(true),
+                    handle.waitForExit?.(AbortSignal.timeout(2000)).catch(() => false) ??
+                        Promise.resolve(true),
                     new Promise((resolveWait) => {
                         const fallback = setTimeout(resolveWait, 2000);
                         fallback.unref();

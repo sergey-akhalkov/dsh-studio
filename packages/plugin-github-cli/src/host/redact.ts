@@ -9,7 +9,9 @@ const TOKEN_PATTERNS: readonly RegExp[] = [
 /** Remove common credential shapes from diagnostic or command output text. */
 export function redactSecrets(text: string): string {
   let result = text
-  for (const pattern of TOKEN_PATTERNS) result = result.replace(pattern, (_match, key: string | undefined) =>
-    key === undefined ? '[redacted]' : `${key}: [redacted]`)
+  for (const pattern of TOKEN_PATTERNS)
+    result = result.replace(pattern, (_match, key: string | undefined) =>
+      key === undefined ? '[redacted]' : `${key}: [redacted]`,
+    )
   return result
 }

@@ -1,14 +1,17 @@
-import { HARD_CAPTURE_BYTES, MAX_TIMEOUT_MS, } from './config.js';
+import { HARD_CAPTURE_BYTES, MAX_TIMEOUT_MS } from './config.js';
 import { assessCommand, hardBlockForArgv, } from './policy.js';
 import { validateHostname, validateRepoContext } from './resolver.js';
 import { GhError } from './types.js';
 const RUN_KEYS = new Set(['argv', 'cwd', 'hostname', 'repo', 'timeoutMs', 'maxOutputBytes']);
 function assertNoContextConflict(parsed) {
     const { argv, hostname, repo } = parsed;
-    if (hostname !== undefined && argv.some((arg) => arg === '--hostname' || arg.startsWith('--hostname=')))
+    if (hostname !== undefined &&
+        argv.some((arg) => arg === '--hostname' || arg.startsWith('--hostname=')))
         throw new GhError('hostname option conflicts with an explicit --hostname in argv', 'GH_INVALID_ARGUMENT');
     if (repo !== undefined &&
-        argv.some((arg) => arg === '--repo' || arg.startsWith('--repo=') || arg === '-R' ||
+        argv.some((arg) => arg === '--repo' ||
+            arg.startsWith('--repo=') ||
+            arg === '-R' ||
             (arg.startsWith('-R') && arg.length > 2 && !arg.startsWith('--'))))
         throw new GhError('repo option conflicts with an explicit --repo/-R in argv', 'GH_INVALID_ARGUMENT');
     if (repo !== undefined && hostname !== undefined) {

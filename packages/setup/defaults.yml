@@ -161,6 +161,19 @@
     timed: true
     timeout: 300
     skillWatchMaxProjects: 4
+# GitHub CLI is enabled so every session has a managed gh and the gh_status,
+# gh_help, and gh_run tools. The complete config is restated because a setup
+# patch replaces the whole object. Process PATH affects only later DSH
+# children; system gh and external terminals stay untouched.
+- id: dsh-studio-github-cli
+  config:
+    autoInstall: true
+    autoUpdate: true
+    refreshHours: 6
+    pathMode: process
+    writePolicy: allow
+    timeoutMs: 120000
+    maxOutputBytes: 32768
 # The Telegram plugin is enabled so a fresh PC can be found on the LAN by an
 # already configured cluster. Without Telegram credentials it only advertises
 # itself and waits; the owner adds it from the configured Hub in Telegram.

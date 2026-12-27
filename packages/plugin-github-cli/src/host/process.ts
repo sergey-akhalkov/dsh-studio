@@ -28,7 +28,8 @@ export function probeEnv(platform: NodeJS.Platform = process.platform): NodeJS.P
     'GH_DEBUG',
     'GH_HOST',
     'GH_REPO',
-  ]) delete env[key]
+  ])
+    delete env[key]
   env.GH_PROMPT_DISABLED = '1'
   env.GH_PAGER = 'cat'
   env.PAGER = 'cat'
@@ -73,14 +74,30 @@ export function runProbeProcess(
       if (current.length >= PROBE_MAX_OUTPUT_BYTES) return current
       return Buffer.concat([current, chunk.subarray(0, PROBE_MAX_OUTPUT_BYTES - current.length)])
     }
-    child.stdout?.on('data', (chunk: Buffer) => { stdout = collect(stdout, chunk) })
-    child.stderr?.on('data', (chunk: Buffer) => { stderr = collect(stderr, chunk) })
-    child.on('error', () => finish({
-      exitCode: null, stdout: stdout.toString('utf8'), stderr: stderr.toString('utf8'), timedOut, aborted,
-    }))
-    child.on('close', (exitCode) => finish({
-      exitCode, stdout: stdout.toString('utf8'), stderr: stderr.toString('utf8'), timedOut, aborted,
-    }))
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdout = collect(stdout, chunk)
+    })
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr = collect(stderr, chunk)
+    })
+    child.on('error', () =>
+      finish({
+        exitCode: null,
+        stdout: stdout.toString('utf8'),
+        stderr: stderr.toString('utf8'),
+        timedOut,
+        aborted,
+      }),
+    )
+    child.on('close', (exitCode) =>
+      finish({
+        exitCode,
+        stdout: stdout.toString('utf8'),
+        stderr: stderr.toString('utf8'),
+        timedOut,
+        aborted,
+      }),
+    )
     if (options.signal?.aborted) {
       onAbort()
     } else {

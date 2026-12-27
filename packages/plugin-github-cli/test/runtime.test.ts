@@ -71,7 +71,9 @@ describe('GitHub CLI release metadata', () => {
     expect(releaseAsset('freebsd', 'x64')).toBeUndefined()
     expect(stableVersion('v2.108.0')).toBe('2.108.0')
     expect(stableVersion('v2.108.0-rc.1')).toBeUndefined()
-    expect(checksumFor(`${'a'.repeat(64)}  ${WINDOWS}\n`, WINDOWS.replace('VERSION', '1.0.0'))).toBeUndefined()
+    expect(
+      checksumFor(`${'a'.repeat(64)}  ${WINDOWS}\n`, WINDOWS.replace('VERSION', '1.0.0')),
+    ).toBeUndefined()
   })
 
   it('applies bounded jitter and exponential backoff to scheduling', () => {
@@ -86,7 +88,11 @@ describe('GitHub CLI release metadata', () => {
 describe('managed runtime activation and retention', () => {
   it('installs a checksum-verified runtime once for concurrent callers', async () => {
     const cacheDir = await workspace()
-    const state = { version: '2.10.0', archiveName: 'gh_2.10.0_windows_amd64.zip', archive: archiveOf('2.10.0') }
+    const state = {
+      version: '2.10.0',
+      archiveName: 'gh_2.10.0_windows_amd64.zip',
+      archive: archiveOf('2.10.0'),
+    }
     const { manager, release } = managerFor(cacheDir, state)
     const [first, second] = await Promise.all([manager.refresh(), manager.refresh()])
     const destination = join(cacheDir, 'versions', '2.10.0', 'gh.exe')
@@ -106,7 +112,9 @@ describe('managed runtime activation and retention', () => {
   it('rejects a checksum mismatch, preserves last-good, and clears the error on success', async () => {
     const cacheDir = await workspace()
     const state = {
-      version: '2.10.0', archiveName: 'gh_2.10.0_windows_amd64.zip', archive: archiveOf('2.10.0'),
+      version: '2.10.0',
+      archiveName: 'gh_2.10.0_windows_amd64.zip',
+      archive: archiveOf('2.10.0'),
     }
     const { manager } = managerFor(cacheDir, state)
     const original = await manager.refresh()
@@ -137,7 +145,11 @@ describe('managed runtime activation and retention', () => {
 
   it('rejects a bad version probe, cleans staging, and recovers on the next update', async () => {
     const cacheDir = await workspace()
-    const state = { version: '2.10.0', archiveName: 'gh_2.10.0_windows_amd64.zip', archive: makeGhZip('bad') }
+    const state = {
+      version: '2.10.0',
+      archiveName: 'gh_2.10.0_windows_amd64.zip',
+      archive: makeGhZip('bad'),
+    }
     const { manager, release } = managerFor(cacheDir, state)
     expect(await manager.refresh()).toBeUndefined()
     expect(manager.current).toBeUndefined()
@@ -157,15 +169,24 @@ describe('managed runtime activation and retention', () => {
 
   it('retains the last working runtime when offline and reports stale freshness', async () => {
     const cacheDir = await workspace()
-    const state = { version: '2.10.0', archiveName: 'gh_2.10.0_windows_amd64.zip', archive: archiveOf('2.10.0') }
+    const state = {
+      version: '2.10.0',
+      archiveName: 'gh_2.10.0_windows_amd64.zip',
+      archive: archiveOf('2.10.0'),
+    }
     const { manager } = managerFor(cacheDir, state)
     const original = await manager.refresh()
     fixedNow += 2 * HOUR
     expect((await manager.freshness(1)).stale).toBe(true)
     const offline = new GhRuntimeManager({
-      cacheDir, platform: 'win32', arch: 'x64',
-      fetch: async () => { throw new Error('offline') },
-      probe: async (executable, version) => readFileSync(executable, 'utf8') === `binary-${version}`,
+      cacheDir,
+      platform: 'win32',
+      arch: 'x64',
+      fetch: async () => {
+        throw new Error('offline')
+      },
+      probe: async (executable, version) =>
+        readFileSync(executable, 'utf8') === `binary-${version}`,
       now: () => fixedNow,
     })
     expect(await offline.refresh()).toBe(original)
@@ -187,10 +208,16 @@ describe('managed runtime activation and retention', () => {
 
   it('defers cleanup of an in-use Windows version without losing the active runtime', async () => {
     const cacheDir = await workspace()
-    const state = { version: '2.10.0', archiveName: 'gh_2.10.0_windows_amd64.zip', archive: archiveOf('2.10.0') }
+    const state = {
+      version: '2.10.0',
+      archiveName: 'gh_2.10.0_windows_amd64.zip',
+      archive: archiveOf('2.10.0'),
+    }
     const logs: string[] = []
     const { manager } = managerFor(cacheDir, state, {
-      removeDirectory: async () => { throw new Error('EBUSY') },
+      removeDirectory: async () => {
+        throw new Error('EBUSY')
+      },
       log: (message) => logs.push(message),
     })
     await manager.refresh()
@@ -212,10 +239,17 @@ describe('managed runtime activation and retention', () => {
 describe('runtime locking, automatic modes and disposal', () => {
   it('bounds lock waits and recovers a stale lock file', async () => {
     const cacheDir = await workspace()
-    const state = { version: '2.10.0', archiveName: 'gh_2.10.0_windows_amd64.zip', archive: archiveOf('2.10.0') }
+    const state = {
+      version: '2.10.0',
+      archiveName: 'gh_2.10.0_windows_amd64.zip',
+      archive: archiveOf('2.10.0'),
+    }
     mkdirSync(cacheDir, { recursive: true })
     const lockFile = join(cacheDir, 'runtime.lock')
-    await writeFile(lockFile, JSON.stringify({ pid: process.pid, token: 'other', createdAt: fixedNow }))
+    await writeFile(
+      lockFile,
+      JSON.stringify({ pid: process.pid, token: 'other', createdAt: fixedNow }),
+    )
     const { manager } = managerFor(cacheDir, state, {
       now: () => Date.now(),
       lockTimeoutMs: 60,
@@ -237,22 +271,39 @@ describe('runtime locking, automatic modes and disposal', () => {
 
   it('serializes two hosts sharing one cache and keeps a valid activation', async () => {
     const cacheDir = await workspace()
-    const state = { version: '2.10.0', archiveName: 'gh_2.10.0_windows_amd64.zip', archive: archiveOf('2.10.0') }
+    const state = {
+      version: '2.10.0',
+      archiveName: 'gh_2.10.0_windows_amd64.zip',
+      archive: archiveOf('2.10.0'),
+    }
     const firstBase = releaseFetch(state)
     const secondBase = releaseFetch(state)
-    const slow = (base: typeof fetch): typeof fetch => (async (input, init) => {
-      await new Promise((resolve) => setTimeout(resolve, 15))
-      return base(input, init)
-    }) as typeof fetch
+    const slow = (base: typeof fetch): typeof fetch =>
+      (async (input, init) => {
+        await new Promise((resolve) => setTimeout(resolve, 15))
+        return base(input, init)
+      }) as typeof fetch
     const probe = async (executable: string, version: string) =>
       readFileSync(executable, 'utf8') === `binary-${version}`
     const first = new GhRuntimeManager({
-      cacheDir, platform: 'win32', arch: 'x64', fetch: slow(firstBase.fetchImpl), probe,
-      now: () => fixedNow, lockTimeoutMs: 5000, lockRetryMs: 10,
+      cacheDir,
+      platform: 'win32',
+      arch: 'x64',
+      fetch: slow(firstBase.fetchImpl),
+      probe,
+      now: () => fixedNow,
+      lockTimeoutMs: 5000,
+      lockRetryMs: 10,
     })
     const second = new GhRuntimeManager({
-      cacheDir, platform: 'win32', arch: 'x64', fetch: slow(secondBase.fetchImpl), probe,
-      now: () => fixedNow, lockTimeoutMs: 5000, lockRetryMs: 10,
+      cacheDir,
+      platform: 'win32',
+      arch: 'x64',
+      fetch: slow(secondBase.fetchImpl),
+      probe,
+      now: () => fixedNow,
+      lockTimeoutMs: 5000,
+      lockRetryMs: 10,
     })
     const [a, b] = await Promise.all([first.refresh(), second.refresh()])
     expect(a).toBe(join(cacheDir, 'versions', '2.10.0', 'gh.exe'))
@@ -266,7 +317,11 @@ describe('runtime locking, automatic modes and disposal', () => {
 
   it('honors autoInstall and autoUpdate without unwanted fetches', async () => {
     const cacheDir = await workspace()
-    const state = { version: '2.10.0', archiveName: 'gh_2.10.0_windows_amd64.zip', archive: archiveOf('2.10.0') }
+    const state = {
+      version: '2.10.0',
+      archiveName: 'gh_2.10.0_windows_amd64.zip',
+      archive: archiveOf('2.10.0'),
+    }
     const { manager, release } = managerFor(cacheDir, state)
     manager.startAuto({ autoInstall: false, autoUpdate: true, refreshHours: 6 })
     await new Promise((resolve) => setTimeout(resolve, 20))
@@ -287,7 +342,11 @@ describe('runtime locking, automatic modes and disposal', () => {
 
   it('aborts an in-flight download on disposal and preserves the working runtime', async () => {
     const cacheDir = await workspace()
-    const state = { version: '2.10.0', archiveName: 'gh_2.10.0_windows_amd64.zip', archive: archiveOf('2.10.0') }
+    const state = {
+      version: '2.10.0',
+      archiveName: 'gh_2.10.0_windows_amd64.zip',
+      archive: archiveOf('2.10.0'),
+    }
     const installed = managerFor(cacheDir, state)
     const original = await installed.manager.refresh()
     await installed.manager.dispose()
@@ -301,15 +360,21 @@ describe('runtime locking, automatic modes and disposal', () => {
       if (url.endsWith('.zip')) {
         started.resolve()
         return await new Promise<Response>((_, reject) => {
-          init?.signal?.addEventListener('abort', () => reject(new Error('download aborted')), { once: true })
+          init?.signal?.addEventListener('abort', () => reject(new Error('download aborted')), {
+            once: true,
+          })
           if (init?.signal?.aborted) reject(new Error('download aborted'))
         })
       }
       return base.fetchImpl(input, init)
     }) as typeof fetch
     const manager = new GhRuntimeManager({
-      cacheDir, platform: 'win32', arch: 'x64', fetch: fetchImpl,
-      probe: async (executable, version) => readFileSync(executable, 'utf8') === `binary-${version}`,
+      cacheDir,
+      platform: 'win32',
+      arch: 'x64',
+      fetch: fetchImpl,
+      probe: async (executable, version) =>
+        readFileSync(executable, 'utf8') === `binary-${version}`,
     })
     const pending = manager.refresh()
     await started.promise

@@ -14,7 +14,8 @@ function normalizeEntryPath(name: string): string | undefined {
     normalized.startsWith('/') ||
     /^[a-z]:\//iu.test(normalized) ||
     normalized.split('/').some((segment) => segment === '..' || segment === '')
-  ) return undefined
+  )
+    return undefined
   return normalized
 }
 
@@ -41,7 +42,8 @@ function collectTarEntry(
  * archive. Links, unsafe paths, ambiguous matches, and size violations reject.
  */
 export function extractGhArchive(assetName: string, archive: Uint8Array): Uint8Array {
-  if (archive.byteLength > MAX_ARCHIVE_BYTES) throw new Error('GitHub CLI archive exceeds its size limit')
+  if (archive.byteLength > MAX_ARCHIVE_BYTES)
+    throw new Error('GitHub CLI archive exceeds its size limit')
   const binaryName = assetName.endsWith('.zip') ? 'gh.exe' : 'gh'
   if (assetName.endsWith('.zip')) {
     const matches: string[] = []
@@ -50,9 +52,11 @@ export function extractGhArchive(assetName: string, archive: Uint8Array): Uint8A
     const unpacked = unzipSync(archive, {
       filter: (file) => {
         entries += 1
-        if (entries > MAX_ARCHIVE_ENTRIES) throw new Error('GitHub CLI archive has too many entries')
+        if (entries > MAX_ARCHIVE_ENTRIES)
+          throw new Error('GitHub CLI archive has too many entries')
         const normalized = normalizeEntryPath(file.name)
-        if (normalized === undefined) throw new Error('GitHub CLI archive contains an unsafe entry path')
+        if (normalized === undefined)
+          throw new Error('GitHub CLI archive contains an unsafe entry path')
         declaredBytes += file.originalSize
         if (file.originalSize > MAX_UNPACKED_BYTES || declaredBytes > MAX_UNPACKED_BYTES)
           throw new Error('GitHub CLI archive exceeds its unpacked size limit')
@@ -65,10 +69,12 @@ export function extractGhArchive(assetName: string, archive: Uint8Array): Uint8A
     const entry = matches.length === 1 ? unpacked[matches[0] as string] : undefined
     if (matches.length !== 1 || entry === undefined)
       throw new Error(`GitHub CLI archive does not contain exactly one ${binaryName}`)
-    if (entry.byteLength > MAX_UNPACKED_BYTES) throw new Error('GitHub CLI executable exceeds its size limit')
+    if (entry.byteLength > MAX_UNPACKED_BYTES)
+      throw new Error('GitHub CLI executable exceeds its size limit')
     return entry
   }
-  if (!assetName.endsWith('.tar.gz')) throw new Error('GitHub CLI archive has an unsupported format')
+  if (!assetName.endsWith('.tar.gz'))
+    throw new Error('GitHub CLI archive has an unsupported format')
   const tar = gunzipSync(archive, { maxOutputLength: MAX_UNPACKED_BYTES })
   const decoder = new TextDecoder()
   let offset = 0
@@ -94,6 +100,7 @@ export function extractGhArchive(assetName: string, archive: Uint8Array): Uint8A
   if (matches.length !== 1)
     throw new Error(`GitHub CLI archive does not contain exactly one ${binaryName}`)
   const entry = matches[0] as Uint8Array
-  if (entry.byteLength > MAX_UNPACKED_BYTES) throw new Error('GitHub CLI executable exceeds its size limit')
+  if (entry.byteLength > MAX_UNPACKED_BYTES)
+    throw new Error('GitHub CLI executable exceeds its size limit')
   return entry
 }

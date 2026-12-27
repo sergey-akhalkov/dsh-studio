@@ -2,9 +2,9 @@ import { mkdirSync } from 'node:fs'
 import { mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
-import { resolveGhConfig, type ResolvedGhConfig } from '../src/host/config.js'
+import { afterEach, describe, expect, it } from 'vitest'
+import { type ResolvedGhConfig, resolveGhConfig } from '../src/host/config.js'
 import type {
   GhExecutorOptions,
   SandboxPolicyServiceLike,
@@ -72,7 +72,13 @@ describe('gh process execution', () => {
     expect(subprocess.specs).toHaveLength(1)
     const spec = subprocess.specs[0]
     expect(spec?.argv).toEqual([
-      executable.path, 'api', 'repos/o/r', '-f', 'body=hello world; $x', '--input', 'file with spaces.json',
+      executable.path,
+      'api',
+      'repos/o/r',
+      '-f',
+      'body=hello world; $x',
+      '--input',
+      'file with spaces.json',
     ])
     expect(spec?.cwd).toBe(await realpath(sub))
     expect(spec?.env?.GH_TOKEN).toBeUndefined()
@@ -113,9 +119,13 @@ describe('gh process execution', () => {
       },
     }
     const parent = Symbol('parent')
-    const { executor, subprocess } = setup(root, (_spec, control) => {
-      control.finish({ exitCode: 0, signal: null })
-    }, { sandboxPolicy: () => policyService, sandbox: () => sandbox })
+    const { executor, subprocess } = setup(
+      root,
+      (_spec, control) => {
+        control.finish({ exitCode: 0, signal: null })
+      },
+      { sandboxPolicy: () => policyService, sandbox: () => sandbox },
+    )
     const result = await executor.execute(
       fakeExec(new AbortController().signal, root, parent),
       executable,
@@ -132,29 +142,50 @@ describe('gh process execution', () => {
       ['api', 'repos/o/r', '--input', 'payload.json', '-F', 'value=@local.txt'],
     )
     expect(confinementRequests[1]).toEqual([
-      executable.path, 'api', 'repos/o/r', '--input', 'payload.json', '-F', 'value=@local.txt',
+      executable.path,
+      'api',
+      'repos/o/r',
+      '--input',
+      'payload.json',
+      '-F',
+      'value=@local.txt',
     ])
     expect(fileResult.sandbox.applied).toBe(true)
 
-    const unavailable = setup(root, (_spec, control) => {
-      control.finish({ exitCode: 0, signal: null })
-    }, { sandboxPolicy: () => policyService })
-    await expect(unavailable.executor.execute(
-      fakeExec(new AbortController().signal, root),
-      executable,
-      ['pr', 'view', '1'],
-    )).rejects.toMatchObject({ code: 'GH_CONFINEMENT_UNAVAILABLE' })
+    const unavailable = setup(
+      root,
+      (_spec, control) => {
+        control.finish({ exitCode: 0, signal: null })
+      },
+      { sandboxPolicy: () => policyService },
+    )
+    await expect(
+      unavailable.executor.execute(fakeExec(new AbortController().signal, root), executable, [
+        'pr',
+        'view',
+        '1',
+      ]),
+    ).rejects.toMatchObject({ code: 'GH_CONFINEMENT_UNAVAILABLE' })
     expect(unavailable.subprocess.specs).toHaveLength(0)
 
     let bypassed = false
-    const unrestricted = setup(root, (_spec, control) => {
-      control.finish({ exitCode: 0, signal: null })
-    }, {
-      sandboxPolicy: () => ({ resolve: () => ({ mode: 'danger-full-access', workspaceRoot: root }) }),
-      sandbox: () => ({
-        async confine() { bypassed = true; throw new Error('unexpected') },
-      }),
-    })
+    const unrestricted = setup(
+      root,
+      (_spec, control) => {
+        control.finish({ exitCode: 0, signal: null })
+      },
+      {
+        sandboxPolicy: () => ({
+          resolve: () => ({ mode: 'danger-full-access', workspaceRoot: root }),
+        }),
+        sandbox: () => ({
+          async confine() {
+            bypassed = true
+            throw new Error('unexpected')
+          },
+        }),
+      },
+    )
     const full = await unrestricted.executor.execute(
       fakeExec(new AbortController().signal, root),
       executable,
@@ -167,11 +198,16 @@ describe('gh process execution', () => {
   it('keeps a head prefix within the combined budget and reports observed byte counts', async () => {
     const root = await workspace()
     const config = configuration({ maxOutputBytes: 64 })
-    const { executor, subprocess } = setup(root, (_spec, control) => {
-      control.stdout.write('a'.repeat(200))
-      control.stderr.write('b'.repeat(100))
-      control.finish({ exitCode: 2, signal: null })
-    }, {}, config)
+    const { executor, subprocess } = setup(
+      root,
+      (_spec, control) => {
+        control.stdout.write('a'.repeat(200))
+        control.stderr.write('b'.repeat(100))
+        control.finish({ exitCode: 2, signal: null })
+      },
+      {},
+      config,
+    )
     const result = await executor.execute(
       fakeExec(new AbortController().signal, root),
       executable,
@@ -264,22 +300,23 @@ describe('gh process execution', () => {
     const aborted = new AbortController()
     aborted.abort()
     const withProcess = setup(root, () => undefined)
-    await expect(withProcess.executor.execute(
-      fakeExec(aborted.signal, root),
-      executable,
-      ['pr', 'view', '1'],
-    )).rejects.toMatchObject({ name: 'AbortError' })
+    await expect(
+      withProcess.executor.execute(fakeExec(aborted.signal, root), executable, ['pr', 'view', '1']),
+    ).rejects.toMatchObject({ name: 'AbortError' })
 
     const withoutProcess = setup(root, () => undefined, { subprocess: () => undefined })
-    await expect(withoutProcess.executor.execute(
-      fakeExec(new AbortController().signal, root),
-      executable,
-      ['pr', 'view', '1'],
-    )).rejects.toMatchObject({ code: 'GH_RUNTIME' })
+    await expect(
+      withoutProcess.executor.execute(fakeExec(new AbortController().signal, root), executable, [
+        'pr',
+        'view',
+        '1',
+      ]),
+    ).rejects.toMatchObject({ code: 'GH_RUNTIME' })
 
     const noSession = { signal: new AbortController().signal } as unknown as ToolExecution
-    await expect(withProcess.executor.execute(noSession, executable, ['pr', 'view', '1']))
-      .rejects.toMatchObject({ code: 'GH_INVALID_ARGUMENT' })
+    await expect(
+      withProcess.executor.execute(noSession, executable, ['pr', 'view', '1']),
+    ).rejects.toMatchObject({ code: 'GH_INVALID_ARGUMENT' })
   })
 
   it('aborts an in-flight child when the plugin lifecycle is disposed', async () => {

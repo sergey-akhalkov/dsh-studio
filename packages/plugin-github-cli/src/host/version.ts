@@ -29,6 +29,10 @@ export function releaseAsset(platform: NodeJS.Platform, arch: string): string | 
 }
 
 /** Stable release asset name for a concrete version. */
-export function assetFor(platform: NodeJS.Platform, arch: string, version: string): string | undefined {
+export function assetFor(
+  platform: NodeJS.Platform,
+  arch: string,
+  version: string,
+): string | undefined {
   return releaseAsset(platform, arch)?.replace('VERSION', version)
 }

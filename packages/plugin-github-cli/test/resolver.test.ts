@@ -3,7 +3,12 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { GhResolver, loginCommand, validateHostname, validateRepoContext } from '../src/host/resolver.js'
+import {
+  GhResolver,
+  loginCommand,
+  validateHostname,
+  validateRepoContext,
+} from '../src/host/resolver.js'
 import { GhRuntimeManager } from '../src/host/runtime.js'
 
 let temp: string | undefined
@@ -36,11 +41,15 @@ describe('GitHub CLI executable selection', () => {
       [join(systemDir, 'gh.exe'), '2.0.0'],
     ])
     const manager = new GhRuntimeManager({
-      cacheDir: cache, platform: 'win32', arch: 'x64',
+      cacheDir: cache,
+      platform: 'win32',
+      arch: 'x64',
       probe: async (executable, version) => versions.get(executable) === version,
     })
     const resolver = new GhResolver({
-      manager, configuredExecutable: config, platform: 'win32',
+      manager,
+      configuredExecutable: config,
+      platform: 'win32',
       probeVersion: async (executable) => versions.get(executable),
       pathValue: () => `${join(managedDir)};${systemDir}`,
     })
@@ -55,7 +64,10 @@ describe('GitHub CLI executable selection', () => {
 
   it('fails an invalid override instead of silently falling back', async () => {
     const root = await workspace()
-    const manager = new GhRuntimeManager({ cacheDir: join(root, 'cache'), probe: async () => false })
+    const manager = new GhRuntimeManager({
+      cacheDir: join(root, 'cache'),
+      probe: async () => false,
+    })
     const resolver = new GhResolver({
       manager,
       configuredExecutable: join(root, 'missing-gh'),
@@ -75,22 +87,31 @@ describe('GitHub CLI executable selection', () => {
     const system = join(systemDir, 'gh.exe')
     writeFileSync(system, 'system')
     const manager = new GhRuntimeManager({
-      cacheDir: join(root, 'cache'), platform: 'win32', probe: async () => false,
+      cacheDir: join(root, 'cache'),
+      platform: 'win32',
+      probe: async () => false,
     })
     const resolver = new GhResolver({
-      manager, platform: 'win32',
-      probeVersion: async (executable) => executable === system ? '2.0.0' : undefined,
+      manager,
+      platform: 'win32',
+      probeVersion: async (executable) => (executable === system ? '2.0.0' : undefined),
       pathValue: () => systemDir,
     })
-    await expect(resolver.select()).resolves.toEqual({ path: system, version: '2.0.0', source: 'system' })
+    await expect(resolver.select()).resolves.toEqual({
+      path: system,
+      version: '2.0.0',
+      source: 'system',
+    })
   })
 
   it('formats quoted owner login instructions and validates context', () => {
     const winGh = `${String.fromCharCode(67)}:\\Program Files\\GitHub CLI\\gh.exe`
-    expect(loginCommand(winGh, 'github.com', 'win32'))
-      .toBe(`"${winGh}" auth login --hostname github.com --web --git-protocol https`)
-    expect(loginCommand("/tmp/it's gh", 'github.enterprise.test', 'linux'))
-      .toBe("'/tmp/it'\\''s gh' auth login --hostname github.enterprise.test --web --git-protocol https")
+    expect(loginCommand(winGh, 'github.com', 'win32')).toBe(
+      `"${winGh}" auth login --hostname github.com --web --git-protocol https`,
+    )
+    expect(loginCommand("/tmp/it's gh", 'github.enterprise.test', 'linux')).toBe(
+      "'/tmp/it'\\''s gh' auth login --hostname github.enterprise.test --web --git-protocol https",
+    )
     expect(validateHostname(undefined)).toBe('github.com')
     expect(validateHostname('ghe.example:8443')).toBe('ghe.example:8443')
     expect(() => validateHostname('https://github.com')).toThrow('hostname')

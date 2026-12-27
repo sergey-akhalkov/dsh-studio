@@ -2,9 +2,9 @@ import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { ResolvedGhConfig } from './config.js'
 import type { GhExecutor } from './executor.js'
 import type { HelpCatalog } from './help.js'
+import type { GhResolver } from './resolver.js'
 import type { GhRunPolicy } from './run-policy.js'
 import { parseGhRunArgs } from './run-policy.js'
-import type { GhResolver } from './resolver.js'
 import type { GhStatusService } from './status.js'
 import { GhError } from './types.js'
 
@@ -39,7 +39,7 @@ export interface GhToolsDeps {
 
 function recordOf(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? value as Record<string, unknown>
+    ? (value as Record<string, unknown>)
     : {}
 }
 
@@ -54,7 +54,8 @@ export function createGhTools(deps: GhToolsDeps): ToolDefinition[] {
       properties: {
         hostname: {
           type: 'string',
-          description: 'Optional GitHub host to check, for example github.com or a GitHub Enterprise host. Defaults to github.com.',
+          description:
+            'Optional GitHub host to check, for example github.com or a GitHub Enterprise host. Defaults to github.com.',
         },
       },
       additionalProperties: false,
@@ -79,7 +80,8 @@ export function createGhTools(deps: GhToolsDeps): ToolDefinition[] {
         command: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Command-path tokens without flags, for example ["api"] or ["pr","create"]. Omit for root help.',
+          description:
+            'Command-path tokens without flags, for example ["api"] or ["pr","create"]. Omit for root help.',
         },
         offset: {
           type: 'integer',
@@ -89,7 +91,8 @@ export function createGhTools(deps: GhToolsDeps): ToolDefinition[] {
         limit: {
           type: 'integer',
           minimum: 1,
-          description: 'Maximum returned UTF-8 bytes; defaults to the plugin maxOutputBytes and cannot exceed it.',
+          description:
+            'Maximum returned UTF-8 bytes; defaults to the plugin maxOutputBytes and cannot exceed it.',
         },
       },
       additionalProperties: false,
@@ -100,10 +103,19 @@ export function createGhTools(deps: GhToolsDeps): ToolDefinition[] {
       const record = recordOf(args)
       const command = record.command === undefined ? [] : record.command
       if (!Array.isArray(command) || command.some((token) => typeof token !== 'string'))
-        throw new GhError('gh_help command must be an array of command-name strings', 'GH_INVALID_ARGUMENT')
-      if (record.offset !== undefined && (typeof record.offset !== 'number' || !Number.isInteger(record.offset)))
+        throw new GhError(
+          'gh_help command must be an array of command-name strings',
+          'GH_INVALID_ARGUMENT',
+        )
+      if (
+        record.offset !== undefined &&
+        (typeof record.offset !== 'number' || !Number.isInteger(record.offset))
+      )
         throw new GhError('gh_help offset must be a non-negative integer', 'GH_INVALID_ARGUMENT')
-      if (record.limit !== undefined && (typeof record.limit !== 'number' || !Number.isInteger(record.limit)))
+      if (
+        record.limit !== undefined &&
+        (typeof record.limit !== 'number' || !Number.isInteger(record.limit))
+      )
         throw new GhError('gh_help limit must be a positive integer', 'GH_INVALID_ARGUMENT')
       const executable = await deps.resolver.select()
       return deps.help.get(
@@ -127,19 +139,23 @@ export function createGhTools(deps: GhToolsDeps): ToolDefinition[] {
           type: 'array',
           items: { type: 'string' },
           minItems: 1,
-          description: 'Command and arguments excluding the gh executable, for example ["pr","view","123","--json","title,state"].',
+          description:
+            'Command and arguments excluding the gh executable, for example ["pr","view","123","--json","title,state"].',
         },
         cwd: {
           type: 'string',
-          description: 'Optional working directory, absolute or relative to the invoking session workspace.',
+          description:
+            'Optional working directory, absolute or relative to the invoking session workspace.',
         },
         hostname: {
           type: 'string',
-          description: 'Optional validated GitHub host set as GH_HOST for this call; do not also pass --hostname in argv.',
+          description:
+            'Optional validated GitHub host set as GH_HOST for this call; do not also pass --hostname in argv.',
         },
         repo: {
           type: 'string',
-          description: 'Optional [HOST/]OWNER/REPO context set as GH_REPO; do not also pass --repo/-R in argv.',
+          description:
+            'Optional [HOST/]OWNER/REPO context set as GH_REPO; do not also pass --repo/-R in argv.',
         },
         timeoutMs: {
           type: 'integer',
@@ -149,7 +165,8 @@ export function createGhTools(deps: GhToolsDeps): ToolDefinition[] {
         maxOutputBytes: {
           type: 'integer',
           minimum: 1,
-          description: 'Optional combined returned stdout/stderr budget in UTF-8 bytes; at most 262144.',
+          description:
+            'Optional combined returned stdout/stderr budget in UTF-8 bytes; at most 262144.',
         },
       },
       required: ['argv'],

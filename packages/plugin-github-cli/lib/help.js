@@ -2,16 +2,50 @@ import { HARD_CAPTURE_BYTES } from './config.js';
 import { GhError } from './types.js';
 /** Fallback only when a recognized root help page has no parseable command lines. */
 const FALLBACK_ROOT_COMMANDS = [
-    'agent-task', 'alias', 'api', 'attestation', 'auth', 'browse', 'cache', 'codespace',
-    'completion', 'config', 'copilot', 'discussion', 'event', 'extension', 'gist', 'gpg-key',
-    'help', 'issue', 'label', 'licenses', 'org', 'pr', 'preview', 'project', 'release', 'repo',
-    'ruleset', 'run', 'search', 'secret', 'skill', 'ssh-key', 'status', 'variable', 'workflow',
+    'agent-task',
+    'alias',
+    'api',
+    'attestation',
+    'auth',
+    'browse',
+    'cache',
+    'codespace',
+    'completion',
+    'config',
+    'copilot',
+    'discussion',
+    'event',
+    'extension',
+    'gist',
+    'gpg-key',
+    'help',
+    'issue',
+    'label',
+    'licenses',
+    'org',
+    'pr',
+    'preview',
+    'project',
+    'release',
+    'repo',
+    'ruleset',
+    'run',
+    'search',
+    'secret',
+    'skill',
+    'ssh-key',
+    'status',
+    'variable',
+    'workflow',
 ];
 function parseCommandTokens(command) {
     if (command.length > 8)
         throw new GhError('gh_help accepts at most 8 command-path tokens', 'GH_INVALID_ARGUMENT');
     return command.map((token) => {
-        if (typeof token !== 'string' || token.length === 0 || token.length > 64 || !/^[a-z][a-z0-9-]*$/iu.test(token))
+        if (typeof token !== 'string' ||
+            token.length === 0 ||
+            token.length > 64 ||
+            !/^[a-z][a-z0-9-]*$/iu.test(token))
             throw new GhError('gh_help command tokens must be command names without flags or whitespace', 'GH_INVALID_ARGUMENT');
         return token;
     });
@@ -23,9 +57,8 @@ export function parseRootCommands(helpText) {
     for (const line of helpText.split(/\r?\n/u)) {
         const trimmed = line.trim();
         if (trimmed.length > 0 && line === trimmed && /^[A-Z][A-Z0-9 _-]*$/u.test(trimmed)) {
-            section = trimmed.endsWith('COMMANDS') &&
-                !trimmed.includes('ALIAS') &&
-                !trimmed.includes('EXTENSION');
+            section =
+                trimmed.endsWith('COMMANDS') && !trimmed.includes('ALIAS') && !trimmed.includes('EXTENSION');
             continue;
         }
         if (!section)
@@ -79,7 +112,9 @@ export class HelpCatalog {
             return cached;
         const args = command[0] === 'help'
             ? ['help', ...command.slice(1)]
-            : command.length === 0 ? ['--help'] : [...command, '--help'];
+            : command.length === 0
+                ? ['--help']
+                : [...command, '--help'];
         const result = await this.#options.runHelp(exec, executable, args, {
             timeoutMs: this.#options.timeoutMs,
             maxOutputBytes: HARD_CAPTURE_BYTES,
@@ -119,7 +154,9 @@ export class HelpCatalog {
         if (!Number.isInteger(offset) || offset < 0)
             throw new GhError('gh_help offset must be a non-negative integer', 'GH_INVALID_ARGUMENT');
         const selectedLimit = limit ?? this.#options.defaultLimit;
-        if (!Number.isInteger(selectedLimit) || selectedLimit <= 0 || selectedLimit > this.#options.maxLimit)
+        if (!Number.isInteger(selectedLimit) ||
+            selectedLimit <= 0 ||
+            selectedLimit > this.#options.maxLimit)
             throw new GhError(`gh_help limit must be a positive integer no greater than ${this.#options.maxLimit}`, 'GH_INVALID_ARGUMENT');
         const entry = await this.#load(exec, executable, tokens);
         const page = sliceUtf8Bytes(entry.text, offset, selectedLimit);

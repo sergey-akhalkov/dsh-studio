@@ -1,7 +1,7 @@
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
 import type { GhAuthService } from './auth.js'
 import { redactSecrets } from './redact.js'
-import { loginCommand, validateHostname, type GhResolver } from './resolver.js'
+import { type GhResolver, loginCommand, validateHostname } from './resolver.js'
 import type { AuthProjection, GhStatusOutput } from './types.js'
 
 export interface GhStatusServiceOptions {
@@ -50,7 +50,8 @@ export class GhStatusService {
         }
       }
     }
-    const loginRequired = selected !== null &&
+    const loginRequired =
+      selected !== null &&
       (authentication.state === 'unauthenticated' || authentication.state === 'invalid')
     return {
       host,

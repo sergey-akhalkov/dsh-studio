@@ -56,13 +56,25 @@ export function runProbeProcess(executable, args, options = {}) {
                 return current;
             return Buffer.concat([current, chunk.subarray(0, PROBE_MAX_OUTPUT_BYTES - current.length)]);
         };
-        child.stdout?.on('data', (chunk) => { stdout = collect(stdout, chunk); });
-        child.stderr?.on('data', (chunk) => { stderr = collect(stderr, chunk); });
+        child.stdout?.on('data', (chunk) => {
+            stdout = collect(stdout, chunk);
+        });
+        child.stderr?.on('data', (chunk) => {
+            stderr = collect(stderr, chunk);
+        });
         child.on('error', () => finish({
-            exitCode: null, stdout: stdout.toString('utf8'), stderr: stderr.toString('utf8'), timedOut, aborted,
+            exitCode: null,
+            stdout: stdout.toString('utf8'),
+            stderr: stderr.toString('utf8'),
+            timedOut,
+            aborted,
         }));
         child.on('close', (exitCode) => finish({
-            exitCode, stdout: stdout.toString('utf8'), stderr: stderr.toString('utf8'), timedOut, aborted,
+            exitCode,
+            stdout: stdout.toString('utf8'),
+            stderr: stderr.toString('utf8'),
+            timedOut,
+            aborted,
         }));
         if (options.signal?.aborted) {
             onAbort();

@@ -77,9 +77,11 @@ export function createGhTools(deps) {
             const command = record.command === undefined ? [] : record.command;
             if (!Array.isArray(command) || command.some((token) => typeof token !== 'string'))
                 throw new GhError('gh_help command must be an array of command-name strings', 'GH_INVALID_ARGUMENT');
-            if (record.offset !== undefined && (typeof record.offset !== 'number' || !Number.isInteger(record.offset)))
+            if (record.offset !== undefined &&
+                (typeof record.offset !== 'number' || !Number.isInteger(record.offset)))
                 throw new GhError('gh_help offset must be a non-negative integer', 'GH_INVALID_ARGUMENT');
-            if (record.limit !== undefined && (typeof record.limit !== 'number' || !Number.isInteger(record.limit)))
+            if (record.limit !== undefined &&
+                (typeof record.limit !== 'number' || !Number.isInteger(record.limit)))
                 throw new GhError('gh_help limit must be a positive integer', 'GH_INVALID_ARGUMENT');
             const executable = await deps.resolver.select();
             return deps.help.get(exec, executable, command, record.offset, record.limit);

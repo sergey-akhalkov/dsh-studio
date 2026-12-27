@@ -7,11 +7,19 @@ function environment(platform: NodeJS.Platform = 'linux', initial = joinPath('/u
   let value: string | undefined = initial
   const env = {
     get: () => value,
-    set: (next: string) => { value = next },
+    set: (next: string) => {
+      value = next
+    },
     platform,
     delimiter: platform === 'win32' ? ';' : ':',
   }
-  return { env, read: () => value, write: (next: string | undefined) => { value = next } }
+  return {
+    env,
+    read: () => value,
+    write: (next: string | undefined) => {
+      value = next
+    },
+  }
 }
 
 describe('plugin-owned process PATH entries', () => {

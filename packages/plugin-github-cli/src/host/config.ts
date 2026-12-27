@@ -57,7 +57,8 @@ function optionalBoolean(value: unknown, name: string, fallback: boolean): boole
 
 function optionalString(value: unknown, name: string): string | undefined {
   if (value === undefined) return undefined
-  if (typeof value !== 'string' || value.trim() === '') invalid(`${name} must be a non-empty string`)
+  if (typeof value !== 'string' || value.trim() === '')
+    invalid(`${name} must be a non-empty string`)
   return value
 }
 
@@ -79,8 +80,7 @@ export function resolveGhConfig(input: unknown = {}): ResolvedGhConfig {
   if (typeof refreshHours !== 'number' || !Number.isFinite(refreshHours) || refreshHours <= 0)
     invalid('refreshHours must be a positive finite number')
   const pathMode = raw.pathMode ?? 'process'
-  if (pathMode !== 'process' && pathMode !== 'none')
-    invalid('pathMode must be "process" or "none"')
+  if (pathMode !== 'process' && pathMode !== 'none') invalid('pathMode must be "process" or "none"')
   const writePolicy = raw.writePolicy ?? 'allow'
   if (writePolicy !== 'allow' && writePolicy !== 'ask' && writePolicy !== 'deny')
     invalid('writePolicy must be "allow", "ask", or "deny"')

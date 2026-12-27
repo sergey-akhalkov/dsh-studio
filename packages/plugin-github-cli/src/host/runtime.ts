@@ -1,6 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
-import { chmod, mkdir, mkdtemp, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  open,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import { extractGhArchive, MAX_ARCHIVE_BYTES } from './archive.js'
@@ -110,7 +120,8 @@ async function fetchBytes(
     throw new Error('GitHub CLI release response exceeds its size limit')
   if (response.body === null) {
     const bytes = new Uint8Array(await response.arrayBuffer())
-    if (bytes.byteLength > limitBytes) throw new Error('GitHub CLI release response exceeds its size limit')
+    if (bytes.byteLength > limitBytes)
+      throw new Error('GitHub CLI release response exceeds its size limit')
     return bytes
   }
   const reader = response.body.getReader()
@@ -158,7 +169,8 @@ async function latestReleaseTag(fetchImpl: FetchLike, signal: AbortSignal): Prom
     signal: withFetchTimeout(signal),
     headers: { ...headers, accept: 'application/vnd.github+json' },
   })
-  if (!response.ok) throw new Error(`GitHub CLI latest-release lookup returned HTTP ${response.status}`)
+  if (!response.ok)
+    throw new Error(`GitHub CLI latest-release lookup returned HTTP ${response.status}`)
   const document = (await response.json()) as { tag_name?: unknown }
   if (typeof document.tag_name !== 'string')
     throw new Error('GitHub CLI latest-release lookup returned no tag')
@@ -252,10 +264,11 @@ export class GhRuntimeManager {
     this.#lockTimeoutMs = options.lockTimeoutMs ?? LOCK_TIMEOUT_MS
     this.#lockStaleMs = options.lockStaleMs ?? LOCK_STALE_MS
     this.#lockRetryMs = options.lockRetryMs ?? LOCK_RETRY_MS
-    this.#removeDirectory = options.removeDirectory ??
-      ((directory) => rm(directory, { recursive: true, force: true }))
+    this.#removeDirectory =
+      options.removeDirectory ?? ((directory) => rm(directory, { recursive: true, force: true }))
     const initialVersion = this.#readActiveVersion() ?? this.#versions()[0]
-    if (initialVersion !== undefined) this.#setCurrent(this.#pathFor(initialVersion), initialVersion)
+    if (initialVersion !== undefined)
+      this.#setCurrent(this.#pathFor(initialVersion), initialVersion)
   }
 
   get disposed(): boolean {
@@ -294,7 +307,8 @@ export class GhRuntimeManager {
   #readActiveVersion(): string | undefined {
     try {
       const document = JSON.parse(readFileSync(this.#activeFile(), 'utf8')) as { version?: unknown }
-      return typeof document.version === 'string' && stableVersion(`v${document.version}`) !== undefined
+      return typeof document.version === 'string' &&
+        stableVersion(`v${document.version}`) !== undefined
         ? document.version
         : undefined
     } catch {
@@ -316,9 +330,10 @@ export class GhRuntimeManager {
   #candidates(): string[] {
     const versions = this.#versions()
     const active = this.#readActiveVersion()
-    const ordered = active !== undefined && versions.includes(active)
-      ? [active, ...versions.filter((version) => version !== active)]
-      : versions
+    const ordered =
+      active !== undefined && versions.includes(active)
+        ? [active, ...versions.filter((version) => version !== active)]
+        : versions
     return ordered.map((version) => this.#pathFor(version)).filter((path) => existsSync(path))
   }
 
@@ -351,7 +366,7 @@ export class GhRuntimeManager {
   async #verifyInstalled(): Promise<string | undefined> {
     for (const candidate of this.#candidates()) {
       const version = this.#versionOf(candidate)
-      if (version !== undefined && await this.#isUsable(candidate, version)) {
+      if (version !== undefined && (await this.#isUsable(candidate, version))) {
         const previousActive = this.#readActiveVersion()
         this.#setCurrent(candidate, version)
         if (previousActive !== version) await this.#writeActive(version).catch(() => {})
@@ -371,7 +386,9 @@ export class GhRuntimeManager {
         this.#validated = true
         return ready
       })
-      .finally(() => { this.#validatePromise = undefined })
+      .finally(() => {
+        this.#validatePromise = undefined
+      })
     return this.#validatePromise
   }
 
@@ -397,13 +414,17 @@ export class GhRuntimeManager {
   async freshness(refreshHours: number, nowMs: number = this.#now()): Promise<RuntimeFreshness> {
     const state = await this.readState()
     const interval = refreshHours * HOUR_MS
-    const lastSuccess = state.lastSuccessfulCheckAt === undefined
-      ? undefined
-      : Date.parse(state.lastSuccessfulCheckAt)
-    const stale = lastSuccess === undefined || !Number.isFinite(lastSuccess) || nowMs - lastSuccess >= interval
+    const lastSuccess =
+      state.lastSuccessfulCheckAt === undefined
+        ? undefined
+        : Date.parse(state.lastSuccessfulCheckAt)
+    const stale =
+      lastSuccess === undefined || !Number.isFinite(lastSuccess) || nowMs - lastSuccess >= interval
     return {
       ...(state.lastCheckedAt === undefined ? {} : { lastCheckedAt: state.lastCheckedAt }),
-      ...(state.lastSuccessfulCheckAt === undefined ? {} : { lastSuccessfulCheckAt: state.lastSuccessfulCheckAt }),
+      ...(state.lastSuccessfulCheckAt === undefined
+        ? {}
+        : { lastSuccessfulCheckAt: state.lastSuccessfulCheckAt }),
       stale,
       refreshHours,
       ...(state.lastError === undefined ? {} : { error: state.lastError }),
@@ -444,8 +465,10 @@ export class GhRuntimeManager {
         try {
           const info = await stat(lockFile)
           const owner = JSON.parse(await readFile(lockFile, 'utf8')) as Partial<LockOwner>
-          const age = this.#now() - (typeof owner.createdAt === 'number' ? owner.createdAt : info.mtimeMs)
-          stale = age > this.#lockStaleMs && (typeof owner.pid !== 'number' || !processAlive(owner.pid))
+          const age =
+            this.#now() - (typeof owner.createdAt === 'number' ? owner.createdAt : info.mtimeMs)
+          stale =
+            age > this.#lockStaleMs && (typeof owner.pid !== 'number' || !processAlive(owner.pid))
         } catch {
           try {
             const info = await stat(lockFile)
@@ -459,7 +482,10 @@ export class GhRuntimeManager {
           continue
         }
         if (this.#now() >= deadline)
-          throw new GhError('timed out waiting for the GitHub CLI runtime cache lock', 'GH_LOCK_TIMEOUT')
+          throw new GhError(
+            'timed out waiting for the GitHub CLI runtime cache lock',
+            'GH_LOCK_TIMEOUT',
+          )
         await abortableWait(this.#lockRetryMs, signal)
       }
     }
@@ -501,7 +527,8 @@ export class GhRuntimeManager {
       ready = await this.validate()
       const tag = await latestReleaseTag(this.#fetch, signal)
       const version = stableVersion(tag)
-      if (version === undefined) throw new Error(`GitHub CLI release tag is not a stable version: ${tag}`)
+      if (version === undefined)
+        throw new Error(`GitHub CLI release tag is not a stable version: ${tag}`)
       if (this.currentVersion !== undefined && compareVersions(version, this.currentVersion) <= 0) {
         await this.#updateState({
           lastCheckedAt: new Date(this.#now()).toISOString(),
@@ -517,16 +544,30 @@ export class GhRuntimeManager {
         throw new Error(`GitHub CLI has no supported asset for ${this.#platform}/${this.#arch}`)
       release = await this.#acquireLock(signal)
       const state = await this.readState()
-      if (state.activeVersion !== undefined && state.activeVersion === version && this.currentVersion === version) {
+      if (
+        state.activeVersion !== undefined &&
+        state.activeVersion === version &&
+        this.currentVersion === version
+      ) {
         return ready
       }
       const base = `${DOWNLOAD_ROOT}/v${version}`
       const checksums = Buffer.from(
-        await fetchBytes(this.#fetch, `${base}/gh_${version}_checksums.txt`, MAX_CHECKSUMS_BYTES, signal),
+        await fetchBytes(
+          this.#fetch,
+          `${base}/gh_${version}_checksums.txt`,
+          MAX_CHECKSUMS_BYTES,
+          signal,
+        ),
       ).toString('utf8')
       const expected = checksumFor(checksums, assetName)
       if (expected === undefined) throw new Error(`GitHub CLI checksums do not list ${assetName}`)
-      const archive = await fetchBytes(this.#fetch, `${base}/${assetName}`, MAX_ARCHIVE_BYTES, signal)
+      const archive = await fetchBytes(
+        this.#fetch,
+        `${base}/${assetName}`,
+        MAX_ARCHIVE_BYTES,
+        signal,
+      )
       if (sha256(archive) !== expected) throw new Error('GitHub CLI archive checksum mismatch')
       const binary = extractGhArchive(assetName, archive)
       const stagingRoot = join(this.root, 'staging')
@@ -593,11 +634,7 @@ export class GhRuntimeManager {
    * Start background refresh when permitted. Installation happens only when no
    * managed copy exists; updates happen only when one exists. Timers are unref'd.
    */
-  startAuto(options: {
-    autoInstall: boolean
-    autoUpdate: boolean
-    refreshHours: number
-  }): void {
+  startAuto(options: { autoInstall: boolean; autoUpdate: boolean; refreshHours: number }): void {
     if (this.#timer !== undefined) clearTimeout(this.#timer)
     this.#timer = undefined
     const run = async (): Promise<void> => {
@@ -614,11 +651,14 @@ export class GhRuntimeManager {
       }
       if (this.#disposed) return
       const delay = scheduledDelayMs(options.refreshHours * HOUR_MS, this.#failures, this.#random())
-      this.#timer = setTimeout(() => { void run() }, delay)
+      this.#timer = setTimeout(() => {
+        void run()
+      }, delay)
       this.#timer.unref()
     }
     void run().catch((error: unknown) => {
-      if (!this.#disposed) this.#log(`GitHub CLI refresh scheduler failed: ${redactSecrets(String(error))}`)
+      if (!this.#disposed)
+        this.#log(`GitHub CLI refresh scheduler failed: ${redactSecrets(String(error))}`)
     })
   }
 

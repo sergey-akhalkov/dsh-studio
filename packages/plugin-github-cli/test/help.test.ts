@@ -40,7 +40,12 @@ describe('installed gh help discovery', () => {
   it('loads root, nested, and help-topic help without executing an action', async () => {
     const calls: string[][] = []
     const help = catalog(
-      (args) => args[0] === 'help' ? 'help topic' : args[0] === '--help' ? ROOT_HELP : `help for ${args.join(' ')}`,
+      (args) =>
+        args[0] === 'help'
+          ? 'help topic'
+          : args[0] === '--help'
+            ? ROOT_HELP
+            : `help for ${args.join(' ')}`,
       calls,
       { defaultLimit: 2000, maxLimit: 2000 },
     )
@@ -55,7 +60,7 @@ describe('installed gh help discovery', () => {
 
   it('caches help and invalidates on clear or executable version change', async () => {
     const calls: string[][] = []
-    const help = catalog((args) => args[0] === '--help' ? ROOT_HELP : 'nested', calls)
+    const help = catalog((args) => (args[0] === '--help' ? ROOT_HELP : 'nested'), calls)
     await help.get(exec, executable, ['pr', 'view'])
     await help.get(exec, executable, ['pr', 'view'])
     expect(calls).toHaveLength(1)
@@ -93,7 +98,8 @@ describe('installed gh help discovery', () => {
 
   it('reports failed or timed-out help without forwarding raw diagnostics', async () => {
     const help = new HelpCatalog({
-      runHelp: async () => outputResult({ exitCode: 1, stderr: 'bad flag ghp_abcdefghijklmnopqrstuvwxyz0123456789' }),
+      runHelp: async () =>
+        outputResult({ exitCode: 1, stderr: 'bad flag ghp_abcdefghijklmnopqrstuvwxyz0123456789' }),
       defaultLimit: 32,
       maxLimit: 32,
       timeoutMs: 1000,
@@ -112,6 +118,8 @@ describe('installed gh help discovery', () => {
       maxLimit: 32,
       timeoutMs: 1000,
     })
-    await expect(cancelled.get(exec, executable, ['pr'])).rejects.toMatchObject({ name: 'AbortError' })
+    await expect(cancelled.get(exec, executable, ['pr'])).rejects.toMatchObject({
+      name: 'AbortError',
+    })
   })
 })

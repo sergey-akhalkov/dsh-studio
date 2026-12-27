@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
 import { strToU8, zipSync } from 'fflate'
+import { describe, expect, it } from 'vitest'
 import {
   extractGhArchive,
   MAX_ARCHIVE_BYTES,
@@ -25,49 +25,81 @@ describe('GitHub CLI archive extraction', () => {
       LICENSE: strToU8('license'),
       'share/doc/readme': strToU8('docs'),
     })
-    expect(Buffer.from(extractGhArchive('gh_2.108.0_windows_amd64.zip', zip)).toString()).toBe('zip-binary')
+    expect(Buffer.from(extractGhArchive('gh_2.108.0_windows_amd64.zip', zip)).toString()).toBe(
+      'zip-binary',
+    )
     const tar = makeTarGz([
       { name: 'gh_2.108.0_linux_amd64/LICENSE', content: 'license' },
       { name: 'gh_2.108.0_linux_amd64/share/man/man1/gh.1', content: 'man' },
       { name: 'gh_2.108.0_linux_amd64/bin/gh', content: 'tar-binary' },
     ])
-    expect(Buffer.from(extractGhArchive('gh_2.108.0_linux_amd64.tar.gz', tar)).toString()).toBe('tar-binary')
+    expect(Buffer.from(extractGhArchive('gh_2.108.0_linux_amd64.tar.gz', tar)).toString()).toBe(
+      'tar-binary',
+    )
   })
 
   it('rejects traversal, absolute paths, missing and ambiguous executables', () => {
-    expect(() => extractGhArchive('gh_1.0.0_windows_amd64.zip', makeGhZip('x', '../gh.exe'))).toThrow('unsafe')
-    expect(() => extractGhArchive('gh_1.0.0_windows_amd64.zip', makeGhZip('x', '/bin/gh.exe'))).toThrow('unsafe')
-    expect(() => extractGhArchive('gh_1.0.0_windows_amd64.zip', makeGhZip('x', 'bin/other.exe'))).toThrow('exactly one')
+    expect(() =>
+      extractGhArchive('gh_1.0.0_windows_amd64.zip', makeGhZip('x', '../gh.exe')),
+    ).toThrow('unsafe')
+    expect(() =>
+      extractGhArchive('gh_1.0.0_windows_amd64.zip', makeGhZip('x', '/bin/gh.exe')),
+    ).toThrow('unsafe')
+    expect(() =>
+      extractGhArchive('gh_1.0.0_windows_amd64.zip', makeGhZip('x', 'bin/other.exe')),
+    ).toThrow('exactly one')
     const ambiguous = zipSync({ 'a/gh.exe': strToU8('a'), 'b/gh.exe': strToU8('b') })
     expect(() => extractGhArchive('gh_1.0.0_windows_amd64.zip', ambiguous)).toThrow('ambiguous')
   })
 
   it('rejects unsafe tar entries, links, malformed entries and ambiguity', () => {
-    expect(() => extractGhArchive('gh_1.0.0_linux_amd64.tar.gz', makeTarGz([
-      { name: '../bin/gh', content: 'x' },
-    ]))).toThrow('unsafe')
-    expect(() => extractGhArchive('gh_1.0.0_linux_amd64.tar.gz', makeTarGz([
-      { name: 'bin/gh', content: 'x' },
-      { name: 'bin/link', content: 'target', type: '2' },
-    ]))).toThrow('link')
-    expect(() => extractGhArchive('gh_1.0.0_linux_amd64.tar.gz', makeTarGz([
-      { name: 'bin/gh', content: 'x' },
-      { name: 'other/gh', content: 'y' },
-    ]))).toThrow('exactly one')
-    expect(() => extractGhArchive('gh_1.0.0_linux_amd64.tar.gz', makeTarGz([
-      { name: 'bin/other', content: 'x' },
-    ]))).toThrow('exactly one')
+    expect(() =>
+      extractGhArchive(
+        'gh_1.0.0_linux_amd64.tar.gz',
+        makeTarGz([{ name: '../bin/gh', content: 'x' }]),
+      ),
+    ).toThrow('unsafe')
+    expect(() =>
+      extractGhArchive(
+        'gh_1.0.0_linux_amd64.tar.gz',
+        makeTarGz([
+          { name: 'bin/gh', content: 'x' },
+          { name: 'bin/link', content: 'target', type: '2' },
+        ]),
+      ),
+    ).toThrow('link')
+    expect(() =>
+      extractGhArchive(
+        'gh_1.0.0_linux_amd64.tar.gz',
+        makeTarGz([
+          { name: 'bin/gh', content: 'x' },
+          { name: 'other/gh', content: 'y' },
+        ]),
+      ),
+    ).toThrow('exactly one')
+    expect(() =>
+      extractGhArchive(
+        'gh_1.0.0_linux_amd64.tar.gz',
+        makeTarGz([{ name: 'bin/other', content: 'x' }]),
+      ),
+    ).toThrow('exactly one')
     const truncated = makeTarGz([{ name: 'bin/gh', content: 'x' }])
-    expect(() => extractGhArchive('gh_1.0.0_linux_amd64.tar.gz', truncated.subarray(0, 20))).toThrow()
+    expect(() =>
+      extractGhArchive('gh_1.0.0_linux_amd64.tar.gz', truncated.subarray(0, 20)),
+    ).toThrow()
   })
 
   it('rejects oversized archives, declared unpacked sizes and entry counts', () => {
-    expect(() => extractGhArchive('gh_1.0.0_windows_amd64.zip', new Uint8Array(MAX_ARCHIVE_BYTES + 1))).toThrow('size limit')
+    expect(() =>
+      extractGhArchive('gh_1.0.0_windows_amd64.zip', new Uint8Array(MAX_ARCHIVE_BYTES + 1)),
+    ).toThrow('size limit')
     const huge = patchZipDeclaredSize(makeGhZip('x'), MAX_UNPACKED_BYTES + 1)
     expect(() => extractGhArchive('gh_1.0.0_windows_amd64.zip', huge)).toThrow('unpacked size')
     const many: Record<string, Uint8Array> = {}
     for (let index = 0; index <= MAX_ARCHIVE_ENTRIES; index++) many[`f${index}`] = new Uint8Array(0)
     many['bin/gh.exe'] = strToU8('x')
-    expect(() => extractGhArchive('gh_1.0.0_windows_amd64.zip', zipSync(many))).toThrow('too many entries')
+    expect(() => extractGhArchive('gh_1.0.0_windows_amd64.zip', zipSync(many))).toThrow(
+      'too many entries',
+    )
   })
 })

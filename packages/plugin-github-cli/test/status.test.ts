@@ -14,7 +14,9 @@ function runtime(selection: ExecutableInfo | null): RuntimeComparison {
     managed: selection === null ? null : { path: selection.path, version: selection.version },
     system: null,
     selected: selection,
-    ...(selection === null ? { selectionError: 'no usable GitHub CLI executable is available' } : {}),
+    ...(selection === null
+      ? { selectionError: 'no usable GitHub CLI executable is available' }
+      : {}),
     freshness: { stale: false, refreshHours: 6 },
   }
 }
@@ -34,7 +36,10 @@ function service(
 describe('gh_status projection', () => {
   it('offers a correctly quoted owner login command when unauthenticated', async () => {
     const status = await service(selected, {
-      host: 'github.com', state: 'unauthenticated', accounts: [], plaintextFallback: false,
+      host: 'github.com',
+      state: 'unauthenticated',
+      accounts: [],
+      plaintextFallback: false,
     }).get(exec)
     expect(status.loginRequired).toBe(true)
     expect(status.loginCommand).toBe(
@@ -44,13 +49,19 @@ describe('gh_status projection', () => {
 
   it('offers no login command when authenticated or credentials are invalid', async () => {
     const authenticated = await service(selected, {
-      host: 'github.com', state: 'authenticated', accounts: [], plaintextFallback: false,
+      host: 'github.com',
+      state: 'authenticated',
+      accounts: [],
+      plaintextFallback: false,
       activeAccount: 'alice',
     }).get(exec)
     expect(authenticated.loginRequired).toBe(false)
     expect(authenticated.loginCommand).toBeUndefined()
     const invalid = await service(selected, {
-      host: 'github.com', state: 'invalid', accounts: [], plaintextFallback: false,
+      host: 'github.com',
+      state: 'invalid',
+      accounts: [],
+      plaintextFallback: false,
     }).get(exec, 'github.com')
     expect(invalid.loginRequired).toBe(true)
     expect(invalid.loginCommand).toBeDefined()
@@ -58,14 +69,22 @@ describe('gh_status projection', () => {
 
   it('stays callable with unavailable runtime and rejects an invalid hostname', async () => {
     const unavailable = await service(null, {
-      host: 'github.com', state: 'unavailable', accounts: [], plaintextFallback: false,
+      host: 'github.com',
+      state: 'unavailable',
+      accounts: [],
+      plaintextFallback: false,
     }).get(exec)
     expect(unavailable.executable).toBeNull()
     expect(unavailable.authentication.state).toBe('unavailable')
     expect(unavailable.loginRequired).toBe(false)
-    await expect(service(selected, {
-      host: 'github.com', state: 'authenticated', accounts: [], plaintextFallback: false,
-    }).get(exec, 'https://github.com')).rejects.toThrow('hostname')
+    await expect(
+      service(selected, {
+        host: 'github.com',
+        state: 'authenticated',
+        accounts: [],
+        plaintextFallback: false,
+      }).get(exec, 'https://github.com'),
+    ).rejects.toThrow('hostname')
   })
 
   it('quotes Windows executable paths with spaces', async () => {

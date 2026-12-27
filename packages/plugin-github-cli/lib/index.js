@@ -6,7 +6,7 @@ import { HelpCatalog } from './help.js';
 import { defaultProcessPathBook } from './path.js';
 import { GhResolver } from './resolver.js';
 import { GhRunPolicy } from './run-policy.js';
-import { GhRuntimeManager, defaultCacheDir } from './runtime.js';
+import { defaultCacheDir, GhRuntimeManager } from './runtime.js';
 import { createSkillProvider } from './skill.js';
 import { GhStatusService } from './status.js';
 import { createGhTools } from './tools.js';
@@ -27,27 +27,31 @@ export function apply(ctx, configInput = {}, options = {}) {
         if (typeof logger?.warn === 'function')
             logger.warn(message);
     };
-    const manager = options.manager ?? new GhRuntimeManager({
-        cacheDir: config.cacheDir ?? defaultCacheDir(),
-        ...(options.platform === undefined ? {} : { platform: options.platform }),
-        ...(options.arch === undefined ? {} : { arch: options.arch }),
-        ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
-        ...(options.probe === undefined ? {} : { probe: options.probe }),
-        ...(options.now === undefined ? {} : { now: options.now }),
-        ...(options.random === undefined ? {} : { random: options.random }),
-        ...(options.removeDirectory === undefined ? {} : { removeDirectory: options.removeDirectory }),
-        ...(options.lockTimeoutMs === undefined ? {} : { lockTimeoutMs: options.lockTimeoutMs }),
-        ...(options.lockStaleMs === undefined ? {} : { lockStaleMs: options.lockStaleMs }),
-        ...(options.lockRetryMs === undefined ? {} : { lockRetryMs: options.lockRetryMs }),
-        log,
-    });
-    const resolver = options.resolver ?? new GhResolver({
-        manager,
-        ...(config.executable === undefined ? {} : { configuredExecutable: config.executable }),
-        ...(options.platform === undefined ? {} : { platform: options.platform }),
-        ...(options.probeVersion === undefined ? {} : { probeVersion: options.probeVersion }),
-        ...(options.pathValue === undefined ? {} : { pathValue: options.pathValue }),
-    });
+    const manager = options.manager ??
+        new GhRuntimeManager({
+            cacheDir: config.cacheDir ?? defaultCacheDir(),
+            ...(options.platform === undefined ? {} : { platform: options.platform }),
+            ...(options.arch === undefined ? {} : { arch: options.arch }),
+            ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+            ...(options.probe === undefined ? {} : { probe: options.probe }),
+            ...(options.now === undefined ? {} : { now: options.now }),
+            ...(options.random === undefined ? {} : { random: options.random }),
+            ...(options.removeDirectory === undefined
+                ? {}
+                : { removeDirectory: options.removeDirectory }),
+            ...(options.lockTimeoutMs === undefined ? {} : { lockTimeoutMs: options.lockTimeoutMs }),
+            ...(options.lockStaleMs === undefined ? {} : { lockStaleMs: options.lockStaleMs }),
+            ...(options.lockRetryMs === undefined ? {} : { lockRetryMs: options.lockRetryMs }),
+            log,
+        });
+    const resolver = options.resolver ??
+        new GhResolver({
+            manager,
+            ...(config.executable === undefined ? {} : { configuredExecutable: config.executable }),
+            ...(options.platform === undefined ? {} : { platform: options.platform }),
+            ...(options.probeVersion === undefined ? {} : { probeVersion: options.probeVersion }),
+            ...(options.pathValue === undefined ? {} : { pathValue: options.pathValue }),
+        });
     const lifecycle = new AbortController();
     const executor = new GhExecutor({
         config,
@@ -80,7 +84,9 @@ export function apply(ctx, configInput = {}, options = {}) {
     const owner = Symbol('dsh-studio-github-cli');
     const applyPath = (executable) => {
         help.clear();
-        if (config.pathMode === 'process' && config.executable === undefined && executable !== undefined)
+        if (config.pathMode === 'process' &&
+            config.executable === undefined &&
+            executable !== undefined)
             pathBook.update(owner, dirname(executable));
         else
             pathBook.remove(owner);

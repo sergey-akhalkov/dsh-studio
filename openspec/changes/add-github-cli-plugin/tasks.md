@@ -44,14 +44,14 @@ No checked item or runtime validation result is implied by these artifacts.
 
 - [x] 6.1 Add the on-demand `github-cli` skill under package assets and register its provider; include the major-capability quick map, help-first discovery, JSON/jq, pagination, targeting, PR review, Actions, login, and uncertain-write recovery.
 - [x] 6.2 Test skill asset publication and provider lifecycle; verify that no separate always-on prompt section is registered.
-- [ ] 6.3 Add the README plugin row and update `docs/plugins.md` and `docs/install.md` with runtime selection, owner login, process PATH limits, write policy, approval limitations, offline behavior, and deferred scope.
-- [ ] 6.4 Run `pnpm exec biome check --write <touched-markdown-files>` after documentation edits and inspect the resulting diff.
+- [x] 6.3 Add the README plugin row and update `docs/plugins.md` and `docs/install.md` with runtime selection, owner login, process PATH limits, write policy, approval limitations, offline behavior, and deferred scope.
+- [x] 6.4 Run `pnpm exec biome check --write <touched-markdown-files>` after documentation edits and inspect the resulting diff.
 
 ## 7. Integrate setup and generate artifacts
 
-- [ ] 7.1 Add the complete `dsh-studio-github-cli` configuration to `packages/setup/defaults.yml`, including explicit `writePolicy: allow`, without changing existing direct-`gh` consumer code.
-- [ ] 7.2 After source inputs are stable, run `pnpm build` and `pnpm gen` to produce plugin output, patches, setup manifest/patch, and vendored publishable files; inspect generated changes without hand-editing them.
-- [ ] 7.3 Verify package/version/engine consistency, skill assets, setup row uniqueness, and absence of credentials or machine-local absolute paths in tracked/generated content.
+- [x] 7.1 Add the complete `dsh-studio-github-cli` configuration to `packages/setup/defaults.yml`, including explicit `writePolicy: allow`, without changing existing direct-`gh` consumer code.
+- [x] 7.2 After source inputs are stable, run `pnpm build` and `pnpm gen` to produce plugin output, patches, setup manifest/patch, and vendored publishable files; inspect generated changes without hand-editing them.
+- [x] 7.3 Verify package/version/engine consistency, skill assets, setup row uniqueness, and absence of credentials or machine-local absolute paths in tracked/generated content.
 
 ## 8. Verify implementation and close out
 

@@ -1,7 +1,7 @@
 import { dirname } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { GhAuthService } from './auth.js'
-import { resolveGhConfig, type GhPluginConfig } from './config.js'
+import { type GhPluginConfig, resolveGhConfig } from './config.js'
 import {
   GhExecutor,
   type SandboxPolicyServiceLike,
@@ -13,7 +13,7 @@ import { HelpCatalog } from './help.js'
 import { defaultProcessPathBook, type ProcessPathBook } from './path.js'
 import { GhResolver } from './resolver.js'
 import { GhRunPolicy } from './run-policy.js'
-import { GhRuntimeManager, defaultCacheDir } from './runtime.js'
+import { defaultCacheDir, GhRuntimeManager } from './runtime.js'
 import { createSkillProvider } from './skill.js'
 import { GhStatusService } from './status.js'
 import { createGhTools } from './tools.js'
@@ -49,33 +49,43 @@ function serviceOf<T>(ctx: Context, name: string): T | undefined {
   return typeof get === 'function' ? (get.call(ctx, name) as T | undefined) : undefined
 }
 
-export function apply(ctx: Context, configInput: GhPluginConfig = {}, options: ApplyOptions = {}): void {
+export function apply(
+  ctx: Context,
+  configInput: GhPluginConfig = {},
+  options: ApplyOptions = {},
+): void {
   const config = resolveGhConfig(configInput)
   const log = (message: string): void => {
     const logger = (ctx as unknown as { logger?: { warn?: (line: string) => void } }).logger
     if (typeof logger?.warn === 'function') logger.warn(message)
   }
-  const manager = options.manager ?? new GhRuntimeManager({
-    cacheDir: config.cacheDir ?? defaultCacheDir(),
-    ...(options.platform === undefined ? {} : { platform: options.platform }),
-    ...(options.arch === undefined ? {} : { arch: options.arch }),
-    ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
-    ...(options.probe === undefined ? {} : { probe: options.probe }),
-    ...(options.now === undefined ? {} : { now: options.now }),
-    ...(options.random === undefined ? {} : { random: options.random }),
-    ...(options.removeDirectory === undefined ? {} : { removeDirectory: options.removeDirectory }),
-    ...(options.lockTimeoutMs === undefined ? {} : { lockTimeoutMs: options.lockTimeoutMs }),
-    ...(options.lockStaleMs === undefined ? {} : { lockStaleMs: options.lockStaleMs }),
-    ...(options.lockRetryMs === undefined ? {} : { lockRetryMs: options.lockRetryMs }),
-    log,
-  })
-  const resolver = options.resolver ?? new GhResolver({
-    manager,
-    ...(config.executable === undefined ? {} : { configuredExecutable: config.executable }),
-    ...(options.platform === undefined ? {} : { platform: options.platform }),
-    ...(options.probeVersion === undefined ? {} : { probeVersion: options.probeVersion }),
-    ...(options.pathValue === undefined ? {} : { pathValue: options.pathValue }),
-  })
+  const manager =
+    options.manager ??
+    new GhRuntimeManager({
+      cacheDir: config.cacheDir ?? defaultCacheDir(),
+      ...(options.platform === undefined ? {} : { platform: options.platform }),
+      ...(options.arch === undefined ? {} : { arch: options.arch }),
+      ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+      ...(options.probe === undefined ? {} : { probe: options.probe }),
+      ...(options.now === undefined ? {} : { now: options.now }),
+      ...(options.random === undefined ? {} : { random: options.random }),
+      ...(options.removeDirectory === undefined
+        ? {}
+        : { removeDirectory: options.removeDirectory }),
+      ...(options.lockTimeoutMs === undefined ? {} : { lockTimeoutMs: options.lockTimeoutMs }),
+      ...(options.lockStaleMs === undefined ? {} : { lockStaleMs: options.lockStaleMs }),
+      ...(options.lockRetryMs === undefined ? {} : { lockRetryMs: options.lockRetryMs }),
+      log,
+    })
+  const resolver =
+    options.resolver ??
+    new GhResolver({
+      manager,
+      ...(config.executable === undefined ? {} : { configuredExecutable: config.executable }),
+      ...(options.platform === undefined ? {} : { platform: options.platform }),
+      ...(options.probeVersion === undefined ? {} : { probeVersion: options.probeVersion }),
+      ...(options.pathValue === undefined ? {} : { pathValue: options.pathValue }),
+    })
   const lifecycle = new AbortController()
   const executor = new GhExecutor({
     config,
@@ -87,16 +97,18 @@ export function apply(ctx: Context, configInput: GhPluginConfig = {}, options: A
     ...(options.now === undefined ? {} : { now: options.now }),
   })
   const help = new HelpCatalog({
-    runHelp: (exec, executable, args, runOptions) => executor.execute(exec, executable, args, {
-      ...runOptions,
-      allowProcessFallbackCwd: true,
-    }),
+    runHelp: (exec, executable, args, runOptions) =>
+      executor.execute(exec, executable, args, {
+        ...runOptions,
+        allowProcessFallbackCwd: true,
+      }),
     defaultLimit: config.maxOutputBytes,
     maxLimit: config.maxOutputBytes,
     timeoutMs: Math.min(config.timeoutMs, 60_000),
   })
   const auth = new GhAuthService((exec, executable, args, runOptions) =>
-    executor.execute(exec, executable, args, { ...runOptions, allowProcessFallbackCwd: true }))
+    executor.execute(exec, executable, args, { ...runOptions, allowProcessFallbackCwd: true }),
+  )
   const status = new GhStatusService({
     resolver,
     auth,
@@ -110,10 +122,13 @@ export function apply(ctx: Context, configInput: GhPluginConfig = {}, options: A
 
   const applyPath = (executable: string | undefined): void => {
     help.clear()
-    if (config.pathMode === 'process' && config.executable === undefined && executable !== undefined)
+    if (
+      config.pathMode === 'process' &&
+      config.executable === undefined &&
+      executable !== undefined
+    )
       pathBook.update(owner, dirname(executable))
-    else
-      pathBook.remove(owner)
+    else pathBook.remove(owner)
   }
   manager.setOnChange(applyPath)
   applyPath(manager.current)

@@ -29,14 +29,21 @@ function credentialSource(value: unknown): CredentialSource {
   if (typeof value !== 'string') return 'other'
   const source = value.toLowerCase()
   if (source.includes('keyring') || source.includes('secure')) return 'keyring'
-  if (source.includes('file') || source.includes('plain') || source.includes('insecure')) return 'plaintext'
-  if (source.includes('env') || source.includes('gh_token') || source.includes('github_token')) return 'environment'
+  if (source.includes('file') || source.includes('plain') || source.includes('insecure'))
+    return 'plaintext'
+  if (source.includes('env') || source.includes('gh_token') || source.includes('github_token'))
+    return 'environment'
   return 'other'
 }
 
 function safeText(value: unknown, maximum: number): string | undefined {
   if (typeof value !== 'string') return undefined
-  const cleaned = value.replace(/[\u0000-\u001f\u007f]/gu, '').trim()
+  let cleaned = ''
+  for (const character of value) {
+    const code = character.codePointAt(0) ?? 0
+    if (code >= 0x20 && code !== 0x7f) cleaned += character
+  }
+  cleaned = cleaned.trim()
   return cleaned.length === 0 ? undefined : cleaned.slice(0, maximum)
 }
 
@@ -86,7 +93,10 @@ function projection(host: string, accounts: AuthAccount[]): AuthProjection {
       ...(active === undefined ? {} : { activeAccount: active.login }),
       plaintextFallback,
       ...(plaintextFallback
-        ? { message: 'GitHub CLI reports plaintext credential fallback; secure storage is recommended.' }
+        ? {
+            message:
+              'GitHub CLI reports plaintext credential fallback; secure storage is recommended.',
+          }
         : {}),
     }
   }
@@ -111,21 +121,31 @@ function projection(host: string, accounts: AuthAccount[]): AuthProjection {
 function classifyFailure(stderr: string, timedOut: boolean): AuthProjection['state'] {
   if (timedOut) return 'network-error'
   if (
-    /(?:error connecting|check your internet|dial tcp|i\/o timeout|connection (?:refused|reset)|no such host|network is unreachable|proxyconnect|tls:|certificate|etimedout|econn(?:refused|reset|aborted))/iu.test(stderr)
-  ) return 'network-error'
-  if (/not logged into|not logged in|no accounts|authenticate first/iu.test(stderr)) return 'unauthenticated'
-  if (/invalid|expired|bad credentials|authentication failed|requires authentication|\bhttp 401\b|\b401\b/iu.test(stderr)) return 'invalid'
+    /(?:error connecting|check your internet|dial tcp|i\/o timeout|connection (?:refused|reset)|no such host|network is unreachable|proxyconnect|tls:|certificate|etimedout|econn(?:refused|reset|aborted))/iu.test(
+      stderr,
+    )
+  )
+    return 'network-error'
+  if (/not logged into|not logged in|no accounts|authenticate first/iu.test(stderr))
+    return 'unauthenticated'
+  if (
+    /invalid|expired|bad credentials|authentication failed|requires authentication|\bhttp 401\b|\b401\b/iu.test(
+      stderr,
+    )
+  )
+    return 'invalid'
   return 'unknown'
 }
 
 function failureProjection(host: string, state: AuthProjection['state']): AuthProjection {
-  const message = state === 'network-error'
-    ? `GitHub CLI could not reach ${host}; authentication state is unknown.`
-    : state === 'unauthenticated'
-      ? `No authenticated GitHub CLI account is configured for ${host}.`
-      : state === 'invalid'
-        ? `GitHub CLI reported an authentication problem for ${host}.`
-        : `GitHub CLI could not determine authentication state for ${host}.`
+  const message =
+    state === 'network-error'
+      ? `GitHub CLI could not reach ${host}; authentication state is unknown.`
+      : state === 'unauthenticated'
+        ? `No authenticated GitHub CLI account is configured for ${host}.`
+        : state === 'invalid'
+          ? `GitHub CLI reported an authentication problem for ${host}.`
+          : `GitHub CLI could not determine authentication state for ${host}.`
   return { host, state, accounts: [], plaintextFallback: false, message }
 }
 
@@ -147,7 +167,11 @@ export class GhAuthService {
     this.#run = run
   }
 
-  async check(exec: ToolExecution, executable: ExecutableInfo, hostname: string): Promise<AuthProjection> {
+  async check(
+    exec: ToolExecution,
+    executable: ExecutableInfo,
+    hostname: string,
+  ): Promise<AuthProjection> {
     const key = `${executable.path}\0${executable.version}`
     const supportsNoRefresh = this.#noRefresh.get(key)
     const baseArgs = ['auth', 'status', '--json', 'hosts']
@@ -157,13 +181,20 @@ export class GhAuthService {
       supportsNoRefresh === false ? baseArgs : [...baseArgs, '--no-refresh'],
       { timeoutMs: AUTH_TIMEOUT_MS, maxOutputBytes: AUTH_OUTPUT_BYTES },
     )
-    if (supportsNoRefresh === undefined && result.exitCode !== 0 && /unknown flag:?\s+--no-refresh/iu.test(result.stderr)) {
+    if (
+      supportsNoRefresh === undefined &&
+      result.exitCode !== 0 &&
+      /unknown flag:?\s+--no-refresh/iu.test(result.stderr)
+    ) {
       this.#noRefresh.set(key, false)
       result = await this.#run(exec, executable, baseArgs, {
         timeoutMs: AUTH_TIMEOUT_MS,
         maxOutputBytes: AUTH_OUTPUT_BYTES,
       })
-    } else if (supportsNoRefresh === undefined && (result.exitCode === 0 || !/unknown flag/iu.test(result.stderr))) {
+    } else if (
+      supportsNoRefresh === undefined &&
+      (result.exitCode === 0 || !/unknown flag/iu.test(result.stderr))
+    ) {
       this.#noRefresh.set(key, true)
     }
     if (result.cancelled) throw abortError()
@@ -171,7 +202,8 @@ export class GhAuthService {
       const accounts = parseAccounts(result.stdout)
       if (accounts !== undefined) return projection(hostname, accounts)
       if (result.timedOut) return failureProjection(hostname, 'network-error')
-      if (result.stderr.trim() !== '') return failureProjection(hostname, classifyFailure(result.stderr, false))
+      if (result.stderr.trim() !== '')
+        return failureProjection(hostname, classifyFailure(result.stderr, false))
       return failureProjection(hostname, 'unknown')
     }
     const accounts = parseAccounts(result.stdout)

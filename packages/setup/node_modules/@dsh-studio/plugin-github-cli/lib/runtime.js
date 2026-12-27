@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, open, readFile, rename, rm, stat, writeFile, } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { extractGhArchive, MAX_ARCHIVE_BYTES } from './archive.js';
@@ -207,8 +207,8 @@ export class GhRuntimeManager {
         this.#lockTimeoutMs = options.lockTimeoutMs ?? LOCK_TIMEOUT_MS;
         this.#lockStaleMs = options.lockStaleMs ?? LOCK_STALE_MS;
         this.#lockRetryMs = options.lockRetryMs ?? LOCK_RETRY_MS;
-        this.#removeDirectory = options.removeDirectory ??
-            ((directory) => rm(directory, { recursive: true, force: true }));
+        this.#removeDirectory =
+            options.removeDirectory ?? ((directory) => rm(directory, { recursive: true, force: true }));
         const initialVersion = this.#readActiveVersion() ?? this.#versions()[0];
         if (initialVersion !== undefined)
             this.#setCurrent(this.#pathFor(initialVersion), initialVersion);
@@ -241,7 +241,8 @@ export class GhRuntimeManager {
     #readActiveVersion() {
         try {
             const document = JSON.parse(readFileSync(this.#activeFile(), 'utf8'));
-            return typeof document.version === 'string' && stableVersion(`v${document.version}`) !== undefined
+            return typeof document.version === 'string' &&
+                stableVersion(`v${document.version}`) !== undefined
                 ? document.version
                 : undefined;
         }
@@ -296,7 +297,7 @@ export class GhRuntimeManager {
     async #verifyInstalled() {
         for (const candidate of this.#candidates()) {
             const version = this.#versionOf(candidate);
-            if (version !== undefined && await this.#isUsable(candidate, version)) {
+            if (version !== undefined && (await this.#isUsable(candidate, version))) {
                 const previousActive = this.#readActiveVersion();
                 this.#setCurrent(candidate, version);
                 if (previousActive !== version)
@@ -318,7 +319,9 @@ export class GhRuntimeManager {
             this.#validated = true;
             return ready;
         })
-            .finally(() => { this.#validatePromise = undefined; });
+            .finally(() => {
+            this.#validatePromise = undefined;
+        });
         return this.#validatePromise;
     }
     /** Read persisted freshness and the last sanitized update error. */
@@ -348,7 +351,9 @@ export class GhRuntimeManager {
         const stale = lastSuccess === undefined || !Number.isFinite(lastSuccess) || nowMs - lastSuccess >= interval;
         return {
             ...(state.lastCheckedAt === undefined ? {} : { lastCheckedAt: state.lastCheckedAt }),
-            ...(state.lastSuccessfulCheckAt === undefined ? {} : { lastSuccessfulCheckAt: state.lastSuccessfulCheckAt }),
+            ...(state.lastSuccessfulCheckAt === undefined
+                ? {}
+                : { lastSuccessfulCheckAt: state.lastSuccessfulCheckAt }),
             stale,
             refreshHours,
             ...(state.lastError === undefined ? {} : { error: state.lastError }),
@@ -394,7 +399,8 @@ export class GhRuntimeManager {
                     const info = await stat(lockFile);
                     const owner = JSON.parse(await readFile(lockFile, 'utf8'));
                     const age = this.#now() - (typeof owner.createdAt === 'number' ? owner.createdAt : info.mtimeMs);
-                    stale = age > this.#lockStaleMs && (typeof owner.pid !== 'number' || !processAlive(owner.pid));
+                    stale =
+                        age > this.#lockStaleMs && (typeof owner.pid !== 'number' || !processAlive(owner.pid));
                 }
                 catch {
                     try {
@@ -469,7 +475,9 @@ export class GhRuntimeManager {
                 throw new Error(`GitHub CLI has no supported asset for ${this.#platform}/${this.#arch}`);
             release = await this.#acquireLock(signal);
             const state = await this.readState();
-            if (state.activeVersion !== undefined && state.activeVersion === version && this.currentVersion === version) {
+            if (state.activeVersion !== undefined &&
+                state.activeVersion === version &&
+                this.currentVersion === version) {
                 return ready;
             }
             const base = `${DOWNLOAD_ROOT}/v${version}`;
@@ -575,7 +583,9 @@ export class GhRuntimeManager {
             if (this.#disposed)
                 return;
             const delay = scheduledDelayMs(options.refreshHours * HOUR_MS, this.#failures, this.#random());
-            this.#timer = setTimeout(() => { void run(); }, delay);
+            this.#timer = setTimeout(() => {
+                void run();
+            }, delay);
             this.#timer.unref();
         };
         void run().catch((error) => {

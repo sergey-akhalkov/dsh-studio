@@ -36,7 +36,11 @@ export function validateHostname(hostname: string | undefined): string {
     host.length === 0 ||
     host.length > 253 ||
     !/^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?$/u.test(host)
-  ) throw new GhError('hostname must be a GitHub hostname without URL syntax or whitespace', 'GH_INVALID_ARGUMENT')
+  )
+    throw new GhError(
+      'hostname must be a GitHub hostname without URL syntax or whitespace',
+      'GH_INVALID_ARGUMENT',
+    )
   return host
 }
 
@@ -46,7 +50,8 @@ export function validateRepoContext(repo: string): string {
     repo.length === 0 ||
     repo.length > 256 ||
     !/^(?:[A-Za-z0-9.-]+(?::[0-9]{1,5})?\/)?[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u.test(repo)
-  ) throw new GhError('repo must use [HOST/]OWNER/REPO syntax', 'GH_INVALID_ARGUMENT')
+  )
+    throw new GhError('repo must use [HOST/]OWNER/REPO syntax', 'GH_INVALID_ARGUMENT')
   return repo
 }
 
@@ -72,9 +77,8 @@ export class GhResolver {
 
   constructor(options: GhResolverOptions) {
     this.manager = options.manager
-    this.#configured = options.configuredExecutable === undefined
-      ? undefined
-      : resolve(options.configuredExecutable)
+    this.#configured =
+      options.configuredExecutable === undefined ? undefined : resolve(options.configuredExecutable)
     this.#platform = options.platform ?? process.platform
     this.#probeVersion = options.probeVersion ?? ((executable) => probeGhVersion(executable))
     this.#pathValue = options.pathValue ?? (() => process.env.PATH)
@@ -140,15 +144,19 @@ export class GhResolver {
   }
 
   /** Report every discovered copy, the selected copy, and selection failures. */
-  async describe(refreshHours: number, nowMs?: number): Promise<{
+  async describe(
+    refreshHours: number,
+    nowMs?: number,
+  ): Promise<{
     comparison: RuntimeComparison
     freshness: RuntimeFreshness
   }> {
     await this.manager.validate()
     const configured = await this.#configuredCopy()
-    const managed = this.manager.current !== undefined && this.manager.currentVersion !== undefined
-      ? { path: this.manager.current, version: this.manager.currentVersion }
-      : null
+    const managed =
+      this.manager.current !== undefined && this.manager.currentVersion !== undefined
+        ? { path: this.manager.current, version: this.manager.currentVersion }
+        : null
     const system = await this.#pathCandidate()
     const freshness = await this.manager.freshness(refreshHours, nowMs)
     let selected: ExecutableInfo | null = null

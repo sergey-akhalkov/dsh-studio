@@ -74,7 +74,11 @@ export function createTestContext(services: Record<string, unknown> = {}): TestC
     get(name: string) {
       return services[name]
     },
-    logger: { warn: (message: string) => { logs.push(message) } },
+    logger: {
+      warn: (message: string) => {
+        logs.push(message)
+      },
+    },
   } as unknown as Context
   return harness
 }

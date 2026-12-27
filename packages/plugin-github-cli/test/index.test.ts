@@ -3,10 +3,10 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import type { GhPluginConfig } from '../src/host/config.js'
 import { apply } from '../src/host/index.js'
 import { ProcessPathBook } from '../src/host/path.js'
 import { GhRuntimeManager } from '../src/host/runtime.js'
-import type { GhPluginConfig } from '../src/host/config.js'
 import { createTestContext, runExec, toolByName } from './context.js'
 import { FakeSubprocess, ROOT_HELP, type SpawnSpec } from './fakes.js'
 import { waitFor } from './helpers.js'
@@ -30,7 +30,9 @@ function pathEnvironment(initial = 'tools;system') {
   return {
     env: {
       get: () => value,
-      set: (next: string) => { value = next },
+      set: (next: string) => {
+        value = next
+      },
       platform: 'win32' as const,
       delimiter: ';',
     },
@@ -38,20 +40,31 @@ function pathEnvironment(initial = 'tools;system') {
   }
 }
 
-function defaultScript(spec: SpawnSpec, control: {
-  stdout: { write(chunk: string): void }
-  stderr: { write(chunk: string): void }
-  finish(outcome: { exitCode: number | null; signal: string | null }): void
-}): void {
+function defaultScript(
+  spec: SpawnSpec,
+  control: {
+    stdout: { write(chunk: string): void }
+    stderr: { write(chunk: string): void }
+    finish(outcome: { exitCode: number | null; signal: string | null }): void
+  },
+): void {
   const args = spec.argv.slice(1)
   if (args[0] === 'auth' && args[1] === 'status') {
-    control.stdout.write(JSON.stringify({
-      hosts: {
-        'github.com': [{
-          host: 'github.com', login: 'alice', active: true, state: 'success', tokenSource: 'keyring',
-        }],
-      },
-    }))
+    control.stdout.write(
+      JSON.stringify({
+        hosts: {
+          'github.com': [
+            {
+              host: 'github.com',
+              login: 'alice',
+              active: true,
+              state: 'success',
+              tokenSource: 'keyring',
+            },
+          ],
+        },
+      }),
+    )
     control.finish({ exitCode: 0, signal: null })
     return
   }
@@ -104,7 +117,10 @@ async function instance(
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
       fetchCalls.push(url)
       if (url.endsWith('/releases/latest'))
-        return new Response(null, { status: 302, headers: { location: 'https://github.com/cli/cli/releases/tag/v2.10.0' } })
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'https://github.com/cli/cli/releases/tag/v2.10.0' },
+        })
       return new Response('not found', { status: 404 })
     }) as typeof fetch,
   })
@@ -115,25 +131,29 @@ async function instance(
     subprocess,
     workingDirectory: { get: () => root },
   })
-  apply(context.ctx, {
-    autoInstall: false,
-    autoUpdate: false,
-    pathMode: 'process',
-    writePolicy: 'allow',
-    timeoutMs: 2000,
-    maxOutputBytes: 1024,
-    refreshHours: 6,
-    ...options.config,
-  }, {
-    manager,
-    platform: 'win32',
-    probeVersion: async (executable) => executable === managed ? '2.10.0' : undefined,
-    ...(pathBook === undefined ? {} : { pathBook }),
-    pathBook: pathBook ?? new ProcessPathBook(path?.env),
-    pathValue: () => join(root, 'no-system'),
-    now: () => Date.parse('2026-12-27T10:00:00.000Z'),
-    random: () => 0.5,
-  })
+  apply(
+    context.ctx,
+    {
+      autoInstall: false,
+      autoUpdate: false,
+      pathMode: 'process',
+      writePolicy: 'allow',
+      timeoutMs: 2000,
+      maxOutputBytes: 1024,
+      refreshHours: 6,
+      ...options.config,
+    },
+    {
+      manager,
+      platform: 'win32',
+      probeVersion: async (executable) => (executable === managed ? '2.10.0' : undefined),
+      ...(pathBook === undefined ? {} : { pathBook }),
+      pathBook: pathBook ?? new ProcessPathBook(path?.env),
+      pathValue: () => join(root, 'no-system'),
+      now: () => Date.parse('2026-12-27T10:00:00.000Z'),
+      random: () => 0.5,
+    },
+  )
   return { context, subprocess, manager, managed, cacheDir, fetchCalls, path, pathBook }
 }
 
@@ -141,7 +161,11 @@ describe('github-cli Host plugin wiring', () => {
   it('registers exactly three tools, shared guidance and the on-demand skill', async () => {
     const root = await workspace()
     const { context, manager, fetchCalls } = await instance(root)
-    expect(context.tools.map((tool) => tool.name).sort()).toEqual(['gh_help', 'gh_run', 'gh_status'])
+    expect(context.tools.map((tool) => tool.name).sort()).toEqual([
+      'gh_help',
+      'gh_run',
+      'gh_status',
+    ])
     expect(context.guards).toHaveLength(1)
     for (const tool of context.tools) {
       expect(tool.guidance?.section).toBe('dsh-studio:github-cli')
@@ -152,7 +176,7 @@ describe('github-cli Host plugin wiring', () => {
     expect(context.providers).toHaveLength(1)
     const provider = context.providers[0]
     expect(provider?.name).toBe('dsh-studio-github-cli')
-    const candidates = await provider?.list() ?? []
+    const candidates = (await provider?.list()) ?? []
     expect(candidates.map((candidate) => candidate.name)).toEqual(['github-cli'])
     const loaded = await provider?.get(candidates[0] as never, {})
     expect(loaded?.content).toContain('Capability map')
@@ -173,7 +197,7 @@ describe('github-cli Host plugin wiring', () => {
     const signal = new AbortController().signal
 
     const statusTool = toolByName(context, 'gh_status')
-    const status = await statusTool.execute({}, runExec(signal, root, 'gh_status', {})) as {
+    const status = (await statusTool.execute({}, runExec(signal, root, 'gh_status', {}))) as {
       executable: { path: string; version: string; source: string }
       authentication: { state: string; activeAccount?: string }
       loginRequired: boolean
@@ -186,31 +210,33 @@ describe('github-cli Host plugin wiring', () => {
     expect(status.runtime.selected).toBeDefined()
 
     const helpTool = toolByName(context, 'gh_help')
-    const help = await helpTool.execute(
+    const help = (await helpTool.execute(
       { command: ['pr', 'view'] },
       runExec(signal, root, 'gh_help', { command: ['pr', 'view'] }),
-    ) as { text: string; totalBytes: number }
+    )) as { text: string; totalBytes: number }
     expect(help.text).toBe('pr view help')
     expect(help.totalBytes).toBe(Buffer.byteLength('pr view help'))
 
     const runTool = toolByName(context, 'gh_run')
-    const run = await runTool.execute(
+    const run = (await runTool.execute(
       { argv: ['pr', 'view', '1'], hostname: 'ghe.example', repo: 'owner/name' },
       runExec(signal, root, 'gh_run', {}),
-    ) as { exitCode: number; stdout: string; sandbox: { mode: string; applied: boolean } }
+    )) as { exitCode: number; stdout: string; sandbox: { mode: string; applied: boolean } }
     expect(run.exitCode).toBe(0)
     expect(run.stdout).toBe('{"title":"T"}')
     expect(run.sandbox).toEqual({ mode: 'unconfined', applied: false })
-    const spawned = subprocess.specs.find((spec) => spec.argv[1] === 'pr' && spec.argv[2] === 'view' && spec.argv[3] === '1')
+    const spawned = subprocess.specs.find(
+      (spec) => spec.argv[1] === 'pr' && spec.argv[2] === 'view' && spec.argv[3] === '1',
+    )
     expect(spawned?.argv[0]).toBe(managed)
     expect(spawned?.env?.GH_HOST).toBe('ghe.example')
     expect(spawned?.env?.GH_REPO).toBe('owner/name')
     expect(spawned?.env?.GH_TOKEN).toBeUndefined()
 
-    const comment = await runTool.execute(
+    const comment = (await runTool.execute(
       { argv: ['pr', 'comment', '1', '--body', 'hello'] },
       runExec(signal, root, 'gh_run', {}),
-    ) as { stdout: string }
+    )) as { stdout: string }
     expect(comment.stdout).toBe('commented')
     await context.cleanup()
   })
@@ -242,17 +268,28 @@ describe('github-cli Host plugin wiring', () => {
       subprocess: new FakeSubprocess(defaultScript),
       workingDirectory: { get: () => overrideRoot },
     })
-    const overrideManager = new GhRuntimeManager({ cacheDir: join(overrideRoot, 'empty-cache'), platform: 'win32', probe: async () => false })
-    apply(overrideContext.ctx, {
-      autoInstall: false, autoUpdate: false, pathMode: 'process', writePolicy: 'allow',
-      executable: overridePath,
-    }, {
-      manager: overrideManager,
+    const overrideManager = new GhRuntimeManager({
+      cacheDir: join(overrideRoot, 'empty-cache'),
       platform: 'win32',
-      probeVersion: async (executable) => executable === overridePath ? '9.0.0' : undefined,
-      pathBook: new ProcessPathBook(overrideBook.env),
-      pathValue: () => join(overrideRoot, 'none'),
+      probe: async () => false,
     })
+    apply(
+      overrideContext.ctx,
+      {
+        autoInstall: false,
+        autoUpdate: false,
+        pathMode: 'process',
+        writePolicy: 'allow',
+        executable: overridePath,
+      },
+      {
+        manager: overrideManager,
+        platform: 'win32',
+        probeVersion: async (executable) => (executable === overridePath ? '9.0.0' : undefined),
+        pathBook: new ProcessPathBook(overrideBook.env),
+        pathValue: () => join(overrideRoot, 'none'),
+      },
+    )
     expect(overrideBook.read()).toBe('tools;system')
     await overrideContext.cleanup()
     expect(overrideBook.read()).toBe('tools;system')
@@ -282,7 +319,9 @@ describe('github-cli Host plugin wiring', () => {
       defaultScript(spec, control)
     })
     const first = await instance(join(root, 'first'), {
-      cacheDir, pathBook, subprocess: hanging,
+      cacheDir,
+      pathBook,
+      subprocess: hanging,
     })
     const second = await instance(join(root, 'second'), { cacheDir, pathBook })
     const firstDir = dirname(first.managed)
@@ -292,9 +331,18 @@ describe('github-cli Host plugin wiring', () => {
     const [refreshA, refreshB, status, help, run] = await Promise.all([
       first.manager.refresh(),
       first.manager.refresh(),
-      toolByName(first.context, 'gh_status').execute({}, runExec(signal, join(root, 'first'), 'gh_status', {})),
-      toolByName(second.context, 'gh_help').execute({ command: ['pr', 'view'] }, runExec(signal, join(root, 'second'), 'gh_help', { command: ['pr', 'view'] })),
-      toolByName(first.context, 'gh_run').execute({ argv: ['pr', 'view', '1'] }, runExec(signal, join(root, 'first'), 'gh_run', { argv: ['pr', 'view', '1'] })),
+      toolByName(first.context, 'gh_status').execute(
+        {},
+        runExec(signal, join(root, 'first'), 'gh_status', {}),
+      ),
+      toolByName(second.context, 'gh_help').execute(
+        { command: ['pr', 'view'] },
+        runExec(signal, join(root, 'second'), 'gh_help', { command: ['pr', 'view'] }),
+      ),
+      toolByName(first.context, 'gh_run').execute(
+        { argv: ['pr', 'view', '1'] },
+        runExec(signal, join(root, 'first'), 'gh_run', { argv: ['pr', 'view', '1'] }),
+      ),
     ])
     expect(refreshA).toBe(first.managed)
     expect(refreshB).toBe(first.managed)
@@ -307,7 +355,11 @@ describe('github-cli Host plugin wiring', () => {
       { argv: ['pr', 'view', 'hang'] },
       runExec(new AbortController().signal, join(root, 'first'), 'gh_run', {}),
     ) as Promise<{ cancelled: boolean }>
-    await waitFor(() => hanging.specs.some((spec) => spec.argv[1] === 'pr' && spec.argv[2] === 'view' && spec.argv[3] === 'hang'))
+    await waitFor(() =>
+      hanging.specs.some(
+        (spec) => spec.argv[1] === 'pr' && spec.argv[2] === 'view' && spec.argv[3] === 'hang',
+      ),
+    )
     await first.context.cleanup()
     const cancelled = await pending
     expect(cancelled.cancelled).toBe(true)
@@ -321,13 +373,23 @@ describe('github-cli Host plugin wiring', () => {
     expect(path.read()).toBe(`${firstDir};tools;system`)
 
     const replacement = await instance(join(root, 'replacement'), { cacheDir, pathBook })
-    expect(path.read().split(';').filter((entry) => entry === firstDir)).toHaveLength(1)
+    expect(
+      path
+        .read()
+        .split(';')
+        .filter((entry) => entry === firstDir),
+    ).toHaveLength(1)
     await second.context.cleanup()
-    expect(path.read().split(';').filter((entry) => entry === firstDir)).toHaveLength(1)
-    const replacementStatus = await toolByName(replacement.context, 'gh_status').execute(
+    expect(
+      path
+        .read()
+        .split(';')
+        .filter((entry) => entry === firstDir),
+    ).toHaveLength(1)
+    const replacementStatus = (await toolByName(replacement.context, 'gh_status').execute(
       {},
       runExec(signal, join(root, 'replacement'), 'gh_status', {}),
-    ) as { executable: { path: string } }
+    )) as { executable: { path: string } }
     expect(replacementStatus.executable.path).toBe(first.managed)
     await replacement.context.cleanup()
     expect(path.read()).toBe('tools;system')
