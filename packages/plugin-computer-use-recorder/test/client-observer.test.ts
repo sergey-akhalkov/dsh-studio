@@ -16,11 +16,19 @@ async function harness(markup: string) {
   const document = window.document
   document.body.innerHTML = markup
   const video = document.querySelector('video')
+  const frameCallbacks: Array<() => void> = []
   if (video) {
     Object.defineProperty(video, 'readyState', { configurable: true, value: 4 })
     Object.defineProperty(video, 'paused', { configurable: true, value: false })
     Object.defineProperty(video, 'videoWidth', { configurable: true, value: 640 })
     Object.defineProperty(video, 'videoHeight', { configurable: true, value: 360 })
+    Object.defineProperty(video, 'requestVideoFrameCallback', {
+      configurable: true,
+      value: (callback: () => void) => {
+        frameCallbacks.push(callback)
+        return frameCallbacks.length
+      },
+    })
   }
   for (const panel of document.querySelectorAll('section')) {
     Object.defineProperty(panel, 'getBoundingClientRect', {
@@ -49,6 +57,8 @@ async function harness(markup: string) {
   })
   const disposers: Array<() => void> = []
   let effectCallback: (() => () => void) | undefined
+  let mockNow = 1_000
+  vi.spyOn(performance, 'now').mockImplementation(() => mockNow)
   apply({
     effect(callback: () => () => void) {
       effectCallback = callback
@@ -69,10 +79,22 @@ async function harness(markup: string) {
       for (const dispose of disposers) dispose()
       window.close()
     },
+    async pumpFrames(count: number, stepMs: number) {
+      for (let index = 0; index < count; index += 1) {
+        const callback = frameCallbacks.shift()
+        if (!callback) break
+        mockNow += stepMs
+        callback()
+      }
+    },
+    advanceClock(ms: number) {
+      mockNow += ms
+    },
   }
 }
 
 afterEach(() => {
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
 
@@ -128,5 +150,31 @@ describe('recorder Client observer', () => {
     }
     expect(occluded.previews[0]!.occluded).toBe(true)
     panel.dispose()
+  })
+
+  it('reports preview presentation cadence and stops reporting after disposal', async () => {
+    const panel = await harness(previewMarkup())
+    await panel.pumpFrames(70, 33)
+    await new Promise((resolve) => setTimeout(resolve, 280))
+    const latest = panel.calls[panel.calls.length - 1] as {
+      previews: Array<{ presentedFps: number | null; maxGapMs: number | null; sampleMs: number }>
+    }
+    const preview = latest.previews[0]!
+    expect(preview.presentedFps).not.toBeNull()
+    expect(preview.presentedFps!).toBeGreaterThan(25)
+    expect(preview.presentedFps!).toBeLessThan(35)
+    expect(preview.maxGapMs).toBe(33)
+    expect(preview.sampleMs).toBeGreaterThan(1_500)
+    panel.advanceClock(3_000)
+    await new Promise((resolve) => setTimeout(resolve, 280))
+    const stalled = panel.calls[panel.calls.length - 1] as {
+      previews: Array<{ presentedFps: number | null; sampleMs: number }>
+    }
+    expect(stalled.previews[0]!.presentedFps).toBeNull()
+    expect(stalled.previews[0]!.sampleMs).toBe(0)
+    const beforeDispose = panel.calls.length
+    panel.dispose()
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    expect(panel.calls.length).toBe(beforeDispose)
   })
 })

@@ -26,7 +26,7 @@ Owned paths: `packages/plugin-computer-use-recorder/src/client/**`, `packages/pl
 - [ ] 2.2 Implement authenticated geometry and health reporting against the frozen protocol; test observer generations, stale reports, session switching, disconnected renderers, and rejection of reports without valid session association.
 - [ ] 2.3 Implement fixed-geometry monitoring for preview/window movement, resize, zoom, DPI, visibility, and clipping changes; verify each fixture produces the specified invalidation without moving or restyling DSH elements.
 - [ ] 2.4 Implement supported overlap and chrome checks using layout/stacking evidence as well as hit testing; test dialogs, menus, notifications, other previews, pointer-events-disabled overlays, caption transitions, and focus/hover refusal.
-- [ ] 2.5 Implement video presentation telemetry and bounded report delivery; test healthy identical frames, 15 fps delivery, stalls, unavailable telemetry, missing leases, and disposal without leaked callbacks or timers.
+- [x] 2.5 Implement video presentation telemetry and bounded report delivery; test healthy identical frames, 15 fps delivery, stalls, unavailable telemetry, missing leases, and disposal without leaked callbacks or timers.
 - [x] 2.6 Document supported DOM structure, session visibility, preview size limits, chrome policy, and fail-closed behavior; verify examples against the Client fixtures and run scoped Markdown checks after edits.
 
 ## 3. Lane B — Host lifecycle, WGC capture, media, and storage
