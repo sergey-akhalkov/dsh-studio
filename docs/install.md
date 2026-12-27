@@ -801,6 +801,38 @@ execution, and browser/editor flows stay excluded or owner-operated; DSH file co
 enforced when the composition provides it. See [plugins](plugins.md#github-cli) for the full
 contract, limits, and deferred scope.
 
+## OneDev CLI
+
+The `dsh-studio-onedev-cli` row is enabled by default and adds `tod_status`, `tod_help`, `tod_run`,
+and the on-demand `onedev-cli` skill. It downloads the latest stable official `tod` plain binary and
+its `.sha256` file from the OneDev tag API and public site into a private per-user cache, verifies
+the checksum and `tod version`, retains the last working version when offline or an update fails,
+and safely defers cleanup of locked versions. It does not require administrator rights, Go, or an
+installer script and does not change a system or package-manager `tod`.
+
+With `pathMode: process` (default), the active managed directory is prepended only to the DSH
+process PATH while the plugin runs, so later DSH children can use it. User PATH, shell startup
+files, and already-open external terminals are not changed; those terminals keep their own `tod`.
+Use `pathMode: none` to leave PATH unchanged, `executable` to pin a probed override, or
+`autoInstall: false`/`autoUpdate: false` to control acquisition and refresh. The upstream public
+site serves only the current binary: checksums come from the same origin and are not a signature,
+and a retained version cannot be re-downloaded after upstream replaces it.
+
+Run `tod_status` first in a session. Plugin calls ignore `ONEDEV_SERVER_URL`,
+`ONEDEV_ACCESS_TOKEN`, and `ONEDEV_TRUST_CERTS_FILE` and pin `XDG_CONFIG_HOME` to your
+`~/.config`, so only `~/.config/tod/config` is used. If configuration is needed, status returns an
+owner-terminal `tod config set` command that sets the same `XDG_CONFIG_HOME` for that command
+(POSIX uses an `env` prefix; Windows uses a PowerShell save/set/restore block). Complete the prompts
+in your terminal and ask the agent to recheck. Upstream's token prompt shows input, and the config
+stores the token as plaintext with platform-specific permissions (mode 0600 where supported). The
+plugin never copies the token into DSH configuration or tool results. `tod_run` exposes the
+installed built-in CLI with argv (no shell); the setup's default `writePolicy: allow` permits
+routine writes, while `ask` uses DSH approval and `deny` allows only verified reads. The `config`
+family and every `tod download` command stay owner-operated (upstream attaches the configured token
+to arbitrary download URLs and redirects), unknown commands or flags are not reads, and DSH file
+confinement is enforced when the composition provides it. See
+[plugins](plugins.md#onedev-cli) for the full contract, limits, and deferred scope.
+
 ## What is not included
 
 - Credentials and provider keys: authenticate in the app; nothing secret is in the repository.

@@ -85,6 +85,8 @@
       disabled: true
     - id: dsh-studio-observability
       name: "@dsh-studio/plugin-observability"
+    - id: dsh-studio-onedev-cli
+      name: "@dsh-studio/plugin-onedev-cli"
     - id: dsh-studio-openspec
       name: "@dsh-studio/plugin-openspec"
     - id: dsh-studio-ponytail
@@ -244,6 +246,15 @@
     timeout: 300
     skillWatchMaxProjects: 4
 - id: dsh-studio-github-cli
+  config:
+    autoInstall: true
+    autoUpdate: true
+    refreshHours: 6
+    pathMode: process
+    writePolicy: allow
+    timeoutMs: 120000
+    maxOutputBytes: 32768
+- id: dsh-studio-onedev-cli
   config:
     autoInstall: true
     autoUpdate: true
