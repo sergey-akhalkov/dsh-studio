@@ -25,6 +25,8 @@ export const EN: Readonly<Record<string, string>> = {
     'Bot token, owner ID, chat ID, and optional instance ID for the Telegram bridge and LAN mesh.',
   intro:
     'These are the Telegram settings for automatic LAN mesh. Leave the token empty on a PC that should only be discovered and added from another Hub.',
+  addPcHint:
+    'To add another PC, enable this plugin there without a bot token. The configured Hub will offer that PC in the Telegram chat for approval.',
   token: 'Bot token',
   tokenHint:
     'From @BotFather. The token is write-only here: leave it blank to keep the existing token, or enter a new one to replace it.',
@@ -56,6 +58,8 @@ export const RU: Readonly<Record<string, string>> = {
   summary: 'Токен бота, Owner ID, Chat ID и необязательный Instance ID для Telegram и LAN mesh.',
   intro:
     'Это настройки Telegram для автоматического LAN mesh. Оставьте токен пустым на ПК, который должен только найтись в LAN и быть добавленным с другого Hub.',
+  addPcHint:
+    'Чтобы добавить другой ПК, включите там плагин без токена. Настроенный Hub предложит этот ПК в Telegram-чате для подтверждения.',
   token: 'Токен бота',
   tokenHint:
     'Из @BotFather. Токен доступен только для записи: оставьте поле пустым, чтобы сохранить текущий токен, или введите новый, чтобы заменить его.',
@@ -249,6 +253,7 @@ export function TelegramSettingsPage(props: TelegramSettingsProps): ReactNode {
     <div className="dsh-telegram-settings">
       <style>{CSS}</style>
       <p className="dsh-telegram-settings__intro">{t('intro')}</p>
+      <p className="dsh-telegram-settings__hint">{t('addPcHint')}</p>
       <div className="dsh-telegram-settings__field">
         <label className="dsh-telegram-settings__label" htmlFor={fieldId('token')}>
           {t('token')}

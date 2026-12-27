@@ -1,6 +1,5 @@
 /** Pure Telegram routing and panel rendering for the elected mesh Hub. */
 import { createHash } from 'node:crypto';
-import { parseCommand } from '../router.js';
 import { renderInteractionCard } from './model.js';
 import { topicKey, } from './protocol.js';
 const MARKER = /\[#([0-9a-f]{16})\.([0-9a-f]{6})\]/g;
@@ -30,6 +29,18 @@ export function meshMarker(text) {
 function addresseeOk(addressee, botUsername) {
     return (addressee === undefined ||
         (botUsername !== undefined && addressee.toLowerCase() === botUsername.toLowerCase()));
+}
+/** Parse `/command args`; undefined for ordinary text. */
+function parseCommand(text) {
+    const match = /^\/([A-Za-z][A-Za-z0-9_-]*)(?:@([A-Za-z0-9_]+))?(?:\s+(.*))?$/.exec(text.trim());
+    if (match === null || match[1] === undefined)
+        return undefined;
+    const rest = match[3]?.trim() ?? '';
+    return {
+        command: match[1].toLowerCase(),
+        args: rest === '' ? [] : rest.split(/\s+/),
+        ...(match[2] === undefined ? {} : { addressee: match[2] }),
+    };
 }
 function parseNew(text) {
     const match = /^\/new(?:@([A-Za-z0-9_]+))?(?:\s+([\s\S]*))?$/.exec(text.trim());

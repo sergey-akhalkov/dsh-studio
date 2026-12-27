@@ -1,14 +1,8 @@
-/** Machine-local bridge configuration, its documented defaults, and the inert startup decision. */
-import { homedir } from 'node:os';
-import { join } from 'node:path';
+/** Machine-local Telegram mesh configuration, its documented defaults, and the inert startup decision. */
 import z from '@deepseek-ai/schemastery';
-/** The state file name inside the Harness home. */
-export const STATE_FILE = '.dsh-setup-telegram.json';
 /** Defaults documented in `docs/telegram.md` and the package README. */
 export const DEFAULT_CONFIG = {
     pollTimeoutSec: 30,
-    debounceMs: 400,
-    maxTextChars: 3500,
     approvalWaitMs: 120_000,
     questionTtlMs: 900_000,
 };
@@ -16,9 +10,6 @@ export const DEFAULT_CONFIG = {
 export const MAX_TIMER_MS = 2_147_483_647;
 function positiveInteger(value, fallback) {
     return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : fallback;
-}
-function nonNegativeInteger(value, fallback) {
-    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : fallback;
 }
 /** Accept a numeric id given as a number or as a decimal string. */
 function numericId(value) {
@@ -31,12 +22,18 @@ function numericId(value) {
     return undefined;
 }
 /**
- * Resolve the row configuration. The bridge is inert and makes no Telegram
+ * Resolve the row configuration. The mesh is inert and makes no Telegram
  * request without a token, owner id, chat id, and instance id; a missing value
  * is reported as one informational line by the caller.
  */
 export function resolveConfig(config) {
     const value = config ?? {};
+    if (value.mesh === false) {
+        return {
+            kind: 'inert',
+            reason: 'local bridge mode was removed; omit mesh to use automatic LAN mesh',
+        };
+    }
     if (value.enabled === false)
         return { kind: 'inert', reason: 'disabled by configuration' };
     const token = typeof value.token === 'string' ? value.token.trim() : '';
@@ -62,16 +59,10 @@ export function resolveConfig(config) {
             chatId,
             instanceId,
             pollTimeoutSec: Math.min(60, positiveInteger(value.pollTimeoutSec, DEFAULT_CONFIG.pollTimeoutSec)),
-            debounceMs: nonNegativeInteger(value.debounceMs, DEFAULT_CONFIG.debounceMs),
-            maxTextChars: Math.min(4096, positiveInteger(value.maxTextChars, DEFAULT_CONFIG.maxTextChars)),
             approvalWaitMs: Math.min(MAX_TIMER_MS, positiveInteger(value.approvalWaitMs, DEFAULT_CONFIG.approvalWaitMs)),
             questionTtlMs: Math.min(MAX_TIMER_MS, positiveInteger(value.questionTtlMs, DEFAULT_CONFIG.questionTtlMs)),
         },
     };
-}
-/** Resolve the machine-local state path: the file lives inside the Harness home. */
-export function defaultStatePath(env = process.env, home = homedir()) {
-    return join(env.DSH_HOME ?? join(home, '.dsh'), STATE_FILE);
 }
 function readVolatileField(value) {
     if (typeof value === 'object' &&
@@ -102,7 +93,7 @@ export function unwrapConfig(config = {}) {
  * validator for its resolved runtime values.
  */
 const configSchema = z.object({
-    enabled: z.boolean().description('Enable the Telegram bridge or mesh runtime'),
+    enabled: z.boolean().description('Enable the Telegram LAN mesh runtime'),
     token: z
         .string()
         .role('secret')
@@ -121,17 +112,6 @@ const configSchema = z.object({
         .max(60)
         .step(1)
         .description('getUpdates long-poll timeout in seconds'),
-    debounceMs: z
-        .number()
-        .min(0)
-        .step(1)
-        .description('Quiet window before a typed prompt is admitted'),
-    maxTextChars: z
-        .number()
-        .min(1)
-        .max(4096)
-        .step(1)
-        .description('Per-part assistant-message budget'),
     approvalWaitMs: z
         .number()
         .min(1)
@@ -146,7 +126,7 @@ const configSchema = z.object({
         .description('How long an actionable question stays answerable'),
     mesh: z
         .any()
-        .description('Omit for automatic LAN mesh, false for the local bridge, or an object for static certificate mesh'),
+        .description('Omit for automatic LAN mesh, or set an object for static certificate mesh'),
 });
 /** Cordis schema hook consumed by the Plugins page configuration form. */
 export const Config = configSchema;

@@ -147,41 +147,23 @@ and carries its documented defaults in the fragment row. Its behavior is documen
 
 ## Telegram bridge
 
-[`packages/plugin-telegram`](../packages/plugin-telegram) is a Host-only external-transport bundle:
-one private Telegram forum group with a topic per root session. It mirrors streamed assistant
-messages and error notices, echoes each direct GUI prompt once as a quoted `You:` message with an
-at-most-once durable watermark, carries actionable question and approval messages, admits remote
-prompts and `/stop`, and starts a root session from `/new <idea>` in the General topic — recording
-the Host's returned session id, verifying durable admission before the confirmation, and stopping
-with one General recovery notice on an ambiguous create. It also announces each new root session in
-General with one **Open** action and imports the session's prior conversation when the owner selects
-it; the `/new` session is the exception — its command confirmation is the only new-session message
-and no General notice is sent. A per-topic history cutoff and a durable per-session import watermark
-keep that import ordered and at-most-once, and topics that predate the change are not backfilled.
-Imported messages use the same shared group budget as live traffic (about 20 sends a minute), and
-each part of a split message takes one slot. In the default local bridge mode it long-polls the Bot
-API over HTTPS and opens no local mesh listener. Its `apply` registers the session observer, the
-`session/created`, `session/event`, `agent/error`, and `workspace/session-archived` listeners, and
-both answerer waterfalls with `{ prepend: true }`; no Client half or prompt section ships. The setup
-bundle enables `dsh-studio-telegram`. A profile patch with the machine-local token, owner id, group
-id, and optional `instanceId` starts automatic LAN mesh; an enabled row without credentials only
-advertises itself as joinable. In local bridge mode (`mesh: false`) one instance is one bot and one
-private group: never share a token between independent bridges, and two distinct bots in one group
-fail the owner-and-bot-only audience check. A pre-instance state file is adopted only when its stored bot, owner, and group ids
-are all present and match; otherwise delivery stays suspended until `/start`; changing the instance
-id or group id also requires `/start`, changing the token or owner resets routing, and the token or
-state file is never copied between machines. The served group must contain only the owner and the
-bot, and the owner binds it with `/start` in local bridge mode. In automatic mesh mode the configured
+[`packages/plugin-telegram`](../packages/plugin-telegram) is a Host-only Telegram mesh bundle: one
+private Telegram forum group with a topic per root session. It mirrors streamed assistant messages
+and error notices, echoes each direct GUI prompt once as a quoted `You:` message, carries actionable
+question and approval messages, and provides unified `/machines`, `/sessions`, the `/new` picker,
+`/stop`, and `/inbox` across machines. Assistant Markdown is rendered as Telegram HTML with ordered
+splitting and a plain-text fallback. The setup bundle enables `dsh-studio-telegram`; a profile patch
+with the machine-local token, owner id, group id, and optional `instanceId` starts automatic LAN
+mesh, while an enabled row without credentials only advertises itself as joinable. The configured
 Hub scans the LAN for PCs with the enabled plugin and offers them to the owner as Telegram buttons.
 Selected PCs receive the token, owner/chat ids and cluster roster encrypted, join through a learner
 phase and joint consensus, and become Connectors, Raft voters and standby Hubs. One quorum-elected
-leader with a fencing lease is the only Telegram consumer. The elected Hub provides unified `/machines`,
-`/sessions`, the `/new` picker, `/stop`, `/inbox`, questions and approvals across machines; the
-group still contains only the owner and the shared bot. Automatic mode uses token-derived TLS-PSK
-and needs no certificates or OpenSSL. The advanced static certificate mode still offers one offline
-CA/per-node bundle command and `install.ps1 -TelegramMeshBundle`. The full security model, local and mesh
-setup, quorum, failover, limits, shared-token `409` backoff, migration, and the pending live
-transport spike are in [telegram.md](telegram.md).
+leader with a fencing lease is the only Telegram consumer. Automatic mode uses token-derived TLS-PSK
+and needs no certificates or OpenSSL; static certificate mode remains available with an explicit
+`mesh` object and `install.ps1 -TelegramMeshBundle`. The group contains only the owner and the shared
+bot. The former local bridge (`mesh: false`) was removed; a profile carrying that flag is inert
+until the line is removed. The full security model, setup, quorum, failover, limits, and shared-token
+`409` behavior are in [telegram.md](telegram.md).
 
 | Bundle                                                       | Row                   | Setup default | Guide                      |
 | ------------------------------------------------------------ | --------------------- | ------------- | -------------------------- |
@@ -1724,7 +1706,7 @@ development usable. This makes `dsh-notify-me`, `answer-me-with-html`, and `huas
 without running `install.ps1` or writing the live home.
 
 Session and runtime state is never copied. `sessions/`, `storages/`, `attachments/`, `cache/`,
-`logs/`, `llm-deepseek/`, `.dsh-studio-backups/`, `.anonymous-user-id`, `.dsh-setup-telegram.json`,
+`logs/`, `llm-deepseek/`, `.dsh-studio-backups/`, `.anonymous-user-id`,
 `hindsight-export.json`, and the Desktop profile's `node_modules/`, `.plugin-manager/`, and
 `pnpm-lock.yaml` stay in the live home. The Web host has no Desktop sessions; its own sessions,
 storages, attachments, caches, and logs are created in the development home and persist across

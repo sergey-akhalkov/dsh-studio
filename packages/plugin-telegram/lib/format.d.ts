@@ -12,6 +12,10 @@ export declare function formatTelegramHtml(text: string): string;
 export declare function formatOwnerQuote(text: string): string;
 /** Telegram's per-message visible-text limit, in UTF-16 code units. */
 export declare const TELEGRAM_TEXT_LIMIT = 4096;
+/** The marker appended when a message is trimmed to the configured cap. */
+export declare const TRIM_MARKER = "\n\n[\u2026 trimmed]";
+/** Trim text to a character and UTF-16 budget, marking the cut and keeping surrogates whole. */
+export declare function trimText(text: string, maxChars: number): string;
 /**
  * Trim rendered HTML to a visible-character and UTF-16 budget, keeping tags and
  * entities whole, closing any tag open at the cut, and preserving surrogate
