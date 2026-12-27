@@ -22,7 +22,7 @@
 
 ## 2. Final serial group — serial delivery
 
-- [ ] 2.1 Conformance — map every modified and added requirement, scenario, proposal goal, and design decision to implementation and test evidence in `openspec/changes/harden-onedev-forge-provider/reviews/integration-review.md`; return any gap to lane 1 and refresh its review before continuing.
+- [x] 2.1 Conformance — map every modified and added requirement, scenario, proposal goal, and design decision to implementation and test evidence in `openspec/changes/harden-onedev-forge-provider/reviews/integration-review.md`; return any gap to lane 1 and refresh its review before continuing.
 
 - [ ] 2.2 Full gate — run `pnpm build`, verify `git diff --exit-code -- packages/plugin-onedev-cli/lib packages/setup/node_modules/@dsh-studio/plugin-onedev-cli`, run `pnpm gen:check`, `pnpm verify:changed`, and `pnpm validate:composition` on the integrated tree; record commands and outcomes for the integration reviewer. Fix failures in lane 1 and rerun the affected checks.
 
