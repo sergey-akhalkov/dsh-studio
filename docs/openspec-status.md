@@ -5,6 +5,11 @@ which archive entry holds the history, and the owner follow-ups that outlive a c
 [AGENTS.md](../AGENTS.md) carries the workflow summary. Active changes under `openspec/changes/` are
 not part of this history until they are archived.
 
+> **Current status (2026-12-27).** The `redesign-openspec-plugin` change is active under
+> `openspec/changes/`; it has not been archived or synced into `openspec/specs/`. Until then, the
+> accepted requirements and historical entries below describe earlier states, including the former
+> bundled OpenSpec skills, always-on delegation rule, and `/openspec-apply` picker.
+
 ## Accepted requirements and change history
 
 `openspec/config.yaml` requires **English** for all artifacts and keeps structural headings and

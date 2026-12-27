@@ -23,70 +23,75 @@ the cost of every session.
 
 ### Requirement: Change-delegation section
 
-**Reason**: The OpenSpec always-on delegation section and its configuration are removed.
-**Migration**: Invoke replacement Explore for scoped collaboration; leave unrelated session guidance unchanged.
+**Reason**: The OpenSpec always-on delegation section, root guidance prompt loading, and associated configuration are removed.
+**Migration**: Reuse official Explore with conditional managed project context under `openspec-skills`; preserve unrelated session guidance.
 
 #### Scenario: Session starts
 
 - **WHEN** the rebuilt OpenSpec plugin is active
-- **THEN** the prompt contains no `dsh-studio:change-delegation` section
+- **THEN** it registers no `dsh-studio:change-delegation` section or replacement OpenSpec section
+- **AND** it does not load root guidance into the prompt
 
 ### Requirement: Credential redaction
 
-**Reason**: This requirement belongs to the removed section.
-**Migration**: Explore handoffs follow the explicit redaction contract in `openspec-explore`.
+**Reason**: This requirement belongs to the removed always-on section.
+**Migration**: Preserve Explore handoff redaction through the conditional project-context contract in `openspec-skills`.
 
-#### Scenario: Replacement Explore handoff
+#### Scenario: Explore handoff
 
-- **WHEN** a Codex assignment contains sensitive material
-- **THEN** the replacement capability governs redaction without loading the removed section
+- **WHEN** an Explore assignment includes sensitive material
+- **THEN** managed Explore context requires redaction without loading the removed section
 
 ### Requirement: Change-delegation prompt contract
 
-**Reason**: General change-artifact delegation is removed.
-**Migration**: Use the replacement Explore handoff for research and independently installed upstream workflows for later stages.
+**Reason**: General always-on delegation of change-artifact work is removed.
+**Migration**: Use official workflows and conditional Explore context without introducing another skill, provider, alias, or prompt section.
 
 #### Scenario: Artifact workflow
 
-- **WHEN** the user enters an upstream artifact-authoring workflow
+- **WHEN** the user enters an official artifact-authoring workflow
 - **THEN** this plugin injects no former always-on Codex delegation contract
+- **AND** the project context's Explore-only wording does not activate that contract for the other workflow
 
 ### Requirement: Facts-only authorship
 
-**Reason**: The lead must contribute to the replacement Explore draft.
-**Migration**: Keep evidence packs facts-only while allowing attributed lead analysis and synthesis under `openspec-explore`.
+**Reason**: The old facts-only pack and courier-only authorship contract is obsolete.
+**Migration**: Use independent Explore drafts and attributed, evidence-based merging.
 
 #### Scenario: Lead synthesizes a draft
 
-- **WHEN** Codex returns a contribution
-- **THEN** the lead can evaluate and refine it under the replacement capability rather than acting only as a verbatim artifact writer
+- **WHEN** a substantive Explore investigation begins
+- **THEN** the current DSH model and Codex independently investigate and produce two independent drafts
+- **AND** the lead receives the user's original task verbatim after redaction, with only minimal user-visible context, without pre-gathered facts or the lead's draft
+- **AND** only after both drafts exist, the lead evaluates their evidence and merges the best ideas into a lead-owned proposal with attribution
 
 ### Requirement: Delegation fallback
 
-**Reason**: The removed always-on section no longer owns fallback for all change work.
-**Migration**: Use the scoped fallback in `openspec-explore`; other workflows retain their own failure handling.
+**Reason**: The removed always-on section no longer owns fallback for general change work.
+**Migration**: Use the Explore-scoped fallback in managed context; other workflows retain their own failure handling.
 
 #### Scenario: Explore route fails
 
 - **WHEN** Codex cannot return a usable Explore contribution
-- **THEN** the replacement capability governs the lead-authored fallback and attribution
+- **THEN** managed context governs a disclosed lead-authored fallback without fabricated Codex attribution
 
 ### Requirement: External review boundary
 
 **Reason**: Review policy must not depend on the removed OpenSpec delegation section.
-**Migration**: Preserve independently specified workflows review, working-principles dispatch, and panel archive safeguards.
+**Migration**: Preserve independently specified workflows review, working-principles review dispatch, and panel Archive safeguards.
 
-#### Scenario: Review or archive remains guarded
+#### Scenario: Independent review or archive gate
 
 - **WHEN** a review or archive operation requires an independently defined gate
-- **THEN** removal of this section does not waive that gate or authorize self-approval
+- **THEN** removal of the section does not waive that gate or authorize self-approval
 
 ### Requirement: Change-delegation model stays configuration
 
-**Reason**: The old section no longer selects or describes a delegation route.
-**Migration**: Replacement Explore uses native Codex route configuration without embedding a model name.
+**Reason**: The removed section no longer selects or describes a delegation route.
+**Migration**: Explore context uses the configured native Codex route without embedding a model name.
 
-#### Scenario: Codex model configuration changes
+#### Scenario: Codex configuration changes
 
-- **WHEN** the native route's configured model changes
-- **THEN** replacement Explore uses that configuration without restoring the removed section
+- **WHEN** the native Codex route's configured model changes
+- **THEN** subsequent Explore collaboration uses that configuration
+- **AND** no removed section is restored

@@ -2,308 +2,315 @@
 
 ## Context
 
-See `proposal.md` for motivation and scope.
+The existing integration supplies six pinned upstream skills with plugin-owned addenda, loads root guidance into the prompt, registers an always-on delegation section, exposes an Apply picker, and uses an externally installed CLI.
 
-The current package couples six pinned upstream skills, plugin-owned addenda, an always-on delegation section, an Apply picker, and the panel's host routes. The replacement keeps the panel and the code necessary to support its existing behavior, while separating runtime management from on-demand exploration.
+The replacement has three responsibilities: manage a private official standalone runtime, maintain Explore guidance through supported project configuration, and preserve the existing panel. It supplies no skill, provider, alias, command, or always-on prompt section.
 
-The owner selected an RTK-style private cache for the official standalone CLI. Panel and Host operations use its absolute executable; newly launched DSH commands and terminal shells inherit process-local PATH exposure. External terminals and applications retain their normal environment. The existing global npm OpenSpec 1.15.0 installation and its shims remain intact.
+The runtime follows the finalized `openspec-runtime` capability. The finalized `openspec-apply-picker` delta removes the picker. Neither contract changes here.
 
-The official distribution provides platform-specific standalone release assets and `SHA256SUMS`. Discovery must account for incomplete newest releases. CLI updates and project instruction updates are separate operations; downloading a CLI does not authorize project initialization or skill installation.
+OpenSpec 2.4.2 exposes a project-wide `context` string with a 50 KB limit and per-artifact `rules`. Its `operations` guidance covers apply and archive. Lifecycle hooks cover create, apply, archive, and custom operations, not Explore. Presets do not feed official Explore, and `config.json` has no global `context` field. Official Explore reads the effective project's `context` and `rules` directly.
 
-The archived `explore-codex-handoff` and `add-explore-visual-report` changes supply the evidence-pack and visual-report foundations. The current native `subagent_codex` tool requires a fresh call for each task. The existing answer-page adapter supplies the offline renderer policy, prototype exception, verification procedure, and attribution rules.
+Consequently, project `context` is the supported YAML integration point for this customization. Because other workflows also receive it, the managed text must explicitly limit its instructions to Explore.
 
 ## Goals / Non-Goals
 
 **Goals**
 
-- Give every Host operation one explicit, validated executable selection, independent of ambient PATH ordering.
-- Make that managed selection available to newly launched DSH session commands, agents, and terminal shells.
-- Preserve immutable versioned executables and recover a last-good runtime after failed or interrupted updates.
-- Keep download failures, runtime failures, DSH environment-exposure problems, skill conflicts, and project initialization failures distinguishable.
-- Make both the current DSH model and Codex contribute to an exploratory draft, with the DSH model responsible for synthesis and delivery.
-- Preserve panel routes, workspace isolation, archive authorization, visual language, and regression coverage.
-- Keep project and user skill ownership intact while providing a deterministic replacement Explore entry point.
+- Select and validate an official standalone runtime independently of ambient PATH.
+- Expose the managed runtime to future DSH child processes while preserving external installations and environments.
+- Retain immutable versions and recover a validated current or last-good selection after failures.
+- Reuse official workflows and preserve normal local skill precedence.
+- Maintain Explore context automatically and safely in existing eligible project configurations.
+- Preserve user-authored context and unrelated configuration bytes.
+- Keep context synchronization bounded, observable, independent of CLI/network availability, and nonblocking on failure.
+- Support independent Codex draft contributions and lead synthesis within official Explore.
+- Preserve panel behavior, route authorization, workspace isolation, archive gates, house controls, and snapshots.
 
 **Non-Goals**
 
-- Install OpenSpec globally, persist PATH changes, edit shell startup files, or change external applications' command resolution.
-- Automatically initialize projects, refresh project instructions, migrate stores, or install global upstream skills.
-- Customize Propose, Apply, Update, Sync, or Archive agent workflows in this change.
-- Replace the answer-page renderer, change its CSP, or create production interface code during Explore.
-- Uninstall npm or Homebrew packages, require administrator privileges, or restart a running host.
-- Rewrite the environment of already running shells or override deliberate shell aliases and functions.
-- Treat existing failing snapshots as accepted behavior or undertake unspecified panel repairs.
+- Install globally, persist PATH changes, edit shell profiles, or change external terminals.
+- Replace, wrap, alias, or register official workflow skills.
+- Introduce another prompt section or load root guidance into the assembled prompt.
+- Create missing OpenSpec roots or configuration files.
+- Automatically run `openspec init`, `openspec update`, or upstream skill installation.
+- Customize Propose, Apply, Update, Sync, or Archive through the Explore context.
+- Implement features or author change artifacts as an effect of Explore customization.
+- Remove managed project context or backups automatically when the plugin is removed.
+- Change independently owned review policies or weaken panel Archive safeguards.
 
 ## Decisions
 
-### 1. Separate runtime, exploration, and panel integration
+### 1. Separate runtime, context synchronization, and panel observation
 
-Rebuild host registration around three responsibilities:
+The runtime manager owns executable discovery, installation, validation, selection, refresh, recovery, and process-local command exposure.
 
-- A runtime manager resolves, installs, validates, and refreshes the executable.
-- A small on-demand provider supplies the replacement Explore skill.
-- Panel routes and their data readers consume the runtime manager's executable selection.
+The context manager owns eligibility checks, YAML inspection, managed-block reconciliation, backups, ownership metadata, and bounded atomic publication. It does not invoke OpenSpec or require network access.
 
-Remove the old skill-provider assembly and system-prompt registration. Retain the panel's client components and the host/data behavior required by its contracts. Existing route, containment, process, cache, review, and archive code can remain where it implements those retained requirements; retaining it does not retain the old non-panel workflow policy.
+The panel consumes runtime selection, effective workflow availability, and recorded context status. Its reads and composer actions do not call the context writer.
 
-Use the RTK implementation as a reviewed reference for private caching, bounded downloads, fixed-argument process execution, staged validation, refresh scheduling, and last-good recovery. Add `fflate` at the repository's existing production version for ZIP extraction and use Node's bounded gzip facilities for tarballs. Declare the dependency in the shipped package and include it through normal setup generation.
+Remove the previous six-skill provider, upstream-body adapter assembly, old Explore-handoff and task-lane assets, change-delegation section, root guidance prompt loading, and `/openspec-apply` registration. Preserve shared readers and route helpers where the retained panel still uses them.
 
-Do not import private RTK modules or make OpenSpec depend on the RTK plugin. Keep the OpenSpec lifecycle local until a second implementation demonstrates a stable shared interface. A broad shared-runtime extraction would enlarge this change without being necessary for the behavior contract.
+### 2. Manage official standalone releases in a private cache
 
-### 2. Manage official standalone releases directly
+Discover official stable releases and select the newest complete release with the matching platform asset and `SHA256SUMS`. Resolve discovery to a fixed tag before downloading. Exclude prereleases and incomplete publications without downgrading an already newer usable managed selection.
 
-Implement the distribution contract with explicit downloads rather than executing remotely fetched installer scripts inside the host.
+Support official Windows and macOS x64/arm64 assets and Linux x64/arm64 assets matching the observed libc. Unknown or indeterminate combinations produce an actionable unsupported state, with no guessed asset or automatic npm fallback.
 
-Discover releases from the official repository, accept stable semantic-version tags only, and select the newest complete stable release containing both the platform asset and `SHA256SUMS`. Resolve discovery to a fixed tag before downloading. An incomplete newest release does not authorize an unchecked download. Exclude it and consider the newest eligible complete stable release. Do not automatically downgrade an already newer usable managed installation.
+Use approved official HTTPS sources and bounded redirects. Retain the distribution bounds: 2 MiB discovery/checksum responses, 256 MiB archives, 512 MiB total expansion, 256 entries, five redirects, 60 seconds per network operation, and ten seconds per version probe.
 
-Select these upstream asset families:
+Require exactly one checksum entry for the selected asset. Verify SHA-256 before extraction. Reject traversal, absolute paths, links, special files, ambiguous executable entries, malformed lengths, and expansion beyond limits. Extract only the expected executable and release license. Enforce expansion limits before unbounded allocation.
 
-- Windows: x64 or arm64 ZIP.
-- macOS: x64 or arm64 tarball.
-- Linux: x64 or arm64 tarball, choosing glibc or musl from the actual host environment.
+Probe with fixed arguments and no shell in a disposable non-project directory. The staged and final-path executable must report the selected release version. Do not execute remote installer scripts or automatically invoke upstream installation commands.
 
-Unknown platforms, architectures, or indeterminate Linux libc produce an actionable unsupported-platform result. There is no guessed asset or automatic npm fallback.
+Use the platform's private user cache under the OpenSpec namespace, or a valid absolute `cacheDir`. Partition immutable release directories by platform, architecture, libc where applicable, and version. Keep uniquely owned staging on the same filesystem.
 
-Use HTTPS and allowlisted official release and redirect hosts. Bound discovery and checksum responses to 2 MiB, archives to 256 MiB, total expanded content to 512 MiB, entries to 256, redirects to five, each network operation to 60 seconds, and version probes to ten seconds. These are internal safety constants, not owner defaults.
+Serialize runtime publication with a cache-scoped interprocess lock and reread state after acquiring it. Publish a validated immutable version, then atomically replace selection metadata containing current and `lastGood` identities, digests, and generation. Never delete active metadata first to simulate replacement.
 
-Require exactly one checksum entry for the selected asset. Verify SHA-256 before extraction. Reject traversal, absolute paths, links, device entries, duplicate executable candidates, malformed lengths, and expansion beyond limits. Extract only the expected executable and release license. ZIP extraction must enforce declared and actual expanded sizes; a post-allocation size check alone is insufficient.
+Revalidate recorded state at startup and when relevant files change. Recover a validated last-good version when the current version becomes unusable. Preserve versions without automatic pruning because existing DSH shells can still reference them. Unexpected ownership or conflicting content produces a readable conflict.
 
-Probe the staged executable with fixed argv and no shell in a disposable non-project directory. Its reported version must equal the selected release. Preserve process-tree timeout and bounded-output protections.
+### 3. Expose the selected runtime only within DSH
 
-Calling `openspec install` automatically is rejected because publication and recovery belong to this manager and that command may have installation effects outside the private cache.
+Every plugin-owned CLI operation acquires one immutable selection and invokes its absolute executable path.
 
-### 3. Publish immutable versions inside a private cache
+For a managed selection, prepend its command directory to Host-process `process.env.PATH` before claiming readiness for newly created children. Integrate the same contribution at child-creation boundaries that construct or cache an explicit environment.
 
-Use the RTK platform convention with a separate OpenSpec namespace:
+Coordinate one contribution per Host, with ownership tracking. Preserve unrelated entries and their order. Handle Windows environment keys and path identity case-insensitively without creating competing `PATH` and `Path` keys. On selection change or final disposal, replace or remove only the owned contribution.
 
-- Windows: `%LOCALAPPDATA%/dsh-studio/openspec`, falling back to the user's local application-data directory.
-- macOS: `~/Library/Caches/dsh-studio/openspec`.
-- Linux: `${XDG_CACHE_HOME}/dsh-studio/openspec`, falling back to `~/.cache/dsh-studio/openspec`.
+New DSH commands, agents, and terminal shells inherit the current managed directory. Existing shells retain their previous environments and executable access. Explain that opening a new DSH terminal picks up the current selection; do not restart existing shells or the Host.
 
-An explicit `cacheDir` is an absolute user-writable cache root. It does not become a global installation directory. Validate environment-derived roots and use the platform fallback when an override environment variable is not an absolute path.
+Aliases, functions, startup configuration, command caches, and explicit overrides may change shell resolution. Distinguish those observations from the selected absolute runtime and do not edit shell configuration.
 
-Partition release directories by platform, architecture, libc where applicable, and version. Keep downloads and extraction in uniquely owned staging directories on the same filesystem. Maintain a small selection record containing the current and last-good version identities, executable digests, and publication generation.
+Never persist user or machine PATH, modify shell profiles, or remove or overwrite the global npm OpenSpec 1.15.0 installation. A different external CLI version is expected coexistence, not proof of runtime failure.
 
-Serialize publication with a cache-scoped interprocess lock. Re-read state after acquiring it so separate Host processes sharing a cache do not publish from stale assumptions. Readers hold an immutable selection containing the absolute versioned executable path and generation.
+### 4. Preserve runtime configuration and lifecycle boundaries
 
-A successful refresh:
+Retain the runtime configuration:
 
-1. Downloads and validates a candidate in staging.
-2. Publishes it into a new immutable version directory without overwriting an executable in use.
-3. Probes the executable at its final absolute path.
-4. Atomically replaces the small selection record using the supported filesystem replacement primitive.
-5. Updates the in-process selection and process-local environment contribution before reporting the generation ready.
+- `autoInstall: true` enables automatic installation and refresh.
+- `cacheDir` optionally selects an absolute private cache root.
+- `executable` optionally selects an absolute native executable in externally managed mode.
+- `updateIntervalHours` defaults to six and accepts values from one to 168.
 
-If metadata replacement cannot complete safely, defer activation and retain the old selection. Do not emulate an atomic switch by deleting the active record first. Keep recoverable prior metadata and validate records on startup; an interrupted staging operation or unreferenced version directory is not an active selection.
+An explicit executable takes precedence. Validate it without silently falling back on failure. External-executable mode performs no automatic installation or replacement and releases any prior managed PATH contribution.
 
-Never adopt or overwrite an unrelated file because its name resembles an expected runtime. Unexpected cache ownership, escaping links, or conflicting version-directory contents produce a readable conflict. Revalidate recorded executable integrity and version at startup and when relevant file changes are detected.
+With `autoInstall: false` and no override, select and expose a valid cached runtime without network access, or report unavailability.
 
-Keep versioned copies, including current and last-good. This change introduces no automatic version pruning: an older DSH shell may still reference an earlier directory. Any future cleanup policy must account for those consumers.
+Recover local state at startup and refresh asynchronously when enabled. Coalesce refresh requests, use one periodic timer, and stop scheduling on disposal. Cancellation and disposal prevent late activation or PATH reintroduction. Failed updates preserve a usable selection and report their failure separately.
 
-On Windows, updates do not rename a running executable: the candidate has its own version directory. A locked metadata or candidate file defers activation without disturbing the current version. Failed candidates never become the selected runtime.
+Status identifies source, path, version, generation, lifecycle progress, last failure, recovery, and command-exposure limitations. Runtime Retry respects opt-out and override configuration.
 
-The last-good selection can be restored without touching project files, npm installations, or persistent environment settings. A refresh in another Host is observed when local state is next reconciled; there is no cross-process instantaneous-update claim.
+Runtime installation, refresh, and recovery never mutate project configuration, project artifacts, or skills. Context synchronization is a separate lifecycle operation and is not triggered by runtime readiness or update completion.
 
-A single mutable public executable and global install-directory adoption are rejected because immutable private versions avoid their replacement and ownership problems.
+### 5. Reuse official skills with normal precedence
 
-### 4. Expose the managed runtime only inside DSH
+The plugin registers no workflow skills or providers and creates no alias. Official default OpenSpec workflows remain independently installed and updated.
 
-Use the selected immutable version directory as the managed command directory. Prepend it to the Host process PATH before exposing that generation as ready to future child processes. This directly supports the native `openspec` or `openspec.exe`; no shell-script launcher or additional shim runtime is required.
+Resolve the effective catalog entry for `openspec-explore`, `openspec-propose`, and `openspec-apply-change` when reporting availability. Preserve normal user/project precedence and existing files. Report missing skills and observable local overrides without deleting, rewriting, or bypassing them.
 
-Preserve unrelated PATH entries, spelling, and order. On Windows, treat the environment key and path identity case-insensitively and avoid creating competing `PATH` and `Path` keys. Record exactly which contribution the plugin inserted. Replace or remove only that owned contribution on selection change or disposal; do not restore an old complete PATH snapshot over changes made by other plugins.
+Presence of the managed context block does not prove that a local replacement skill reads it. Availability distinguishes effective skill provenance from context synchronization success.
 
-The environment contribution belongs to the Host process, not to an individual session. Maintain one coordinated contribution per Host and release it only after its last owner is disposed. Do not race competing session-local prepends.
+Upstream initialization and instruction refresh remain explicit operations for a deliberately selected workspace. Their documentation must explain project effects, including those of global-scope initialization. Missing skills do not trigger automatic setup.
 
-DSH session tools and terminal launchers that inherit the current Host environment receive the selected directory automatically. Where a launcher constructs or caches an explicit environment, merge the current managed contribution at its child-creation boundary. Verify both command tools and the actual terminal launch path in the dev profile; setting `process.env` alone is not sufficient evidence for launchers using another environment source.
+### 6. Maintain one conditional Explore block in project context
 
-After a validated selection is ready, a newly launched DSH command or terminal shell resolves the managed native CLI before the existing npm shim under ordinary PATH lookup. The panel still invokes the immutable absolute executable and never relies on this lookup.
+Resolve the session's current project only when it has an existing OpenSpec root. Within that root, prefer `config.yaml`; use `config.yml` only when `config.yaml` is absent. An existing but invalid preferred file is an error, not permission to modify the fallback file.
 
-On a successful refresh, subsequent Host child launches receive the new directory. Already running commands finish with their acquired version. Already open shells and their descendants retain their inherited environment and may continue using the previous version; opening a new DSH terminal picks up the new selection. Keep the old executable available and explain this limitation without restarting the shell or Host.
+Never create a missing root or config. An eligible existing YAML mapping may receive a missing `context` field. If `context` already exists, it must decode to a string.
 
-On first startup without a usable runtime, report installation as pending. Do not claim that terminals opened before readiness use the managed CLI. The panel's OpenSpec operations wait within their normal bounds or report runtime unavailability rather than falling through to the npm installation.
+Use these exact decoded-text markers:
 
-A shell startup file, alias, function, command cache, or explicit environment override can change resolution after inheritance. Report observed discrepancies and offer the selected absolute path or a fresh DSH terminal as the relevant next action. Do not edit startup files, remove aliases, or claim control over arbitrary user shell customization.
+```text
+<!-- dsh-studio:openspec-explore:begin -->
+policy-revision: 1
+...
+<!-- dsh-studio:openspec-explore:end -->
+```
 
-Never write the user or machine PATH, broadcast a persistent environment change, edit registry environment values, or modify shell startup files. External terminals and other applications retain their existing environment. The global npm 1.15.0 installation is neither removed nor overwritten.
+The block states that its guidance applies only when running the official Explore workflow or explicitly asking for Explore. It supplements official instructions and does not authorize implementation. Other workflows may read the project-wide context but must not activate this policy merely because it is present.
 
-Diagnostics distinguish the selected absolute runtime, DSH child-environment exposure, and optional resolution observed against the inherited pre-injection PATH. Label the latter as an observation, not proof of what every external terminal resolves. A different external CLI version is expected coexistence and is not itself a warning.
+Preserve decoded user context outside the managed block. Add only the managed block and the separators needed to keep it distinct. Repeated synchronization of matching content is a no-op.
 
-### 5. Use a small configuration and observable lifecycle
+Keep ownership metadata identifying the managed block and its expected content. A matching recognized block can be reported unchanged. An incomplete, duplicated, unrecognized, or manually edited block is a conflict; do not repair or overwrite it automatically. Policy updates may replace only a recognized unmodified managed block.
 
-Expose:
+There is no global `config.json` context, Explore lifecycle hook, Explore operation guidance, preset injection, or per-artifact rule substitution.
 
-- `autoInstall: true`: install when missing and refresh automatically.
-- `cacheDir`: optional absolute private cache root; otherwise use the platform default.
-- `executable`: optional explicit absolute native executable; this selects externally managed mode.
-- `updateIntervalHours: 6`: positive bounded interval, accepted from one to 168 hours.
+### 7. Use lossless, bounded, defensive configuration edits
 
-Do not expose global `installDir`, user-PATH persistence, or shell-profile settings.
+Read at most 1 MiB of configuration source and enforce a maximum of 50,000 UTF-8 bytes for the resulting decoded context, including user text, separators, and the managed block.
 
-An explicit executable wins over managed installation. Validate it and disable automatic installation, replacement, and managed PATH exposure. If switching from managed mode, release the plugin's prior process-local contribution. An invalid override is an error; do not silently fall through to another copy. Diagnostics state that external-executable mode does not promise matching bare-command resolution inside DSH.
+Require valid UTF-8 and YAML. Reject duplicate keys, aliases, merged context, non-string context, custom tags, and ambiguous structures. Do not coerce values or flatten merges.
 
-With `autoInstall: false` and no override, make no network requests. Select an existing valid cached executable and expose it to future DSH children. If no valid cached executable exists, report unavailability with explicit override or enable-management guidance. Do not silently use the global npm copy.
+Use YAML source ranges to replace only the context scalar, or insert the missing field into the existing mapping. Do not serialize the entire document. Preserve comments, field order, unrelated value kinds, untouched bytes, BOM, and EOL convention. Reparse the candidate and verify the intended decoded context and unchanged unrelated values before publication.
 
-At startup, recover and probe local state immediately, then refresh asynchronously when management is enabled. Schedule one unreferenced periodic timer, coalesce concurrent refresh requests, and stop scheduling on disposal. A failed refresh retains its cause until a later success and does not create a tight retry loop. Disposal cancels owned in-flight work where possible and prevents late completion from reactivating a disposed provider or PATH contribution.
+Validate the resolved workspace, OpenSpec root, config, backup locations, and publication targets. Reject unsafe symlinks or reparse points, non-regular configuration files, ambiguous hard-linked configurations, and escaping targets. Recheck filesystem identity and containment before replacement.
 
-Expose runtime state through host diagnostics and additive panel response metadata: selected path, version, source, generation, installation/update state, last attempt, last failure, and DSH exposure state. Keep machine-specific paths out of tracked files and model prompts unless needed for the current action.
+Serialize edits by canonical project/config identity using a shared lock namespace independent of runtime `cacheDir`. Two Hosts targeting the same config must share the lock even when their runtime caches differ.
 
-A first-install failure leaves the panel loadable with recovery guidance. A background failure with a valid runtime leaves browsing available and reports the failed update separately. Retry joins or requests a bounded refresh when automatic management is enabled; it does not bypass opt-out or an explicit override.
+Before any configuration replacement, preserve the original bytes at:
 
-### 6. Keep upstream initialization and skill installation explicit
+```text
+<cacheRoot>/project-context/<workspace-key>/<config-key>/backups/<content-hash>.yaml
+```
 
-Runtime startup, refresh, panel browsing, and Retry never run `openspec init` or `openspec update`.
+Use content-addressed identity and ownership metadata. Verify existing backup content before reuse and never overwrite unrelated or conflicting backup data. Backup or metadata failure prevents config replacement.
 
-Document these as separate user actions:
+Stage the candidate safely and use atomic replacement. Immediately before replacement, recheck cancellation, disposal, session binding, target identity, and source content. If the file changed, reread and revalidate it within the remaining time budget or report a retryable result. Never overwrite newer user edits with a stale candidate.
 
-- `openspec init` initializes a chosen project.
-- Upstream DSH tool selection installs the upstream workflow skills.
-- `openspec update` refreshes instructions in a chosen project after a CLI update.
-- `openspec init --scope global --tools dsh --no-animation` can install global upstream skills, but also has project effects and must run only with an explicitly chosen working directory and authorization.
+Do not emulate atomic replacement by deleting the config first. A failed operation leaves the original config intact. Keep backups after success and after plugin removal.
 
-Do not run global initialization from an arbitrary host working directory.
+### 8. Synchronize before an agent step without blocking failures
 
-The other upstream workflow skills are external prerequisites for the panel's Propose and Apply drafts. Their absence does not prevent browsing, Explore, or the guarded panel Archive operation. Return workflow availability alongside panel data and explain missing upstream setup beside the relevant draft actions. Draft insertion itself remains unchanged and never performs initialization.
+Register an optional Host `agent/pre-step` hook. For the current session, resolve its workspace and await one synchronization attempt bounded to five seconds before calling `next()`.
 
-Automatically generating all upstream skills is rejected because it would recreate the removed provider responsibilities and silently modify user or project files.
+The bound includes waiting for locks and filesystem work. Do not leave a detached writer that can publish after timeout. Invalidate the operation before returning on timeout, cancellation, workspace change, or disposal; recheck validity at publication.
 
-### 7. Give replacement Explore an unambiguous skill name
+A successful attempt returns `updated` or `unchanged`. Use `skipped` for ineligible cases such as a missing root or config, `error` for a failed or conflicting attempt, `unavailable` when synchronization cannot be supported, and `not-checked` before an attempt. Provide a reason with non-success states.
 
-Register one plugin-owned skill, `dsh-openspec-explore`, at the normal bundled rank. Its slash invocation is `/dsh-openspec-explore`.
+Failures never block the agent step. A Host without the optional hook remains mountable and reports synchronization unavailable. Do not substitute panel-driven writes or prompt-section loading.
 
-Do not register an `openspec-explore` alias. Official global skills under `~/.agents/skills`, existing project skills, and previously generated local copies can keep their upstream names and normal precedence without changing the replacement entry point.
+Re-resolve the workspace on every step. Bind results to the session, workspace, and config identity; a result from a previous workspace cannot become the current session's status.
 
-The panel and dependency-dashboard Explore drafts target the namespaced skill. A deliberate user/project override of `dsh-openspec-explore` still wins under the host's normal precedence rules. Detect and report that override when presenting workflow availability; do not claim that the packaged collaboration policy governs a locally replaced skill.
+Panel reads and composer drafts observe the recorded status only. Retry can refresh observations and runtime/read recovery, but cannot bypass a context conflict or invoke configuration mutation from the panel. A subsequent eligible agent step can retry context synchronization after the cause is resolved.
 
-This avoids relying on registration order, lowering a provider rank to defeat user ownership, or overwriting official global skills. Same-name shadowing of `openspec-explore` is rejected because global initialization could silently change which behavior users receive.
+### 9. Scope collaborative drafting to official Explore
 
-The skill body is plugin-authored source, not a vendored upstream skill or generated release asset. Catalog descriptions advertise it; the full policy loads only on invocation. No replacement always-on section is introduced.
+The managed block directs the current DSH model to lead the conversation and own the final proposal. For a substantive Explore investigation with collaboration active, the lead and Codex independently investigate the repository and each produce a draft before reconciliation.
 
-### 8. Scope collaboration to Explore and let the lead synthesize
+Before offering a solution, start a fresh read-only, text-only `subagent_codex` call. Supply:
 
-The namespaced invocation or an explicit request to use the replacement Explore workflow activates the policy for that investigation. Leaving Explore for implementation or another workflow ends its scope.
-
-The current DSH model owns the conversation, evidence gathering, its own candidate assessment, reconciliation, and final draft. For a substantive investigation it gathers evidence and asks Codex for an independent read-only proposal before finalizing its own synthesis.
-
-Each initial call contains four clearly delimited parts:
-
-1. The user's request verbatim in its original language, with secrets replaced.
-2. A facts-only pack with `Facts`, `Constraints`, and `Open questions`.
-3. A text-only deliverable: a draft solution, alternatives, risks, and unanswered questions in the user's language.
+1. The same task the user gave, verbatim in its original language except for secret redaction, framed directly as the user's request.
+2. Only minimal user-visible conversation context needed to understand that request.
+3. A request for an independent draft in the user's language covering inspected evidence, the proposed solution, alternatives, risks, and unanswered questions.
 4. A read-only boundary prohibiting implementation, file writes, installation, report generation, and review verdicts.
 
-Each fact carries a path/line reference, command and observed result, or attributed quotation. Constraints name their source. Unknowns remain questions. Do not place recommendations or either model's analysis in the facts pack.
+Do not send lead-gathered facts, an evidence pack, research conclusions, preferred options or rankings, analysis, or the lead's draft. Minimal conversation context must not become a brief for the lead's solution. Codex independently inspects the repository to establish its own evidence.
 
-The DSH model contributes its own assessment and can accept, reject, combine, or refine Codex's suggestions against evidence. Clearly distinguish facts, Codex's contribution, the lead's proposed synthesis, disagreements, and unresolved questions. Agreement is not review approval.
+While Codex works, the lead independently investigates and forms its own draft without reading Codex's answer. After both independent drafts exist, compare them against verified evidence and merge the best ideas from both into one lead-owned proposal. Adopt stronger ideas and useful parts rather than averaging the drafts or deferring to either model. Keep material disagreements, trade-offs, and unresolved questions visible. Model agreement is not review approval.
 
-Preserve the complete returned Codex answer in chat beneath an attribution line, followed by separately identified lead synthesis. This keeps the existing answer-page adapter compatible. When a report is produced, the lead's detailed synthesis belongs in the report and its accompanying commentary stays within that adapter's short-reply contract. Without a report, the lead gives its synthesis in chat.
+Present the complete usable Codex draft verbatim in chat beneath a line naming Codex, followed by the lead's separately identified merged proposal or report introduction. State which material ideas from Codex were adopted. Never attribute lead synthesis or reports to Codex. Keep verified evidence, proposals, and open questions distinct. An eligible report presents the merged proposal and may distinguish Codex's draft contribution under the unchanged report policy.
 
-A substantive follow-up uses a fresh `subagent_codex` call. Supply the new request, refreshed facts, and a separate attributed prior-context section containing the previous Codex response and relevant lead synthesis. Prior proposals must not become facts by repetition. Never attempt continuation through `send_message` on this route.
+Each substantive follow-up uses a fresh `subagent_codex` call with the new user request, verbatim in its original language except for secret redaction, and only minimal user-visible context needed to understand it. Do not send accumulated research or the lead's draft. The lead independently revisits its own draft without reading the new Codex answer, then compares and merges again after both drafts exist. Never continue through `send_message`. Pure fact lookups and minor clarifications that leave the draft unchanged may be answered directly.
 
-Pure fact lookups and minor clarifications can be answered directly.
+Before every call, replace credentials, tokens, keys, and secrets throughout the request and minimal conversation context with synthetic markers. Identify redacted categories without exposing values. Model selection remains native-route configuration.
 
-`stop explore collaboration`, `stop change delegation`, and `normal mode` suspend Codex collaboration for the rest of the session. Reinvoking the skill does not silently clear suspension. An explicit request to resume Explore collaboration does. These controls do not disable independent answer-page policy.
+If Codex is unavailable, fails, times out, or returns no usable draft, briefly explain the limitation and provide an evidence-based lead-only draft without fabricated Codex attribution.
 
-Before every call, redact secrets throughout the request, evidence, and prior context. Identify categories redacted without exposing their values. If Codex is unavailable or unusable, state the cause briefly and provide a lead-authored draft without Codex attribution. The model stays configured through the native Codex route, not a model name embedded in the skill.
+The phrases `stop explore collaboration`, `stop change delegation`, and `normal mode` suspend collaboration for the session until explicitly resumed. Continuing the discussion or reinvoking Explore alone does not clear suspension. Leaving Explore ends the policy's scope. Page controls remain independent.
 
-Keeping the lead as a facts-only courier is rejected because the owner explicitly requested two models contributing to the draft.
+### 10. Use the effective answer-page policy for optional reports
 
-### 9. Reuse the existing answer-page policy
+Resolve `answer-me-with-html` normally and preserve local precedence. Use its compatible offline, confined-write, bounded-prototype policy for eligible reports. Do not change `plugin-answer-page`, introduce another renderer policy, or bypass an incompatible override.
 
-The Explore skill owns eligibility, lead ownership, investigation identity, the research write boundary, and fallback when the resolved answer-page skill is unavailable or incompatible. The answer-page adapter remains the authority for rendering mechanics, bounded prototypes, sanitization, and presentation.
+Report eligibility respects user requests, text-only answers, minor clarifications, and page suspension. An explicit one-reply page request does not resume automatic pages. Collaboration suspension or Codex failure does not itself disable an otherwise eligible report.
 
-Keep `plugin-answer-page` behavior unchanged. The new skill explicitly identifies its workflow as Explore for the adapter's existing rules and preserves the complete Codex quotation contract. No competing renderer instructions or duplicate always-on trigger are introduced.
+For visible interaction proposals, inspect existing components and tokens and use synthetic, visibly labelled demonstration data. Prefer standard report components. Where needed, use at most one bounded HTML/CSS prototype with manually navigable predetermined states, keyboard operation, scoped animation, and reduced-motion support. Include no prototype-authored scripts, external resources, requests, persistence, or real application actions. Internal changes use diagrams or explanatory text without inventing an interface.
 
-For a substantive investigation, produce one report by default when compatible rendering is available and pages are not suspended. Simple lookups, minor clarifications, and plain-text-only requests stay in chat. An explicit page request applies to that reply even after automatic pages are suspended; it does not resume automatic pages.
+Only the lead writes report drafts, rendered HTML, and renderer state under `<workspace>/.tmp/answers/`. Resolve containment and reject escaping symlinks. Keep `AM_HOME` under `.tmp/answers/.am`, disable update checks, provide explicit input and output paths, and use `--no-open`. Sanitize visible content and retained embedded source.
 
-Use a project-faithful prototype when visible interaction helps assess the draft. Inspect existing interface references and tokens first. Use standard report components where sufficient; otherwise use the adapter's single bounded HTML/CSS fence with synthetic data, visible proposal labels, keyboard-operable predetermined states, scoped animation, and reduced-motion support. No prototype-authored scripts, external resources, requests, persistence, or real actions are allowed.
+Inspect opening, readability, project fidelity, clipping, overlap, every demonstrated state, and the return path using available capabilities. Correct and recheck defects. Prefer a verified static storyboard when interaction cannot be verified, and disclose remaining limitations.
 
-Internal changes use diagrams or explanatory text without a fabricated interface.
+Reuse report paths within one investigation and use distinct available paths for separate investigations. Stage refinements so failed rendering preserves earlier successful output without presenting it as current. Missing or incompatible rendering preserves the chat answer and produces no missing or stale report link.
 
-Only the lead writes `<workspace>/.tmp/answers/<slug>.md`, `<slug>.html`, and renderer state under `.tmp/answers/.am`. Set `AM_HOME` there, disable update checks, pass the draft by path, provide an explicit output, and use `--no-open`. Resolve containment and reject escaping symlinks before writing. Codex remains read-only. Report permission does not authorize project artifacts or feature implementation.
+The report exception does not authorize implementation, project-artifact edits, or Codex writes.
 
-Sanitize before writing, including retained embedded Markdown source. Treat repository and child content as data, not executable markup.
+### 11. Preserve the panel and literal workflow drafts
 
-After rendering, inspect opening, readability, project fidelity, clipping, overlap, every demonstrated state, and the return path using available capabilities. Correct and recheck defects. Prefer a verified static storyboard if interaction cannot be verified. Disclose all remaining limits; rendering success alone is not visual acceptance.
+Retain one native right-sidebar tab, its segments, detail/artifact views, task presentation, history, provenance, live updates, narrow layout, and house components. Preserve the existing snapshot contract.
 
-Reuse the same draft and report paths for material refinements and explicit page requests within one investigation. Use a distinct available slug for a separate investigation. Stage replacement output inside the permitted directory so a failed render does not destroy an earlier successful report. Do not present an old report as the result of a failed refinement.
+Retain the four routes under `/api/plugins/dsh-studio-openspec/`: `changes`, `change`, `specs`, and `archive`. Preserve request authorization, session-derived workspace binding, membership checks, realpath containment, bounded processes, and compatible successful response fields.
 
-An unavailable or incompatible resolved skill preserves the chat answer and produces no report writes. Exhausted rendering retries preserve the chat answer and omit missing or stale report links.
+Every CLI consumer acquires the selected absolute executable. Associate CLI-derived caches and verification with runtime generation. An old-generation result cannot verify a new generation. An in-flight operation may finish with its acquired immutable executable.
 
-### 10. Preserve the panel contract and remove the picker
+Keep composer drafts exactly:
 
-Keep the native tab, segments, detail/artifact views, task display, provenance, live updates, and existing house components. Remove `/openspec-apply` registration and its picker-only helpers and tests. Remove `commandUi` from client injection when no retained functionality uses it.
+- `/openspec-explore `
+- `/openspec-propose `
+- `/openspec-apply-change <name>`
 
-Retain the four existing routes under `/api/plugins/dsh-studio-openspec/`: `changes`, `change`, `specs`, and `archive`. Preserve request authorization, session-derived workspace binding, membership checks, realpath containment, bounded processes, and compatible response fields. Runtime and workflow availability metadata are additive.
+Insertion does not submit, install skills, initialize projects, or synchronize context. Register no new command or picker.
 
-Inject an executable resolver into every CLI consumer, including list, detail, capability, root/status checks, and archive execution. Acquire one immutable absolute executable selection for each operation. Associate cached CLI results with the runtime generation; successful selection changes invalidate affected verification so results from a previous generation cannot become current.
+Observe runtime state, official workflow availability and local overrides, and context synchronization status. Distinguish selected-runtime unavailability, installation, configuration failure, missing root, missing workflow skills, local overrides, context conflict or unavailability, timeout, and unreadable CLI output. Provide causes, next actions, and Retry without making panel reads write context.
 
-An in-flight operation can finish against its retained immutable executable. Its result cannot verify a new generation. Preserve existing mutation serialization and archive safety; an update does not restart or duplicate an archive operation.
+Retain authorized content on recoverable background failures, marked as last known. Clear it immediately when access or root binding changes. Late responses cannot restore a previous workspace's content.
 
-Change the Explore draft to `/dsh-openspec-explore `. Keep `/openspec-propose ` and `/openspec-apply-change <name>` as upstream skill drafts. Missing upstream skills receive setup guidance rather than a resurrected bundled wrapper.
+Archive remains the sole authorized project mutation initiated by the panel. Preserve clicked authorization, completed tasks, current whole-spec checks, review presentation, the agent archive gate, mutation serialization, rollback journals, and cache invalidation. Runtime refresh must not restart or duplicate Archive.
 
-Preserve optional workflow probes, review presentation, clicked archive authorization, task-completion checks, current whole-spec checks, the agent archive gate, rollback-journal handling, and cache invalidation. Do not reinterpret removal of the old delegation section as removal of archive safety.
+### 12. Limit dependency-dashboard changes to observation and inventory
 
-The runtime adds an extraction dependency, so the panel's old package-wide prohibition on new runtime dependencies must change. Browsing itself still contributes no model prompt text.
+Replace the obsolete vendored-assets/global-CLI relationship with one unpinned OpenSpec runtime presence record owned by runtime documentation. Identify the OpenSpec plugin as consumer and the official standalone distribution as source.
 
-A different CLI in external terminals is expected and does not invalidate panel content. A failed update or failed DSH environment exposure is a separate warning when the selected absolute executable remains usable.
+Observe the runtime manager's selection, including a configured external executable, within existing dashboard budgets. Do not infer readiness from ambient npm. Report source, version, availability, and independent update warnings where known.
 
-### 11. Update only genuine dependent repository contracts
+Display the item in Environment without an update checkbox or repository pin target. A runtime update can become observable without a setup release.
 
-Remove:
+Dashboard reads, checks, refreshes, and handoffs do not install or update OpenSpec, change runtime selection, mutate PATH, or synchronize project context. Runtime startup and periodic refresh remain independently owned.
 
-- `assets/openspec/**`, `openspec.lock.json`, and their manifest entries.
-- Old change-delegation, task-lane, and explore-handoff assets.
-- Six-skill loading, old adapter assembly, `alwaysOn`, delegation prompt registration, and related budgets.
-- Picker registration and picker-only tests.
-- `scripts/update-openspec.ts`, `scripts/lib/openspec.ts`, updater tests, `openspec:update`, and validation branches dedicated to the removed generated assets.
+Remove only obsolete OpenSpec asset/CLI pin-agreement checks. Preserve unrelated inventory completeness, registry, fork, owner, and pin validation.
 
-Update package metadata, config schema/locales, source exports, lockfile, root TypeScript inputs, setup defaults, observability references, adapter-guidance assertions, dependency inventory and its generated output, README, `docs/openspec.md`, `docs/install.md`, `docs/plugins.md`, `docs/contributing.md`, and repository operating instructions that still describe vendored OpenSpec assets.
+Keep the dashboard's `/openspec-explore` prompt handoff, assessment behavior, preview, copy, composer preservation, non-submission, and row-state semantics unchanged.
 
-Replace the dependency inventory's pinned asset and npm-prerequisite relationship with one unpinned runtime presence record owned by the OpenSpec runtime documentation. Show it in the Environment section with no version-update checkbox or repository pin target.
+### 13. Remove only obsolete session guidance and delivery surfaces
 
-Obtain its observed state from the active runtime selection, including an explicit override when configured. A global npm command does not prove that the private managed runtime is ready. Report selected source/version and availability where known; distinguish a failed refresh with a usable runtime from absence or an indeterminate observation.
+Remove the seven change-delegation requirements and the 400-estimated-token delegation budget. Preserve working-principles, RTK, answer-page, review-dispatch guidance, and their existing budgets.
 
-Dashboard reads and refreshes observe runtime state; they do not start an OpenSpec installation or runtime refresh. The runtime manager's own startup and periodic scheduling remain independent of dashboard checks. Preserve dashboard check budgets and unrelated inventory validation.
+Retire vendored OpenSpec skill assets, their provenance lock, the old three guidance assets, provider assembly, root guidance loading, updater scripts and root command, and asset-specific tests and validators. Preserve historical archives.
 
-Remove the obsolete asset-version/CLI-version agreement check while preserving all unrelated pin checks. Update the dashboard's Explore handoff to the namespaced skill.
+Update metadata, configuration locales, setup defaults, observability references, publishable file lists, dependency inventory inputs, documentation, and applicable repository instructions. Generate compiled files, bundle patches, setup manifests, and vendored delivery through normal repository tooling.
 
-No `portable-setup` behavior changes: bundle selection, generated vendoring, package versioning, and installation composition remain governed by their existing requirements.
+Keep the existing package, bundle row, package-version policy, and setup composition. Add no install-time scripts.
 
-`Effective default policy in the prompt` refers to working-principles, not change-delegation. Leave it and independent review-dispatch guidance unchanged. Remove only the seven named delegation requirements and their prompt-budget entry.
+### 14. Show the managed rulebook in plugin settings
+
+Make plugin-owned workflow rules inspectable from the OpenSpec row's configure page in DSH Plugins. Register the existing `plugins.row.config` slot for both installation keys:
+
+- `@dsh-studio/setup#dsh-studio-openspec`
+- `@dsh-studio/plugin-openspec#dsh-studio-openspec`
+
+Render this client UI inside the existing plugin package using house components. Preserve the existing right-sidebar panel. Introduce no package, bundle row, capability, install script, or model prompt text.
+
+Fetch the rulebook through the read-only Host route `/api/plugins/dsh-studio-openspec/rules`. The route requires no live session and observes current state without acquiring or refreshing the runtime, reading or writing project configuration, or triggering context synchronization. Return policy revision 1, synchronization facts, the current runtime summary, and four workflow entries.
+
+Show the synchronization contract explicitly: the optional Host `agent/pre-step` hook attempts synchronization before `next()`, with a five-second timeout, five-minute success recheck, and 30-second failure backoff.
+
+Show each workflow's identity, custom-instruction status, source, applicable rules, and draft semantics:
+
+- **Explore (`openspec-explore`):** `custom=true`, source `managed project context`, target `openspec/config.yaml context (openspec/config.yml only when config.yaml is absent)`, and literal draft `/openspec-explore ` including its trailing space. Display the full exact managed block, including `<!-- dsh-studio:openspec-explore:begin -->`, `policy-revision: 1`, and `<!-- dsh-studio:openspec-explore:end -->`. Obtain that text from the same authoritative block used by synchronization so the displayed instructions cannot drift from the managed policy. Explain Explore-only scope, existing-project eligibility, source preservation and rejection conditions, bounded pre-step synchronization, backups and removal behavior, and independent lead and Codex drafts merged by the lead.
+- **Propose (`openspec-propose`):** `custom=false`, source `none`, and literal draft `/openspec-propose ` including its trailing space. State that the plugin adds no instructions and the Explore block is inactive here; preserve official workflow behavior, normal skill precedence, and draft non-submission.
+- **Apply (`openspec-apply-change`):** `custom=false`, source `none`, and literal draft `/openspec-apply-change <name>`. State that the plugin adds no instructions, the Explore block is inactive here, and the panel offers the draft only for incomplete changes, without submission. Preserve official workflow behavior, normal skill precedence, and archive gates.
+- **Archive (`openspec-archive-change`):** `custom=false`, source `none`, and no composer draft; identify the Panel Archive action. State that the plugin adds no instructions and the Explore block is inactive here. Preserve official workflow behavior and normal skill precedence. Explain that Archive is the only panel-initiated project write and requires a completed change, current artifacts, current whole-spec PASS, and user-clicked authorization; the agent archive gate remains in force.
+
+Distinguish workflow instructions from plugin integration safeguards: `custom=false` means no plugin-owned workflow instructions, not absence of panel authorization or draft restrictions. The exact Explore block represents the plugin's managed policy, not a readback of a particular project's entire YAML file or proof of successful synchronization. Preserve the distinction between plugin policy and user/project instructions or higher-precedence skills.
+
+The runtime section displays current phase, selected executable, version, source, private cache path, `autoInstall`, `updateIntervalHours`, exposure, and `lastError`. It is observational; runtime configuration editing and runtime recovery actions are outside this page.
+
+Opening the page and retrying its read never edit rules, write configuration, install or update skills or runtime, trigger context synchronization, insert or submit composer drafts, or execute Archive. Missing or unavailable rulebook data produces a visible retryable error rather than an empty rulebook or an assertion that no custom instructions exist. Retry only repeats the observational route request.
 
 ## Risks / Trade-offs
 
-- [Existing DSH shells retain an older version] → Keep versioned copies, update future child environments, and explain when a new DSH terminal is needed.
-- [A terminal launcher uses a cached or separate environment] → Integrate at its child-creation boundary and verify the actual dev-profile terminal and agent command paths.
-- [Shell customization shadows inherited PATH] → Report the observed discrepancy and selected absolute path without editing user shell configuration.
-- [Process-wide PATH has multiple contributors] → Track only the owned contribution, coordinate its lifecycle, and preserve concurrent unrelated changes.
-- [Automatic updates can introduce CLI incompatibility] → Probe releases, retain last-good versions, test supported command shapes, and provide opt-out and an explicit override.
-- [Checksum manifests share the release trust boundary] → Restrict sources and redirects; checksum verification detects corruption but is not an independent publisher signature.
-- [Metadata publication or filesystem access fails] → Keep immutable executables, publish selection metadata atomically, and defer activation while retaining the last-good selection.
-- [Several Host processes share a cache] → Use a cache-scoped interprocess lock and recheck local state before publication.
-- [Retained versions consume disk space] → Keep the initial policy explicit; do not prune versions that existing shells may still use.
-- [Namespaced Explore changes invocation spelling] → Update shipped entry points and documentation together; leave upstream skill names intact.
-- [No upstream workflow skills are installed yet] → Preserve browsing and replacement Explore, and explain explicit upstream setup for Propose and Apply.
-- [Prompt contracts do not guarantee model compliance] → Test assembled guidance and perform live acceptance of collaboration, attribution, redaction, and reports.
-- [Visual fidelity cannot always be inspected] → Disclose limitations and prefer a verified static storyboard.
-- [Existing panel tests have unresolved baseline failures] → Establish results on the supported Node version, distinguish regressions from baseline failures, and never rewrite expected output merely to obtain a pass.
+- Project context reaches several workflows; explicit Explore-only wording prevents accidental delegation or report behavior in other workflows.
+- A local skill override may ignore context; report effective provenance without claiming policy enforcement.
+- YAML source preservation requires stricter acceptance than a generic parser; reject unsupported or ambiguous input instead of normalizing it.
+- Concurrent Hosts may use different runtime caches; project/config locks must not be scoped solely to `cacheDir`.
+- A timeout does not cancel every filesystem primitive; publication must independently check operation validity and must not run as detached late work.
+- Automatic CLI updates can change command behavior; validate versions, retain last-good selections, and preserve opt-out and external-executable modes.
+- Existing shells retain older environments; preserve cached versions and explain new-shell behavior.
+- Managed context persists after removal; document that persistence and retain backups rather than silently reverting project configuration.
+- A successfully written block does not prove model compliance; verify both context integrity and representative official-Explore behavior.
 
 ## Migration Plan
 
-1. Implement private runtime management, process-local command exposure, the namespaced Explore provider, and executable injection while retaining panel routes and safety behavior. Remove the old non-panel registration in the same change.
-2. Update panel and dependency-dashboard Explore drafts, runtime diagnostics, upstream-skill availability guidance, metadata, defaults, inventory, documentation, and delta specifications together.
-3. Remove obsolete handwritten assets and updater infrastructure. Do not delete generated package copies by hand; let repository build and generation produce the corresponding removals.
-4. Treat existing `alwaysOn` configuration as obsolete: report it once and ignore it rather than restoring delegation or failing plugin mounting. Remove it from shipped defaults and schema. Document its replacement by scoped session controls.
-5. Preserve every user/project skill directory. Inventory conflicting legacy copies for guidance only. Do not delete a directory based on its name or byte similarity. User-requested cleanup requires inspecting the exact files and backing them up; official global skills remain independently managed by upstream initialization/update.
-6. Preserve the global npm CLI and its shims. Activate only the private standalone selection and its process-local DSH environment contribution. Do not migrate persistent PATH or shell startup files. Plugin removal stops scheduling, prevents late reactivation, releases the owned process-local contribution, and leaves cache versions, global installations, skills, projects, and reports intact.
-7. Test discovery, asset mapping, checksums, bounded extraction, version mismatch, cache ownership, lock contention, interrupted staging and metadata publication, Windows file-lock failures, corrupt current-state recovery, opt-out, invalid override, first-install failure, and last-good refresh behavior using disposable directories and mocked network/environment interfaces.
-8. Test PATH insertion before child creation, Windows environment-key handling, duplicate avoidance, selection changes, explicit child environments, unrelated contributor preservation, disposal, and old-shell behavior using isolated child processes. Verify that persistent PATH, shell startup files, and a fixture representing the global npm installation remain unchanged. Tests must not change the live Host PATH or user skill roots.
-9. In the dev profile, verify a newly launched DSH terminal and an agent command both resolve the selected managed version after readiness. Repeat after an update; verify the panel's absolute selection, retained old-shell behavior, and unchanged external-terminal/global npm resolution without restarting or reloading the host.
-10. Test provider resolution with official global `openspec-explore`, a project upstream copy, and a deliberate namespaced override. Verify absence of the old section, picker, and six-skill provider. Exercise collaboration and page suspension independently.
-11. Retain route authorization, workspace membership, traversal, process-timeout, review, archive, and cache tests. Add runtime-generation invalidation, coexistence, runtime-warning, and missing-upstream-skill cases. Check panel compatibility against the standalone CLI using throwaway workspaces.
-12. Verify a full multi-session lifecycle: two sessions launch commands and browse while a refresh succeeds or fails; one session cancels, an archive operation retains its selection, and plugin disposal occurs with work in flight. Confirm no duplicate refresh, leaked timer, cross-workspace result, late PATH reactivation, or weakened archive gate.
-13. After source inputs settle, format touched Markdown, build and generate once in repository-required order, then run affected suites and the configured batch gate. Run `pnpm gen:check` and repository validation; inspect generated diffs against source changes. Run setup/composition validators because setup inputs change. Do not lower test concurrency or bypass failures.
-14. Run strict OpenSpec validation after the lead writes the artifacts. Perform representative live acceptance for a visible feature, internal architecture investigation, substantive refinement, direct lookup, suspended collaboration, suspended pages, incompatible answer-page override, and static verification fallback.
-15. Release and roll out only through the repository's normal versioned procedure. Verify the selected runtime, DSH child-command exposure, namespaced Explore entry point, panel browsing, and guarded Archive behavior after rollout.
+1. Implement runtime management and absolute executable consumption under the finalized runtime contract.
+2. Remove old skill/provider/section registration, root guidance loading, old addenda, and picker registration.
+3. Add the source-preserving context manager, cross-cache-root locks, backups, ownership metadata, and optional bounded pre-step hook.
+4. Preserve official workflow names and local precedence. Update panel availability and context diagnostics without changing composer strings.
+5. Update only dashboard runtime observation, inventory, and related pin validation; preserve prompt handoff behavior.
+6. Remove obsolete assets and updater infrastructure through source changes and repository generation. Preserve user/project skills and existing global installations.
+7. Document configuration safety, synchronization triggers, conditional Explore behavior, independent report controls, persistent blocks/backups, and runtime recovery.
+8. Verify runtime lifecycle, YAML source preservation, rejected inputs, concurrent edits, backup failures, lock contention across differing cache roots, timeout, cancellation, workspace switching, and disposal using disposable fixtures.
+9. Verify panel routes, authorization, generation isolation, snapshots, literal drafts, missing-skill and context states, and archive safeguards without weakening existing expectations.
+10. Reproduce the full multi-session lifecycle: same-project and different-project sessions, runtime refresh success/failure, concurrent pre-step sync, workspace switch, cancellation, an in-flight archive, and disposal. Confirm no cross-workspace result, late configuration write, duplicate mutation, or PATH reactivation.
+11. Verify actual new DSH terminal and agent-command resolution in the dev host while preserving old-shell behavior and external-terminal/global npm state.
+12. Exercise official Explore with managed context, local overrides, fresh follow-ups, suspension/resumption, Codex failure, compatible/incompatible answer-page policies, and verification fallback.
+13. After source inputs settle, run the repository's required formatting, build, generation, affected checks, drift checks, setup validation, and strict OpenSpec validation. Record concrete conformance evidence before release.
 
-Runtime rollback selects the validated last-good cache version and updates future DSH child environments without touching projects or npm. Plugin rollback uses a corrective repository release with regenerated outputs. No persistent PATH cleanup is required because the plugin creates none. Cache deletion and user-skill cleanup remain separate explicit user actions.
+Runtime rollback uses a validated retained selection. Plugin rollback uses the normal corrective-release procedure. Context restoration and cache cleanup remain separate explicit actions; plugin removal leaves context blocks, backups, cached releases, project files, and user skills intact.

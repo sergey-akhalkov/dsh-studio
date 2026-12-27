@@ -2,6 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import { readdirSync, realpathSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { currentOpenSpecCli } from './cli-context.js';
 /** Time one `openspec list` call may take before its process tree is killed. */
 export const LIST_TIMEOUT_MS = 60_000;
 /** Time one `openspec archive` call may take before its process tree is killed. */
@@ -178,19 +179,22 @@ function windowsArgument(value) {
 function runCli(workspace, args, label, timeout = {
     ms: LIST_TIMEOUT_MS,
     message: TIMEOUT_MESSAGE,
-}) {
+}, executable) {
     const windows = process.platform === 'win32';
-    const file = windows ? (process.env.ComSpec ?? 'cmd.exe') : 'openspec';
+    const shellShim = windows && executable === undefined;
+    const file = executable ?? (shellShim ? (process.env.ComSpec ?? 'cmd.exe') : 'openspec');
     // Every request-derived name is a quoted token: no shell metacharacter in a
     // CLI-reported name can execute a second command.
-    const command = windows
+    const command = shellShim
         ? ['/d', '/s', '/c', `openspec ${args.map(windowsArgument).join(' ')}`]
         : [...args];
     return new Promise((resolve, reject) => {
         const child = spawn(file, command, {
             cwd: workspace,
             stdio: ['ignore', 'pipe', 'pipe'],
-            ...(windows ? { windowsHide: true, windowsVerbatimArguments: true } : { detached: true }),
+            windowsHide: windows,
+            ...(shellShim ? { windowsVerbatimArguments: true } : {}),
+            ...(!windows ? { detached: true } : {}),
         });
         let stdout = '';
         let stderr = '';
@@ -233,7 +237,9 @@ function runCli(workspace, args, label, timeout = {
             if (timedOut)
                 return;
             finish(() => reject(new Error(error.code === 'ENOENT'
-                ? MISSING_CLI_MESSAGE
+                ? executable === undefined
+                    ? MISSING_CLI_MESSAGE
+                    : `The selected OpenSpec runtime executable was not found: ${executable}`
                 : `\`openspec ${label}\` could not run: ${error.message}`)));
         });
         child.on('close', (code) => {
@@ -267,6 +273,7 @@ function runCli(workspace, args, label, timeout = {
  * @throws a readable error for a missing CLI, no local root, a timeout, or malformed output.
  */
 export async function runOpenSpecJson(workspace, args, label, rootOf = reportedRoot) {
+    const selection = currentOpenSpecCli();
     let isDirectory = false;
     try {
         isDirectory = statSync(join(workspace, 'openspec')).isDirectory();
@@ -276,9 +283,9 @@ export async function runOpenSpecJson(workspace, args, label, rootOf = reportedR
     }
     if (!isDirectory)
         throw new Error(NO_LOCAL_ROOT_MESSAGE);
-    if (!cliOnPath())
+    if (selection === undefined && !cliOnPath())
         throw new Error(MISSING_CLI_MESSAGE);
-    const output = await runCli(workspace, args, label);
+    const output = await runCli(workspace, args, label, undefined, selection?.executable);
     let parsed;
     try {
         parsed = JSON.parse(output);
@@ -300,6 +307,7 @@ export async function runOpenSpecJson(workspace, args, label, rootOf = reportedR
  * @throws a readable error for a missing CLI, no local root, a timeout, or a failed archive.
  */
 export async function archiveWorkspaceChange(workspace, name) {
+    const selection = currentOpenSpecCli();
     // cmd.exe expands `%VAR%` even inside quotes, so a CLI-reported name that is
     // not a plain slug must be refused before it reaches the shell.
     requireSafeCliName(name, 'change');
@@ -312,12 +320,12 @@ export async function archiveWorkspaceChange(workspace, name) {
     }
     if (!isDirectory)
         throw new Error(NO_LOCAL_ROOT_MESSAGE);
-    if (!cliOnPath())
+    if (selection === undefined && !cliOnPath())
         throw new Error(MISSING_CLI_MESSAGE);
     await runCli(workspace, ['archive', name, '--yes'], 'archive', {
         ms: ARCHIVE_TIMEOUT_MS,
         message: ARCHIVE_TIMEOUT_MESSAGE,
-    });
+    }, selection?.executable);
 }
 function isMissing(error) {
     const code = error?.code;
@@ -836,7 +844,7 @@ function defaultGitRunner(args, cwd) {
 /**
  * List the workspace's changes with the file facts the panel renders.
  *
- * `changes` stays the active-only legacy list the apply picker reads; archived
+ * `changes` stays the active-only list; archived
  * rows travel only in `archived`, and `counts` makes the root header complete
  * before the Specs segment has ever loaded.
  * @param workspace - absolute session working directory.

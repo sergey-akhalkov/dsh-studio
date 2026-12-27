@@ -1,7 +1,7 @@
 {
   "name": "@dsh-studio/plugin-openspec",
   "version": "11.0.0-rc28",
-  "description": "OpenSpec spec-driven workflow: the six core OpenSpec skills packaged on demand from a pinned upstream release, an always-on change-delegation rule that sends change research and authoring to the configured Codex route, plus a read-only right-sidebar panel for the workspace's active and archived changes, capability specs, specification history and git provenance, with the openspec CLI as a documented prerequisite",
+  "description": "OpenSpec spec-driven workflow: a private managed official standalone CLI runtime with DSH child-process exposure, automatic project-context guidance for the official Explore skill, and a read-only right-sidebar panel for changes, capability specs, history and git provenance",
   "license": "MIT",
   "icon": "./icon.svg",
   "type": "module",
@@ -30,32 +30,43 @@
     "lib/change-list.d.ts",
     "lib/change-detail.js",
     "lib/change-detail.d.ts",
+    "lib/runtime.js",
+    "lib/runtime.d.ts",
+    "lib/process.js",
+    "lib/process.d.ts",
+    "lib/environment.js",
+    "lib/environment.d.ts",
+    "lib/cli-context.js",
+    "lib/cli-context.d.ts",
+    "lib/explore-context.js",
+    "lib/explore-context.d.ts",
+    "lib/explore-guidance.js",
+    "lib/explore-guidance.d.ts",
+    "lib/explore-sync.js",
+    "lib/explore-sync.d.ts",
+    "lib/workflows.js",
+    "lib/workflows.d.ts",
+    "lib/rulebook.js",
+    "lib/rulebook.d.ts",
     "lib/client.js",
     "cordis.patch.yml",
     "cordis.fragment.yml",
-    "assets/openspec/LICENSE",
-    "assets/guidance/task-lanes.md",
-    "assets/guidance/explore-handoff.md",
-    "assets/guidance/change-delegation.md",
-    "assets/openspec/openspec-apply-change/SKILL.md",
-    "assets/openspec/openspec-archive-change/SKILL.md",
-    "assets/openspec/openspec-explore/SKILL.md",
-    "assets/openspec/openspec-propose/SKILL.md",
-    "assets/openspec/openspec-sync-specs/SKILL.md",
-    "assets/openspec/openspec-update-change/SKILL.md",
-    "openspec.lock.json"
+    "assets/guidance/explore-context.md"
   ],
   "engines": {
     "dsh": ">=0.4.0-rc.1"
+  },
+  "dependencies": {
+    "fflate": "0.8.3",
+    "yaml": "2.9.1"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.3.0"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.3.0",
-    "@deepseek-ai/dsh-client-ui-primitives": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-skill": "0.4.0-rc.1",
-    "@deepseek-ai/dsh-system-prompt": "0.4.0-rc.1"
+    "@deepseek-ai/dsh-agent": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-primitives": "0.4.0-rc.1"
   },
   "dsh": {
     "bundle": {
@@ -64,9 +75,6 @@
     "client": {
       "platform": "web",
       "immediately": true,
-      "inject": [
-        "@deepseek-ai/dsh-client-ui-commands"
-      ],
       "external": [
         "@deepseek-ai/dsh-client-ui-primitives"
       ]

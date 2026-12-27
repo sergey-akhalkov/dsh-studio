@@ -92,10 +92,7 @@ function privateBodyData(text) {
  */
 const DEPENDENTS = new Map([['dsh-engine', ['nuphus-mcp']]]);
 /** Inventory rows that must be checked, assessed, and updated together. */
-const LINKED_ROWS = new Map([
-    ['openspec-assets', ['openspec-assets', 'openspec-cli']],
-    ['openspec-cli', ['openspec-assets', 'openspec-cli']],
-]);
+const LINKED_ROWS = new Map();
 /** The Codex fork files the rebase script three-way merges. */
 const CODEX_FORK_TRACKED = [
     'packages/plugin-codex-subagent/lib/index.js',
@@ -190,23 +187,11 @@ const NOTICE_CODEX_PIN = {
     before: 'pinned npm release `@openai/codex` `',
     after: '`',
 };
-const OPENSPEC_LOCK = 'packages/plugin-openspec/openspec.lock.json';
 const PONYTAIL_LOCK = 'packages/plugin-ponytail/ponytail.lock.json';
-const DOCS_INSTALL = 'docs/install.md';
 const INSTALL_PS1 = 'install.ps1';
 const DSH_JSON = 'dsh.json';
 const CODEX_README = 'packages/plugin-codex-subagent/README.md';
 const DOCS_CODEX = 'docs/codex-subagent.md';
-const OPENSPEC_SCRIPT = {
-    kind: 'script',
-    program: 'pnpm',
-    args: ({ target }) => [
-        'openspec:update',
-        '--version',
-        target,
-    ],
-    label: ({ target }) => `pnpm openspec:update --version ${target}`,
-};
 const PONYTAIL_SCRIPT = {
     kind: 'script',
     program: 'pnpm',
@@ -242,8 +227,6 @@ function commandVerify(program, args, label = `${program} ${args.join(' ')}`) {
 }
 /** One individual verification per inventory row, run after the global gate. */
 const VERIFIES = {
-    'openspec-assets': vitestVerify('packages/plugin-openspec/test/skill-provider.test.ts'),
-    'openspec-cli': vitestVerify('packages/plugin-openspec/test/skill-provider.test.ts'),
     'ponytail-assets': vitestVerify('packages/plugin-ponytail/test'),
     'answer-me-with-html': vitestVerify('packages/plugin-answer-page/test'),
     'huashu-design': vitestVerify('packages/plugin-huashu-design/test'),
@@ -264,22 +247,6 @@ const VERIFIES = {
     python: commandVerify('python', ['--version']),
     ffmpeg: commandVerify('ffmpeg', ['-version']),
 };
-const OPENSPEC_DOCS_PINS = [
-    {
-        path: DOCS_INSTALL,
-        before: 'npm install -g @fission-ai/openspec@',
-        after: '\n',
-        all: true,
-        optional: true,
-    },
-];
-function openspecInventoryPins(from) {
-    return [
-        { row: 'openspec-assets', before: 'pinned: ', after: '\n', from },
-        { row: 'openspec-cli', before: 'pinned: ', after: '\n', from },
-        { before: 'command: "npm install -g @fission-ai/openspec@', after: '"', from },
-    ];
-}
 const CODEX_DOC_PINS = [
     docPin('README.md', 'ships `@openai/codex` ', ';', { optional: true }),
     docPin('README.md', 'runs `@openai/codex` ', ' and', { optional: true }),
@@ -308,34 +275,6 @@ function inventoryRangePin(row, before, after, openAfter) {
 }
 /** The one exact procedure per inventory row; unsupported rows refuse atomically. */
 const PROCEDURES = new Map([
-    {
-        row: 'openspec-assets',
-        documents: [{ path: OPENSPEC_LOCK, before: '"version": "', after: '"' }],
-        inventory: openspecInventoryPins('openspec-assets'),
-        steps: REPO_STEPS,
-        commands: [OPENSPEC_SCRIPT],
-        script: 'openspec:update',
-    },
-    {
-        row: 'openspec-cli',
-        documents: OPENSPEC_DOCS_PINS,
-        inventory: openspecInventoryPins('openspec-cli'),
-        steps: REPO_STEPS,
-        commands: [
-            {
-                kind: 'machine',
-                program: 'npm',
-                args: ({ target }) => [
-                    'install',
-                    '-g',
-                    `@fission-ai/openspec@${target}`,
-                ],
-                label: ({ target }) => `npm install -g @fission-ai/openspec@${target}`,
-            },
-            OPENSPEC_SCRIPT,
-        ],
-        script: 'openspec:update',
-    },
     {
         row: 'ponytail-assets',
         documents: [{ path: PONYTAIL_LOCK, before: '"version": "', after: '"' }],
@@ -2645,8 +2584,6 @@ function dependencyOwnedPath(report, path) {
         if (procedure.documents.includes(path))
             return true;
         const owned = {
-            'openspec-assets': ['packages/plugin-openspec/'],
-            'openspec-cli': ['packages/plugin-openspec/'],
             'ponytail-assets': ['packages/plugin-ponytail/'],
             'answer-me-with-html': ['packages/plugin-answer-page/'],
             'codex-fork': ['packages/plugin-codex-subagent/'],

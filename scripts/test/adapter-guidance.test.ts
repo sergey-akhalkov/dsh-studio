@@ -72,12 +72,12 @@ describe('setup lazy MCP default', () => {
   })
 })
 
-describe('setup change-delegation defaults', () => {
+describe('retired OpenSpec guidance defaults', () => {
   const defaults = parseDefaults(
     readFileSync(join(repoRoot, 'packages', 'setup', 'defaults.yml'), 'utf8'),
   )
 
-  it('ships no Workflows row and mounts the rule on the OpenSpec row', () => {
+  it('ships no retired delegation row or OpenSpec skill mount', () => {
     const codex = defaults.find((entry) => entry.id === 'dsh-studio-codex-subagent')
     expect(codex).toBeUndefined()
     const workflows = defaults.find((entry) => entry.id === 'dsh-studio-workflows')
@@ -87,9 +87,6 @@ describe('setup change-delegation defaults', () => {
       | Array<{ id: string; mounted?: Record<string, string> }>
       | undefined
     expect(rows?.find((row) => row.id === 'workflows')).toBeUndefined()
-    expect(rows?.find((row) => row.id === 'openspec')?.mounted).toEqual({
-      section: 'dsh-studio:change-delegation',
-      skill: 'openspec-propose',
-    })
+    expect(rows?.find((row) => row.id === 'openspec')).toBeUndefined()
   })
 })

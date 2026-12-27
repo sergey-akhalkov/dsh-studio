@@ -2,11 +2,6 @@ export const INVENTORY = {
     "version": 1,
     "prerequisiteCoverage": [
         {
-            "id": "openspec-cli",
-            "document": "docs/install.md",
-            "command": "npm install -g @fission-ai/openspec@1.15.0"
-        },
-        {
             "id": "uv",
             "document": "docs/install.md",
             "command": "`uv` on `PATH`"
@@ -96,63 +91,33 @@ export const INVENTORY = {
     },
     "rows": [
         {
-            "id": "openspec-assets",
-            "name": "OpenSpec assets",
+            "id": "openspec-runtime",
+            "name": "OpenSpec runtime",
             "usedBy": "OpenSpec",
-            "group": "bundled",
-            "shape": "release",
-            "pinned": "1.15.0",
+            "group": "runtime",
+            "shape": "presence",
+            "pinned": null,
             "source": {
                 "kind": "github",
                 "repository": "Fission-AI/OpenSpec"
             },
             "owner": {
-                "document": "packages/plugin-openspec/openspec.lock.json",
-                "field": "upstream.version"
-            },
-            "update": {
-                "class": "script",
-                "command": "pnpm openspec:update --version {target}",
-                "followUp": [
-                    "Set the `openspec-assets` entry in `packages/plugin-dependencies/dependencies.yml` to `{target}` before regenerating.",
-                    "Set the `openspec-cli` entry, its `prerequisiteCoverage` command (`npm install -g @fission-ai/openspec@{target}`), and the documented install command in `docs/install.md` to `{target}`.",
-                    "Run `pnpm gen` and `pnpm build`.",
-                    "Run `pnpm validate:repo`.",
-                    "Commit the regenerated assets and lock, then release the version."
-                ]
-            },
-            "risk": "The generated skill set changes; review the skill bodies and the documented CLI version together."
-        },
-        {
-            "id": "openspec-cli",
-            "name": "OpenSpec CLI",
-            "usedBy": "OpenSpec",
-            "group": "runtime",
-            "shape": "release",
-            "pinned": "1.15.0",
-            "source": {
-                "kind": "npm",
-                "package": "@fission-ai/openspec"
-            },
-            "owner": {
-                "document": "docs/install.md",
-                "field": "documented install command"
+                "document": "docs/openspec.md",
+                "field": "Runtime configuration"
             },
             "update": {
                 "class": "machine",
-                "command": "npm install -g @fission-ai/openspec@{target}",
+                "command": "Change the OpenSpec plugin runtime configuration or retry its readiness",
                 "followUp": [
-                    "Set the `openspec-cli` entry in `packages/plugin-dependencies/dependencies.yml` to `{target}` before regenerating.",
-                    "Set the `openspec-assets` entry in the same inventory to `{target}` and run `pnpm openspec:update --version {target}` so the vendored assets and lock match.",
-                    "Update the documented command in `docs/install.md` and the `prerequisiteCoverage` command to `npm install -g @fission-ai/openspec@{target}`.",
-                    "Run `pnpm gen`, `pnpm build`, and `pnpm validate:repo`."
+                    "Use the OpenSpec plugin's runtime settings, override, or opt-out; the dashboard only observes the selected runtime.",
+                    "Runtime updates activate without editing this inventory or releasing the setup."
                 ]
             },
-            "risk": "The CLI and the vendored skills must stay one version; a mismatch changes the skill behavior.",
+            "risk": "The dashboard observes the plugin's selected runtime; an ambient global npm command or a different external terminal version does not describe that selection.",
             "presence": {
                 "command": "openspec",
                 "locations": [
-                    "path"
+                    "managed-runtime"
                 ]
             }
         },

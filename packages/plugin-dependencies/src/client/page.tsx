@@ -45,6 +45,12 @@ export interface DependenciesViewProps {
 }
 
 function presenceText(presence: PresenceFact, t: Translate): string {
+  if (presence.detail !== undefined) return presence.detail
+  if (presence.state === 'installed' && presence.version !== undefined) {
+    const source =
+      presence.source === 'external' ? t('env.runtimeExternal') : t('env.runtimeManaged')
+    return t('env.runtime', { version: presence.version, source })
+  }
   if (presence.state === 'installed') {
     return presence.path === undefined
       ? t('presence.installed')
@@ -85,6 +91,22 @@ function envSubline(row: WireRow, t: Translate): string {
     })}`
   }
   const presence = row.presence
+  if (presence?.detail !== undefined) {
+    if (presence.state === 'installed' && presence.version !== undefined) {
+      const source =
+        presence.source === 'external' ? t('env.runtimeExternal') : t('env.runtimeManaged')
+      const warning = presence.detail.includes('Update warning:')
+        ? ` · ${t('env.runtimeWarning')}`
+        : ''
+      return `${t('env.runtime', { version: presence.version, source })}${warning}`
+    }
+    return presence.detail
+  }
+  if (presence?.state === 'installed' && presence.version !== undefined) {
+    const source =
+      presence.source === 'external' ? t('env.runtimeExternal') : t('env.runtimeManaged')
+    return t('env.runtime', { version: presence.version, source })
+  }
   if (presence?.state === 'installed') {
     return presence.path === undefined
       ? t('env.presenceFound')

@@ -1,190 +1,315 @@
 # OpenSpec
 
 [OpenSpec](https://github.com/Fission-AI/OpenSpec) is an AI-native system for spec-driven development:
-a change proposal carries its proposal, spec deltas, design, and tasks, and the skills walk the agent
-from proposal to implementation, spec sync, and archive. Upstream is MIT licensed, copyright (c) 2024
+a change proposal carries its proposal, spec deltas, design, and tasks, and the workflow skills walk the
+agent from proposal to implementation, spec sync, and archive. Upstream is MIT licensed, copyright (c) 2024
 OpenSpec Contributors.
 
-`@dsh-studio/plugin-openspec` packages the six core OpenSpec skills for DeepSeek Harness. It ships the
-skills only: the `openspec` CLI is a machine prerequisite, and the setup never installs, pins, or
-vendors it.
+`@dsh-studio/plugin-openspec` is the DeepSeek Harness integration for OpenSpec. It privately manages the
+official standalone OpenSpec CLI, keeps Explore guidance in an existing project's OpenSpec configuration,
+and contributes one read-only right-sidebar panel. It does **not** ship or register OpenSpec workflow
+skills, a skill provider, an alias or replacement command such as `/openspec-apply`, an always-on prompt
+section, or a root-guidance prompt loader.
 
-## What the plugin ships
+## Official workflow skills
 
-The catalog lists six on-demand skills, so every session of the profile can use the workflow without
-copying files into a project:
+The official OpenSpec workflow skills — `openspec-explore`, `openspec-propose`,
+`openspec-apply-change`, `openspec-update-change`, `openspec-sync-specs`, and
+`openspec-archive-change` — are independent upstream skills. They are not part of this plugin. Install
+and update them explicitly through the official upstream OpenSpec tooling; the plugin never installs,
+rewrites, deletes, or overrides them, and never runs `openspec init` or `openspec update` on its own.
 
-- `openspec-propose` — create a change proposal with all its planning artifacts in one step.
-- `openspec-explore` — think through an idea before it becomes a change proposal.
-- `openspec-apply-change` — implement a change proposal's tasks.
-- `openspec-update-change` — revise an existing proposal's planning artifacts.
-- `openspec-sync-specs` — merge a proposal's spec updates into the main specs.
-- `openspec-archive-change` — archive a finished change proposal.
+Normal DSH user and project skill precedence applies. A project or user skill can replace an official
+skill; the panel reports the effective skill as missing or locally overridden and never repairs it
+automatically. Existing local copies are user-owned: update or remove them through your own tooling.
+The repository requirements workflow uses the installed official skills when available and otherwise
+follows the same proposal -> design/delta specs/tasks -> apply -> sync -> archive flow manually; this
+plugin does not supply the skills.
 
-The propose, update-change, and apply-change bodies also append a short plugin-owned "Task lanes"
-addendum before the adapter note. It defines an execution lane as a top-level task group with
-disjoint owned paths and fixes the lane shape at plan time: each level-2 heading names its owned
-paths, or `tasks.md` states one single-lane reason that is a work constraint — a shared hot file,
-generated output, or a serial gate — never the task-review or archive process. Before the first
-implementation task, apply reads those headings once and assigns each independent lane to a worker
-or records its serial decision, with no new tool or state. Shared files, generated output, and the
-full repository gate stay in a serial tail. `openspec-sync-specs` and `openspec-archive-change` add no
-guidance of their own, and no project `openspec/config.yaml` rule is needed. `openspec-explore`
-carries its own addendum instead, described below.
+## Managed runtime
 
-The full skill bodies load only when the model or a user invokes one; the catalog carries the
-descriptions. The plugin writes no files. It registers one always-on prompt section,
-`dsh-studio:change-delegation` (order 130), carrying the delegation rule for OpenSpec change work;
-the section is on by default, and the row option `alwaysOn: false` disables it while keeping the six
-skills. The plugin has no other configuration. A project or user skill with the same name wins over
-the packaged one, which is why stale local copies must be removed as described below.
+The plugin manages the official standalone OpenSpec CLI privately in a per-user cache. On start, and
+periodically afterwards, it discovers the newest complete stable release for the host platform from the
+official `Fission-AI/OpenSpec` GitHub releases, requires the platform asset to be listed in that
+release's `SHA256SUMS`, downloads the archive, verifies its SHA-256, safely extracts the executable and
+license, probes the candidate with `--version`, writes an immutable versioned copy, and only then
+publishes the selection. There is no automatic npm fallback and no global installation.
 
-## Explore handoff
+Supported standalone assets are Windows x64 and arm64, macOS x64 and arm64, and Linux x64 and arm64 on
+glibc or musl. An unsupported platform reports the `unsupported` runtime phase; an explicit native
+executable override can still be configured. Runtime requests use HTTPS GitHub release hosts only,
+with bounded redirects, response sizes, archive expansion, entry count, fetch time, and version-probe
+time. Archives with unsafe, duplicate, linked, or unsupported entries are rejected. A checksum mismatch
+or failed version probe rejects the candidate without replacing the current selection.
 
-`openspec-explore` carries a second plugin-owned addendum,
-`packages/plugin-openspec/assets/guidance/explore-handoff.md`, loaded only with that skill. Unless
-the user has suspended delegation, it overrides "The Stance" and "Planning a Change" for the first
-substantive answer; every other explore guardrail still applies, so explore still never implements.
+### Cache roots and layout
 
-- A pure fact lookup is answered directly.
-- A substantive question starts a read-only, text-only `subagent_codex` with the redacted request
-  verbatim in its original language plus an evidence pack. `Facts` holds workspace-verifiable claims
-  anchored to `path:line-line`, a command with its observable output, or a quote; `Constraints` is
-  sourced; `Open questions` holds questions only. Unverifiable claims, analysis, recommendations,
-  preferences, rankings, option comparisons, and proposed designs stay out. The child writes
-  nothing.
-- The returned Codex answer appears verbatim under one line naming Codex, followed by separately
-  identified lead commentary and the report link. The 2-3 line limit applies only to that lead
-  commentary and link, not to the quotation or its attribution. Follow-ups start a fresh
-  `subagent_codex` call carrying the prior answer and the new request, because the native Codex tool
-  executes one task per call and has no continuation.
-- While answer pages are active, the lead produces one self-contained HTML report with
-  `answer-me-with-html` for each substantive investigation, including when the reply contains
-  delegated research. An explicit page or visual explanation request overrides automatic exclusions.
-  Without one, fact lookups, unchanged minor clarifications (even when explaining a flow or state
-  sequence), plain-text-only requests, and suspended pages stay in text and leave existing reports
-  untouched; an explicit request still updates the existing path without resuming automatic pages.
-  The report separates findings, proposals, and open questions and is the lead's work, not Codex's.
-- Every message to the child replaces credentials, tokens, keys, and other secrets with synthetic
-  markers, including a secret first supplied in a follow-up; the selected model names each redaction
-  without repeating the value (raw exposure to the child is disclosure).
-- `stop change delegation` or `normal mode` ends `subagent_codex` use for the session; the report
-  policy still applies. `stop answer pages` independently suspends automatic
-  pages — including new Explore investigations and updates to existing reports — for the rest of the
-  session; an explicit one-off page request still renders that reply without resuming automatic
-  pages. If Codex fails or is unavailable, the lead reports the failure in one line and answers as
-  itself in the user's language, without attributing the answer or report to Codex. These fallback
-  and visual-report rules apply even with `alwaysOn: false`.
-- Before writing any report, the lead checks that the resolved `answer-me-with-html` supplies a
-  compatible offline adapter policy covering offline rendering, workspace-confined writes, and
-  bounded Explore prototypes. Project and user skill precedence is preserved. With the compatible
-  installed skill, the lead uses its standard renderer via `scripts/am.mjs`; a local override or a
-  missing/incompatible policy is never bypassed by calling another renderer directly. If the
-  skill is missing, incompatible, or the runtime is unsupported, or rendering fails after the
-  permitted retries, the lead preserves the chat answer, writes no report, states that no report was
-  produced, leaves an existing report unchanged, and omits missing or stale links and cards.
-- As a narrow Explore exception, the lead may write only the report draft, rendered HTML, and
-  renderer state under `<workspace>/.tmp/answers/` without separate confirmation. The Codex child
-  writes nothing, including those temporary files. Neither agent implements the proposal, installs
-  dependencies, or edits project source, configuration, application data, or OpenSpec artifacts for a
-  report; all other Explore restrictions remain.
-- When a proposed interface, interaction, state transition, or visible outcome benefits from a
-  demonstration, the report includes a clearly labelled illustrative prototype matched to the
-  project's layout, controls, typography, colors, and interaction patterns, using synthetic data,
-  hardcoded manually navigable states, animated transitions, and background states shown without
-  execution. It is labelled as proposed behavior using demonstration data, distinct from existing
-  features. Architecture, refactoring, or internal APIs without meaningful user-visible behavior use
-  diagrams or text with no prototype.
-- Where possible, the lead opens the report, checks readability, clipping, overlap, controls,
-  transitions, and return paths, and compares its appearance with project references. Detected
-  display or interaction defects are corrected in the draft, re-rendered at the same path, and
-  rechecked before presentation. If inspection is unavailable or a defect remains
-  unresolved/uncheckable, the lead prefers a verified static storyboard, discloses defects and
-  limits, and never presents a known defective or unchecked result as verified.
-- The lead keeps one report path per investigation. Material refinements or explicit page requests
-  for the same investigation update the draft and prototype at the existing paths, repeat checks,
-  and never create a second report. Minor clarifications and suspended automatic pages leave the
-  artifacts untouched unless a page is explicitly requested; separate investigations use distinct
-  slugs. A failed refinement leaves the old report unchanged, preserves the updated chat answer,
-  states that no updated report was produced, and omits stale links and cards.
+| Platform | Default private cache root                        |
+| -------- | ------------------------------------------------- |
+| Windows  | `%LOCALAPPDATA%/dsh-studio/openspec`              |
+| macOS    | `~/Library/Caches/dsh-studio/openspec`            |
+| Linux    | `${XDG_CACHE_HOME:-~/.cache}/dsh-studio/openspec` |
 
-### Live acceptance cases
+An explicit absolute `cacheDir` replaces that root. The plugin keeps:
 
-Run these in a throwaway profile or dev host, never the live Desktop profile, and record the observed
-result or environmental limitation in the change's acceptance evidence:
+- `versions/<platform-arch[-libc]>/<version>/` with the immutable `openspec` or `openspec.exe` and its
+  upstream `LICENSE` when present. Each update writes a new version directory and leaves earlier
+  version directories in place.
+- `state.json` with the current selection, a last-good selection, their cache-relative paths, SHA-256
+  digests, and a generation number.
+- `staging/` for unpublished candidates and `.lock` for serializing runtime publishers.
+- `project-context/<workspace-key>/<config-key>/` for ownership metadata and configuration backups.
 
-1. **User-facing interaction.** Ask a substantive Explore question that proposes a new visible
-   interaction. Confirm one offline report under `.tmp/answers/`, a prototype matching the project's
-   visual patterns, forward and return paths, a visibly labelled synthetic demonstration, complete
-   Codex quotation with separate lead commentary and matching card/link, and sanitized draft and
-   embedded `#am-source`.
-2. **Internal architecture investigation.** Ask about an internal architecture or refactoring with no
-   meaningful user-visible outcome. Confirm the report uses diagrams or text and omits the interface
-   prototype.
-3. **Material refinement.** Change a constraint in the same investigation. Confirm the existing
-   draft and HTML are updated at the same path, the affected prototype states are rechecked, and no
-   second report is created.
-4. **Same flow clarification, without and with an explicit HTML request.** With automatic pages
-   active and an existing report, ask to repeat the proposed state sequence without changing the
-   proposal. Confirm a text-only reply and unchanged draft and HTML. Repeat the request explicitly
-   asking for HTML; confirm rendering, renewed checks, and presentation at the same path without a
-   second report.
-5. **Suspension independence.** Say `stop answer pages` and continue with a substantive change and a
-   new substantive investigation in the same session; confirm automatic pages, reports, refinements,
-   and new investigations stay suppressed, while an explicit one-off page request still renders
-   without resuming automatic pages. Confirm `stop change delegation` or `normal mode` leaves the
-   visual-report policy active.
-6. **Disabled Answer Page plugin and incompatible local override.** Repeat a substantive
-   investigation and a refinement with a previous report first when the plugin is disabled and the
-   skill is unavailable, then with a same-name project or user skill lacking the compatible adapter
-   policy. Confirm local precedence, no report writes, preserved chat answer, an explicit statement
-   that no report was produced, and no missing or stale link or card; the previous report stays
-   unchanged.
-7. **Unavailable or defective inspection.** Exercise unavailable interactive inspection, rendering
-   failure, and a working prototype with a clipped final-state label. Confirm correction and renewed
-   inspection, or the documented verified static-storyboard fallback and disclosure of unresolved
-   defects; never confirm a known defective result as verified or present a missing or stale report.
+Local recovery runs at startup before any network work. It validates `current` first and then
+`lastGood`: the path must stay inside the cache, be a regular non-linked file, match its recorded
+SHA-256, and report its recorded version. A valid last-good copy is adopted and becomes current. If
+neither validates, the runtime is unavailable until a later update succeeds. A failed update keeps a
+usable selection and records the error instead of downgrading it. A malformed state record is rejected.
 
-## Prerequisite: the OpenSpec CLI
+The interval timer checks for updates every `updateIntervalHours` (default 6). An initial update starts
+asynchronously when `autoInstall` is enabled and no explicit executable is configured.
 
-`openspec` must be on the PATH of the Harness process. Install the release the skills are pinned to:
+## Runtime configuration
 
-```sh
-npm install -g @fission-ai/openspec@1.15.0
-openspec --version
+The `dsh-studio-openspec` row accepts these options. A profile patch replaces the whole `config` object,
+so restate every value the row needs.
+
+| Option                | Default  | Meaning                                                                                                                                                                                          |
+| --------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `autoInstall`         | `true`   | Download and update the managed runtime. `false` disables managed downloads and updates; an already-validated cached selection remains usable.                                                   |
+| `cacheDir`            | OS root  | Absolute directory for the managed runtime, metadata, and backups. A non-absolute value is a configuration error.                                                                                |
+| `executable`          | omitted  | Absolute path to a native regular executable, not a symlink or shell shim (`.cmd`, `.bat`, `.ps1`), that reports a valid `--version`. Invalid values are a configuration error with no fallback. |
+| `updateIntervalHours` | `6`      | Period between managed update checks; a finite number from 1 to 168.                                                                                                                             |
+| `alwaysOn`            | obsolete | Tolerated only for old profile patches: the plugin logs one diagnostic and ignores it.                                                                                                           |
+
+```yaml
+- id: dsh-studio-openspec
+  config:
+    autoInstall: true
+    cacheDir: <absolute-cache-directory>
+    updateIntervalHours: 6
 ```
 
-Without the CLI, the Harness still starts and the catalog still lists the skills; the first command
-fails with a "command not found" error, and the skill's adapter note repeats the install command. A
-different CLI release can run the same skill text, but its command surface may drift; this repository
-refreshes the skills through a release, never at runtime.
+Add `executable` to use a native executable you manage yourself. The plugin then validates and uses
+that override for Host and panel operations instead of a managed selection; it does not add the
+override's directory to the Host `PATH`. An invalid override reports a configuration error and never
+falls back to the managed runtime or to a global `openspec` command. An invalid `cacheDir` or
+`updateIntervalHours` is also a configuration error.
 
-## Specs live in each workspace
+To opt out of managed downloads while keeping the plugin, set `autoInstall: false`; to stop the plugin
+entirely, disable its row or uninstall its bundle. The legacy `alwaysOn` setting is not an opt-out: it
+is ignored.
 
-The skills keep OpenSpec's project-local model: the nearest `openspec/` root in the workspace owns
-its specs and changes. This setup has no global or shared spec root.
+## How the CLI resolves
 
-- First use in a workspace: run `openspec init --tools none` at the workspace root. That creates
-  `openspec/specs`, `openspec/changes`, and `openspec/config.yaml` without installing skills into the
-  project.
-- Do not run the skill-installing init variant: the skills are already global, and project copies
-  shadow the packaged set and drift on every OpenSpec update.
-- A workspace that ran the skill-installing init before adopting this bundle has
-  `.dsh/skills/openspec-*`. After installing the bundle and restarting the Harness once (so the
-  recomposed profile mounts the new row), delete those directories:
+Host and panel operations always call the selected executable by its absolute path, never through
+ambient `openspec` resolution. For a managed selection, the plugin also prepends the currently selected
+managed directory to the Host process `PATH`. Newly launched DSH commands, agents, and terminals
+inherit that environment and resolve the selected managed CLI. Already-running shells keep their
+inherited environment and can still access retained version directories; opening a new DSH terminal
+picks up the current selection.
 
-```powershell
-Remove-Item -Recurse -Force .dsh\skills\openspec-*
+The plugin makes no persistent `PATH`, shell-profile, or external-terminal changes and does not modify
+the existing global npm OpenSpec 1.15.0 installation or its shims. Shell aliases, functions, startup
+configuration, command caches, and explicit environment overrides can still change resolution. A shell
+outside DSH, or one started before the selection changed, can therefore still resolve a different
+`openspec`. An explicit native `executable` override leaves the Host `PATH` unchanged as well.
+
+A runtime selection change invalidates CLI-derived panel reads. A Host operation bound to the previous
+generation fails as stale, and a response produced before the change cannot populate the new
+generation.
+
+## Projects and configuration
+
+OpenSpec keeps its project-local model: a workspace's own `openspec/` root owns its specs and changes,
+and this setup has no global or shared spec root. The plugin never creates a missing OpenSpec root or
+configuration file, never initializes a project, and never runs `openspec init` or `openspec update`
+automatically. When you want a project root or freshly installed workflow skills, run the official
+tooling yourself as an explicit action. The managed CLI is available to newly launched DSH terminals
+through the PATH exposure above.
+
+## Explore context
+
+For a workspace that already has an OpenSpec root, the plugin maintains one marked, plugin-owned block
+in the `context` string of an existing project configuration. It uses `openspec/config.yaml`, or
+`openspec/config.yml` only when `config.yaml` is absent. A missing root or missing configuration is
+`skipped`; the plugin never creates one. It edits only the `context` field of that existing file (adding
+the field to an existing configuration mapping when needed) and never edits skill files or other
+project files.
+
+The exact block markers are:
+
+```text
+<!-- dsh-studio:openspec-explore:begin -->
+policy-revision: 1
+
+<Explore-conditional guidance>
+<!-- dsh-studio:openspec-explore:end -->
 ```
 
-```sh
-rm -rf .dsh/skills/openspec-*
-```
+The guidance is Explore-conditional: it applies only during the official OpenSpec Explore workflow or
+an explicit Explore request and is ignored in other workflows. It never registers an always-on prompt
+section.
 
-After that the six names resolve to the packaged definitions and the workspace root remains the only
-per-project state.
+The manager preserves existing user context, comments, field order, unrelated values, untouched bytes,
+BOM, and line endings. It changes only the context scalar and revalidates that every unrelated parsed
+value is unchanged. The source configuration and resulting context are bounded at 1 MiB and 50,000
+UTF-8 bytes respectively.
 
-## Install
+The manager rejects without overwriting:
+
+- invalid or unsupported YAML: parse errors, duplicate keys, aliases, merge keys, custom tags, a
+  non-mapping root, a duplicate or ambiguous `context` key, or a non-string `context`;
+- unsafe targets: symlinks or reparse points, hard-linked or non-regular configuration files, paths
+  resolving outside the workspace, or a configuration identity that changes during the operation;
+- incomplete, duplicated, or out-of-order managed markers, or a managed block that was edited outside
+  the plugin or has no matching ownership metadata;
+- invalid UTF-8, a source or result above 1 MiB, or an existing or resulting context above 50,000
+  UTF-8 bytes;
+- a lock, backup, or ownership-metadata failure. Backups and metadata are written outside the project
+  before replacement; a failure prevents the configuration from being replaced.
+
+Ownership metadata (`meta.json`) and content-addressed backups of the complete pre-change
+configuration (`backups/<content-hash>.yaml`) live outside the project at
+`<cacheRoot>/project-context/<workspace-key>/<config-key>/`. `<cacheRoot>` follows the resolved
+`cacheDir`. Configuration sync needs no CLI or network access.
+
+Writers serialize on a per-configuration lock in the operating system's temporary directory, keyed by
+the configuration identity, so different cache roots still coordinate on the same project config. The
+lock wait is bounded by the sync timeout and a stale lock expires after ten minutes. The manager
+re-resolves the configuration identity and rechecks the bytes before an atomic replacement.
+
+The Host updates context from the optional `agent/pre-step` hook. One coalesced attempt per workspace
+is awaited before `next()`, is bounded to five seconds, and never blocks an agent step when it fails or
+times out. Successes (`updated` and `unchanged`) recheck after five minutes; skipped or failed attempts
+back off for thirty seconds. The workspace is re-resolved on each step, and attempts are reused across
+concurrent callers. No CLI or network operation runs for this work.
+
+The panel reports the confirmed workspace's context state: `not-checked`, `updated`, `unchanged`,
+`skipped`, `error`, or `unavailable`, with a message and, when known, the config path, backup path,
+policy revision, and update time. Browsing, Retry, and draft insertion never write context. After a
+reported prerequisite is fixed, context is attempted again on a later step after the backoff; Retry
+only re-reads observation.
+
+Removing or disabling the plugin leaves the managed block in the project, the backups and ownership
+metadata in the cache, and all user skills in place. There is no automatic rollback or cleanup.
+Restoring the old context is an explicit, separate manual action: remove the marked block from the
+configuration or restore the desired context from one of the content-addressed backups, taking care
+not to overwrite unrelated later edits. The plugin does not perform that restoration for you.
+
+## Explore collaboration and optional reports
+
+For a substantive investigation in Explore, while collaboration is active, the current DSH model and
+Codex each investigate independently and draft:
+
+- The lead starts one fresh, read-only, text-only `subagent_codex` call with the same user task
+  verbatim in its original language after secret redaction, framed directly as the user's request. Give
+  Codex only the minimal user-visible conversation context needed to understand it — no lead-gathered
+  facts or evidence pack, research conclusions, preferences, rankings, analysis, or draft.
+- While Codex works, the lead independently investigates and forms its own draft without reading
+  Codex's answer. After both drafts exist, the lead compares them against verified evidence and merges
+  the best ideas from both into one lead-owned proposal, preserving disagreements, trade-offs, and open
+  questions. Pure lookups and minor clarifications that leave the draft unchanged may be answered
+  directly.
+- A substantive follow-up uses a fresh `subagent_codex` call with the new request and only the minimal
+  user-visible context needed to understand it. It carries no accumulated research or draft and never
+  uses `send_message`. The lead revisits its own draft independently and merges again.
+- Before every call, credentials, tokens, keys, and other secrets are replaced throughout the request
+  and minimal context with synthetic markers; tell the user which categories were redacted without
+  repeating the values. If Codex is unavailable, fails, times out, or returns no usable answer, state
+  the limitation and provide the lead's own evidence-based draft without attributing it to Codex.
+- Present the complete usable Codex draft verbatim beneath one line naming Codex, then the separately
+  identified lead-owned merged proposal and which material Codex ideas were adopted. Never attribute
+  the lead's synthesis or reports to Codex. Keep verified evidence, proposals, and open questions
+  distinct.
+- `stop explore collaboration`, `stop change delegation`, or `normal mode` suspends Codex collaboration
+  for the rest of the session until the user explicitly resumes it. Continuing the discussion or
+  reinvoking Explore does not resume it. Page controls are independent. Explore codex collaboration
+  never implements, writes files through Codex, installs anything, renders reports through Codex, or
+  issues review verdicts.
+
+Optional reports and prototypes are Explore guidance, not an always-on prompt section. When pages are
+active, the user has not asked for plain text only, and the resolved `answer-me-with-html` skill
+provides a compatible policy for offline rendering, workspace-confined writes, and bounded prototypes,
+the lead authors one self-contained HTML report per substantive investigation. Local user or project
+skill precedence is preserved. An explicit page or visual-explanation request takes precedence for
+that reply; fact lookups, unchanged minor clarifications, and suspended pages stay in text. `stop
+answer pages` suspends automatic pages independently for the rest of the session.
+
+The lead is the only report author. Report writes are confined to the draft and HTML under
+`<workspace>/.tmp/answers/` and renderer state under `<workspace>/.tmp/answers/.am`, with the renderer
+run offline, its update check disabled, the draft passed by path with an explicit output path, and no
+automatic open. Drafts, visible content, and embedded source are sanitized, and reports are checked for
+readability, fidelity, state coverage, and return paths where inspection is available. If the skill is
+missing or incompatible, the runtime unsupported, or rendering fails after the permitted retries,
+preserve the chat answer and any previous report, state that no report was produced, and omit stale
+links and cards. Prototype rules, sanitization, verification, and fallbacks are detailed in
+[answer-pages.md](answer-pages.md). This integration does not modify `packages/plugin-answer-page`.
+
+## Panel
+
+[`packages/plugin-openspec`](../packages/plugin-openspec) contributes one native right-sidebar tab.
+It browses the workspace's active and archived changes, accepted capability specs, specification
+history, review facts, and git provenance. It is read-only except for the authorized `Archive` action
+on a completed change with a current whole-spec `PASS` and the existing safeguards. See
+[plugins.md](plugins.md#openspec-panel) for the views, routes, and archive behavior.
+
+The `Explore` and `Propose` actions and the change view's `Apply change` action insert literal composer
+drafts without submitting: `/openspec-explore `, `/openspec-propose `, and
+`/openspec-apply-change <name>`. There is no change picker and no new command; `/openspec-apply` was
+removed. Browsing, Retry, and draft insertion never initialize projects, install skills, validate or
+tick tasks, sync specs, or write context. Only an authorized Archive can write.
+
+The panel reports observational diagnostics for the managed runtime (phase, selected version and
+source, and PATH exposure), Explore context state for the confirmed workspace, and official workflow
+skill availability (available, missing, or locally overridden). It never auto-repairs missing or
+overridden skills and never starts runtime updates. All CLI operations use the selected absolute
+executable; a runtime selection change invalidates CLI-derived reads, and responses from the previous
+generation cannot populate the new one.
+
+## Plugins-page rulebook
+
+The OpenSpec plugin row on the DSH Plugins page provides a read-only settings and rulebook view. It is
+registered for both the setup-owned row (`@dsh-studio/setup#dsh-studio-openspec`) and the standalone
+package row (`@dsh-studio/plugin-openspec#dsh-studio-openspec`) and reads
+`GET /api/plugins/dsh-studio-openspec/rules`. The route needs no live session or usable runtime, so
+the page still explains the managed rules while installation is pending or the runtime is
+unavailable.
+
+The row summary and page show:
+
+- the exact managed Explore context block: its begin and end markers with
+  `<!-- dsh-studio:openspec-explore:begin -->` and `<!-- dsh-studio:openspec-explore:end -->`,
+  `policy-revision: 1`, and the complete guidance text;
+- policy synchronization facts: the optional Host `agent/pre-step` hook before `next()`, the
+  five-second bound, the five-minute success recheck, and the thirty-second failure backoff;
+- the current runtime summary: phase, selected executable, version and source, private cache path,
+  `autoInstall`, `updateIntervalHours`, PATH exposure, and the last error when present; and
+- all four workflow rules: **Explore** uses the managed project context and the official
+  `openspec-explore` skill with the literal `/openspec-explore ` draft; **Propose** uses the official
+  `openspec-propose` skill unchanged with the literal `/openspec-propose ` draft; **Apply** uses the
+  official `openspec-apply-change` skill unchanged with the literal `/openspec-apply-change <name>`
+  draft only for an incomplete change; **Archive** uses the official `openspec-archive-change` skill
+  unchanged, has no composer draft, and keeps the panel `Archive` action's completion, current
+  artifact, whole-spec `PASS`, and user-click authorization safeguards. Propose, Apply, and Archive
+  carry no plugin-owned instructions; the project-wide Explore block is inactive outside Explore.
+
+The view is read-only: it offers no editing controls, writes no configuration, installs or refreshes
+no runtime, installs no skills, and triggers no context synchronization. Loading it, or Retry after
+a read error, only fetches the rulebook description again. Runtime options remain profile
+configuration, not settings editable on this page.
+
+## Dependencies dashboard
+
+OpenSpec appears in the Dependencies inventory as one unpinned managed-runtime presence row,
+`openspec-runtime`, observed from the OpenSpec plugin's runtime service. It is not detected from
+ambient `PATH` and is not a global npm prerequisite. The Dependencies tab does not install or update
+OpenSpec and does not run its refresh; a managed runtime update becomes observable there without a
+setup release. The existing `/openspec-explore` prompt handoff, assessment, preview, copy, and
+non-submission behavior is unchanged. See
+[plugins.md](plugins.md#dependencies-dashboard).
+
+## Install and remove
 
 The plugin is part of the full setup bundle, so `install.ps1` or installing `@dsh-studio/setup` from
 Discover enables it. To install only this plugin, use its own entry in Discover, or install a
@@ -198,34 +323,6 @@ Use either the full setup or the individual plugin for this package, never both:
 mounts the same row twice. Restart DeepSeek Harness after installing so the profile recomposes with
 the new row.
 
-## Provenance and updates
-
-The six skill files are generated by the pinned OpenSpec release and committed with their MIT license
-and `openspec.lock.json`, which records the upstream repository, version, tag, commit, npm tarball
-integrity, generator command and profile, every skill's description, size, and SHA-256, and the
-license hash. An offline test verifies those bytes.
-
-The task-lane and explore-handoff addenda
-(`packages/plugin-openspec/assets/guidance/task-lanes.md` and
-`packages/plugin-openspec/assets/guidance/explore-handoff.md`) live outside `assets/openspec`, so
-`pnpm openspec:update` regenerates only the pinned set and leaves the addenda in place. The upstream
-files and the lock remain the only pinned content.
-
-Refreshing is a repository release step, not a runtime fetch:
-
-```sh
-pnpm openspec:update --version X.Y.Z
-pnpm gen
-pnpm build
-pnpm test
-```
-
-Review the generated asset and lock diff, then follow [docs/releasing.md](releasing.md). The running
-plugin never replaces or extends its vendored upstream content; the task-lane and explore-handoff
-addenda are plugin-owned and sit outside the pinned set.
-
-## Remove the plugin
-
 Disable the row in the profile's own `cordis.patch.yml`:
 
 ```yaml
@@ -233,4 +330,30 @@ Disable the row in the profile's own `cordis.patch.yml`:
   disabled: true
 ```
 
-or uninstall the plugin bundle. The workspace `openspec/` root and its content stay in place.
+or uninstall the plugin bundle. Disabling or removing releases the plugin's Host `PATH` contribution
+and stops runtime/context work. It does not delete the workspace `openspec/` root, the managed context
+block, its backups or ownership metadata, user skills, or the private runtime cache. The existing
+global npm OpenSpec installation is also left untouched; manage it separately if you no longer want it.
+
+## Repository provenance and updates
+
+The repository no longer vendors OpenSpec skill assets, a provenance lock, or the old task-lane and
+Explore-handoff guidance, and no longer provides `pnpm openspec:update`. Only Ponytail keeps a
+vendored updater (`pnpm ponytail:update` and `packages/plugin-ponytail/ponytail.lock.json`). The
+OpenSpec standalone runtime is downloaded and verified at runtime from official releases, so a managed
+runtime update needs no setup release. Official workflow skills are updated explicitly through
+upstream OpenSpec tooling.
+
+The plugin's new runtime-management dependencies, `fflate` and `yaml`, ship inside the existing plugin
+package and setup delivery. No new plugin package, setup row, market entry, or install script was
+added, and all package versions still share the repository version.
+
+## Troubleshooting
+
+| Symptom                                                           | What to check                                                                                                                                                                                                                                        |
+| ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Runtime unavailable, configuration error, or unsupported platform | Fix `autoInstall`, absolute `cacheDir`, native `executable`, or `updateIntervalHours`; on an unsupported platform configure a native override. The panel only observes and rechecks.                                                                 |
+| Official workflow skill is missing or overridden                  | Install or update the official skills through upstream OpenSpec tooling, and review local user/project copies. The panel never auto-repairs them.                                                                                                    |
+| Explore context is skipped or reports an error                    | Verify the workspace has its own `openspec/` root and existing `config.yaml`/`config.yml`, then fix the reported YAML, marker, ownership, path, permission, size, or cache issue. Retry reads only; the next eligible agent step retries the update. |
+| Legacy `alwaysOn` warning                                         | Remove the obsolete value from the row config; it has no runtime effect.                                                                                                                                                                             |
+| A shell still resolves a different `openspec`                     | Old shells keep their inherited environment; external terminals, aliases, functions, startup config, caches, or explicit environment overrides can also win. Open a new DSH terminal.                                                                |

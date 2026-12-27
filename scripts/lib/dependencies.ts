@@ -697,66 +697,55 @@ export function checkDependencies(inventory: Inventory, repo: RepoSource): strin
     }
   }
   for (const row of rows.filter((candidate) => candidate.shape === 'presence')) {
+    if (row.presence?.locations.includes('managed-runtime') === true) {
+      if (row.id !== 'openspec-runtime') {
+        fail(`row "${row.id}" uses managed-runtime presence but is not the OpenSpec runtime row`)
+      }
+      if (row.pinned !== null) fail('OpenSpec runtime row must be unpinned')
+      continue
+    }
     if (!coverageIds.has(row.id)) {
       fail(`row "${row.id}" is a documented prerequisite but is missing from prerequisite coverage`)
     }
   }
 
-  // Documented OpenSpec CLI drift: the document command, the CLI row, and the
-  // vendored assets are one version, and the coverage entry must exist.
-  const cliCoverage = inventory.prerequisiteCoverage.find((entry) => entry.id === 'openspec-cli')
-  if (cliCoverage === undefined) {
-    fail('prerequisite coverage "openspec-cli" is missing')
+  // OpenSpec is observed through the plugin's selected runtime, not a
+  // repository pin, vendored skill assets, or the ambient global npm command.
+  const openspecRows = rows.filter((row) => row.id === 'openspec-runtime')
+  if (openspecRows.length !== 1) {
+    fail(
+      `openspec-runtime: ${String(openspecRows.length)} inventory rows describe the runtime; exactly one row must own it`,
+    )
   } else {
-    const commandVersion = /@fission-ai\/openspec@(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/u.exec(
-      cliCoverage.command,
-    )?.[1]
-    const document = repo.read(cliCoverage.document)
-    const documentVersion =
-      document === undefined
-        ? undefined
-        : /npm install -g @fission-ai\/openspec@(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/u.exec(
-            document,
-          )?.[1]
-    if (commandVersion === undefined) {
-      fail('prerequisite coverage "openspec-cli": the documented command does not name a version')
-    } else if (documentVersion === undefined) {
+    const openspec = openspecRows[0] as InventoryRow
+    if (openspec.pinned !== null) {
       fail(
-        `prerequisite coverage "openspec-cli": ${cliCoverage.document} does not name the CLI install version`,
+        `openspec-runtime: the managed runtime is unpinned, but the row claims ${openspec.pinned}`,
       )
-    } else if (documentVersion !== commandVersion) {
-      fail(
-        `documented OpenSpec CLI command names ${documentVersion}, the coverage entry names ${commandVersion}`,
-      )
-    } else {
-      const cliRows = rows.filter((row) => row.id === 'openspec-cli')
-      if (cliRows.length !== 1) {
-        fail(
-          `openspec-cli: ${String(cliRows.length)} inventory rows name the CLI; exactly one row must own it`,
-        )
-      } else if (cliRows[0]?.pinned !== documentVersion) {
-        fail(
-          `documented OpenSpec CLI command names ${documentVersion}, row "openspec-cli" pins ${String(cliRows[0]?.pinned ?? 'none')}`,
-        )
-      } else if (
-        cliRows[0]?.source.kind !== 'npm' ||
-        cliRows[0].source.package !== '@fission-ai/openspec'
-      ) {
-        fail(
-          `openspec-cli: the documented install command uses the npm package @fission-ai/openspec, but the row source is ${cliRows[0]?.source.kind}`,
-        )
-      }
-      const assets = rows.filter((row) => row.id === 'openspec-assets')
-      if (assets.length !== 1) {
-        fail(
-          `openspec-assets: ${String(assets.length)} inventory rows own the vendored assets; exactly one row must own them`,
-        )
-      } else if (assets[0]?.pinned !== documentVersion) {
-        fail(
-          `documented OpenSpec CLI command names ${documentVersion}, the vendored assets are ${String(assets[0]?.pinned ?? 'none')}`,
-        )
-      }
     }
+    if (
+      openspec.shape !== 'presence' ||
+      openspec.presence?.locations.length !== 1 ||
+      openspec.presence.locations[0] !== 'managed-runtime'
+    ) {
+      fail(
+        'openspec-runtime: the row must observe the managed-runtime presence, not ambient commands',
+      )
+    }
+    if (openspec.owner.document !== 'docs/openspec.md') {
+      fail(
+        `openspec-runtime: the row owner must be docs/openspec.md, not ${openspec.owner.document}`,
+      )
+    }
+    if (openspec.source.kind !== 'github' || openspec.source.repository !== 'Fission-AI/OpenSpec') {
+      fail('openspec-runtime: the row source must be the official Fission-AI/OpenSpec repository')
+    }
+  }
+  const obsolete = rows.filter((row) => row.id === 'openspec-cli' || row.id === 'openspec-assets')
+  if (obsolete.length > 0) {
+    fail(
+      `obsolete OpenSpec inventory row(s): ${obsolete.map((row) => row.id).join(', ')}; use openspec-runtime`,
+    )
   }
 
   // 8. Installer-owned tool pin: `$ToolVersion` and the daemon `$ApiVersion`

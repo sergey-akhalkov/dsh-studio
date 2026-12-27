@@ -81,10 +81,10 @@ describe('vendored setup imports', () => {
     )
     const module = (await import(pathToFileURL(entry).href)) as {
       name: string
-      inject: string[]
+      inject?: string[]
     }
     expect(module.name).toBe('@dsh-studio/plugin-openspec')
-    expect(module.inject).toEqual(['skills', 'systemPrompt'])
+    expect(module.inject).toBeUndefined()
   })
 
   it('ships no removed vendored Nuphus package', () => {

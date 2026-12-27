@@ -1,9 +1,9 @@
 {
   "checkedAt": "2026-11-28T12:00:00.000Z",
   "runtimes": { "dsh": "0.3.0-rc.5", "node": "24.22.3" },
-  "rowIds": ["openspec-assets", "huashu-design", "pnpm", "node", "hindsight-embed", "uv"],
+  "rowIds": ["ponytail-assets", "huashu-design", "pnpm", "node", "hindsight-embed", "uv"],
   "inventoryPins": {
-    "openspec-assets": "1.15.0",
+    "ponytail-assets": "5.3.2",
     "huashu-design": "937113133ae446a69ea19d4ceed6cbd2ed3c7735",
     "pnpm": "11.28.5",
     "node": null,
@@ -11,7 +11,7 @@
     "uv": null
   },
   "latestPrerelease": {
-    "openspec-assets": false,
+    "ponytail-assets": false,
     "huashu-design": false,
     "pnpm": false,
     "node": false,
@@ -23,19 +23,15 @@
     "denied": []
   },
   "promptLines": [
-    "- OpenSpec assets 1.15.0 -> 1.17.0 — used by OpenSpec",
+    "- Ponytail prompt 5.3.2 -> 5.3.3 — used by Ponytail",
     "- huashu-design bundle commit 9371131 -> commit ccccccc (latest v2.0.0) — used by huashu-design",
     "- pnpm 11.28.5 -> 11.28.6 — used by Workspace"
   ],
   "responses": {
-    "https://api.github.com/repos/Fission-AI/OpenSpec/releases?per_page=100": [
+    "https://api.github.com/repos/DietrichGebert/ponytail/releases?per_page=100": [
       {
-        "tag_name": "v1.16.0",
-        "html_url": "https://github.com/Fission-AI/OpenSpec/releases/tag/v1.16.0"
-      },
-      {
-        "tag_name": "v1.17.0",
-        "html_url": "https://github.com/Fission-AI/OpenSpec/releases/tag/v1.17.0"
+        "tag_name": "v5.3.3",
+        "html_url": "https://github.com/DietrichGebert/ponytail/releases/tag/v5.3.3"
       }
     ],
     "https://api.github.com/repos/alchaincyf/huashu-design/releases?per_page=100": [

@@ -113,7 +113,19 @@ function decodePresence(value: unknown): PresenceFact | null | undefined {
     return undefined
   const path = value.path === undefined ? undefined : stringValue(value.path)
   if (value.path !== undefined && path === undefined) return undefined
-  return path === undefined ? { state } : { state, path }
+  const version = value.version === undefined ? undefined : stringValue(value.version)
+  if (value.version !== undefined && version === undefined) return undefined
+  const source = value.source === undefined ? undefined : stringValue(value.source)
+  if (value.source !== undefined && source === undefined) return undefined
+  const detail = value.detail === undefined ? undefined : stringValue(value.detail)
+  if (value.detail !== undefined && detail === undefined) return undefined
+  return {
+    state,
+    ...(path === undefined ? {} : { path }),
+    ...(version === undefined ? {} : { version }),
+    ...(source === undefined ? {} : { source }),
+    ...(detail === undefined ? {} : { detail }),
+  }
 }
 
 function decodeRow(value: unknown): WireRow | undefined {

@@ -405,10 +405,7 @@ function privateBodyData(text: string): string | undefined {
 const DEPENDENTS: ReadonlyMap<string, readonly string[]> = new Map([['dsh-engine', ['nuphus-mcp']]])
 
 /** Inventory rows that must be checked, assessed, and updated together. */
-const LINKED_ROWS: ReadonlyMap<string, readonly string[]> = new Map([
-  ['openspec-assets', ['openspec-assets', 'openspec-cli']],
-  ['openspec-cli', ['openspec-assets', 'openspec-cli']],
-])
+const LINKED_ROWS: ReadonlyMap<string, readonly string[]> = new Map()
 
 /** The Codex fork files the rebase script three-way merges. */
 const CODEX_FORK_TRACKED = [
@@ -516,25 +513,11 @@ const NOTICE_CODEX_PIN: DocumentPin = {
   after: '`',
 }
 
-const OPENSPEC_LOCK = 'packages/plugin-openspec/openspec.lock.json'
 const PONYTAIL_LOCK = 'packages/plugin-ponytail/ponytail.lock.json'
-const DOCS_INSTALL = 'docs/install.md'
 const INSTALL_PS1 = 'install.ps1'
 const DSH_JSON = 'dsh.json'
 const CODEX_README = 'packages/plugin-codex-subagent/README.md'
 const DOCS_CODEX = 'docs/codex-subagent.md'
-
-const OPENSPEC_SCRIPT: ProcedureCommand = {
-  kind: 'script',
-  program: 'pnpm',
-  args: ({ target }: { readonly current: string; readonly target: string }) => [
-    'openspec:update',
-    '--version',
-    target,
-  ],
-  label: ({ target }: { readonly current: string; readonly target: string }) =>
-    `pnpm openspec:update --version ${target}`,
-}
 
 const PONYTAIL_SCRIPT: ProcedureCommand = {
   kind: 'script',
@@ -581,8 +564,6 @@ function commandVerify(
 
 /** One individual verification per inventory row, run after the global gate. */
 const VERIFIES: Readonly<Record<string, ProcedureCommand>> = {
-  'openspec-assets': vitestVerify('packages/plugin-openspec/test/skill-provider.test.ts'),
-  'openspec-cli': vitestVerify('packages/plugin-openspec/test/skill-provider.test.ts'),
   'ponytail-assets': vitestVerify('packages/plugin-ponytail/test'),
   'answer-me-with-html': vitestVerify('packages/plugin-answer-page/test'),
   'huashu-design': vitestVerify('packages/plugin-huashu-design/test'),
@@ -602,24 +583,6 @@ const VERIFIES: Readonly<Record<string, ProcedureCommand>> = {
   rtk: commandVerify('rtk', ['--version']),
   python: commandVerify('python', ['--version']),
   ffmpeg: commandVerify('ffmpeg', ['-version']),
-}
-
-const OPENSPEC_DOCS_PINS: readonly DocumentPin[] = [
-  {
-    path: DOCS_INSTALL,
-    before: 'npm install -g @fission-ai/openspec@',
-    after: '\n',
-    all: true,
-    optional: true,
-  },
-]
-
-function openspecInventoryPins(from: string): readonly InventoryPin[] {
-  return [
-    { row: 'openspec-assets', before: 'pinned: ', after: '\n', from },
-    { row: 'openspec-cli', before: 'pinned: ', after: '\n', from },
-    { before: 'command: "npm install -g @fission-ai/openspec@', after: '"', from },
-  ]
 }
 
 const CODEX_DOC_PINS: readonly DocumentPin[] = [
@@ -659,35 +622,6 @@ function inventoryRangePin(
 /** The one exact procedure per inventory row; unsupported rows refuse atomically. */
 const PROCEDURES: ReadonlyMap<string, Procedure> = new Map(
   [
-    {
-      row: 'openspec-assets',
-      documents: [{ path: OPENSPEC_LOCK, before: '"version": "', after: '"' }],
-      inventory: openspecInventoryPins('openspec-assets'),
-      steps: REPO_STEPS,
-      commands: [OPENSPEC_SCRIPT],
-      script: 'openspec:update',
-    },
-    {
-      row: 'openspec-cli',
-      documents: OPENSPEC_DOCS_PINS,
-      inventory: openspecInventoryPins('openspec-cli'),
-      steps: REPO_STEPS,
-      commands: [
-        {
-          kind: 'machine',
-          program: 'npm',
-          args: ({ target }: { readonly current: string; readonly target: string }) => [
-            'install',
-            '-g',
-            `@fission-ai/openspec@${target}`,
-          ],
-          label: ({ target }: { readonly current: string; readonly target: string }) =>
-            `npm install -g @fission-ai/openspec@${target}`,
-        },
-        OPENSPEC_SCRIPT,
-      ],
-      script: 'openspec:update',
-    },
     {
       row: 'ponytail-assets',
       documents: [{ path: PONYTAIL_LOCK, before: '"version": "', after: '"' }],
@@ -3356,8 +3290,6 @@ function dependencyOwnedPath(report: DependencyReport, path: string): boolean {
   for (const procedure of report.procedures) {
     if (procedure.documents.includes(path)) return true
     const owned: Readonly<Record<string, readonly string[]>> = {
-      'openspec-assets': ['packages/plugin-openspec/'],
-      'openspec-cli': ['packages/plugin-openspec/'],
       'ponytail-assets': ['packages/plugin-ponytail/'],
       'answer-me-with-html': ['packages/plugin-answer-page/'],
       'codex-fork': ['packages/plugin-codex-subagent/'],

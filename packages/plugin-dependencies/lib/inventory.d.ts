@@ -25,7 +25,7 @@ export type Source = {
     readonly kind: 'nodejs';
 };
 /** One declared installation location a presence lookup may consult. */
-export type PresenceLocationKind = 'path' | 'home-bin' | 'uv-tool-bin' | 'uv-tool-venv';
+export type PresenceLocationKind = 'path' | 'home-bin' | 'uv-tool-bin' | 'uv-tool-venv' | 'managed-runtime';
 /** A command and the locations that may hold its executable. */
 export interface PresenceSpec {
     readonly command: string;

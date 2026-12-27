@@ -261,7 +261,7 @@ export declare function requireSafeCliName(name: string, kind: string): void;
 /**
  * List the workspace's changes with the file facts the panel renders.
  *
- * `changes` stays the active-only legacy list the apply picker reads; archived
+ * `changes` stays the active-only list; archived
  * rows travel only in `archived`, and `counts` makes the root header complete
  * before the Specs segment has ever loaded.
  * @param workspace - absolute session working directory.

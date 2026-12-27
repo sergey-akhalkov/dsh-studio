@@ -66,11 +66,12 @@ automatic pages. The section is a deployment trigger with exclusions, not the up
 mode: the `[answer-me-with-html always-on]` reminder stays disabled, and a video is rendered only
 when the user asks for one.
 
-When an Explore reply reproduces delegated Codex research, the chat keeps one line naming Codex and
-the complete, unchanged Codex answer verbatim, followed by the lead agent's separately identified
-commentary and final report link. The 2-3 line reply limit applies to the lead agent's own
-commentary; required verbatim quotations and their attribution are outside that limit. The report
-distinguishes the lead agent's proposed design and interpretation from Codex's answer.
+When an Explore reply includes Codex collaboration, the chat presents the complete usable Codex draft
+verbatim beneath one line naming Codex, followed by the lead agent's separately identified merged
+proposal, the adopted material Codex ideas, and the report link. The 2-3 line reply limit applies only
+to the lead agent's own commentary; required verbatim drafts and their attribution are outside that
+limit. The report distinguishes verified evidence, Codex's draft contribution, the lead's merged
+proposal, and open questions, and is never attributed to Codex.
 
 ## Where the page goes
 
@@ -113,8 +114,8 @@ precedence over the adapter. If the skill is missing or the resolved skill lacks
 the agent respects that skill, does not invoke the installed renderer directly, writes no report
 artifacts, preserves the chat answer, states that no report was produced, and omits any missing or
 stale report link or presentation card; a previous report from the same investigation is not
-presented as current. The Explore addendum owns the same fallback, so it applies even when the
-adapter policy never loads.
+presented as current. The Explore context guidance owns the same fallback, so it applies even when
+the adapter policy never loads.
 
 ## Bounded Explore prototypes
 

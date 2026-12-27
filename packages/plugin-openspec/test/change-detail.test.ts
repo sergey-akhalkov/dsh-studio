@@ -39,6 +39,7 @@ import {
   workspaceIdentity,
 } from '../src/host/index.ts'
 import { WORKSPACE_READ_ENTRIES_MAX, WorkspaceReads } from '../src/host/workspace-reads.ts'
+import { testContextStatus, testRuntime, withoutRuntimeMetadata } from './helpers/runtime.ts'
 
 const { spawnMock, execFileMock } = vi.hoisted(() => ({
   spawnMock: vi.fn(),
@@ -1715,13 +1716,15 @@ function routeHarness(
       return callback()
     },
   }
-  registerChangeRoute(ctx as never)
+  registerChangeRoute(ctx as never, testRuntime(), testContextStatus)
   return {
     routes,
     request(path, query) {
       const route = routes.get(path)
       if (route === undefined) throw new Error(`route ${path} not registered`)
-      return route.fetch(new Request(`http://localhost${path}${query}`, { method: 'GET' }))
+      return withoutRuntimeMetadata(
+        route.fetch(new Request(`http://localhost${path}${query}`, { method: 'GET' })),
+      )
     },
   }
 }
@@ -4045,7 +4048,7 @@ describe('openspec read routes', () => {
       },
     }
 
-    registerChangeRoute(ctx as never)
+    registerChangeRoute(ctx as never, testRuntime(), testContextStatus)
     expect(registered).toEqual([])
     expect(deps).toEqual(['connection', 'agents', 'workingDirectory'])
     expect(runInjected).toBeDefined()
@@ -4093,7 +4096,7 @@ describe('openspec read routes', () => {
         injectCalled = true
       },
     }
-    registerChangeRoute(ctx as never)
+    registerChangeRoute(ctx as never, testRuntime(), testContextStatus)
     expect(registered).toEqual([CHANGES_ROUTE, CHANGE_DETAIL_ROUTE, SPECS_ROUTE, ARCHIVE_ROUTE])
     expect(injectCalled).toBe(false)
   })
@@ -4112,9 +4115,13 @@ describe('openspec read routes', () => {
         }
       },
     }
-    expect(() => registerChangeRoute(partial as never)).not.toThrow()
+    expect(() =>
+      registerChangeRoute(partial as never, testRuntime(), testContextStatus),
+    ).not.toThrow()
     expect(registered).toEqual([])
-    expect(() => registerChangeRoute({ get: () => undefined } as never)).not.toThrow()
+    expect(() =>
+      registerChangeRoute({ get: () => undefined } as never, testRuntime(), testContextStatus),
+    ).not.toThrow()
   })
 })
 
@@ -4474,12 +4481,14 @@ describe('spec-review regressions', () => {
     const harness = routeHarness(new Map([['s1', cwd]]))
     const route = harness.routes.get(ARCHIVE_ROUTE)
     if (route === undefined) throw new Error('archive route not registered')
-    const response = await route.fetch(
-      new Request(`http://localhost${ARCHIVE_ROUTE}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ session: 's1', name: 'add-auth' }),
-      }),
+    const response = await withoutRuntimeMetadata(
+      route.fetch(
+        new Request(`http://localhost${ARCHIVE_ROUTE}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ session: 's1', name: 'add-auth' }),
+        }),
+      ),
     )
     expect(response.status).toBe(500)
     await expect(response.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE, code: 'root' })

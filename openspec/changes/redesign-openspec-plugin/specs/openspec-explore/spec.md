@@ -1,272 +1,486 @@
 ## Purpose
 
-Provide an on-demand Explore workflow in which the current DSH model and Codex contribute to an evidence-based draft solution, with optional project-faithful visual demonstrations and explicit ownership boundaries.
+Safely maintain Explore-conditional project context for the official OpenSpec Explore workflow, preserving user configuration and supplying evidence-based collaboration and optional HTML guidance without introducing skills, aliases, providers, or always-on prompt sections.
 
 ## ADDED Requirements
 
-### Requirement: Distinct on-demand Explore entry point
+### Requirement: Official Explore through supported project context
 
-The plugin SHALL provide `dsh-openspec-explore` as an on-demand skill without registering an `openspec-explore` alias or an always-on delegation section. Official upstream skill names MUST remain independent. Normal user/project precedence MUST apply to deliberate overrides of the namespaced skill.
+The plugin SHALL customize official `openspec-explore` only through the string `context` field of an existing project configuration, scoped to official Explore or explicit Explore requests. It MUST NOT add a skill, provider, alias, always-on section, root prompt loader, or modify skill files.
 
-#### Scenario: Official global skills coexist
+#### Scenario: Official Explore reads project context
 
-- **WHEN** official `openspec-explore` skills exist in a user or project skill root
-- **THEN** `/dsh-openspec-explore` resolves independently to the replacement workflow
-- **AND** the plugin neither overwrites nor deletes the upstream skills
+- **WHEN** official Explore reads the effective project's configuration
+- **THEN** its context includes the safely maintained managed guidance alongside the preserved user context
+- **AND** the guidance supplements the official workflow without changing its invocation
 
-#### Scenario: Deliberate namespaced override
+#### Scenario: Another workflow reads the same context
 
-- **WHEN** a higher-precedence user or project skill replaces `dsh-openspec-explore`
-- **THEN** the host preserves that precedence and reports the override in workflow availability
-- **AND** it does not claim the packaged collaboration policy controls the replacement
+- **WHEN** Propose, Apply, Archive, or another non-Explore workflow receives project context
+- **THEN** the managed Explore condition does not activate collaboration or report instructions for that workflow
 
-#### Scenario: Idle session
+#### Scenario: User-owned workflow override
 
-- **WHEN** the skill is not invoked
-- **THEN** its full collaboration policy is absent from the prompt and no change-delegation section is registered
+- **WHEN** a higher-precedence local skill overrides an official workflow
+- **THEN** the plugin preserves its precedence and contents
+- **AND** it does not claim that maintaining project context makes the override follow official Explore behavior
 
-### Requirement: Explore activation and suspension
+#### Scenario: No independent prompt contribution
 
-The workflow SHALL apply to an explicitly invoked Explore investigation and its follow-ups, ending when the user leaves Explore. `stop explore collaboration`, `stop change delegation`, or `normal mode` MUST suspend Codex collaboration for the session until explicitly resumed. Page suspension MUST remain independent.
+- **WHEN** the plugin mounts or a session begins
+- **THEN** it registers no workflow skill, alias, always-on delegation section, or root-guidance prompt loader
+- **AND** the former bundled skills and workflow addenda are not loaded
 
-#### Scenario: Investigation starts
+### Requirement: Existing project configuration only
 
-- **WHEN** the user invokes `/dsh-openspec-explore` or explicitly requests the replacement Explore workflow
-- **THEN** the lead applies its research and collaboration policy to that investigation
+Context management SHALL use an existing OpenSpec root's `config.yaml`, or `config.yml` only when absent. It MUST NOT create roots, configs, or projects, or fall back from an unsupported preferred file. A missing `context` field MAY be added; an existing one MUST decode as a string.
+
+#### Scenario: Preferred configuration exists
+
+- **WHEN** both configuration filenames exist
+- **THEN** the manager selects `openspec/config.yaml`
+- **AND** it leaves `openspec/config.yml` untouched
+
+#### Scenario: Alternate configuration exists
+
+- **WHEN** `openspec/config.yaml` is absent and `openspec/config.yml` exists
+- **THEN** the manager considers the existing alternate configuration under the same safety contract
+
+#### Scenario: Preferred configuration is unsupported
+
+- **WHEN** `openspec/config.yaml` exists but fails validation
+- **THEN** the manager reports the cause without writing either configuration
+
+#### Scenario: Project is not initialized
+
+- **WHEN** the resolved project lacks an OpenSpec root or either supported configuration file
+- **THEN** context synchronization is skipped with the missing prerequisite identified
+- **AND** no root, configuration, skill, or project artifact is created
+
+#### Scenario: Context field is absent
+
+- **WHEN** an otherwise supported existing configuration has no `context` field
+- **THEN** the manager can insert a string-valued context containing the managed block without altering unrelated configuration
+
+### Requirement: Exact managed block and ownership
+
+The manager SHALL delimit one managed block with the exact begin/end markers and `policy-revision: 1`. Ownership metadata outside the project MUST bind the block digest and policy revision; unowned, duplicate, incomplete, reordered, or manually edited blocks MUST prevent replacement.
+
+#### Scenario: First managed insertion
+
+- **WHEN** a supported context contains neither managed marker
+- **THEN** the manager inserts one complete revision-1 block and records its ownership
+- **AND** it preserves the decoded user context outside the inserted block and its required separator
+
+#### Scenario: Current block already present
+
+- **WHEN** the block matches its ownership metadata and current policy
+- **THEN** synchronization reports `unchanged`
+- **AND** it performs no configuration rewrite
+
+#### Scenario: Owned policy upgrade
+
+- **WHEN** a newer policy is available and the existing block matches the recorded prior digest
+- **THEN** the manager may replace only that owned block after satisfying the backup and publication requirements
+- **AND** it preserves user context outside the block
+
+#### Scenario: Managed block edited manually
+
+- **WHEN** the existing block differs from the recorded owned digest
+- **THEN** the manager reports a context conflict and leaves the configuration unchanged
+- **AND** it does not treat the edit as permission to regenerate the block
+
+#### Scenario: Markers without ownership
+
+- **WHEN** managed markers exist but matching ownership metadata is unavailable
+- **THEN** the manager reports the ownership conflict without adopting or overwriting the block
+
+#### Scenario: Duplicate or incomplete markers
+
+- **WHEN** context contains multiple marker pairs, an unmatched marker, or reversed markers
+- **THEN** the manager rejects automatic synchronization and preserves the original bytes
+
+### Requirement: Source-preserving YAML editing
+
+The manager SHALL edit YAML source ranges without serializing the document, preserving decoded user context, comments, order, unrelated values, untouched bytes, BOM, and EOL. It MUST reject invalid UTF-8/YAML, duplicate keys, aliases, merged or non-string context, custom tags, and unsafe edits.
+
+#### Scenario: Existing scalar is extended
+
+- **WHEN** a supported quoted, plain, or block string context requires a managed block
+- **THEN** the edited scalar decodes to the original user context plus the managed addition
+- **AND** comments and unrelated YAML source remain intact
+
+#### Scenario: Unrelated values retain their kinds
+
+- **WHEN** configuration contains supported mappings, sequences, booleans, numbers, or strings outside context
+- **THEN** synchronization preserves their source and value kinds without normalizing or reserializing them
+
+#### Scenario: BOM and line endings
+
+- **WHEN** a valid source file contains a UTF-8 BOM or uses CRLF line endings
+- **THEN** synchronization preserves the BOM and the file's line-ending convention
+
+#### Scenario: Unsupported YAML
+
+- **WHEN** the configuration contains a duplicate key, alias, merged context, custom tag, or non-string context
+- **THEN** synchronization reports the specific unsupported construct and performs no configuration write
+
+#### Scenario: Invalid encoding or syntax
+
+- **WHEN** source bytes are not valid UTF-8 or the document is not valid YAML
+- **THEN** synchronization reports the decoding or parsing failure without repairing or replacing the file
+
+### Requirement: Bounded and safe configuration targets
+
+The manager SHALL limit source configuration files to 1 MiB and the resulting decoded context to 50,000 UTF-8 bytes, including user context, separators, markers, and managed guidance. It MUST reject unsafe symlink or reparse targets, non-regular files, and ambiguous hard-linked configurations. Workspace, root, and configuration identity and containment MUST be established before reading for modification and rechecked before publication.
+
+#### Scenario: Source exceeds the bound
+
+- **WHEN** the configuration exceeds 1 MiB
+- **THEN** synchronization reports the size limit and leaves the file unchanged
+
+#### Scenario: Addition exceeds the context bound
+
+- **WHEN** the proposed decoded context would exceed 50,000 UTF-8 bytes
+- **THEN** the manager reports the limit without truncating user context or managed guidance
+
+#### Scenario: Unsafe filesystem target
+
+- **WHEN** resolution encounters an unsafe symlink or reparse target, a non-regular file, or ambiguous hard-link ownership
+- **THEN** the manager refuses the write and identifies the filesystem safety cause
+
+#### Scenario: Target identity changes
+
+- **WHEN** the workspace, root, or configuration identity changes after inspection
+- **THEN** the pending operation cannot publish to the old or substituted target
+
+### Requirement: Backups and atomic publication
+
+Before mutation, the manager SHALL save exact original bytes at a content-addressed backup under `<cacheRoot>/project-context/...` outside the project. It MUST lock by configuration identity across cache roots, revalidate, verify backups, and publish atomically after rechecking current content.
+
+#### Scenario: Original configuration is backed up
+
+- **WHEN** a valid configuration is about to change
+- **THEN** its exact pre-edit bytes are preserved under their content hash before replacement
+- **AND** no backup or ownership sidecar is added to the project
+
+#### Scenario: Backup cannot be persisted
+
+- **WHEN** the backup destination is unavailable or cannot safely preserve the original bytes
+- **THEN** synchronization reports the failure and leaves the configuration unchanged
+
+#### Scenario: Different cache roots share a project
+
+- **WHEN** two Host processes with different runtime cache roots synchronize the same configuration
+- **THEN** they serialize through the same configuration lock
+- **AND** each rereads the configuration and verifies ownership before considering a write
+
+#### Scenario: Concurrent user edit
+
+- **WHEN** the configuration content changes between inspection and the pre-replace recheck
+- **THEN** the pending candidate is not published
+- **AND** the user's current content is preserved for a later bounded revalidation
+
+#### Scenario: Replacement cannot complete safely
+
+- **WHEN** atomic replacement fails or the filesystem cannot provide the required safe publication
+- **THEN** the manager reports the failure without deleting the original configuration first
+- **AND** the backup remains available
+
+#### Scenario: Changed file is observed
+
+- **WHEN** a previously checked configuration changes
+- **THEN** the manager revalidates its encoding, YAML, bounds, target safety, markers, and ownership before any subsequent mutation
+- **AND** a cached success does not authorize replacement of the changed file
+
+### Requirement: Bounded optional pre-step synchronization
+
+When Host `agent/pre-step` exists, the plugin SHALL await one context sync attempt bounded to five seconds before `next()`, without blocking failures. Missing services MUST NOT block mounting. It SHALL coalesce attempts, back off failures, and prevent stale publication after cancellation, timeout, workspace change, or disposal.
+
+#### Scenario: Eligible agent step
+
+- **WHEN** an agent step begins for a project due for context synchronization
+- **THEN** the optional hook awaits one bounded attempt before invoking `next()`
+- **AND** it invokes `next()` even when synchronization fails
+
+#### Scenario: Repeated steps within the success window
+
+- **WHEN** another step targets an unchanged configuration within the success retry window
+- **THEN** the manager reuses the eligible recorded outcome without rewriting the configuration
+
+#### Scenario: Repeated failure
+
+- **WHEN** synchronization has failed and the failure backoff has not elapsed
+- **THEN** subsequent steps retain the observable failure without starting a tight retry loop
+- **AND** those agent steps continue
+
+#### Scenario: Synchronization times out
+
+- **WHEN** an attempt reaches five seconds
+- **THEN** the hook releases the agent step with a timeout result
+- **AND** unfinished work cannot publish later
+
+#### Scenario: Workspace switches during an attempt
+
+- **WHEN** the session switches to a different workspace before publication
+- **THEN** the old attempt cannot write using the obsolete binding
+- **AND** a subsequent eligible attempt resolves the new project's root and configuration
+
+#### Scenario: Cancellation or disposal
+
+- **WHEN** an attempt is cancelled or the plugin is disposed before publication
+- **THEN** pending work cannot later replace configuration or publish a successful synchronization result
+
+#### Scenario: Optional hook unavailable
+
+- **WHEN** the Host does not provide `agent/pre-step`
+- **THEN** the plugin remains mounted and reports automatic context synchronization as unavailable
+- **AND** panel browsing does not substitute as a write trigger
+
+### Requirement: Independent synchronization and observable status
+
+Context sync SHALL use neither CLI nor network, and runtime or panel activity MUST NOT trigger writes. The manager SHALL expose `not-checked`, `updated`, `unchanged`, `skipped`, `error`, and `unavailable` statuses scoped to the workspace/config with causes, without claiming skill availability.
+
+#### Scenario: Runtime unavailable
+
+- **WHEN** the CLI is unavailable but an eligible pre-step resolves a supported existing configuration
+- **THEN** context synchronization can proceed without invoking the CLI or contacting the network
+
+#### Scenario: No attempt yet
+
+- **WHEN** no synchronization result exists for the current binding
+- **THEN** status is `not-checked`, not an inferred success
+
+#### Scenario: Successful update or no-op
+
+- **WHEN** synchronization safely publishes a change or confirms the current owned block
+- **THEN** status is respectively `updated` or `unchanged`
+
+#### Scenario: Skipped or unavailable synchronization
+
+- **WHEN** a project lacks the required root or configuration, or the synchronization service cannot operate
+- **THEN** status distinguishes `skipped` from `unavailable` and explains the prerequisite or service limitation
+
+#### Scenario: Conflict or operational failure
+
+- **WHEN** synchronization encounters unsupported configuration, a manual conflict, timeout, or filesystem failure
+- **THEN** status identifies the specific cause and next action without overwriting user edits
+- **AND** the agent step remains available
+
+#### Scenario: Status is only observed
+
+- **WHEN** the panel or another consumer requests context status
+- **THEN** the manager returns the recorded state without validating or modifying the project as a side effect
+
+### Requirement: Explore collaboration guidance
+
+The block SHALL require two independent drafts for substantive Explore investigations with collaboration active. The lead MUST start a fresh read-only, text-only `subagent_codex` call, independently investigate and draft without reading its answer, then compare both drafts against verified evidence and merge their best ideas into one lead-owned proposal. Explore MUST NOT authorize implementation or review verdicts.
+
+#### Scenario: Substantive investigation
+
+- **WHEN** official Explore receives a substantive investigation with collaboration active
+- **THEN** the lead starts a fresh Codex call before offering a solution
+- **AND** Codex independently inspects the repository while the lead independently investigates and forms its own draft without reading Codex's answer
+
+#### Scenario: Both independent drafts exist
+
+- **WHEN** the lead and Codex have each formed an independent draft
+- **THEN** the lead compares both against verified evidence and merges stronger ideas and useful parts from both into one proposal
+- **AND** it does not merely average the drafts or defer to either model
+- **AND** material disagreements, trade-offs, and unresolved questions remain visible
+
+#### Scenario: Substantive follow-up
+
+- **WHEN** a new user request materially changes an Explore proposal and collaboration remains active
+- **THEN** the lead starts a fresh `subagent_codex` call with that request and only minimal user-visible context needed to understand it
+- **AND** it sends neither accumulated research nor its draft and never continues through `send_message`
+- **AND** it independently revisits its own draft without reading the new Codex answer, then compares and merges after both drafts exist
+
+#### Scenario: Lookup or minor clarification
+
+- **WHEN** the user asks for a pure fact lookup or minor clarification that leaves the draft unchanged
+- **THEN** the guidance permits a direct answer without a Codex call
+
+#### Scenario: Explore ends
+
+- **WHEN** the user leaves Explore for implementation or another workflow
+- **THEN** the managed block's collaboration and report instructions no longer apply to that work
+
+### Requirement: User-request-only redacted read-only handoffs
+
+Each Codex assignment SHALL give the same user task verbatim in its original language after secret redaction, framed directly as the user's request, with only minimal user-visible context needed to understand it. It MUST NOT include lead-gathered facts, evidence packs, research conclusions, preferred options, rankings, analysis, or the lead's draft. Codex MUST independently inspect the repository and return a text-only draft under an explicit read-only boundary.
+
+#### Scenario: Initial assignment
+
+- **WHEN** the lead prepares a substantive Codex investigation
+- **THEN** it supplies the user's task verbatim in its original language except for secret redaction, framed directly as the user's request
+- **AND** any conversation context is user-visible and limited to what is needed to understand the request
+- **AND** it asks for an independent draft in the user's language with inspected evidence, a proposed solution, alternatives, risks, and unanswered questions
+
+#### Scenario: Lead has already gathered material
+
+- **WHEN** the lead has facts, an evidence pack, research conclusions, preferred options, rankings, analysis, or a draft
+- **THEN** none of that material is included in the Codex assignment
+- **AND** user-visible context is not used to package that material as a brief for the lead's solution
+- **AND** Codex establishes its own evidence through independent repository inspection
+
+#### Scenario: Read-only boundary
+
+- **WHEN** Codex receives an investigation
+- **THEN** the assignment explicitly prohibits implementation, file writes, installation, report generation, and review verdicts
+- **AND** Codex returns text only without creating artifacts
+- **AND** agreement between models grants no implementation or review approval
+
+#### Scenario: Redaction on every call
+
+- **WHEN** an initial or follow-up request or its minimal context contains credentials, tokens, keys, or secrets
+- **THEN** every occurrence is replaced with a synthetic marker before transmission
+- **AND** the lead identifies the redacted categories without exposing their values
+
+#### Scenario: Follow-up assignment
+
+- **WHEN** a substantive follow-up requires a fresh Codex call
+- **THEN** the new user request is supplied verbatim in its original language after secret redaction with only minimal user-visible context needed to understand it
+- **AND** the same exclusions and read-only boundary apply without carrying forward accumulated lead research or drafts
+
+### Requirement: Attribution and collaboration controls
+
+The block SHALL require the complete usable Codex draft verbatim beneath a Codex attribution line, followed by the separately identified lead-owned merged proposal and adopted material Codex ideas. It MUST distinguish verified evidence, proposals, and open questions and never attribute lead synthesis or reports to Codex. It SHALL preserve suspension, independent page controls, and an explained lead-only fallback. Model selection MUST remain native-route configuration.
+
+#### Scenario: Both models contribute
+
+- **WHEN** both independent drafts exist and Codex's draft is usable
+- **THEN** the lead presents the complete Codex draft verbatim in chat beneath a line naming Codex
+- **AND** it follows with its separately identified merged proposal or report introduction and states which material Codex ideas it adopted
+- **AND** verified evidence, proposals, open questions, material disagreements, and trade-offs remain distinguishable
+
+#### Scenario: Eligible report
+
+- **WHEN** the unchanged answer-page policy permits a report
+- **THEN** the report presents the lead-owned merged proposal and may distinguish Codex's draft contribution
+- **AND** neither the merged synthesis nor the report is attributed to Codex
 
 #### Scenario: Collaboration suspended
 
-- **WHEN** the user uses a supported suspension phrase
-- **THEN** subsequent Explore answers are lead-authored without new Codex calls until an explicit resume request
-- **AND** reinvoking the skill alone does not clear suspension
+- **WHEN** the user says `stop explore collaboration`, `stop change delegation`, or `normal mode`
+- **THEN** collaboration is suspended for the session until the user explicitly resumes it
+- **AND** continuing the discussion or reinvoking Explore does not resume collaboration
+- **AND** the lead may answer without another Codex call
 
-#### Scenario: Investigation leaves Explore
+#### Scenario: Independent page controls
 
-- **WHEN** the user moves to implementation or another workflow
-- **THEN** the Explore policy no longer authorizes collaboration or report writes for that work
+- **WHEN** collaboration or automatic pages are suspended
+- **THEN** the other control retains its independent state
+- **AND** an explicit one-reply page request does not resume automatic pages or Codex collaboration
 
-### Requirement: Both models contribute to the draft
+#### Scenario: Codex cannot contribute
 
-For a substantive investigation with collaboration active, the current DSH model SHALL gather evidence, request Codex's independent draft contribution, and develop its own evidence-based synthesis before delivering the proposed solution. Neither model MUST treat their agreement as implementation approval or a review verdict.
+- **WHEN** the native route is unavailable, fails, times out, or returns no usable draft
+- **THEN** the lead briefly states the limitation and supplies its own evidence-based draft
+- **AND** it does not fabricate a Codex contribution or attribution
 
-#### Scenario: Preliminary solution
+#### Scenario: Native model selection
 
-- **WHEN** the user asks how a proposed change could work
-- **THEN** Codex contributes a draft from the supplied evidence
-- **AND** the DSH model evaluates it and contributes a separately identified synthesis covering the proposed direction, trade-offs, and open questions
+- **WHEN** the guidance requests a Codex call
+- **THEN** model selection remains with native route configuration rather than being embedded in the guidance
 
-#### Scenario: Models disagree
+### Requirement: Optional compatible HTML reports
 
-- **WHEN** the contributions recommend different approaches
-- **THEN** the lead identifies the disagreement and explains its selected or unresolved direction using evidence rather than claiming consensus
+The block SHALL permit optional lead-owned `answer-me-with-html` reports and prototypes only when the resolved skill is compatible with offline, confined, bounded rendering. It MUST respect local precedence and page controls, preserve chat on incompatibility, and leave reports untouched for text-only or minor answers.
 
-#### Scenario: Pure lookup
+#### Scenario: Compatible report requested
 
-- **WHEN** the user asks only for a verifiable fact or a minor clarification that leaves the proposal unchanged
-- **THEN** the lead can answer directly without a Codex call
+- **WHEN** an Explore answer warrants a report and the resolved rendering skill is compatible
+- **THEN** the lead may produce a report presenting its merged proposal and distinguishing verified evidence and open questions
+- **AND** the report may distinguish Codex's draft contribution while the complete usable Codex draft remains separately attributed in chat
+- **AND** a permitted lead-only fallback remains identified as lead-authored
 
-### Requirement: Sourced evidence and read-only handoff
+#### Scenario: Incompatible local override
 
-Every Codex assignment SHALL contain the redacted verbatim request, a facts-only pack, the requested text deliverable, and a read-only boundary. `Facts` MUST have recheckable anchors, `Constraints` MUST identify sources, and `Open questions` MUST contain questions only. Analysis and proposals MUST remain outside the pack.
+- **WHEN** a higher-precedence answer-page skill lacks the required safety or rendering contract
+- **THEN** its precedence is preserved and the lead makes no report write
+- **AND** the answer remains in chat with the limitation stated
 
-#### Scenario: Initial handoff
+#### Scenario: Text-only answer
 
-- **WHEN** the lead requests Codex's contribution
-- **THEN** it supplies the user's original-language request, sourced evidence, and a request for a draft solution in the user's language
-- **AND** it prohibits implementation, installation, file writes, report rendering, and review verdicts
-
-#### Scenario: Evidence leaves a choice unresolved
-
-- **WHEN** the evidence establishes current behavior but not the preferred design
-- **THEN** the pack records the behavior and expresses the choice as a question without ranking answers
-
-### Requirement: Fresh substantive follow-up calls
-
-A substantive follow-up with collaboration active SHALL use a fresh `subagent_codex` call carrying the new request, refreshed evidence, and separately attributed relevant prior context. Prior proposals MUST NOT be relabeled as facts. The workflow MUST NOT rely on continuation messages to that tool.
-
-#### Scenario: New constraint
-
-- **WHEN** the user adds a constraint that changes the draft
-- **THEN** the lead starts a fresh call containing the new request and necessary prior Codex and lead contributions
-- **AND** it distinguishes those contributions from the updated facts pack
-
-### Requirement: Attribution and lead synthesis
-
-The lead SHALL present a usable Codex answer verbatim in chat beneath a Codex attribution line, followed by separately identified lead synthesis or its report introduction. Findings, proposals, and unresolved questions MUST remain distinguishable. The lead MUST NOT attribute its additions or report authorship to Codex.
-
-#### Scenario: Chat-only draft
-
-- **WHEN** Codex returns a usable answer and no report is produced
-- **THEN** the answer appears under Codex attribution and the lead's own synthesis follows separately
-
-#### Scenario: Draft with a report
-
-- **WHEN** the lead produces a visual report
-- **THEN** the complete Codex answer remains in chat
-- **AND** the report contains the lead's synthesized proposal with distinct findings and open questions
-- **AND** the lead's short accompanying commentary identifies its ownership and links the report
-
-### Requirement: Redaction on every handoff
-
-The lead SHALL replace credentials, tokens, keys, and secret values with synthetic markers throughout every outgoing Codex request, evidence pack, and prior-context section. It MUST identify the categories redacted without repeating secret values and preserve the user's remaining wording.
-
-#### Scenario: Secret first appears in a follow-up
-
-- **WHEN** a substantive follow-up introduces a token
-- **THEN** every occurrence is replaced before the fresh Codex call
-- **AND** the user is told that the token was redacted without seeing its value repeated
-
-### Requirement: Explicit collaboration fallback
-
-If Codex is unavailable, fails, times out, or returns no usable answer, the lead SHALL state the failure briefly and provide its own draft in the user's language. Suspended collaboration SHALL also allow a lead-authored answer. Fallback work MUST NOT be attributed to Codex, and model selection MUST remain native-route configuration.
-
-#### Scenario: Codex unavailable
-
-- **WHEN** the configured route cannot return a usable contribution
-- **THEN** the lead explains the limitation and supplies its own evidence-based draft without claiming Codex participation
-
-#### Scenario: Native model changes
-
-- **WHEN** the native Codex route's model configuration changes
-- **THEN** subsequent calls use that configuration without changing the skill's policy text
-
-### Requirement: Lead-owned visual report eligibility
-
-The lead SHALL produce one `answer-me-with-html` report by default for a substantive investigation when compatible rendering is available. Plain-text-only requests MUST stay in chat. Without an explicit page request, fact lookups, minor unchanged-proposal clarifications, and suspended pages MUST create or update no report.
-
-#### Scenario: Substantive exploration
-
-- **WHEN** the user requests a substantive draft and compatible rendering is available with pages active
-- **THEN** the lead produces one report distinguishing findings, its proposed synthesis, and open questions
-
-#### Scenario: Minor flow clarification
-
-- **WHEN** a follow-up only repeats an existing state sequence without requesting a page
-- **THEN** the answer stays in chat even if the general answer-page trigger recognizes a flow
+- **WHEN** the user requests plain text only
+- **THEN** the managed guidance authorizes no report generation for that reply
 
 #### Scenario: Explicit page during suspension
 
-- **WHEN** pages are suspended and the user explicitly requests an HTML explanation
-- **THEN** the lead renders that reply if compatible rendering is available
+- **WHEN** automatic pages are suspended and the user explicitly requests an HTML explanation
+- **THEN** the lead may render that reply if compatible support is available
 - **AND** automatic pages remain suspended afterward
 
-#### Scenario: Collaboration unavailable
+### Requirement: Confined illustrative reports and verification
 
-- **WHEN** the lead provides a substantive fallback or collaboration is suspended
-- **THEN** report eligibility remains independent of Codex participation
-
-### Requirement: Compatible rendering and graceful fallback
-
-The workflow SHALL respect the resolved answer-page skill and require a compatible offline, confined-write, bounded-prototype policy before report writes. Missing or incompatible skills and exhausted rendering retries MUST preserve the chat answer, report the limitation, and produce no missing or stale deliverable link or card.
-
-#### Scenario: Local answer-page override is incompatible
-
-- **WHEN** a user or project override lacks the required policy
-- **THEN** the lead preserves its precedence, performs no report writes, and answers in chat
-- **AND** it does not bypass the skill by invoking the renderer directly
-
-#### Scenario: Rendering fails
-
-- **WHEN** permitted rendering retries are exhausted
-- **THEN** the lead preserves the chat answer and says that no report was produced for the reply
-- **AND** an earlier report is not presented as the current result
-
-### Requirement: Project-faithful animated prototypes
-
-When a visible interaction helps evaluate the proposal, the report SHALL include a labelled illustrative prototype grounded in the project's existing design. It MUST use synthetic data and manually navigable predetermined states with animated transitions, keyboard operation, and reduced-motion support, subject to verification fallback.
-
-#### Scenario: User-facing feature
-
-- **WHEN** a proposed feature has a meaningful visible interaction
-- **THEN** the lead inspects existing interface references and demonstrates relevant initial, intermediate, and resulting states
-- **AND** the user can advance, return, and repeat the scenario without executing the feature
-
-#### Scenario: Internal change
-
-- **WHEN** the investigation has no meaningful user-visible interaction
-- **THEN** the report uses diagrams or explanatory text without inventing an interface prototype
-
-#### Scenario: Proposed behavior resembles the application
-
-- **WHEN** the prototype appears similar to an implemented interface
-- **THEN** a visible label identifies it as proposed illustrative behavior using demonstration data
-
-### Requirement: Bounded offline prototype content
-
-The report SHALL use standard answer-page components where sufficient and at most one bounded HTML/CSS prototype fence where needed. Prototype content MUST contain no authored scripts, event handlers, external resources, live requests, persistence, or real application actions. Styles and identifiers MUST remain scoped to the prototype.
-
-#### Scenario: Demonstration control
-
-- **WHEN** the user activates a prototype control
-- **THEN** only predetermined illustrative page state changes
-- **AND** no message, setting, project file, or application data is changed
-
-#### Scenario: Standard explanation is sufficient
-
-- **WHEN** diagrams, tables, panels, or text express the proposal adequately
-- **THEN** the lead uses those components without introducing custom page layout or a prototype fence
-
-### Requirement: Confined and sanitized report writes
-
-Only the lead SHALL write report drafts, rendered HTML, and renderer state under `<workspace>/.tmp/answers/`. All report paths MUST remain contained after symlink resolution. Sanitization MUST cover visible and embedded source. The exception MUST NOT authorize project edits, implementation, installation, or Codex writes.
+Report artifacts and renderer state SHALL remain under `<workspace>/.tmp/answers/` after symlink resolution, with visible and embedded source sanitized. Prototypes SHALL be labelled, synthetic, bounded, keyboard-operable, reduced-motion aware, and script-free. The lead SHALL verify presentation and disclose limits.
 
 #### Scenario: Report preparation
 
-- **WHEN** a report is eligible and compatible rendering is available
-- **THEN** the draft is passed by file path, output is explicit, renderer state stays under `.tmp/answers/.am`, and update checks and automatic opening are disabled
-- **AND** no report artifact is written outside the permitted directory
+- **WHEN** a compatible report is produced
+- **THEN** all drafts, output, staging files, and renderer state stay within `.tmp/answers`
+- **AND** the lead sanitizes visible and embedded content before writing
 
-#### Scenario: Embedded source
+#### Scenario: User-facing prototype
 
-- **WHEN** the renderer retains the draft inside the HTML
-- **THEN** the retained source contains no credentials, secrets, or private session/application data
+- **WHEN** a visible interaction helps assess the proposal
+- **THEN** the lead may use standard report components or a compatible bounded HTML/CSS prototype with manually navigable demonstration states
+- **AND** the prototype identifies its proposed behavior and synthetic data without executing the feature
 
-#### Scenario: Escaping path
+#### Scenario: Internal investigation
 
-- **WHEN** a report destination resolves outside the permitted directory
-- **THEN** the lead performs no write through that path and reports the limitation
+- **WHEN** the proposal has no meaningful user-visible interaction
+- **THEN** the report uses explanatory text or diagrams without inventing an application interface
 
-### Requirement: Verify before presentation
+#### Scenario: Escaping destination
 
-The lead SHALL check opening, readability, visual fidelity, clipping, overlap, every demonstrated state, and the return path where inspection permits. It MUST correct and recheck observed defects before claiming success. Unavailable verification MUST be disclosed; a verified static storyboard SHALL be preferred when interactive verification cannot succeed.
+- **WHEN** a report path resolves outside the permitted directory
+- **THEN** the lead performs no write through that path and preserves the chat answer
 
-#### Scenario: Interactive report
+#### Scenario: Verification before presentation
 
-- **WHEN** visual and interactive inspection are available
-- **THEN** the lead opens the report, exercises its controls and return path, and compares its appearance with project references before presentation
+- **WHEN** inspection capabilities are available
+- **THEN** the lead checks opening, readability, project fidelity, clipping, overlap, every demonstrated state, and the return path
+- **AND** it corrects and rechecks defects before claiming success
 
-#### Scenario: Display defect despite working controls
+#### Scenario: Verification is limited
 
-- **WHEN** inspection finds clipping, overlap, or unreadable text
-- **THEN** the lead corrects and rechecks the affected layout and states
-- **AND** rendering success and working controls alone do not count as visual acceptance
+- **WHEN** interactive inspection cannot succeed
+- **THEN** the lead prefers a verified static storyboard where possible and discloses remaining limits
+- **AND** successful rendering alone is not claimed as visual or interactive acceptance
 
-#### Scenario: Interactive inspection unavailable
+### Requirement: Report reuse and preservation
 
-- **WHEN** static inspection is available but controls cannot be exercised
-- **THEN** the lead prefers a verified static storyboard and discloses the missing interaction verification
-
-#### Scenario: Only rendering can be checked
-
-- **WHEN** the lead can confirm file generation but cannot inspect the result
-- **THEN** it discloses that opening, appearance, and interactions remain unverified and makes no contrary success claim
-
-### Requirement: Reuse and refine one report per investigation
-
-Eligible material refinements and explicit page requests for the same investigation SHALL reuse the report path and repeat verification. Separate investigations MUST use distinct available paths. Ineligible clarifications and suspended automatic pages MUST leave existing reports untouched. Failed refinement MUST preserve an earlier successful report without presenting it as current.
+The managed guidance SHALL require eligible refinements of the same Explore investigation to reuse its existing report paths and repeat affected verification. Separate investigations MUST use distinct available paths. Failed refinement MUST preserve earlier successful output without presenting it as the current result.
 
 #### Scenario: Material refinement
 
-- **WHEN** new constraints change an investigation's draft and report eligibility remains satisfied
-- **THEN** the lead updates the existing report path and verifies the revised content and affected states
+- **WHEN** new evidence changes an investigation and another report is eligible
+- **THEN** the lead updates the existing report paths and verifies the revised content and affected states
 
 #### Scenario: Separate investigation
 
-- **WHEN** the user starts a different investigation
-- **THEN** its report uses a distinct path without overwriting the earlier investigation
+- **WHEN** the user begins a different investigation
+- **THEN** its report uses distinct available paths without overwriting the earlier report
 
-#### Scenario: Failed refinement
+#### Scenario: Rendering fails
 
-- **WHEN** a new render fails
-- **THEN** the earlier successful report remains intact
-- **AND** the reply provides current chat content without a stale report card or link
+- **WHEN** a report or refinement cannot be rendered successfully within the resolved skill's bounds
+- **THEN** the current answer remains in chat
+- **AND** earlier successful output is preserved without a missing or stale current-result link
+
+### Requirement: Removal preserves context and backups
+
+Disabling or uninstalling the plugin SHALL stop synchronization and prevent late publication without deleting the managed context block, user context, backups, ownership metadata, or reports. The persisted block SHALL remain Explore-conditional after plugin removal. Removal MUST NOT rewrite project configuration or user-owned skills.
+
+#### Scenario: Plugin removed after synchronization
+
+- **WHEN** the plugin is disabled or uninstalled after a successful context update
+- **THEN** the managed block and user context remain in the project configuration
+- **AND** backups and ownership metadata remain outside the project
+
+#### Scenario: Removal with pending work
+
+- **WHEN** the plugin is removed while synchronization is pending
+- **THEN** pending work cannot later publish a configuration change

@@ -210,7 +210,7 @@ installed upstream skill directory so `scripts/am.mjs` and the upstream referenc
 no upstream bytes, renderer, tool, or Client half, and lists no skill while the native bundle is
 absent. The plugin also registers one short always-on system-prompt section
 (`dsh-studio:answer-page`, order 140) that triggers a page for a diagram-shaped or explicitly requested
-reply, deferring automatic Explore exclusions to the Explore guidance. The section is bounded by a 150
+reply, deferring automatic Explore exclusions to the Explore context guidance. The section is bounded by a 150
 estimated-token budget; the registered text measures 599 bytes (149.75 estimated tokens), checked by
 the package budget test. `alwaysOn: false` keeps the installed skill and adapter and drops only the
 section. The native bundle is commit-pinned in `dsh.json` and `install.ps1`, installed before the setup
@@ -591,13 +591,12 @@ updates: stable releases inside the declared range, commit rows whose release ta
 of the pin, and fork rows whose upstream package is newer. Every inventory row has one Host-owned
 procedure: repository pin and owning-document edits (packages, `package.json`, `NOTICE`,
 `dsh.json`, `install.ps1`, `defaults.yml`, docs, and the lockfile only where that row manages it),
-the linked OpenSpec asset/CLI rows and `pnpm ponytail:update` script,
-the machine-effect commands (`openspec-cli` npm global install and `pnpm` npm global install) only
-for a confirmed allowed target, and the `huashu-design` and configured fork-row repository
-procedures. The
-OpenSpec updater stages and validates the complete generated asset set and lock before atomically
-replacing the live pair, preserves user and unrelated files, and keeps the previous set on any
-preparation failure. The running DeepSeek Harness application, the `hindsight-embed` installer, and
+the `pnpm ponytail:update` script, the machine-effect commands declared by rows such as `pnpm`
+(npm global install) only for a confirmed allowed target, and the `huashu-design` and configured
+fork-row repository procedures. The OpenSpec runtime is an unpinned presence row observed from the
+OpenSpec plugin's selected runtime service. It is never selected for an update plan, and the
+automation neither installs nor refreshes it. The running DeepSeek Harness application, the
+`hindsight-embed` installer, and
 documentation-only `uv`, `rtk`, `python`, `playwright`, and `ffmpeg` rows are reported as owner
 actions and never guessed or run by the session; `latest` never executes a command and a missing
 owner tool never blocks publication of independent routine rows. Every script or machine command
@@ -1100,31 +1099,42 @@ shipped map in `packages/setup/defaults.yml`:
     hypotheses: []
 ```
 
-## OpenSpec apply picker
+## OpenSpec runtime and workflow skills
 
-[`packages/plugin-openspec`](../packages/plugin-openspec) adds one Client command, `/openspec-apply`.
-Typing it opens the native `popupSelect` shell with one row per unfinished change in the open
-session's workspace, labeled with the change name and its `completed/total` task progress. Completed
-changes are omitted, so a root whose changes are all closed shows the shell's empty state. The rows
-come from `GET /api/plugins/dsh-studio-openspec/changes?session=<id>`: a read-only, session-scoped Host
-fetch route registered on the carrier-neutral `connection.fetch` registry, so the Web `/api` bridge
-and the desktop shell carrier both serve it. It runs the documented `openspec list --json` CLI in the
-session's workspace under a 60-second process-tree timeout. A workspace without its own `openspec/`
-root, or one whose CLI resolution returns an ancestor root or a store, reports the no-root error
-instead of another root's changes; an absent CLI, a timeout, and unreadable output report their own
-readable errors. The shell owns the search field, keyboard handling, empty state, error strip, and
-styling.
+[`packages/plugin-openspec`](../packages/plugin-openspec) privately manages the official standalone
+OpenSpec CLI in a per-user cache. It discovers the newest complete stable official release for the
+host platform, verifies the archive against `SHA256SUMS`, probes `--version`, keeps immutable
+versioned copies and a last-good selection, and checks for updates periodically. There is no
+automatic npm fallback and no global installation; the existing global npm OpenSpec 1.15.0
+installation and its shims are untouched. The row options are `autoInstall` (default `true`), an
+absolute `cacheDir`, an absolute native `executable` override (not a shell shim), and
+`updateIntervalHours` (1–168, default 6). The obsolete `alwaysOn` value is tolerated with one
+diagnostic and has no effect. An invalid executable override is a configuration error and never
+falls back.
 
-Picking a row writes `/openspec-apply-change <name>` into the composer draft and never submits; the
-user sends the line and the ordinary skill-invocation path runs it. The picker itself adds no React,
-CSS, icons, bundle row, or install script, and a host without the Web services or without the Client
-command service stays skills-only. The package's panel (below) uses the shipped component library as a
-host-provided external module; a host without the right-sidebar services keeps the picker and the six
-skills.
+Host and panel operations call the selected absolute executable. For a managed selection the plugin
+prepends the current managed directory to the Host process `PATH`, so newly launched DSH commands,
+agents, and terminals resolve it; opening a new DSH terminal picks up the current selection. Already
+running shells keep their inherited environment and can still access retained versions. There are no
+persistent `PATH` or shell-profile edits and no changes to external terminals; aliases, shell
+functions, startup configuration, command caches, or explicit environment overrides can still
+change shell resolution. The cache roots are `%LOCALAPPDATA%/dsh-studio/openspec` on Windows,
+`~/Library/Caches/dsh-studio/openspec` on macOS, and
+`${XDG_CACHE_HOME:-~/.cache}/dsh-studio/openspec` on Linux, unless an absolute `cacheDir` overrides
+the root.
+
+The plugin registers no workflow skills, skill provider, alias or replacement command, always-on
+prompt section, or root-guidance prompt loader. The `/openspec-apply` command and picker are removed.
+Official OpenSpec workflow skills (`openspec-explore`, `openspec-propose`,
+`openspec-apply-change`, and the other official skills) are independent upstream/user/project
+skills. Install and update them explicitly through official upstream OpenSpec tooling; normal user
+and project precedence applies, and the panel reports missing skills and local overrides without
+auto-repairing them. See [openspec.md](openspec.md) for the runtime contract, official skill setup,
+Explore collaboration, optional report policy, and removal behavior.
 
 ## OpenSpec panel
 
-[`packages/plugin-openspec`](../packages/plugin-openspec) also contributes one OpenSpec tab type to the
+[`packages/plugin-openspec`](../packages/plugin-openspec) contributes one OpenSpec tab type to the
 right sidebar. A Start-page card, the sidebar's panel list, and client navigation open its root page
 (`sidebar://openspec`): a workspace header with the workspace totals (`N changes · N specs · N
 archived`), `Explore` and `Propose` actions that fill `/openspec-explore ` and `/openspec-propose `
@@ -1135,6 +1145,15 @@ missing total arrives independently, and a failed total keeps its successful sib
 Retry. `Specs` and `Archive` load their inventories lazily on first open; `Archive` loads full
 archived cards only when opened, while the empty `Changes` view paints immediately and previews the
 three most recent archived rows once that after-paint read settles.
+
+The panel reports observational diagnostics for the managed runtime (phase, selected version and
+source, and `PATH` exposure), Explore context state for the confirmed workspace (`not-checked`,
+`updated`, `unchanged`, `skipped`, `error`, or `unavailable`), and official workflow skill
+availability (`available`, `missing`, or locally overridden). Browsing, Retry, and draft insertion
+never write context, initialize projects, or install skills. All CLI operations use the selected
+absolute executable; a runtime change invalidates CLI-derived reads, and responses from the previous
+generation cannot populate the new one.
+
 `Changes` lists the workspace's active changes, unfinished first. Each card sets a fixed readiness
 gutter beside the body: the percentile, centred in the free space above the two counts it
 is made of — `58%` over `4/12 implemented` and `10/12 reviewed by AI`, each with a status dot and
@@ -1259,14 +1278,14 @@ archived name. A CLI-reported name that a Windows `cmd.exe` could re-parse (`%VA
 punctuation outside the slug grammar) is refused before the CLI runs, with or without the engine.
 After the CLI succeeds the route names only a row that was not in the pre-archive archive list and
 whose date-stripped name matches; when it cannot identify one, the response is a success without an
-address. All routes stay additive: the `changes` array keeps its active-only legacy contract
-and `status` values, so the `/openspec-apply` picker and an already-loaded older client keep working.
-Like the change list they resolve the workspace from the session, refuse a workspace without its own
-`openspec/` root, and read artifact bodies only for items the CLI reports. Commit facts come from a
-bounded read-only `git log` in the Host; when the workspace is not a git repository or git is
-unavailable, rows and details render without commit facts and no error is shown. The DSH component
-library is consumed as a host-provided external module, and a host without the right-sidebar services
-registers no panel and keeps the picker and the six skills.
+address. All routes stay additive: the `changes` array keeps its active-only legacy contract and
+`status` values for an already-loaded older client. Like the change list they resolve the workspace
+from the session, refuse a workspace without its own `openspec/` root, and read artifact bodies only
+for items the CLI reports. Commit facts come from a bounded read-only `git log` in the Host; when the
+workspace is not a git repository or git is unavailable, rows and details render without commit
+facts and no error is shown. The DSH component library is consumed as a host-provided external
+module, and a host without the right-sidebar services registers no panel while runtime management,
+Explore context sync, and separately installed official workflow skills remain unaffected.
 
 A named change detail validates the name against current CLI membership of the requested family
 before containment checks and file reads: the active family comes from `list --json`, the archived
@@ -1314,7 +1333,7 @@ duplicate of that new version joins that read. A stale retry reads the current v
 rather than forcing a new CLI run.
 
 Page memory is keyed by the Host-issued workspace identity and is painted only after the current
-connection confirms that identity. A picker read started while the panel was closed grants no paint
+connection confirms that identity. A Host read started while the panel was closed grants no paint
 permission, and a late response for an old binding or root is discarded. Tabs, drafts, selected
 segment, filters, sort, query and scroll stay session- and tab-local and are not shared between
 sessions; a successful archive is the one session-authorized write and invalidates affected
@@ -1336,7 +1355,7 @@ independently without discarding the rows, and a late older-version reply is ign
 active-row file save keeps confirmed Archive and Specs counters and Host capability data across the
 row version; removing a row reopens the Archive total and the empty-Changes preview. A counter or
 preview reply that confirms a newer Host version than the displayed list, including after Retry or
-a picker check, reconciles the list once and re-requests only the still-missing reads instead of
+a panel check, reconciles the list once and re-requests only the still-missing reads instead of
 leaving a counter pending.
 
 Native observation uses the shipped file provider over the Host's `workspaceFiles.changes` feed.
@@ -1406,32 +1425,85 @@ context measured p95 3,934.7 ms, missing its 3.5 s target (median 2,245.9 ms; 2 
 owner accepted the documented cold-open p95 exception on 2026-12-18 while the 3.5 s target remains
 recorded as missed, not a claimed pass.
 
-## OpenSpec guidance and mockups
+## OpenSpec rulebook on the Plugins page
 
-The packaged `openspec-propose`, `openspec-update-change`, and `openspec-apply-change` skills append
-the plugin-owned task-lane guidance from `assets/guidance/task-lanes.md`. Besides lane planning, the
-guidance requires every change plan to end with a final serial implementation-conformance task:
-compare the delivered tree with proposal goals, design decisions, and every delta-spec requirement
-and scenario; record concrete code and test/check evidence; and fix every discrepancy before closing.
-Spec-less changes (`skip_specs: true`) still need that final task. The rule lives outside
-`assets/openspec`, needs no project-local `openspec/config.yaml` entry, and remains in place across
-pinned OpenSpec asset refreshes.
+The OpenSpec plugin row registers a read-only settings and rulebook view in the `plugins.row.config`
+slot under both `@dsh-studio/setup#dsh-studio-openspec` and
+`@dsh-studio/plugin-openspec#dsh-studio-openspec`. It reads
+`GET /api/plugins/dsh-studio-openspec/rules`; the route needs no live session or usable runtime, so
+the page still describes the managed rules while installation is pending or the runtime is
+unavailable. The row summary and page show the exact managed Explore context block (both markers,
+`policy-revision: 1`, and the guidance), the policy synchronization facts (optional Host
+`agent/pre-step` hook before `next()`, five-second bound, five-minute success recheck, and
+thirty-second failure backoff), and the current runtime summary (phase, selected
+executable/version/source, private cache path, `autoInstall`, `updateIntervalHours`, PATH exposure,
+and `lastError`).
 
-The bundle also registers the always-on `dsh-studio:change-delegation` section (order 130, bounded at
-400 estimated tokens) for OpenSpec change work only: research, proposals, designs, delta specs, and
-tasks go to the native Codex subagent through `subagent_codex`, while implementing a change's tasks
-stays with the lead. The section requires credentials, tokens, keys, and secret values to be
-replaced with a synthetic marker (the lead names the redacted value), a facts-only pack, and the
-child's read-only boundary; the lead writes the returned text verbatim and adds no idea of its own.
-When the Codex child fails, is not signed in, names an unknown model, hits a limit or timeout, or
-returns no usable answer, the lead does that stage itself, states the fallback, and may analyze and
-propose a design preserving the stated requirements and facts. The rule names no model: the model is the
-native `subagent-codex` row or native Codex configuration, not the rule. Because the native tool
-executes one task per call, a substantive follow-up starts a fresh `subagent_codex` call carrying
-the prior answer and the new request; it does not resume a local child. `alwaysOn: false` drops
-only this section and keeps the six skills. The registered text measures 1,594 bytes (398 estimated
-tokens), checked by the package budget test; say `stop change delegation` or `normal mode` to
-suspend it.
+It also lists all four workflow rules: Explore uses the managed project context and the official
+`openspec-explore` skill with `/openspec-explore `; Propose uses the official `openspec-propose`
+skill with `/openspec-propose `; Apply uses the official `openspec-apply-change` skill with
+`/openspec-apply-change <name>` only for an incomplete change; Archive uses the official
+`openspec-archive-change` skill, has no draft, and keeps the panel `Archive` action's completion,
+current artifact, whole-spec `PASS`, and user-click safeguards. Propose, Apply, and Archive use the
+official skills unchanged and carry no plugin-owned instructions; the project-wide Explore block is
+inactive outside Explore.
+
+The view is read-only: it cannot edit anything, write configuration, install or refresh the runtime,
+install skills, or trigger context synchronization. Retry after a read error only fetches the
+rulebook again. Runtime settings remain profile configuration and are not editable on this page.
+
+## OpenSpec Explore context
+
+For a workspace that already has its own `openspec/` root and an existing `openspec/config.yaml`
+(or `config.yml` only when `config.yaml` is absent), `@dsh-studio/plugin-openspec` maintains one
+marked, plugin-owned block in the `context` string. It never creates a missing root or config and
+never runs `openspec init` or `openspec update` automatically. The exact markers are
+`<!-- dsh-studio:openspec-explore:begin -->` and `<!-- dsh-studio:openspec-explore:end -->`; the
+block carries `policy-revision: 1` and Explore-conditional guidance that applies only to the
+official Explore workflow or an explicit Explore request.
+
+The manager preserves existing user context, comments, field order, unrelated values, untouched
+bytes, BOM, and line endings. Source configs and resulting contexts are limited to 1 MiB and 50,000
+UTF-8 bytes. Invalid or unsupported YAML, unsafe link/file targets, duplicate or incomplete markers,
+and manually edited or unowned blocks are rejected without overwriting. Ownership metadata and
+content-addressed backups live outside the project under
+`<cacheRoot>/project-context/<workspace-key>/<config-key>/backups/<content-hash>.yaml`; backup or
+metadata failures prevent replacement. Writers serialize on a per-config lock revalidated around an
+atomic replace.
+
+An optional Host `agent/pre-step` hook awaits one coalesced attempt before `next()`, bounded to five
+seconds; failures never block an agent step and the work needs no CLI or network. Successes recheck
+after five minutes, skipped or failed attempts back off for thirty seconds. The panel reports
+`not-checked`, `updated`, `unchanged`, `skipped`, `error`, or `unavailable` for the confirmed
+workspace. Browsing, Retry, and draft insertion never write context. Disabling or removing the
+plugin leaves the managed block, backups, ownership metadata, and user skills in place with no
+automatic rollback or cleanup; restoring the context manually is a separate explicit action.
+
+For a substantive Explore investigation, the current DSH model and Codex each investigate and draft
+independently. Codex receives a fresh, read-only, text-only `subagent_codex` call with the same
+user task verbatim in its original language after secret redaction, framed as the user's request
+with only minimal user-visible context — no lead-gathered facts or evidence pack, research,
+preferences, analysis, or draft. The lead investigates and drafts without reading Codex's answer,
+then compares both drafts against verified evidence and merges the best ideas into one lead-owned
+proposal preserving disagreements, trade-offs, and open questions. Follow-ups use fresh calls with
+no accumulated research or draft and never `send_message`; redaction applies on every call.
+Present the complete usable Codex draft verbatim under a Codex attribution line, then the separately
+identified merged proposal and adopted Codex ideas; never attribute lead synthesis or reports to
+Codex. `stop explore collaboration`, `stop change delegation`, and `normal mode` suspend
+collaboration for the session until the user explicitly resumes it; page controls are independent.
+Explore never implements, lets Codex write, installs anything, renders reports through Codex, or
+issues review verdicts.
+
+Optional Explore reports and prototypes use the resolved `answer-me-with-html` skill only when its
+policy is compatible with offline rendering, workspace-confined writes, and bounded prototypes;
+normal local precedence is preserved, and this plugin does not modify
+`packages/plugin-answer-page`. Reports are lead-authored under `<workspace>/.tmp/answers/` with
+renderer state under `.tmp/answers/.am`, are sanitized and verified, and preserve the chat answer
+and any previous report when the skill is incompatible or rendering fails. This is optional Explore
+guidance, not an always-on prompt section. See [openspec.md](openspec.md#explore-collaboration-and-optional-reports)
+and [answer-pages.md](answer-pages.md).
+
+## OpenSpec mockups
 
 The repository also validates an owner-approved design mockup. The interface draft
 (`.dsh/workflows/drafts/<name>/interface.md`) records `mockup: <path>` or `mockup: none`, and that draft
@@ -1532,9 +1604,11 @@ its value, the plugin or feature that uses it (`usedBy`), the shape's comparison
 one-line risk. A release row compares against the newest admissible release (the declared range, or the
 pinned major series when no range is declared); a commit row against the newest published release
 tag's commit by ancestry; a fork row against its upstream package version; a range row against the
-running runtime; and a presence row against its declared installation locations. `usedBy` is display
-metadata for the table, the Environment, the prompt, and the detail; the owning document stays the pin
-authority. The installer-owned Hindsight row moves `$ToolVersion` and `$ApiVersion` together, because
+running runtime; and a presence row against its declared installation locations. The OpenSpec
+runtime is one unpinned managed-runtime presence row, `openspec-runtime`, observed from the OpenSpec
+plugin's runtime service instead of ambient `PATH`; it is not a global npm prerequisite. `usedBy` is
+display metadata for the table, the Environment, the prompt, and the detail; the owning document
+stays the pin authority. The installer-owned Hindsight row moves `$ToolVersion` and `$ApiVersion` together, because
 the profile records the latter as `HINDSIGHT_EMBED_API_VERSION`. Each row's registry matches its
 install identity: npm for a production dependency or `@` pin, PyPI for a `==` pin or the installer's
 `uv tool install`. A prerequisite command must appear as complete tokens, and Windows PowerShell 5.1+
@@ -1561,13 +1635,18 @@ publishes only prerelease tags. The state words are `Update`, `Current`,
 cannot be selected states the reason in the row detail. The header checkbox selects every
 available update and shows a mixed state for a partial selection. The table header is sticky.
 
-**The Environment.** DeepSeek Harness, Node.js, uv, rtk, Python, Playwright, and ffmpeg
-are reported in the separate **Environment** section (`reported, not updated ·
+**The Environment.** DeepSeek Harness, Node.js, the OpenSpec runtime, uv, rtk, Python, Playwright, and
+ffmpeg are reported in the separate **Environment** section (`reported, not updated ·
 N missing`), two columns wide and one column narrow. Each item shows its name, used-by chip, state, and
 a subline: `running X · window Y` for a range row, and `presence · found at <path>`, `presence · not
 found at the declared locations`, or `presence · could not check the declared locations` for a presence
-row. The copy never claims a command is on `PATH` unless the resolved path proves it. Environment items
-carry no checkbox, enter neither the selection nor the announced count, and offer no update action.
+row. The OpenSpec runtime item reports its selected version and whether the source is plugin-managed
+or an external override, or the observed unavailable/configuration/unsupported state or update
+warning; it is observed from the plugin's runtime service, never inferred from PATH. The copy never
+claims a command is on `PATH` unless the resolved path proves it. Environment items carry no checkbox,
+enter neither the selection nor the announced count, and offer no update action. The dashboard never
+installs or updates OpenSpec and never runs its refresh; a runtime update becomes observable without
+a setup release.
 
 **Row detail.** Expanding a table row or an Environment item shows the check result, used by, pin owner,
 package or repository, machine presence, the exact refresh command, the follow-up steps including the

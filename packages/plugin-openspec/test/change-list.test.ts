@@ -20,6 +20,7 @@ import {
   TIMEOUT_MESSAGE,
 } from '../src/host/change-list.ts'
 import { CHANGES_ROUTE, registerChangeRoute, SPECS_ROUTE } from '../src/host/index.ts'
+import { testContextStatus, testRuntime } from './helpers/runtime.ts'
 
 const { spawnMock, execFileMock, readdirMock, readFileMock, actualFs } = vi.hoisted(() => ({
   spawnMock: vi.fn(),
@@ -870,7 +871,7 @@ function routeHarness(
       return services[name]
     },
   }
-  registerChangeRoute(ctx as never)
+  registerChangeRoute(ctx as never, testRuntime(), testContextStatus)
   const routeOf = (path: string): FetchRoute => {
     const registered = routes.get(path)
     if (registered === undefined) throw new Error(`route ${path} not registered`)
@@ -1134,7 +1135,10 @@ describe('change list route', () => {
       new Request(`http://localhost${CHANGES_ROUTE}?session=s1`, { method: 'GET' }),
     )
     expect(response.status).toBe(500)
-    await expect(response.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE, code: 'root' })
+    await expect(response.json()).resolves.toMatchObject({
+      error: NO_LOCAL_ROOT_MESSAGE,
+      code: 'root',
+    })
     expect(spawnMock).not.toHaveBeenCalled()
   })
 
@@ -1765,7 +1769,7 @@ describe('change list route', () => {
     complete(specsChildren[0], 1, '', 'inventory unavailable')
     const specsResponse = await specsPending
     expect(specsResponse.status).toBe(500)
-    await expect(specsResponse.json()).resolves.toEqual({
+    await expect(specsResponse.json()).resolves.toMatchObject({
       error: '`openspec list --specs` failed: inventory unavailable',
     })
     expect(
@@ -1787,14 +1791,17 @@ describe('change list route', () => {
     complete(malformed[0], 0, 'not json')
     const malformedResponse = await malformedPending
     expect(malformedResponse.status).toBe(500)
-    await expect(malformedResponse.json()).resolves.toEqual({ error: MALFORMED_MESSAGE })
+    await expect(malformedResponse.json()).resolves.toMatchObject({ error: MALFORMED_MESSAGE })
 
     const rootless = routeHarness(new Map([['s1', workspace(false)]]))
     const noRoot = await rootless.route.fetch(
       new Request(`http://localhost${CHANGES_ROUTE}?session=s1&active=1`, { method: 'GET' }),
     )
     expect(noRoot.status).toBe(500)
-    await expect(noRoot.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE, code: 'root' })
+    await expect(noRoot.json()).resolves.toMatchObject({
+      error: NO_LOCAL_ROOT_MESSAGE,
+      code: 'root',
+    })
     expect(spawnMock).toHaveBeenCalledTimes(1)
   })
 
@@ -1816,7 +1823,7 @@ describe('change list route', () => {
       await vi.advanceTimersByTimeAsync(LIST_TIMEOUT_MS)
       const response = await pending
       expect(response.status).toBe(500)
-      await expect(response.json()).resolves.toEqual({ error: TIMEOUT_MESSAGE })
+      await expect(response.json()).resolves.toMatchObject({ error: TIMEOUT_MESSAGE })
       kill.mockRestore()
     } finally {
       vi.useRealTimers()
@@ -1829,7 +1836,7 @@ describe('change list route', () => {
         return undefined
       },
     }
-    expect(() => registerChangeRoute(ctx as never)).not.toThrow()
+    expect(() => registerChangeRoute(ctx as never, testRuntime(), testContextStatus)).not.toThrow()
   })
 })
 

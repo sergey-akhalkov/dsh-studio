@@ -2,7 +2,7 @@
 
 ### Requirement: Single dependency inventory
 
-The system SHALL maintain one committed inventory listing every third-party upstream the setup relies on, with the value the repository pins or a statement that nothing is pinned, the document that owns that value, the plugin or feature that uses it (`usedBy`), the upstream source, an optional compatibility range, an update class, and the command or edit that refreshes it. A row SHALL declare one of the shapes: release, commit, fork, range, or presence. `usedBy` SHALL be a non-empty display label and MUST NOT replace the owning document in the pin-agreement check. OpenSpec SHALL have an unpinned plugin-managed runtime presence row rather than a removed vendored-asset pin or global npm prerequisite row.
+The system SHALL maintain one committed inventory listing every third-party upstream the setup relies on, with the value the repository pins or a statement that nothing is pinned, the document that owns that value, the plugin or feature that uses it (`usedBy`), the upstream source, an optional compatibility range, an update class, and the command or edit that refreshes it. A row SHALL declare one of the shapes: release, commit, fork, range, or presence. `usedBy` SHALL be a non-empty display label and MUST NOT replace the owning document in the pin-agreement check. OpenSpec SHALL have one unpinned managed-runtime presence row rather than a vendored-skill pin or global npm prerequisite row.
 
 #### Scenario: Unpinned prerequisite
 
@@ -30,14 +30,15 @@ The system SHALL maintain one committed inventory listing every third-party upst
 
 - **WHEN** the inventory describes OpenSpec
 - **THEN** it records no repository-pinned CLI version and names the runtime-management documentation as owner
-- **AND** it identifies the OpenSpec plugin as the consumer and the official standalone distribution as the runtime source
+- **AND** it identifies the OpenSpec plugin as consumer and the official standalone distribution as runtime source
 
 ### Requirement: Pin agreement validation
 
 Repository validation SHALL read every owning document and fail when a row's value disagrees with its
 owning document or when a fork row disagrees with its NOTICE. It MUST run without network access and
-MUST name the disagreeing row. The private managed OpenSpec runtime MUST be represented as unpinned rather than
-checked against removed vendored skill assets or the machine's global npm installation.
+MUST name the disagreeing row. The OpenSpec runtime row MUST be unpinned and MUST NOT be checked
+against removed vendored skill assets or the machine's global npm installation. All unrelated pin,
+registry, fork, and owning-document checks MUST remain in effect.
 
 #### Scenario: Agreement
 
@@ -66,63 +67,111 @@ checked against removed vendored skill assets or the machine's global npm instal
 
 #### Scenario: Documented command drift
 
-- **WHEN** the OpenSpec runtime row claims a repository-pinned version although its owning document defines automatic latest-stable private-cache management
-- **THEN** validation fails and names the row and its owning document
-- **AND** validation does not require or compare a removed vendored OpenSpec asset version or a globally installed npm version
+- **WHEN** a documented prerequisite install command names a version other than the value its inventory row owns
+- **THEN** validation fails and names the command and the disagreeing row
 
-### Requirement: Explore prompt handoff
+#### Scenario: OpenSpec ownership drift
 
-The dashboard's one primary action SHALL append a single `/dsh-openspec-explore` prompt for the selected update rows to the current session's composer, without submitting it or changing any row state. The prompt SHALL name each row's current and target value, latest value when different, and used-by label, and SHALL ask the agent to discuss first and not edit files or create a change. The prompt SHALL be previewable and copyable without a live session.
+- **WHEN** the OpenSpec row claims a repository-pinned CLI version or global npm prerequisite although its owning document defines private managed-runtime behavior
+- **THEN** validation fails and names the row and owning document
+- **AND** validation does not compare the row against removed asset versions or a machine-installed npm version
 
-#### Scenario: Prompt content
+### Requirement: Row shapes define their own comparison
 
-- **WHEN** the user activates the primary action with selected update rows
-- **THEN** one prompt lists each selected row with its current value, target value, latest value when different, and used-by label
-- **AND** the prompt starts with `/dsh-openspec-explore` and ends with a request to discuss first and not edit files or create a change
+Every row's check SHALL use only its shape's source: the newest stable release for a release row, the newest stable upstream release tag's ancestry for a commit row, the newest stable published upstream package version for a fork row, the running version against the declared window for a range row, and the declared installation locations for an ordinary presence row. The OpenSpec managed-runtime presence row SHALL instead observe the selected-runtime service defined by `openspec-runtime`, without ambient command lookup or release selection. When a version source publishes no stable release, the newest prerelease SHALL be used and marked. A commit row MUST NOT compare against a branch head or order by commit timestamps.
 
-#### Scenario: Composer append
+#### Scenario: Commit row ordered by ancestry
 
-- **WHEN** the composer already holds text
-- **THEN** the prompt is appended after that text and the existing text and reference chips are preserved
-- **AND** the composer is not submitted
+- **WHEN** a commit row's pinned commit is not the newest stable release tag's commit and that tag's commit is a strict descendant of the pin
+- **THEN** the row reports an available update naming that tag
 
-#### Scenario: No live session
+#### Scenario: Pinned commit is ahead
 
-- **WHEN** no live session resolves
-- **THEN** the primary action is disabled with the reason and the prompt stays copyable
+- **WHEN** the pinned commit is a descendant of the newest stable release tag's commit
+- **THEN** the row does not report an update, and a changed branch head alone never reports one
 
-#### Scenario: Session disappears
+#### Scenario: Commit histories diverge
 
-- **WHEN** the session is no longer live at write time
-- **THEN** no draft is written, the page states that a live session is required, and no row changes state
+- **WHEN** the pinned commit and the newest stable release tag's commit have diverged
+- **THEN** the row reports that a decision is required, names that tag as the checked latest value, and reports no update target
 
-#### Scenario: No state change
+#### Scenario: Range row inside the window
 
-- **WHEN** the prompt is handed off and no further check completes
-- **THEN** every row keeps its previous state, no pin is written, nothing is installed, and the page states that the release has to be installed first
+- **WHEN** the running version satisfies the declared window
+- **THEN** the row reports current, shows the newest stable release inside the window as information, and states a newer release outside the window as a note without offering it
 
-#### Scenario: Decision assessment
+#### Scenario: Range row outside the window
 
-- **WHEN** the user activates the assessment action on a release row that requires a decision
-- **THEN** one assessment draft naming that row and release is appended to the composer and nothing is updated
+- **WHEN** the running version is below the window's floor or at or above its ceiling
+- **THEN** the row reports needs attention with the action that installs a supported runtime, and it is not selectable
 
-#### Scenario: Preview and copy
+#### Scenario: Range row without its release source
 
-- **WHEN** the user opens the prompt preview
-- **THEN** it shows the same text that the primary action writes
-- **AND** the Copy action copies it, or selects it with a stated next action when the clipboard is unavailable
+- **WHEN** the running version is outside the window and the release source is unreachable
+- **THEN** the row reports needs attention and marks its release information unavailable, never could not check
+
+#### Scenario: Prerelease boundary
+
+- **WHEN** a candidate version is a prerelease of the window's ceiling, such as `25.0.0-rc.1` against `>=24.18.0 <25`
+- **THEN** it does not satisfy the window unless the row declares the include mode
+
+#### Scenario: Presence precedence
+
+- **WHEN** one declared location for an ordinary presence row cannot be traversed and a later declared location resolves the command
+- **THEN** the row reports the command as installed
+
+#### Scenario: Installer directory ignores PATHEXT
+
+- **WHEN** `PATHEXT` omits `.EXE` and the installer's user bin contains `hindsight-embed.exe`
+- **THEN** the row reports installed from that explicit file name, while a PATH lookup still honours `PATHEXT`
+
+#### Scenario: Presence unavailable
+
+- **WHEN** no declared location for an ordinary presence row resolves the command and at least one cannot be traversed
+- **THEN** the row reports could not check rather than absence
+
+#### Scenario: Presence absent
+
+- **WHEN** every declared location for an ordinary presence row is confirmed absent
+- **THEN** the row reports not installed
+
+#### Scenario: Presence found on a later check
+
+- **WHEN** a command reported not installed is present at a declared location on the next check
+- **THEN** the row reports installed, so the lookup result is the ordinary presence row's state
+
+#### Scenario: OpenSpec uses selected runtime state
+
+- **WHEN** the dashboard checks OpenSpec presence
+- **THEN** it reads selected-runtime availability and source rather than searching ambient PATH
+- **AND** it does not choose, install, or update an OpenSpec release
+
+#### Scenario: Fork row
+
+- **WHEN** the newest stable published upstream package version is strictly greater than the version the fork declares
+- **THEN** the row reports an available update whose refresh is the fork's rebase procedure
+
+#### Scenario: Fork upstream is not newer
+
+- **WHEN** the newest stable published upstream package version equals or is older than the version the fork declares
+- **THEN** the row reports current, states the difference when the fork is ahead, and is not selectable
+
+#### Scenario: Only prereleases
+
+- **WHEN** a version source publishes only prereleases
+- **THEN** the newest prerelease is the checked value, it is marked as a prerelease, and the row's state is decided from that value
 
 ## ADDED Requirements
 
 ### Requirement: OpenSpec managed runtime observation
 
-The OpenSpec presence row SHALL observe the plugin's selected runtime and report its availability, source, and version when known. It MUST appear in Environment without an update checkbox or repository pin target. An ambient global CLI MUST NOT substitute for an unavailable managed selection.
+The OpenSpec presence row SHALL observe the selected runtime defined by `openspec-runtime` and report its availability, source, and version when known. It MUST appear in Environment without an update checkbox or repository pin target. Missing runtime MUST be reported as a managed-runtime state, and an ambient global CLI MUST NOT substitute for an unavailable selection.
 
 #### Scenario: Private runtime ready
 
 - **WHEN** the runtime manager reports a validated cached selection
 - **THEN** the Environment item reports it as available with its observed version and plugin-managed source
-- **AND** that observed version is not treated as a repository pin
+- **AND** that version is not treated as a repository pin
 
 #### Scenario: Explicit override ready
 
@@ -130,40 +179,58 @@ The OpenSpec presence row SHALL observe the plugin's selected runtime and report
 - **THEN** the item reports its observed version and externally managed override source
 - **AND** it does not describe that executable as automatically updated by the plugin
 
-#### Scenario: Global CLI exists without a managed selection
+#### Scenario: Installing or unavailable
 
-- **WHEN** no usable runtime is selected but the machine has a global npm OpenSpec installation
-- **THEN** the item reports the selected runtime as unavailable with the manager's state and guidance
-- **AND** it does not report the private runtime ready merely because the global command exists
+- **WHEN** no usable runtime is selected
+- **THEN** the item reports the manager's installation, configuration, unsupported, or unavailable state with applicable guidance
+- **AND** it does not describe global npm installation as the prerequisite repair
 
-#### Scenario: Runtime observation is indeterminate
+#### Scenario: Global CLI exists without a selection
 
-- **WHEN** selected-runtime status cannot be obtained within the dashboard's existing check bounds
-- **THEN** the item reports could not check rather than guessing presence from ambient PATH
+- **WHEN** no usable runtime is selected but the machine has global npm OpenSpec 1.15.0
+- **THEN** the item continues to report the selected-runtime state
+- **AND** it does not infer managed-runtime readiness from the global command
+
+#### Scenario: Observation unavailable
+
+- **WHEN** the runtime service is absent or its status cannot be obtained within existing dashboard bounds
+- **THEN** the item reports the unavailable observation or could-not-check result without guessing from PATH
 - **AND** unrelated rows retain their independently determined results
 
 #### Scenario: Failed update retains usability
 
-- **WHEN** runtime refresh has failed but a last-good selection remains usable
-- **THEN** the item reports runtime availability and exposes the update warning separately
+- **WHEN** refresh fails but a validated current or last-good selection remains usable
+- **THEN** the item reports runtime availability
+- **AND** it exposes the update warning separately
+
+#### Scenario: External version differs
+
+- **WHEN** the managed runtime is usable and an external terminal resolves a different version
+- **THEN** that difference alone does not mark the managed runtime unavailable
 
 ### Requirement: Dashboard observation does not manage OpenSpec
 
-Dashboard reads, checks, refreshes, and composer handoffs SHALL NOT install or update OpenSpec, alter runtime selection, mutate PATH, or initialize projects. The runtime manager's independent lifecycle MUST remain distinct from dashboard checking. Unrelated row checks and their existing budgets MUST remain unchanged.
+Dashboard reads, checks, refreshes, and composer handoffs SHALL NOT install or update OpenSpec, trigger a runtime update check, alter runtime selection, mutate PATH, initialize projects, install skills, or synchronize project context. The runtime manager's independent lifecycle MUST remain distinct from dashboard checking. Existing check budgets and unrelated row behavior MUST remain unchanged.
 
 #### Scenario: Dashboard refresh
 
-- **WHEN** the user refreshes the dependency dashboard
-- **THEN** it observes the available runtime state without triggering a runtime download or update check
+- **WHEN** the user refreshes the dashboard
+- **THEN** it observes the available runtime state without triggering a runtime download, update check, or context write
 
 #### Scenario: Runtime changes independently
 
 - **WHEN** the runtime manager activates a new version without a bundle release
-- **THEN** the next dashboard check reports the new observed runtime state
+- **THEN** the next dashboard observation reports the new runtime state
 - **AND** no inventory pin edit or setup release is required for that observation
 
 #### Scenario: Runtime detail guidance
 
 - **WHEN** the user expands the OpenSpec Environment item
-- **THEN** it explains private runtime ownership, automatic refresh, and applicable recovery or override guidance
-- **AND** it offers no dashboard installation action or instruction to repair persistent user PATH
+- **THEN** it explains private runtime ownership and applicable recovery, opt-out, or override guidance
+- **AND** it offers no dashboard installation action or persistent PATH repair
+
+#### Scenario: Existing Explore handoff
+
+- **WHEN** selected update rows are handed to the composer
+- **THEN** the dashboard preserves its existing `/openspec-explore` prompt contract, including preview, copy, existing composer content and references, non-submission, and unchanged row states
+- **AND** the handoff performs no OpenSpec runtime or project-context mutation

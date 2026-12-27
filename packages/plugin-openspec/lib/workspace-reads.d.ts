@@ -65,6 +65,8 @@ export declare class WorkspaceReads {
      * into the new version, so an unrelated save never repeats its read.
      */
     invalidate(workspace: string, keep?: readonly string[]): number;
+    /** A runtime selection change: invalidate every workspace's retained and in-flight reads. */
+    invalidateAll(): void;
     /** Touch one workspace state, creating it and evicting the least recently used. */
     /**
      * Record one observation token. Returns true for a token not applied before,
