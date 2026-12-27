@@ -11,7 +11,10 @@ function previewMarkup(label = 'Demo · Window'): string {
   </section>`
 }
 
-async function harness(markup: string) {
+async function harness(
+  markup: string,
+  sessionRef: { current: string | null } = { current: 'session-1' },
+) {
   const window = new Window({ url: 'http://127.0.0.1:64291' })
   const document = window.document
   document.body.innerHTML = markup
@@ -67,7 +70,7 @@ async function harness(markup: string) {
     },
     get(name: string) {
       if (name === 'uiSession') {
-        return { adapter: { current: { getSnapshot: () => ({ key: 'session-1' }) } } }
+        return { adapter: { current: { getSnapshot: () => ({ key: sessionRef.current }) } } }
       }
       return undefined
     },
@@ -179,5 +182,24 @@ describe('recorder Client observer', () => {
     panel.dispose()
     await new Promise((resolve) => setTimeout(resolve, 300))
     expect(panel.calls.length).toBe(beforeDispose)
+  })
+
+  it('follows the displayed session and skips reports without a session association', async () => {
+    const session = { current: 'session-1' as string | null }
+    const panel = await harness(previewMarkup(), session)
+    const first = panel.calls[0] as { sessionId: string; generation: number }
+    expect(first.sessionId).toBe('session-1')
+    expect(first.generation).toBe(1)
+    session.current = 'session-2'
+    await new Promise((resolve) => setTimeout(resolve, 280))
+    const second = panel.calls[panel.calls.length - 1] as { sessionId: string; generation: number }
+    expect(second.sessionId).toBe('session-2')
+    expect(second.generation).toBeGreaterThan(first.generation)
+    session.current = null
+    await new Promise((resolve) => setTimeout(resolve, 280))
+    const count = panel.calls.length
+    await new Promise((resolve) => setTimeout(resolve, 280))
+    expect(panel.calls.length).toBe(count)
+    panel.dispose()
   })
 })

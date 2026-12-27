@@ -189,6 +189,7 @@ window.__ModuleLoader__.load({
     }
     function apply(ctx) {
       const renderer = rendererId();
+      let generation = 0;
       const send = async () => {
         if (sending) return;
         const sessionId = currentSessionId(ctx);
@@ -198,6 +199,7 @@ window.__ModuleLoader__.load({
           const payload = {
             protocol: REPORT_PROTOCOL,
             rendererId: renderer,
+            generation: ++generation,
             sessionId,
             documentVisible: document.visibilityState === "visible",
             window: {

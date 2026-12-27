@@ -10,6 +10,11 @@ export function parseReport(value) {
         value.rendererId.length === 0 ||
         value.rendererId.length > 128)
         return undefined;
+    if (typeof value.generation !== 'number' ||
+        !Number.isInteger(value.generation) ||
+        value.generation < 1) {
+        return undefined;
+    }
     if (value.sessionId !== null && typeof value.sessionId !== 'string')
         return undefined;
     if (typeof value.documentVisible !== 'boolean' || typeof value.observedAt !== 'number')
@@ -71,6 +76,7 @@ export function parseReport(value) {
     return {
         protocol: REPORT_PROTOCOL,
         rendererId: value.rendererId,
+        generation: value.generation,
         sessionId: value.sessionId,
         documentVisible: value.documentVisible,
         window: {
@@ -89,6 +95,9 @@ export function parseReport(value) {
 export class ReportStore {
     #reports = new Map();
     ingest(report, now) {
+        const previous = this.#reports.get(report.rendererId);
+        if (previous && previous.report.generation >= report.generation)
+            return;
         this.#reports.set(report.rendererId, { report, receivedAt: now });
         for (const [id, stored] of this.#reports) {
             if (now - stored.receivedAt > 60_000)

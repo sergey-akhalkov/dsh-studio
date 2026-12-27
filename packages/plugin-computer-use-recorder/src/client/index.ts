@@ -184,6 +184,7 @@ function rendererId(): string {
 /** Observe visible preview panels in this Desktop renderer and report geometry to the Host. */
 export function apply(ctx: ClientContext): void {
   const renderer = rendererId()
+  let generation = 0
   const send = async (): Promise<void> => {
     if (sending) return
     const sessionId = currentSessionId(ctx)
@@ -193,6 +194,7 @@ export function apply(ctx: ClientContext): void {
       const payload: ClientReport = {
         protocol: REPORT_PROTOCOL,
         rendererId: renderer,
+        generation: ++generation,
         sessionId,
         documentVisible: document.visibilityState === 'visible',
         window: {

@@ -23,7 +23,7 @@ Owned paths: `packages/plugin-computer-use-recorder/src/host/contracts.ts`, `pac
 Owned paths: `packages/plugin-computer-use-recorder/src/client/**`, `packages/plugin-computer-use-recorder/test/client/**`, and `packages/plugin-computer-use-recorder/docs/preview.md`.
 
 - [x] 2.1 Implement the supported structural preview adapter and opaque target selection; add fixtures verifying accessible-label discovery, duplicate labels, unsupported layouts, missing video/overlay structure, and selection restricted to the invoking session's renderer.
-- [ ] 2.2 Implement authenticated geometry and health reporting against the frozen protocol; test observer generations, stale reports, session switching, disconnected renderers, and rejection of reports without valid session association.
+- [x] 2.2 Implement authenticated geometry and health reporting against the frozen protocol; test observer generations, stale reports, session switching, disconnected renderers, and rejection of reports without valid session association.
 - [x] 2.3 Implement fixed-geometry monitoring for preview/window movement, resize, zoom, DPI, visibility, and clipping changes; verify each fixture produces the specified invalidation without moving or restyling DSH elements.
 - [ ] 2.4 Implement supported overlap and chrome checks using layout/stacking evidence as well as hit testing; test dialogs, menus, notifications, other previews, pointer-events-disabled overlays, caption transitions, and focus/hover refusal.
 - [x] 2.5 Implement video presentation telemetry and bounded report delivery; test healthy identical frames, 15 fps delivery, stalls, unavailable telemetry, missing leases, and disposal without leaked callbacks or timers.

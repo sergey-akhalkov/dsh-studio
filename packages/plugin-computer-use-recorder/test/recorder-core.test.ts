@@ -62,6 +62,7 @@ function report(now: number, overrides: Record<string, unknown> = {}) {
   return {
     protocol: 1 as const,
     rendererId: 'renderer-1',
+    generation: 1,
     sessionId: 'session-1',
     documentVisible: true,
     window: {

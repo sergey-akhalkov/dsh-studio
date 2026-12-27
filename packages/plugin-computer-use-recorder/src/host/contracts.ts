@@ -59,6 +59,7 @@ export interface ClientWindowGeometry {
 export interface ClientReport {
   protocol: typeof REPORT_PROTOCOL
   rendererId: string
+  generation: number
   sessionId: string | null
   documentVisible: boolean
   window: ClientWindowGeometry
