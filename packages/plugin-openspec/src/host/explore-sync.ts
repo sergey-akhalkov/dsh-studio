@@ -82,13 +82,17 @@ export function registerExploreContextSync(
 ): ContextSyncMonitor {
   const statuses = new Map<string, ContextSyncStatus>()
   let latest: ContextSyncStatus = { state: 'not-checked' }
+  let globalStatus: ContextSyncStatus | undefined
   const monitor: ContextSyncMonitor = {
     status: (workspaceKey) =>
-      (workspaceKey === undefined ? undefined : statuses.get(workspaceKey)) ?? latest,
+      workspaceKey === undefined
+        ? latest
+        : (statuses.get(workspaceKey) ?? globalStatus ?? { state: 'not-checked' }),
     latest: () => latest,
   }
   if (guidance.trim() === '') {
     latest = { state: 'unavailable', message: 'The Explore context guidance asset is unavailable.' }
+    globalStatus = latest
     return monitor
   }
   const lifetime = new AbortController()
@@ -98,6 +102,14 @@ export function registerExploreContextSync(
       | WorkingDirectoryService
       | undefined
     if (workingDirectory === undefined) return
+    if (typeof serviceCtx.on !== 'function') {
+      latest = {
+        state: 'unavailable',
+        message: 'The Host does not provide the optional pre-step hook.',
+      }
+      globalStatus = latest
+      return
+    }
     const settled = new WeakMap<Agent, AgentSyncState>()
     const attempts = new Map<string, PendingAttempt>()
     const cancelled: ExploreContextResult = {
@@ -249,6 +261,7 @@ export function registerExploreContextSync(
     })
   } else {
     latest = { state: 'unavailable', message: 'The working-directory service is unavailable.' }
+    globalStatus = latest
   }
   return monitor
 }

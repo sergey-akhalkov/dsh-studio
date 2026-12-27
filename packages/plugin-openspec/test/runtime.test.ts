@@ -526,4 +526,50 @@ describe('OpenSpec runtime manager', () => {
     expect(invalid.manager.status().phase).toBe('configuration-error')
     expect(invalid.manager.current).toBeUndefined()
   })
+
+  it('starts refreshing asynchronously, notifies selection changes, and prevents late activation after disposal', async () => {
+    const cacheDir = tempDir()
+    const releases: ReleaseState[] = [{ version: '2.4.2', archive: archiveFor('2.4.2') }]
+    const source = releaseFetch(releases)
+    let open: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => {
+      open = resolve
+    })
+    const fetchImpl = async (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      await gate
+      return source.fetchImpl(input, init)
+    }
+    const { manager, env, registry } = managerFor(cacheDir, fetchImpl as typeof fetch)
+    const originalPath = env.PATH
+    const changes: number[] = []
+    manager.onChange(() => changes.push(manager.current?.generation ?? -1))
+
+    await manager.start()
+    expect(manager.current).toBeUndefined()
+    expect(manager.status().phase).not.toBe('ready')
+
+    manager.dispose()
+    open?.()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(changes).toEqual([])
+    expect(manager.current).toBeUndefined()
+    expect(registry.active).toBeUndefined()
+    expect(env.PATH).toBe(originalPath)
+  })
+
+  it('emits one selection-change notification per managed generation', async () => {
+    const cacheDir = tempDir()
+    const releases: ReleaseState[] = [{ version: '2.4.2', archive: archiveFor('2.4.2') }]
+    const source = releaseFetch(releases)
+    const { manager } = managerFor(cacheDir, source.fetchImpl)
+    const generations: number[] = []
+    manager.onChange(() => generations.push(manager.current?.generation ?? -1))
+    await manager.refresh()
+    releases.push({ version: '2.4.3', archive: archiveFor('2.4.3') })
+    await manager.refresh()
+    expect(generations).toEqual([1, 2])
+  })
 })

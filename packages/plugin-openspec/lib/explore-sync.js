@@ -34,12 +34,16 @@ function statusOf(result, at) {
 export function registerExploreContextSync(ctx, runtime, guidance) {
     const statuses = new Map();
     let latest = { state: 'not-checked' };
+    let globalStatus;
     const monitor = {
-        status: (workspaceKey) => (workspaceKey === undefined ? undefined : statuses.get(workspaceKey)) ?? latest,
+        status: (workspaceKey) => workspaceKey === undefined
+            ? latest
+            : (statuses.get(workspaceKey) ?? globalStatus ?? { state: 'not-checked' }),
         latest: () => latest,
     };
     if (guidance.trim() === '') {
         latest = { state: 'unavailable', message: 'The Explore context guidance asset is unavailable.' };
+        globalStatus = latest;
         return monitor;
     }
     const lifetime = new AbortController();
@@ -49,6 +53,14 @@ export function registerExploreContextSync(ctx, runtime, guidance) {
         const workingDirectory = serviceCtx.get('workingDirectory');
         if (workingDirectory === undefined)
             return;
+        if (typeof serviceCtx.on !== 'function') {
+            latest = {
+                state: 'unavailable',
+                message: 'The Host does not provide the optional pre-step hook.',
+            };
+            globalStatus = latest;
+            return;
+        }
         const settled = new WeakMap();
         const attempts = new Map();
         const cancelled = {
@@ -196,6 +208,7 @@ export function registerExploreContextSync(ctx, runtime, guidance) {
     }
     else {
         latest = { state: 'unavailable', message: 'The working-directory service is unavailable.' };
+        globalStatus = latest;
     }
     return monitor;
 }

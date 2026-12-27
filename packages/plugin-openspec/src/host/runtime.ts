@@ -999,15 +999,24 @@ export class OpenSpecRuntimeManager {
   }
 
   private adopt(entry: RuntimeRecordEntry, absolute: string, generation: number): void {
+    const previous = this.selection
     this.generation = Math.max(this.generation, generation)
-    this.selection = {
+    const next: RuntimeSelection = {
       executable: absolute,
       version: entry.version,
       source: 'managed',
       generation: this.generation,
     }
+    this.selection = next
     this.phase = 'ready'
-    this.notifySelectionChanged()
+    if (
+      previous === undefined ||
+      previous.executable !== next.executable ||
+      previous.version !== next.version ||
+      previous.source !== next.source ||
+      previous.generation !== next.generation
+    )
+      this.notifySelectionChanged()
     this.exposeManaged(absolute)
   }
 

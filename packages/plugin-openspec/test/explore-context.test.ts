@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import {
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -380,5 +381,54 @@ describe('managed OpenSpec Explore context', () => {
     expect(result.status).toBe('error')
     expect(result.message).toMatch(/cancelled or timed out/u)
     expect(readFileSync(configPath)).toEqual(before)
+  })
+
+  it('rejects an ambiguous hard-linked config without writing', async () => {
+    const original = 'schema: spec-driven\ncontext: |\n  User text\n'
+    const { workspace, cacheDir, configPath } = setup(original)
+    linkSync(configPath, join(workspace, 'other.yaml'))
+    const before = readFileSync(configPath)
+    const result = await ensureExploreContext(workspace, { guidance: GUIDANCE, cacheDir })
+    expect(result.status).toBe('error')
+    expect(result.message).toMatch(/hard-link/u)
+    expect(readFileSync(configPath)).toEqual(before)
+  })
+
+  it('bounds lock waiting and leaves the config unchanged when another writer holds it', async () => {
+    const original = 'schema: spec-driven\n'
+    const { workspace, cacheDir, configPath } = setup(original)
+    const configKey = createHash('sha256')
+      .update(realpathSync.native(configPath))
+      .digest('hex')
+      .slice(0, 16)
+    const lock = join(tmpdir(), 'dsh-studio-openspec-locks', `${configKey}.lock`)
+    mkdirSync(lock, { recursive: true })
+    try {
+      const before = readFileSync(configPath)
+      const result = await ensureExploreContext(workspace, {
+        guidance: GUIDANCE,
+        cacheDir,
+        timeoutMs: 120,
+      })
+      expect(result.status).toBe('error')
+      expect(result.message).toMatch(/lock|cancelled or timed out/u)
+      expect(readFileSync(configPath)).toEqual(before)
+    } finally {
+      rmSync(lock, { recursive: true, force: true })
+    }
+  })
+
+  it('serializes two cache roots targeting one config without producing a duplicate block', async () => {
+    const original = 'schema: spec-driven\ncontext: |\n  User text\n'
+    const { workspace, cacheDir, configPath } = setup(original)
+    const secondCache = `${cacheDir}-second`
+    const results = await Promise.all([
+      ensureExploreContext(workspace, { guidance: GUIDANCE, cacheDir }),
+      ensureExploreContext(workspace, { guidance: GUIDANCE, cacheDir: secondCache }),
+    ])
+    const text = readFileSync(configPath, 'utf8')
+    expect(text.match(new RegExp(EXPLORE_CONTEXT_START, 'gu'))).toHaveLength(1)
+    expect(text).toContain('User text')
+    expect(results.map((result) => result.status).sort()).toEqual(['error', 'updated'])
   })
 })
