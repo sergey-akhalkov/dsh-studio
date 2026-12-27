@@ -14,7 +14,7 @@
   - Edit `docs/plugins.md` in the OneDev Change requests section and its limitations paragraph to state that transient patch failures are retried, over-cap patches report `+0 −0` and reuse that result for the same head/target, and branch lookup reads up to ten pages of 100 results.
   - Verify: `pnpm exec biome check --write docs/plugins.md` and `pnpm validate:repo` pass.
 
-- [ ] 1.4 Regenerate committed runtime and vendored plugin output from the source changes.
+- [x] 1.4 Regenerate committed runtime and vendored plugin output from the source changes.
   - Run `pnpm build` and `pnpm gen`; verify generated output is unchanged by a fresh rebuild (`git diff --exit-code -- packages/plugin-onedev-cli/lib packages/setup/node_modules/@dsh-studio/plugin-onedev-cli`) and `pnpm gen:check` passes.
   - Commit `packages/plugin-onedev-cli/lib/` and `packages/setup/node_modules/@dsh-studio/plugin-onedev-cli/` together with the lane changes; `pnpm verify:changed` alone does not reject stale committed build output.
 
