@@ -18,6 +18,9 @@ describe('managed Explore guidance asset', () => {
     expect(guidance).toContain('Pure fact lookups and minor clarifications')
     expect(guidance).toContain('A substantive follow-up starts a fresh `subagent_codex` call')
     expect(guidance).toContain('Never continue through `send_message`')
+    expect(guidance).toContain(
+      'Do not reference, quote, or summarize your earlier proposal, adopted ideas, or draft',
+    )
     expect(guidance).not.toContain('facts-only pack')
     expect(guidance).not.toContain('Facts`, `Constraints`, and `Open questions')
   })
@@ -61,6 +64,8 @@ describe('managed Explore guidance asset', () => {
     expect(guidance).toContain('Node.js 20 or newer')
     expect(guidance).toContain('draft passed by path')
     expect(guidance).toContain('hidden `#am-source` element')
+    expect(guidance).toContain('prototype scratch file, screenshot, verification script')
+    expect(guidance).toContain('never write them to OS temp directories')
     expect(guidance).toContain('`--no-open`')
     expect(guidance).toContain(
       'Prototype-authored scripts, event handlers, external resources, network requests, persistence, and real actions are forbidden',
