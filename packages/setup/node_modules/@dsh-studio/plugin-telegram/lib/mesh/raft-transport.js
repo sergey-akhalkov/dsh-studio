@@ -14,6 +14,8 @@ export const MESH_RPC_PATH = '/mesh/rpc';
 export const RAFT_REQUEST_VOTE_METHOD = 'raft.requestVote';
 export const RAFT_APPEND_ENTRIES_METHOD = 'raft.appendEntries';
 export const MESH_PSK_CIPHERS = 'ECDHE-PSK-CHACHA20-POLY1305:ECDHE-PSK-AES128-CBC-SHA256:PSK-AES128-GCM-SHA256';
+// Electron's BoringSSL rejects PSK-only TLS 1.3 handshakes without a certificate.
+const MESH_PSK_TLS_VERSIONS = { minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2' };
 export class MeshRpcError extends Error {
     code;
     status;
@@ -336,6 +338,7 @@ export class MeshTransport {
                     request = httpsRequest({
                         ...common,
                         ciphers: MESH_PSK_CIPHERS,
+                        ...MESH_PSK_TLS_VERSIONS,
                         rejectUnauthorized: false,
                         pskCallback: () => ({ psk: psk.key, identity: this.nodeId }),
                     }, onResponse);
@@ -384,6 +387,7 @@ export class MeshTransport {
             const psk = this.psk;
             server = createServer({
                 ciphers: MESH_PSK_CIPHERS,
+                ...MESH_PSK_TLS_VERSIONS,
                 pskCallback: (socket, identity) => {
                     if (typeof identity !== 'string' ||
                         identity.length === 0 ||
