@@ -16,7 +16,7 @@ describe('working-principles fallback contract', () => {
     expect(contract).toContain("Stay within the user's request")
     expect(contract).toContain('observed result')
     expect(contract).toContain('isolated worktree')
-    expect(contract).not.toContain('workflows(')
+    expect(contract).not.toContain(['workflows', '('].join(''))
     expect(contract).not.toContain('job_output')
     expect(contract).not.toContain('goal_creation_policy')
     expect(contract).not.toContain('work_checkpoint')

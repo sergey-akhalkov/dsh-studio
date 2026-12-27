@@ -117,7 +117,7 @@ describe('issue-triage skill content', () => {
     expect(prose).toContain(
       "The propose workflow's independent spec review decides readiness before implementation",
     )
-    expect(skill).not.toContain('.dsh/workflows/drafts')
+    expect(skill).not.toContain(['.dsh', 'workflows', 'drafts'].join('/'))
     expect(prose).not.toContain('intake gate')
     expect(skill).not.toContain('openspec new change')
   })

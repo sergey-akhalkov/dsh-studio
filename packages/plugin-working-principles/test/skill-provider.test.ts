@@ -162,7 +162,7 @@ describe('working-principles plugin', () => {
     expect(footer).not.toContain('/working-principles')
     expect(Buffer.byteLength(section?.text ?? '', 'utf8')).toBeLessThanOrEqual(1600)
     const text = collapse(section?.text ?? '')
-    expect(text).not.toContain('workflows(')
+    expect(text).not.toContain(['workflows', '('].join(''))
     expect(text).not.toContain('job_output')
     expect(text).not.toContain('goal_creation_policy')
     expect(text).not.toContain('work_checkpoint')

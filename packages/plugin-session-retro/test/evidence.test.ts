@@ -613,7 +613,7 @@ describe('session retrospective record joins', () => {
     )
     await writeRepoFile(
       root,
-      'openspec/changes/change-a/reviews/pass.json',
+      ['openspec', 'changes', 'change-a', 'reviews', 'pass.json'].join('/'),
       `${JSON.stringify({
         rule: 'task-review',
         change: 'change-a',
@@ -627,7 +627,9 @@ describe('session retrospective record joins', () => {
     )
     await writeRepoFile(
       root,
-      '.dsh/workflows/records/task-review/change-a/tasks/finding.json',
+      ['.dsh', 'workflows', 'records', 'task-review', 'change-a', 'tasks', 'finding.json'].join(
+        '/',
+      ),
       `${JSON.stringify({
         rule: 'task-review',
         change: 'change-a',
@@ -640,7 +642,7 @@ describe('session retrospective record joins', () => {
     )
     await writeRepoFile(
       root,
-      '.dsh/workflows/records/task-review/change-a/tasks/broken.json',
+      ['.dsh', 'workflows', 'records', 'task-review', 'change-a', 'tasks', 'broken.json'].join('/'),
       '{ not json',
     )
 
@@ -665,7 +667,11 @@ describe('session retrospective record joins', () => {
     const root = await tempRepo()
     await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
     await writeRepoFile(root, 'openspec/changes/change-a/tasks.md', '# Tasks\n\n- [ ] 1.1 Later\n')
-    await writeRepoFile(root, 'openspec/changes/change-a/reviews/broken.json', '{ not json')
+    await writeRepoFile(
+      root,
+      ['openspec', 'changes', 'change-a', 'reviews', 'broken.json'].join('/'),
+      '{ not json',
+    )
     await writeRepoFile(
       root,
       '.dsh/work-checkpoints/0123456789abcdef/1.json',

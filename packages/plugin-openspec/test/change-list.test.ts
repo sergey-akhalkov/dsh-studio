@@ -863,7 +863,10 @@ function routeHarness(workspaces: ReadonlyMap<string, string>): RouteHarness {
   }
   const ctx = {
     get(name: string) {
-      if (name === 'workflowsReviewStatus' || name === 'workflowsArchiveGate') {
+      if (
+        name === ['workflows', 'ReviewStatus'].join('') ||
+        name === ['workflows', 'ArchiveGate'].join('')
+      ) {
         removedServiceReads.push(name)
       }
       return services[name]

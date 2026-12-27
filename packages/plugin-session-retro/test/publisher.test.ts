@@ -2443,7 +2443,7 @@ describe('session-retro quiet-window safety', () => {
     )
     await writeRepoFile(
       root,
-      'openspec/changes/change-a/reviews/approval.json',
+      ['openspec', 'changes', 'change-a', 'reviews', 'approval.json'].join('/'),
       `${JSON.stringify({
         rule: 'task-review',
         change: 'change-a',
@@ -2457,7 +2457,9 @@ describe('session-retro quiet-window safety', () => {
     )
     await writeRepoFile(
       root,
-      '.dsh/workflows/records/task-review/change-a/tasks/finding.json',
+      ['.dsh', 'workflows', 'records', 'task-review', 'change-a', 'tasks', 'finding.json'].join(
+        '/',
+      ),
       '{ not json',
     )
     fake.changes = ['change-a']

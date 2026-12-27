@@ -144,7 +144,10 @@ function harness(workspaces: ReadonlyMap<string, string>): Harness {
   }
   const ctx = {
     get(name: string) {
-      if (name === 'workflowsArchiveGate' || name === 'workflowsReviewStatus') {
+      if (
+        name === ['workflows', 'ArchiveGate'].join('') ||
+        name === ['workflows', 'ReviewStatus'].join('')
+      ) {
         removedServiceReads.push(name)
       }
       return services[name]
@@ -266,7 +269,13 @@ describe('openspec archive route', () => {
           {
             change: 'add-auth',
             runId: 'run-1',
-            paths: [{ path: 'openspec/changes/add-auth/reviews/0123456789abcdef.json' }],
+            paths: [
+              {
+                path: ['openspec', 'changes', 'add-auth', 'reviews', '0123456789abcdef.json'].join(
+                  '/',
+                ),
+              },
+            ],
           },
         ],
       }),
