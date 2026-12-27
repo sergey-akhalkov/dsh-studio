@@ -59,7 +59,6 @@ import {
   changeAddress,
   changeListDirectoryAddresses,
   changeListWatchAddresses,
-  changeProgress,
   changeWatchPaths,
   confirmedSnapshot,
   type Delta,
@@ -78,7 +77,6 @@ import {
   isComplete,
   isoDate,
   LOADING,
-  lastReadForWorkspace,
   matchesQuery,
   mergeCapabilityDetail,
   mergeChangeDetail,
@@ -104,14 +102,11 @@ import {
   type ReadView,
   type RepairAction,
   type Requirement,
-  type ReviewLiveEntry,
-  type ReviewUnit,
   ROOT_ADDRESS,
   ROOT_SEGMENTS,
   type RootSegment,
   readSegment,
   relativeLabel,
-  rememberActiveRow,
   rememberObservedVersion,
   repairDraft,
   requestActiveRow,
@@ -128,15 +123,12 @@ import {
   requestChangeProgress,
   requestChangeRest,
   requestChangeTasks,
-  requestLiveReviews,
   requestPickerChangeList,
   requestPreview,
   requestTotalSegment,
-  reviewUnits,
   type SegmentStorage,
   SessionLostError,
   StaleBindingError,
-  settledReviews,
   sortArchived,
   sortChanges,
   sortHistory,
@@ -307,6 +299,7 @@ const EN: Record<string, string> = {
   'phase.applying': 'applying',
   'phase.complete': 'complete',
   'phase.archived': 'archived',
+  'phase.planningHint': 'Click to ask the agent to finish the plan',
   'change.apply': 'Apply change',
   'change.applyShort': 'Apply',
   'change.archive': 'Archive',
@@ -315,8 +308,6 @@ const EN: Record<string, string> = {
   'change.applyComplete': 'the change is complete',
   'change.archiveIncomplete': 'every task must be complete before archiving',
   'change.tasks': 'tasks',
-  'change.implemented': 'implemented',
-  'change.reviewed': 'reviewed by AI',
   'change.artifactLabel': 'Change artifacts',
   'change.deltas': 'delta specs',
   'change.updated': 'updated',
@@ -349,38 +340,6 @@ const EN: Record<string, string> = {
   'markdown.copy': 'Copy',
   'markdown.copied': 'Copied',
   'markdown.footnotes': 'Footnotes',
-  'review.specPass': 'AI spec review passed',
-  'review.specOutdated': 'AI spec review outdated',
-  'review.specFindings': 'AI spec review',
-  'review.findings': 'findings',
-  'review.specError': 'AI spec review failed',
-  'review.specMissing': 'AI spec review not run',
-  'review.integrationPass': 'AI integration review passed',
-  'review.integrationMissing': 'AI integration review not run',
-  'review.integrationOutdated': 'AI integration review outdated',
-  'review.integrationFindings': 'AI integration review',
-  'review.integrationError': 'AI integration review failed',
-  'review.running': 'AI spec review running ·',
-  'review.tasksUnit': 'AI task review',
-  'review.integrationUnit': 'AI code review ·',
-  'review.waiting': 'Waiting for the AI reviewer',
-  'review.passTooltip': 'AI spec review of the plan ·',
-  'review.staleTooltip':
-    'Click to ask the agent to refresh it: the plan changed after the review, and archive needs it',
-  'review.missingTooltip': 'No AI review yet for tasks',
-  'review.missingSpecTooltip': 'Click to ask the agent to run it. Archive needs it',
-  'review.findingsTooltip': 'Click to ask the agent to fix the findings and re-run the review',
-  'review.errorTooltip': 'Click to ask the agent to retry the review',
-  'review.integrationPassTooltip': 'AI integration review of the worktree ·',
-  'review.integrationMissingTooltip': 'Click to ask the agent to run it. Archive needs it',
-  'review.integrationStaleTooltip':
-    'Click to ask the agent to refresh it: the worktree changed after the review, and archive needs it',
-  'review.integrationFindingsTooltip':
-    'Click to ask the agent to fix the findings and re-run the review',
-  'review.integrationErrorTooltip': 'Click to ask the agent to retry the review',
-  'review.planningHint': 'Click to ask the agent to finish the plan',
-  'review.liveTooltip': 'Started',
-  'review.waitTooltip': 'Waiting for the AI reviewer to start',
 }
 
 type Translate = (key: string) => string
@@ -1224,171 +1183,6 @@ function useLiveReload(reload: () => void): (() => void) & { cancel(): void } {
     timer.current = undefined
   }
   return schedule
-}
-
-/** Live-review poll cadence; a review runs for tens of seconds at minimum. */
-const LIVE_REVIEW_POLL_MS = 4000
-
-interface LiveReviewSubscriber {
-  readonly role: 'list' | 'detail'
-  active(): boolean
-  workspace?(): string | undefined
-  publish(live: Readonly<Record<string, readonly ReviewLiveEntry[]>>): void
-  settled(entries: readonly ReviewLiveEntry[]): void
-}
-
-interface LiveReviewHub {
-  readonly subscribers: Set<LiveReviewSubscriber>
-  live: Readonly<Record<string, readonly ReviewLiveEntry[]>>
-  observed: readonly ReviewLiveEntry[]
-  timer?: ReturnType<typeof setTimeout>
-  polling: boolean
-  stopped: boolean
-}
-
-const liveReviewHubs = new Map<string, LiveReviewHub>()
-
-function liveReviewHub(sessionId: string): LiveReviewHub {
-  const existing = liveReviewHubs.get(sessionId)
-  if (existing !== undefined) return existing
-  const created: LiveReviewHub = {
-    subscribers: new Set(),
-    live: {},
-    observed: [],
-    polling: false,
-    stopped: false,
-  }
-  liveReviewHubs.set(sessionId, created)
-  return created
-}
-
-function hubIsActive(hub: LiveReviewHub): boolean {
-  for (const subscriber of hub.subscribers) if (subscriber.active()) return true
-  return false
-}
-
-/** Whether this session already has a mounted list owning settled-review row refreshes. */
-function hasActiveListSubscriber(sessionId: string): boolean {
-  const hub = liveReviewHubs.get(sessionId)
-  if (hub === undefined) return false
-  for (const subscriber of hub.subscribers) {
-    if (subscriber.role === 'list') return true
-  }
-  return false
-}
-
-function syncLiveReviewHub(hub: LiveReviewHub, sessionId: string): void {
-  if (hub.stopped) return
-  if (!hubIsActive(hub)) {
-    if (hub.timer !== undefined) clearTimeout(hub.timer)
-    hub.timer = undefined
-    return
-  }
-  if (!hub.polling && hub.timer === undefined) void pollLiveReviews(hub, sessionId)
-}
-
-async function pollLiveReviews(hub: LiveReviewHub, sessionId: string): Promise<void> {
-  if (hub.polling || hub.stopped || !hubIsActive(hub)) return
-  hub.polling = true
-  if (hub.timer !== undefined) {
-    clearTimeout(hub.timer)
-    hub.timer = undefined
-  }
-  try {
-    const entries = await requestLiveReviews(sessionId)
-    if (liveReviewHubs.get(sessionId) !== hub || !hubIsActive(hub)) return
-    if (entries === undefined) {
-      // A confirmed 404 means no engine: drop the last entries so a stopped
-      // poll leaves no spinner behind.
-      hub.stopped = true
-      hub.live = {}
-      hub.observed = []
-      for (const subscriber of hub.subscribers) subscriber.publish({})
-      return
-    }
-    // A prototype-less record keeps a valid change name such as "constructor"
-    // from colliding with Object.prototype.
-    const byChange: Record<string, ReviewLiveEntry[]> = Object.create(null)
-    for (const entry of entries) {
-      const current = byChange[entry.change]
-      if (current === undefined) byChange[entry.change] = [entry]
-      else current.push(entry)
-    }
-    hub.live = byChange
-    for (const subscriber of hub.subscribers) subscriber.publish(byChange)
-    const done = settledReviews(hub.observed, entries)
-    hub.observed = entries
-    if (done.length > 0) {
-      const active = [...hub.subscribers].filter((subscriber) => subscriber.active())
-      const lists = active.filter((subscriber) => subscriber.role === 'list')
-      // A visible list owns the one debounced row refresh; an open detail only
-      // takes over when no visible list is polling.
-      const mountedLists = [...hub.subscribers].filter((subscriber) => subscriber.role === 'list')
-      const recipients = lists.length > 0 ? lists : mountedLists.length > 0 ? mountedLists : active
-      for (const subscriber of recipients) subscriber.settled(done)
-    }
-  } catch {
-    // A failed read keeps the last state; the next tick retries.
-  } finally {
-    hub.polling = false
-    if (liveReviewHubs.get(sessionId) === hub && !hub.stopped && hubIsActive(hub)) {
-      hub.timer = setTimeout(() => {
-        hub.timer = undefined
-        void pollLiveReviews(hub, sessionId)
-      }, LIVE_REVIEW_POLL_MS)
-    }
-  }
-}
-
-/**
- * The engine's live reviews for this workspace, keyed by change. One poll per
- * session is shared by the visible list and any open change detail; a 404
- * stops it and drops the last state, a failed read keeps the last state, and a
- * change whose live review settled notifies the active observer once.
- */
-function useLiveReviews(
-  sessionId: string,
-  active: boolean,
-  onSettled: (entries: readonly ReviewLiveEntry[]) => void,
-  role: 'list' | 'detail' = 'list',
-  workspace?: string,
-): Readonly<Record<string, readonly ReviewLiveEntry[]>> {
-  const [live, setLive] = useState<Readonly<Record<string, readonly ReviewLiveEntry[]>>>({})
-  const settled = useRef(onSettled)
-  settled.current = onSettled
-  const activeRef = useRef(active)
-  activeRef.current = active
-  const workspaceRef = useRef(workspace)
-  workspaceRef.current = workspace
-  useEffect(() => {
-    const hub = liveReviewHub(sessionId)
-    const subscriber: LiveReviewSubscriber = {
-      role,
-      active: () => activeRef.current,
-      workspace: () => workspaceRef.current,
-      publish: setLive,
-      settled: (entries) => settled.current(entries),
-    }
-    hub.subscribers.add(subscriber)
-    setLive(hub.live)
-    syncLiveReviewHub(hub, sessionId)
-    return () => {
-      hub.subscribers.delete(subscriber)
-      if (hub.subscribers.size === 0) {
-        if (hub.timer !== undefined) clearTimeout(hub.timer)
-        hub.timer = undefined
-        liveReviewHubs.delete(sessionId)
-      } else {
-        syncLiveReviewHub(hub, sessionId)
-      }
-    }
-  }, [sessionId, role])
-  useEffect(() => {
-    activeRef.current = active
-    const hub = liveReviewHubs.get(sessionId)
-    if (hub !== undefined) syncLiveReviewHub(hub, sessionId)
-  }, [sessionId, active])
-  return live
 }
 
 /** One named read a change detail performs after its first paint. */
@@ -2382,37 +2176,6 @@ export function RootBody(props: RootBodyProps): ReactNode {
       },
     )
   }
-  // The live reviews ride a separate route so the CLI-backed list is never
-  // polled; a settled verdict refreshes once, scoped to the affected rows. The
-  // host's `reviewAvailable` flag enables the poll independently of the static
-  // summaries (a failed summary still leaves the live route usable); an older
-  // host is recognized by any active row carrying the review field.
-  const settledNames = useRef(new Set<string>())
-  const settleReload = useLiveReload(() => {
-    const names = [...settledNames.current]
-    settledNames.current.clear()
-    // A settled review forces fresh summaries regardless of the displayed
-    // version; sending an old version could join a cached verdict read.
-    for (const name of names) refreshRow(name, 'verify')
-  })
-  const onSettled = (entries: readonly ReviewLiveEntry[]): void => {
-    for (const entry of entries) settledNames.current.add(entry.change)
-    settleReload()
-  }
-  const enginePresent =
-    changes.state.phase === 'ready' &&
-    (changes.state.value.reviewAvailable === true ||
-      changes.state.value.changes.some((row) => row.archived !== true && row.review !== undefined))
-  const live = useLiveReviews(
-    sessionId,
-    segment === 'changes' && tab.visible && enginePresent,
-    onSettled,
-    'list',
-    changes.state.phase === 'ready' ? changes.state.value.workspace : undefined,
-  )
-  // A fresh list without the engine flag means the live route is gone too: a
-  // retained entry must not render a spinner on the stale card.
-  const liveReviews = enginePresent ? live : {}
   // An error render drops the ready rows; keep the last ones so the watches
   // stay mounted through it.
   const knownRows = useRef<readonly ChangeRow[]>([])
@@ -2494,12 +2257,10 @@ export function RootBody(props: RootBodyProps): ReactNode {
         }
         if (notice.kind === 'row') {
           const mine =
-            notice.sessionOnly === true
+            notice.workspace === undefined
               ? notice.sessionId === sessionId
-              : notice.workspace === undefined
-                ? notice.sessionId === sessionId
-                : notice.workspace === workspaceOf(sessionId)
-          if (mine) refreshRow(notice.name, notice.fresh === true ? 'verify' : false)
+              : notice.workspace === workspaceOf(sessionId)
+          if (mine) refreshRow(notice.name, false)
           return
         }
         if (notice.kind === 'advanced') {
@@ -2591,7 +2352,6 @@ export function RootBody(props: RootBodyProps): ReactNode {
         changes={mergedState}
         archive={archive.state}
         capabilities={capabilities.state}
-        live={liveReviews}
         refreshing={
           segment === 'specs'
             ? capabilities.refreshing
@@ -2630,7 +2390,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
         onPropose={() => draft(PROPOSE_DRAFT)}
         onSeeArchive={() => choose('archive')}
         onApply={(name) => draft(applyDraft(name))}
-        onRepair={(name, action, findings) => draft(repairDraft(action, name, findings))}
+        onRepair={(name, action) => draft(repairDraft(action, name))}
         onArchiveChange={archiveChangeAction}
         archiveState={archiveState}
       />
@@ -2736,55 +2496,6 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
     // one post-write read; the Host refuses last-confirmed membership for it.
     read.reload(entries.length > 0 ? observationFreshness(entries) : true)
   })
-  const changeWorkspace = workspaceOf(sessionId)
-  const listSnapshot =
-    changeWorkspace === undefined
-      ? undefined
-      : lastReadForWorkspace<ChangeListResponse>(changeWorkspace, 'changes')
-  const enginePresent =
-    (read.state.phase === 'ready' && read.state.value.reviewAvailable === true) ||
-    listSnapshot?.reviewAvailable === true ||
-    listSnapshot?.changes.some((row) => row.archived !== true && row.review !== undefined) === true
-  const settledNames = useRef(new Set<string>())
-  const settleReload = useLiveReload(() => {
-    const names = [...settledNames.current]
-    settledNames.current.clear()
-    for (const settledName of names) {
-      if (hasActiveListSubscriber(sessionId)) {
-        // The visible list owns the one forced row read for this session.
-        notifyRowChanged(sessionId, workspaceOf(sessionId), settledName, true, true)
-        continue
-      }
-      // With no active list, the detail refreshes the row itself and patches
-      // the remembered list so reopening Changes paints the new verdict.
-      void requestActiveRow(sessionId, settledName, 'verify').then(
-        (response) => {
-          rememberActiveRow(
-            sessionId,
-            settledName,
-            response.row,
-            response.workspace,
-            response.version,
-          )
-        },
-        () => undefined,
-      )
-    }
-  })
-  useLiveReviews(
-    sessionId,
-    tab.visible && enginePresent,
-    (entries: readonly ReviewLiveEntry[]) => {
-      let mine = false
-      for (const entry of entries) {
-        if (entry.change !== name) continue
-        settledNames.current.add(name)
-        mine = true
-      }
-      if (mine) settleReload()
-    },
-    'detail',
-  )
   const labels = useMarkdownLabels(t)
   // Keep every delta ever reported for this body's lifetime: a response that
   // omits a deleted file must not unmount its watch, or recreation is missed.
@@ -3108,8 +2819,6 @@ export interface RootViewProps {
   /** Archived cards load when the Archive segment opens. */
   readonly archive?: ReadState<ChangeListResponse>
   readonly capabilities: ReadState<CapabilityInventory>
-  /** The engine's live reviews, keyed by change; merged into each card's line. */
-  readonly live?: Readonly<Record<string, readonly ReviewLiveEntry[]>>
   /** A background re-read is in flight; the shown rows stay on screen. */
   readonly refreshing?: boolean
   /** Retained content with a failed background read; each view shows its cause. */
@@ -3136,7 +2845,7 @@ export interface RootViewProps {
   /** Fill the apply draft for a change that is not complete. */
   onApply(name: string): void
   /** Fill the repair draft for a state that waits on the reader. */
-  onRepair(name: string, action: RepairAction, findings?: number): void
+  onRepair(name: string, action: RepairAction): void
   /** Archive a completed change; the click is the authorization. */
   onArchiveChange(name: string): void
   /** The in-flight archive and its last refusal, if any. */
@@ -3301,11 +3010,10 @@ function changesBody(response: ChangeListResponse, props: RootViewProps): ReactN
                 row,
                 t: props.t,
                 now: props.now,
-                live: props.live?.[row.name],
                 onOpen: (name) => props.onOpenChange(name, false),
                 onOpenArtifact: (kind) => props.onOpenArtifact(row.name, false, kind),
                 onApply: () => props.onApply(row.name),
-                onRepair: (action, findings) => props.onRepair(row.name, action, findings),
+                onRepair: (action) => props.onRepair(row.name, action),
               }),
             )}
           </div>
@@ -3323,11 +3031,10 @@ function changesBody(response: ChangeListResponse, props: RootViewProps): ReactN
                 row,
                 t: props.t,
                 now: props.now,
-                live: props.live?.[row.name],
                 onOpen: (name) => props.onOpenChange(name, false),
                 onOpenArtifact: (kind) => props.onOpenArtifact(row.name, false, kind),
                 onArchive: () => props.onArchiveChange(row.name),
-                onRepair: (action, findings) => props.onRepair(row.name, action, findings),
+                onRepair: (action) => props.onRepair(row.name, action),
                 ...archiveFacts(row.name),
               }),
             )}
@@ -3552,8 +3259,6 @@ interface ChangeCardProps {
   readonly t: Translate
   readonly now?: Date
   readonly archived?: boolean
-  /** The engine's live reviews of this change; the facts row merges them in. */
-  readonly live?: readonly ReviewLiveEntry[]
   /** An archive action is in flight for this row. */
   readonly archiving?: boolean
   /** The Host's bounded archive refusal, shown inline. */
@@ -3563,7 +3268,7 @@ interface ChangeCardProps {
   onApply?(): void
   onArchive?(): void
   /** Fill the repair draft for a state that waits on the reader. */
-  onRepair?(action: RepairAction, findings?: number): void
+  onRepair?(action: RepairAction): void
 }
 
 /** One change card: the active gutter row, or the archived history row. */
@@ -3572,61 +3277,12 @@ function ChangeCard(props: ChangeCardProps): ReactNode {
   return activeChangeCard(props)
 }
 
-/** One status dot and label; a repair state is the card's own action. */
-function reviewUnit(
-  unit: ReviewUnit,
-  key: string,
-  onRepair?: (action: RepairAction, findings?: number) => void,
-): ReactNode {
-  const state =
-    unit.spinning === true ? (
-      Spinner()
-    ) : (
-      <span className="dsh-openspec-change-state" data-state={unit.dot} />
-    )
-  const label = <span className="dsh-openspec-change-verdict-label">{unit.label}</span>
-  if (unit.action !== undefined) {
-    const action = unit.action
-    return (
-      <button
-        key={key}
-        type="button"
-        className="dsh-openspec-change-verdict dsh-openspec-change-repair-action"
-        title={unit.tooltip === undefined ? unit.label : `${unit.label} - ${unit.tooltip}`}
-        onClick={(event) => {
-          // The row opens the change; the status itself fills the repair draft.
-          event.stopPropagation()
-          onRepair?.(action, unit.findings)
-        }}
-      >
-        {state}
-        {label}
-      </button>
-    )
-  }
-  return (
-    <span className="dsh-openspec-change-verdict" key={key}>
-      {state}
-      {unit.tooltip === undefined ? (
-        label
-      ) : (
-        <primitives.Tooltip label={`${unit.label} - ${unit.tooltip}`} portal>
-          {label}
-        </primitives.Tooltip>
-      )}
-    </span>
-  )
-}
-
 /** An active change: a numeric gutter, then name, purpose, facts and navigation. */
 function activeChangeCard(props: ChangeCardProps): ReactNode {
   const { row, t } = props
   const phase = phaseOf(row)
   const complete = isComplete(row)
   const updated = relativeLabel(row.modified, props.now)
-  const units = reviewUnits(row.review, props.live, t, props.now)
-  // Readiness counts each task twice: once checked in tasks.md, once reviewed by AI.
-  const progress = changeProgress(row)
   const purpose = summaryText(row.why ?? row.summary) === null ? null : (row.why ?? row.summary)
   const head = (
     <span className="dsh-openspec-card-head">
@@ -3649,7 +3305,7 @@ function activeChangeCard(props: ChangeCardProps): ReactNode {
         <button
           type="button"
           className="dsh-openspec-change-phase dsh-openspec-change-repair-action"
-          title={`${t(`phase.${phase}`)} - ${t('review.planningHint')}`}
+          title={`${t(`phase.${phase}`)} - ${t('phase.planningHint')}`}
           onClick={(event) => {
             event.stopPropagation()
             props.onRepair?.('finish-planning')
@@ -3665,9 +3321,6 @@ function activeChangeCard(props: ChangeCardProps): ReactNode {
         </span>
       )}
       {row.totalTasks > 0 ? null : <span>{t('change.tasksNotWritten')}</span>}
-      {units.map((unit, index) =>
-        reviewUnit(unit, `${unit.label}-${String(index)}`, props.onRepair),
-      )}
     </>
   )
   const nav = (
@@ -3712,7 +3365,7 @@ function activeChangeCard(props: ChangeCardProps): ReactNode {
     <div
       role="button"
       tabIndex={0}
-      className={`dsh-openspec-change-row${row.review === undefined ? '' : ' dsh-openspec-change-row-progress'}${progress === null ? '' : ' dsh-openspec-change-row-review'}`}
+      className="dsh-openspec-change-row"
       onClick={() => props.onOpen(row.name)}
       onKeyDown={(event) => {
         // A nested button handles its own Enter/Space; only the row itself opens.
@@ -3722,110 +3375,37 @@ function activeChangeCard(props: ChangeCardProps): ReactNode {
         props.onOpen(row.name)
       }}
     >
-      {progress === null ? (
-        <span className="dsh-openspec-change-gutter">
-          {row.review === undefined ? (
+      <span className="dsh-openspec-change-gutter">
+        <span
+          className={`dsh-openspec-change-count${row.totalTasks > 0 ? '' : ' dsh-openspec-change-count-none'}`}
+        >
+          {row.totalTasks > 0 ? (
             <>
-              <span
-                className={`dsh-openspec-change-count${row.totalTasks > 0 ? '' : ' dsh-openspec-change-count-none'}`}
-              >
-                {row.totalTasks > 0 ? (
-                  <>
-                    {String(row.completedTasks)}
-                    <span className="dsh-openspec-change-count-total">{`/${String(row.totalTasks)}`}</span>
-                  </>
-                ) : (
-                  '—'
-                )}
-              </span>
-              <span className="dsh-openspec-change-gutter-label">{t('change.tasks')}</span>
+              {String(row.completedTasks)}
+              <span className="dsh-openspec-change-count-total">{`/${String(row.totalTasks)}`}</span>
             </>
           ) : (
-            <>
-              <span className="dsh-openspec-change-percent">
-                {row.totalTasks > 0 ? (
-                  <>
-                    {String(row.completedTasks)}
-                    <span className="dsh-openspec-change-percent-unit">{`/${String(row.totalTasks)}`}</span>
-                  </>
-                ) : (
-                  '—'
-                )}
-              </span>
-              <span className="dsh-openspec-change-gutter-label">{t('change.tasks')}</span>
-            </>
+            '—'
           )}
         </span>
-      ) : (
-        <>
-          <span className="dsh-openspec-change-percent-cell">
-            <span
-              className="dsh-openspec-change-percent"
-              title={`${String(progress.implemented)}/${String(progress.total)} ${t('change.implemented')} · ${String(progress.reviewed)}/${String(progress.total)} ${t('change.reviewed')}`}
-            >
-              {String(progress.percent)}
-              <span className="dsh-openspec-change-percent-unit">%</span>
-            </span>
-          </span>
-          <span className="dsh-openspec-change-gutter-line dsh-openspec-change-gutter-facts">
-            <span
-              className="dsh-openspec-change-state"
-              data-state={progress.implemented === progress.total ? 'done' : 'active'}
-            />
-            <b>{`${String(progress.implemented)}/${String(progress.total)}`}</b>{' '}
-            {t('change.implemented')}
-          </span>
-          <span
-            className="dsh-openspec-change-gutter-line dsh-openspec-change-gutter-nav"
-            title={
-              progress.missing.length === 0
-                ? undefined
-                : `${t('review.missingTooltip')} ${progress.missing.join(', ')}`
-            }
-          >
-            <span
-              className="dsh-openspec-change-state"
-              data-state={progress.reviewed === progress.total ? 'done' : 'active'}
-            />
-            <b>{`${String(progress.reviewed)}/${String(progress.total)}`}</b> {t('change.reviewed')}
-          </span>
-        </>
-      )}
-      {progress === null ? (
-        <span className="dsh-openspec-change-body">
-          {head}
-          {purposeNode}
-          <span className="dsh-openspec-change-facts">{facts}</span>
-          {nav}
-          {refusal}
-        </span>
-      ) : (
-        <>
-          <span className="dsh-openspec-card-top">
-            {head}
-            {purposeNode}
-          </span>
-          <span className="dsh-openspec-change-facts dsh-openspec-change-facts-cell">{facts}</span>
-          <span className="dsh-openspec-change-nav-cell">
-            {nav}
-            {refusal}
-          </span>
-        </>
-      )}
+        <span className="dsh-openspec-change-gutter-label">{t('change.tasks')}</span>
+      </span>
+      <span className="dsh-openspec-change-body">
+        {head}
+        {purposeNode}
+        <span className="dsh-openspec-change-facts">{facts}</span>
+        {nav}
+        {refusal}
+      </span>
     </div>
   )
 }
 
-/** An archived change: read-only history, with review facts when the engine reports them. */
+/** An archived change: read-only history with plain task completion. */
 function archivedChangeCard(props: ChangeCardProps): ReactNode {
   const { row, t } = props
   const updated = relativeLabel(row.modified, props.now)
   const purpose = row.why ?? row.summary
-  const progress = changeProgress(row)
-  // Archived history offers no repair action: keep only the settled status facts.
-  const units = reviewUnits(row.review, undefined, t, props.now).map((unit) =>
-    unit.action === undefined ? unit : { label: unit.label, dot: unit.dot },
-  )
   const head = (
     <span className="dsh-openspec-card-head">
       <span className="dsh-openspec-card-title">{row.name}</span>
@@ -3844,13 +3424,10 @@ function archivedChangeCard(props: ChangeCardProps): ReactNode {
       </span>
     )
   const facts = (
-    <>
-      <span className="dsh-openspec-change-phase">
-        <span className="dsh-openspec-change-dot" data-phase="archived" aria-hidden="true" />
-        {t('phase.archived')}
-      </span>
-      {units.map((unit, index) => reviewUnit(unit, `${unit.label}-${String(index)}`))}
-    </>
+    <span className="dsh-openspec-change-phase">
+      <span className="dsh-openspec-change-dot" data-phase="archived" aria-hidden="true" />
+      {t('phase.archived')}
+    </span>
   )
   const nav = (
     <span className="dsh-openspec-change-nav">
@@ -3865,7 +3442,7 @@ function archivedChangeCard(props: ChangeCardProps): ReactNode {
     <div
       role="button"
       tabIndex={0}
-      className={`dsh-openspec-change-row dsh-openspec-change-row-progress dsh-openspec-card-archived${progress === null ? '' : ' dsh-openspec-change-row-review'}`}
+      className="dsh-openspec-change-row dsh-openspec-card-archived"
       onClick={() => props.onOpen(row.name)}
       onKeyDown={(event) => {
         // A nested button handles its own Enter/Space; only the row itself opens.
@@ -3875,69 +3452,27 @@ function archivedChangeCard(props: ChangeCardProps): ReactNode {
         props.onOpen(row.name)
       }}
     >
-      {progress === null ? (
-        <>
-          <span className="dsh-openspec-change-gutter">
-            <span className="dsh-openspec-change-percent">
-              {row.totalTasks > 0 ? (
-                <>
-                  {String(row.completedTasks)}
-                  <span className="dsh-openspec-change-percent-unit">{`/${String(row.totalTasks)}`}</span>
-                </>
-              ) : (
-                '—'
-              )}
-            </span>
-            <span className="dsh-openspec-change-gutter-label">{t('change.tasks')}</span>
-          </span>
-          <span className="dsh-openspec-change-body">
-            {head}
-            {purposeNode}
-            <span className="dsh-openspec-change-facts">{facts}</span>
-            {nav}
-          </span>
-        </>
-      ) : (
-        <>
-          <span className="dsh-openspec-change-percent-cell">
-            <span
-              className="dsh-openspec-change-percent"
-              title={`${String(progress.implemented)}/${String(progress.total)} ${t('change.implemented')} · ${String(progress.reviewed)}/${String(progress.total)} ${t('change.reviewed')}`}
-            >
-              {String(progress.percent)}
-              <span className="dsh-openspec-change-percent-unit">%</span>
-            </span>
-          </span>
-          <span className="dsh-openspec-change-gutter-line dsh-openspec-change-gutter-facts">
-            <span
-              className="dsh-openspec-change-state"
-              data-state={progress.implemented === progress.total ? 'done' : 'active'}
-            />
-            <b>{`${String(progress.implemented)}/${String(progress.total)}`}</b>{' '}
-            {t('change.implemented')}
-          </span>
-          <span
-            className="dsh-openspec-change-gutter-line dsh-openspec-change-gutter-nav"
-            title={
-              progress.missing.length === 0
-                ? undefined
-                : `${t('review.missingTooltip')} ${progress.missing.join(', ')}`
-            }
-          >
-            <span
-              className="dsh-openspec-change-state"
-              data-state={progress.reviewed === progress.total ? 'done' : 'active'}
-            />
-            <b>{`${String(progress.reviewed)}/${String(progress.total)}`}</b> {t('change.reviewed')}
-          </span>
-          <span className="dsh-openspec-card-top">
-            {head}
-            {purposeNode}
-          </span>
-          <span className="dsh-openspec-change-facts dsh-openspec-change-facts-cell">{facts}</span>
-          <span className="dsh-openspec-change-nav-cell">{nav}</span>
-        </>
-      )}
+      <span className="dsh-openspec-change-gutter">
+        <span
+          className={`dsh-openspec-change-count${row.totalTasks > 0 ? '' : ' dsh-openspec-change-count-none'}`}
+        >
+          {row.totalTasks > 0 ? (
+            <>
+              {String(row.completedTasks)}
+              <span className="dsh-openspec-change-count-total">{`/${String(row.totalTasks)}`}</span>
+            </>
+          ) : (
+            '—'
+          )}
+        </span>
+        <span className="dsh-openspec-change-gutter-label">{t('change.tasks')}</span>
+      </span>
+      <span className="dsh-openspec-change-body">
+        {head}
+        {purposeNode}
+        <span className="dsh-openspec-change-facts">{facts}</span>
+        {nav}
+      </span>
     </div>
   )
 }
@@ -5067,118 +4602,6 @@ export const PANEL_CSS = `
   min-width: 0;
   padding: 10px;
 }
-/* A reviewed row states readiness: one percent over the two counts it is made of. */
-.dsh-openspec-change-row-progress {
-  grid-template-columns: 132px minmax(0, 1fr);
-}
-/*
- * A ready row splits into three rows so each count sits on the body row it
- * answers; the percent is centred in the free space above both counts.
- */
-.dsh-openspec-change-row-review {
-  position: relative;
-  grid-template-rows: auto auto auto;
-  align-items: start;
-  padding: 8px 0;
-  row-gap: 4px;
-}
-.dsh-openspec-change-row-review::after {
-  content: '';
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 132px;
-  width: 1px;
-  background: var(--dsw-alias-border-l1);
-  pointer-events: none;
-}
-.dsh-openspec-change-percent-cell {
-  grid-column: 1;
-  grid-row: 1;
-  align-self: stretch;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 0;
-  padding: 0 10px;
-}
-/* The sign hangs off the numeral so the numeral itself is centred. */
-.dsh-openspec-change-percent-cell .dsh-openspec-change-percent-unit {
-  display: inline-block;
-  width: 0;
-  margin-left: 0;
-  overflow: visible;
-  white-space: nowrap;
-  position: relative;
-  left: 1px;
-}
-.dsh-openspec-change-gutter-facts {
-  grid-column: 1;
-  grid-row: 2;
-  align-self: start;
-  justify-self: start;
-  padding-left: 8px;
-}
-.dsh-openspec-change-gutter-nav {
-  grid-column: 1;
-  grid-row: 3;
-  align-self: start;
-  justify-self: start;
-  padding-left: 8px;
-}
-.dsh-openspec-card-top {
-  grid-column: 2;
-  grid-row: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-  padding: 0 12px;
-}
-.dsh-openspec-change-facts-cell {
-  grid-column: 2;
-  grid-row: 2;
-  min-width: 0;
-  padding: 0 12px;
-}
-.dsh-openspec-change-nav-cell {
-  grid-column: 2;
-  grid-row: 3;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-  padding: 0 12px;
-}
-.dsh-openspec-change-nav-cell .dsh-openspec-action-refusal {
-  flex: none;
-}
-.dsh-openspec-change-percent {
-  align-self: center;
-  font-size: 26px;
-  line-height: 28px;
-  font-weight: 600;
-  color: var(--dsw-alias-label-primary);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-.dsh-openspec-change-percent-unit {
-  font: var(--dsw-font-xxs-12);
-  color: var(--dsw-alias-label-tertiary);
-  margin-left: 1px;
-}
-.dsh-openspec-change-gutter-line {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font: var(--dsw-font-xxs-12);
-  color: var(--dsw-alias-label-tertiary);
-  white-space: nowrap;
-}
-.dsh-openspec-change-gutter-line b {
-  font: var(--dsw-font-xxs-strong-12);
-  color: var(--dsw-alias-label-secondary);
-}
 .dsh-openspec-change-count {
   font: var(--dsw-font-s-strong-14);
   font-variant-numeric: tabular-nums;
@@ -5236,20 +4659,6 @@ export const PANEL_CSS = `
   gap: 4px;
   white-space: nowrap;
 }
-/* A review unit stays one item: the label truncates, its tooltip carries the full text. */
-.dsh-openspec-change-verdict {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  max-width: 100%;
-}
-.dsh-openspec-change-verdict-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 /* Every repair state is one text button: the same hover fill as the actions. */
 .dsh-openspec-change-repair-action {
   padding: 0 5px;
@@ -5263,27 +4672,6 @@ export const PANEL_CSS = `
 .dsh-openspec-change-repair-action:hover {
   background: var(--dsw-alias-interactive-bg-hover);
   color: var(--dsw-alias-label-primary);
-}
-/* A status dot: one shape and one colour vocabulary for the phase and every review state. */
-.dsh-openspec-change-state {
-  flex: none;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--dsw-alias-label-tertiary);
-}
-.dsh-openspec-change-state[data-state='done'] {
-  background: var(--dsw-alias-state-success-primary);
-}
-/* In progress, not a problem: the informational token the phase dot already uses. */
-.dsh-openspec-change-state[data-state='active'] {
-  background: var(--dsw-alias-state-business-primary);
-}
-.dsh-openspec-change-state[data-state='warning'] {
-  background: var(--dsw-alias-state-warn-primary);
-}
-.dsh-openspec-change-state[data-state='error'] {
-  background: var(--dsw-alias-state-error-primary);
 }
 /* Artifact entries and actions are one navigation row: text buttons, hover fill. */
 .dsh-openspec-change-nav {

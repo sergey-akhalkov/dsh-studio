@@ -45,21 +45,9 @@ interface FetchRoute {
   fetch(request: Request): Promise<Response>
 }
 
-interface GateDecision {
-  readonly ok: true
-}
-
-interface Gate {
-  authorizeAndCheck(
-    workspace: string,
-    change: string,
-  ): Promise<GateDecision | { readonly ok: false; readonly reason: string }>
-}
-
 interface Harness {
   readonly route: FetchRoute
   readonly routes: Map<string, FetchRoute>
-  readonly gateCalls: Array<{ workspace: string; change: string }>
 }
 
 interface CliRowFixture {
@@ -127,9 +115,8 @@ function listOf(
   }
 }
 
-function harness(workspaces: ReadonlyMap<string, string>, gate?: Gate): Harness {
+function harness(workspaces: ReadonlyMap<string, string>): Harness {
   const routes = new Map<string, FetchRoute>()
-  const gateCalls: Array<{ workspace: string; change: string }> = []
   const services: Record<string, unknown> = {
     connection: {
       fetch: {
@@ -153,14 +140,6 @@ function harness(workspaces: ReadonlyMap<string, string>, gate?: Gate): Harness 
       },
     },
   }
-  if (gate !== undefined) {
-    services.workflowsArchiveGate = {
-      authorizeAndCheck: (workspace: string, change: string) => {
-        gateCalls.push({ workspace, change })
-        return gate.authorizeAndCheck(workspace, change)
-      },
-    }
-  }
   const ctx = {
     get(name: string) {
       return services[name]
@@ -172,7 +151,7 @@ function harness(workspaces: ReadonlyMap<string, string>, gate?: Gate): Harness 
   registerChangeRoute(ctx as never)
   const route = routes.get(ARCHIVE_ROUTE)
   if (route === undefined) throw new Error('archive route not registered')
-  return { route, routes, gateCalls }
+  return { route, routes }
 }
 
 const temporary: string[] = []
@@ -244,7 +223,7 @@ describe('openspec archive route', () => {
     })
   })
 
-  it('archives a complete change after the engine gate allows and returns the new archived name', async () => {
+  it('archives a complete change and returns the new archived name', async () => {
     const cwd = workspace()
     rowsMock
       .mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
@@ -252,8 +231,7 @@ describe('openspec archive route', () => {
         rowsOf([], [{ name: '2026-11-11-add-auth', completedTasks: 2, totalTasks: 2 }]),
       )
     archiveMock.mockResolvedValue(undefined)
-    const gate: Gate = { authorizeAndCheck: async () => ({ ok: true }) }
-    const target = harness(new Map([['s1', cwd]]), gate)
+    const target = harness(new Map([['s1', cwd]]))
     const response = await target.route.fetch(
       archiveRequest({
         session: 's1',
@@ -267,7 +245,6 @@ describe('openspec archive route', () => {
       name: '2026-11-11-add-auth',
       version: 1,
     })
-    expect(target.gateCalls).toEqual([{ workspace: canonicalWorkspace(cwd), change: 'add-auth' }])
     expect(archiveMock).toHaveBeenCalledWith(canonicalWorkspace(cwd), 'add-auth')
     expect(rowsMock).toHaveBeenCalledTimes(2)
   })
@@ -358,142 +335,23 @@ describe('openspec archive route', () => {
     expect(activeRowsMock).toHaveBeenCalledTimes(1)
   })
 
-  it('refuses an incomplete change without calling the gate or the CLI', async () => {
+  it('refuses an incomplete change without calling the CLI', async () => {
     const cwd = workspace()
     rowsMock.mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 1, totalTasks: 2 }]))
-    const gate: Gate = { authorizeAndCheck: async () => ({ ok: true }) }
-    const target = harness(new Map([['s1', cwd]]), gate)
+    const target = harness(new Map([['s1', cwd]]))
     const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
     expect(response.status).toBe(409)
     expect(String((await bodyOf(response)).error)).toMatch(/not complete/u)
-    expect(target.gateCalls).toEqual([])
     expect(archiveMock).not.toHaveBeenCalled()
   })
 
-  it('returns the gate refusal and archives nothing', async () => {
-    const cwd = workspace()
-    rowsMock.mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
-    const reason =
-      'the archive of "add-auth" is refused: the current whole-spec PASS record is stale'
-    const gate: Gate = { authorizeAndCheck: async () => ({ ok: false, reason }) }
-    const target = harness(new Map([['s1', cwd]]), gate)
-    const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
-    expect(response.status).toBe(409)
-    expect((await bodyOf(response)).error).toBe(reason)
-    expect(archiveMock).not.toHaveBeenCalled()
-  })
-
-  it('fails closed on a malformed rollback journal even without the engine gate', async () => {
-    const cwd = workspace()
-    const journalDir = join(cwd, '.dsh', 'workflows')
-    mkdirSync(journalDir, { recursive: true })
-    writeFileSync(
-      join(journalDir, 'pending-publications.json'),
-      JSON.stringify({ v: 1, publications: [{ change: 'add-auth' }] }),
-      'utf8',
-    )
-    rowsMock.mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
-    const target = harness(new Map([['s1', cwd]]))
-    const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
-    expect(response.status).toBe(409)
-    expect(String((await bodyOf(response)).error)).toMatch(/malformed/u)
-    expect(archiveMock).not.toHaveBeenCalled()
-  })
-
-  it('refuses a pending rollback journal without the engine gate', async () => {
-    const cwd = workspace()
-    const journalDir = join(cwd, '.dsh', 'workflows')
-    mkdirSync(journalDir, { recursive: true })
-    writeFileSync(
-      join(journalDir, 'pending-publications.json'),
-      JSON.stringify({
-        v: 1,
-        publications: [
-          {
-            change: 'add-auth',
-            runId: 'run-1',
-            paths: [{ path: 'openspec/changes/add-auth/reviews/0123456789abcdef.json' }],
-          },
-        ],
-      }),
-      'utf8',
-    )
-    rowsMock.mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
-    const target = harness(new Map([['s1', cwd]]))
-    const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
-    expect(response.status).toBe(409)
-    expect(String((await bodyOf(response)).error)).toMatch(/rollback is pending/u)
-    expect(archiveMock).not.toHaveBeenCalled()
-  })
-
-  it('lets the engine gate complete rollback recovery before archiving', async () => {
-    const cwd = workspace()
-    const journalDir = join(cwd, '.dsh', 'workflows')
-    mkdirSync(journalDir, { recursive: true })
-    const journal = join(journalDir, 'pending-publications.json')
-    writeFileSync(
-      journal,
-      JSON.stringify({
-        v: 1,
-        publications: [
-          {
-            change: 'add-auth',
-            runId: 'run-1',
-            paths: [{ path: 'openspec/changes/add-auth/reviews/0123456789abcdef.json' }],
-          },
-        ],
-      }),
-      'utf8',
-    )
-    rowsMock
-      .mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
-      .mockResolvedValueOnce(
-        rowsOf([], [{ name: '2026-11-11-add-auth', completedTasks: 2, totalTasks: 2 }]),
-      )
-    archiveMock.mockResolvedValue(undefined)
-    const gate: Gate = {
-      authorizeAndCheck: async () => {
-        // The real gate settles pending rollbacks first; a completed recovery
-        // clears the journal and then authorizes the click.
-        rmSync(journal, { force: true })
-        return { ok: true }
-      },
-    }
-    const target = harness(new Map([['s1', cwd]]), gate)
-    const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
-    expect(response.status).toBe(200)
-    expect(target.gateCalls).toEqual([{ workspace: canonicalWorkspace(cwd), change: 'add-auth' }])
-    expect(archiveMock).toHaveBeenCalledWith(canonicalWorkspace(cwd), 'add-auth')
-  })
-
-  it('proceeds with the task check only when the engine gate is absent', async () => {
-    const cwd = workspace()
-    rowsMock
-      .mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
-      .mockResolvedValueOnce(
-        rowsOf([], [{ name: '2026-11-11-add-auth', completedTasks: 2, totalTasks: 2 }]),
-      )
-    archiveMock.mockResolvedValue(undefined)
-    const target = harness(new Map([['s1', cwd]]))
-    const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
-    expect(response.status).toBe(200)
-    expect(await bodyOf(response)).toEqual({
-      ok: true,
-      name: '2026-11-11-add-auth',
-      version: 1,
-    })
-    expect(archiveMock).toHaveBeenCalledTimes(1)
-  })
-
-  it('refuses a stale active row without running the gate or the archive', async () => {
+  it('refuses a stale active row before the archive', async () => {
     const cwd = workspace()
     rowsMock.mockResolvedValueOnce(rowsOf([]))
-    const gate: Gate = { authorizeAndCheck: async () => ({ ok: true }) }
-    const target = harness(new Map([['s1', cwd]]), gate)
+    const target = harness(new Map([['s1', cwd]]))
     const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
     expect(response.status).toBe(409)
     expect(String((await bodyOf(response)).error)).toMatch(/not an active change/u)
-    expect(target.gateCalls).toEqual([])
     expect(archiveMock).not.toHaveBeenCalled()
   })
 
@@ -658,12 +516,11 @@ describe('openspec archive route', () => {
     expect(archiveBody.archived.map((row) => row.name)).toEqual(['2026-11-11-add-auth'])
   })
 
-  it('refuses a click on a card from another workspace before the gate or the CLI', async () => {
+  it('refuses a click on a card from another workspace before the CLI', async () => {
     const cardWorkspace = workspace()
     const currentWorkspace = workspace()
     const workspaces = new Map([['s1', cardWorkspace]])
-    const gate: Gate = { authorizeAndCheck: async () => ({ ok: true }) }
-    const target = harness(workspaces, gate)
+    const target = harness(workspaces)
     // The card was painted from the first root; the session's root moved since.
     workspaces.set('s1', currentWorkspace)
     const response = await target.route.fetch(
@@ -677,7 +534,6 @@ describe('openspec archive route', () => {
     const body = await bodyOf(response)
     expect(body.code).toBe('workspace')
     expect(String(body.error)).toMatch(/workspace this session has left/u)
-    expect(target.gateCalls).toEqual([])
     expect(rowsMock).not.toHaveBeenCalled()
     expect(archiveMock).not.toHaveBeenCalled()
   })

@@ -128,7 +128,6 @@ import {
   type ChangeDetail,
   type ChangeListResponse,
   type ChangePresence,
-  type ChangeReviewSummary,
   type ChangeRow,
   type CommitFact,
   canOpenOpenSpec,
@@ -136,11 +135,8 @@ import {
   changeAddress,
   changeListDirectoryAddresses,
   changeListWatchAddresses,
-  changeProgress,
   clearReads,
   type Delta,
-  decodeLiveReviewEntries,
-  decodeReview,
   derivePhase,
   fileAddress,
   type HistoryEntry,
@@ -165,8 +161,6 @@ import {
   phaseOf,
   phaseTone,
   type Requirement,
-  type ReviewLiveEntry,
-  type ReviewSpecState,
   ROOT_ADDRESS,
   readSegment,
   relativeLabel,
@@ -177,14 +171,12 @@ import {
   requestChange,
   requestChangeList,
   requestPickerChangeList,
-  reviewUnits,
   type SegmentStorage,
   SessionLostError,
   SPECS_ADDRESS,
   SPECS_PATH,
   StaleBindingError,
   segmentStorageKey,
-  settledReviews,
   sortArchived,
   sortChanges,
   sortHistory,
@@ -245,6 +237,7 @@ const COPY: Record<string, string> = {
   'phase.applying': 'applying',
   'phase.complete': 'complete',
   'phase.archived': 'archived',
+  'phase.planningHint': 'Click to ask the agent to finish the plan',
   'change.apply': 'Apply change',
   'change.applyShort': 'Apply',
   'change.archive': 'Archive',
@@ -253,8 +246,6 @@ const COPY: Record<string, string> = {
   'change.applyComplete': 'the change is complete',
   'change.archiveIncomplete': 'every task must be complete before archiving',
   'change.tasks': 'tasks',
-  'change.implemented': 'implemented',
-  'change.reviewed': 'reviewed by AI',
   'change.artifactLabel': 'Change artifacts',
   'change.deltas': 'delta specs',
   'change.updated': 'updated',
@@ -287,38 +278,6 @@ const COPY: Record<string, string> = {
   'markdown.copy': 'Copy',
   'markdown.copied': 'Copied',
   'markdown.footnotes': 'Footnotes',
-  'review.specPass': 'AI spec review passed',
-  'review.specOutdated': 'AI spec review outdated',
-  'review.specFindings': 'AI spec review',
-  'review.findings': 'findings',
-  'review.specError': 'AI spec review failed',
-  'review.specMissing': 'AI spec review not run',
-  'review.integrationPass': 'AI integration review passed',
-  'review.integrationMissing': 'AI integration review not run',
-  'review.integrationOutdated': 'AI integration review outdated',
-  'review.integrationFindings': 'AI integration review',
-  'review.integrationError': 'AI integration review failed',
-  'review.running': 'AI spec review running ·',
-  'review.tasksUnit': 'AI task review',
-  'review.integrationUnit': 'AI code review ·',
-  'review.waiting': 'Waiting for the AI reviewer',
-  'review.passTooltip': 'AI spec review of the plan ·',
-  'review.integrationPassTooltip': 'AI integration review of the worktree ·',
-  'review.staleTooltip':
-    'Click to ask the agent to refresh it: the plan changed after the review, and archive needs it',
-  'review.integrationStaleTooltip':
-    'Click to ask the agent to refresh it: the worktree changed after the review, and archive needs it',
-  'review.missingTooltip': 'No AI review yet for tasks',
-  'review.missingSpecTooltip': 'Click to ask the agent to run it. Archive needs it',
-  'review.integrationMissingTooltip': 'Click to ask the agent to run it. Archive needs it',
-  'review.findingsTooltip': 'Click to ask the agent to fix the findings and re-run the review',
-  'review.integrationFindingsTooltip':
-    'Click to ask the agent to fix the findings and re-run the review',
-  'review.errorTooltip': 'Click to ask the agent to retry the review',
-  'review.integrationErrorTooltip': 'Click to ask the agent to retry the review',
-  'review.planningHint': 'Click to ask the agent to finish the plan',
-  'review.liveTooltip': 'Started',
-  'review.waitTooltip': 'Waiting for the AI reviewer to start',
 }
 
 const t = (key: string): string => COPY[key] ?? key
@@ -1303,18 +1262,34 @@ describe('OpenSpec panel data layer', () => {
       vi.fn(async () =>
         response({
           changes: [
-            row('add-auth', 'in-progress', 4, 12, EMPTY_PRESENCE, {
-              phase: 'applying',
-              deltaCapabilities: ['auth', 'identity/auth'],
-            }),
+            {
+              ...row('add-auth', 'in-progress', 4, 12, EMPTY_PRESENCE, {
+                phase: 'applying',
+                deltaCapabilities: ['auth', 'identity/auth'],
+              }),
+              // A removed engine's review fields are ignored, not decoded onto the row.
+              review: {
+                spec: {
+                  verdict: 'PASS',
+                  current: true,
+                  at: '2026-11-05T15:00:00',
+                  findings: 0,
+                  reviewer: 'codex',
+                },
+                tasks: { checked: 12, passed: 10, missing: ['2.1'] },
+              },
+            },
           ],
           archived: [ARCHIVED_ROW],
           counts: { active: 2, archived: 34, capabilities: 19 },
+          reviewAvailable: true,
         }),
       ),
     )
     const decoded = await requestChangeList('s1')
     expect(decoded.changes).toHaveLength(1)
+    expect(decoded.changes[0]).not.toHaveProperty('review')
+    expect(decoded).not.toHaveProperty('reviewAvailable')
     expect(decoded.changes[0]?.deltaCapabilities).toEqual(['auth', 'identity/auth'])
     expect(decoded.archived[0]?.name).toBe(ARCHIVED_ROW.name)
     expect(decoded.archived[0]?.archivedAt).toBe('2026-10-27')
@@ -1895,14 +1870,13 @@ describe('OpenSpec panel registration', () => {
     expect(fake.locales[0]?.dictionary['guide.title']).toBe('OpenSpec')
     expect(fake.locales[0]?.dictionary['segment.archive']).toBe('Archive')
     expect(fake.locales[0]?.dictionary['phase.ready-to-apply']).toBe('ready to apply')
-    // The review copy ships in this dictionary, so the fixture translation cannot mask a revert.
-    expect(fake.locales[0]?.dictionary['review.specPass']).toBe('AI spec review passed')
-    expect(fake.locales[0]?.dictionary['review.specMissing']).toBe('AI spec review not run')
-    expect(fake.locales[0]?.dictionary['change.implemented']).toBe('implemented')
-    expect(fake.locales[0]?.dictionary['change.reviewed']).toBe('reviewed by AI')
-    expect(fake.locales[0]?.dictionary['review.missingSpecTooltip']).toContain(
-      'Click to ask the agent',
+    // The plain task label and the planning hint ship in this dictionary, with no review copy.
+    expect(fake.locales[0]?.dictionary['change.tasks']).toBe('tasks')
+    expect(fake.locales[0]?.dictionary['phase.planningHint']).toBe(
+      'Click to ask the agent to finish the plan',
     )
+    expect(fake.locales[0]?.dictionary).not.toHaveProperty('review.specPass')
+    expect(fake.locales[0]?.dictionary).not.toHaveProperty('change.reviewed')
     expect(fake.locales[0]?.dictionary['capability.historyEmpty']).toBe(
       'No archived change produced this capability.',
     )
@@ -2373,13 +2347,9 @@ describe('OpenSpec root view', () => {
     expect(nodes(card).filter((node) => node.type === 'button')).toHaveLength(0)
   })
 
-  it('shows archived review facts read-only without repair actions', () => {
-    const archivedRow = row('2026-10-27-add-admin-indicator', 'complete', 5, 5, EMPTY_PRESENCE, {
-      archived: true,
-      archivedAt: '2026-10-27',
-      summary: 'Add the admin indicator to the app.',
-      commit: COMMIT,
-      phase: 'archived',
+  it('shows archived cards on plain task counts without review state', () => {
+    const archivedRow = {
+      ...ARCHIVED_ROW,
       review: {
         spec: {
           verdict: 'PASS',
@@ -2387,12 +2357,11 @@ describe('OpenSpec root view', () => {
           at: '2026-11-05T15:00:00',
           findings: 0,
           reviewer: 'codex',
-          model: 'gpt-5.1-codex',
         },
         integration: null,
         tasks: { checked: 5, passed: 4, missing: ['5'] },
       },
-    })
+    } as unknown as ChangeRow
     const tree = RootView(
       rootProps({
         segment: 'archive',
@@ -2403,19 +2372,57 @@ describe('OpenSpec root view', () => {
     const card = cardButtons(tree)[0]
     if (card === undefined) throw new Error('archived card missing')
     const text = textOf(card)
-    expect(String(card.props.className)).toContain('dsh-openspec-change-row-review')
-    expect(text).toContain('90%')
-    expect(text).toContain('5/5 implemented')
-    expect(text).toContain('4/5 reviewed by AI')
+    expect(String(card.props.className)).toContain('dsh-openspec-card-archived')
+    expect(String(card.props.className)).not.toContain('dsh-openspec-change-row-review')
+    expect(text).toContain('5/5')
+    expect(text).toContain('tasks')
     expect(text).toContain('archived')
-    expect(text).toContain('AI spec review passed')
-    expect(text).toContain('AI integration review not run')
-    expect(text).not.toContain('Click to ask')
-    expect(
-      nodes(card).filter((node) =>
-        String(node.props.className ?? '').includes('dsh-openspec-change-repair-action'),
-      ),
-    ).toHaveLength(0)
+    expect(text).not.toContain('%')
+    expect(text).not.toContain('reviewed by AI')
+    expect(text).not.toContain('AI spec review')
+    expect(text).not.toContain('AI integration review')
+    expect(nodes(card).filter((node) => node.props.role === 'progressbar')).toHaveLength(0)
+    expect(nodes(card).filter((node) => node.type === 'button')).toHaveLength(0)
+  })
+
+  it('shows plain task counts on an active card that carries legacy review data', () => {
+    const activeRow = {
+      ...row('add-auth', 'in-progress', 6, 9, EMPTY_PRESENCE, {
+        phase: 'applying',
+        summary: 'Add authentication to the product.',
+      }),
+      review: {
+        spec: {
+          verdict: 'FINDINGS',
+          current: true,
+          at: '2026-11-05T15:00:00',
+          findings: 2,
+          reviewer: 'codex',
+        },
+        tasks: { checked: 9, passed: 4, missing: ['2.1'] },
+      },
+      reviewAvailable: true,
+    } as unknown as ChangeRow
+    const tree = RootView(
+      rootProps({
+        changes: { phase: 'ready', value: listOf([activeRow]) },
+        now: NOW,
+      }),
+    )
+    const card = cardButtons(tree)[0]
+    if (card === undefined) throw new Error('card missing')
+    const gutter = nodes(card).find((node) => node.props.className === 'dsh-openspec-change-gutter')
+    if (gutter === undefined) throw new Error('gutter missing')
+    expect(textOf(gutter)).toContain('6/9')
+    expect(textOf(gutter)).toContain('tasks')
+    expect(textOf(card)).toContain('applying')
+    expect(textOf(card)).not.toContain('%')
+    expect(textOf(card)).not.toContain('reviewed by AI')
+    expect(textOf(card)).not.toContain('AI spec review')
+    expect(textOf(card)).not.toContain('Click to ask')
+    expect(String(card.props.className)).not.toContain('dsh-openspec-change-row-review')
+    expect(String(card.props.className)).not.toContain('dsh-openspec-change-row-progress')
+    expect(nodes(card).filter((node) => node.props.role === 'progressbar')).toHaveLength(0)
   })
 
   it('opens an archived artifact from the Archive segment', () => {
@@ -5650,69 +5657,6 @@ describe('OpenSpec panel snapshot paint', () => {
     body.destroy()
   })
 
-  it('forces fresh review summaries without a displayed version on settlement', async () => {
-    vi.useFakeTimers()
-    try {
-      const liveEntry = {
-        session: 's1',
-        runId: 'run-settle',
-        change: 'add-auth',
-        definition: 'spec-review',
-        unit: 'spec',
-        state: 'live',
-        attempt: 1,
-        since: '2026-11-19T10:00:00.000Z',
-      }
-      const activeRow = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE)
-      let live: unknown[] = [liveEntry]
-      const fetchMock = vi.fn(async (url: string) => {
-        const target = String(url)
-        if (target.includes('reviews/live')) return response({ live })
-        if (target.includes('row=add-auth')) {
-          return response({ row: activeRow, workspace: 'w', version: 0 })
-        }
-        return response({
-          changes: [activeRow],
-          archived: [],
-          counts: { active: 1, archived: 0, capabilities: 0 },
-          reviewAvailable: true,
-          workspace: 'w',
-          version: 0,
-        })
-      })
-      vi.stubGlobal('fetch', fetchMock)
-      const urlsOf = (match: (url: string) => boolean): string[] =>
-        fetchMock.mock.calls.map(([url]) => String(url)).filter(match)
-      const listUrls = (): string[] =>
-        urlsOf((url) => url.includes(CHANGES_PATH) && !url.includes('row='))
-      const rowUrls = (): string[] => urlsOf((url) => url.includes('row='))
-      const body = mount(RootBody as never, rootBodyProps() as never)
-      body.render()
-      await settle()
-      body.render()
-      await settle()
-      body.render()
-      expect(listUrls()).toHaveLength(1)
-
-      live = []
-      vi.advanceTimersByTime(4000)
-      await settle()
-      expect(rowUrls()).toHaveLength(0)
-      vi.advanceTimersByTime(300)
-      await settle()
-      body.render()
-      // The settled verdict refreshes its row once and forces fresh summaries
-      // regardless of the displayed version.
-      expect(rowUrls()).toHaveLength(1)
-      expect(rowUrls()[0]).toContain('fresh=1')
-      expect(rowUrls()[0]).not.toContain('version=')
-      expect(listUrls()).toHaveLength(1)
-      body.destroy()
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
   it('fills counters and the empty preview after a forced refresh sees an external archive', async () => {
     let archived = false
     const fetchMock = vi.fn(async (url: string) => {
@@ -7432,21 +7376,6 @@ describe('OpenSpec live observation', () => {
     return found
   }
 
-  function rootViewOf(body: Mounted<never>): Found {
-    const found = nodes(body.tree).find((node) => node.type === RootView)
-    if (found === undefined) throw new Error('root view missing')
-    return found
-  }
-
-  /** Whether the rendered card carries a live review spinner. */
-  function hasLiveRing(tree: unknown): boolean {
-    return nodes(tree).some(
-      (node) =>
-        typeof node.props.className === 'string' &&
-        node.props.className.includes('dsh-openspec-spinner'),
-    )
-  }
-
   it('mounts one watch per file of the active rows and none outside the Changes segment', async () => {
     const activeRow = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, {
       deltaCapabilities: ['auth', 'identity/auth'],
@@ -7606,7 +7535,6 @@ describe('OpenSpec live observation', () => {
       })
       const fetchMock = vi.fn(async (url: string) => {
         const target = String(url)
-        if (target.includes('reviews/live')) return response({ error: 'not found' }, false, 404)
         if (target.includes('row=add-auth')) {
           return response({ row: activeRow, workspace: 'w', version: 0 })
         }
@@ -7619,9 +7547,7 @@ describe('OpenSpec live observation', () => {
         })
       })
       const listCalls = (): number =>
-        fetchMock.mock.calls.filter(
-          ([url]) => !String(url).includes('reviews/live') && !String(url).includes('row='),
-        ).length
+        fetchMock.mock.calls.filter(([url]) => !String(url).includes('row=')).length
       const rowCalls = (): number =>
         fetchMock.mock.calls.filter(([url]) => String(url).includes('row=add-auth')).length
       vi.stubGlobal('fetch', fetchMock)
@@ -7637,8 +7563,7 @@ describe('OpenSpec live observation', () => {
         files[address] ?? { status: 'live', value: { version: 'v1' } }
       const watches = new Map<string, WatchMount>()
       syncWatches(mounted.tree, watches, useResource)
-      // The separate liveness read stopped on 404 (no workflows plugin); the
-      // change list itself is never polled.
+      // The change list itself is never polled.
       expect(listCalls()).toBe(1)
       // The first settlement of the initial set schedules one reconciliation read.
       expect(vi.getTimerCount()).toBe(1)
@@ -7914,384 +7839,6 @@ describe('OpenSpec live observation', () => {
       expect(textOf(RootView(viewProps(body.tree, RootView) as never))).toContain('new-change')
       destroyWatches(watches)
       mounted.destroy()
-      body.destroy()
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('polls live reviews independently of summaries and refreshes per settled review', async () => {
-    vi.useFakeTimers()
-    try {
-      // The row carries no static review (a failed summary); the host's
-      // reviewAvailable flag keeps the live poll enabled.
-      const activeRow = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE)
-      // Two task-section reviews of one change: only the run id tells them
-      // apart, so one settling while the other stays live must still re-read.
-      const specLive = {
-        session: 's2',
-        runId: 'run-spec-live',
-        change: 'add-auth',
-        definition: 'task-review',
-        unit: 'tasks',
-        label: '2. Second lane',
-        state: 'live',
-        attempt: 1,
-        since: '2026-11-19T10:00:00.000Z',
-      }
-      const tasksLive = {
-        session: 's1',
-        runId: 'run-tasks-live',
-        change: 'add-auth',
-        definition: 'task-review',
-        unit: 'tasks',
-        label: '1. Lane',
-        state: 'live',
-        attempt: 1,
-        since: '2026-11-19T10:01:00.000Z',
-      }
-      const constructorLive = {
-        session: 's1',
-        runId: 'run-constructor-live',
-        change: 'constructor',
-        definition: 'spec-review',
-        unit: 'spec',
-        state: 'live',
-        attempt: 1,
-        since: '2026-11-19T10:02:00.000Z',
-      }
-      let live: unknown[] = [specLive, tasksLive, constructorLive]
-      let verdict: unknown
-      const settledRow = (): unknown =>
-        verdict === undefined ? activeRow : { ...activeRow, review: verdict as unknown }
-      const fetchMock = vi.fn(async (url: string) => {
-        const target = String(url)
-        if (target.includes('reviews/live')) return response({ live })
-        if (target.includes('row=add-auth')) {
-          return response({ row: settledRow(), workspace: 'w', version: 0 })
-        }
-        if (target.includes('row=')) return response({ row: null, workspace: 'w', version: 0 })
-        return response({
-          changes: [
-            verdict === undefined ? activeRow : { ...activeRow, review: verdict as unknown },
-          ],
-          archived: [],
-          counts: { active: 1, archived: 0, capabilities: 0 },
-          reviewAvailable: true,
-          workspace: 'w',
-          version: 0,
-        })
-      })
-      const listCalls = (): number =>
-        fetchMock.mock.calls.filter(
-          ([url]) => !String(url).includes('reviews/live') && !String(url).includes('row='),
-        ).length
-      const rowCalls = (): number =>
-        fetchMock.mock.calls.filter(([url]) => String(url).includes('row=')).length
-      vi.stubGlobal('fetch', fetchMock)
-      const body = mount(RootBody as never, rootBodyProps() as never)
-      body.render()
-      await settle()
-      body.render()
-      // The ready list proves the engine is present; the next render starts the
-      // separate live poll, whose first read resolves here.
-      await settle()
-      body.render()
-      const rootView = (): Found => {
-        const found = nodes(body.tree).find((node) => node.type === RootView)
-        if (found === undefined) throw new Error('root view missing')
-        return found
-      }
-      // A cross-session review is visible to the idle panel, and a change named
-      // "constructor" does not collide with Object.prototype.
-      expect(rootView().props.live).toEqual({
-        'add-auth': [specLive, tasksLive],
-        constructor: [constructorLive],
-      })
-      // One review of the change settles while the other keeps running: the
-      // once debounced list re-read still happens.
-      const reviewVerdict = {
-        spec: {
-          verdict: 'PASS',
-          current: true,
-          at: '2026-11-19T10:05:00.000Z',
-          findings: 0,
-          reviewer: 'codex',
-        },
-        tasks: { checked: 2, passed: 1, missing: ['1.2'] },
-      }
-      live = [tasksLive, constructorLive]
-      verdict = reviewVerdict
-      vi.advanceTimersByTime(4000)
-      await settle()
-      body.render()
-      expect(rootView().props.live).toEqual({
-        'add-auth': [tasksLive],
-        constructor: [constructorLive],
-      })
-      expect(listCalls()).toBe(1)
-      expect(rowCalls()).toBe(0)
-      vi.advanceTimersByTime(300)
-      await settle()
-      body.render()
-      // The settled verdict refreshes only the affected row, once.
-      expect(rowCalls()).toBe(1)
-      expect(listCalls()).toBe(1)
-      // The re-read row carries the settled verdict for the card line.
-      const changes = rootView().props.changes as {
-        phase: string
-        value: { changes: Array<{ review?: unknown }> }
-      }
-      expect(changes.value.changes[0]?.review).toEqual(reviewVerdict)
-      // The last review settles: another debounced refresh.
-      live = []
-      vi.advanceTimersByTime(4000)
-      await settle()
-      body.render()
-      expect(rootView().props.live).toEqual({})
-      vi.advanceTimersByTime(300)
-      await settle()
-      body.render()
-      expect(rowCalls()).toBe(3)
-      expect(listCalls()).toBe(1)
-      body.destroy()
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('stops the live poll when its route is absent', async () => {
-    vi.useFakeTimers()
-    try {
-      const activeRow = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE)
-      const fetchMock = vi.fn(async (url: string) =>
-        String(url).includes('reviews/live')
-          ? response({ error: 'not found' }, false, 404)
-          : response({
-              changes: [activeRow],
-              archived: [],
-              counts: { active: 1, archived: 0, capabilities: 0 },
-              reviewAvailable: true,
-            }),
-      )
-      const liveCalls = (): number =>
-        fetchMock.mock.calls.filter(([url]) => String(url).includes('reviews/live')).length
-      vi.stubGlobal('fetch', fetchMock)
-      const body = mount(RootBody as never, rootBodyProps() as never)
-      body.render()
-      await settle()
-      body.render()
-      await settle()
-      body.render()
-      expect(liveCalls()).toBe(1)
-      vi.advanceTimersByTime(8000)
-      await settle()
-      expect(liveCalls()).toBe(1)
-      body.destroy()
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('clears a retained live review when the engine disappears', async () => {
-    vi.useFakeTimers()
-    try {
-      const liveEntry = {
-        session: 's1',
-        runId: 'run-live',
-        change: 'add-auth',
-        definition: 'spec-review',
-        unit: 'spec',
-        state: 'live',
-        attempt: 1,
-        since: '2026-11-19T10:00:00.000Z',
-      }
-      const activeRow = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE)
-      let liveEngine = true
-      let listEngine = true
-      const fetchMock = vi.fn(async (url: string) => {
-        const target = String(url)
-        if (target.includes('reviews/live')) {
-          return liveEngine
-            ? response({ live: [liveEntry] })
-            : response({ error: 'not found' }, false, 404)
-        }
-        if (target.includes(SPECS_PATH)) return response({ capabilities: [] })
-        return response({
-          changes: [activeRow],
-          archived: [],
-          counts: { active: 1, archived: 0, capabilities: 0 },
-          ...(listEngine ? { reviewAvailable: true } : {}),
-        })
-      })
-      vi.stubGlobal('fetch', fetchMock)
-      const tab = fakeTab(ROOT_ADDRESS)
-      const body = mount(RootBody as never, rootBodyProps({ tab: tab.tab }) as never)
-      body.render()
-      await settle()
-      body.render()
-      await settle()
-      body.render()
-      expect(rootViewOf(body).props.live).toEqual({ 'add-auth': [liveEntry] })
-      expect(hasLiveRing(RootView(rootViewOf(body).props as never))).toBe(true)
-      const refresh = tab.commands[0]?.refresh
-      if (refresh === undefined) throw new Error('refresh missing')
-      // A fresh list without the engine flag may not render the retained entry.
-      listEngine = false
-      refresh()
-      await settle()
-      body.render()
-      expect(rootViewOf(body).props.live).toEqual({})
-      expect(hasLiveRing(RootView(rootViewOf(body).props as never))).toBe(false)
-      // A confirmed 404 drops the retained state itself, so restoring the flag
-      // cannot bring a stale spinner back.
-      liveEngine = false
-      listEngine = true
-      refresh()
-      await settle()
-      body.render()
-      await settle()
-      body.render()
-      expect(rootViewOf(body).props.live).toEqual({})
-      expect(hasLiveRing(RootView(rootViewOf(body).props as never))).toBe(false)
-      body.destroy()
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('does not poll live reviews while the tab is hidden and starts on the visibility edge', async () => {
-    vi.useFakeTimers()
-    try {
-      const activeRow = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE)
-      const fetchMock = vi.fn(async (url: string) =>
-        String(url).includes('reviews/live')
-          ? response({ live: [] })
-          : response({
-              changes: [activeRow],
-              archived: [],
-              counts: { active: 1, archived: 0, capabilities: 0 },
-              reviewAvailable: true,
-            }),
-      )
-      const liveCalls = (): number =>
-        fetchMock.mock.calls.filter(([url]) => String(url).includes('reviews/live')).length
-      vi.stubGlobal('fetch', fetchMock)
-      const body = mount(
-        RootBody as never,
-        rootBodyProps({ tab: fakeTab(ROOT_ADDRESS, false).tab }) as never,
-      )
-      body.render()
-      await settle()
-      body.render()
-      await settle()
-      body.render()
-      expect(liveCalls()).toBe(0)
-      body.render(rootBodyProps() as never)
-      await settle()
-      expect(liveCalls()).toBe(1)
-      body.destroy()
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('detects a review that settled while the panel was paused', async () => {
-    vi.useFakeTimers()
-    try {
-      const liveEntry = {
-        session: 's1',
-        runId: 'run-settle',
-        change: 'add-auth',
-        definition: 'spec-review',
-        unit: 'spec',
-        state: 'live',
-        attempt: 1,
-        since: '2026-11-19T10:00:00.000Z',
-      }
-      const activeRow = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE)
-      let live: unknown[] = [liveEntry]
-      let verdict: unknown
-      const fetchMock = vi.fn(async (url: string) => {
-        const target = String(url)
-        if (target.includes('reviews/live')) return response({ live })
-        if (target.includes(SPECS_PATH)) return response({ capabilities: [] })
-        if (target.includes('row=add-auth')) {
-          return response({
-            row: verdict === undefined ? activeRow : { ...activeRow, review: verdict as unknown },
-            workspace: 'w',
-            version: 0,
-          })
-        }
-        return response({
-          changes: [
-            verdict === undefined ? activeRow : { ...activeRow, review: verdict as unknown },
-          ],
-          archived: [],
-          counts: { active: 1, archived: 0, capabilities: 0 },
-          reviewAvailable: true,
-          workspace: 'w',
-          version: 0,
-        })
-      })
-      const listCalls = (): number =>
-        fetchMock.mock.calls.filter(
-          ([url]) => String(url).includes(CHANGES_PATH) && !String(url).includes('row='),
-        ).length
-      const rowCalls = (): number =>
-        fetchMock.mock.calls.filter(([url]) => String(url).includes('row=')).length
-      vi.stubGlobal('fetch', fetchMock)
-      const tab = fakeTab(ROOT_ADDRESS)
-      const body = mount(RootBody as never, rootBodyProps({ tab: tab.tab }) as never)
-      body.render()
-      await settle()
-      body.render()
-      await settle()
-      body.render()
-      expect(rootViewOf(body).props.live).toEqual({ 'add-auth': [liveEntry] })
-      expect(listCalls()).toBe(1)
-      const choose = segmented(RootView(rootViewOf(body).props as never)).props.onChange as (
-        next: string,
-      ) => void
-      // Leaving Changes pauses the poll; changing segment does not re-read it.
-      choose('specs')
-      body.render()
-      await settle()
-      body.render()
-      expect(listCalls()).toBe(1)
-      // The verdict lands while the panel is paused.
-      live = []
-      verdict = {
-        spec: {
-          verdict: 'PASS',
-          current: true,
-          at: '2026-11-19T10:05:00.000Z',
-          findings: 0,
-          reviewer: 'codex',
-        },
-        tasks: { checked: 2, passed: 2, missing: [] },
-      }
-      choose('changes')
-      body.render()
-      await settle()
-      body.render()
-      // The first resumed poll compares against the runs observed before the
-      // pause: exactly one debounced row refresh, no full list read.
-      expect(rootViewOf(body).props.live).toEqual({})
-      expect(listCalls()).toBe(1)
-      expect(rowCalls()).toBe(0)
-      vi.advanceTimersByTime(300)
-      await settle()
-      body.render()
-      expect(rowCalls()).toBe(1)
-      expect(listCalls()).toBe(1)
-      expect(textOf(RootView(rootViewOf(body).props as never))).toContain('AI spec review passed')
-      // Later polls see no further disappearance and re-read nothing.
-      vi.advanceTimersByTime(4000)
-      await settle()
-      body.render()
-      expect(listCalls()).toBe(1)
-      expect(rowCalls()).toBe(1)
       body.destroy()
     } finally {
       vi.useRealTimers()
@@ -9298,115 +8845,6 @@ describe('OpenSpec live observation', () => {
     }
   })
 
-  it('polls live reviews for a visible detail with the list hidden and refreshes the affected row once', async () => {
-    vi.useFakeTimers()
-    try {
-      const liveEntry = {
-        session: 's1',
-        runId: 'run-detail-live',
-        change: 'add-auth',
-        definition: 'spec-review',
-        unit: 'spec',
-        state: 'live',
-        attempt: 1,
-        since: '2026-11-19T10:00:00.000Z',
-      }
-      let live: unknown[] = [liveEntry]
-      let rowCalls = 0
-      let rowUrl = ''
-      const fetchMock = vi.fn(async (url: string) => {
-        const target = String(url)
-        if (target.includes('reviews/live')) return response({ live })
-        if (target.includes('row=add-auth')) {
-          rowCalls += 1
-          rowUrl = target
-          return response({
-            row: row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE),
-            workspace: 'w',
-            version: 0,
-          })
-        }
-        if (target.includes(CHANGES_PATH)) {
-          return response({
-            changes: [row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE)],
-            archived: [],
-            counts: { active: 1, archived: 0, capabilities: 0 },
-            reviewAvailable: true,
-            workspace: 'w',
-            version: 0,
-          })
-        }
-        if (target.includes('fast=1')) return response({ change: FULL, workspace: 'w', version: 0 })
-        return response({ error: `unexpected ${target}` }, false)
-      })
-      vi.stubGlobal('fetch', fetchMock)
-      const liveCalls = (): number =>
-        fetchMock.mock.calls.filter(([url]) => String(url).includes('reviews/live')).length
-      const listCalls = (): number =>
-        fetchMock.mock.calls.filter(
-          ([url]) => String(url).includes(CHANGES_PATH) && !String(url).includes('row='),
-        ).length
-      const rootTab = fakeTab(ROOT_ADDRESS, false)
-      const rootProps = rootBodyProps({ tab: rootTab.tab })
-      const root = mount(RootBody as never, rootProps as never)
-      root.render()
-      await settle()
-      root.render()
-      await settle()
-      root.render()
-      expect(liveCalls()).toBe(0)
-      expect(listCalls()).toBe(1)
-
-      const detailTab = fakeTab(changeAddress('add-auth'))
-      const detailProps = changeProps({ tab: detailTab.tab })
-      const detail = mount(ChangeBody as never, detailProps as never)
-      detail.render()
-      await settle()
-      detail.render()
-      await settle()
-      detail.render()
-      expect(liveCalls()).toBe(1)
-
-      // The review settles without any artifact edit; the hidden list still updates its row.
-      live = []
-      vi.advanceTimersByTime(4000)
-      await settle()
-      expect(liveCalls()).toBe(2)
-      vi.advanceTimersByTime(300)
-      await settle()
-      detail.render()
-      root.render()
-      expect(rowCalls).toBe(1)
-      expect(rowUrl).toContain('fresh=1')
-      expect(listCalls()).toBe(1)
-
-      // With both views visible the session hub still runs one poll, not two.
-      live = [liveEntry]
-      rootTab.tab.visible = true
-      root.render(rootProps as never)
-      await settle()
-      vi.advanceTimersByTime(4000)
-      await settle()
-      expect(liveCalls()).toBe(3)
-
-      // Hiding both stops the timer; unmounting stops it as well.
-      live = []
-      rootTab.tab.visible = false
-      detailTab.tab.visible = false
-      root.render(rootProps as never)
-      detail.render({ ...detailProps, tab: detailTab.tab } as never)
-      await settle()
-      const afterHide = liveCalls()
-      vi.advanceTimersByTime(8000)
-      await settle()
-      expect(liveCalls()).toBe(afterHide)
-      detail.destroy()
-      root.destroy()
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
   it('skips the list source check on a continuous return and rechecks after a gap', async () => {
     vi.useFakeTimers()
     try {
@@ -10004,17 +9442,7 @@ describe('OpenSpec panel capability body', () => {
 })
 
 describe('OpenSpec panel visual contract', () => {
-  it('centres the percent and lands each count on its body row', () => {
-    const review: ChangeReviewSummary = {
-      spec: {
-        verdict: 'PASS',
-        current: true,
-        at: '2026-11-05T15:00:00',
-        findings: 0,
-        reviewer: 'codex',
-      },
-      tasks: { checked: 16, passed: 10, missing: ['2.3', '4.1'] },
-    }
+  it('renders a plain task-count gutter separated from the body by a hairline', () => {
     const tree = RootView(
       rootProps({
         changes: {
@@ -10023,10 +9451,10 @@ describe('OpenSpec panel visual contract', () => {
             row(
               'add-auth',
               'in-progress',
-              4,
-              12,
+              6,
+              9,
               { proposal: true, design: true, tasks: true, specs: 2 },
-              { phase: 'applying', review, requirementCount: 2 },
+              { phase: 'applying', requirementCount: 2 },
             ),
           ]),
         },
@@ -10036,79 +9464,39 @@ describe('OpenSpec panel visual contract', () => {
     const card = cardButtons(tree)[0]
     if (card === undefined) throw new Error('card missing')
     const order = nodes(card)
-    const percent = order.find(
-      (node) => node.props.className === 'dsh-openspec-change-percent-cell',
-    )
-    const top = order.find((node) => node.props.className === 'dsh-openspec-card-top')
-    const facts = order.find(
-      (node) => node.props.className === 'dsh-openspec-change-facts dsh-openspec-change-facts-cell',
-    )
+    const gutter = order.find((node) => node.props.className === 'dsh-openspec-change-gutter')
+    const body = order.find((node) => node.props.className === 'dsh-openspec-change-body')
+    const facts = order.find((node) => node.props.className === 'dsh-openspec-change-facts')
     const nav = order.find((node) => node.props.className === 'dsh-openspec-change-nav')
-    const implemented = order.find(
-      (node) =>
-        node.props.className === 'dsh-openspec-change-gutter-line dsh-openspec-change-gutter-facts',
-    )
-    const reviewed = order.find(
-      (node) =>
-        node.props.className === 'dsh-openspec-change-gutter-line dsh-openspec-change-gutter-nav',
-    )
-    if (
-      percent === undefined ||
-      top === undefined ||
-      facts === undefined ||
-      nav === undefined ||
-      implemented === undefined ||
-      reviewed === undefined
-    ) {
+    if (gutter === undefined || body === undefined || facts === undefined || nav === undefined) {
       throw new Error('card layout missing')
     }
-    expect(textOf(percent)).toContain('58%')
-    expect(textOf(implemented)).toContain('4/12 implemented')
-    expect(textOf(reviewed)).toContain('10/12 reviewed by AI')
-    expect(reviewed.props.title).toBe('No AI review yet for tasks 2.3, 4.1')
-    expect(nodes(implemented).map((node) => node.props['data-state'])).toContain('active')
-    expect(textOf(top)).toContain('add-auth')
+    expect(textOf(gutter)).toContain('6/9')
+    expect(textOf(gutter)).toContain('tasks')
+    expect(textOf(card)).toContain('add-auth')
     expect(textOf(facts)).toContain('applying')
-    expect(textOf(facts)).toContain('AI spec review passed')
-    // The count lines occupy the body's facts and navigation rows, and the
-    // percent is centred in the free space above them.
-    const reviewCss = /\.dsh-openspec-change-row-review \{([^}]*)\}/.exec(PANEL_CSS)?.[1] ?? ''
-    expect(reviewCss).toContain('grid-template-rows: auto auto auto')
-    const percentCss = /\.dsh-openspec-change-percent-cell \{([^}]*)\}/.exec(PANEL_CSS)?.[1] ?? ''
-    expect(percentCss).toContain('grid-row: 1')
-    expect(percentCss).toContain('align-items: center')
-    expect(percentCss).toContain('justify-content: center')
-    expect(PANEL_CSS).toContain('.dsh-openspec-change-row-review::after')
-    const unitCss =
-      /\.dsh-openspec-change-percent-cell \.dsh-openspec-change-percent-unit \{([^}]*)\}/.exec(
-        PANEL_CSS,
-      )?.[1] ?? ''
-    expect(unitCss).toContain('width: 0')
-    expect(/\.dsh-openspec-change-gutter-facts \{([^}]*)\}/.exec(PANEL_CSS)?.[1]).toContain(
-      'grid-row: 2',
-    )
-    expect(/\.dsh-openspec-change-gutter-nav \{([^}]*)\}/.exec(PANEL_CSS)?.[1]).toContain(
-      'grid-row: 3',
-    )
-    expect(/\.dsh-openspec-change-facts-cell \{([^}]*)\}/.exec(PANEL_CSS)?.[1]).toContain(
-      'grid-row: 2',
-    )
-    // The gutter count and the coverage word are counts, not tracking bars.
+    expect(textOf(card)).not.toContain('%')
+    expect(textOf(card)).not.toContain('reviewed by AI')
+    // The gutter count is a fact, not a tracking bar.
     expect(nodes(card).filter((node) => node.props.role === 'progressbar')).toHaveLength(0)
     // One navigation row carries the artifact entries beside both actions.
     expect(
       nodes(nav)
         .filter((node) => node.type === 'button')
         .map((node) => textOf(node)),
-    ).toEqual(['proposal', 'design', 'specs 2', 'tasks 12', 'Apply', 'Archive'])
+    ).toEqual(['proposal', 'design', 'specs 2', 'tasks 9', 'Apply', 'Archive'])
     expect(rowButton(card, 'Archive').props.title).toBe(
       'every task must be complete before archiving',
     )
-    // The status dot takes its colour from the semantic state tokens; the label stays neutral.
-    expect(PANEL_CSS).toContain(".dsh-openspec-change-state[data-state='done']")
-    expect(PANEL_CSS).toContain('var(--dsw-alias-state-success-primary)')
-    expect(PANEL_CSS).not.toContain('.dsh-openspec-change-verdict-success')
-    expect(PANEL_CSS).not.toContain('dsh-openspec-review-ring')
+    // The fixed-width gutter is separated from the body by a hairline; no review layout remains.
+    const rowCss = /\.dsh-openspec-change-row \{([^}]*)\}/.exec(PANEL_CSS)?.[1] ?? ''
+    expect(rowCss).toContain('grid-template-columns: 52px minmax(0, 1fr)')
+    const bodyCss = /\.dsh-openspec-change-body \{([^}]*)\}/.exec(PANEL_CSS)?.[1] ?? ''
+    expect(bodyCss).toContain('border-left: 1px solid var(--dsw-alias-border-l1)')
+    expect(PANEL_CSS).not.toContain('.dsh-openspec-change-row-review')
+    expect(PANEL_CSS).not.toContain('.dsh-openspec-change-row-progress')
+    expect(PANEL_CSS).not.toContain('.dsh-openspec-change-percent')
+    expect(PANEL_CSS).not.toContain('.dsh-openspec-change-verdict')
     // One gap for every fact: a fixed phase column would widen the gap after a short label.
     const factsCss = /\.dsh-openspec-change-facts \{([^}]*)\}/.exec(PANEL_CSS)?.[1] ?? ''
     expect(factsCss).toContain('gap: 2px 12px')
@@ -10116,120 +9504,44 @@ describe('OpenSpec panel visual contract', () => {
     expect(phaseCss).not.toContain('min-width')
   })
 
-  it('states readiness from task-review state and keeps the plain count without it', () => {
-    const withReview = RootView(
-      rootProps({
-        changes: {
-          phase: 'ready',
-          value: listOf([
-            row('add-auth', 'in-progress', 0, 12, EMPTY_PRESENCE, {
-              phase: 'ready-to-apply',
-              review: { spec: null, tasks: { checked: 0, passed: 0, missing: [] } },
-            }),
-          ]),
-        },
-        now: NOW,
-      }),
-    )
-    const reviewedCard = cardButtons(withReview)[0]
-    if (reviewedCard === undefined) throw new Error('card missing')
-    expect(nodes(reviewedCard).filter((node) => node.props.role === 'progressbar')).toHaveLength(0)
-    expect(textOf(reviewedCard)).toContain('ready to apply')
-    expect(textOf(reviewedCard)).toContain('0%')
-    expect(textOf(reviewedCard)).toContain('0/12 implemented')
-    expect(textOf(reviewedCard)).toContain('0/12 reviewed by AI')
-    const plain = RootView(
-      rootProps({
-        changes: {
-          phase: 'ready',
-          value: listOf([
-            row('add-auth', 'in-progress', 0, 12, EMPTY_PRESENCE, { phase: 'ready-to-apply' }),
-          ]),
-        },
-        now: NOW,
-      }),
-    )
-    const plainCard = cardButtons(plain)[0]
-    if (plainCard === undefined) throw new Error('card missing')
-    expect(textOf(plainCard)).not.toContain('%')
-    expect(textOf(plainCard)).toContain('0/12')
-    // Known task counts stay visible when the engine reports no task-review state.
-    const unreported = RootView(
-      rootProps({
-        changes: {
-          phase: 'ready',
-          value: listOf([
-            row('add-auth', 'in-progress', 4, 12, EMPTY_PRESENCE, {
-              phase: 'applying',
-              review: { spec: null, tasks: null },
-            }),
-          ]),
-        },
-        now: NOW,
-      }),
-    )
-    const unreportedCard = cardButtons(unreported)[0]
-    if (unreportedCard === undefined) throw new Error('card missing')
-    expect(textOf(unreportedCard)).toContain('4/12')
-    expect(textOf(unreportedCard)).not.toContain('%')
-    // A reviewed change with no tasks keeps the wide readiness block and states a dash.
-    const empty = RootView(
-      rootProps({
-        changes: {
-          phase: 'ready',
-          value: listOf([
-            row('add-auth', 'no-tasks', 0, 0, EMPTY_PRESENCE, {
-              phase: 'planning',
-              review: { spec: null, tasks: { checked: 0, passed: 0, missing: [] } },
-            }),
-          ]),
-        },
-        now: NOW,
-      }),
-    )
-    const emptyCard = cardButtons(empty)[0]
-    if (emptyCard === undefined) throw new Error('card missing')
-    expect(String(emptyCard.props.className)).toContain('dsh-openspec-change-row-progress')
-    expect(textOf(emptyCard)).toContain('—')
-    expect(textOf(emptyCard)).not.toContain('implemented')
-  })
-
-  it('fills the repair draft from a warning status without opening the change', () => {
-    const repaired: string[] = []
-    const opened: string[] = []
-    const tree = RootView(
-      rootProps({
-        changes: {
-          phase: 'ready',
-          value: listOf([
-            row('add-auth', 'in-progress', 0, 12, EMPTY_PRESENCE, {
-              phase: 'ready-to-apply',
-              review: { spec: null, tasks: { checked: 0, passed: 0, missing: [] } },
-            }),
-          ]),
-        },
-        now: NOW,
-        onRepair: (name, action) => repaired.push(`${name}:${action}`),
-        onOpenChange: (name) => opened.push(name),
-      }),
-    )
-    const card = cardButtons(tree)[0]
-    if (card === undefined) throw new Error('card missing')
-    const status = nodes(card).find(
-      (node) => node.type === 'button' && textOf(node) === 'AI spec review not run',
-    )
-    if (status === undefined) throw new Error('review action missing')
-    expect(String(status.props.className)).toContain('dsh-openspec-change-repair-action')
-    expect(status.props.title).toBe(
-      'AI spec review not run - Click to ask the agent to run it. Archive needs it',
-    )
-    const stop = vi.fn()
-    ;(status.props.onClick as (event: { stopPropagation(): void }) => void)({
-      stopPropagation: stop,
-    })
-    expect(stop).toHaveBeenCalled()
-    expect(repaired).toEqual(['add-auth:start-review'])
-    expect(opened).toEqual([])
+  it('shows plain completed and total counts for every task state', () => {
+    const cases: ReadonlyArray<{ row: ChangeRow; text: string }> = [
+      {
+        row: row('no-tasks', 'no-tasks', 0, 0, EMPTY_PRESENCE, { phase: 'planning' }),
+        text: '—',
+      },
+      {
+        row: row('ready', 'in-progress', 0, 12, EMPTY_PRESENCE, { phase: 'ready-to-apply' }),
+        text: '0/12',
+      },
+      {
+        row: row('done', 'complete', 9, 9, EMPTY_PRESENCE, { phase: 'complete' }),
+        text: '9/9',
+      },
+      {
+        row: row('hundred', 'complete', 100, 100, EMPTY_PRESENCE, { phase: 'complete' }),
+        text: '100/100',
+      },
+    ]
+    for (const entry of cases) {
+      const tree = RootView(
+        rootProps({
+          changes: { phase: 'ready', value: listOf([entry.row]) },
+          now: NOW,
+        }),
+      )
+      const card = cardButtons(tree)[0]
+      if (card === undefined) throw new Error('card missing')
+      const gutter = nodes(card).find(
+        (node) => node.props.className === 'dsh-openspec-change-gutter',
+      )
+      if (gutter === undefined) throw new Error('gutter missing')
+      expect(textOf(gutter)).toContain(entry.text)
+      expect(textOf(gutter)).toContain('tasks')
+      expect(textOf(card)).not.toContain('%')
+      expect(textOf(card)).not.toContain('reviewed by AI')
+      expect(nodes(card).filter((node) => node.props.role === 'progressbar')).toHaveLength(0)
+    }
   })
 
   it('offers the planning status as a repair action', () => {
@@ -10259,215 +9571,9 @@ describe('OpenSpec panel visual contract', () => {
       stopPropagation: () => {},
     })
     expect(repaired).toEqual(['finish-planning'])
-  })
-
-  it('offers findings as a repair action with the findings count', () => {
-    const repaired: Array<[string, string, number | undefined]> = []
-    const tree = RootView(
-      rootProps({
-        changes: {
-          phase: 'ready',
-          value: listOf([
-            row('add-auth', 'in-progress', 4, 12, EMPTY_PRESENCE, {
-              phase: 'applying',
-              review: {
-                spec: {
-                  verdict: 'FINDINGS',
-                  current: true,
-                  at: '2026-11-05T15:00:00',
-                  findings: 2,
-                  reviewer: 'codex',
-                },
-                tasks: { checked: 12, passed: 12, missing: [] },
-              },
-            }),
-          ]),
-        },
-        now: NOW,
-        onRepair: (name, action, findings) => repaired.push([name, action, findings]),
-      }),
+    expect(repairDraft('finish-planning', 'add-auth')).toBe(
+      'Finish the plan for the OpenSpec change add-auth: complete its design, delta specs and tasks so it is ready to apply.',
     )
-    const card = cardButtons(tree)[0]
-    if (card === undefined) throw new Error('card missing')
-    const status = nodes(card).find(
-      (node) => node.type === 'button' && textOf(node) === 'AI spec review: 2 findings',
-    )
-    if (status === undefined) throw new Error('findings action missing')
-    expect(status.props.title).toBe(
-      'AI spec review: 2 findings - Click to ask the agent to fix the findings and re-run the review',
-    )
-    ;(status.props.onClick as (event: { stopPropagation(): void }) => void)({
-      stopPropagation: () => {},
-    })
-    expect(repaired).toEqual([['add-auth', 'fix-findings', 2]])
-  })
-
-  it('renders a passed integration unit as a fact and the missing one as a repair', () => {
-    const passedState = {
-      spec: {
-        verdict: 'PASS' as const,
-        current: true,
-        at: '2026-11-05T15:00:00',
-        findings: 0,
-        reviewer: 'codex',
-      },
-      integration: {
-        verdict: 'PASS' as const,
-        current: true,
-        at: '2026-11-05T16:00:00',
-        findings: 0,
-        reviewer: 'codex',
-      },
-      tasks: { checked: 12, passed: 12, missing: [] },
-    }
-    const passed = RootView(
-      rootProps({
-        changes: {
-          phase: 'ready',
-          value: listOf([
-            row('add-auth', 'complete', 12, 12, EMPTY_PRESENCE, {
-              phase: 'complete',
-              review: passedState,
-            }),
-          ]),
-        },
-        now: NOW,
-      }),
-    )
-    const passedCard = cardButtons(passed)[0]
-    if (passedCard === undefined) throw new Error('card missing')
-    expect(textOf(passedCard)).toContain('AI integration review passed')
-    expect(
-      nodes(passedCard).find(
-        (node) => node.type === 'button' && textOf(node) === 'AI integration review passed',
-      ),
-    ).toBeUndefined()
-
-    // The missing record is the warning state: its click fills the draft and
-    // never opens the change.
-    const repaired: string[] = []
-    const opened: string[] = []
-    const missing = RootView(
-      rootProps({
-        changes: {
-          phase: 'ready',
-          value: listOf([
-            row('add-auth', 'complete', 12, 12, EMPTY_PRESENCE, {
-              phase: 'complete',
-              review: { ...passedState, integration: null },
-            }),
-          ]),
-        },
-        now: NOW,
-        onRepair: (name, action) => repaired.push(`${name}:${action}`),
-        onOpenChange: (name) => opened.push(name),
-      }),
-    )
-    const missingCard = cardButtons(missing)[0]
-    if (missingCard === undefined) throw new Error('card missing')
-    const status = nodes(missingCard).find(
-      (node) => node.type === 'button' && textOf(node) === 'AI integration review not run',
-    )
-    if (status === undefined) throw new Error('integration repair missing')
-    expect(String(status.props.className)).toContain('dsh-openspec-change-repair-action')
-    ;(status.props.onClick as (event: { stopPropagation(): void }) => void)({
-      stopPropagation: () => {},
-    })
-    expect(repaired).toEqual(['add-auth:start-integration-review'])
-    expect(opened).toEqual([])
-  })
-
-  it('keeps a long live-review fact on one line with its full text in the tooltip', () => {
-    const section =
-      '1. Change row markup and styles (owns packages/plugin-openspec/src/client/index.tsx)'
-    const live: ReviewLiveEntry[] = [
-      {
-        session: 's1',
-        runId: 'run-long',
-        change: 'add-auth',
-        definition: 'task-review',
-        unit: 'tasks',
-        label: section,
-        state: 'live',
-        attempt: 1,
-        since: '2026-11-05T16:00:00Z',
-      },
-    ]
-    const tree = RootView(
-      rootProps({
-        changes: {
-          phase: 'ready',
-          value: listOf([
-            row('add-auth', 'in-progress', 4, 12, EMPTY_PRESENCE, { phase: 'applying' }),
-          ]),
-        },
-        live: { 'add-auth': live },
-        now: NOW,
-      }),
-    )
-    const card = cardButtons(tree)[0]
-    if (card === undefined) throw new Error('card missing')
-    const facts = nodes(card).find((node) => node.props.className === 'dsh-openspec-change-facts')
-    if (facts === undefined) throw new Error('facts row missing')
-    const unit = nodes(facts).find(
-      (node) => String(node.props.className ?? '') === 'dsh-openspec-change-verdict',
-    )
-    if (unit === undefined) throw new Error('review unit missing')
-    const label = nodes(unit).find(
-      (node) => node.props.className === 'dsh-openspec-change-verdict-label',
-    )
-    // The reviewed unit's whole label stays in the DOM and on the control; only the
-    // paint is clipped, so the row keeps one line instead of spilling across it.
-    expect(textOf(label)).toContain(section)
-    expect(typed(unit, 'Tooltip')[0]?.props.label).toContain(section)
-    expect(typed(unit, 'IconLoadingOutlineRegular')).toHaveLength(1)
-    const box = /\.dsh-openspec-change-verdict \{([^}]*)\}/.exec(PANEL_CSS)?.[1] ?? ''
-    expect(box).not.toContain('flex-wrap')
-    const labelCss = /\.dsh-openspec-change-verdict-label \{([^}]*)\}/.exec(PANEL_CSS)?.[1] ?? ''
-    expect(labelCss).toContain('text-overflow: ellipsis')
-    expect(labelCss).toContain('white-space: nowrap')
-    const phase = /\.dsh-openspec-change-phase \{([^}]*)\}/.exec(PANEL_CSS)?.[1] ?? ''
-    expect(phase).toContain('white-space: nowrap')
-  })
-
-  it('renders a waiting review as the neutral dot and keeps the spinner off', () => {
-    const live: ReviewLiveEntry[] = [
-      {
-        session: 's1',
-        runId: 'run-wait',
-        change: 'add-auth',
-        definition: 'task-review',
-        unit: 'tasks',
-        label: '2. Lane A',
-        state: 'waiting',
-        attempt: 1,
-        since: '2026-11-05T16:00:00Z',
-      },
-    ]
-    const tree = RootView(
-      rootProps({
-        changes: {
-          phase: 'ready',
-          value: listOf([
-            row('add-auth', 'in-progress', 4, 12, EMPTY_PRESENCE, { phase: 'applying' }),
-          ]),
-        },
-        live: { 'add-auth': live },
-        now: NOW,
-      }),
-    )
-    const card = cardButtons(tree)[0]
-    if (card === undefined) throw new Error('card missing')
-    const facts = nodes(card).find((node) => node.props.className === 'dsh-openspec-change-facts')
-    if (facts === undefined) throw new Error('facts row missing')
-    const unit = nodes(facts).find(
-      (node) => String(node.props.className ?? '') === 'dsh-openspec-change-verdict',
-    )
-    if (unit === undefined) throw new Error('review unit missing')
-    expect(textOf(unit)).toContain('Waiting for the AI reviewer')
-    const dot = nodes(unit).find((node) => node.props.className === 'dsh-openspec-change-state')
-    expect(dot?.props['data-state']).toBe('ongoing')
-    expect(typed(unit, 'IconLoadingOutlineRegular')).toHaveLength(0)
   })
 
   it('maps each phase to one semantic tag tone', () => {
@@ -10505,481 +9611,6 @@ describe('OpenSpec panel visual contract', () => {
     expect(PANEL_CSS).toContain('-webkit-line-clamp: 3')
     expect(PANEL_CSS).toContain('flex-wrap: wrap')
     expect(PANEL_CSS).not.toContain('.dsh-openspec-purpose-toggle')
-  })
-})
-
-describe('OpenSpec review state', () => {
-  function summary(overrides: Partial<ChangeReviewSummary> = {}): ChangeReviewSummary {
-    return {
-      spec: {
-        verdict: 'PASS',
-        current: true,
-        at: '2026-11-05T15:00:00',
-        findings: 0,
-        reviewer: 'codex',
-        model: 'gpt-5.1-codex',
-      },
-      tasks: { checked: 16, passed: 16, missing: [] },
-      ...overrides,
-    }
-  }
-
-  it('renders the settled spec verdict as the card label', () => {
-    const units = reviewUnits(summary(), undefined, t, NOW)
-    expect(units.map((unit) => [unit.label, unit.dot])).toEqual([['AI spec review passed', 'done']])
-    expect(units[0]?.tooltip).toBe('AI spec review of the plan · codex (gpt-5.1-codex) · 2h ago')
-    // A passed review is a fact, not a repair: no action.
-    expect(units[0]?.action).toBeUndefined()
-  })
-
-  it('renders a stale PASS as outdated with its refresh action', () => {
-    const units = reviewUnits(
-      summary({
-        spec: {
-          verdict: 'PASS',
-          current: false,
-          at: '2026-11-05T15:00:00',
-          findings: 0,
-          reviewer: 'codex',
-        },
-      }),
-      undefined,
-      t,
-      NOW,
-    )
-    expect(units[0]).toMatchObject({
-      label: 'AI spec review outdated',
-      dot: 'warning',
-      action: 'refresh-review',
-    })
-    expect(units[0]?.tooltip).toBe(
-      'Click to ask the agent to refresh it: the plan changed after the review, and archive needs it',
-    )
-  })
-
-  it('names the findings count and an engine error with their repair actions', () => {
-    const findings = reviewUnits(
-      summary({
-        spec: {
-          verdict: 'FINDINGS',
-          current: true,
-          at: '2026-11-05T15:00:00',
-          findings: 2,
-          reviewer: 'codex',
-        },
-      }),
-      undefined,
-      t,
-      NOW,
-    )
-    expect(findings[0]).toMatchObject({
-      label: 'AI spec review: 2 findings',
-      dot: 'error',
-      action: 'fix-findings',
-      findings: 2,
-    })
-    expect(findings[0]?.tooltip).toBe(
-      'Click to ask the agent to fix the findings and re-run the review',
-    )
-    const error = reviewUnits(
-      summary({
-        spec: {
-          verdict: 'ERROR',
-          current: true,
-          at: '2026-11-05T15:00:00',
-          findings: 0,
-          reviewer: 'codex',
-        },
-      }),
-      undefined,
-      t,
-      NOW,
-    )
-    expect(error[0]).toMatchObject({
-      label: 'AI spec review failed',
-      dot: 'error',
-      action: 'retry-review',
-    })
-    expect(error[0]?.tooltip).toBe('Click to ask the agent to retry the review')
-  })
-
-  it('reads a missing local record as not run with its start action', () => {
-    const units = reviewUnits({ spec: null, tasks: null }, undefined, t, NOW)
-    expect(units).toEqual([
-      {
-        label: 'AI spec review not run',
-        dot: 'warning',
-        tooltip: 'Click to ask the agent to run it. Archive needs it',
-        action: 'start-review',
-      },
-    ])
-  })
-
-  function integrationState(overrides: Partial<ReviewSpecState> = {}): ReviewSpecState {
-    return {
-      verdict: 'PASS',
-      current: true,
-      at: '2026-11-05T16:00:00',
-      findings: 0,
-      reviewer: 'codex',
-      model: 'gpt-5.1-codex',
-      ...overrides,
-    }
-  }
-
-  it('renders the settled integration unit after the whole-spec unit', () => {
-    const units = reviewUnits(summary({ integration: integrationState() }), undefined, t, NOW)
-    expect(units.map((unit) => [unit.label, unit.dot])).toEqual([
-      ['AI spec review passed', 'done'],
-      ['AI integration review passed', 'done'],
-    ])
-    expect(units[1]?.tooltip).toBe(
-      'AI integration review of the worktree · codex (gpt-5.1-codex) · 1h ago',
-    )
-    // A passed review is a fact, not a repair: no action.
-    expect(units[1]?.action).toBeUndefined()
-  })
-
-  it('reads a missing integration record as not run with its start action', () => {
-    const units = reviewUnits(summary({ integration: null }), undefined, t, NOW)
-    expect(units[1]).toEqual({
-      label: 'AI integration review not run',
-      dot: 'warning',
-      tooltip: 'Click to ask the agent to run it. Archive needs it',
-      action: 'start-integration-review',
-    })
-  })
-
-  it('renders the integration outdated, findings, and error states with their repairs', () => {
-    const outdated = reviewUnits(
-      summary({ integration: integrationState({ current: false }) }),
-      undefined,
-      t,
-      NOW,
-    )
-    expect(outdated[1]).toMatchObject({
-      label: 'AI integration review outdated',
-      dot: 'warning',
-      action: 'refresh-integration-review',
-    })
-    expect(outdated[1]?.tooltip).toBe(
-      'Click to ask the agent to refresh it: the worktree changed after the review, and archive needs it',
-    )
-    const findings = reviewUnits(
-      summary({ integration: integrationState({ verdict: 'FINDINGS', findings: 2 }) }),
-      undefined,
-      t,
-      NOW,
-    )
-    expect(findings[1]).toMatchObject({
-      label: 'AI integration review: 2 findings',
-      dot: 'error',
-      action: 'fix-integration-findings',
-      findings: 2,
-    })
-    const error = reviewUnits(
-      summary({ integration: integrationState({ verdict: 'ERROR', findings: 0 }) }),
-      undefined,
-      t,
-      NOW,
-    )
-    expect(error[1]).toMatchObject({
-      label: 'AI integration review failed',
-      dot: 'error',
-      action: 'retry-integration-review',
-    })
-    expect(error[1]?.tooltip).toBe('Click to ask the agent to retry the review')
-  })
-
-  it('lets a live integration review replace only its own unit', () => {
-    const integration: ReviewLiveEntry = {
-      session: 's1',
-      change: 'add-auth',
-      definition: 'integration-review',
-      unit: 'integration',
-      state: 'live',
-      attempt: 1,
-      runId: 'run-5',
-      since: '2026-11-05T16:00:00',
-    }
-    const units = reviewUnits(summary({ integration: integrationState() }), [integration], t, NOW)
-    expect(units.map((unit) => unit.label)).toEqual(['AI spec review passed', 'AI code review · 1'])
-    expect(units[1]).toMatchObject({ dot: 'ongoing', spinning: true })
-    // Without the live entry the settled integration unit returns.
-    expect(
-      reviewUnits(summary({ integration: integrationState() }), [], t, NOW).map(
-        (unit) => unit.label,
-      ),
-    ).toEqual(['AI spec review passed', 'AI integration review passed'])
-  })
-
-  it('decodes the optional integration unit and drops only it when malformed', () => {
-    const integration = {
-      verdict: 'FINDINGS',
-      current: true,
-      at: '2026-11-05T16:00:00Z',
-      findings: 2,
-      reviewer: 'codex',
-      model: 'gpt-5.1-codex',
-    }
-    expect(decodeReview({ spec: null, tasks: null, integration })?.integration).toEqual(integration)
-    expect(decodeReview({ spec: null, tasks: null, integration: null })?.integration).toBeNull()
-    // A malformed unit drops only the field, never the row's other units.
-    const malformed = decodeReview({ spec: null, tasks: null, integration: { verdict: 'BROKEN' } })
-    expect(malformed).toEqual({ spec: null, tasks: null })
-    expect(malformed).not.toHaveProperty('integration')
-    for (const invalid of [
-      { ...integration, current: undefined },
-      { ...integration, current: 'yes' },
-      { ...integration, at: undefined },
-      { ...integration, at: '' },
-      { ...integration, model: 12 },
-      { ...integration, verdict: 'FINDINGS', findings: 0 },
-    ]) {
-      const decoded = decodeReview({ spec: null, tasks: null, integration: invalid })
-      expect(decoded).toEqual({ spec: null, tasks: null })
-      expect(decoded).not.toHaveProperty('integration')
-    }
-    const validSpec = {
-      verdict: 'PASS',
-      current: true,
-      at: '2026-11-05T16:00:00Z',
-      findings: 0,
-      reviewer: 'codex',
-    }
-    const validTasks = { checked: 2, passed: 1, missing: ['1.2'] }
-    const kept = decodeReview({
-      spec: validSpec,
-      tasks: validTasks,
-      integration: { ...integration, model: 12 },
-    })
-    expect(kept?.spec).toEqual(validSpec)
-    expect(kept?.tasks).toEqual(validTasks)
-    expect(kept).not.toHaveProperty('integration')
-    // An older host without the field still decodes.
-    expect(decodeReview({ spec: null, tasks: null })).toEqual({ spec: null, tasks: null })
-  })
-
-  it('writes one repair draft per status action', () => {
-    const start = `workflows(action: "start", definitionId: "spec-review", change: "add-auth")`
-    expect(repairDraft('finish-planning', 'add-auth')).toContain(
-      'Finish the plan for the OpenSpec change add-auth',
-    )
-    expect(repairDraft('start-review', 'add-auth')).toBe(
-      `Review the OpenSpec change add-auth if it has no current spec review PASS: start it with ${start} and report the verdict.`,
-    )
-    expect(repairDraft('refresh-review', 'add-auth')).toBe(
-      `The AI spec review of the OpenSpec change add-auth is outdated because the plan changed after the review. Re-run it with ${start} and report the verdict.`,
-    )
-    expect(repairDraft('fix-findings', 'add-auth', 2)).toBe(
-      `The AI spec review of the OpenSpec change add-auth reported 2 findings. Repair reproduced P0 blockers and blocking conformance gaps (including P1 spec-conformance findings), defer only non-blocking P1 observations in local review records, and re-review only after the reviewed inputs change; do not start an ordinary unchanged round. An exceptional unchanged round requires the owner's separate direct confirmation.`,
-    )
-    expect(repairDraft('retry-review', 'add-auth')).toBe(
-      `The AI spec review of the OpenSpec change add-auth failed. A start or transport ERROR keeps its bounded retry; a terminal invalid-output ERROR at unchanged inputs is suppressed until the reviewed inputs change or the owner separately authorizes one exceptional round. Report the verdict or why it could not start.`,
-    )
-    const integration = `workflows(action: "start", definitionId: "integration-review", change: "add-auth")`
-    expect(repairDraft('start-integration-review', 'add-auth')).toBe(
-      `Review the OpenSpec change add-auth if it has no current integration review PASS: start it with ${integration} and report the verdict.`,
-    )
-    expect(repairDraft('refresh-integration-review', 'add-auth')).toBe(
-      `The AI integration review of the OpenSpec change add-auth is outdated because the worktree changed after the review. Re-run it with ${integration} and report the verdict.`,
-    )
-    expect(repairDraft('fix-integration-findings', 'add-auth', 2)).toBe(
-      `The AI integration review of the OpenSpec change add-auth reported 2 findings. Repair reproduced P0 blockers and blocking conformance gaps (including P1 conformance ledger gaps), defer only non-blocking P1 observations in local review records, and re-review only after the reviewed inputs or conflict coverage change; do not start an ordinary unchanged round. An exceptional unchanged round requires the owner's separate direct confirmation.`,
-    )
-    expect(repairDraft('retry-integration-review', 'add-auth')).toBe(
-      `The AI integration review of the OpenSpec change add-auth failed. A start or transport ERROR keeps its bounded retry; a terminal invalid-output ERROR at unchanged inputs is suppressed until the reviewed inputs or conflict coverage change or the owner separately authorizes one exceptional round. Report the verdict or why it could not start.`,
-    )
-  })
-
-  it('counts each task twice in the readiness percent', () => {
-    const row = (completed: number, total: number, passed: number, missing: string[] = []) => ({
-      completedTasks: completed,
-      totalTasks: total,
-      review: { spec: null, tasks: { checked: completed, passed, missing } },
-    })
-    expect(changeProgress(row(6, 9, 4, ['2.1']))).toEqual({
-      percent: 56,
-      implemented: 6,
-      reviewed: 4,
-      total: 9,
-      missing: ['2.1'],
-    })
-    expect(changeProgress(row(0, 9, 0))?.percent).toBe(0)
-    expect(changeProgress(row(9, 9, 9))?.percent).toBe(100)
-    expect(changeProgress(row(9, 9, 0))?.percent).toBe(50)
-    // Rounding must never show 100 while one review is still missing.
-    expect(changeProgress(row(100, 100, 99))?.percent).toBe(99)
-    // A lowered numerator can never pass a fully reviewed change.
-    expect(changeProgress(row(9, 9, 12))?.reviewed).toBe(9)
-    expect(changeProgress({ completedTasks: 0, totalTasks: 0 })).toBeNull()
-    expect(changeProgress({ completedTasks: 0, totalTasks: 9 })).toBeNull()
-    expect(
-      changeProgress({
-        completedTasks: 0,
-        totalTasks: 9,
-        review: { spec: null, tasks: null },
-      }),
-    ).toBeNull()
-  })
-
-  it('replaces the settled spec unit with its live review', () => {
-    const units = reviewUnits(
-      summary(),
-      [
-        {
-          session: 's1',
-          change: 'add-auth',
-          definition: 'spec-review',
-          unit: 'spec',
-          state: 'live',
-          attempt: 2,
-          runId: 'run-7',
-          since: '2026-11-05T16:00:00',
-        },
-      ],
-      t,
-      NOW,
-    )
-    expect(units.map((unit) => unit.label)).toEqual(['AI spec review running · 2'])
-    expect(units[0]).toMatchObject({ dot: 'ongoing', spinning: true })
-  })
-
-  it('names the reviewed task unit and keeps the spinner off while waiting', () => {
-    const tasks: ReviewLiveEntry = {
-      session: 's1',
-      change: 'add-auth',
-      definition: 'task-review',
-      unit: 'tasks',
-      label: '2. Lane A',
-      state: 'live',
-      attempt: 1,
-      runId: 'run-6',
-      since: '2026-11-05T16:00:00',
-    }
-    const running = reviewUnits(summary(), [tasks], t, NOW)
-    expect(running[1]).toMatchObject({ label: 'AI task review · 2. Lane A', spinning: true })
-    const waiting = reviewUnits(summary(), [{ ...tasks, state: 'waiting' }], t, NOW)
-    expect(waiting[1]).toMatchObject({ label: 'Waiting for the AI reviewer', dot: 'ongoing' })
-    expect(waiting[1]).not.toHaveProperty('spinning')
-  })
-
-  it('shows an integration review only while it is live or waiting', () => {
-    const integration: ReviewLiveEntry = {
-      session: 's1',
-      change: 'add-auth',
-      definition: 'integration-review',
-      unit: 'integration',
-      state: 'live',
-      attempt: 1,
-      runId: 'run-5',
-      since: '2026-11-05T16:00:00',
-    }
-    const running = reviewUnits(summary(), [integration], t, NOW)
-    expect(running.map((unit) => unit.label)).toEqual([
-      'AI spec review passed',
-      'AI code review · 1',
-    ])
-    expect(running[1]).toMatchObject({ dot: 'ongoing', spinning: true })
-    const waiting = reviewUnits(summary(), [{ ...integration, state: 'waiting' }], t, NOW)
-    expect(waiting[1]).toMatchObject({
-      label: 'Waiting for the AI reviewer',
-      dot: 'ongoing',
-    })
-    expect(waiting[1]).not.toHaveProperty('spinning')
-    // This summary carries no settled integration field: once the live entry is
-    // gone the card keeps exactly its spec label.
-    expect(reviewUnits(summary(), [], t, NOW)).toEqual(reviewUnits(summary(), undefined, t, NOW))
-    expect(reviewUnits(summary(), [], t, NOW).map((unit) => unit.label)).toEqual([
-      'AI spec review passed',
-    ])
-    // A live unit still renders without any static review field.
-    const liveOnly = reviewUnits(
-      undefined,
-      [
-        {
-          session: 's1',
-          change: 'add-auth',
-          definition: 'spec-review',
-          unit: 'spec',
-          state: 'starting',
-          attempt: 1,
-          runId: 'run-4',
-          since: '2026-11-05T16:59:00',
-        },
-      ],
-      t,
-      NOW,
-    )
-    expect(liveOnly).toHaveLength(1)
-    expect(liveOnly[0]).toMatchObject({ dot: 'ongoing', spinning: true })
-  })
-
-  it('decodes a valid review field, drops a malformed one, and ignores an absent one', () => {
-    const valid = decodeReview({
-      spec: {
-        verdict: 'PASS',
-        current: true,
-        at: '2026-11-05T15:00:00Z',
-        findings: 0,
-        reviewer: 'codex',
-        model: 'gpt-5.1-codex',
-      },
-      tasks: { checked: 16, passed: 14, missing: ['2.3', '4.1'], at: '2026-11-05T14:00:00Z' },
-    })
-    expect(valid?.spec?.verdict).toBe('PASS')
-    expect(valid?.tasks?.missing).toEqual(['2.3', '4.1'])
-    expect(decodeReview({ spec: { verdict: 'BROKEN' }, tasks: null })).toBeUndefined()
-    expect(decodeReview({ spec: null, tasks: { checked: 'many' } })).toBeUndefined()
-    expect(decodeReview(undefined)).toBeUndefined()
-    expect(decodeReview({ spec: null, tasks: null })).toEqual({ spec: null, tasks: null })
-  })
-
-  it('decodes the engine live reviews and rejects a malformed body', () => {
-    const live = {
-      session: 's1',
-      change: 'add-auth',
-      definition: 'spec-review',
-      unit: 'spec',
-      label: '2. Lane',
-      state: 'live',
-      attempt: 1,
-      runId: 'run-3',
-      since: '2026-11-19T10:00:00.000Z',
-    }
-    expect(decodeLiveReviewEntries({ live: [live] })).toEqual([live])
-    expect(decodeLiveReviewEntries({ live: [{ ...live, state: 'orphaned' }] })).toBeUndefined()
-    expect(decodeLiveReviewEntries({ live: [{ ...live, attempt: 0 }] })).toBeUndefined()
-    expect(decodeLiveReviewEntries({ live: [{ ...live, unit: 'whole' }] })).toBeUndefined()
-    expect(decodeLiveReviewEntries({ live: 'nope' })).toBeUndefined()
-    expect(decodeLiveReviewEntries(undefined)).toBeUndefined()
-  })
-
-  it('names each disappeared live review even when its change keeps another one', () => {
-    const spec: ReviewLiveEntry = {
-      session: 's2',
-      change: 'add-auth',
-      definition: 'spec-review',
-      unit: 'spec',
-      state: 'live',
-      attempt: 1,
-      runId: 'run-2',
-      since: '2026-11-19T10:00:00.000Z',
-    }
-    const tasks: ReviewLiveEntry = {
-      session: 's1',
-      change: 'add-auth',
-      definition: 'task-review',
-      unit: 'tasks',
-      state: 'live',
-      attempt: 1,
-      runId: 'run-1',
-      since: '2026-11-19T10:01:00.000Z',
-    }
-    expect(settledReviews([spec, tasks], [tasks])).toEqual([spec])
-    expect(settledReviews([spec, tasks], [])).toEqual([spec, tasks])
-    expect(settledReviews([], [spec])).toEqual([])
-    expect(settledReviews([spec], [{ ...spec, attempt: 2 }])).toEqual([])
   })
 })
 
@@ -11241,476 +9872,6 @@ describe('spec-review regression fixes', () => {
     failed.render()
     expect(observationContinuous([address])).toBe(false)
     failed.destroy()
-  })
-
-  it('starts live reviews for a direct change detail with engine availability', async () => {
-    vi.useFakeTimers()
-    try {
-      const liveCalls: string[] = []
-      vi.stubGlobal(
-        'fetch',
-        vi.fn(async (url: string) => {
-          const target = String(url)
-          if (target.includes('reviews/live')) {
-            liveCalls.push(target)
-            return response({ live: [] })
-          }
-          return response({
-            change: FULL,
-            pending: [],
-            parts: false,
-            reviewAvailable: true,
-            workspace: 'w',
-            version: 0,
-          })
-        }),
-      )
-      const tab = fakeTab(changeAddress('add-auth'))
-      const body = mount(ChangeBody as never, changeProps({ tab: tab.tab }) as never)
-      body.render()
-      await settle()
-      body.render()
-      await settle()
-      expect(liveCalls).toHaveLength(1)
-      body.destroy()
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('re-reads a settled review row with forced fresh summaries across two sessions', async () => {
-    vi.useFakeTimers()
-    try {
-      const liveEntry = {
-        session: 's2',
-        runId: 'run-review-verdict',
-        change: 'add-auth',
-        definition: 'spec-review',
-        unit: 'spec',
-        state: 'live',
-        attempt: 1,
-        since: '2026-11-19T10:00:00.000Z',
-      }
-      const findingsReview = {
-        spec: {
-          verdict: 'FINDINGS' as const,
-          current: true,
-          at: '2026-11-19T10:00:00.000Z',
-          findings: 2,
-          reviewer: 'codex',
-        },
-        tasks: { checked: 0, passed: 0, missing: [] },
-      }
-      const passReview = {
-        spec: {
-          verdict: 'PASS' as const,
-          current: true,
-          at: '2026-11-19T10:05:00.000Z',
-          findings: 0,
-          reviewer: 'codex',
-        },
-        tasks: { checked: 0, passed: 0, missing: [] },
-      }
-      let live: unknown[] = [liveEntry]
-      const rowUrls: string[] = []
-      const fetchMock = vi.fn(async (url: string) => {
-        const target = String(url)
-        if (target.includes('reviews/live')) return response({ live })
-        if (target.includes('row=add-auth')) {
-          rowUrls.push(target)
-          const forced = target.includes('fresh=1') && !target.includes('version=')
-          return response({
-            row: row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, {
-              review: forced ? passReview : findingsReview,
-            }),
-            workspace: 'w',
-            version: 0,
-          })
-        }
-        return response({
-          changes: [
-            row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, { review: findingsReview }),
-          ],
-          archived: [],
-          counts: { active: 1, archived: 0, capabilities: 0 },
-          pending: [],
-          reviewAvailable: true,
-          workspace: 'w',
-          version: 0,
-        })
-      })
-      vi.stubGlobal('fetch', fetchMock)
-      const body = mount(RootBody as never, rootBodyProps() as never)
-      const body2 = mount(RootBody as never, rootBodyProps({ sessionId: 's2' }) as never)
-      const renderBoth = (): void => {
-        body.render()
-        body2.render()
-      }
-      renderBoth()
-      await settle()
-      renderBoth()
-      await settle()
-      renderBoth()
-      live = []
-      vi.advanceTimersByTime(4000)
-      await settle()
-      renderBoth()
-      vi.advanceTimersByTime(300)
-      await settle()
-      renderBoth()
-      expect(rowUrls.length).toBeGreaterThanOrEqual(2)
-      for (const url of rowUrls) {
-        expect(url).toContain('fresh=1')
-        expect(url).not.toContain('version=')
-      }
-      for (const mounted of [body, body2]) {
-        const view = viewProps(mounted.tree, RootView) as {
-          changes: { value: { changes: Array<{ review?: { spec?: { verdict?: string } } }> } }
-        }
-        expect(view.changes.value.changes[0]?.review?.spec?.verdict).toBe('PASS')
-      }
-      body.destroy()
-      body2.destroy()
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('refreshes another session’s detail row when a visible list also sees the settlement', async () => {
-    vi.useFakeTimers()
-    try {
-      const liveEntry = {
-        session: 's2',
-        runId: 'run-review-verdict',
-        change: 'add-auth',
-        definition: 'spec-review',
-        unit: 'spec',
-        state: 'live',
-        attempt: 1,
-        since: '2026-11-19T10:00:00.000Z',
-      }
-      const findingsReview = {
-        spec: {
-          verdict: 'FINDINGS' as const,
-          current: true,
-          at: '2026-11-19T10:00:00.000Z',
-          findings: 2,
-          reviewer: 'codex',
-        },
-        tasks: { checked: 0, passed: 0, missing: [] },
-      }
-      const passReview = {
-        spec: {
-          verdict: 'PASS' as const,
-          current: true,
-          at: '2026-11-19T10:05:00.000Z',
-          findings: 0,
-          reviewer: 'codex',
-        },
-        tasks: { checked: 0, passed: 0, missing: [] },
-      }
-      let live: unknown[] = [liveEntry]
-      const rowUrls: string[] = []
-      const fetchMock = vi.fn(async (url: string) => {
-        const target = String(url)
-        if (target.includes('reviews/live')) return response({ live })
-        if (target.includes('row=add-auth')) {
-          rowUrls.push(target)
-          return response({
-            row: row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, {
-              review: passReview,
-            }),
-            workspace: 'w',
-            version: 0,
-          })
-        }
-        if (target.includes('name=add-auth')) {
-          return response({
-            change: COMPLETE,
-            workspace: 'w',
-            version: 0,
-            reviewAvailable: true,
-          })
-        }
-        return response({
-          changes: [
-            row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, { review: findingsReview }),
-          ],
-          archived: [],
-          counts: { active: 1, archived: 0, capabilities: 0 },
-          pending: [],
-          reviewAvailable: true,
-          workspace: 'w',
-          version: 0,
-        })
-      })
-      vi.stubGlobal('fetch', fetchMock)
-      const list = mount(RootBody as never, rootBodyProps() as never)
-      const detail = mount(ChangeBody as never, changeProps({ sessionId: 's2' }) as never)
-      const renderBoth = (): void => {
-        list.render()
-        detail.render()
-      }
-      renderBoth()
-      await settle()
-      renderBoth()
-      await settle()
-      renderBoth()
-      live = []
-      vi.advanceTimersByTime(4000)
-      await settle()
-      renderBoth()
-      vi.advanceTimersByTime(300)
-      await settle()
-      renderBoth()
-      expect(rowUrls).toHaveLength(2)
-      expect(rowUrls.some((url) => url.includes('session=s2'))).toBe(true)
-      for (const url of rowUrls) {
-        expect(url).toContain('fresh=1')
-        expect(url).not.toContain('version=')
-      }
-      const view = viewProps(list.tree, RootView) as {
-        changes: { value: { changes: Array<{ review?: { spec?: { verdict?: string } } }> } }
-      }
-      expect(view.changes.value.changes[0]?.review?.spec?.verdict).toBe('PASS')
-      list.destroy()
-      detail.destroy()
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('refreshes a settled review from the detail when the list is closed and keeps it on reopen', async () => {
-    vi.useFakeTimers()
-    try {
-      const liveEntry = {
-        session: 's1',
-        runId: 'run-review-closed-list',
-        change: 'add-auth',
-        definition: 'spec-review',
-        unit: 'spec',
-        state: 'live',
-        attempt: 1,
-        since: '2026-11-19T10:00:00.000Z',
-      }
-      const findingsReview = {
-        spec: {
-          verdict: 'FINDINGS' as const,
-          current: true,
-          at: '2026-11-19T10:00:00.000Z',
-          findings: 2,
-          reviewer: 'codex',
-        },
-        tasks: { checked: 0, passed: 0, missing: [] },
-      }
-      const passReview = {
-        spec: {
-          verdict: 'PASS' as const,
-          current: true,
-          at: '2026-11-19T10:05:00.000Z',
-          findings: 0,
-          reviewer: 'codex',
-        },
-        tasks: { checked: 0, passed: 0, missing: [] },
-      }
-      let live: unknown[] = [liveEntry]
-      let settled = false
-      const rowUrls: string[] = []
-      const fetchMock = vi.fn(async (url: string) => {
-        const target = String(url)
-        if (target.includes('reviews/live')) return response({ live })
-        if (target.includes('row=add-auth')) {
-          rowUrls.push(target)
-          settled = true
-          return response({
-            row: row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, {
-              review: passReview,
-            }),
-            workspace: 'w',
-            version: 1,
-          })
-        }
-        if (target.includes('name=add-auth')) {
-          return response({
-            change: COMPLETE,
-            workspace: 'w',
-            version: 0,
-            reviewAvailable: true,
-          })
-        }
-        return response({
-          changes: [
-            row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, {
-              review: settled ? passReview : findingsReview,
-            }),
-          ],
-          archived: [],
-          counts: { active: 1, archived: 0, capabilities: 0 },
-          pending: [],
-          reviewAvailable: true,
-          workspace: 'w',
-          version: settled ? 1 : 0,
-        })
-      })
-      vi.stubGlobal('fetch', fetchMock)
-      const verdictOf = (tree: unknown): string | undefined => {
-        const view = viewProps(tree, RootView) as {
-          changes: { value: { changes: Array<{ review?: { spec?: { verdict?: string } } }> } }
-        }
-        return view.changes.value.changes[0]?.review?.spec?.verdict
-      }
-      const list = mount(RootBody as never, rootBodyProps() as never)
-      list.render()
-      await settle()
-      list.render()
-      expect(verdictOf(list.tree)).toBe('FINDINGS')
-      list.destroy()
-
-      const detail = mount(ChangeBody as never, changeProps() as never)
-      detail.render()
-      await settle()
-      detail.render()
-      await settle()
-      live = []
-      vi.advanceTimersByTime(4000)
-      await settle()
-      vi.advanceTimersByTime(300)
-      await settle()
-      detail.render()
-      expect(rowUrls).toHaveLength(1)
-      expect(rowUrls[0]).toContain('fresh=1')
-      expect(rowUrls[0]).not.toContain('version=')
-      detail.destroy()
-
-      const reopened = mount(RootBody as never, rootBodyProps() as never)
-      reopened.render()
-      await settle()
-      reopened.render()
-      expect(verdictOf(reopened.tree)).toBe('PASS')
-      reopened.destroy()
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('refreshes a settled review from the detail when another workspace’s list is visible', async () => {
-    vi.useFakeTimers()
-    try {
-      const liveEntry = {
-        session: 's2',
-        runId: 'run-review-other-list',
-        change: 'add-auth',
-        definition: 'spec-review',
-        unit: 'spec',
-        state: 'live',
-        attempt: 1,
-        since: '2026-11-19T10:00:00.000Z',
-      }
-      const passReview = {
-        spec: {
-          verdict: 'PASS' as const,
-          current: true,
-          at: '2026-11-19T10:05:00.000Z',
-          findings: 0,
-          reviewer: 'codex',
-        },
-        tasks: { checked: 0, passed: 0, missing: [] },
-      }
-      const findingsReview = {
-        spec: {
-          verdict: 'FINDINGS' as const,
-          current: true,
-          at: '2026-11-19T10:00:00.000Z',
-          findings: 1,
-          reviewer: 'codex',
-        },
-        tasks: { checked: 0, passed: 0, missing: [] },
-      }
-      let live: unknown[] = [liveEntry]
-      let settled = false
-      const rowUrls: string[] = []
-      const fetchMock = vi.fn(async (url: string) => {
-        const target = String(url)
-        if (target.includes('reviews/live')) return response({ live })
-        if (target.includes('row=add-auth')) {
-          rowUrls.push(target)
-          if (target.includes('session=s2')) settled = true
-          return response({
-            row: row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, {
-              review: passReview,
-            }),
-            workspace: target.includes('session=s2') ? 'w' : 'other',
-            version: 1,
-          })
-        }
-        if (target.includes('name=add-auth')) {
-          return response({
-            change: COMPLETE,
-            workspace: 'w',
-            version: 0,
-            reviewAvailable: true,
-          })
-        }
-        if (target.includes('session=s1')) {
-          return response({
-            changes: [row('other-change', 'in-progress', 1, 2, EMPTY_PRESENCE)],
-            archived: [],
-            counts: { active: 1, archived: 0, capabilities: 0 },
-            pending: [],
-            reviewAvailable: true,
-            workspace: 'other',
-            version: 0,
-          })
-        }
-        return response({
-          changes: [
-            row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, {
-              review: settled ? passReview : findingsReview,
-            }),
-          ],
-          archived: [],
-          counts: { active: 1, archived: 0, capabilities: 0 },
-          pending: [],
-          reviewAvailable: true,
-          workspace: 'w',
-          version: settled ? 1 : 0,
-        })
-      })
-      vi.stubGlobal('fetch', fetchMock)
-      const list = mount(RootBody as never, rootBodyProps({ sessionId: 's1' }) as never)
-      list.render()
-      await settle()
-      list.render()
-      await settle()
-      const detail = mount(ChangeBody as never, changeProps({ sessionId: 's2' }) as never)
-      detail.render()
-      await settle()
-      detail.render()
-      await settle()
-      live = []
-      vi.advanceTimersByTime(4000)
-      await settle()
-      vi.advanceTimersByTime(300)
-      await settle()
-      detail.render()
-      expect(rowUrls.some((url) => url.includes('session=s2') && url.includes('fresh=1'))).toBe(
-        true,
-      )
-      detail.destroy()
-      list.destroy()
-
-      const reopened = mount(RootBody as never, rootBodyProps({ sessionId: 's2' }) as never)
-      reopened.render()
-      await settle()
-      reopened.render()
-      const view = viewProps(reopened.tree, RootView) as {
-        changes: { value: { changes: Array<{ review?: { spec?: { verdict?: string } } }> } }
-      }
-      expect(view.changes.value.changes[0]?.review?.spec?.verdict).toBe('PASS')
-      reopened.destroy()
-    } finally {
-      vi.useRealTimers()
-    }
   })
 
   it('keeps confirmed totals through a row save and refreshes Archive after a removed row', async () => {

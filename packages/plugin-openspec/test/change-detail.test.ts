@@ -1671,12 +1671,7 @@ interface RouteHarness {
 }
 
 /** A desktop shell host has `connection.fetch` but no `webServer` service. */
-function routeHarness(
-  workspaces: ReadonlyMap<string, string>,
-  reviewStatus?: {
-    summaries(workspace: string, changes: readonly string[]): Promise<Record<string, unknown>>
-  },
-): RouteHarness {
+function routeHarness(workspaces: ReadonlyMap<string, string>): RouteHarness {
   const routes = new Map<string, FetchRoute>()
   const services: Record<string, unknown> = {
     connection: {
@@ -1705,7 +1700,6 @@ function routeHarness(
         throw new Error('the OpenSpec read routes must not depend on webServer')
       },
     },
-    ...(reviewStatus === undefined ? {} : { workflowsReviewStatus: reviewStatus }),
   }
   const ctx = {
     get(name: string) {
@@ -4433,40 +4427,6 @@ describe('spec-review regressions', () => {
     const progressBody = (await (await progress).json()) as { progress: { completedTasks: number } }
     expect(progressBody.progress.completedTasks).toBe(2)
     expect((await (await list).json()) as { version: number }).toMatchObject({ version: 1 })
-  })
-
-  it('reports engine availability with a direct change detail', async () => {
-    const cwd = workspace()
-    writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive.\n' })
-    autoCli((args) => {
-      const command = commandOf(args)
-      if (command[0] === 'list' && command[1] === '--json') {
-        return {
-          stdout: listOutput(cwd, [
-            { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
-          ]),
-        }
-      }
-      return undefined
-    })
-    const withEngine = routeHarness(new Map([['s1', cwd]]), {
-      async summaries() {
-        return {}
-      },
-    })
-    const enriched = await withEngine.request(
-      CHANGE_DETAIL_ROUTE,
-      '?session=s1&name=add-auth&fast=1&artifact=proposal',
-    )
-    expect(enriched.status).toBe(200)
-    expect(((await enriched.json()) as { reviewAvailable?: boolean }).reviewAvailable).toBe(true)
-    const withoutEngine = await routeHarness(new Map([['s1', cwd]])).request(
-      CHANGE_DETAIL_ROUTE,
-      '?session=s1&name=add-auth&fast=1&artifact=proposal',
-    )
-    expect(
-      ((await withoutEngine.json()) as { reviewAvailable?: boolean }).reviewAvailable,
-    ).toBeUndefined()
   })
 
   it('returns the root loss marker from an archive POST without running the CLI', async () => {

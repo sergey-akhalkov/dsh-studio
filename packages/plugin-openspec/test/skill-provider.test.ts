@@ -11,7 +11,7 @@ const lock = JSON.parse(readFileSync(join(packageDir, 'openspec.lock.json'), 'ut
   license: { path: string; bytes: number; sha256: string }
 }
 
-const guidancePath = join(packageDir, 'assets', 'guidance', 'task-lanes.md')
+const guidancePath = join(packageDir, 'assets', 'guidance', 'delivery-guidance.md')
 const guidance = readFileSync(guidancePath, 'utf8')
 const guidanceSkills = new Set([
   'openspec-apply-change',
@@ -178,13 +178,13 @@ describe('openspec plugin', () => {
       expect(definition?.content).toContain('.dsh/skills/openspec-')
       const content = definition?.content ?? ''
       if (guidanceSkills.has(candidate.name)) {
-        expect(content).toContain('## Task lanes (dsh-studio guidance)')
+        expect(content).toContain('## OpenSpec delivery guidance (dsh-studio)')
         expect(content).toContain(guidance.trim())
-        expect(content.indexOf('## Task lanes (dsh-studio guidance)')).toBeLessThan(
+        expect(content.indexOf('## OpenSpec delivery guidance (dsh-studio)')).toBeLessThan(
           content.indexOf('DeepSeek Harness adapter:'),
         )
       } else {
-        expect(content).not.toContain('## Task lanes (dsh-studio guidance)')
+        expect(content).not.toContain('## OpenSpec delivery guidance (dsh-studio)')
       }
       if (candidate.name === exploreSkill) {
         expect(content).toContain('## Explore handoff (dsh-studio guidance)')
@@ -396,52 +396,7 @@ describe('openspec plugin', () => {
     expect(exploreGuidance.endsWith('\n')).toBe(true)
   })
 
-  it('requires a work-only single-lane reason and one apply-start lane check', () => {
-    const text = guidance.replace(/\s+/gu, ' ')
-    expect(text).toContain("Name each lane's owned paths in its heading")
-    expect(text).toContain(
-      'one work constraint, meaning a shared hot file, generated output, or a serial gate',
-    )
-    expect(text).toContain(
-      'A task-review or archive process is not a work constraint and is never a single-lane reason',
-    )
-    expect(text).toContain(
-      'When applying, before the first implementation task, read the level-2 headings once and assign each independent lane to a worker or record its serial decision',
-    )
-    expect(text).toContain('`workflows` `note` action')
-    expect(text).toContain('no new tool or state')
-    expect(text).toContain('definitionId: "task-review"')
-    expect(text).toContain(
-      'restore snapshot support and re-run, or defer writes until the run settles',
-    )
-    expect(text).toContain('Never wait with a blocking sleep')
-    expect(guidance).not.toContain(['task', 'progress'].join('_'))
-  })
-
-  it('starts every due lane at once and treats the waiting close as the verdict pause', () => {
-    const text = guidance.replace(/\s+/gu, ' ')
-    expect(text).toContain("When any task of a lane is checked, start that lane's review at once")
-    expect(text).toContain('one selector-free `workflows(action: "start", all: true)` call')
-    expect(text).toContain('for the calling session and workspace')
-    expect(text).toContain('Start every due lane in the same pass')
-    expect(text).toContain("no lane waits for another's verdict")
-    expect(text).toContain('already live')
-    expect(text).toContain('address a refusal')
-    expect(text).toContain('section: "<section key>"')
-    expect(text).toContain('omit `all: true`')
-    expect(text).toContain("from the session rooted in that lane's own worktree")
-    expect(text).toContain('reviews/<taskId>.json')
-    expect(text).toContain('The combined revision still needs its integration review')
-    expect(text).toContain(
-      'While a review runs on a frozen snapshot, keep implementing another independent lane',
-    )
-    expect(text).toContain('Treat the waiting close as the pause for a verdict')
-    expect(text).toContain('the next turn resumes the loop on the same lane unit')
-    expect(text).toContain('The waiting close approves nothing')
-    expect(text).toContain('collect the record before ticking coverage or archive')
-  })
-
-  it('carries both dispatch tactics into every loaded task-lane skill body', async () => {
+  it('puts delivery guidance only on propose, update-change and apply-change', async () => {
     const plugin = await loadPlugin()
     const { ctx, providers } = createContext()
     plugin.apply(ctx)
@@ -451,51 +406,49 @@ describe('openspec plugin', () => {
     for (const name of ['openspec-apply-change', 'openspec-propose', 'openspec-update-change']) {
       const candidate = candidates.find((entry) => entry.name === name)
       if (candidate === undefined) throw new Error(`${name} was not listed`)
-      const text = ((await provider.get(candidate, {}))?.content ?? '').replace(/\s+/gu, ' ')
-      expect(text).toContain('one selector-free `workflows(action: "start", all: true)` call')
-      expect(text).toContain("the session rooted in that lane's own worktree")
-      expect(text).toContain('reviews/<taskId>.json')
+      const text = (await provider.get(candidate, {}))?.content ?? ''
+      expect(text).toContain(guidance.trim())
+      expect(text).toContain('## OpenSpec delivery guidance (dsh-studio)')
+      expect(text.indexOf(guidance.trim())).toBeLessThan(text.indexOf('DeepSeek Harness adapter:'))
+    }
+    for (const name of ['openspec-explore', 'openspec-sync-specs', 'openspec-archive-change']) {
+      const candidate = candidates.find((entry) => entry.name === name)
+      if (candidate === undefined) throw new Error(`${name} was not listed`)
+      const text = (await provider.get(candidate, {}))?.content ?? ''
+      expect(text).not.toContain(guidance.trim())
     }
   })
 
-  it('ships the task-lane guidance outside the pinned asset directory', () => {
+  it('keeps delivery guidance plugin-owned, unversioned and within 8,192 bytes', () => {
     const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8')) as {
       files: string[]
     }
-    expect(manifest.files).toContain('assets/guidance/task-lanes.md')
+    expect(manifest.files).toContain('assets/guidance/delivery-guidance.md')
+    expect(manifest.files).not.toContain('assets/guidance/task-lanes.md')
     expect(guidancePath.replaceAll('\\', '/')).not.toContain('/assets/openspec/')
-    expect(Buffer.byteLength(guidance, 'utf8')).toBeLessThan(4096)
+    expect(Buffer.byteLength(guidance, 'utf8')).toBeLessThanOrEqual(8192)
     expect(guidance).not.toContain('\r')
+    expect(guidance.endsWith('\n')).toBe(true)
   })
 
-  it('requires the final implementation-conformance task in every loaded task skill', async () => {
-    const plugin = await loadPlugin()
-    const { ctx, providers } = createContext()
-    plugin.apply(ctx)
-    const provider = providers[0]
-    if (provider === undefined) throw new Error('provider was not registered')
-    const candidates = await provider.list()
-    for (const name of guidanceSkills) {
-      const candidate = candidates.find((entry) => entry.name === name)
-      if (candidate === undefined) throw new Error(`${name} was not listed`)
-      const text = ((await provider.get(candidate, {}))?.content ?? '').replace(/\s+/gu, ' ')
-      expect(text).toContain('final serial implementation-conformance task')
-      expect(text).toContain(
-        'proposal goals, design decisions, and every delta-spec requirement and scenario',
-      )
-      expect(text).toContain('concrete code and test/check evidence')
-      expect(text).toContain('fix every discrepancy before closing')
-      expect(text).toContain('needs no project-local `openspec/config.yaml` entry')
-    }
-  })
-
-  it('keeps the conformance rule plugin-owned without project-local config', () => {
+  it('defines the complete delivery policy without removed engine instructions', () => {
     const text = guidance.replace(/\s+/gu, ' ')
-    expect(text).toContain(
-      'This plugin-owned rule needs no project-local `openspec/config.yaml` entry',
-    )
-    expect(text).toContain('Spec-less changes (`skip_specs: true`) still need this final task')
-    expect(guidancePath.replaceAll('\\', '/')).not.toContain('/assets/openspec/')
+    expect(text).toContain('single source for the generic OpenSpec execution flow')
+    expect(text).toContain('Model spec review before the human')
+    expect(text).toContain('the reviewer must be a fresh read-only session')
+    expect(text).toContain("never the plan's author")
+    expect(text).toContain('Every implementation lane is a top-level `## N.` section')
+    expect(text).toContain('`N.x Lane review`')
+    expect(text).toContain('The final serial group contains, in order, conformance, full gate')
+    expect(text).toContain('Integration review')
+    expect(text).toContain('GIF')
+    expect(text).toContain('PR')
+    expect(text).toContain('TDD')
+    expect(text).toContain('own worktree')
+    expect(text).toContain('separate worktrees')
+    expect(guidance).not.toMatch(/workflows/i)
+    expect(text).not.toContain('reviews/<taskId>.json')
+    expect(text).not.toContain('task-lanes.md')
   })
 
   it('keeps the pinned OpenSpec assets matched to the lock', () => {

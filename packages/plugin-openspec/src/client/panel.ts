@@ -13,9 +13,6 @@ export const CHANGES_PATH = 'api/plugins/dsh-studio-openspec/changes'
 /** Document-relative Host route for one change's artifacts and progress. */
 export const CHANGE_PATH = 'api/plugins/dsh-studio-openspec/change'
 
-/** Document-relative route for the engine's live reviews (the workflows plugin). */
-export const LIVE_REVIEWS_PATH = 'api/workflows/reviews/live'
-
 /** Document-relative Host route for the capability inventory and one spec. */
 export const SPECS_PATH = 'api/plugins/dsh-studio-openspec/specs'
 
@@ -50,40 +47,13 @@ export function applyDraft(name: string): string {
 }
 
 /** The repair a card status offers; a click only fills a draft. */
-export type RepairAction =
-  | 'finish-planning'
-  | 'start-review'
-  | 'refresh-review'
-  | 'fix-findings'
-  | 'retry-review'
-  | 'start-integration-review'
-  | 'refresh-integration-review'
-  | 'fix-integration-findings'
-  | 'retry-integration-review'
+export type RepairAction = 'finish-planning'
 
 /** The composer draft for one status action; the user sends it. */
-export function repairDraft(action: RepairAction, name: string, findings = 0): string {
-  const review = `workflows(action: "start", definitionId: "spec-review", change: "${name}")`
-  const integration = `workflows(action: "start", definitionId: "integration-review", change: "${name}")`
+export function repairDraft(action: RepairAction, name: string): string {
   switch (action) {
     case 'finish-planning':
       return `Finish the plan for the OpenSpec change ${name}: complete its design, delta specs and tasks so it is ready to apply.`
-    case 'start-review':
-      return `Review the OpenSpec change ${name} if it has no current spec review PASS: start it with ${review} and report the verdict.`
-    case 'refresh-review':
-      return `The AI spec review of the OpenSpec change ${name} is outdated because the plan changed after the review. Re-run it with ${review} and report the verdict.`
-    case 'fix-findings':
-      return `The AI spec review of the OpenSpec change ${name} reported ${String(findings)} findings. Repair reproduced P0 blockers and blocking conformance gaps (including P1 spec-conformance findings), defer only non-blocking P1 observations in local review records, and re-review only after the reviewed inputs change; do not start an ordinary unchanged round. An exceptional unchanged round requires the owner's separate direct confirmation.`
-    case 'retry-review':
-      return `The AI spec review of the OpenSpec change ${name} failed. A start or transport ERROR keeps its bounded retry; a terminal invalid-output ERROR at unchanged inputs is suppressed until the reviewed inputs change or the owner separately authorizes one exceptional round. Report the verdict or why it could not start.`
-    case 'start-integration-review':
-      return `Review the OpenSpec change ${name} if it has no current integration review PASS: start it with ${integration} and report the verdict.`
-    case 'refresh-integration-review':
-      return `The AI integration review of the OpenSpec change ${name} is outdated because the worktree changed after the review. Re-run it with ${integration} and report the verdict.`
-    case 'fix-integration-findings':
-      return `The AI integration review of the OpenSpec change ${name} reported ${String(findings)} findings. Repair reproduced P0 blockers and blocking conformance gaps (including P1 conformance ledger gaps), defer only non-blocking P1 observations in local review records, and re-review only after the reviewed inputs or conflict coverage change; do not start an ordinary unchanged round. An exceptional unchanged round requires the owner's separate direct confirmation.`
-    case 'retry-integration-review':
-      return `The AI integration review of the OpenSpec change ${name} failed. A start or transport ERROR keeps its bounded retry; a terminal invalid-output ERROR at unchanged inputs is suppressed until the reviewed inputs or conflict coverage change or the owner separately authorizes one exceptional round. Report the verdict or why it could not start.`
   }
 }
 
@@ -110,50 +80,6 @@ export interface CommitFact {
   readonly url?: string
 }
 
-/** One change's static review facts as the workflows engine reports them. */
-export interface ReviewSpecState {
-  readonly verdict: 'PASS' | 'FINDINGS' | 'ERROR'
-  /** The record's digest still matches the change artifacts. */
-  readonly current: boolean
-  readonly at: string
-  readonly findings: number
-  readonly reviewer: string
-  readonly model?: string
-}
-
-/** Checked-task coverage: portable task-review PASS records over checked tasks. */
-export interface ReviewTaskState {
-  readonly checked: number
-  readonly passed: number
-  /** The checked tasks without a portable PASS, bounded by the host. */
-  readonly missing: readonly string[]
-  /** The newest matching approval time, when there is one. */
-  readonly at?: string
-}
-
-/** The optional `review` field an active change row may carry. */
-export interface ChangeReviewSummary {
-  readonly spec: ReviewSpecState | null
-  /** Present only while the archive gate's integration obligation exists. */
-  readonly integration?: ReviewSpecState | null
-  readonly tasks: ReviewTaskState | null
-}
-
-/** One live review the engine reports for a change. */
-export interface ReviewLiveEntry {
-  readonly session: string
-  /** The durable run id: one review instance, stable across polls. */
-  readonly runId: string
-  readonly change: string
-  readonly definition: string
-  readonly unit: 'spec' | 'tasks' | 'integration'
-  /** Bounded unit detail: a section title, a task number, or a phase. */
-  readonly label?: string
-  readonly state: 'starting' | 'live' | 'waiting'
-  readonly attempt: number
-  readonly since: string
-}
-
 /** One row of the change-list route; every post-redesign field is optional. */
 export interface ChangeRow {
   readonly name: string
@@ -173,8 +99,6 @@ export interface ChangeRow {
   readonly deltaCapabilities?: readonly string[]
   readonly modified?: string | null
   readonly commit?: CommitFact | null
-  /** The engine's review state; absent when the workflows plugin is not installed. */
-  readonly review?: ChangeReviewSummary
 }
 
 /** Totals for the root header, carried by the first change-list response. */
@@ -198,8 +122,6 @@ export interface ChangeListResponse {
   readonly workspace?: string
   /** The workspace data version this response describes. */
   readonly version?: number
-  /** The workflows engine is present; its live route may be polled. */
-  readonly reviewAvailable?: boolean
 }
 
 /** The totals read: the counts a family's own read resolved. */
@@ -286,8 +208,6 @@ export interface ChangeDetail {
   readonly initial?: ArtifactKind
   /** Reads the fast part still waits for; absent means the view is complete. */
   readonly pending?: readonly string[]
-  /** The workflows engine provides live review state for this change. */
-  readonly reviewAvailable?: boolean
   readonly workspace?: string
   readonly version?: number
 }
@@ -692,292 +612,6 @@ export function relativeLabel(
   return `${String(n)}${suffix[unit]} ago`
 }
 
-/**
- * Stable identity of one live review instance. A settle is per run, not per
- * change or unit: two section reviews of one change share both, so only the
- * durable run id keeps the settled one visible to this comparison.
- */
-export function reviewIdentity(entry: ReviewLiveEntry): string {
-  return `${entry.runId}\u0000${entry.change}\u0000${entry.definition}\u0000${entry.unit}`
-}
-
-/** The live reviews that disappeared between two polls; each needs one refresh. */
-export function settledReviews(
-  previous: readonly ReviewLiveEntry[],
-  next: readonly ReviewLiveEntry[],
-): readonly ReviewLiveEntry[] {
-  const current = new Set(next.map((entry) => reviewIdentity(entry)))
-  return previous.filter((entry) => !current.has(reviewIdentity(entry)))
-}
-
-/** Decode the engine's live-review body; anything malformed is not understood. */
-export function decodeLiveReviewEntries(body: unknown): ReviewLiveEntry[] | undefined {
-  if (!isRecord(body) || !Array.isArray(body.live)) return undefined
-  const entries: ReviewLiveEntry[] = []
-  for (const value of body.live) {
-    if (!isRecord(value)) return undefined
-    const session = value.session
-    const runId = value.runId
-    const change = value.change
-    const definition = value.definition
-    const unit = value.unit
-    const state = value.state
-    const attempt = value.attempt
-    const since = value.since
-    if (
-      typeof session !== 'string' ||
-      session === '' ||
-      typeof runId !== 'string' ||
-      runId === '' ||
-      typeof change !== 'string' ||
-      change === '' ||
-      typeof definition !== 'string' ||
-      definition === '' ||
-      (unit !== 'spec' && unit !== 'tasks' && unit !== 'integration') ||
-      (state !== 'starting' && state !== 'live' && state !== 'waiting') ||
-      typeof attempt !== 'number' ||
-      !Number.isSafeInteger(attempt) ||
-      attempt < 1 ||
-      typeof since !== 'string' ||
-      since === ''
-    ) {
-      return undefined
-    }
-    const label = summaryText(value.label)
-    entries.push({
-      session,
-      runId,
-      change,
-      definition,
-      unit,
-      ...(label === null ? {} : { label }),
-      state,
-      attempt,
-      since,
-    })
-  }
-  return entries
-}
-
-/** The colour a status dot carries: what the reader has to do about the state. */
-export type ReviewDot = 'done' | 'warning' | 'error' | 'ongoing'
-
-/** One rendered status label on a card: a phase or a review unit. */
-export interface ReviewUnit {
-  readonly label: string
-  readonly dot: ReviewDot
-  /** Bounded tooltip text; absent renders the unit plainly. */
-  readonly tooltip?: string
-  /** A live review spins; a waiting review stays still. */
-  readonly spinning?: boolean
-  /** The reader can ask the agent to repair this state; the card renders a button. */
-  readonly action?: RepairAction
-  /** The findings count, when the action is `fix-findings`. */
-  readonly findings?: number
-}
-
-/** The whole-spec unit: PASS, outdated, findings, error, or not reviewed. */
-function reviewSpecUnit(
-  spec: ReviewSpecState | null,
-  t: (key: string) => string,
-  now: Date,
-): ReviewUnit {
-  if (spec === null) {
-    return {
-      label: t('review.specMissing'),
-      dot: 'warning',
-      tooltip: t('review.missingSpecTooltip'),
-      action: 'start-review',
-    }
-  }
-  if (spec.verdict === 'PASS' && spec.current) {
-    const relative = relativeLabel(spec.at, now)
-    const reviewer = spec.model === undefined ? spec.reviewer : `${spec.reviewer} (${spec.model})`
-    return {
-      label: t('review.specPass'),
-      dot: 'done',
-      tooltip: `${t('review.passTooltip')} ${reviewer}${relative === null ? '' : ` · ${relative}`}`,
-    }
-  }
-  if (!spec.current) {
-    return {
-      label: t('review.specOutdated'),
-      dot: 'warning',
-      tooltip: t('review.staleTooltip'),
-      action: 'refresh-review',
-    }
-  }
-  if (spec.verdict === 'FINDINGS') {
-    return {
-      label: `${t('review.specFindings')}: ${String(spec.findings)} ${t('review.findings')}`,
-      dot: 'error',
-      tooltip: t('review.findingsTooltip'),
-      action: 'fix-findings',
-      findings: spec.findings,
-    }
-  }
-  return {
-    label: t('review.specError'),
-    dot: 'error',
-    tooltip: t('review.errorTooltip'),
-    action: 'retry-review',
-  }
-}
-
-/** One live review: a running unit spins, a waiting unit stays still. */
-function reviewLiveUnit(entry: ReviewLiveEntry, t: (key: string) => string, now: Date): ReviewUnit {
-  if (entry.state === 'waiting') {
-    return {
-      label: t('review.waiting'),
-      dot: 'ongoing',
-      tooltip: t('review.waitTooltip'),
-    }
-  }
-  const relative = relativeLabel(entry.since, now)
-  const tooltip = `${entry.definition} - ${t('review.liveTooltip')}${relative === null ? '' : ` ${relative}`}`
-  if (entry.unit === 'tasks') {
-    return {
-      label: `${t('review.tasksUnit')}${entry.label === undefined ? '' : ` · ${entry.label}`}`,
-      dot: 'ongoing',
-      tooltip,
-      spinning: true,
-    }
-  }
-  if (entry.unit === 'integration') {
-    return {
-      label: `${t('review.integrationUnit')} ${String(entry.attempt)}`,
-      dot: 'ongoing',
-      tooltip,
-      spinning: true,
-    }
-  }
-  return {
-    label: `${t('review.running')} ${String(entry.attempt)}`,
-    dot: 'ongoing',
-    tooltip,
-    spinning: true,
-  }
-}
-
-/** A change's readiness: one percent, and the two counts it is made from. */
-export interface ChangeProgress {
-  readonly percent: number
-  readonly implemented: number
-  readonly reviewed: number
-  readonly total: number
-  readonly missing: readonly string[]
-}
-
-/**
- * Overall progress of a change. Every task counts twice: once for being checked
- * in `tasks.md` and once for carrying a task-review PASS, so only a change that
- * is fully implemented and fully reviewed reaches 100%. Absent when no task is
- * written, or when the engine reports no task-review state, because a missing
- * review record must never read as zero reviews.
- */
-export function changeProgress(row: {
-  readonly completedTasks: number
-  readonly totalTasks: number
-  readonly review?: ChangeReviewSummary
-}): ChangeProgress | null {
-  const total = row.totalTasks
-  const tasks = row.review?.tasks
-  if (total <= 0 || tasks === null || tasks === undefined) return null
-  const implemented = Math.min(Math.max(row.completedTasks, 0), total)
-  const reviewed = Math.min(Math.max(tasks.passed, 0), total)
-  const complete = implemented === total && reviewed === total
-  // 100 is reserved for a finished change: rounding must not hide one missing review.
-  const partial = Math.min(99, Math.round(((implemented + reviewed) / (total * 2)) * 100))
-  return {
-    percent: complete ? 100 : partial,
-    implemented,
-    reviewed,
-    total,
-    missing: tasks.missing,
-  }
-}
-
-/** The integration unit: PASS, outdated, findings, error, or not reviewed. */
-function reviewIntegrationUnit(
-  integration: ReviewSpecState | null,
-  t: (key: string) => string,
-  now: Date,
-): ReviewUnit {
-  if (integration === null) {
-    return {
-      label: t('review.integrationMissing'),
-      dot: 'warning',
-      tooltip: t('review.integrationMissingTooltip'),
-      action: 'start-integration-review',
-    }
-  }
-  if (integration.verdict === 'PASS' && integration.current) {
-    const relative = relativeLabel(integration.at, now)
-    const reviewer =
-      integration.model === undefined
-        ? integration.reviewer
-        : `${integration.reviewer} (${integration.model})`
-    return {
-      label: t('review.integrationPass'),
-      dot: 'done',
-      tooltip: `${t('review.integrationPassTooltip')} ${reviewer}${relative === null ? '' : ` · ${relative}`}`,
-    }
-  }
-  if (!integration.current) {
-    return {
-      label: t('review.integrationOutdated'),
-      dot: 'warning',
-      tooltip: t('review.integrationStaleTooltip'),
-      action: 'refresh-integration-review',
-    }
-  }
-  if (integration.verdict === 'FINDINGS') {
-    return {
-      label: `${t('review.integrationFindings')}: ${String(integration.findings)} ${t('review.findings')}`,
-      dot: 'error',
-      tooltip: t('review.integrationFindingsTooltip'),
-      action: 'fix-integration-findings',
-      findings: integration.findings,
-    }
-  }
-  return {
-    label: t('review.integrationError'),
-    dot: 'error',
-    tooltip: t('review.integrationErrorTooltip'),
-    action: 'retry-integration-review',
-  }
-}
-
-/**
- * The card's review labels: the settled whole-spec unit followed by the settled
- * integration unit, with a live review replacing only its own unit, so a
- * running review is never rendered as settled. Settled task coverage is the
- * card's review progress bar, not a label.
- */
-export function reviewUnits(
-  review: ChangeReviewSummary | undefined,
-  live: readonly ReviewLiveEntry[] | undefined,
-  t: (key: string) => string,
-  now: Date = new Date(),
-): readonly ReviewUnit[] {
-  const liveOf = (unit: ReviewLiveEntry['unit']): ReviewLiveEntry | undefined =>
-    live?.find((entry) => entry.unit === unit)
-  const units: ReviewUnit[] = []
-  const specLive = liveOf('spec')
-  if (specLive !== undefined) units.push(reviewLiveUnit(specLive, t, now))
-  else if (review !== undefined) units.push(reviewSpecUnit(review.spec, t, now))
-  // The settled integration unit follows the whole-spec unit; a live integration
-  // entry replaces only its own unit and never renders as settled.
-  const integrationLive = liveOf('integration')
-  if (integrationLive !== undefined) units.push(reviewLiveUnit(integrationLive, t, now))
-  else if (review?.integration !== undefined) {
-    units.push(reviewIntegrationUnit(review.integration, t, now))
-  }
-  const tasksLive = liveOf('tasks')
-  if (tasksLive !== undefined) units.push(reviewLiveUnit(tasksLive, t, now))
-  return units
-}
-
 /** The `YYYY-MM-DD` date of an ISO timestamp or archive-date prefix, or null. */
 export function isoDate(value: string | null | undefined): string | null {
   if (value === null || value === undefined) return null
@@ -1250,70 +884,6 @@ function decodePhase(value: unknown): Phase | undefined {
     : undefined
 }
 
-const REVIEW_VERDICTS = new Set(['PASS', 'FINDINGS', 'ERROR'])
-
-/** The whole-spec unit; a malformed value drops the review field, not the row. */
-function decodeReviewSpec(value: unknown): ReviewSpecState | null {
-  if (!isRecord(value)) return null
-  if (typeof value.verdict !== 'string' || !REVIEW_VERDICTS.has(value.verdict)) return null
-  if (typeof value.reviewer !== 'string' || value.reviewer === '') return null
-  const findings = integer(value.findings)
-  if (findings === undefined) return null
-  return {
-    verdict: value.verdict as ReviewSpecState['verdict'],
-    current: value.current === true,
-    at: typeof value.at === 'string' ? value.at : '',
-    findings,
-    reviewer: value.reviewer,
-    ...(typeof value.model === 'string' && value.model !== '' ? { model: value.model } : {}),
-  }
-}
-
-/** The checked-task unit; null when the task count is not readable. */
-function decodeReviewTasks(value: unknown): ReviewTaskState | null {
-  if (!isRecord(value)) return null
-  const checked = integer(value.checked)
-  const passed = integer(value.passed)
-  if (checked === undefined || passed === undefined) return null
-  const missing = Array.isArray(value.missing)
-    ? value.missing.filter((entry): entry is string => typeof entry === 'string')
-    : []
-  return {
-    checked,
-    passed,
-    missing,
-    ...(typeof value.at === 'string' ? { at: value.at } : {}),
-  }
-}
-
-/** The optional review field; a malformed unit drops the field but never the row. */
-export function decodeReview(value: unknown): ChangeReviewSummary | undefined {
-  if (!isRecord(value)) return undefined
-  const rawSpec = value.spec
-  const rawTasks = value.tasks
-  const spec = rawSpec === null || rawSpec === undefined ? null : decodeReviewSpec(rawSpec)
-  if (rawSpec !== null && rawSpec !== undefined && spec === null) return undefined
-  const tasks = rawTasks === null || rawTasks === undefined ? null : decodeReviewTasks(rawTasks)
-  if (rawTasks !== null && rawTasks !== undefined && tasks === null) return undefined
-  // The integration unit is additive: a malformed value drops only that field,
-  // so an older host and a broken record both keep the row's other units.
-  let integration: ChangeReviewSummary['integration']
-  const rawIntegration = value.integration
-  if (rawIntegration === null) integration = null
-  else if (rawIntegration !== undefined) {
-    const required =
-      isRecord(rawIntegration) &&
-      typeof rawIntegration.current === 'boolean' &&
-      typeof rawIntegration.at === 'string' &&
-      rawIntegration.at !== '' &&
-      (rawIntegration.model === undefined ||
-        (typeof rawIntegration.model === 'string' && rawIntegration.model.trim() !== '')) &&
-      (rawIntegration.verdict !== 'FINDINGS' || (integer(rawIntegration.findings) ?? 0) > 0)
-    if (required) integration = decodeReviewSpec(rawIntegration) ?? undefined
-  }
-  return { spec, tasks, ...(integration === undefined ? {} : { integration }) }
-}
-
 /** Additive delta capability ids; a malformed value falls back to the fixed artifacts. */
 function decodeDeltaCapabilities(value: unknown): string[] | undefined {
   if (value === undefined) return undefined
@@ -1328,7 +898,6 @@ function decodeChangeRow(value: unknown): ChangeRow | undefined {
   const totalTasks = integer(value.totalTasks) ?? 0
   const phase = decodePhase(value.phase)
   const deltaCapabilities = decodeDeltaCapabilities(value.deltaCapabilities)
-  const review = value.review === undefined ? undefined : decodeReview(value.review)
   return {
     name: value.name,
     completedTasks,
@@ -1346,7 +915,6 @@ function decodeChangeRow(value: unknown): ChangeRow | undefined {
     ...(deltaCapabilities === undefined ? {} : { deltaCapabilities }),
     ...(value.modified === undefined ? {} : { modified: stringOrNull(value.modified) }),
     ...(value.commit === undefined ? {} : { commit: decodeCommit(value.commit) }),
-    ...(review === undefined ? {} : { review }),
   }
 }
 
@@ -1394,7 +962,6 @@ function decodeChangeList(body: Record<string, unknown>): ChangeListResponse | u
     pending: decodePending(body.pending),
     ...(workspace === undefined ? {} : { workspace }),
     ...(version === undefined ? {} : { version }),
-    ...(body.reviewAvailable === true ? { reviewAvailable: true } : {}),
   }
 }
 
@@ -1846,10 +1413,6 @@ export type BindingNotice =
       readonly sessionId: string
       readonly workspace?: string
       readonly name: string
-      /** A settled review invalidated the row's cached review facts. */
-      readonly fresh?: boolean
-      /** Only the session that settled the review refreshes its own list. */
-      readonly sessionOnly?: boolean
     }
 
 const bindingListeners = new Set<(notice: BindingNotice) => void>()
@@ -1873,16 +1436,12 @@ export function notifyRowChanged(
   sessionId: string,
   workspace: string | undefined,
   name: string,
-  fresh = false,
-  sessionOnly = false,
 ): void {
   notifyBinding({
     kind: 'row',
     sessionId,
     ...(workspace === undefined ? {} : { workspace }),
     name,
-    ...(fresh ? { fresh: true } : {}),
-    ...(sessionOnly ? { sessionOnly: true } : {}),
   })
 }
 
@@ -2405,7 +1964,6 @@ export async function requestChangeFast(
       // The change carries its binding so retained parts can be matched to it.
       const bound: ChangeDetail = {
         ...(pending.length === 0 ? change : { ...change, pending }),
-        ...(body.reviewAvailable === true ? { reviewAvailable: true } : {}),
         ...(workspace === undefined ? {} : { workspace }),
         ...(version === undefined ? {} : { version }),
       }
@@ -2413,7 +1971,6 @@ export async function requestChangeFast(
         change: bound,
         pending,
         ...(body.parts === true ? { parts: true } : {}),
-        ...(body.reviewAvailable === true ? { reviewAvailable: true } : {}),
         ...(workspace === undefined ? {} : { workspace }),
         ...(version === undefined ? {} : { version }),
       }
@@ -2659,38 +2216,6 @@ export async function requestActiveRow(
   )
 }
 
-/**
- * Patch the remembered Changes list with one confirmed active row. Used when a
- * detail refreshes a settled review with no active list subscriber to own it,
- * so reopening the list paints the updated row without another read.
- */
-export function rememberActiveRow(
-  sessionId: string,
-  name: string,
-  row: ChangeRow | null,
-  workspace?: string,
-  version?: number,
-): void {
-  const confirmed = workspace ?? workspaceOf(sessionId)
-  if (confirmed === undefined) return
-  const key = readKey(confirmed, 'changes', '', false)
-  const current = lastReads.get(key) as ChangeListResponse | undefined
-  if (current === undefined) return
-  const changes =
-    row === null
-      ? current.changes.filter((entry) => entry.name !== name)
-      : current.changes.some((entry) => entry.name === name)
-        ? current.changes.map((entry) => (entry.name === name ? row : entry))
-        : [...current.changes, row]
-  lastReads.set(key, {
-    ...current,
-    changes,
-    counts: { ...current.counts, active: changes.length },
-    ...(workspace === undefined ? {} : { workspace }),
-    ...(version === undefined ? {} : { version }),
-  })
-}
-
 /** Read the workspace's capability inventory and the binding it confirmed. */
 export async function requestCapabilities(
   sessionId: string,
@@ -2806,28 +2331,6 @@ export async function requestCapabilityRest(
 export function decodePendingReads(value: unknown): string[] {
   if (!Array.isArray(value)) return []
   return value.filter((entry): entry is string => typeof entry === 'string')
-}
-
-/**
- * Read the engine's live reviews for the panel's session; `undefined` means the
- * workflows plugin is absent (the route does not exist), so the panel stops
- * polling instead of retrying a route it can never reach.
- */
-export async function requestLiveReviews(
-  sessionId: string,
-): Promise<readonly ReviewLiveEntry[] | undefined> {
-  const response = await fetch(`${LIVE_REVIEWS_PATH}?session=${encodeURIComponent(sessionId)}`, {
-    headers: { accept: 'application/json' },
-    credentials: 'same-origin',
-  })
-  if (response.status === 404) return undefined
-  if (!response.ok) {
-    throw new Error(`The live review request failed (${String(response.status)}).`)
-  }
-  const body: unknown = await response.json()
-  const entries = decodeLiveReviewEntries(body)
-  if (entries === undefined) throw new Error('The live review response was not understood.')
-  return entries
 }
 
 /**

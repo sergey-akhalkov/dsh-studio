@@ -41,7 +41,6 @@ import {
   readActiveWorkspaceRows,
   readWorkspaceChangeRows,
   scanArchiveProducers,
-  type WorkspaceChange,
   type WorkspaceChangeList,
   type WorkspaceChangeRow,
 } from './change-list.js'
@@ -59,7 +58,7 @@ import { type VersionedRead, type WorkspaceChangeRows, WorkspaceReads } from './
  * route runs the documented CLI on demand for the `/openspec-apply` picker;
  * the adapter note carried by every loaded skill states the prerequisite and
  * the project-local root/cleanup rules at the point of use, the task-lifecycle
- * skills also carry the plugin-owned task-lane guidance, and `openspec-explore`
+ * skills also carry the plugin-owned delivery guidance, and `openspec-explore`
  * carries the plugin-owned explore-handoff guidance.
  */
 
@@ -95,12 +94,12 @@ const OPENSPEC_PACKAGE = '@fission-ai/openspec'
 
 const packageDirectory = fileURLToPath(new URL('..', import.meta.url))
 const assetsDirectory = join(packageDirectory, 'assets', 'openspec')
-const guidanceFile = join(packageDirectory, 'assets', 'guidance', 'task-lanes.md')
+const guidanceFile = join(packageDirectory, 'assets', 'guidance', 'delivery-guidance.md')
 const exploreGuidanceFile = join(packageDirectory, 'assets', 'guidance', 'explore-handoff.md')
 const delegationFile = join(packageDirectory, 'assets', 'guidance', 'change-delegation.md')
 const lockFile = join(packageDirectory, 'openspec.lock.json')
 
-/** Skills whose loaded body carries the plugin-owned task-lane guidance. */
+/** Skills whose loaded body carries the plugin-owned delivery guidance. */
 const GUIDANCE_SKILLS: ReadonlySet<string> = new Set([
   'openspec-apply-change',
   'openspec-propose',
@@ -418,178 +417,6 @@ function sessionWorkspace(services: ChangeRouteServices, request: Request): Reso
   return liveWorkspace(services, new URL(request.url).searchParams.get('session'))
 }
 
-/** The optional host service the workflows engine provides when it is installed. */
-interface ArchiveGateService {
-  authorizeAndCheck(
-    workspace: string,
-    change: string,
-  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }>
-}
-
-/** Read the optional engine service at request time; a host without it skips the engine checks. */
-function archiveGateOf(ctx: Context): ArchiveGateService | undefined {
-  try {
-    const gate = ctx.get('workflowsArchiveGate') as ArchiveGateService | undefined
-    return gate !== undefined && typeof gate.authorizeAndCheck === 'function' ? gate : undefined
-  } catch {
-    return undefined
-  }
-}
-
-/**
- * Pending exceptional-publication rollback data is a workspace-local journal
- * owned by the workflows plugin. The archive route must fail closed on it even
- * when the engine service is absent; a missing journal blocks nothing, while
- * malformed data or an entry for this change refuses the move.
- */
-function pendingRollbackRefusal(workspace: string, change: string): string | undefined {
-  const journal = join(workspace, '.dsh', 'workflows', 'pending-publications.json')
-  let raw: string
-  try {
-    raw = readFileSync(journal, 'utf8')
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
-    return 'pending exceptional-publication rollback data is unreadable'
-  }
-  try {
-    const parsed = JSON.parse(raw) as unknown
-    if (
-      typeof parsed !== 'object' ||
-      parsed === null ||
-      Array.isArray(parsed) ||
-      (parsed as { v?: unknown }).v !== 1 ||
-      !Array.isArray((parsed as { publications?: unknown }).publications)
-    ) {
-      return 'pending exceptional-publication rollback data is malformed'
-    }
-    const publications = (parsed as { publications: unknown[] }).publications
-    let pending = false
-    for (const candidate of publications) {
-      if (typeof candidate !== 'object' || candidate === null || Array.isArray(candidate)) {
-        return 'pending exceptional-publication rollback data is malformed'
-      }
-      const entry = candidate as Record<string, unknown>
-      if (
-        typeof entry.change !== 'string' ||
-        entry.change === '' ||
-        typeof entry.runId !== 'string' ||
-        entry.runId === '' ||
-        !Array.isArray(entry.paths) ||
-        (entry.recordPath !== undefined && typeof entry.recordPath !== 'string') ||
-        (entry.approvalTime !== undefined && typeof entry.approvalTime !== 'string')
-      ) {
-        return 'pending exceptional-publication rollback data is malformed'
-      }
-      for (const rawPath of entry.paths) {
-        if (typeof rawPath !== 'object' || rawPath === null || Array.isArray(rawPath)) {
-          return 'pending exceptional-publication rollback data is malformed'
-        }
-        const pathEntry = rawPath as Record<string, unknown>
-        if (
-          typeof pathEntry.path !== 'string' ||
-          !/^openspec\/changes\/[A-Za-z0-9._-]+\/reviews\/[0-9a-f]{16}\.json$/u.test(
-            pathEntry.path.replaceAll('\\', '/'),
-          ) ||
-          pathEntry.path.replaceAll('\\', '/').split('/').includes('..') ||
-          (pathEntry.prior !== undefined && typeof pathEntry.prior !== 'string')
-        ) {
-          return 'pending exceptional-publication rollback data is malformed'
-        }
-      }
-      if (entry.change === change) pending = true
-    }
-    return pending
-      ? `an exceptional publication rollback is pending for change "${change}"`
-      : undefined
-  } catch {
-    return 'pending exceptional-publication rollback data is malformed'
-  }
-}
-
-/** The optional engine service that carries the review facts for active rows. */
-interface ReviewStatusService {
-  summaries(
-    workspace: string,
-    changes: readonly string[],
-  ): Promise<Readonly<Record<string, unknown>>>
-}
-
-/** Read the optional review service at request time; absent means no review field. */
-function reviewStatusOf(ctx: Context): ReviewStatusService | undefined {
-  try {
-    const status = ctx.get('workflowsReviewStatus') as ReviewStatusService | undefined
-    return status !== undefined && typeof status.summaries === 'function' ? status : undefined
-  } catch {
-    return undefined
-  }
-}
-
-/**
- * Attach the engine's static review facts to the active and archived rows. A
- * host without the workflows plugin, a failed summary, or an unknown row
- * leaves the list exactly as it was.
- */
-function startReviewFacts(
-  workspace: string,
-  status: ReviewStatusService | undefined,
-  names: readonly string[],
-): Promise<Readonly<Record<string, unknown>> | undefined> | undefined {
-  if (status === undefined) return undefined
-  // The engine is present, so the live route is available even when the static
-  // summaries below fail; the panel must keep polling it either way.
-  try {
-    return Promise.resolve(status.summaries(workspace, names)).catch(() => undefined)
-  } catch {
-    return Promise.resolve(undefined)
-  }
-}
-
-type ReviewableChangeList = Omit<WorkspaceChangeList, 'changes' | 'archived' | 'counts'> & {
-  readonly changes: readonly WorkspaceChange[]
-  readonly archived: readonly WorkspaceChange[]
-  readonly counts: {
-    readonly active: number
-    readonly archived: number
-    readonly capabilities?: number
-  }
-}
-
-async function attachReviewFacts<L extends ReviewableChangeList>(
-  list: L,
-  status: ReviewStatusService | undefined,
-  facts: Promise<Readonly<Record<string, unknown>> | undefined> | undefined,
-): Promise<L> {
-  if (status === undefined || facts === undefined) return list
-  const summaries = await facts
-  const withReviews = (rows: readonly WorkspaceChange[]): WorkspaceChange[] =>
-    rows.map((row) =>
-      summaries?.[row.name] === undefined ? row : { ...row, review: summaries[row.name] },
-    )
-  return {
-    ...list,
-    reviewAvailable: true,
-    changes: withReviews(list.changes),
-    archived: withReviews(list.archived),
-  } as L
-}
-
-async function withReviewFacts<L extends ReviewableChangeList>(
-  list: L,
-  workspace: string,
-  status: ReviewStatusService | undefined,
-): Promise<L> {
-  if (status === undefined) return list
-  return attachReviewFacts(
-    list,
-    status,
-    startReviewFacts(
-      workspace,
-      status,
-      [...list.changes, ...list.archived].map((row) => row.name),
-    ),
-  )
-}
-
 /** A bounded one-line reason, never the whole request body. */
 function boundedReason(text: string): string {
   return text.length > 500 ? `${text.slice(0, 499)}…` : text
@@ -870,26 +697,8 @@ function registerRoutes(ctx: Context): void {
                 const rows = await workspaceActiveRows(reads, workspace, fresh)
                 const row = rows.value.find((entry) => entry.name === rowName)
                 if (row === undefined) return { row: null, removed: true }
-                const status = reviewStatusOf(ctx)
-                const reviewFacts = startReviewFacts(workspace, status, [row.name])
                 const [enriched] = await enrichActiveChanges(workspace, [row])
-                const listed = await attachReviewFacts(
-                  {
-                    changes: enriched === undefined ? [] : [enriched],
-                    archived: [],
-                    counts: {
-                      active: rows.value.length,
-                      archived: 0,
-                      capabilities: 0,
-                    },
-                  },
-                  status,
-                  reviewFacts,
-                )
-                return {
-                  row: listed.changes[0] ?? null,
-                  ...(status === undefined ? {} : { reviewAvailable: true }),
-                }
+                return { row: enriched ?? null }
               },
               // One active row's files changed; the archive tree and accepted
               // capabilities did not, so those retained reads stay valid.
@@ -920,11 +729,7 @@ function registerRoutes(ctx: Context): void {
               const capabilities = workspaceCapabilities(reads, workspace, fresh).then(
                 (read) => read.value,
               )
-              return withReviewFacts(
-                await listWorkspaceChanges(workspace, { rows, capabilities }),
-                workspace,
-                reviewStatusOf(ctx),
-              )
+              return listWorkspaceChanges(workspace, { rows, capabilities })
             })
             return jsonResponse(200, {
               ...result.value,
@@ -983,42 +788,29 @@ function registerRoutes(ctx: Context): void {
                   },
                   pending: [],
                 }
-                return {
-                  ...(await withReviewFacts(list, workspace, reviewStatusOf(ctx))),
-                  preview: true,
-                }
+                return { ...list, preview: true }
               }
               if (mode === 'archive') {
                 const [rows, capabilities] = await Promise.all([
                   workspaceMembership(reads, workspace, fresh),
                   workspaceCapabilities(reads, workspace, fresh),
                 ])
-                return withReviewFacts(
-                  {
-                    changes: [],
-                    archived: await enrichArchivedChanges(workspace, rows.value.archived),
-                    counts: {
-                      active: rows.value.changes.length,
-                      archived: rows.value.archived.length,
-                      capabilities: capabilities.value.length,
-                    },
-                    pending: [],
+                return {
+                  changes: [],
+                  archived: await enrichArchivedChanges(workspace, rows.value.archived),
+                  counts: {
+                    active: rows.value.changes.length,
+                    archived: rows.value.archived.length,
+                    capabilities: capabilities.value.length,
                   },
-                  workspace,
-                  reviewStatusOf(ctx),
-                )
+                  pending: [],
+                }
               }
               // Active paint: one active CLI list and active-row file facts. A
               // known total is used as is; an unknown one is reported as pending
               // and loaded by its own totals read after paint. The empty view's
               // archive preview is another after-paint read, never a wait here.
               const active = await workspaceActiveRows(reads, workspace, fresh)
-              const status = reviewStatusOf(ctx)
-              const reviewFacts = startReviewFacts(
-                workspace,
-                status,
-                active.value.map((row) => row.name),
-              )
               const changes = await enrichActiveChanges(workspace, active.value)
               const archivedKnown = reads.retained<WorkspaceChangeRows>(workspace, 'rows')
               const capabilitiesKnown = reads.retained<CapabilitySummary[]>(
@@ -1029,20 +821,16 @@ function registerRoutes(ctx: Context): void {
               const pending: ('archive' | 'specs')[] = []
               if (archivedCount === undefined) pending.push('archive')
               if (capabilitiesKnown === undefined) pending.push('specs')
-              return attachReviewFacts(
-                {
-                  changes,
-                  archived: [],
-                  counts: {
-                    active: changes.length,
-                    archived: archivedCount ?? 0,
-                    capabilities: capabilitiesKnown?.value.length ?? 0,
-                  },
-                  pending,
+              return {
+                changes,
+                archived: [],
+                counts: {
+                  active: changes.length,
+                  archived: archivedCount ?? 0,
+                  capabilities: capabilitiesKnown?.value.length ?? 0,
                 },
-                status,
-                reviewFacts,
-              )
+                pending,
+              }
             },
           )
           return jsonResponse(200, {
@@ -1171,7 +959,6 @@ function registerRoutes(ctx: Context): void {
             return jsonResponse(200, {
               ...result.value,
               ...readResponse(workspace, result.version),
-              ...(reviewStatusOf(ctx) === undefined ? {} : { reviewAvailable: true }),
             })
           }
           if (params.get('rest') === '1') {
@@ -1288,7 +1075,6 @@ function registerRoutes(ctx: Context): void {
           return jsonResponse(200, {
             ...result.value,
             ...readResponse(workspace, result.version),
-            ...(reviewStatusOf(ctx) === undefined ? {} : { reviewAvailable: true }),
           })
         } catch (error) {
           return readErrorResponse(error, 'The change could not be read.')
@@ -1469,25 +1255,6 @@ function registerRoutes(ctx: Context): void {
             error: boundedReason(
               `The change "${name}" is not complete (${String(change.completedTasks)}/${String(change.totalTasks)} tasks done); every task must be complete before it can be archived.`,
             ),
-          })
-        }
-        const gate = archiveGateOf(ctx)
-        if (gate !== undefined) {
-          let decision: Awaited<ReturnType<ArchiveGateService['authorizeAndCheck']>>
-          try {
-            decision = await gate.authorizeAndCheck(workspace, name)
-          } catch (error) {
-            return errorResponse(error, 'The archive gate could not be evaluated.')
-          }
-          if (!decision.ok) return jsonResponse(409, { error: boundedReason(decision.reason) })
-        }
-        // The engine gate above may have completed pending rollback recovery.
-        // Any remaining pending/malformed journal data, or the same guard when
-        // the engine service is absent, refuses the move here.
-        const pendingRefusal = pendingRollbackRefusal(workspace, name)
-        if (pendingRefusal !== undefined) {
-          return jsonResponse(409, {
-            error: boundedReason(`The archive of "${name}" is refused: ${pendingRefusal}.`),
           })
         }
         // The archive family before the CLI call distinguishes the newly added

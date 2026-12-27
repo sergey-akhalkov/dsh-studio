@@ -60,8 +60,6 @@ export interface WorkspaceChange extends WorkspaceChangeRow {
   readonly deltaCapabilities: readonly string[]
   readonly commit: CommitFact | null
   readonly presence: ChangePresence
-  /** The engine's optional review facts; an older client ignores the field. */
-  readonly review?: unknown
 }
 
 /** Totals the root header renders before any segment body loads. */
@@ -78,8 +76,6 @@ export interface WorkspaceChangeList {
   readonly counts: ChangeListCounts
   /** Totals the active fast path has not read yet; absent means all are known. */
   readonly pending?: readonly ('archive' | 'specs')[]
-  /** The workflows engine is present; its live route may be polled. */
-  readonly reviewAvailable?: boolean
 }
 
 /**
