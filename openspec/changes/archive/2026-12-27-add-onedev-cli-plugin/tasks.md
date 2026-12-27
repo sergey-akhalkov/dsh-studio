@@ -1,7 +1,7 @@
 # Tasks
 
 All implementation and verification tasks are complete. Evidence is recorded in `design.md` under
-Implementation verification and in commit `def66442a`.
+Implementation verification and in commit `f40917a3c`.
 
 ## 1. Establish package and contracts
 

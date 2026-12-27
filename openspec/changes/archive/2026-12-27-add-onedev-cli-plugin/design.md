@@ -9,7 +9,7 @@ design under `openspec/changes/archive/2026-12-27-add-github-cli-plugin`.
 The package is `@dsh-studio/plugin-onedev-cli`, its directory is `packages/plugin-onedev-cli`,
 its row is `dsh-studio-onedev-cli`, and its on-demand skill is `onedev-cli`.
 
-The implementation was completed in commit `def66442a` on branch `add-onedev-cli-plugin`;
+The implementation was completed in commit `f40917a3c` on branch `add-onedev-cli-plugin`;
 verification evidence is recorded under Implementation verification below.
 
 The owner selected:
@@ -503,7 +503,7 @@ Rerun only failed or subsequently affected checks and record actual results.
 
 ## Implementation verification
 
-Recorded after implementation on 2026-12-27 in commit `def66442a` on branch
+Recorded after implementation on 2026-12-27 in commit `f40917a3c` on branch
 `add-onedev-cli-plugin`:
 
 - `DSH_SKIP_UPDATE=1 pnpm exec vitest run packages/plugin-onedev-cli/test` — 12 files, 97 tests
@@ -516,7 +516,7 @@ Recorded after implementation on 2026-12-27 in commit `def66442a` on branch
 - `DSH_SKIP_UPDATE=1 pnpm validate:composition` — setup composed on DSH `0.4.0-rc.1`.
 - `DSH_SKIP_UPDATE=1 pnpm validate:installer` — installer checks passed.
 - `DSH_SKIP_UPDATE=1 pnpm build` followed by `pnpm gen` and `git diff --exit-code` after commit
-  `def66442a` — clean; build and generation are reproducible.
+  `f40917a3c` — clean; build and generation are reproducible.
 - `openspec validate add-onedev-cli-plugin --strict` — valid before synchronization and archive.
 - `packages/plugin-onedev-cli/test/index.test.ts` covers the full-lifecycle multi-session load:
   concurrent status/help/run, shared refresh, a cancelled hanging call, replacement/disposal, a
