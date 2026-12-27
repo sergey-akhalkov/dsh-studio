@@ -1,3 +1,9 @@
+## Purpose
+
+Keeps one opt-in, plugin-owned weekly Git cleanup Automation task bound to its plugin lifecycle; the
+reused owner Session reports stalled worktrees and local branches, removes only conservatively
+confirmed merged clean candidates, and escalates the rest to the owner.
+
 ## ADDED Requirements
 
 ### Requirement: One plugin-owned Automation task
