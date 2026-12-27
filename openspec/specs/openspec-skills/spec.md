@@ -7,364 +7,558 @@ workspace's own `openspec/` root.
 
 ## Requirements
 
-### Requirement: Profile-global core skill set
-
-The bundle SHALL register the six OpenSpec core skills (explore, propose, apply-change, update-change,
-sync-specs, archive-change) in the profile's global skill layer as on-demand catalog entries. It MUST
-NOT write skill files into the workspace, the Harness home, or a user skill root, and installing it
-MUST expose the same six skills in every session of that profile.
-
-#### Scenario: Installation through the native bundle mechanism
-
-- **WHEN** a user installs the plugin through the market, a commit-pinned git specification, or the setup bundle
-- **THEN** the running profile's skill catalog lists the six core skills
-
-#### Scenario: No manual file placement
-
-- **WHEN** a user installs only through the native bundle mechanism
-- **THEN** the plugin writes no files into the workspace, the Harness home, or any user skill root
-
-#### Scenario: Catalog entry only
-
-- **WHEN** a session starts and a packaged skill is not invoked
-- **THEN** the catalog advertises its description and the full skill body is absent from the assembled prompt
-
-#### Scenario: Row removal
-
-- **WHEN** the profile patch disables the plugin's row or the bundle is uninstalled
-- **THEN** none of the six packaged skills is present in the catalog
-
 ### Requirement: Local skill precedence
 
-A project or user skill with the same name SHALL take precedence over the packaged definition, so a
-workspace that already generated OpenSpec skills keeps its local copy without uninstalling the bundle.
+The plugin SHALL rely on the Host's effective official OpenSpec skill catalog and preserve normal user/project precedence. It MUST NOT register competing definitions, change provider rank, overwrite local skills, or bypass an effective local override. Panel availability MUST distinguish missing workflows and observable local overrides from the official workflow and from context synchronization status.
 
 #### Scenario: Local copy wins
 
-- **WHEN** `<project>/.dsh/skills/openspec-explore/SKILL.md` exists and the packaged skill has the same name
-- **THEN** the catalog resolves the local definition and loading the skill returns the local body
+- **WHEN** a project or user skill overrides `openspec-explore`
+- **THEN** the Host resolves that local definition normally
+- **AND** the plugin leaves it intact and reports its effective provenance where observable
+
+#### Scenario: Other official names unaffected
+
+- **WHEN** one OpenSpec workflow has a local override
+- **THEN** the plugin does not change resolution of the other official workflow names
 
 #### Scenario: Other packaged names unaffected
 
-- **WHEN** one name is overridden locally
-- **THEN** the other five packaged skills remain cataloged and loadable
+- **WHEN** one official workflow name is overridden locally
+- **THEN** the other official workflow names remain resolvable and loadable
 
-### Requirement: Immutable OpenSpec release pin
+#### Scenario: Context does not prove override behavior
 
-The packaged files MUST come from one OpenSpec release recorded in a committed provenance lock:
-repository, version, tag, 40-hex-digit commit, npm tarball integrity, generator command, and generator
-profile. The bundle MUST NOT fetch, generate, or update skill content at installation or at runtime.
-
-#### Scenario: Pin record
-
-- **WHEN** the repository is inspected
-- **THEN** the lock names the upstream release, the generator command and profile, the six-workflow set, and a record for every packaged file
-
-#### Scenario: Immutable identity
-
-- **WHEN** the update step resolves a release
-- **THEN** it records the registry metadata for that exact version and integrity, not a mutable branch reference
-
-#### Scenario: No implicit fetch
-
-- **WHEN** a session runs without the explicit update step
-- **THEN** the provider reads only the committed assets and the lock and makes no request to the upstream repository
-
-### Requirement: Reproducible generated assets
-
-The lock SHALL record each vendored file's size and SHA-256, and refreshing the pinned version MUST
-reproduce byte-identical assets and lock. Repository validation MUST verify those hashes offline and
-fail on any mismatch.
-
-#### Scenario: Offline verification
-
-- **WHEN** repository validation runs without network access
-- **THEN** every asset matches its recorded size and hash and the set contains exactly the six core skills plus the license
-
-#### Scenario: Reproducible refresh
-
-- **WHEN** the update step runs again for the already pinned version
-- **THEN** it leaves the working tree unchanged
-
-#### Scenario: Drift rejection
-
-- **WHEN** a packaged file no longer matches its recorded size or hash
-- **THEN** repository validation fails and names the mismatched file
-
-### Requirement: Adapter note at the point of use
-
-Every loaded packaged skill MUST append a DeepSeek Harness adapter note that names the pinned OpenSpec
-version and license, states the `openspec` CLI prerequisite with the exact pinned global-install
-command, and directs a workspace without `openspec/` to `openspec init --tools none`. The note MUST
-NOT appear in the catalog description or in the idle prompt.
-
-#### Scenario: Loaded body carries the note
-
-- **WHEN** the model or a user loads any packaged skill
-- **THEN** the content ends with the adapter note naming the version, license, install command, and `--tools none`
-
-#### Scenario: Catalog stays clean
-
-- **WHEN** the skill catalog is listed
-- **THEN** the descriptions contain no adapter note text
-
-### Requirement: External CLI is a prerequisite, never installed
-
-The setup MUST NOT install, vendor, download, or add the `openspec` CLI to `PATH`, and the bundle MUST
-remain loadable with the six skills cataloged when the CLI is absent. The locale description and the
-installation documentation MUST name the CLI and its pinned install command as a machine prerequisite.
-
-#### Scenario: CLI absent
-
-- **WHEN** the Harness runs on a machine where `openspec` is not on `PATH`
-- **THEN** the bundle mounts and the catalog lists the six skills
-
-#### Scenario: No install-time action
-
-- **WHEN** the bundle is installed
-- **THEN** it executes no package script and performs no network request
-
-#### Scenario: Prerequisite documented
-
-- **WHEN** a user reads the market card or `docs/install.md`
-- **THEN** the CLI and the pinned `npm install -g @fission-ai/openspec@<version>` command are stated
+- **WHEN** a managed Explore context block is present and the effective Explore skill is locally overridden
+- **THEN** availability distinguishes the override from context synchronization success
+- **AND** it does not claim that the override consumes or enforces the managed guidance
 
 ### Requirement: Project-local spec root model
 
-The packaged presentation MUST direct users to the workspace-local `openspec/` root and, when none
-exists, to create it with `openspec init --tools none`. It MUST NOT recommend stores, `defaultStore`,
-`--store`, or `--tools dsh`, and the bundle MUST NOT create or modify an `openspec/` directory.
+The plugin SHALL resolve OpenSpec projects within the current session's authorized workspace and operate only on an existing project-local OpenSpec root. Context synchronization MUST use an existing `openspec/config.yaml`, or `openspec/config.yml` only when the preferred file is absent. It MUST NOT create a missing root or config, initialize a project, migrate stores, or install workflow skills.
+
+#### Scenario: Existing root and preferred config
+
+- **WHEN** an eligible project has both configuration filenames
+- **THEN** synchronization selects `openspec/config.yaml`
+- **AND** it leaves `openspec/config.yml` untouched
+
+#### Scenario: Fallback filename
+
+- **WHEN** `openspec/config.yaml` is absent and an eligible `openspec/config.yml` exists
+- **THEN** synchronization uses the existing fallback file
+
+#### Scenario: Invalid preferred config
+
+- **WHEN** the preferred config exists but fails validation
+- **THEN** synchronization reports the failure without modifying it or falling through to the other filename
+
+#### Scenario: Missing root or config
+
+- **WHEN** the workspace has no OpenSpec root or its root has neither configuration file
+- **THEN** synchronization reports a skipped result with the reason
+- **AND** it creates no root, config, or skill file
 
 #### Scenario: Existing root
 
-- **WHEN** a workspace already contains `openspec/` and a packaged skill runs
-- **THEN** commands operate on that root and the presentation adds no store flag
+- **WHEN** a workspace already contains `openspec/` and context synchronization runs
+- **THEN** it operates only on that root and adds no store flag or store configuration
 
 #### Scenario: Fresh workspace
 
 - **WHEN** no `openspec/` root exists and the user asks for OpenSpec work
-- **THEN** the guidance is `openspec init --tools none` in the workspace root and the bundle creates no root itself
+- **THEN** the guidance remains explicit upstream setup and the plugin creates no root itself
 
 #### Scenario: No store guidance
 
-- **WHEN** the packaged skill presentation or the plugin documentation is inspected
+- **WHEN** the plugin documentation is inspected
 - **THEN** it does not recommend a store or `defaultStore`
 
-### Requirement: Stale generated project copies
+### Requirement: Official workflows without plugin-owned registration
 
-Adoption guidance MUST instruct users to delete project-local `openspec-*` skill directories under
-`.dsh/skills` that `openspec init --tools dsh` created, so the packaged definitions are the only
-copies. The bundle MUST NOT delete workspace files itself.
+The plugin SHALL reuse official default OpenSpec skills, including `openspec-explore`, and SHALL NOT provide workflow skills, a skill provider, aliases, or replacement namespaced workflows. It MUST NOT register an always-on OpenSpec prompt section or load root guidance into the prompt. Upstream skill installation and refresh MUST remain explicit operations.
 
-#### Scenario: Adoption guidance names the copies
+#### Scenario: Plugin mounts
 
-- **WHEN** a workspace already contains `.dsh/skills/openspec-*` and a packaged skill is loaded or the installation documentation is read
-- **THEN** the guidance names those directories and tells the user to delete them
+- **WHEN** the rebuilt plugin mounts
+- **THEN** it registers no six-skill provider, replacement Explore provider, alias, or OpenSpec prompt section
+- **AND** it does not load root guidance into the assembled prompt
 
-#### Scenario: No automatic deletion
+#### Scenario: Official skills absent
 
-- **WHEN** the bundle mounts
-- **THEN** it creates, modifies, and deletes no workspace files
+- **WHEN** official Explore, Propose, or Apply skills are absent from the effective catalog
+- **THEN** availability reports the missing workflows and explicit setup guidance
+- **AND** mounting and panel browsing do not install them
 
-#### Scenario: Packaged set after cleanup
+#### Scenario: Literal panel drafts
 
-- **WHEN** the local `openspec-*` copies are removed and the row is active
-- **THEN** each of the six names resolves to the packaged definition
+- **WHEN** the panel offers Explore, Propose, or Apply
+- **THEN** its drafts remain `/openspec-explore `, `/openspec-propose `, and `/openspec-apply-change <name>`
+- **AND** it introduces no replacement command or picker
 
-#### Scenario: New roots write no skills
+### Requirement: Supported project-context customization
 
-- **WHEN** a user creates a project-local root after adopting the bundle
-- **THEN** the documented command is `openspec init --tools none`, which writes no skills
+The plugin SHALL maintain Explore customization only in the supported project `context` string. The managed text MUST state that it applies only when running the official Explore workflow or explicitly asking for Explore, supplements official instructions, and does not authorize implementation. The plugin MUST NOT substitute per-artifact `rules`, `operations`, lifecycle hooks, presets, or global `config.json` fields as an Explore integration.
 
-### Requirement: Release-pinned update contract
+#### Scenario: Official Explore reads project context
 
-Moving to a newer OpenSpec version SHALL be an explicit repository release: regenerate the six core
-skills and license from the new pin, rewrite the lock, regenerate the setup bundle, and publish a new
-set version. The running plugin MUST NOT replace or extend its vendored upstream content; it MAY
-append its adapter note and plugin-owned guidance to a loaded skill body at runtime.
+- **WHEN** official Explore reads an eligible project's synchronized configuration
+- **THEN** it receives the managed Explore guidance through `context`
 
-#### Scenario: New upstream version
+#### Scenario: Another workflow reads context
 
-- **WHEN** a release pins a newer OpenSpec version
-- **THEN** the market lists the new plugin version alongside previously published versions and all assets come from the new pin
+- **WHEN** Propose, Apply, Archive, or another workflow receives the project-wide context
+- **THEN** the managed wording does not activate Explore collaboration or report behavior for that workflow
 
-#### Scenario: No self-update
+#### Scenario: No unsupported configuration hook
 
-- **WHEN** the plugin runs
-- **THEN** it never fetches or writes replacement skill content
+- **WHEN** customization is synchronized
+- **THEN** no Explore operation, lifecycle hook, preset, global context field, or per-artifact rule is created
 
-#### Scenario: Plugin-owned runtime additions
+### Requirement: Managed block identity and ownership
 
-- **WHEN** a packaged skill is loaded
-- **THEN** the plugin may append its adapter note and plugin-owned guidance to the loaded body while the vendored upstream files and the lock stay unchanged
+The managed context block SHALL use exactly `<!-- dsh-studio:openspec-explore:begin -->` and `<!-- dsh-studio:openspec-explore:end -->` and include `policy-revision: 1`. Synchronization MUST preserve decoded user context outside the block, track managed ownership, and be idempotent. It MUST reject duplicate, incomplete, unrecognized, or manually edited managed blocks rather than overwriting them.
 
-### Requirement: Task-lane guidance addendum
+#### Scenario: First insertion
 
-The bundle SHALL append plugin-owned task-lane guidance to the loaded bodies of the propose,
-update-change, and apply-change skills, after the vendored body and before the adapter note. The
-addendum MUST be a plugin asset outside `assets/openspec`; it MUST NOT change the vendored bytes,
-the lock, the catalog descriptions, or the idle prompt, and it MUST survive the pinned update step.
+- **WHEN** an eligible config has no managed markers
+- **THEN** synchronization preserves existing decoded user context and inserts one revision-1 managed block with only the needed separators
 
-#### Scenario: Loaded task skills carry the addendum
+#### Scenario: Context field absent
 
-- **WHEN** the model or a user loads `openspec-propose`, `openspec-update-change`, or
-  `openspec-apply-change`
-- **THEN** the loaded body contains the plugin-owned task-lane guidance before the adapter note
+- **WHEN** an otherwise eligible config mapping has no `context` field
+- **THEN** synchronization may add a string field containing the managed block without rewriting unrelated fields
 
-#### Scenario: Other packaged skills stay unchanged
+#### Scenario: Matching block
 
-- **WHEN** the model or a user loads `openspec-explore`, `openspec-sync-specs`, or
-  `openspec-archive-change`
-- **THEN** the loaded body contains no task-lane guidance
+- **WHEN** the recognized managed block already matches the expected content
+- **THEN** synchronization reports unchanged and does not rewrite the config
 
-#### Scenario: Catalog and idle prompt stay clean
+#### Scenario: Manual edit
 
-- **WHEN** the skill catalog is listed or the idle prompt is assembled
-- **THEN** neither contains the task-lane guidance text
+- **WHEN** the managed block differs from its recognized owned content
+- **THEN** synchronization reports a conflict and leaves the config unchanged
 
-#### Scenario: Guidance defines an executable lane
+#### Scenario: Duplicate or incomplete markers
 
-- **WHEN** an implementer reads the guidance
-- **THEN** it defines a lane as a top-level task group with disjoint owned paths and no dependency
-  on another group except the serial integration tail, requires either a lane cut with the owned
-  paths named in each heading or one explicit single-lane reason about the work (shared hot file,
-  generated output, or serial gate), rejects a review or archive process as a single-lane reason,
-  and directs independent lanes to parallel writers in separate worktrees with a serial final lane
+- **WHEN** markers are duplicated, unmatched, nested, or otherwise ambiguous
+- **THEN** synchronization rejects the candidate without selecting a block to overwrite
 
-#### Scenario: Apply starts with a lane check
+### Requirement: Source-preserving bounded YAML edits
 
-- **WHEN** the model starts applying a change whose plan has at least two independent lanes
-- **THEN** the guidance directs one lane check before the first implementation task: assign each
-  independent lane to a worker or record a per-lane serial decision, without a new tool or state
+The context manager SHALL use validated source-range edits rather than whole-document serialization. It MUST preserve comments, field order, unrelated value kinds, untouched bytes, BOM, EOL convention, and decoded user context. It MUST limit source input to 1 MiB and resulting decoded context to 50,000 UTF-8 bytes. Invalid UTF-8 or YAML, duplicate keys, aliases, merged context, non-string context, custom tags, and unsafe ambiguous structures MUST be rejected.
 
-#### Scenario: Pinned refresh preserves the addendum
+#### Scenario: Existing scalar style
 
-- **WHEN** the pinned update step regenerates the vendored assets and the lock
-- **THEN** the task-lane guidance asset remains in the package outside the regenerated directory and
-  the vendored bytes still match the lock
+- **WHEN** valid user context uses a supported quoted, folded, or literal scalar
+- **THEN** the resulting decoded user text remains intact
+- **AND** bytes outside the required scalar edit remain unchanged
 
-### Requirement: Explore handoff guidance is scoped to the loaded skill
+#### Scenario: Unrelated configuration
 
-The bundle SHALL append plugin-owned explore-handoff guidance only to the loaded `openspec-explore` body, after the vendored body and before the adapter note. Other packaged skills, catalog descriptions, and the idle prompt MUST NOT carry this guidance.
+- **WHEN** a config contains comments and unrelated scalar, mapping, or sequence values
+- **THEN** synchronization preserves their comments, order, value kinds, and untouched source bytes
 
-#### Scenario: Explore loads with the adapter note last
+#### Scenario: Encoding and line endings
 
-- **WHEN** the model or a user loads the packaged `openspec-explore` skill
-- **THEN** the loaded text starts with the frontmatter-stripped vendored body, followed by the explore-handoff guidance, and ends with the adapter note
+- **WHEN** an eligible config uses a UTF-8 BOM or CRLF line endings
+- **THEN** the edit preserves that BOM and EOL convention
 
-#### Scenario: Other skills and idle surfaces exclude the addendum
+#### Scenario: Invalid or unsupported YAML
 
-- **WHEN** another packaged skill is loaded, the skill catalog is listed, or the idle prompt is assembled
-- **THEN** the resulting text contains no explore-handoff guidance
+- **WHEN** the source contains invalid UTF-8, invalid YAML, duplicate keys, aliases, merged context, a non-string context, or custom tags
+- **THEN** synchronization reports an error without writing a replacement config
 
-### Requirement: Pinned updates preserve the explore handoff asset
+#### Scenario: Size limit
 
-The bundle SHALL ship the guidance as `assets/guidance/explore-handoff.md`, outside `assets/openspec`, so a pinned upstream update preserves the plugin-owned asset.
+- **WHEN** the source exceeds 1 MiB or the proposed decoded context exceeds 50,000 UTF-8 bytes
+- **THEN** synchronization rejects the update without truncating user content
 
-#### Scenario: Refreshing the upstream pin
+#### Scenario: Candidate verification
 
-- **WHEN** a pinned update regenerates the vendored OpenSpec assets and lock
-- **THEN** the packaged explore-handoff asset retains its contents at `assets/guidance/explore-handoff.md`
+- **WHEN** a candidate source edit is prepared
+- **THEN** it is reparsed and checked for the intended context and preservation of unrelated values before publication
 
-### Requirement: Delegate the first substantive explore answer
+### Requirement: Safe filesystem identity and cross-cache serialization
 
-Unless the user has suspended delegation, the addendum SHALL direct the selected model to gather evidence and start `subagent_codex` for the first substantive answer, passing the user’s request verbatim in its original language subject to secret redaction, together with the evidence pack. It SHALL request a read-only chat answer in the user’s language. For this handoff it SHALL override “The Stance” and “Planning a Change” and preserve every other explore guardrail.
+The context manager SHALL validate workspace/config containment and filesystem identity and reject unsafe symlink or reparse targets, non-regular configuration files, and ambiguous hard-linked configs. Writes to the same canonical project/config identity MUST share serialization across Host processes even when their runtime cache roots differ.
 
-#### Scenario: A user asks for a preliminary solution
+#### Scenario: Unsafe target
 
-- **WHEN** a user asks explore how a change could work and has not suspended delegation
-- **THEN** the selected model gathers evidence and sends the request and pack to Codex before offering a solution
-- **AND** the deliverable is a chat answer in the user’s language, and neither model implements the change
+- **WHEN** the selected config or its resolution involves an unsafe link, reparse target, non-regular file, or ambiguous hard link
+- **THEN** synchronization reports the unsafe target and performs no config replacement
 
-#### Scenario: A pure fact lookup can be answered directly
+#### Scenario: Differing cache roots
 
-- **WHEN** the user asks only for a fact that can be checked in the workspace
-- **THEN** the selected model may answer directly without starting a Codex child
+- **WHEN** two Hosts with different `cacheDir` values synchronize the same config
+- **THEN** they share the project/config lock and recheck source state after acquiring it
 
-### Requirement: Explore evidence packs contain only sourced material
+#### Scenario: Separate projects
 
-The addendum SHALL require three sections in the pack. `Facts` MUST contain one claim per line, anchored to `path:line-line`, a command with its observable output, or a quote. Each `Constraints` entry MUST name its source. `Open questions` MUST contain questions only. The pack MUST exclude analysis, recommendations, preferences, rankings, option comparisons, proposed designs, and claims that cannot be rechecked from the workspace.
+- **WHEN** sessions synchronize different projects
+- **THEN** each attempt remains bound to its own authorized workspace and config
+- **AND** no project's content or status is published as the other's result
 
-#### Scenario: Evidence leaves a design choice unresolved
+### Requirement: Backup before atomic context publication
 
-- **WHEN** workspace evidence establishes the current behavior and the user has left a design choice open
-- **THEN** the pack records the behavior with its anchor, lists any constraints with their sources, and expresses the unresolved choice as a question without suggesting or ranking answers
+Before replacing a config, the context manager SHALL preserve its exact original bytes in a content-addressed backup at `<cacheRoot>/project-context/<workspace-key>/<config-key>/backups/<content-hash>.yaml` and maintain ownership metadata. It MUST validate backup ownership and content, stage safely, and replace atomically after rechecking source bytes, target identity, containment, cancellation, and session binding. A changed source MUST be revalidated rather than overwritten from stale input.
 
-### Requirement: Attribute explore answers to their author
+#### Scenario: Successful update
 
-The addendum SHALL direct the selected model to present the returned Codex answer verbatim beneath one line naming Codex. If Codex fails or returns no usable answer, the addendum itself SHALL direct the selected model to report the failure and give its own answer in the user’s language, including when `alwaysOn: false`. It MUST forbid attributing fallback work to Codex.
+- **WHEN** a validated context change is published
+- **THEN** the original config bytes have a verified content-addressed backup and ownership metadata
+- **AND** the config replacement is atomic
 
-#### Scenario: Codex returns a usable answer
+#### Scenario: Existing backup
 
-- **WHEN** the Codex child returns its final answer
-- **THEN** the user sees one line naming Codex followed by the exact returned text
+- **WHEN** the expected backup path already exists
+- **THEN** synchronization verifies its ownership and content before reuse
+- **AND** conflicting or unrelated content is not overwritten
 
-#### Scenario: The selected model supplies a fallback answer
+#### Scenario: Backup or metadata failure
 
-- **WHEN** the child returns no usable answer
-- **THEN** the selected model reports the failure, identifies the answer it gives as its own, and gives no Codex attribution
+- **WHEN** the required backup or ownership metadata cannot be safely preserved
+- **THEN** the config remains unchanged and synchronization reports the failure
 
-#### Scenario: Codex fails with the always-on section disabled
+#### Scenario: Concurrent user edit
 
-- **GIVEN** `alwaysOn: false` and the explore addendum is loaded
-- **WHEN** the Codex child fails
-- **THEN** the selected model reports the failure in one line and gives its own answer in the user’s language without attributing it to Codex
+- **WHEN** source bytes or target identity change before replacement
+- **THEN** the manager rereads and revalidates within the remaining bound or reports a retryable failure
+- **AND** it does not replace the changed config using the stale candidate
 
-### Requirement: Continue substantive explore follow-ups with a fresh Codex call
+#### Scenario: Atomic replacement unavailable
 
-Unless the user has suspended delegation, the addendum SHALL direct the selected model to start a fresh `subagent_codex` call with the prior answer and the new request for a substantive follow-up to a delegated answer, because the native Codex tool executes one task per call and accepts no continuation. After `stop change delegation` or `normal mode`, it SHALL direct the selected model to answer for the rest of the session without calling `subagent_codex`.
+- **WHEN** the filesystem cannot safely complete replacement
+- **THEN** the original config remains intact
+- **AND** the manager does not delete it first to emulate an atomic write
 
-#### Scenario: The user asks Codex to revise its answer
+### Requirement: Bounded optional pre-step synchronization
 
-- **WHEN** the user supplies a new constraint and asks how it changes the preliminary solution without suspending delegation
-- **THEN** the selected model starts a fresh `subagent_codex` call carrying the prior answer and the new request
+The plugin SHALL use an optional Host `agent/pre-step` hook to await one context synchronization attempt bounded to five seconds before `next()`. It MUST re-resolve the session's workspace for each step, perform no CLI or network operation for context sync, and continue the agent step after every synchronization failure. Timeout, cancellation, workspace switching, and disposal MUST prevent stale or late publication.
 
-#### Scenario: The user suspends delegation after the first Codex answer
+#### Scenario: Eligible step
 
-- **GIVEN** Codex has returned the first substantive answer
-- **WHEN** the user says `stop change delegation` or `normal mode` and then asks a substantive follow-up
-- **THEN** the selected model gives its own answer without starting another `subagent_codex` call
+- **WHEN** an agent step begins in an eligible project
+- **THEN** the hook awaits one bounded synchronization attempt before calling `next()`
 
-### Requirement: Redact secrets on every explore handoff message
+#### Scenario: Timeout or failure
 
-The addendum SHALL require redaction before every `subagent_codex` call, including the initial prompt and every fresh follow-up call. The selected model MUST replace credentials, tokens, keys, and secret values with synthetic markers wherever they occur in the outgoing message and identify each redaction to the user without revealing the value.
+- **WHEN** lock waiting, reading, validation, backup, or publication cannot finish within five seconds or fails
+- **THEN** the hook reports the result and calls `next()` without blocking the agent step
+- **AND** detached work cannot later publish the abandoned candidate
 
-#### Scenario: A token first appears in a follow-up
+#### Scenario: CLI unavailable or offline
 
-- **GIVEN** the initial handoff contained no token
-- **WHEN** the user includes an API token for the first time in a substantive follow-up and delegation has not been suspended
-- **THEN** the fresh `subagent_codex` call contains a synthetic marker in place of every occurrence of the token and otherwise preserves the user’s wording
-- **AND** the selected model tells the user that it redacted the API token without repeating its value
+- **WHEN** no OpenSpec runtime is selected or network access is unavailable
+- **THEN** an otherwise eligible context synchronization can proceed without invoking the CLI or contacting a network service
 
-### Requirement: Final implementation-conformance task in packaged guidance
+#### Scenario: Optional hook absent
 
-The task-lane guidance appended to `openspec-propose`, `openspec-update-change`, and
-`openspec-apply-change` SHALL require every change plan to end with a serial task that checks the
-delivered implementation against proposal goals, design decisions, and every delta-spec
-requirement and scenario, records concrete code and test/check evidence, and fixes discrepancies
-before the task closes.
+- **WHEN** the Host does not expose the optional pre-step hook
+- **THEN** the plugin remains mounted and reports synchronization unavailable
+- **AND** it does not replace the hook with panel-driven writes or prompt loading
 
-#### Scenario: Loaded task skills require the final task
+#### Scenario: Workspace switch
 
-- **WHEN** the model or a user loads `openspec-propose`, `openspec-update-change`, or
-  `openspec-apply-change`
-- **THEN** the loaded plugin guidance requires a final serial conformance task covering proposal
-  goals, design decisions, every delta-spec requirement and scenario, code and test/check evidence,
-  and repair of every discrepancy
+- **WHEN** a session switches workspaces before its next step or during pending synchronization
+- **THEN** the next attempt resolves the new workspace
+- **AND** the obsolete binding cannot publish a late config change or current status
 
-### Requirement: Packaged conformance rule is portable
+#### Scenario: Cancellation or disposal
 
-The conformance rule MUST remain in the plugin-owned task-lane guidance asset outside
-`assets/openspec` and MUST NOT require a project-local `openspec/config.yaml` entry. A pinned
-OpenSpec asset update MUST preserve the rule while keeping vendored bytes matched to the lock.
+- **WHEN** an attempt is cancelled or the plugin is disposed before publication
+- **THEN** that attempt cannot subsequently replace the config or publish successful completion
 
-#### Scenario: Works without project-local config
+### Requirement: Observable context status without panel writes
 
-- **WHEN** a workspace has no custom rule in `openspec/config.yaml` for implementation conformance
-- **THEN** the packaged guidance still states the mandatory final task
+The plugin SHALL expose context synchronization status as `updated`, `unchanged`, `skipped`, `error`, `unavailable`, or `not-checked`, bound to the relevant session/project/config and accompanied by a reason where needed. Panel reads, browsing, Retry, and composer draft insertion MUST remain observational with respect to context.
 
-#### Scenario: Pinned refresh preserves the rule
+#### Scenario: Before first attempt
 
-- **WHEN** the pinned OpenSpec update step regenerates the vendored assets and the lock
-- **THEN** the task-lane guidance asset remains outside `assets/openspec`, keeps the conformance
-  rule, and the vendored bytes still match the lock
+- **WHEN** no synchronization attempt has occurred for the current binding
+- **THEN** status is not-checked rather than an inferred success
+
+#### Scenario: Result observed
+
+- **WHEN** a bounded attempt finishes
+- **THEN** the panel can display its corresponding status and reason independently of runtime and skill availability
+
+#### Scenario: Panel browsing or draft insertion
+
+- **WHEN** the user browses, retries a read, or fills an Explore, Propose, or Apply draft
+- **THEN** no context synchronization write is triggered
+
+#### Scenario: Context conflict
+
+- **WHEN** a config has a manually edited managed block
+- **THEN** the panel distinguishes the context conflict from missing skills and runtime failure
+- **AND** recovery guidance does not authorize overwriting it
+
+### Requirement: Explore draft collaboration through managed context
+
+The managed block SHALL require two independent drafts for substantive Explore investigations with collaboration active. The lead MUST form its own draft while no Codex answer is present, then start a fresh read-only, text-only `subagent_codex` call with the redacted user task verbatim in its original language and only minimal user-visible context, without lead research or drafts, then merge both drafts against verified evidence.
+
+#### Scenario: Substantive investigation
+
+- **WHEN** official Explore receives a substantive request with collaboration active
+- **THEN** the guidance directs the lead to form its own draft before starting a fresh Codex call or offering a solution
+- **AND** both models independently investigate the repository and form their own drafts
+- **AND** the lead forms its draft while no Codex answer is present
+
+#### Scenario: User-request-only assignment
+
+- **WHEN** the lead prepares the Codex assignment
+- **THEN** it supplies the same user task verbatim in its original language except for secret redaction, framed directly as the user's request
+- **AND** it includes only minimal user-visible conversation context needed to understand the request
+- **AND** it excludes lead-gathered facts, evidence packs, research conclusions, preferred options, rankings, analysis, and the lead's draft
+
+#### Scenario: Independent Codex deliverable
+
+- **WHEN** Codex investigates the request
+- **THEN** it independently inspects the repository and returns its own text draft in the user's language
+- **AND** the draft covers inspected evidence, a proposed solution, alternatives, risks, and unanswered questions
+
+#### Scenario: Read-only boundary
+
+- **WHEN** Codex receives the investigation
+- **THEN** the assignment explicitly prohibits implementation, file writes, installation, report generation, and review verdicts
+- **AND** neither the assignment nor agreement between models authorizes implementation or review approval
+
+#### Scenario: Evidence-based merge
+
+- **WHEN** both independent drafts exist
+- **THEN** the lead compares them against verified evidence and adopts stronger ideas and useful parts from both into one lead-owned proposal
+- **AND** it does not merely average the drafts or defer to either model
+- **AND** material disagreements, trade-offs, and unresolved questions remain visible
+
+#### Scenario: Simple lookup
+
+- **WHEN** the request is a pure fact lookup or minor clarification that leaves the draft unchanged
+- **THEN** the guidance permits a direct lead answer without a Codex call
+
+### Requirement: Fresh redacted handoffs and attributed synthesis
+
+The managed block SHALL require fresh `subagent_codex` calls for substantive follow-ups with the new user request and only minimal user-visible context, redacted on every call. It MUST forbid accumulated lead research, drafts, and `send_message` continuation; require independent lead revision before merging; and present the complete usable Codex draft verbatim before separately identified lead synthesis and adopted Codex ideas. Model selection MUST remain native-route configuration.
+
+#### Scenario: Substantive follow-up
+
+- **WHEN** a new user request materially changes the draft and collaboration remains active
+- **THEN** the guidance requires a fresh call carrying that request verbatim in its original language after secret redaction and only minimal user-visible context needed to understand it
+- **AND** it excludes accumulated lead facts, evidence packs, research conclusions, preferred options, rankings, analysis, and drafts
+- **AND** the lead first independently revisits its own draft while no new Codex answer is present, then starts the fresh call and compares and merges after both revised drafts exist
+
+#### Scenario: No continuation messaging
+
+- **WHEN** collaboration continues with another substantive request
+- **THEN** the guidance requires a fresh `subagent_codex` call and prohibits continuation through `send_message`
+
+#### Scenario: Secret in request or minimal context
+
+- **WHEN** an initial or follow-up request or its minimal conversation context contains credentials, tokens, keys, or secrets
+- **THEN** every outgoing occurrence is replaced with a synthetic marker
+- **AND** the visible reply explicitly tells the user which categories were redacted without exposure of their values
+
+#### Scenario: Usable contribution
+
+- **WHEN** both independent drafts exist and Codex's draft is usable
+- **THEN** the complete Codex draft is presented verbatim in chat beneath a line naming Codex
+- **AND** the lead's separately identified merged proposal or report introduction follows and states which material Codex ideas were adopted
+- **AND** verified evidence, proposals, and open questions remain distinct
+- **AND** lead synthesis and reports are never attributed to Codex
+
+#### Scenario: Unavailable Codex
+
+- **WHEN** Codex fails, is unavailable, times out, or returns unusable text
+- **THEN** the guidance directs a brief explanation and an evidence-based lead-only fallback
+- **AND** fallback work is not attributed to Codex
+
+#### Scenario: Native model selection
+
+- **WHEN** the managed guidance requests a Codex call
+- **THEN** it leaves model selection to native route configuration
+
+### Requirement: Explore collaboration suspension and scope
+
+The managed block SHALL recognize `stop explore collaboration`, `stop change delegation`, and `normal mode` as session suspension phrases until explicit resumption. Reinvoking Explore MUST NOT silently resume collaboration. Leaving Explore MUST end the guidance's scope, and page controls MUST remain independent.
+
+#### Scenario: Suspended follow-up
+
+- **WHEN** the user suspends collaboration and later asks a substantive Explore follow-up
+- **THEN** the guidance directs a lead-authored answer without another Codex call
+
+#### Scenario: Reinvocation
+
+- **WHEN** Explore is invoked again during suspension
+- **THEN** collaboration remains suspended until an explicit resume request
+
+#### Scenario: Another workflow
+
+- **WHEN** the user moves from Explore to implementation or another workflow
+- **THEN** the context block does not authorize collaboration or report writes for that work
+
+### Requirement: Optional reports respect effective answer-page policy
+
+The managed block SHALL describe optional report/prototype use through the effective `answer-me-with-html` skill, preserving local precedence and independent page controls. Report writes MUST require compatible offline, confined-write, bounded-prototype behavior. Missing or incompatible rendering MUST preserve the chat answer without bypass writes or missing or stale report links.
+
+#### Scenario: Compatible report
+
+- **WHEN** a report is eligible and the effective answer-page skill is compatible
+- **THEN** the lead follows that skill's rendering policy and presents the merged proposal as lead-authored synthesis
+- **AND** the report may distinguish Codex's draft contribution without attributing the synthesis or report to Codex
+- **AND** a permitted lead-only fallback remains identified as lead-authored
+
+#### Scenario: Incompatible local override
+
+- **WHEN** a local answer-page override lacks the required boundaries
+- **THEN** its precedence is preserved
+- **AND** the lead answers in chat without invoking the renderer to bypass it
+
+#### Scenario: Suspended pages
+
+- **WHEN** automatic pages are suspended
+- **THEN** an ordinary follow-up remains in chat without rewriting or presenting the report
+- **AND** an explicit one-reply report request does not resume automatic pages
+
+#### Scenario: Later substantive reply after a one-reply report
+
+- **WHEN** automatic pages are suspended after an explicit one-reply report and a later substantive reply does not request a page
+- **THEN** the reply remains text-only in chat
+- **AND** the report files, card, and links are not updated or presented
+
+#### Scenario: Rendering failure
+
+- **WHEN** permitted rendering attempts fail
+- **THEN** the current answer remains in chat
+- **AND** an earlier report is not presented as the current result
+
+### Requirement: Persistent page suspension through managed context
+
+The managed block SHALL persist an acknowledged `stop answer pages` control in a session-scoped marker under `<workspace>/.tmp/answers/.controls/`, keyed by `DSH_SESSION_ID`, and MUST consult it before every later report write, card, or link. An explicit one-reply page request renders only that reply and leaves the marker intact.
+
+#### Scenario: Context reset keeps suspension
+
+- **WHEN** a later reply in the same session no longer has the original control message in context
+- **THEN** the lead checks the session-scoped marker before planning a report
+- **AND** an existing marker keeps the reply text-only without report rewrites, cards, or links
+
+#### Scenario: One-reply request does not clear suspension
+
+- **WHEN** an explicit one-reply page request is served during suspension
+- **THEN** the marker remains and later replies still obey the suspension
+
+### Requirement: Confined verified illustrative reports
+
+The managed report guidance SHALL restrict lead-authored drafts, HTML, and renderer state to `<workspace>/.tmp/answers/`, with containment checks and sanitization of visible and embedded source. It MUST require project-faithful, synthetic, labelled prototypes with bounded predetermined states where useful, and verification before claiming successful presentation. It MUST NOT authorize implementation or Codex writes.
+
+#### Scenario: Report preparation
+
+- **WHEN** an eligible report is prepared
+- **THEN** paths are checked against escaping symlinks, renderer state stays under `.tmp/answers/.am`, update checks are disabled, input/output are explicit, and automatic opening is disabled
+
+#### Scenario: Visible proposal
+
+- **WHEN** interaction helps assess a proposal
+- **THEN** the lead inspects existing components and tokens and uses standard report components or at most one bounded HTML/CSS prototype
+- **AND** prototype states use synthetic data, proposal labels, keyboard access, scoped animation, and reduced-motion support without authored scripts, external resources, requests, persistence, or real actions
+
+#### Scenario: Internal proposal
+
+- **WHEN** the investigation has no meaningful visible interaction
+- **THEN** the report uses diagrams or text without inventing an interface
+
+#### Scenario: Verification
+
+- **WHEN** inspection capabilities are available
+- **THEN** the lead checks opening, readability, fidelity, clipping, overlap, demonstrated states, and the return path and corrects and rechecks defects
+
+#### Scenario: Limited verification
+
+- **WHEN** interaction cannot be verified
+- **THEN** the lead prefers a verified static storyboard and discloses remaining limits
+- **AND** file generation alone is not claimed as visual acceptance
+
+#### Scenario: Refinement
+
+- **WHEN** the same investigation materially changes
+- **THEN** an eligible report reuses its paths and is verified again
+- **AND** staged replacement preserves earlier successful output on failure without presenting it as current
+
+### Requirement: Removal preserves context and user ownership
+
+Disabling or uninstalling the plugin SHALL stop context synchronization and prevent late writes while preserving managed project context, content-addressed backups, ownership metadata, and user/project skills. It MUST NOT perform automatic context rollback or blanket skill cleanup.
+
+#### Scenario: Plugin removed
+
+- **WHEN** the plugin is disabled or uninstalled
+- **THEN** existing managed blocks and backups remain
+- **AND** pending synchronization cannot publish after disposal
+
+#### Scenario: Existing user skills
+
+- **WHEN** migration finds project or global `openspec-*` skills
+- **THEN** it preserves them and reports relevant availability or overrides without deleting them
+
+### Requirement: Plugin settings rulebook
+
+The plugin SHALL expose a read-only rulebook on its DSH Plugins row configuration page for setup and direct-bundle installations. It SHALL show plugin-owned rules for Explore, Propose, Apply, and Archive, the exact managed Explore block, synchronization policy, and current runtime values. Reads and retries MUST require no live session, cause no side effects, and report missing or unavailable data.
+
+#### Scenario: Settings available for both installation forms
+
+- **WHEN** the user opens the OpenSpec row's configure page through either supported bundle
+- **THEN** `plugins.row.config` renders the rulebook for `@dsh-studio/setup#dsh-studio-openspec` and `@dsh-studio/plugin-openspec#dsh-studio-openspec`
+- **AND** it reads `/api/plugins/dsh-studio-openspec/rules` without requiring a live session
+
+#### Scenario: Explore exact block and scope
+
+- **WHEN** the rulebook displays Explore
+- **THEN** it identifies `openspec-explore`, `custom=true`, source `managed project context`, and target `openspec/config.yaml context (openspec/config.yml only when config.yaml is absent)`
+- **AND** it displays the full exact block used by synchronization, including `<!-- dsh-studio:openspec-explore:begin -->`, `policy-revision: 1`, and `<!-- dsh-studio:openspec-explore:end -->`
+- **AND** it explains Explore-only scope, existing-project eligibility, source preservation and rejections, bounded pre-step synchronization, backups and removal, and independent lead and Codex drafts merged by the lead
+- **AND** it identifies the literal draft `/openspec-explore ` including its trailing space without inserting or submitting it
+- **AND** it identifies the block as managed policy rather than the current contents of a project's entire configuration file or proof of synchronization
+
+#### Scenario: Propose remains official-only
+
+- **WHEN** the rulebook displays Propose
+- **THEN** it identifies `openspec-propose`, `custom=false`, source `none`, and literal draft `/openspec-propose ` including its trailing space
+- **AND** it states that there are no plugin-owned workflow instructions and the Explore block is inactive
+- **AND** it explains preserved official workflow behavior, normal user/project skill precedence, and draft non-submission
+
+#### Scenario: Apply remains official-only
+
+- **WHEN** the rulebook displays Apply
+- **THEN** it identifies `openspec-apply-change`, `custom=false`, source `none`, and literal draft `/openspec-apply-change <name>`
+- **AND** it states that there are no plugin-owned workflow instructions and the Explore block is inactive
+- **AND** it explains preserved official workflow behavior and normal user/project skill precedence, draft availability only for incomplete changes, non-submission, and retained archive gates
+
+#### Scenario: Archive remains official-only with retained safeguards
+
+- **WHEN** the rulebook displays Archive
+- **THEN** it identifies `openspec-archive-change`, `custom=false`, source `none`, and the Panel Archive action without a composer draft
+- **AND** it states that there are no plugin-owned workflow instructions and the Explore block is inactive, preserving official workflow behavior and normal user/project skill precedence
+- **AND** it explains that Archive is the only panel-initiated project write and requires a completed change, current artifacts, current whole-spec PASS, and user-clicked authorization
+- **AND** it states that the agent archive gate remains in force
+
+#### Scenario: Synchronization policy is visible
+
+- **WHEN** the rulebook data is available
+- **THEN** it shows policy revision 1 and the optional Host `agent/pre-step` synchronization hook before `next()`
+- **AND** it shows the five-second timeout, five-minute success recheck, and 30-second failure backoff
+
+#### Scenario: Runtime summary is observational
+
+- **WHEN** the rulebook displays current runtime state
+- **THEN** it shows phase, selected executable, version, source, private cache path, `autoInstall`, `updateIntervalHours`, exposure, and `lastError`
+- **AND** it offers no runtime configuration editing and does not acquire or refresh the runtime
+
+#### Scenario: Reading and retrying have no triggers
+
+- **WHEN** the user opens or retries the settings page, or the rules route is read directly
+- **THEN** the operation requires no live session and does not read or write project configuration, edit rules, install or update skills or runtime, or trigger context synchronization
+- **AND** it neither inserts nor submits composer drafts, executes Archive, nor adds model prompt text
+
+#### Scenario: Rulebook data is missing or unavailable
+
+- **WHEN** the rules route or required rulebook data is missing or unavailable
+- **THEN** the page shows an explicit error with Retry rather than an empty rulebook or a claim that no custom instructions exist
+- **AND** Retry repeats only the read-only request without runtime acquisition, refresh, setup, or synchronization

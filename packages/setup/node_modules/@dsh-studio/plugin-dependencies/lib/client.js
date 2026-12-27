@@ -412,7 +412,19 @@ window.__ModuleLoader__.load({
         return void 0;
       const path = value.path === void 0 ? void 0 : stringValue(value.path);
       if (value.path !== void 0 && path === void 0) return void 0;
-      return path === void 0 ? { state } : { state, path };
+      const version = value.version === void 0 ? void 0 : stringValue(value.version);
+      if (value.version !== void 0 && version === void 0) return void 0;
+      const source = value.source === void 0 ? void 0 : stringValue(value.source);
+      if (value.source !== void 0 && source === void 0) return void 0;
+      const detail = value.detail === void 0 ? void 0 : stringValue(value.detail);
+      if (value.detail !== void 0 && detail === void 0) return void 0;
+      return {
+        state,
+        ...path === void 0 ? {} : { path },
+        ...version === void 0 ? {} : { version },
+        ...source === void 0 ? {} : { source },
+        ...detail === void 0 ? {} : { detail }
+      };
     }
     function decodeRow(value) {
       if (!isRecord(value)) return void 0;
@@ -537,6 +549,11 @@ window.__ModuleLoader__.load({
     // packages/plugin-dependencies/src/client/page.tsx
     var import_jsx_runtime = require("react/jsx-runtime");
     function presenceText(presence, t) {
+      if (presence.detail !== void 0) return presence.detail;
+      if (presence.state === "installed" && presence.version !== void 0) {
+        const source = presence.source === "external" ? t("env.runtimeExternal") : t("env.runtimeManaged");
+        return t("env.runtime", { version: presence.version, source });
+      }
       if (presence.state === "installed") {
         return presence.path === void 0 ? t("presence.installed") : t("presence.installedAt", { path: presence.path });
       }
@@ -572,6 +589,18 @@ window.__ModuleLoader__.load({
         })}`;
       }
       const presence = row.presence;
+      if (presence?.detail !== void 0) {
+        if (presence.state === "installed" && presence.version !== void 0) {
+          const source = presence.source === "external" ? t("env.runtimeExternal") : t("env.runtimeManaged");
+          const warning = presence.detail.includes("Update warning:") ? ` \xB7 ${t("env.runtimeWarning")}` : "";
+          return `${t("env.runtime", { version: presence.version, source })}${warning}`;
+        }
+        return presence.detail;
+      }
+      if (presence?.state === "installed" && presence.version !== void 0) {
+        const source = presence.source === "external" ? t("env.runtimeExternal") : t("env.runtimeManaged");
+        return t("env.runtime", { version: presence.version, source });
+      }
       if (presence?.state === "installed") {
         return presence.path === void 0 ? t("env.presenceFound") : t("env.presencePath", { path: presence.path });
       }
@@ -1352,6 +1381,10 @@ window.__ModuleLoader__.load({
       "env.presenceFound": "presence \xB7 found on this machine",
       "env.presenceAbsent": "presence \xB7 not found at the declared locations",
       "env.presenceUnknown": "presence \xB7 could not check the declared locations",
+      "env.runtime": "runtime {version} \xB7 {source}",
+      "env.runtimeManaged": "plugin-managed",
+      "env.runtimeExternal": "external override",
+      "env.runtimeWarning": "update warning",
       "prompt.title": "Prompt",
       "prompt.preview": "Preview prompt",
       "prompt.hide": "Hide prompt",

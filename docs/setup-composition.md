@@ -41,10 +41,12 @@ Each plugin therefore stays independently installable, while the setup bundle re
 self-contained package.
 
 A plugin may itself have runtime dependencies — the lazy MCP bundle depends on
-`@modelcontextprotocol/client`. pnpm does not install a bundled dependency's own dependencies, so
-the generator hoists every plugin's runtime `dependencies` into the setup manifest's regular
-`dependencies` (outside `bundleDependencies`). The profile install then fetches them, including
-the MCP client SDK tree, from the registry.
+`@modelcontextprotocol/client`, and the OpenSpec bundle depends on `fflate` and `yaml`. pnpm does not
+install a bundled dependency's own dependencies, so the generator hoists every plugin's runtime
+`dependencies` into the setup manifest's regular `dependencies` (outside `bundleDependencies`). The
+profile install then fetches them, including the MCP client SDK tree, from the registry. The OpenSpec
+plugin reuses the existing `fflate` and `yaml` production versions; they ship inside the existing
+plugin package and setup delivery, adding no package, row, market entry, or install script.
 
 A linked checkout skips that profile install, so its vendored copy resolves a registry-only runtime
 dependency from the checkout's own root install instead. The repository therefore declares

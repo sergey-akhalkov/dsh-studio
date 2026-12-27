@@ -1,7 +1,8 @@
 import { execFile, spawn } from 'node:child_process';
 import { readdirSync, realpathSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { currentOpenSpecCli } from './cli-context.js';
 /** Time one `openspec list` call may take before its process tree is killed. */
 export const LIST_TIMEOUT_MS = 60_000;
 /** Time one `openspec archive` call may take before its process tree is killed. */
@@ -45,8 +46,8 @@ export function proposalWhy(proposal) {
 }
 /** No OpenSpec root exists in the session workspace itself. */
 export const NO_LOCAL_ROOT_MESSAGE = 'No workspace-local OpenSpec root was found. Run `openspec init --tools none` in the workspace root first.';
-/** The documented CLI prerequisite is missing from PATH. */
-export const MISSING_CLI_MESSAGE = 'The OpenSpec CLI (`openspec`) was not found on PATH. Install it with `npm install -g @fission-ai/openspec`.';
+/** No selected OpenSpec runtime is available for this operation. */
+export const MISSING_CLI_MESSAGE = 'No usable OpenSpec runtime is selected. Wait for the plugin-managed runtime to become ready, or fix the configured executable, then retry.';
 /** The CLI call exceeded its bound. */
 export const TIMEOUT_MESSAGE = `\`openspec list\` did not finish within ${String(LIST_TIMEOUT_MS / 1000)} seconds.`;
 /** The CLI output is not the documented JSON shape. */
@@ -68,29 +69,6 @@ function isRecord(value) {
 }
 function isStatus(value) {
     return value === 'no-tasks' || value === 'complete' || value === 'in-progress';
-}
-/** Whether the CLI name resolves through PATH (PATHEXT aware on Windows). */
-export function cliOnPath() {
-    const path = process.env.PATH;
-    if (path === undefined)
-        return false;
-    const extensions = process.platform === 'win32'
-        ? (process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter((entry) => entry !== '')
-        : [''];
-    for (const directory of path.split(delimiter)) {
-        if (directory === '')
-            continue;
-        for (const extension of extensions) {
-            try {
-                if (statSync(join(directory, `openspec${extension}`)).isFile())
-                    return true;
-            }
-            catch {
-                // Try the next candidate.
-            }
-        }
-    }
-    return false;
 }
 /** Compare the CLI's reported root with the workspace, canonicalizing both. */
 function sameRoot(reported, workspace) {
@@ -163,34 +141,18 @@ function nullRootOutput(stdout) {
         return false;
     }
 }
-/**
- * Quote one argument for the Windows `cmd.exe /c` command line.
- *
- * cmd re-parses the line it receives, so a CLI-reported name containing `&`,
- * `|`, `<`, `>` or `^` would otherwise run as a separate command. Double
- * quotes make every metacharacter literal; a `"` cannot occur in a Windows
- * file name, and doubling it follows the usual cmd convention anyway.
- */
-function windowsArgument(value) {
-    return `"${value.replaceAll('"', '""')}"`;
-}
 /** Run one bounded `openspec` CLI call and return its stdout. */
 function runCli(workspace, args, label, timeout = {
     ms: LIST_TIMEOUT_MS,
     message: TIMEOUT_MESSAGE,
-}) {
+}, executable) {
     const windows = process.platform === 'win32';
-    const file = windows ? (process.env.ComSpec ?? 'cmd.exe') : 'openspec';
-    // Every request-derived name is a quoted token: no shell metacharacter in a
-    // CLI-reported name can execute a second command.
-    const command = windows
-        ? ['/d', '/s', '/c', `openspec ${args.map(windowsArgument).join(' ')}`]
-        : [...args];
     return new Promise((resolve, reject) => {
-        const child = spawn(file, command, {
+        const child = spawn(executable, [...args], {
             cwd: workspace,
             stdio: ['ignore', 'pipe', 'pipe'],
-            ...(windows ? { windowsHide: true, windowsVerbatimArguments: true } : { detached: true }),
+            windowsHide: windows,
+            ...(!windows ? { detached: true } : {}),
         });
         let stdout = '';
         let stderr = '';
@@ -233,7 +195,7 @@ function runCli(workspace, args, label, timeout = {
             if (timedOut)
                 return;
             finish(() => reject(new Error(error.code === 'ENOENT'
-                ? MISSING_CLI_MESSAGE
+                ? `The selected OpenSpec runtime executable was not found: ${executable}`
                 : `\`openspec ${label}\` could not run: ${error.message}`)));
         });
         child.on('close', (code) => {
@@ -257,8 +219,8 @@ function runCli(workspace, args, label, timeout = {
  * Run one bounded `openspec` JSON call against the workspace's own root and
  * return its parsed body.
  *
- * The workspace must carry a local `openspec/` root and the CLI must resolve
- * through PATH; both are refused before spawning. The reported root is checked
+ * The workspace must carry a local `openspec/` root and the operation must
+ * have an immutable selected runtime; both are refused before spawning. The reported root is checked
  * against the workspace, so an ancestor or declared store root is refused too.
  * @param workspace - absolute session working directory.
  * @param args - CLI arguments after `openspec`.
@@ -267,6 +229,7 @@ function runCli(workspace, args, label, timeout = {
  * @throws a readable error for a missing CLI, no local root, a timeout, or malformed output.
  */
 export async function runOpenSpecJson(workspace, args, label, rootOf = reportedRoot) {
+    const selection = currentOpenSpecCli();
     let isDirectory = false;
     try {
         isDirectory = statSync(join(workspace, 'openspec')).isDirectory();
@@ -276,9 +239,9 @@ export async function runOpenSpecJson(workspace, args, label, rootOf = reportedR
     }
     if (!isDirectory)
         throw new Error(NO_LOCAL_ROOT_MESSAGE);
-    if (!cliOnPath())
+    if (selection === undefined)
         throw new Error(MISSING_CLI_MESSAGE);
-    const output = await runCli(workspace, args, label);
+    const output = await runCli(workspace, args, label, undefined, selection.executable);
     let parsed;
     try {
         parsed = JSON.parse(output);
@@ -300,6 +263,7 @@ export async function runOpenSpecJson(workspace, args, label, rootOf = reportedR
  * @throws a readable error for a missing CLI, no local root, a timeout, or a failed archive.
  */
 export async function archiveWorkspaceChange(workspace, name) {
+    const selection = currentOpenSpecCli();
     // cmd.exe expands `%VAR%` even inside quotes, so a CLI-reported name that is
     // not a plain slug must be refused before it reaches the shell.
     requireSafeCliName(name, 'change');
@@ -312,12 +276,12 @@ export async function archiveWorkspaceChange(workspace, name) {
     }
     if (!isDirectory)
         throw new Error(NO_LOCAL_ROOT_MESSAGE);
-    if (!cliOnPath())
+    if (selection === undefined)
         throw new Error(MISSING_CLI_MESSAGE);
     await runCli(workspace, ['archive', name, '--yes'], 'archive', {
         ms: ARCHIVE_TIMEOUT_MS,
         message: ARCHIVE_TIMEOUT_MESSAGE,
-    });
+    }, selection.executable);
 }
 function isMissing(error) {
     const code = error?.code;
@@ -836,7 +800,7 @@ function defaultGitRunner(args, cwd) {
 /**
  * List the workspace's changes with the file facts the panel renders.
  *
- * `changes` stays the active-only legacy list the apply picker reads; archived
+ * `changes` stays the active-only list; archived
  * rows travel only in `archived`, and `counts` makes the root header complete
  * before the Specs segment has ever loaded.
  * @param workspace - absolute session working directory.

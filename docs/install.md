@@ -179,7 +179,8 @@ The installer also installs and enables the official `@deepseek-ai/dsh-subagent-
 bundle at the running DSH version (declared under `installBundles.registry` in [`dsh.json`](../dsh.json)).
 It registers the `subagent-codex` row, the native `codex` subagent provider, and the
 `subagent_codex` tool, and supplies its own pinned Codex CLI payload; native Codex login and
-settings remain authoritative. The OpenSpec change-delegation guidance calls `subagent_codex`. The setup bundle does not depend on or
+settings remain authoritative. The OpenSpec Explore context guidance calls `subagent_codex` for
+substantive Explore investigations. The setup bundle does not depend on or
 vendor the native plugin, so a standalone setup install enables **Codex subagent** separately from
 the Plugins page (or `dsh plugin add @deepseek-ai/dsh-subagent-codex@<dshVersion>`). A registry
 bundle already pinned to another DSH version is updated to the running runtime version. Installing it
@@ -718,24 +719,59 @@ for the retired setup row ids, their inert override rule, and the manual verific
 
 ## OpenSpec
 
-The setup ships the six core OpenSpec skills from `@dsh-studio/plugin-openspec`. The catalog lists them
-in every session, a skill body loads only when invoked, and the skills work on the workspace's own
-`openspec/` root.
+The setup ships `@dsh-studio/plugin-openspec`, which manages the official standalone OpenSpec CLI
+privately in a per-user cache. It selects the newest complete stable official release for the host
+platform, verifies the archive against upstream `SHA256SUMS`, probes `--version`, keeps immutable
+versioned copies and a last-good selection, and checks for updates periodically. No global npm
+installation is required, and there is no automatic npm fallback; an existing global npm OpenSpec
+1.15.0 installation and its shims are left untouched. See [openspec.md](openspec.md) for the cache
+locations and retention/recovery behavior.
 
-Prerequisite: the `openspec` CLI must be on the PATH of the Harness process. Install the pinned
-release yourself; the setup does not install runtime prerequisites:
+Accepted executable selections: Windows x64/arm64, macOS x64/arm64, and Linux x64/arm64 on glibc or
+musl. The row accepts `autoInstall` (default `true`), an absolute `cacheDir`, an absolute native
+`executable` override (not a shell shim), and `updateIntervalHours` (1–168, default 6). The obsolete
+`alwaysOn` value is tolerated with one diagnostic and has no effect.
 
-```sh
-npm install -g @fission-ai/openspec@1.15.0
-```
+The plugin registers no OpenSpec skills, skill provider, alias or replacement command, always-on
+prompt section, or root-guidance prompt loader, and the `/openspec-apply` picker is removed. Official
+OpenSpec workflow skills are independent upstream/user/project skills: install and update them
+explicitly through official upstream OpenSpec tooling. Normal user/project precedence applies; the
+panel reports missing skills and local overrides and never auto-repairs them.
+For example, after the managed CLI is ready, a new DSH terminal can run
+`openspec init --tools dsh --scope project` in the intended workspace to create its `openspec/`
+structure and write the six official skills under `.agents/skills/`. The plugin does not run this
+command for you.
 
-The command's version and the vendored skill version are one upstream record; both are listed in the
-dependency inventory, and validation fails when the command drifts from the vendored assets.
+Host and panel operations use the selected absolute executable. For a managed selection the plugin
+prepends the current managed directory to the Host process `PATH`, so newly launched DSH commands,
+agents, and terminals resolve it; opening a new DSH terminal picks up the current selection. Already
+running shells keep their inherited environment and can still reach retained versions. There are no
+persistent `PATH` or shell-profile edits and no changes to external terminals; shell aliases,
+functions, startup configuration, command caches, or explicit environment overrides can still change
+resolution. An invalid explicit override reports a configuration error without falling back.
 
-Without the CLI, the skills stay listed and every command fails with a "command not found" error.
-First use in a workspace runs `openspec init --tools none` at the workspace root. If the workspace
-already has `.dsh/skills/openspec-*` copies from an earlier skill-installing init, delete them so the
-packaged definitions win. See [openspec.md](openspec.md) for the full workflow and update contract.
+The plugin never creates a missing `openspec/` root or configuration file and never runs
+`openspec init` or `openspec update` automatically. For a workspace with an existing OpenSpec root
+and an existing `openspec/config.yaml` (or `config.yml` only when `config.yaml` is absent), it
+maintains a marked Explore-conditional guidance block in the project `context` field, preserving
+existing context, comments, field order, unrelated values, untouched bytes, BOM, and line endings.
+Ownership metadata and content-addressed backups live under the plugin cache; unsupported YAML,
+unsafe link/file targets, duplicate or incomplete markers, and manually edited or unowned managed
+blocks are rejected without overwriting. Browsing, Retry, and draft insertion never write context.
+
+The plugin contributes one native right-sidebar panel, read-only except authorized `Archive` for a
+completed change with a current whole-spec `PASS` and the existing safeguards. Its `Explore`,
+`Propose`, and `Apply change` actions insert literal composer drafts (`/openspec-explore `,
+`/openspec-propose `, `/openspec-apply-change <name>`) without submitting; there is no picker and no
+new command. The panel reports runtime, Explore context, and official workflow skill diagnostics.
+The plugin row's Plugins-page settings view is a read-only rulebook (the exact Explore context
+block, synchronization facts, runtime summary, and the four workflow rules); it cannot edit
+configuration or install, refresh, or synchronize anything. Runtime options remain profile
+configuration.
+Disabling or uninstalling the plugin leaves the managed context block, its backups and ownership
+metadata, user skills, the runtime cache, and the existing global npm installation in place; no
+automatic rollback or cleanup runs. See [openspec.md](openspec.md) for the full runtime, context,
+collaboration, panel, and manual-restoration contract.
 
 ## Hindsight memory
 
@@ -865,8 +901,9 @@ a take. See [plugins](plugins.md#computer-use-recorder).
 
 - Credentials and provider keys: authenticate in the app; nothing secret is in the repository.
 - Runtime prerequisites such as `uv` for the local Hindsight runtime,
-  `@fission-ai/openspec` for the OpenSpec skills, or Python/Playwright/`ffmpeg` for the
-  huashu-design export scripts: install them yourself; the setup does not run system installers. The
+  or Python/Playwright/`ffmpeg` for the huashu-design export scripts: install them yourself; the
+  setup does not run system installers. The OpenSpec standalone CLI is managed privately by its
+  plugin; official OpenSpec workflow skills are installed separately through upstream tooling. The
   installer's Hindsight phase starts the local daemon when `uv` and a key are available; a missing
   prerequisite warns and skips that phase.
 - Your profile's local overrides: these stay in the profile's own patch file.
@@ -875,6 +912,7 @@ a take. See [plugins](plugins.md#computer-use-recorder).
   [autonomy.md](autonomy.md).
 - Your own agent skills and instructions: they live in `~/.agents` and are consumed independently.
   The setup does ship packaged third-party content: the Ponytail prompt, whose vendored bytes and
-  upstream pin are documented in [ponytail.md](ponytail.md), and the OpenSpec core skills, documented
-  in [openspec.md](openspec.md); the installer additionally installs the pinned third-party bundles
-  described above. Removal steps for every opt-out are in those sections.
+  upstream pin are documented in [ponytail.md](ponytail.md). The OpenSpec plugin no longer ships
+  workflow skills; it manages its standalone CLI privately and its Explore context guidance is
+  documented in [openspec.md](openspec.md). The installer additionally installs the pinned
+  third-party bundles described above. Removal steps for every opt-out are in those sections.

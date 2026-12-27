@@ -102,6 +102,8 @@ export interface CheckOptions {
   readonly budget: CheckBudget
   readonly runtimes: { readonly dsh?: string; readonly node: string }
   readonly presence: PresenceEnvironment
+  /** Observe the selected OpenSpec runtime service; never infer it from PATH. */
+  readonly managedRuntime?: () => Promise<PresenceResult> | PresenceResult
   readonly now?: () => Date
 }
 
@@ -544,12 +546,55 @@ async function evaluateCommit(
 
 async function evaluatePresence(
   row: InventoryRow,
-  environment: PresenceEnvironment,
+  options: CheckOptions,
   deadline: () => number,
 ): Promise<CheckRow> {
   const spec = row.presence
   if (spec === undefined) throw new Error('a presence row needs declared locations')
-  const result = await resolvePresence(spec.command, spec.locations, environment, deadline)
+  let result: PresenceResult
+  if (spec.locations.includes('managed-runtime')) {
+    if (options.managedRuntime === undefined) {
+      result = {
+        state: 'could-not-check',
+        detail:
+          'The OpenSpec runtime service is unavailable, so the selected runtime could not be observed.',
+      }
+    } else {
+      try {
+        result = await options.managedRuntime()
+      } catch (error: unknown) {
+        result = {
+          state: 'could-not-check',
+          detail: `The OpenSpec runtime service could not be observed: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        }
+      }
+    }
+  } else {
+    result = await resolvePresence(spec.command, spec.locations, options.presence, deadline)
+  }
+  if (result.state === 'installed' && spec.locations.includes('managed-runtime')) {
+    const version = result.version ?? 'an unknown version'
+    const source =
+      result.source === 'external'
+        ? 'external executable override'
+        : 'plugin-managed private runtime'
+    return {
+      id: row.id,
+      state: 'installed',
+      current: null,
+      target: null,
+      latest: null,
+      latestPrerelease: false,
+      detail:
+        result.detail ??
+        `OpenSpec ${version} is available (${source}). Use the OpenSpec plugin to change its runtime configuration.`,
+      releaseAvailable: true,
+      releaseUrl: sourceLink(row) ?? null,
+      presence: result,
+    }
+  }
   if (result.state === 'installed') {
     return {
       id: row.id,
@@ -574,8 +619,26 @@ async function evaluatePresence(
       target: null,
       latest: null,
       latestPrerelease: false,
-      detail: 'A declared location could not be read, so absence is not proven. Retry the check.',
+      detail: spec.locations.includes('managed-runtime')
+        ? (result.detail ?? 'The OpenSpec runtime state could not be observed. Retry the check.')
+        : 'A declared location could not be read, so absence is not proven. Retry the check.',
       releaseAvailable: false,
+      releaseUrl: sourceLink(row) ?? null,
+      presence: result,
+    }
+  }
+  if (spec.locations.includes('managed-runtime')) {
+    return {
+      id: row.id,
+      state: 'needs-attention',
+      current: null,
+      target: null,
+      latest: null,
+      latestPrerelease: false,
+      detail:
+        result.detail ??
+        'No usable OpenSpec runtime is selected. Configure or retry the OpenSpec runtime; dashboard refresh never installs it.',
+      releaseAvailable: true,
       releaseUrl: sourceLink(row) ?? null,
       presence: result,
     }
@@ -601,7 +664,7 @@ async function evaluateRow(
 ): Promise<CheckRow> {
   try {
     if (row.shape === 'presence') {
-      return await evaluatePresence(row, options.presence, () => options.budget.remaining())
+      return await evaluatePresence(row, options, () => options.budget.remaining())
     }
     if (row.shape === 'range')
       return await evaluateRange(row, options.budget, options.runtimes, presence)

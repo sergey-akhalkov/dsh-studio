@@ -221,14 +221,6 @@
         goal: bulky command output stays bounded and readable
         mounted:
           skill: rtk
-      - id: openspec
-        label: OpenSpec
-        kind: guidance
-        trigger: the change-delegation rules are assembled or an OpenSpec skill is loaded
-        goal: a change is proposed, applied, and archived by its artifacts
-        mounted:
-          section: dsh-studio:change-delegation
-          skill: openspec-propose
       - id: rust
         label: Rust Playbook
         kind: guidance

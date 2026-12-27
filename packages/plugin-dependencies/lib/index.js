@@ -78,12 +78,82 @@ function registerRoute(ctx, options) {
     const registry = connection?.fetch;
     if (registry === undefined || typeof registry.register !== 'function')
         return false;
-    const host = createDependenciesRoute({ runtimeVersion: resolveRuntimeVersion(), ...options });
+    const host = createDependenciesRoute({
+        runtimeVersion: resolveRuntimeVersion(),
+        ...options,
+        ...(options.managedRuntime === undefined
+            ? { managedRuntime: () => observeOpenSpecRuntime(ctx) }
+            : {}),
+    });
     if (typeof ctx.effect === 'function')
         ctx.effect(() => registry.register(host.route));
     else
         registry.register(host.route);
     return true;
+}
+function isRecord(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+/**
+ * Observe only the selected runtime service. This never starts a download,
+ * refresh, version check, PATH change, or project-context synchronization.
+ */
+function observeOpenSpecRuntime(ctx) {
+    const service = ctx.get('openspecRuntime');
+    if (service === undefined || typeof service.status !== 'function') {
+        return {
+            state: 'could-not-check',
+            detail: 'The OpenSpec runtime service is unavailable. Enable the OpenSpec plugin and retry the check.',
+        };
+    }
+    let status;
+    try {
+        status = service.status();
+    }
+    catch (error) {
+        return {
+            state: 'could-not-check',
+            detail: `The OpenSpec runtime service could not be observed: ${error instanceof Error ? error.message : String(error)}`,
+        };
+    }
+    if (!isRecord(status)) {
+        return {
+            state: 'could-not-check',
+            detail: 'The OpenSpec runtime service returned no readable status. Retry the check.',
+        };
+    }
+    const selection = isRecord(status.selection) ? status.selection : undefined;
+    if (selection !== undefined &&
+        typeof selection.version === 'string' &&
+        typeof selection.executable === 'string') {
+        const source = selection.source === 'external' ? 'external' : 'managed';
+        const warning = typeof status.lastError === 'string' && status.lastError !== ''
+            ? ` Update warning: ${status.lastError}`
+            : '';
+        return {
+            state: 'installed',
+            path: selection.executable,
+            version: selection.version,
+            source,
+            detail: `OpenSpec ${selection.version} is available (${source === 'external' ? 'external executable override' : 'plugin-managed private runtime'}).${warning} Dashboard observation never installs or updates it.`,
+        };
+    }
+    const phase = typeof status.phase === 'string' ? status.phase : 'unavailable';
+    const lastError = typeof status.lastError === 'string' && status.lastError !== '' ? status.lastError : undefined;
+    let detail;
+    if (phase === 'starting' || phase === 'installing' || phase === 'updating') {
+        detail = `The OpenSpec runtime is ${phase}. Retry after it becomes ready; the dashboard does not install it.`;
+    }
+    else if (phase === 'configuration-error') {
+        detail = `The OpenSpec runtime configuration is invalid${lastError === undefined ? '' : `: ${lastError}`}. Fix the runtime configuration and retry.`;
+    }
+    else if (phase === 'unsupported') {
+        detail = `The OpenSpec runtime does not support this platform${lastError === undefined ? '' : `: ${lastError}`}. Configure a native executable override or use a supported platform.`;
+    }
+    else {
+        detail = `No usable OpenSpec runtime is selected${lastError === undefined ? '' : `: ${lastError}`}. Configure or retry the OpenSpec runtime; the dashboard does not install or update it.`;
+    }
+    return { state: 'not-installed', detail };
 }
 /**
  * Register the list route once the Host Connection service exists. A CLI, TUI,

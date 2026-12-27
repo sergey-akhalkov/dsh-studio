@@ -3,10 +3,9 @@ import type { WorkspaceChangeRows } from './workspace-reads.js';
  * Read the workspace's OpenSpec changes through the documented CLI, then join
  * the file facts the panel renders onto each CLI row.
  *
- * The CLI is a machine prerequisite: this module never installs, downloads,
- * or fetches it. The call is bounded and the whole process tree is killed on
- * timeout, because the npm-installed `openspec` on Windows is a `cmd.exe` shim
- * that spawns a Node grandchild.
+ * Every call runs the selected absolute runtime executable: this module never
+ * installs, downloads, or fetches it and never resolves `openspec` through
+ * PATH. The call is bounded and the whole process tree is killed on timeout.
  */
 /** The task-derived status `openspec list` reports. */
 export type CliChangeStatus = 'no-tasks' | 'complete' | 'in-progress';
@@ -111,8 +110,8 @@ export declare const WHY_MAX_LENGTH = 2000;
 export declare function proposalWhy(proposal: string | null): string | null;
 /** No OpenSpec root exists in the session workspace itself. */
 export declare const NO_LOCAL_ROOT_MESSAGE = "No workspace-local OpenSpec root was found. Run `openspec init --tools none` in the workspace root first.";
-/** The documented CLI prerequisite is missing from PATH. */
-export declare const MISSING_CLI_MESSAGE = "The OpenSpec CLI (`openspec`) was not found on PATH. Install it with `npm install -g @fission-ai/openspec`.";
+/** No selected OpenSpec runtime is available for this operation. */
+export declare const MISSING_CLI_MESSAGE = "No usable OpenSpec runtime is selected. Wait for the plugin-managed runtime to become ready, or fix the configured executable, then retry.";
 /** The CLI call exceeded its bound. */
 export declare const TIMEOUT_MESSAGE: string;
 /** The CLI output is not the documented JSON shape. */
@@ -125,8 +124,6 @@ export declare const OUTSIDE_ROOT_MESSAGE = "The requested OpenSpec item resolve
 export declare function artifactReadMessage(path: string, cause: string): string;
 /** A capability spec file could not be read. */
 export declare function capabilityReadMessage(path: string, cause: string): string;
-/** Whether the CLI name resolves through PATH (PATHEXT aware on Windows). */
-export declare function cliOnPath(): boolean;
 /** The root path of an `openspec list`/`show` response. */
 export declare function reportedRoot(parsed: Record<string, unknown>): string | null;
 /** The root path of an `openspec status --change` response. */
@@ -135,8 +132,8 @@ export declare function planningRoot(parsed: Record<string, unknown>): string | 
  * Run one bounded `openspec` JSON call against the workspace's own root and
  * return its parsed body.
  *
- * The workspace must carry a local `openspec/` root and the CLI must resolve
- * through PATH; both are refused before spawning. The reported root is checked
+ * The workspace must carry a local `openspec/` root and the operation must
+ * have an immutable selected runtime; both are refused before spawning. The reported root is checked
  * against the workspace, so an ancestor or declared store root is refused too.
  * @param workspace - absolute session working directory.
  * @param args - CLI arguments after `openspec`.
@@ -261,7 +258,7 @@ export declare function requireSafeCliName(name: string, kind: string): void;
 /**
  * List the workspace's changes with the file facts the panel renders.
  *
- * `changes` stays the active-only legacy list the apply picker reads; archived
+ * `changes` stays the active-only list; archived
  * rows travel only in `archived`, and `counts` makes the root header complete
  * before the Specs segment has ever loaded.
  * @param workspace - absolute session working directory.

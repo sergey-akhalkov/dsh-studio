@@ -7,29 +7,29 @@ existing page) rather than in `AGENTS.md`.
 
 ## Repository map: handwritten vs generated
 
-| Path                                                        | Role                                                                                      | Hand-edit?                                              |
-| ----------------------------------------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------- |
-| `packages/plugin-*/src/**`, `test/**`                       | Plugin Host/Client sources and unit tests                                                 | yes                                                     |
-| `packages/plugin-*/package.json`                            | Plugin manifest (`dsh.bundle`, `dsh.client`, `engines.dsh`, exports, peers)               | yes                                                     |
-| `packages/plugin-*/cordis.fragment.yml`                     | Row ids the plugin mounts (input to generation)                                           | yes                                                     |
-| `packages/plugin-*/locale/en.json`, `icon.svg`              | Market title/description and card icon                                                    | yes                                                     |
-| `packages/plugin-*/tsconfig.json`                           | Composite Host project (`src/host` -> `lib`)                                              | yes                                                     |
-| `packages/plugin-*/cordis.patch.yml`                        | Generated bundle patch                                                                    | **no** (`pnpm gen`)                                     |
-| `packages/plugin-*/lib/index.js`, `lib/index.d.ts`          | Generated Host runtime (tsc)                                                              | **no** (`pnpm build`)                                   |
-| `packages/plugin-*/lib/client.js`                           | Generated Client bundle (esbuild + loader wrapper)                                        | **no** (`pnpm build`)                                   |
-| `packages/plugin-ponytail/assets/**`, `ponytail.lock.json`  | Vendored upstream prompt, license, and provenance lock                                    | **no** (`pnpm ponytail:update`)                         |
-| `packages/plugin-openspec/assets/**`, `openspec.lock.json`  | Generated OpenSpec core skills, license, and provenance lock                              | **no** (`pnpm openspec:update`)                         |
-| `packages/setup/defaults.yml`, `locale/en.json`, `icon.svg` | Owner defaults and setup card metadata                                                    | yes                                                     |
-| `packages/setup/package.json`                               | Generated setup manifest (plugin deps, hoisted plugin runtime deps, `bundleDependencies`) | **no** (`pnpm gen`; version only via `release:prepare`) |
-| `packages/setup/cordis.patch.yml`                           | Generated aggregated setup patch                                                          | **no** (`pnpm gen`)                                     |
-| `packages/setup/node_modules/@dsh-studio/**`                | Generated vendored plugin copies; tracked despite `.gitignore`                            | **no** (`pnpm gen`)                                     |
-| `scripts/**`                                                | Build, generation, market, validation, release helpers                                    | yes                                                     |
-| `install.ps1`                                               | Standalone installer (duplicates `dsh.json` metadata on purpose)                          | yes, carefully                                          |
-| `dsh.json`                                                  | Supported DSH versions, engines range, installer bundle lists, repository URL             | yes                                                     |
-| `docs/**`, `README.md`                                      | User documentation                                                                        | yes                                                     |
-| `openspec/**`                                               | Requirements: proposal, design, delta specs, tasks                                        | yes (see [openspec.md](openspec.md))                    |
-| `market/**`                                                 | Generated Pages artifact (`index.json` + `icons/`); gitignored                            | **no** (CI release only)                                |
-| `.tmp/`, `.dsh/`, `*.tsbuildinfo`, `coverage/`              | Local scratch/state                                                                       | not committed                                           |
+| Path                                                          | Role                                                                                      | Hand-edit?                                              |
+| ------------------------------------------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| `packages/plugin-*/src/**`, `test/**`                         | Plugin Host/Client sources and unit tests                                                 | yes                                                     |
+| `packages/plugin-*/package.json`                              | Plugin manifest (`dsh.bundle`, `dsh.client`, `engines.dsh`, exports, peers)               | yes                                                     |
+| `packages/plugin-*/cordis.fragment.yml`                       | Row ids the plugin mounts (input to generation)                                           | yes                                                     |
+| `packages/plugin-*/locale/en.json`, `icon.svg`                | Market title/description and card icon                                                    | yes                                                     |
+| `packages/plugin-*/tsconfig.json`                             | Composite Host project (`src/host` -> `lib`)                                              | yes                                                     |
+| `packages/plugin-*/cordis.patch.yml`                          | Generated bundle patch                                                                    | **no** (`pnpm gen`)                                     |
+| `packages/plugin-*/lib/index.js`, `lib/index.d.ts`            | Generated Host runtime (tsc)                                                              | **no** (`pnpm build`)                                   |
+| `packages/plugin-*/lib/client.js`                             | Generated Client bundle (esbuild + loader wrapper)                                        | **no** (`pnpm build`)                                   |
+| `packages/plugin-ponytail/assets/**`, `ponytail.lock.json`    | Vendored upstream prompt, license, and provenance lock                                    | **no** (`pnpm ponytail:update`)                         |
+| `packages/plugin-openspec/assets/guidance/explore-context.md` | Handwritten Explore-conditional guidance injected from project config                     | yes                                                     |
+| `packages/setup/defaults.yml`, `locale/en.json`, `icon.svg`   | Owner defaults and setup card metadata                                                    | yes                                                     |
+| `packages/setup/package.json`                                 | Generated setup manifest (plugin deps, hoisted plugin runtime deps, `bundleDependencies`) | **no** (`pnpm gen`; version only via `release:prepare`) |
+| `packages/setup/cordis.patch.yml`                             | Generated aggregated setup patch                                                          | **no** (`pnpm gen`)                                     |
+| `packages/setup/node_modules/@dsh-studio/**`                  | Generated vendored plugin copies; tracked despite `.gitignore`                            | **no** (`pnpm gen`)                                     |
+| `scripts/**`                                                  | Build, generation, market, validation, release helpers                                    | yes                                                     |
+| `install.ps1`                                                 | Standalone installer (duplicates `dsh.json` metadata on purpose)                          | yes, carefully                                          |
+| `dsh.json`                                                    | Supported DSH versions, engines range, installer bundle lists, repository URL             | yes                                                     |
+| `docs/**`, `README.md`                                        | User documentation                                                                        | yes                                                     |
+| `openspec/**`                                                 | Requirements: proposal, design, delta specs, tasks                                        | yes (see [openspec.md](openspec.md))                    |
+| `market/**`                                                   | Generated Pages artifact (`index.json` + `icons/`); gitignored                            | **no** (CI release only)                                |
+| `.tmp/`, `.dsh/`, `*.tsbuildinfo`, `coverage/`                | Local scratch/state                                                                       | not committed                                           |
 
 Consequences of "generated files are committed": after changing sources you must run the generator
 and/or build and commit the result; CI rejects a commit whose generated files differ from a fresh
@@ -42,7 +42,6 @@ rebuild (`git diff --exit-code` after `pnpm build`, plus `pnpm gen:check`).
 | `pnpm gen`                                    | Rewrites per-plugin `cordis.patch.yml`, `packages/setup/{package.json,cordis.patch.yml}`, vendored tree; removes stale vendored files                                    | fragment, plugin manifest/`files`, `defaults.yml`, or `dsh.json` engines change       |
 | `pnpm gen:check`                              | Byte-compares generated files and reports missing/changed/unexpected; exits 1 on drift                                                                                   | before committing                                                                     |
 | `pnpm ponytail:update --version X.Y.Z`        | Refreshes the vendored Ponytail prompt and lock from a pinned upstream release                                                                                           | updating the vendored prompt                                                          |
-| `pnpm openspec:update --version X.Y.Z`        | Regenerates the vendored OpenSpec core skills and lock from a pinned upstream release                                                                                    | updating the vendored skills                                                          |
 | `pnpm build`                                  | `tsc -b` Host output + esbuild Client bundles                                                                                                                            | any `src/**` change                                                                   |
 | `pnpm build:watch`                            | Rebuild Host (tsc watch) and Client bundles on change                                                                                                                    | plugin development loop                                                               |
 | `pnpm dev`                                    | Run the Web development host in an isolated `${DSH_HOME}-dev` home with a fresh Desktop settings copy (`--plugin <name>` links one package)                              | plugin development loop                                                               |
@@ -380,14 +379,13 @@ A row has one of five shapes, and only that shape's comparison is asked for:
 Refresh each shape with its row's action, then set the row's `pinned` value in
 `packages/plugin-dependencies/dependencies.yml` to the same target before regenerating:
 
-- `release`: a `script` when the repository has an update script (`pnpm openspec:update --version
-  <target>`, `pnpm ponytail:update --version <target>`), an `edit` when the pin lives in a manifest,
-  NOTICE, defaults file, or installer, and
-  `machine` only for a global install. `<target>` is the release the check reported. A vendored
-  OpenSpec release also moves the `openspec-cli` row, its `prerequisiteCoverage` command, and the
-  documented install command in `docs/install.md`; moving only the CLI row must move the vendored
-  assets and lock too. The installer-owned Hindsight row moves `$ToolVersion` and `$ApiVersion` in
-  `install.ps1` together.
+- `release`: a `script` when the repository has an update script (`pnpm ponytail:update --version
+  <target>`), an `edit` when the pin lives in a manifest, NOTICE, defaults file, or installer, and
+  `machine` only for a global install. `<target>` is the release the check reported. The
+  installer-owned Hindsight row moves `$ToolVersion` and `$ApiVersion` in `install.ps1` together.
+  `openspec-runtime` is an unpinned `presence` row observed from the OpenSpec plugin's selected
+  runtime service (`managed-runtime` location), never ambient `PATH` or a pinned global npm
+  prerequisite; the dashboard only observes it and never installs or refreshes it.
 - `commit`: edit both owners of the pin, `dsh.json` -> `installBundles.git` and the `$GitBundles`
   entry in `install.ps1`, to the target commit.
 - `fork`: follow the fork README's rebase procedure, then update its NOTICE and the bundled
@@ -652,9 +650,9 @@ authorized release's prepared tree: see
 - **Vendored Ponytail assets are generated** (`packages/plugin-ponytail/assets/**`,
   `ponytail.lock.json`). Refresh them with `pnpm ponytail:update` and never by hand; the offline
   provenance test pins their sizes and SHA-256, and Biome ignores them so hashes stay stable.
-- **Vendored OpenSpec assets are generated** (`packages/plugin-openspec/assets/**`,
-  `openspec.lock.json`). Refresh them with `pnpm openspec:update --version X.Y.Z` and never by hand;
-  the offline provenance test pins their sizes and SHA-256.
+- **OpenSpec has no vendored assets or repository updater.** Its plugin downloads and verifies the
+  official standalone CLI into a private user cache at runtime; there is no `pnpm openspec:update`
+  and no `openspec.lock.json`. The Explore context guidance asset is handwritten plugin content.
 - **`packages/setup` is deliberately outside the pnpm workspace** (`pnpm-workspace.yaml` lists only
   `packages/plugin-*`). Do not add it and do not run installs inside it: pnpm would prune the tracked
   vendored `node_modules` tree. `.gitignore` deliberately re-includes

@@ -14,6 +14,12 @@ export interface PresenceResult {
   readonly state: 'installed' | 'not-installed' | 'could-not-check'
   /** The resolved executable path when installed. */
   readonly path?: string
+  /** Observed selected runtime version, when a managed runtime supplies it. */
+  readonly version?: string
+  /** Observed runtime source, when a managed runtime supplies it. */
+  readonly source?: string
+  /** Readable manager state or update warning for the Environment item. */
+  readonly detail?: string
 }
 
 /** The environment and guarded stat the lookup consults. */

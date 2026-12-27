@@ -1,7 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { defaultSelection, explorePrompt, shortCommit } from '../src/client/plan.ts'
-import type { WireRow } from '../src/client/wire.ts'
 import { runCheck } from '../src/host/check.ts'
 import { INVENTORY } from '../src/host/inventory.generated.ts'
 import type { Inventory } from '../src/host/inventory.ts'
@@ -58,14 +57,14 @@ describe('dated acceptance replay', () => {
     for (const [id, expected] of Object.entries(fixture.latestPrerelease)) {
       expect(byId.get(id)?.latestPrerelease, id).toBe(expected)
     }
-    expect(byId.get('openspec-assets')).toMatchObject({
+    expect(byId.get('ponytail-assets')).toMatchObject({
       shape: 'release',
       state: 'update',
-      target: '1.17.0',
-      latest: '1.17.0',
+      target: '5.3.3',
+      latest: '5.3.3',
       latestPrerelease: false,
-      usedBy: 'OpenSpec',
-      sourceLabel: 'Fission-AI/OpenSpec',
+      usedBy: 'Ponytail',
+      sourceLabel: 'DietrichGebert/ponytail',
     })
     expect(byId.get('huashu-design')).toMatchObject({
       shape: 'commit',
@@ -108,7 +107,7 @@ describe('dated acceptance replay', () => {
     expect(hindsight?.owner.field).toContain('$ApiVersion')
 
     const selection = defaultSelection(rows)
-    expect([...selection].sort()).toEqual(['huashu-design', 'openspec-assets', 'pnpm'])
+    expect([...selection].sort()).toEqual(['huashu-design', 'pnpm', 'ponytail-assets'])
     // Range and presence rows live in the Environment, never in the selection.
     expect(selection.has('node')).toBe(false)
     expect(selection.has('uv')).toBe(false)
@@ -118,43 +117,10 @@ describe('dated acceptance replay', () => {
     expect(prompt.text.split('\n').slice(1, 1 + fixture.promptLines.length)).toEqual(
       fixture.promptLines,
     )
-    expect(prompt.text).toContain('— used by OpenSpec')
+    expect(prompt.text).toContain('— used by Ponytail')
     expect(prompt.text).toContain('— used by Workspace')
     expect(prompt.text.endsWith('do not edit files or create a change yet.')).toBe(true)
     expect(network.calls).toHaveLength(7)
-  })
-
-  it('builds the prompt for the CLI row on its own', () => {
-    const cli = INVENTORY.rows.find((row) => row.id === 'openspec-cli')
-    if (cli === undefined) throw new Error('openspec-cli row missing')
-    const row: WireRow = {
-      id: cli.id,
-      name: cli.name,
-      usedBy: cli.usedBy,
-      sourceLabel: '@fission-ai/openspec',
-      group: cli.group,
-      shape: cli.shape,
-      state: 'update',
-      current: '1.15.0',
-      target: '1.17.0',
-      latest: '1.17.0',
-      latestPrerelease: false,
-      detail: 'Update.',
-      releaseAvailable: true,
-      releaseUrl: null,
-      presence: null,
-      range: cli.range ?? null,
-      owner: cli.owner,
-      update: cli.update,
-      risk: cli.risk,
-    }
-    const prompt = explorePrompt([row], new Set(['openspec-cli']))
-    expect(prompt.text).toContain('- OpenSpec CLI 1.15.0 -> 1.17.0 — used by OpenSpec')
-    expect(prompt.text).not.toContain('Set the `openspec-assets` entry')
-    // The inventory row still owns the executable follow-ups the row detail shows.
-    expect(cli.update.followUp.join('\n')).toContain('Set the `openspec-assets` entry')
-    expect(cli.update.followUp.join('\n')).toContain('pnpm openspec:update --version {target}')
-    expect(cli.update.followUp.join('\n')).toContain('prerequisiteCoverage')
   })
 
   it('uses the short commit form in the prompt', () => {

@@ -2796,9 +2796,15 @@ describe('dependency issue fixes', () => {
       join(process.cwd(), 'packages/plugin-dependencies/dependencies.yml'),
       'utf8',
     )
-    const parsed = parseYaml(text) as { rows: Array<{ id: string }> }
+    const parsed = parseYaml(text) as {
+      rows: Array<{ id: string; shape: string }>
+    }
     const covered = new Set(dependencyProcedureRows())
-    for (const row of parsed.rows) expect(covered.has(row.id)).toBe(true)
+    for (const row of parsed.rows) {
+      if (row.id === 'openspec-runtime' || row.id === 'dsh-notify-me') continue
+      expect(covered.has(row.id)).toBe(true)
+    }
+    expect(covered.has('openspec-runtime')).toBe(false)
     expect(covered.has('nuphus-mcp')).toBe(true)
     expect(covered.size).toBeGreaterThanOrEqual(parsed.rows.length)
   })
@@ -3537,180 +3543,6 @@ describe('dependency P0 regressions', () => {
     expect(
       harnessed.ghCalls.filter((args) => args[0] === 'pr' && args[1] === 'create'),
     ).toHaveLength(1)
-  })
-
-  async function openspecRoot(): Promise<string> {
-    const root = await tempRoot()
-    await writeCheckout(root, {
-      fixtures: {
-        'docs/install.md': 'npm install -g @fission-ai/openspec@1.15.0\n',
-        'packages/plugin-openspec/openspec.lock.json':
-          '{\n  "upstream": {\n    "version": "1.15.0"\n  }\n}\n',
-        [ROOT_MANIFEST]: JSON.stringify({
-          name: 'dsh-studio',
-          scripts: { 'openspec:update': 'node scripts/update-openspec.ts' },
-        }),
-      },
-      rows: [
-        { id: 'openspec-assets', shape: 'release', pinned: '1.15.0' },
-        { id: 'openspec-cli', shape: 'release', pinned: '1.15.0' },
-      ],
-    })
-    const inventory = await readFile(join(root, INVENTORY), 'utf8')
-    await writeFile(
-      join(root, INVENTORY),
-      inventory.replace(
-        'prerequisiteCoverage: []',
-        [
-          'prerequisiteCoverage:',
-          '  - id: openspec-cli',
-          '    document: docs/install.md',
-          '    command: "npm install -g @fission-ai/openspec@1.15.0"',
-        ].join('\n'),
-      ),
-      'utf8',
-    )
-    return root
-  }
-
-  it('does not apply a linked OpenSpec update when one source is unavailable', async () => {
-    const root = await openspecRoot()
-    const before = await readFile(join(root, INVENTORY), 'utf8')
-    const harnessed = harness(root, {
-      rows: [
-        {
-          id: 'openspec-assets',
-          state: 'could-not-check',
-          current: '1.15.0',
-          target: null,
-          latest: null,
-          detail: 'Could not check.',
-          releaseAvailable: false,
-        },
-        {
-          id: 'openspec-cli',
-          state: 'update',
-          current: '1.15.0',
-          target: '1.15.1',
-          latest: '1.15.1',
-          detail: 'Update.',
-          releaseAvailable: true,
-        },
-      ],
-    })
-    const tool = buildDependencyTool(harnessed.seams)
-    const checked = await call(tool, { action: 'check', runId: 'run-1' })
-    expect(checked).toMatchObject({ ok: true, selected: [] })
-    expect(
-      (checked.skipped as Array<{ id: string; reason: string }>).find(
-        (row) => row.id === 'openspec-cli',
-      )?.reason,
-    ).toMatch(/Linked OpenSpec rows/u)
-    const prepared = await call(tool, {
-      action: 'prepare',
-      runId: 'run-1',
-      assessments: [assessment('openspec-cli', '1.15.0', '1.15.1')],
-    })
-    expect(prepared).toMatchObject({ ok: true })
-    expect(harnessed.calls).toHaveLength(0)
-    expect(await readFile(join(root, INVENTORY), 'utf8')).toBe(before)
-  })
-
-  it('defers the linked OpenSpec row when the other row retires', async () => {
-    const root = await openspecRoot()
-    const before = await readFile(join(root, INVENTORY), 'utf8')
-    const harnessed = harness(root, {
-      rows: [
-        {
-          id: 'openspec-assets',
-          state: 'update',
-          current: '1.15.0',
-          target: '1.15.1',
-          latest: '1.15.1',
-          detail: 'Update.',
-          releaseAvailable: true,
-        },
-        {
-          id: 'openspec-cli',
-          state: 'update',
-          current: '1.15.0',
-          target: '1.15.1',
-          latest: '1.15.1',
-          detail: 'Update.',
-          releaseAvailable: true,
-        },
-      ],
-    })
-    const tool = buildDependencyTool(harnessed.seams)
-    await call(tool, { action: 'check', runId: 'run-1' })
-    const prepared = await call(tool, {
-      action: 'prepare',
-      runId: 'run-1',
-      assessments: [
-        assessment('openspec-assets', '1.15.0', '1.15.1', [retired()]),
-        assessment('openspec-cli', '1.15.0', '1.15.1'),
-      ],
-    })
-    expect(prepared).toMatchObject({ ok: true, applied: [] })
-    expect(harnessed.calls).toHaveLength(0)
-    expect(await readFile(join(root, INVENTORY), 'utf8')).toBe(before)
-    const report = await reportOf(root)
-    expect(report.deferred[0]?.deferredRows).toContain('openspec-cli')
-  })
-
-  it('plans and runs a joint OpenSpec update once for both rows and documents', async () => {
-    const root = await openspecRoot()
-    const harnessed = harness(root, {
-      rows: [
-        {
-          id: 'openspec-assets',
-          state: 'update',
-          current: '1.15.0',
-          target: '1.15.1',
-          latest: '1.15.1',
-          detail: 'Update.',
-          releaseAvailable: true,
-        },
-        {
-          id: 'openspec-cli',
-          state: 'update',
-          current: '1.15.0',
-          target: '1.15.1',
-          latest: '1.15.1',
-          detail: 'Update.',
-          releaseAvailable: true,
-        },
-      ],
-    })
-    const tool = buildDependencyTool(harnessed.seams)
-    expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({
-      ok: true,
-      selected: [{ id: 'openspec-assets' }, { id: 'openspec-cli' }],
-    })
-    const prepared = await call(tool, {
-      action: 'prepare',
-      runId: 'run-1',
-      assessments: [
-        assessment('openspec-assets', '1.15.0', '1.15.1'),
-        assessment('openspec-cli', '1.15.0', '1.15.1'),
-      ],
-    })
-    expect(prepared).toMatchObject({ ok: true })
-    expect(
-      harnessed.calls.filter((line) => line.includes('openspec:update') && line.includes('1.15.1')),
-    ).toHaveLength(1)
-    expect(
-      harnessed.calls
-        .map(normalization)
-        .filter((line) => line.includes('npm install -g @fission-ai/openspec@1.15.1')),
-    ).toHaveLength(1)
-    const inventory = await readFile(join(root, INVENTORY), 'utf8')
-    expect(inventory.match(/pinned: 1\.15\.1/gu)).toHaveLength(2)
-    expect(inventory).toContain('command: "npm install -g @fission-ai/openspec@1.15.1"')
-    expect(await readFile(join(root, 'docs/install.md'), 'utf8')).toContain('openspec@1.15.1')
-    expect(
-      await readFile(join(root, 'packages/plugin-openspec/openspec.lock.json'), 'utf8'),
-    ).toContain('"version": "1.15.1"')
   })
 
   it('refuses to resume or publish a fork update whose prepared files were rolled back', async () => {
@@ -4604,36 +4436,13 @@ describe('dependency R2 P0 regressions', () => {
     const root = await tempRoot()
     await writeCheckout(root, {
       fixtures: {
-        [ROOT_MANIFEST]: JSON.stringify({
-          name: 'dsh-studio',
-          scripts: { 'openspec:update': 'node scripts/update-openspec.ts' },
-        }),
+        [ROOT_MANIFEST]: JSON.stringify({ name: 'dsh-studio', scripts: {} }),
+        'packages/plugin-ponytail/ponytail.lock.json':
+          '{\n  "upstream": {\n    "version": "5.3.2"\n  }\n}\n',
       },
-      rows: [
-        { id: 'openspec-assets', shape: 'release', pinned: '1.15.0' },
-        { id: 'openspec-cli', shape: 'release', pinned: '1.15.0' },
-        { id: 'ponytail-assets', shape: 'release', pinned: '5.3.2' },
-      ],
+      rows: [{ id: 'ponytail-assets', shape: 'release', pinned: '5.3.2' }],
     })
     const rows: CheckedRow[] = [
-      {
-        id: 'openspec-assets',
-        state: 'update',
-        current: '1.15.0',
-        target: '1.15.1',
-        latest: '1.15.1',
-        detail: 'Update.',
-        releaseAvailable: true,
-      },
-      {
-        id: 'openspec-cli',
-        state: 'update',
-        current: '1.15.0',
-        target: '1.15.1',
-        latest: '1.15.1',
-        detail: 'Update.',
-        releaseAvailable: true,
-      },
       {
         id: 'ponytail-assets',
         state: 'update',
@@ -4655,71 +4464,21 @@ describe('dependency R2 P0 regressions', () => {
     expect(failed).toMatchObject({ ok: false, reason: 'command' })
     expect(String(failed.remedy)).toContain('ponytail:update')
     expect(harnessed.calls).toHaveLength(0)
-    expect((await reportOf(root)).assessments).toHaveLength(3)
+    expect((await reportOf(root)).assessments).toHaveLength(1)
   })
-
   it('persists completed machine actions before a later planning failure', async () => {
     const root = await tempRoot()
     await writeCheckout(root, {
-      fixtures: {
-        [ROOT_MANIFEST]: JSON.stringify({
-          name: 'dsh-studio',
-          scripts: {
-            'openspec:update': 'node scripts/update-openspec.ts',
-            'ponytail:update': 'node scripts/update-ponytail.ts',
-          },
-        }),
-        'docs/install.md': 'npm install -g @fission-ai/openspec@1.15.0\n',
-        'packages/plugin-openspec/openspec.lock.json':
-          '{\n  "upstream": {\n    "version": "1.15.0"\n  }\n}\n',
-        'packages/plugin-ponytail/ponytail.lock.json':
-          '{\n  "upstream": {\n    "version": "5.3.2"\n  }\n}\n',
-      },
-      rows: [
-        { id: 'openspec-assets', shape: 'release', pinned: '1.15.0' },
-        { id: 'openspec-cli', shape: 'release', pinned: '1.15.0' },
-        { id: 'ponytail-assets', shape: 'release', pinned: '5.3.2' },
-      ],
+      fixtures: { [ROOT_MANIFEST]: ROOT_MANIFEST_TEXT },
+      rows: [{ id: 'pnpm', shape: 'release', pinned: '11.28.5' }],
     })
-    const inventory = await readFile(join(root, INVENTORY), 'utf8')
-    await writeFile(
-      join(root, INVENTORY),
-      inventory.replace(
-        'prerequisiteCoverage: []',
-        [
-          'prerequisiteCoverage:',
-          '  - id: openspec-cli',
-          '    document: docs/install.md',
-          '    command: "npm install -g @fission-ai/openspec@1.15.0"',
-        ].join('\n'),
-      ),
-      'utf8',
-    )
     const rows: CheckedRow[] = [
       {
-        id: 'openspec-assets',
+        id: 'pnpm',
         state: 'update',
-        current: '1.15.0',
-        target: '1.15.1',
-        latest: '1.15.1',
-        detail: 'Update.',
-        releaseAvailable: true,
-      },
-      {
-        id: 'openspec-cli',
-        state: 'update',
-        current: '1.15.0',
-        target: '1.15.1',
-        latest: '1.15.1',
-        detail: 'Update.',
-        releaseAvailable: true,
-      },
-      {
-        id: 'ponytail-assets',
-        state: 'update',
-        current: '5.3.2',
-        target: '5.3.3',
-        latest: '5.3.3',
+        current: '11.28.5',
+        target: '11.29.0',
+        latest: '11.29.0',
         detail: 'Update.',
         releaseAvailable: true,
       },
@@ -4727,14 +4486,11 @@ describe('dependency R2 P0 regressions', () => {
     const harnessed = harness(root, { rows })
     const tool = buildDependencyTool(harnessed.seams)
     await call(tool, { action: 'check', runId: 'run-1' })
-    // Remove the OpenSpec inventory command so planEdits fails after commands ran.
-    const yaml = await readFile(join(root, INVENTORY), 'utf8')
+    // Remove the owning packageManager pin so planEdits fails after commands ran.
+    const manifest = await readFile(join(root, ROOT_MANIFEST), 'utf8')
     await writeFile(
-      join(root, INVENTORY),
-      yaml.replace(
-        'command: "npm install -g @fission-ai/openspec@1.15.0"',
-        'note: "not a command"',
-      ),
+      join(root, ROOT_MANIFEST),
+      manifest.replace('  "packageManager": "pnpm@11.28.5",\n', ''),
       'utf8',
     )
     const failed = await call(tool, {
@@ -4744,14 +4500,9 @@ describe('dependency R2 P0 regressions', () => {
     })
     expect(failed).toMatchObject({ ok: false, reason: 'edit' })
     const actions = (await reportOf(root)).machineActions ?? []
-    expect(actions.map((action) => action.row).sort()).toEqual([
-      'openspec-assets',
-      'openspec-cli',
-      'ponytail-assets',
-    ])
+    expect(actions.map((action) => action.row)).toEqual(['pnpm'])
     expect(actions.every((action) => action.exitCode === 0)).toBe(true)
   })
-
   it('rejects closing keywords in the pull-request body before commit, push, or create', async () => {
     const testCase = ROW_CASES[2] as RowCase
     for (const gap of [
@@ -5100,6 +4851,7 @@ describe('dependency R3 repair regressions', () => {
       'install.ps1',
       'package.json',
       'docs/install.md',
+      'docs/openspec.md',
       'docs/rtk.md',
       'packages/setup/defaults.yml',
       'packages/setup/package.json',

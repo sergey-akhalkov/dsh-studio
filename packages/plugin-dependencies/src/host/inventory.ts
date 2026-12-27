@@ -23,7 +23,12 @@ export type Source =
   | { readonly kind: 'nodejs' }
 
 /** One declared installation location a presence lookup may consult. */
-export type PresenceLocationKind = 'path' | 'home-bin' | 'uv-tool-bin' | 'uv-tool-venv'
+export type PresenceLocationKind =
+  | 'path'
+  | 'home-bin'
+  | 'uv-tool-bin'
+  | 'uv-tool-venv'
+  | 'managed-runtime'
 
 /** A command and the locations that may hold its executable. */
 export interface PresenceSpec {
@@ -109,6 +114,7 @@ const LOCATION_KINDS: ReadonlySet<string> = new Set([
   'home-bin',
   'uv-tool-bin',
   'uv-tool-venv',
+  'managed-runtime',
 ])
 const ROW_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u
 const COMMIT = /^[0-9a-f]{40}$/u
@@ -184,6 +190,9 @@ function readPresence(value: unknown, at: string): PresenceSpec {
       throw new Error(`${at}.locations: unknown location "${location}"`)
   }
   if (locations.length === 0) throw new Error(`${at}.locations must not be empty`)
+  if (locations.includes('managed-runtime') && locations.length !== 1) {
+    throw new Error(`${at}: managed-runtime must be the only presence location`)
+  }
   return { command, locations: locations as PresenceLocationKind[] }
 }
 

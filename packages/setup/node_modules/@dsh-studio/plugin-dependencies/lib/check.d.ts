@@ -66,6 +66,8 @@ export interface CheckOptions {
         readonly node: string;
     };
     readonly presence: PresenceEnvironment;
+    /** Observe the selected OpenSpec runtime service; never infer it from PATH. */
+    readonly managedRuntime?: () => Promise<PresenceResult> | PresenceResult;
     readonly now?: () => Date;
 }
 /** What a shared checkout check needs: its root, the inventory it carries, and the budget. */

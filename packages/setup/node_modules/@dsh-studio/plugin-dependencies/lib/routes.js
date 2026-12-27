@@ -6,7 +6,7 @@
  */
 import { runCheck } from './check.js';
 import { INVENTORY } from './inventory.generated.js';
-import { systemPresenceEnvironment } from './presence.js';
+import { systemPresenceEnvironment, } from './presence.js';
 import { CheckBudget, sourceLink } from './sources.js';
 import { validHttpsUrl, validTagText, validVersionText } from './version.js';
 /** The route the Client registration starts and the page reads. */
@@ -140,6 +140,7 @@ export function createDependenciesRoute(options = {}) {
             budget,
             runtimes: runtimes(dsh),
             presence,
+            ...(options.managedRuntime === undefined ? {} : { managedRuntime: options.managedRuntime }),
             now: () => new Date(now()),
         })
             .then((outcome) => {

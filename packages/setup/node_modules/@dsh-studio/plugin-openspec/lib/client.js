@@ -50,6 +50,8 @@ window.__ModuleLoader__.load({
       RequirementList: () => RequirementList,
       RootBody: () => RootBody,
       RootView: () => RootView,
+      RulebookSettings: () => RulebookSettings,
+      RulebookView: () => RulebookView,
       TaskChecklist: () => TaskChecklist,
       apply: () => apply,
       createHandoff: () => createHandoff,
@@ -65,6 +67,7 @@ window.__ModuleLoader__.load({
     // packages/plugin-openspec/src/client/panel.ts
     var primitives = __toESM(require("@deepseek-ai/dsh-client-ui-primitives"), 1);
     var CHANGES_PATH = "api/plugins/dsh-studio-openspec/changes";
+    var RULES_PATH = "api/plugins/dsh-studio-openspec/rules";
     var CHANGE_PATH = "api/plugins/dsh-studio-openspec/change";
     var LIVE_REVIEWS_PATH = "api/workflows/reviews/live";
     var SPECS_PATH = "api/plugins/dsh-studio-openspec/specs";
@@ -1264,26 +1267,6 @@ window.__ModuleLoader__.load({
         decodeChangeList
       );
     }
-    async function requestPickerChangeList(sessionId) {
-      const previousWorkspace = workspaceOf(sessionId);
-      const previousVersion = versionOf(sessionId);
-      const value = await request(
-        sessionId,
-        "changes",
-        "",
-        false,
-        `${CHANGES_PATH}?session=${encodeURIComponent(sessionId)}&active=1&fresh=1`,
-        "The OpenSpec change list request failed",
-        "The OpenSpec change list response was not understood.",
-        decodeChangeList
-      );
-      const workspace = workspaceOf(sessionId);
-      const version = versionOf(sessionId);
-      if (workspace !== void 0 && workspace === previousWorkspace && version !== void 0 && (previousVersion === void 0 || version > previousVersion)) {
-        notifyBinding({ kind: "advanced", sessionId, workspace, version });
-      }
-      return value;
-    }
     async function requestTotalSegment(sessionId, segment, fresh = false) {
       return request(
         sessionId,
@@ -1698,40 +1681,8 @@ window.__ModuleLoader__.load({
 
     // packages/plugin-openspec/src/client/index.tsx
     var import_jsx_runtime = require("react/jsx-runtime");
-    var inject = ["commandUi", "sessions", "conversation"];
-    function optionsOf(changes) {
-      return changes.filter((change) => change.status !== "complete").map((change) => ({
-        id: change.name,
-        label: change.name,
-        detail: `${String(change.completedTasks)}/${String(change.totalTasks)}`
-      }));
-    }
+    var inject = ["sessions", "conversation"];
     function apply(ctx) {
-      const commands = ctx.get("commandUi");
-      const sessions = ctx.get("sessions");
-      const conversation = ctx.get("conversation");
-      if (commands === void 0 || sessions === void 0 || conversation === void 0) return;
-      ctx.effect(
-        () => commands.register({
-          name: "openspec-apply",
-          label: () => "OpenSpec: apply a change",
-          description: () => "Pick an unfinished OpenSpec change and fill the apply-change command line",
-          available: () => true,
-          ui: {
-            kind: "popupSelect",
-            // The picker offers unfinished work only, so it verifies the active
-            // family when it opens instead of trusting a stored list snapshot.
-            options: async (session) => optionsOf((await requestPickerChangeList(session.sessionId)).changes),
-            onSelect: async (option, session) => {
-              const actx = sessions.scope(session.sessionId);
-              if (actx === void 0) {
-                throw new Error("The session is not open, so the command line was not filled.");
-              }
-              conversation.input.for(actx).setDraft(`/openspec-apply-change ${option.id}`);
-            }
-          }
-        })
-      );
       ctx.inject(PANEL_SERVICES, (panelCtx) => {
         registerPanel(panelCtx);
       });
@@ -1756,6 +1707,59 @@ window.__ModuleLoader__.load({
       "state.loading": "Loading\u2026",
       "state.refreshing": "Updating\u2026",
       "state.retry": "Retry",
+      "status.runtime": "Runtime",
+      "status.context": "Explore context",
+      "status.starting": "Starting",
+      "status.installing": "Installing",
+      "status.updating": "Updating",
+      "status.ready": "Ready",
+      "status.unavailable": "Unavailable",
+      "status.unsupported": "Unsupported platform",
+      "status.configurationError": "Configuration error",
+      "status.notChecked": "Not checked",
+      "status.unchanged": "Current",
+      "status.updated": "Updated",
+      "status.skipped": "Skipped",
+      "status.error": "Needs attention",
+      "status.managed": "managed",
+      "status.external": "external",
+      "status.exposure.active": "new DSH commands inherit it",
+      "status.exposure.inactive": "new DSH commands do not inherit it",
+      "status.exposure.external": "external executable",
+      "status.exposure.error": "DSH command exposure failed",
+      "workflow.explore": "Explore",
+      "workflow.propose": "Propose",
+      "workflow.applyChange": "Apply",
+      "rulebook.summary": "Managed rules for Explore, Propose, Apply, and Archive \xB7 read-only",
+      "rulebook.title": "OpenSpec rules",
+      "rulebook.readOnly": "Read-only preview of the exact rules the plugin applies.",
+      "rulebook.policy": "Policy revision",
+      "rulebook.runtime": "Runtime configuration",
+      "rulebook.runtimeUnavailable": "Runtime status is unavailable.",
+      "rulebook.status": "Status",
+      "rulebook.selection": "Selected executable",
+      "rulebook.cache": "Private cache",
+      "rulebook.autoInstall": "Automatic installation",
+      "rulebook.updateInterval": "Update check interval",
+      "rulebook.exposure": "DSH command exposure",
+      "rulebook.on": "On",
+      "rulebook.off": "Off",
+      "rulebook.sync": "Context synchronization",
+      "rulebook.syncTrigger": "Trigger",
+      "rulebook.timeout": "Timeout",
+      "rulebook.successRecheck": "Success recheck",
+      "rulebook.failureBackoff": "Failure backoff",
+      "rulebook.skill": "Skill",
+      "rulebook.draft": "Panel draft",
+      "rulebook.noDraft": "Panel Archive action",
+      "rulebook.target": "Applied to",
+      "rulebook.custom": "Managed project context",
+      "rulebook.officialOnly": "Official skill only",
+      "rulebook.instructions": "Custom instructions",
+      "rulebook.noCustom": "Plugin-owned instructions",
+      "rulebook.behavior": "Behavior and safeguards",
+      "rulebook.loading": "Loading OpenSpec rules\u2026",
+      "rulebook.error": "The OpenSpec rules could not be loaded.",
       "specs.emptyTitle": "No accepted specs yet",
       "specs.emptyBody": "Archive a completed change to add one.",
       "specs.archive": "Open archive",
@@ -1894,6 +1898,175 @@ window.__ModuleLoader__.load({
           () => slots.register({ name: "sidebar.right.pane.tab", key: OPENSPEC_ID, locale: NS }, (props) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(OpenSpecTab, { ...props, handoff }))
         )
       );
+      ctx.effect(
+        () => slots.inject("plugins.row.config", () => {
+          const component = (props) => {
+            const view = props.view;
+            return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(RulebookSettings, { view: view ?? "page", t });
+          };
+          const disposeSetup = slots.register(
+            {
+              name: "plugins.row.config",
+              key: "@dsh-studio/setup#dsh-studio-openspec",
+              locale: NS
+            },
+            component
+          );
+          const disposeDirect = slots.register(
+            {
+              name: "plugins.row.config",
+              key: "@dsh-studio/plugin-openspec#dsh-studio-openspec",
+              locale: NS
+            },
+            component
+          );
+          return () => {
+            disposeSetup();
+            disposeDirect();
+          };
+        })
+      );
+    }
+    function decodeRulebook(value) {
+      if (typeof value !== "object" || value === null || Array.isArray(value)) return void 0;
+      const record = value;
+      if (typeof record.policyRevision !== "number" || !Array.isArray(record.workflows))
+        return void 0;
+      return value;
+    }
+    function RulebookSettings(props) {
+      const { t } = props;
+      const [state, setState] = (0, import_react.useState)({ phase: "loading" });
+      const [attempt, setAttempt] = (0, import_react.useState)(0);
+      (0, import_react.useEffect)(() => {
+        if (props.view !== "page") return;
+        let cancelled = false;
+        setState({ phase: "loading" });
+        void fetch(RULES_PATH, {
+          headers: { accept: "application/json" },
+          credentials: "same-origin"
+        }).then(async (response) => {
+          if (!response.ok) throw new Error(`${t("rulebook.error")} (${String(response.status)}).`);
+          const value = decodeRulebook(await response.json());
+          if (value === void 0) throw new Error(t("rulebook.error"));
+          if (!cancelled) setState({ phase: "ready", rulebook: value });
+        }).catch((error) => {
+          if (!cancelled)
+            setState({
+              phase: "error",
+              message: error instanceof Error ? error.message : String(error)
+            });
+        });
+        return () => {
+          cancelled = true;
+        };
+      }, [attempt, props.view, t]);
+      if (props.view === "summary") return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t("rulebook.summary") });
+      if (state.phase === "loading") {
+        return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-rulebook", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: PANEL_CSS }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-state", role: "status", children: t("rulebook.loading") })
+        ] });
+      }
+      if (state.phase === "error" || state.rulebook === void 0) {
+        return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-rulebook", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: PANEL_CSS }),
+          errorState({
+            message: state.message ?? t("rulebook.error"),
+            t,
+            onRetry: () => setAttempt((value) => value + 1)
+          })
+        ] });
+      }
+      return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+        RulebookView,
+        {
+          rulebook: state.rulebook,
+          t,
+          onRetry: () => setAttempt((value) => value + 1)
+        }
+      );
+    }
+    function runtimeSummary(runtime, t) {
+      const selection = runtime.selection;
+      return [
+        [t("rulebook.status"), runtimePhaseLabel(runtime.phase, t)],
+        [
+          t("rulebook.selection"),
+          selection === null ? t("status.unavailable") : `${selection.source === "managed" ? t("status.managed") : t("status.external")} ${selection.version} \xB7 ${selection.executable}`
+        ],
+        [t("rulebook.cache"), runtime.cacheDir ?? t("status.unavailable")],
+        [t("rulebook.autoInstall"), runtime.autoInstall ? t("rulebook.on") : t("rulebook.off")],
+        [t("rulebook.updateInterval"), `${String(runtime.updateIntervalHours)} h`],
+        [
+          t("rulebook.exposure"),
+          `${t(`status.exposure.${runtime.exposure}`)}${runtime.lastError === null ? "" : ` \xB7 ${runtime.lastError}`}`
+        ]
+      ];
+    }
+    function RulebookWorkflowCard(props) {
+      const { workflow, t } = props;
+      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("article", { className: "dsh-openspec-rule-card", "data-workflow": workflow.id, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-rule-card-head", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h4", { children: workflow.label }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-rule-badge", "data-custom": workflow.custom ? "true" : "false", children: workflow.custom ? t("rulebook.custom") : t("rulebook.officialOnly") })
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("dl", { className: "dsh-openspec-rule-facts", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("rulebook.skill") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: workflow.skill }) }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("rulebook.draft") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: workflow.draft === null ? t("rulebook.noDraft") : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: workflow.draft }) }),
+          workflow.target === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("rulebook.target") }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { children: workflow.target }) })
+          ] })
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h5", { children: workflow.custom ? t("rulebook.instructions") : t("rulebook.noCustom") }),
+        workflow.custom ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("pre", { className: "dsh-openspec-rule-code", children: workflow.instructions }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-rule-text", children: workflow.instructions }),
+        workflow.notes.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h5", { children: t("rulebook.behavior") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("ul", { className: "dsh-openspec-rule-notes", children: workflow.notes.map((note) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("li", { children: note }, note)) })
+        ] })
+      ] }, workflow.id);
+    }
+    function RulebookView(props) {
+      const { rulebook, t } = props;
+      const sync = rulebook.sync;
+      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-rulebook", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: PANEL_CSS }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("header", { className: "dsh-openspec-rulebook-header", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", { children: t("rulebook.title") }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { children: t("rulebook.readOnly") })
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-rule-badge", children: [
+            t("rulebook.policy"),
+            " ",
+            String(rulebook.policyRevision)
+          ] })
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "dsh-openspec-rule-card", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h4", { children: t("rulebook.sync") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("dl", { className: "dsh-openspec-rule-facts", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("rulebook.syncTrigger") }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: sync.trigger }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("rulebook.timeout") }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: `${String(sync.timeoutSeconds)} s` }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("rulebook.successRecheck") }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: sync.successRecheck }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("rulebook.failureBackoff") }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: sync.failureBackoff })
+          ] })
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("section", { className: "dsh-openspec-rule-card", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h4", { children: t("rulebook.runtime") }),
+          rulebook.runtime === null ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-rule-text", children: t("rulebook.runtimeUnavailable") }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dl", { className: "dsh-openspec-rule-facts", children: runtimeSummary(rulebook.runtime, t).map(([label, value]) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: label }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: value })
+          ] }, label)) })
+        ] }),
+        rulebook.workflows.map((workflow) => RulebookWorkflowCard({ workflow, t }))
+      ] });
     }
     function createHandoff(sessions, conversation, sidebarRight) {
       return {
@@ -3772,9 +3945,148 @@ window.__ModuleLoader__.load({
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_dsh_client_ui_primitives.Button, { type: "button", variant: "outline", size: "sm", onClick: props.onRetry, children: props.t("state.retry") })
       ] });
     }
+    function runtimePhaseLabel(phase, t) {
+      switch (phase) {
+        case "starting":
+          return t("status.starting");
+        case "installing":
+          return t("status.installing");
+        case "updating":
+          return t("status.updating");
+        case "ready":
+          return t("status.ready");
+        case "unavailable":
+          return t("status.unavailable");
+        case "unsupported":
+          return t("status.unsupported");
+        case "configuration-error":
+          return t("status.configurationError");
+      }
+    }
+    function contextStateLabel(state, t) {
+      switch (state) {
+        case "not-checked":
+          return t("status.notChecked");
+        case "unchanged":
+          return t("status.unchanged");
+        case "updated":
+          return t("status.updated");
+        case "skipped":
+          return t("status.skipped");
+        case "unavailable":
+          return t("status.unavailable");
+        case "error":
+          return t("status.error");
+      }
+    }
+    function workflowLabel(name, t) {
+      return name === "explore" ? t("workflow.explore") : name === "propose" ? t("workflow.propose") : t("workflow.applyChange");
+    }
+    function diagnosticsWarnings(diagnostics, t) {
+      const warnings = [];
+      const { runtime, context, workflows } = diagnostics;
+      if (runtime !== void 0) {
+        if (runtime.phase === "installing" || runtime.phase === "updating" || runtime.phase === "starting") {
+          warnings.push(
+            `OpenSpec runtime is ${runtimePhaseLabel(runtime.phase, t).toLowerCase()}. Panel reads resume when a validated executable is selected.`
+          );
+        }
+        if (runtime.selection === void 0) {
+          if (runtime.phase === "unavailable" || runtime.phase === "unsupported" || runtime.phase === "configuration-error") {
+            warnings.push(
+              `OpenSpec runtime is unavailable: ${runtime.lastError ?? runtimePhaseLabel(runtime.phase, t)}. Fix the runtime configuration or platform prerequisite, then Retry.`
+            );
+          }
+        } else {
+          if (runtime.lastError !== void 0 && runtime.phase === "ready") {
+            warnings.push(
+              `The last runtime update failed: ${runtime.lastError}. Version ${runtime.selection.version} remains usable; Retry later.`
+            );
+          }
+          if (runtime.exposure === "error") {
+            warnings.push(
+              `DSH command exposure failed: ${runtime.exposureError ?? "unknown error"}. Panel operations still use the selected executable.`
+            );
+          } else if (runtime.exposure === "inactive" && runtime.selection.source === "managed") {
+            warnings.push(
+              "The selected OpenSpec runtime is usable, but new DSH commands do not inherit its PATH entry."
+            );
+          }
+        }
+      }
+      if (workflows !== void 0) {
+        let unknownReported = false;
+        for (const name of ["explore", "propose", "applyChange"]) {
+          const observation = workflows.workflows[name];
+          const label = workflowLabel(name, t);
+          if (observation.state === "missing") {
+            warnings.push(
+              `The official ${label} skill is missing (${observation.skill}). Install the official OpenSpec workflow skills for this workspace, then Retry.`
+            );
+          } else if (observation.state === "overridden") {
+            warnings.push(
+              `${label} uses a local skill from ${observation.provider ?? "an unknown provider"} instead of the official ${observation.skill}; it may not read the managed project context.`
+            );
+          } else if (observation.state === "unknown" && !unknownReported) {
+            unknownReported = true;
+            warnings.push(
+              "Workflow skill availability could not be observed. Retry after the skill catalog is available."
+            );
+          }
+        }
+      }
+      if (context !== void 0 && (context.state === "error" || context.state === "unavailable" || context.state === "skipped")) {
+        warnings.push(
+          `Explore context is ${contextStateLabel(context.state, t).toLowerCase()}${context.message === void 0 ? "" : `: ${context.message}`}. Browsing and Retry never write project files; fix the reported prerequisite and Retry.`
+        );
+      }
+      return warnings;
+    }
+    function diagnosticsLines(diagnostics, t) {
+      const lines = [];
+      const { runtime, context } = diagnostics;
+      if (runtime !== void 0) {
+        const selection = runtime.selection;
+        const parts = [`${t("status.runtime")}: ${runtimePhaseLabel(runtime.phase, t)}`];
+        if (selection !== void 0) {
+          parts.push(
+            `${selection.source === "managed" ? t("status.managed") : t("status.external")} ${selection.version}`
+          );
+          parts.push(t(`status.exposure.${runtime.exposure}`));
+          parts.push(selection.executable);
+        }
+        lines.push(parts.join(" \xB7 "));
+      }
+      if (context !== void 0) {
+        const detail = context.message === void 0 ? "" : ` \xB7 ${context.message}`;
+        lines.push(`${t("status.context")}: ${contextStateLabel(context.state, t)}${detail}`);
+      }
+      return lines;
+    }
+    function panelDiagnostics(props) {
+      const warnings = diagnosticsWarnings(props.diagnostics, props.t);
+      const lines = diagnosticsLines(props.diagnostics, props.t);
+      if (warnings.length === 0 && lines.length === 0) return null;
+      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-diagnostics", children: [
+        warnings.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-openspec-error", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(primitives2.IconWarningTriangleOutlineRegular, { size: 14 }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { role: "alert", children: warnings.map((warning, index) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
+            index === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("br", {}),
+            warning
+          ] }, warning)) }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_dsh_client_ui_primitives.Button, { type: "button", variant: "outline", size: "sm", onClick: props.onRetry, children: props.t("state.retry") })
+        ] }),
+        lines.map((line) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-openspec-diagnostics-line", children: line }, line))
+      ] });
+    }
     function RootView(props) {
       const { t } = props;
       const list = props.changes.phase === "ready" ? props.changes.value : void 0;
+      const diagnostics = props.diagnostics ?? (list === void 0 ? void 0 : {
+        ...list.runtime === void 0 ? {} : { runtime: list.runtime },
+        ...list.context === void 0 ? {} : { context: list.context },
+        ...list.workflows === void 0 ? {} : { workflows: list.workflows }
+      });
       const inventory = props.capabilities.phase === "ready" ? props.capabilities.value : void 0;
       const archiveRows = props.archive?.phase === "ready" ? props.archive.value : void 0;
       const pending = list?.pending ?? [];
@@ -3839,6 +4151,7 @@ window.__ModuleLoader__.load({
             onClick: props.onPropose
           })
         ] }) }),
+        diagnostics === void 0 ? null : panelDiagnostics({ diagnostics, t, onRetry: props.onRetry }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
           import_dsh_client_ui_primitives.SegmentedControl,
           {
@@ -5504,6 +5817,18 @@ window.__ModuleLoader__.load({
       color: var(--dsw-alias-label-primary);
       font: var(--dsw-font-xs-13);
     }
+    .dsh-openspec-diagnostics {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      min-width: 0;
+    }
+    .dsh-openspec-diagnostics-line {
+      margin: 0;
+      color: var(--dsw-alias-label-tertiary);
+      font: var(--dsw-font-xxs-12);
+      overflow-wrap: anywhere;
+    }
     .dsh-openspec-empty-title {
       margin: 0;
       font: var(--dsw-font-s-strong-14);
@@ -5701,6 +6026,116 @@ window.__ModuleLoader__.load({
       min-width: 84px;
       font: var(--dsw-font-xxs-12);
       color: var(--dsw-alias-label-tertiary);
+    }
+    .dsh-openspec-rulebook {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-width: 0;
+    }
+    .dsh-openspec-rulebook-header {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .dsh-openspec-rulebook-header h3 {
+      margin: 0 0 4px;
+      font: var(--dsw-font-s-strong-14);
+    }
+    .dsh-openspec-rulebook-header p {
+      margin: 0;
+      color: var(--dsw-alias-label-tertiary);
+      font: var(--dsw-font-xs-13);
+    }
+    .dsh-openspec-rule-card {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      box-sizing: border-box;
+      min-width: 0;
+      padding: 14px;
+      border: 1px solid var(--dsw-alias-border-l2);
+      border-radius: var(--dsw-radius-md);
+      background: var(--dsw-alias-bg-layer-1);
+    }
+    .dsh-openspec-rule-card h4 {
+      margin: 0;
+      font: var(--dsw-font-s-strong-14);
+    }
+    .dsh-openspec-rule-card h5 {
+      margin: 4px 0 0;
+      color: var(--dsw-alias-label-secondary);
+      font: var(--dsw-font-xxs-strong-12);
+    }
+    .dsh-openspec-rule-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .dsh-openspec-rule-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border: 1px solid var(--dsw-alias-border-l2);
+      border-radius: 999px;
+      color: var(--dsw-alias-label-secondary);
+      font: var(--dsw-font-xxxs-strong-11);
+    }
+    .dsh-openspec-rule-badge[data-custom='true'] {
+      border-color: var(--dsw-alias-state-business-primary);
+      color: var(--dsw-alias-state-business-primary);
+    }
+    .dsh-openspec-rule-facts {
+      display: grid;
+      grid-template-columns: minmax(120px, max-content) minmax(0, 1fr);
+      gap: 4px 12px;
+      margin: 0;
+      font: var(--dsw-font-xs-13);
+    }
+    .dsh-openspec-rule-facts dt {
+      color: var(--dsw-alias-label-tertiary);
+    }
+    .dsh-openspec-rule-facts dd {
+      min-width: 0;
+      margin: 0;
+      overflow-wrap: anywhere;
+    }
+    .dsh-openspec-rule-code {
+      box-sizing: border-box;
+      max-height: 420px;
+      margin: 0;
+      padding: 12px;
+      overflow: auto;
+      border: 1px solid var(--dsw-alias-border-l1);
+      border-radius: var(--dsw-radius-sm);
+      background: var(--dsw-alias-bg-module-platform);
+      color: var(--dsw-alias-label-primary);
+      font: var(--dsw-font-markdown-code);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .dsh-openspec-rule-text {
+      margin: 0;
+      color: var(--dsw-alias-label-secondary);
+      font: var(--dsw-font-xs-13);
+    }
+    .dsh-openspec-rule-notes {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin: 0;
+      padding-left: 18px;
+      color: var(--dsw-alias-label-secondary);
+      font: var(--dsw-font-xs-13);
+    }
+    @media (max-width: 600px) {
+      .dsh-openspec-rule-facts {
+        grid-template-columns: minmax(0, 1fr);
+      }
     }
     @media (prefers-reduced-motion: reduce) {
       .dsh-openspec-card,
