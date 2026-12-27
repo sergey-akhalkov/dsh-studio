@@ -268,3 +268,23 @@ and inspect intended generated changes before any future commit. Run composition
 and installer validators only if their inputs changed.
 
 No commands or checks are executed as part of this artifact-only delivery.
+
+## Implementation verification
+
+Implemented and verified on 2026-12-27 in commit `2594128ee3f8f49628209c670ee3b523a6f22ca2`
+on branch `add-onedev-cli-plugin`.
+
+- `pnpm exec vitest run packages/plugin-onedev-cli/test`: 16 files, 141 tests passed.
+- `pnpm verify:changed`: static checks passed; 55 test files with 506 tests passed.
+- `pnpm validate:composition` and `pnpm validate:installer`: passed.
+- `pnpm build`: 27 packages built and 8 Client bundles written; `pnpm gen:check` matched
+  939 generated files.
+- `pnpm validate:repo`: 2136 files scanned, no problems.
+- `openspec validate move-onedev-token-to-dsh-credentials --strict` and the archived
+  `onedev-cli` specification strict validation: valid.
+
+Remaining limitations: the DSH local credentials provider writes plaintext YAML at
+`~/.dsh/.credentials.yaml`; this change adds no encryption, OS-keychain provider, token deletion
+control, or token readback. No release, version bump, push, live-profile migration, or Host
+restart was performed by this change. Route, migration, and UI behavior were covered by isolated
+tests and the Client hook harness, not by a live browser session.

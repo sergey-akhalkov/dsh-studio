@@ -1,6 +1,7 @@
 # Tasks
 
-All tasks are complete. Verification evidence is recorded below.
+All tasks are complete. Verification evidence is recorded below and in `design.md` under
+Implementation verification and in commit `2594128ee3f`.
 
 ## 1. Contracts and Specification
 
