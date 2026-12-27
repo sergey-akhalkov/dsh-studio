@@ -62,25 +62,25 @@
 **Owns:** `packages/plugin-session-retro/**`, `packages/plugin-issue-triage/**`,
 `packages/plugin-weekly-git-cleanup/**`
 
-- [ ] 3.1 Remove Workflows review evidence from session-retro. Test first: update
+- [x] 3.1 Remove Workflows review evidence from session-retro. Test first: update
   `packages/plugin-session-retro/test/evidence.test.ts` and `publisher.test.ts` to remove the
   `.dsh/workflows/records` and portable-approval fixtures and to expect a bounded digest from
   sessions, checkpoints and change artifacts without reading Workflows paths; run the tests and
   expect FAIL on the old code. Then remove the Workflows review parser, directory scans and
   portable-approval gate logic, update the skill text if it relies on them, and rerun
   `pnpm exec vitest run packages/plugin-session-retro/test` until PASS.
-- [ ] 3.2 Move issue-triage drafts off the Workflows path. Test first: update
+- [x] 3.2 Move issue-triage drafts off the Workflows path. Test first: update
   `packages/plugin-issue-triage/test/skill-content.test.ts` to require draft files under
   `.dsh/issue-triage/drafts/<name>/` and promotion through the packaged OpenSpec propose workflow,
   with no `.dsh/workflows/drafts` or intake-gate instruction; run the test and expect FAIL on the
   old text. Then update the skill and its tests and rerun `pnpm exec vitest run
   packages/plugin-issue-triage/test` until PASS.
-- [ ] 3.3 Remove the Workflows snapshot path from weekly cleanup. Test first: add a skill-content
+- [x] 3.3 Remove the Workflows snapshot path from weekly cleanup. Test first: add a skill-content
   assertion that the cleanup rules exclude `.dsh/workflows/snapshots/` no longer mention a
   Workflows path while still protecting `.agents/worktrees/`; run it and expect FAIL on the old
   text. Then update `assets/weekly-cleanup.md` and rerun `pnpm exec vitest run
   packages/plugin-weekly-git-cleanup/test` until PASS.
-- [ ] 3.4 Lane review: fresh read-only reviewer covers 3.1–3.3; record `reviews/lane-3.md`; PASS
+- [x] 3.4 Lane review: fresh read-only reviewer covers 3.1–3.3; record `reviews/lane-3.md`; PASS
   is required before merging this lane.
 
 ## 4. Serial shared cleanup
