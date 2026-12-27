@@ -42,6 +42,13 @@ describe('managed Explore guidance asset', () => {
     expect(guidance).toContain('`normal mode`')
     expect(guidance).toContain('answer-me-with-html')
     expect(guidance).toContain('stop answer pages')
+    expect(guidance).toContain('A later substantive reply is not itself a page request')
+    expect(guidance).toContain(
+      'do not rewrite the report, present a report card, or link a report on that reply',
+    )
+    expect(guidance).toContain(
+      'Re-check the conversation for an earlier `stop answer pages` before planning any report write',
+    )
     expect(guidance).toContain('Do not start implementation during Explore')
     expect(guidance).toContain(
       'If Codex is unavailable, fails, times out, or returns no usable answer',
@@ -96,5 +103,8 @@ describe('managed Explore guidance asset', () => {
       'Stage replacement output so a failed render preserves the earlier report',
     )
     expect(guidance).toContain('Never present an old report as the current result')
+    expect(guidance).toContain(
+      'An unrequested refinement never authorizes a report rewrite while automatic pages are suspended',
+    )
   })
 })

@@ -411,8 +411,14 @@ The managed block SHALL describe optional report/prototype use through the effec
 #### Scenario: Suspended pages
 
 - **WHEN** automatic pages are suspended
-- **THEN** an ordinary follow-up remains in chat
+- **THEN** an ordinary follow-up remains in chat without rewriting or presenting the report
 - **AND** an explicit one-reply report request does not resume automatic pages
+
+#### Scenario: Later substantive reply after a one-reply report
+
+- **WHEN** automatic pages are suspended after an explicit one-reply report and a later substantive reply does not request a page
+- **THEN** the reply remains text-only in chat
+- **AND** the report files, card, and links are not updated or presented
 
 #### Scenario: Rendering failure
 

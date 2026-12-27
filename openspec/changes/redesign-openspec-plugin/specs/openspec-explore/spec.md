@@ -388,7 +388,7 @@ The block SHALL require the complete usable Codex draft verbatim beneath a Codex
 
 ### Requirement: Optional compatible HTML reports
 
-The block SHALL permit optional lead-owned `answer-me-with-html` reports and prototypes only when the resolved skill is compatible with offline, confined, bounded rendering. It MUST respect local precedence and page controls, preserve chat on incompatibility, and leave reports untouched for text-only or minor answers.
+The block SHALL permit optional lead-owned `answer-me-with-html` reports and prototypes only when the resolved skill is compatible with offline, confined, bounded rendering. It MUST respect local precedence and page controls, preserve chat on incompatibility, and leave reports untouched for text-only, minor, or suspended-page replies unless the current reply itself explicitly requests a page.
 
 #### Scenario: Compatible report requested
 
@@ -413,6 +413,12 @@ The block SHALL permit optional lead-owned `answer-me-with-html` reports and pro
 - **WHEN** automatic pages are suspended and the user explicitly requests an HTML explanation
 - **THEN** the lead may render that reply if compatible support is available
 - **AND** automatic pages remain suspended afterward
+
+#### Scenario: Later substantive reply after a one-reply page
+
+- **WHEN** automatic pages remain suspended and a later substantive reply does not itself explicitly request a page
+- **THEN** the lead keeps that reply in chat
+- **AND** it does not rewrite, present, card, or link the report
 
 ### Requirement: Confined illustrative reports and verification
 

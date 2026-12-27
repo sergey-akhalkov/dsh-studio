@@ -201,7 +201,7 @@ The phrases `stop explore collaboration`, `stop change delegation`, and `normal 
 
 Resolve `answer-me-with-html` normally and preserve local precedence. Use its compatible offline, confined-write, bounded-prototype policy for eligible reports. Do not change `plugin-answer-page`, introduce another renderer policy, or bypass an incompatible override.
 
-Report eligibility respects user requests, text-only answers, minor clarifications, and page suspension. An explicit one-reply page request does not resume automatic pages. Collaboration suspension or Codex failure does not itself disable an otherwise eligible report.
+Report eligibility respects user requests, text-only answers, minor clarifications, and page suspension. An explicit one-reply page request renders only that reply and does not resume automatic pages; every later substantive reply without its own explicit page request stays text-only and leaves report files, cards, and links untouched while suspension remains in effect. The lead re-checks the conversation for an earlier `stop answer pages` before planning any report write. Collaboration suspension or Codex failure does not itself disable an otherwise eligible report.
 
 For visible interaction proposals, inspect existing components and tokens and use synthetic, visibly labelled demonstration data. Prefer standard report components. Where needed, use at most one bounded HTML/CSS prototype with manually navigable predetermined states, keyboard operation, scoped animation, and reduced-motion support. Include no prototype-authored scripts, external resources, requests, persistence, or real application actions. Internal changes use diagrams or explanatory text without inventing an interface.
 
