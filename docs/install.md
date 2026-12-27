@@ -24,6 +24,8 @@ to "fix" an install: it destroys every session;
   the `desktop` profile the installer writes to.
 - PowerShell 5.1 or newer (PowerShell 7 recommended).
 - Network access to GitHub and the plugin registry.
+- No separate `gh` installation is required for the setup's GitHub CLI tools: the GitHub CLI plugin
+  manages a private verified copy and leaves any system `gh` untouched.
 - A DSH version inside the supported `enginesDsh` range in [`dsh.json`](../dsh.json); the open floor
   admits newer releases, and the installer refuses anything below it before changing anything. The
   **Dependencies** right-sidebar tab reports the installed version against that range.
@@ -809,6 +811,89 @@ Hindsight-only URL still works. Use `-NoHindsight` to skip the phase, `-Hindsigh
 it, and `-RepairHindsight` to force it past the readiness check. See [Hindsight](hindsight.md) for
 the options, data locations, opt-out, costs, and the official-installer alternative that must not
 be combined with this row.
+
+## GitHub CLI
+
+The `dsh-studio-github-cli` row is enabled by default and adds `gh_status`, `gh_help`, `gh_run`, and
+the on-demand `github-cli` skill. It downloads the latest stable official `cli/cli` release into a
+private per-user cache, verifies its checksum, retains the last working version when offline or an
+update fails, and safely defers cleanup of locked versions. It does not require administrator
+rights and does not change a system or package-manager `gh`.
+
+With `pathMode: process` (default), the active managed directory is prepended only to the DSH
+process PATH while the plugin runs, so later DSH children and existing direct-`gh` plugins can use
+it. User PATH, shell startup files, and already-open external terminals are not changed; those
+terminals keep their own `gh`. Use `pathMode: none` to leave PATH unchanged, `executable` to pin a
+probed override, or `autoInstall: false`/`autoUpdate: false` to control acquisition and refresh.
+
+Run `gh_status` first in a session. If login is needed it returns an owner-terminal command
+(`auth login --hostname <host> --web --git-protocol https`); complete it in your terminal and ask
+the agent to recheck. On Windows the returned command is PowerShell-ready with the call operator
+and single-quoted executable path. The plugin reuses `gh`'s credential store and never puts tokens in DSH
+configuration or tool results. `gh_run` exposes the installed built-in CLI with argv (no shell);
+the setup's default `writePolicy: allow` permits routine writes, while `ask` uses DSH approval and
+`deny` allows only verified reads. Credential/auth commands, secret setting, aliases, extension
+execution, and browser/editor flows stay excluded or owner-operated; DSH file confinement is
+enforced when the composition provides it. See [plugins](plugins.md#github-cli) for the full
+contract, limits, and deferred scope.
+
+## OneDev CLI
+
+The `dsh-studio-onedev-cli` row is enabled by default, provides a native Configure page in
+Settings → Plugins → OneDev CLI, and adds `tod_status`, `tod_help`, `tod_run`, and the on-demand
+`onedev-cli` skill. It downloads the latest stable official `tod` plain binary and its `.sha256`
+file from the OneDev tag API and public site into a private per-user cache, verifies the checksum
+and `tod version`, retains the last working version when offline or an update fails, and safely
+defers cleanup of locked versions. It does not require administrator rights, Go, or an installer
+script and does not change a system or package-manager `tod`.
+
+With `pathMode: process` (default), the active managed directory is prepended only to the DSH
+process PATH while the plugin runs, so later DSH children can use it. User PATH, shell startup
+files, and already-open external terminals are not changed; those terminals keep their own `tod`.
+Use `pathMode: none` to leave PATH unchanged, `executable` to pin a probed override, or
+`autoInstall: false`/`autoUpdate: false` to control acquisition and refresh. The upstream public
+site serves only the current binary: checksums come from the same origin and are not a signature,
+and a retained version cannot be re-downloaded after upstream replaces it.
+
+Run `tod_status` first in a session. Open **Settings → Plugins → OneDev CLI** to set the server URL,
+personal access token, and optional trust-certs file. The token is write-only: leaving it blank
+keeps the saved token, while a new value replaces it. The token is stored in the DSH credentials
+record `dsh-studio-onedev-cli/access-token`; the server URL and trust-certs path are volatile plugin
+settings. Saved and stored values apply to later plugin calls without restarting the plugin and
+override the same field in `~/.config/tod/config`; blank fields fall back to that file. Plugin
+calls ignore inherited `ONEDEV_SERVER_URL`, `ONEDEV_ACCESS_TOKEN`, and
+`ONEDEV_TRUST_CERTS_FILE`, and pin `XDG_CONFIG_HOME` to your `~/.config`. The DSH local credentials
+provider stores records in plaintext `~/.dsh/.credentials.yaml` with owner-only permissions (its
+Windows mode check is skipped); this is not encryption at rest, and DSH ships no OS-keychain
+provider. A legacy token in profile settings is migrated into the DSH record when absent and then
+removed when unchanged. If configuration is needed, status first directs you to native settings
+and retains an owner-terminal `tod config set` fallback command that sets the same
+`XDG_CONFIG_HOME` (POSIX uses an `env` prefix; Windows uses a PowerShell save/set/restore block).
+The terminal fallback updates only the file and cannot supersede a stored or legacy token; replace
+an invalid stored token in settings. Upstream's token prompt shows input, and the fallback file
+stores its token as plaintext with platform-specific permissions (mode 0600 where supported). The
+plugin never copies the stored token into `~/.config/tod/config`, tool arguments, or results.
+`tod_run` exposes the installed built-in CLI with argv (no shell); the setup's default
+`writePolicy: allow` permits routine writes, while `ask` uses DSH approval and `deny` allows only
+verified reads. The `config` family and every `tod download` command stay owner-operated (upstream
+attaches the configured token to arbitrary download URLs and redirects), unknown commands or flags
+are not reads, and DSH file confinement is enforced when the composition provides it. See
+[plugins](plugins.md#onedev-cli) for the full contract, limits, and deferred scope.
+
+## Computer Use recorder
+
+The setup includes the Windows-only Computer Use recorder bundle. It records the visible
+DSH Computer Use preview (video plus pointer, click and drag overlays) through Windows
+Graphics Capture and saves a size-bounded GIF; it adds no consent dialog or new permission
+request. The setup default configures the existing `app-cast` row to 30 fps. The preview
+for the invoking session must stay visible, unobscured, out of hover/focus and
+geometrically stable during recording. Other platforms report unavailable. FFmpeg with
+`gfxcapture`, gifski and the window locator must be present in the package runtime
+directory; recording reports `runtime_unavailable` rather than downloading them at
+recording time. In **Settings → Plugins → Computer Use recorder**, set the GIF width and
+height (default 720×576), maximum weight (default 20 MB, cap 20,000,000 bytes), and frame
+rate (default 24 fps, 10–30); the optional maximum duration in seconds defaults to empty,
+which means no duration limit. See [plugins](plugins.md#computer-use-recorder).
 
 ## What is not included
 

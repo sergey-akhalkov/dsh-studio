@@ -22,7 +22,7 @@ export interface MeshSessionRow {
     readonly cwd?: string;
 }
 /** Durable event emitted by a machine for the Hub. */
-export type ConnectorEventKind = 'assistant' | 'error' | 'turn-end' | 'session-created' | 'session-archived';
+export type ConnectorEventKind = 'assistant' | 'prompt' | 'error' | 'turn-end' | 'session-created' | 'session-archived';
 /** One connector-originated event; `id` is stable across retries and failover. */
 export interface ConnectorEvent {
     readonly id: string;
@@ -33,6 +33,7 @@ export interface ConnectorEvent {
     readonly title?: string;
     readonly text?: string;
     readonly turn?: number;
+    readonly notify?: boolean;
     readonly createdAt: number;
 }
 /** One option of a relayed user question. */
@@ -169,6 +170,8 @@ export interface HubOutboxItem {
     readonly threadId?: number;
     readonly messageId?: number;
     readonly text: string;
+    /** Pre-rendered Telegram HTML for assistant text and quoted owner prompts. */
+    readonly format?: 'html';
     readonly replyMarkup?: InlineKeyboard;
     readonly purpose: 'message' | 'card' | 'card-outcome' | 'panel' | 'notice';
     readonly interactionKey?: string;
@@ -224,6 +227,7 @@ export interface HubTopic {
     readonly threadId: number;
     readonly title: string;
     readonly createdAt: number;
+    readonly pinnedMessageId?: number;
 }
 /** Complete replicated Hub state; every mutation is a deterministic command. */
 export interface HubState {
@@ -247,6 +251,16 @@ export interface HubState {
 export declare function emptyHubState(): HubState;
 /** Stable topic key. */
 export declare function topicKey(nodeId: string, sessionId: string): string;
+/** Trim a session title; blank titles are treated as absent. */
+export declare function sessionTitleOf(title: string | undefined): string | undefined;
+/** Short readable suffix without the opaque `session-` UUID prefix. */
+export declare function shortSessionId(sessionId: string): string;
+/** Human-readable fallback when DSH has not produced a session title yet. */
+export declare function sessionFallbackTitle(sessionId: string): string;
+/** Resolve a display label without ever showing the bare `session-` prefix. */
+export declare function sessionDisplayTitle(sessionId: string, title?: string): string;
+/** Titles that may still be replaced by DSH once a real title exists. */
+export declare function isProvisionalSessionTitle(sessionId: string, title: string): boolean;
 /** Stable interaction key. */
 export declare function interactionKey(nodeId: string, callRef: string): string;
 /** One deterministic state-machine command committed through Raft. */
@@ -278,6 +292,9 @@ export type HubCommand = {
 } | {
     readonly type: 'outbox.enqueue';
     readonly items: readonly HubOutboxItem[];
+} | {
+    readonly type: 'outbox.discard';
+    readonly ids: readonly string[];
 } | {
     readonly type: 'outbox.claim';
     readonly id: string;

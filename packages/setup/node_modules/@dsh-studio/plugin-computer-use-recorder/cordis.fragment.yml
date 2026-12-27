@@ -1,0 +1,6 @@
+# Composition fragment for @dsh-studio/plugin-computer-use-recorder.
+#
+# Row ids are global: they must start with `dsh-studio-` and stay unique across
+# the repository.
+rows:
+  - id: dsh-studio-computer-use-recorder

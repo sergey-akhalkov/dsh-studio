@@ -334,6 +334,28 @@ export function formatOwnerQuote(text) {
 }
 /** Telegram's per-message visible-text limit, in UTF-16 code units. */
 export const TELEGRAM_TEXT_LIMIT = 4096;
+/** The marker appended when a message is trimmed to the configured cap. */
+export const TRIM_MARKER = '\n\n[… trimmed]';
+/** Trim text to a character and UTF-16 budget, marking the cut and keeping surrogates whole. */
+export function trimText(text, maxChars) {
+    const characters = [...text];
+    if (characters.length <= maxChars && text.length <= TELEGRAM_TEXT_LIMIT)
+        return text;
+    if (maxChars <= 0)
+        return '';
+    const marker = maxChars < [...TRIM_MARKER].length ? '…' : TRIM_MARKER;
+    const roomChars = Math.max(0, maxChars - [...marker].length);
+    const roomUnits = Math.max(0, TELEGRAM_TEXT_LIMIT - marker.length);
+    const kept = [];
+    let units = 0;
+    for (const character of characters) {
+        if (kept.length >= roomChars || units + character.length > roomUnits)
+            break;
+        kept.push(character);
+        units += character.length;
+    }
+    return `${kept.join('')}${marker}`;
+}
 /**
  * Trim rendered HTML to a visible-character and UTF-16 budget, keeping tags and
  * entities whole, closing any tag open at the cut, and preserving surrogate

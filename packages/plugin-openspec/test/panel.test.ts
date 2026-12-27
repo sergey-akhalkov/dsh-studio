@@ -1259,6 +1259,11 @@ afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
+  try {
+    globalThis.sessionStorage?.clear()
+  } catch {
+    // Some hosts expose no writable session storage.
+  }
 })
 
 describe('OpenSpec panel addresses', () => {

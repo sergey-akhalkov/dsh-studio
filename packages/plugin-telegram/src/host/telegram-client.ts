@@ -58,6 +58,7 @@ export interface TelegramMessage {
   readonly is_topic_message?: boolean
   readonly reply_to_message?: TelegramMessage
   readonly forum_topic_created?: { readonly name: string }
+  readonly reply_markup?: { readonly inline_keyboard?: InlineKeyboard }
 }
 
 /** One inline keyboard button. */
@@ -413,6 +414,32 @@ export class TelegramClient {
       chat_id: chatId,
       action: 'typing',
       ...(threadId === undefined ? {} : { message_thread_id: threadId }),
+    })
+  }
+
+  /** Pin one message in a topic without a notification sound. */
+  pinChatMessage(chatId: number, messageId: number, disableNotification = true): Promise<boolean> {
+    return this.call<boolean>('pinChatMessage', {
+      chat_id: chatId,
+      message_id: messageId,
+      disable_notification: disableNotification,
+    })
+  }
+
+  /** Unpin one bot-managed message; omitted message ids unpin everything. */
+  unpinChatMessage(chatId: number, messageId?: number): Promise<boolean> {
+    return this.call<boolean>('unpinChatMessage', {
+      chat_id: chatId,
+      ...(messageId === undefined ? {} : { message_id: messageId }),
+    })
+  }
+
+  /** Replace the bot's reaction on one message (used as a read/processed marker). */
+  setMessageReaction(chatId: number, messageId: number, emoji: string | null): Promise<boolean> {
+    return this.call<boolean>('setMessageReaction', {
+      chat_id: chatId,
+      message_id: messageId,
+      reaction: emoji === null ? [] : [{ type: 'emoji', emoji }],
     })
   }
 

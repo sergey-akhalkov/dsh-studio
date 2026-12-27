@@ -12,7 +12,8 @@ const changeDir = join(
   '..',
   'openspec',
   'changes',
-  'replace-worktrees-with-weekly-git-cleanup',
+  'archive',
+  '2026-12-27-replace-worktrees-with-weekly-git-cleanup',
 )
 const asset = readFileSync(join(packageDir, 'assets', 'weekly-cleanup.md'), 'utf8')
 

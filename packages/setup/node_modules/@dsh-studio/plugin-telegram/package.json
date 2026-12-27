@@ -1,7 +1,7 @@
 {
   "name": "@dsh-studio/plugin-telegram",
-  "version": "11.0.0-rc28",
-  "description": "Telegram bridge for one Host plus an optional LAN mesh where every Host is a Connector and Hub candidate with elected quorum leadership, unified sessions, questions and approvals",
+  "version": "11.0.0-rc56",
+  "description": "Telegram LAN mesh for DeepSeek Harness: formatted replies, quoted owner echoes, clustered sessions, questions and approvals with elected quorum leadership",
   "license": "MIT",
   "icon": "./icon.svg",
   "type": "module",
@@ -12,6 +12,7 @@
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
     },
+    "./client": "./lib/client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./cordis.fragment.yml": "./cordis.fragment.yml",
     "./locale/*.json": "./locale/*.json",
@@ -25,6 +26,7 @@
     "lib/index.d.ts",
     "lib/*.js",
     "lib/*.d.ts",
+    "lib/client.js",
     "lib/mesh/*.js",
     "cordis.patch.yml",
     "cordis.fragment.yml",
@@ -36,12 +38,23 @@
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.3.0"
   },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "~3.18.5"
+  },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.3.0"
   },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
+      ],
+      "external": []
     }
   }
 }

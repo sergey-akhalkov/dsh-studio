@@ -147,7 +147,11 @@ class AutoTelegram implements HubTelegram {
   async sendMessage(
     chatId: number,
     text: string,
-    options: { threadId?: number; replyMarkup?: InlineKeyboard | null } = {},
+    options: {
+      threadId?: number
+      replyMarkup?: InlineKeyboard | null
+      parseMode?: 'HTML'
+    } = {},
   ): Promise<TelegramMessage> {
     this.sent.push({
       text,
@@ -387,4 +391,164 @@ describe('automatic Telegram mesh join and failover', () => {
       rmSync(directory, { recursive: true, force: true })
     }
   }, 60_000)
+
+  it('reoffers and adopts an orphan learner after a Hub restart', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'dsh-mesh-auto-orphan-'))
+    const members: AutoMeshMember[] = []
+    const ports = await freePorts(2)
+    const udpPorts = await freeUdpPorts(2)
+    const psk = deriveMeshPsk(TOKEN)
+    const primaryTelegram = new AutoTelegram(true)
+    const orphanTelegram = new AutoTelegram(false)
+    try {
+      const primary = new AutoMeshMember({
+        nodeId: 'desk',
+        label: 'Desk',
+        token: TOKEN,
+        ownerId: OWNER,
+        chatId: CHAT,
+        meshPort: ports[0] as number,
+        discoveryPort: udpPorts[0] as number,
+        psk,
+        stateDir: join(directory, 'desk-state'),
+        advertiseHost: '127.0.0.1',
+        targets: ['127.0.0.1'],
+        targetPorts: [udpPorts[1] as number],
+        discoveryIntervalMs: 40,
+        offerIntervalMs: 60,
+        timing,
+        deps: deps(primaryTelegram),
+      })
+      members.push(primary)
+      await primary.start()
+      await waitFor(() => primary.runtime.raft.isActiveLeader())
+      await waitFor(() => primary.runtime.raft.state.boundChatId === CHAT)
+
+      const orphan = new AutoMeshMember({
+        nodeId: 'neuro',
+        label: 'Neuro',
+        token: TOKEN,
+        ownerId: OWNER,
+        chatId: CHAT,
+        meshPort: ports[1] as number,
+        discoveryPort: udpPorts[1] as number,
+        psk,
+        stateDir: join(directory, 'neuro-state'),
+        seed: {
+          voters: ['desk'],
+          endpoints: { desk: { host: '127.0.0.1', port: ports[0] as number } },
+        },
+        advertiseHost: '127.0.0.1',
+        targets: ['127.0.0.1'],
+        targetPorts: [udpPorts[0] as number],
+        discoveryIntervalMs: 40,
+        offerIntervalMs: 60,
+        timing,
+        deps: deps(orphanTelegram),
+      })
+      members.push(orphan)
+      await orphan.start()
+
+      await waitFor(
+        () =>
+          findButton(primaryTelegram, 'Neuro') !== undefined &&
+          primary.runtime.raft.state.outbox.length === 0,
+        5000,
+      )
+      await primary.stop()
+
+      const restartedTelegram = new AutoTelegram(true)
+      const restarted = new AutoMeshMember({
+        nodeId: 'desk',
+        label: 'Desk',
+        token: TOKEN,
+        ownerId: OWNER,
+        chatId: CHAT,
+        meshPort: ports[0] as number,
+        discoveryPort: udpPorts[0] as number,
+        psk,
+        stateDir: join(directory, 'desk-state'),
+        advertiseHost: '127.0.0.1',
+        targets: ['127.0.0.1'],
+        targetPorts: [udpPorts[1] as number],
+        discoveryIntervalMs: 40,
+        offerIntervalMs: 60,
+        timing,
+        deps: deps(restartedTelegram),
+      })
+      members.push(restarted)
+      await restarted.start()
+      await waitFor(() => restarted.runtime.raft.isActiveLeader())
+
+      await waitFor(() => findButton(restartedTelegram, 'Neuro') !== undefined, 5000)
+      const button = findButton(restartedTelegram, 'Neuro')
+      if (button === undefined) throw new Error('orphan candidate was not offered')
+      restartedTelegram.pushCallback(button)
+      await waitFor(
+        () =>
+          restarted.runtime.voters.length === 2 &&
+          restarted.runtime.raft.status().jointWith === undefined,
+        20_000,
+      )
+      expect([...restarted.runtime.voters].sort()).toEqual(['desk', 'neuro'])
+      await waitFor(() => orphan.runtime.voters.length === 2 && !orphan.runtime.raft.isLearner)
+      expect(orphan.runtime.raft.isActiveLeader()).toBe(false)
+      expect(orphanTelegram.getUpdatesCalls).toBe(0)
+      await expect(restarted.addCandidate('neuro')).resolves.toContain(
+        'already part of the cluster',
+      )
+    } finally {
+      await Promise.allSettled(members.map((member) => member.stop()))
+      rmSync(directory, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  it('restarts its runtime after a fatal storage failure', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'dsh-mesh-auto-heal-'))
+    const ports = await freePorts(1)
+    const udpPorts = await freeUdpPorts(1)
+    const psk = deriveMeshPsk(TOKEN)
+    const warnings: string[] = []
+    let member: AutoMeshMember | undefined
+    try {
+      member = new AutoMeshMember({
+        nodeId: 'desk',
+        label: 'Desk',
+        token: TOKEN,
+        ownerId: OWNER,
+        chatId: CHAT,
+        meshPort: ports[0] as number,
+        discoveryPort: udpPorts[0] as number,
+        psk,
+        stateDir: join(directory, 'desk-state'),
+        advertiseHost: '127.0.0.1',
+        targets: ['127.0.0.1'],
+        targetPorts: [udpPorts[0] as number],
+        discoveryIntervalMs: 1000,
+        offerIntervalMs: 1000,
+        timing,
+        deps: deps(new AutoTelegram(false), warnings),
+      })
+      await member.start()
+      await waitFor(() => member?.runtime.raft.isActiveLeader() === true)
+      const previous = member.runtime
+      ;(
+        previous.raft as unknown as {
+          failFatal(code: 'storage', error: unknown): void
+        }
+      ).failFatal('storage', new Error('simulated file lock'))
+      await waitFor(
+        () => member?.runtime !== previous && member?.runtime.raft.isActiveLeader() === true,
+        5000,
+      )
+      expect(previous.raft.isStopped).toBe(true)
+      expect(member.runtime.voters).toEqual(['desk'])
+      expect(warnings.some((warning) => warning.includes('restarted after a Raft failure'))).toBe(
+        true,
+      )
+    } finally {
+      await member?.stop()
+      rmSync(directory, { recursive: true, force: true })
+    }
+  }, 15_000)
 })

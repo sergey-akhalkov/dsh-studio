@@ -198,6 +198,8 @@ export declare class RaftNode<TState> {
     get lastLogIndex(): number;
     get state(): TState;
     get isStopped(): boolean;
+    /** Fatal error that stopped this instance; undefined after a clean stop. */
+    get failure(): RaftError | undefined;
     /** Loads durable state, applies committed entries, then starts election timers. */
     start(): Promise<void>;
     /** Cancels timers and RPCs and rejects every pending proposal deterministically. */

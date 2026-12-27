@@ -126,7 +126,7 @@ class FakeController implements SessionControllerLike {
   }
 }
 
-function setup() {
+function setup(options: { now?: () => number } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-mesh-connector-'))
   const sessions = new FakeSessions()
   const titles = new Map<string, string>()
@@ -163,6 +163,7 @@ function setup() {
         const p = params as { events: ConnectorEvent[] }
         return { accepted: p.events.map((event) => event.id) } as T
       }
+      if (method === 'hub.typing') return { shown: true } as T
       if (method === 'hub.interactionReport' || method === 'hub.interactionPoll') {
         return { state: 'open', copyId: 'abcdef' } as InteractionView as T
       }
@@ -192,7 +193,7 @@ function setup() {
       agentPresets: {
         list: async () => [{ id: 'standard' }, { id: 'broken', broken: 'bad preset' }],
       },
-      now: () => 1000,
+      now: options.now ?? (() => 1000),
     })
   return { dir, sessions, titles, controller, live, cold, coldChild, calls, statePath, make, query }
 }
@@ -212,6 +213,28 @@ describe('mesh Connector', () => {
       { sessionId: 'live-1', title: 'Live task', running: true, archived: false },
       { sessionId: 'cold-1', title: 'Old task', running: false, archived: false },
     ])
+  })
+
+  it('uses a readable fallback label when a session has no title yet', async () => {
+    const { make, sessions, controller } = setup()
+    const sessionId = 'session-8793d514-8bee-4c4d-ad1c-db7fb357b2cb'
+    sessions.map.set(sessionId, new FakeSession(sessionId))
+    controller.rows.push({ sessionId, running: false, updatedAt: 0 })
+    const connector = make()
+    const rows = await connector.listSessions()
+    expect(rows.find((row) => row.sessionId === sessionId)?.title).toBe('Session 8793d514')
+  })
+
+  it('resolves one session title without listing every cold session', async () => {
+    const { make, live, cold } = setup()
+    const connector = make()
+    await expect(connector.handle('connector.title', { sessionId: live.id })).resolves.toEqual({
+      title: 'Live task',
+    })
+    await expect(connector.handle('connector.title', { sessionId: cold.id })).resolves.toEqual({
+      title: 'Old task',
+    })
+    await expect(connector.handle('connector.title', { sessionId: 'missing' })).resolves.toEqual({})
   })
 
   it('does not publish a cold session as root when its stored log cannot be read', async () => {
@@ -392,14 +415,110 @@ describe('mesh Connector', () => {
     expect(privateEvents.map((event) => event.kind)).toEqual([
       'assistant',
       'turn-end',
+      'turn-end',
       'error',
       'session-created',
     ])
     expect(privateEvents[0]?.text).toBe('Hello from desk')
     expect(privateEvents[1]?.text).toBe('Turn completed.')
-    expect(privateEvents[2]?.text).toBe('boom')
+    expect(privateEvents[1]?.notify).toBe(false)
+    expect(privateEvents[2]?.text).toBe('Turn completed.')
+    expect(privateEvents[2]?.notify).toBeUndefined()
+    expect(privateEvents[3]?.text).toBe('boom')
     expect(privateEvents.some((event) => event.nodeId !== 'desk')).toBe(false)
     void sessions
+  })
+
+  it('rate-limits silent turn-end notices per session', () => {
+    let now = 1000
+    const { make, live } = setup({ now: () => now })
+    const connector = make()
+    for (let turn = 1; turn <= 4; turn += 1) {
+      const event = {
+        type: 'turn/end',
+        seq: turn,
+        time: now,
+        data: { turn, reason: { kind: 'completed' } },
+      }
+      live.events.push(event)
+      connector.observeEvent(live, event)
+    }
+    now += 30_001
+    const later = {
+      type: 'turn/end',
+      seq: 5,
+      time: now,
+      data: { turn: 5, reason: { kind: 'completed' } },
+    }
+    live.events.push(later)
+    connector.observeEvent(live, later)
+    const events = (
+      connector as unknown as {
+        store: { events: { kind: string; turn?: number }[] }
+      }
+    ).store.events
+    expect(events.filter((event) => event.kind === 'turn-end').map((event) => event.turn)).toEqual([
+      1, 5,
+    ])
+  })
+
+  it('keeps the typing indicator alive only while a turn is active', async () => {
+    let now = 1000
+    const { make, live, calls } = setup({ now: () => now })
+    const connector = make()
+    const start = { type: 'turn/start', seq: 1, time: now, data: { turn: 1 } }
+    live.events.push(start)
+    connector.observeEvent(live, start)
+    await connector.tick()
+    expect(calls.filter((call) => call.method === 'hub.typing')).toHaveLength(1)
+    now += 4000
+    await connector.tick()
+    expect(calls.filter((call) => call.method === 'hub.typing')).toHaveLength(2)
+    const end = {
+      type: 'turn/end',
+      seq: 2,
+      time: now,
+      data: { turn: 1, reason: { kind: 'completed' } },
+    }
+    live.events.push(end)
+    connector.observeEvent(live, end)
+    now += 4000
+    await connector.tick()
+    expect(calls.filter((call) => call.method === 'hub.typing')).toHaveLength(2)
+  })
+
+  it('queues direct GUI owner prompts once and skips bridge-originated prompts', () => {
+    const { make, live } = setup()
+    const connector = make()
+    const gui = {
+      type: 'user/message',
+      seq: 10,
+      time: 20,
+      data: {
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: 'From **GUI**' }],
+        id: 'gui-1',
+      },
+    }
+    connector.observeEvent(live, gui)
+    connector.observeEvent(live, gui)
+    connector.observeEvent(live, {
+      ...gui,
+      seq: 11,
+      data: {
+        ...gui.data,
+        source: { kind: 'user', rpcId: 'mesh-prompt-1001-1-1' },
+      },
+    })
+    const events = (connector as unknown as { store: { events: ConnectorEvent[] } }).store.events
+    expect(events.map((event) => event.kind)).toEqual(['prompt'])
+    expect(events[0]).toMatchObject({
+      kind: 'prompt',
+      sessionId: live.id,
+      seq: 10,
+      text: 'From **GUI**',
+      title: 'Live task',
+    })
   })
 
   it('flushes durable events to the Hub and removes only acknowledged ids', async () => {

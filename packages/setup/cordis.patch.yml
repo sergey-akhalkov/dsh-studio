@@ -13,12 +13,16 @@
     - id: dsh-studio-backlog
       name: "@dsh-studio/plugin-backlog"
       disabled: true
+    - id: dsh-studio-computer-use-recorder
+      name: "@dsh-studio/plugin-computer-use-recorder"
     - id: dsh-studio-coordinator
       name: "@dsh-studio/plugin-coordinator"
     - id: dsh-studio-dependencies
       name: "@dsh-studio/plugin-dependencies"
     - id: dsh-studio-exploratory-testing
       name: "@dsh-studio/plugin-exploratory-testing"
+    - id: dsh-studio-github-cli
+      name: "@dsh-studio/plugin-github-cli"
     - id: dsh-studio-goal-loop
       name: "@dsh-studio/plugin-goal-loop"
     - id: preset-goal-validator
@@ -83,6 +87,8 @@
       disabled: true
     - id: dsh-studio-observability
       name: "@dsh-studio/plugin-observability"
+    - id: dsh-studio-onedev-cli
+      name: "@dsh-studio/plugin-onedev-cli"
     - id: dsh-studio-openspec
       name: "@dsh-studio/plugin-openspec"
     - id: dsh-studio-ponytail
@@ -135,6 +141,29 @@
   config:
     defaultEnabled: true
     maxTasks: 256
+- id: app-cast
+  config:
+    frameRate: 30
+    resizeSettleMs: 120
+    maxWindowsPerSession: 3
+    minWindowSize: 80
+    idleTimeoutMs: 60000
+    turnEndTimeoutMs: 10000
+    helperTimeoutMs: 10000
+    connectTimeoutMs: 10000
+    reconnectDelayMs: 1000
+- id: dsh-studio-computer-use-recorder
+  config:
+    frameRate: 24
+    maxOutputBytes: 20000000
+    outputWidth: 720
+    outputHeight: 576
+    maxConcurrentRecordings: 2
+    maxStagingBytes: 1073741824
+    maxCapturePixels: 8294400
+    preflightTimeoutMs: 10000
+    finalizationTimeoutMs: 120000
+    maxEncodeAttempts: 18
 - id: dsh-studio-hindsight
   config:
     serverMode: self-hosted
@@ -233,6 +262,24 @@
     timed: true
     timeout: 300
     skillWatchMaxProjects: 4
+- id: dsh-studio-github-cli
+  config:
+    autoInstall: true
+    autoUpdate: true
+    refreshHours: 6
+    pathMode: process
+    writePolicy: allow
+    timeoutMs: 120000
+    maxOutputBytes: 32768
+- id: dsh-studio-onedev-cli
+  config:
+    autoInstall: true
+    autoUpdate: true
+    refreshHours: 6
+    pathMode: process
+    writePolicy: allow
+    timeoutMs: 120000
+    maxOutputBytes: 32768
 - id: dsh-studio-coordinator
   config:
     quietPressurePercent: 60

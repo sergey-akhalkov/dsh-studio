@@ -11,6 +11,7 @@ import {
   type EnrollmentPayload,
   loadAutoClusterState,
   MeshDiscovery,
+  pickAdvertiseHost,
   saveAutoClusterState,
   sendEnrollment,
   startEnrollmentServer,
@@ -64,6 +65,14 @@ describe('Telegram mesh auto cluster bootstrap', () => {
     }
     saveAutoClusterState(path, state)
     expect(loadAutoClusterState(path)).toEqual(state)
+    const previousHost = process.env.DSH_TELEGRAM_MESH_ADVERTISE_HOST
+    process.env.DSH_TELEGRAM_MESH_ADVERTISE_HOST = '192.168.50.171'
+    try {
+      expect(pickAdvertiseHost()).toBe('192.168.50.171')
+    } finally {
+      if (previousHost === undefined) delete process.env.DSH_TELEGRAM_MESH_ADVERTISE_HOST
+      else process.env.DSH_TELEGRAM_MESH_ADVERTISE_HOST = previousHost
+    }
   })
 
   it('encrypts enrollment, validates the selected node and rejects tampering', async () => {

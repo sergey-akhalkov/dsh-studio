@@ -1,6 +1,5 @@
 /** Pure Telegram routing and panel rendering for the elected mesh Hub. */
 import { createHash } from 'node:crypto'
-import { parseCommand } from '../router.js'
 import type { InlineKeyboard, TelegramCallbackQuery, TelegramMessage } from '../telegram-client.js'
 import { renderInteractionCard } from './model.js'
 import {
@@ -59,6 +58,24 @@ function addresseeOk(addressee: string | undefined, botUsername: string | undefi
     addressee === undefined ||
     (botUsername !== undefined && addressee.toLowerCase() === botUsername.toLowerCase())
   )
+}
+
+interface ParsedCommand {
+  readonly command: string
+  readonly args: readonly string[]
+  readonly addressee?: string
+}
+
+/** Parse `/command args`; undefined for ordinary text. */
+function parseCommand(text: string): ParsedCommand | undefined {
+  const match = /^\/([A-Za-z][A-Za-z0-9_-]*)(?:@([A-Za-z0-9_]+))?(?:\s+(.*))?$/.exec(text.trim())
+  if (match === null || match[1] === undefined) return undefined
+  const rest = match[3]?.trim() ?? ''
+  return {
+    command: match[1].toLowerCase(),
+    args: rest === '' ? [] : rest.split(/\s+/),
+    ...(match[2] === undefined ? {} : { addressee: match[2] }),
+  }
 }
 
 /** One message action the Hub executes. */

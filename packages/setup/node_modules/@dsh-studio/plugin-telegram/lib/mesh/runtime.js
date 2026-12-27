@@ -1,5 +1,6 @@
 /** Symmetric runtime: every node runs a Connector, a Raft voter and a hot-standby Hub. */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { TelegramClient } from '../telegram-client.js';
 import { Connector } from './connector.js';
@@ -9,6 +10,25 @@ import { emptyHubState } from './protocol.js';
 import { RaftNode, } from './raft.js';
 import { createMeshRaftTransport, MeshRpcError, MeshTransport, registerRaftHandlers, } from './raft-transport.js';
 import { loadMeshTls, meshPeers, meshVoters } from './settings.js';
+const REPLACE_ATTEMPTS = 5;
+function isRetryableReplaceError(error) {
+    const code = error?.code;
+    return code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
+}
+/** Windows antivirus and readers can briefly lock the destination during replace. */
+export async function replaceFileWithRetry(replace, source, target) {
+    for (let attempt = 0;; attempt += 1) {
+        try {
+            await replace(source, target);
+            return;
+        }
+        catch (error) {
+            if (attempt >= REPLACE_ATTEMPTS - 1 || !isRetryableReplaceError(error))
+                throw error;
+            await new Promise((resolve) => setTimeout(resolve, 25 * 2 ** attempt));
+        }
+    }
+}
 /** Durable Raft term/vote/log file. Corrupt state fails closed; it is never silently reset. */
 class FileRaftStorage {
     options;
@@ -21,11 +41,11 @@ class FileRaftStorage {
         const raw = JSON.parse(readFileSync(this.options.path, 'utf8'));
         return raw;
     }
-    save(state) {
+    async save(state) {
         mkdirSync(dirname(this.options.path), { recursive: true });
         const temp = `${this.options.path}.${process.pid}.tmp`;
-        writeFileSync(temp, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
-        renameSync(temp, this.options.path);
+        await writeFile(temp, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+        await replaceFileWithRetry(rename, temp, this.options.path);
     }
 }
 /** Owns transport, Raft, Connector and Hub for one process. */
@@ -153,6 +173,7 @@ export class MeshRuntime {
         registerRaftHandlers(this.transport, this.raft);
         for (const method of [
             'connector.status',
+            'connector.title',
             'connector.list',
             'connector.create',
             'connector.prompt',
@@ -162,6 +183,7 @@ export class MeshRuntime {
         }
         for (const method of [
             'hub.events',
+            'hub.typing',
             'hub.interactionReport',
             'hub.interactionPoll',
             'hub.interactionClose',

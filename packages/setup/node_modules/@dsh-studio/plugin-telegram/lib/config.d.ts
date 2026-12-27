@@ -1,6 +1,6 @@
+/** Machine-local Telegram mesh configuration, its documented defaults, and the inert startup decision. */
+import z from '@deepseek-ai/schemastery';
 import type { MeshConfig } from './mesh/settings.js';
-/** The state file name inside the Harness home. */
-export declare const STATE_FILE = ".dsh-setup-telegram.json";
 /** Row configuration. Secrets arrive only from the machine-local profile patch. */
 export interface Config {
     /** Master switch; the row ships disabled. */
@@ -11,23 +11,16 @@ export interface Config {
     ownerId?: number;
     /** Numeric id of the private forum group, negative for supergroups. */
     chatId?: number;
-    /** Machine-local binding id: 1-64 letters, digits, `.`, `_`, or `-`. */
+    /** Machine-local node id: 1-64 letters, digits, `.`, `_`, or `-`. */
     instanceId?: string;
     /** `getUpdates` long-poll timeout in seconds (default 30). */
     pollTimeoutSec?: number;
-    /** Quiet window before a typed prompt is admitted (default 400 ms). */
-    debounceMs?: number;
-    /** Per-part assistant-message/completion budget in visible units (default 3500; Telegram allows 4096). */
-    maxTextChars?: number;
     /** Bounded approval wait before a fail-closed outcome (default 120000 ms). */
     approvalWaitMs?: number;
     /** How long a question message stays answerable (default 900000 ms). */
     questionTtlMs?: number;
-    /**
-     * `false` selects the single-Host local bridge. An object selects a static
-     * certificate-configured mesh; omitting it uses automatic LAN mesh.
-     */
-    mesh?: MeshConfig | false;
+    /** An object selects the static certificate mesh; omitting it uses automatic LAN mesh. */
+    mesh?: MeshConfig;
 }
 /** Resolved values with defaults applied. */
 export interface ResolvedConfig {
@@ -36,16 +29,12 @@ export interface ResolvedConfig {
     readonly chatId: number;
     readonly instanceId: string;
     readonly pollTimeoutSec: number;
-    readonly debounceMs: number;
-    readonly maxTextChars: number;
     readonly approvalWaitMs: number;
     readonly questionTtlMs: number;
 }
 /** Defaults documented in `docs/telegram.md` and the package README. */
 export declare const DEFAULT_CONFIG: {
     readonly pollTimeoutSec: 30;
-    readonly debounceMs: 400;
-    readonly maxTextChars: 3500;
     readonly approvalWaitMs: 120000;
     readonly questionTtlMs: 900000;
 };
@@ -60,10 +49,15 @@ export type ConfigState = {
     readonly reason: string;
 };
 /**
- * Resolve the row configuration. The bridge is inert and makes no Telegram
+ * Resolve the row configuration. The mesh is inert and makes no Telegram
  * request without a token, owner id, chat id, and instance id; a missing value
  * is reported as one informational line by the caller.
  */
 export declare function resolveConfig(config: Config | undefined): ConfigState;
-/** Resolve the machine-local state path: the file lives inside the Harness home. */
-export declare function defaultStatePath(env?: NodeJS.ProcessEnv, home?: string): string;
+/**
+ * Unwrap the live references produced for volatile schema fields. Direct
+ * callers (tests and embedders) may still pass ordinary values.
+ */
+export declare function unwrapConfig(config?: Partial<Config>): Config;
+/** Cordis schema hook consumed by the Plugins page configuration form. */
+export declare const Config: ReturnType<typeof z.object>;

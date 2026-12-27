@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Telegram bridge",
-    "description": "One private Telegram forum group with a topic per root session: updates, questions and approvals with inline keyboards, remote prompts, /stop and /new. Automatic LAN mesh runs every Host as Connector, Raft voter and standby Hub; one configured PC discovers enabled PCs on the LAN and offers them in Telegram, selected PCs receive the credentials and cluster roster automatically, and one quorum-elected leased leader serves the shared bot and a unified /machines, /sessions, /inbox and /new picker across machines. Static mutual-TLS profiles remain available; set mesh to false for the local bridge."
+    "description": "One private Telegram forum group with a topic per root session: assistant replies rendered as Telegram HTML, quoted echoes of direct GUI prompts, inline question and approval keyboards, and unified /machines, /sessions, /new, /stop and /inbox across machines. Automatic LAN mesh runs every Host as Connector, Raft voter and standby Hub; one configured PC discovers enabled PCs on the LAN and offers them in Telegram, selected PCs receive credentials and the cluster roster automatically, and one quorum-elected leased leader serves the shared bot. Static mutual-TLS profiles remain available with an explicit mesh object."
   }
 }

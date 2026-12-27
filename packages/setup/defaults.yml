@@ -35,6 +35,32 @@
 # `disabled: false` and lists its own servers (see docs/lazy-mcp.md).
 - id: dsh-studio-mcp-lazy
   disabled: true
+# Computer Use recording captures the visible DSH preview through Windows
+# Graphics Capture. The preview must supply enough source frames for a 25 fps
+# GIF, so its app-cast owner default is 30 fps. Profile overrides still win.
+- id: app-cast
+  config:
+    frameRate: 30
+    resizeSettleMs: 120
+    maxWindowsPerSession: 3
+    minWindowSize: 80
+    idleTimeoutMs: 60000
+    turnEndTimeoutMs: 10000
+    helperTimeoutMs: 10000
+    connectTimeoutMs: 10000
+    reconnectDelayMs: 1000
+- id: dsh-studio-computer-use-recorder
+  config:
+    frameRate: 24
+    maxOutputBytes: 20000000
+    outputWidth: 720
+    outputHeight: 576
+    maxConcurrentRecordings: 2
+    maxStagingBytes: 1073741824
+    maxCapturePixels: 8294400
+    preflightTimeoutMs: 10000
+    finalizationTimeoutMs: 120000
+    maxEncodeAttempts: 18
 # The memory export is on by default and writes every bank into a dedicated
 # private Git repository. A configuration patch replaces the whole object, so
 # the connection keys are restated with it. The directory and remote are
@@ -152,6 +178,34 @@
     timed: true
     timeout: 300
     skillWatchMaxProjects: 4
+# GitHub CLI is enabled so every session has a managed gh and the gh_status,
+# gh_help, and gh_run tools. The complete config is restated because a setup
+# patch replaces the whole object. Process PATH affects only later DSH
+# children; system gh and external terminals stay untouched.
+- id: dsh-studio-github-cli
+  config:
+    autoInstall: true
+    autoUpdate: true
+    refreshHours: 6
+    pathMode: process
+    writePolicy: allow
+    timeoutMs: 120000
+    maxOutputBytes: 32768
+# OneDev CLI is enabled so every session has a managed tod and the tod_status,
+# tod_help, and tod_run tools. The complete config is restated because a setup
+# patch replaces the whole object. Plugin calls ignore inherited ONEDEV_*
+# overrides and read ~/.config/tod/config only for fields not saved in the
+# plugin's machine-local settings; PATH applies only to later DSH children, and
+# system tod and external terminals stay untouched.
+- id: dsh-studio-onedev-cli
+  config:
+    autoInstall: true
+    autoUpdate: true
+    refreshHours: 6
+    pathMode: process
+    writePolicy: allow
+    timeoutMs: 120000
+    maxOutputBytes: 32768
 # The Telegram plugin is enabled so a fresh PC can be found on the LAN by an
 # already configured cluster. Without Telegram credentials it only advertises
 # itself and waits; the owner adds it from the configured Hub in Telegram.
@@ -169,7 +223,7 @@
 # invocation asks the owner to provision the retro labels and the weekly task.
 - id: dsh-studio-session-retro
   disabled: true
-# Weekly Git cleanup is opt-in: enabling the row creates one weekly Automation
+# Git cleanup is opt-in: enabling the row creates one weekly Automation
 # task that reuses one Session, and removing the bundle deletes that task.
 - id: dsh-studio-weekly-git-cleanup
   disabled: true

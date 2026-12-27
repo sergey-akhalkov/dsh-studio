@@ -1,10 +1,6 @@
 /**
- * The narrow DSH surfaces the bridge uses, declared structurally so the plugin
- * depends only on `@deepseek-ai/cordis` at type-check time. The event and
- * service shapes mirror the pinned DSH 0.3.0-rc.5 runtime (`dsh-session`,
- * `dsh-session-query`, `dsh-user-questions`, `dsh-user-approval`,
- * `dsh-workspace`, `dsh-api-session-controller`, `dsh-typert-protocol`,
- * `dsh-session-title`) and are faked in tests.
+ * The narrow DSH surfaces the Telegram mesh uses, declared structurally so the
+ * plugin depends only on `@deepseek-ai/cordis` at type-check time.
  */
 /** One text block as the session log carries it. */
 export interface TextBlockLike {
@@ -106,10 +102,6 @@ export interface SessionsLike {
     get(sessionId: string): SessionLike | undefined;
     flush(session: SessionLike): Promise<boolean>;
 }
-/** The subset of the agent registry used here. */
-export interface AgentsLike {
-    get(sessionId: string): AgentLike | undefined;
-}
 /** One question option. */
 export interface QuestionOptionLike {
     readonly label: string;
@@ -171,23 +163,11 @@ export interface ApprovalRequestLike {
 }
 /** Closed approval outcomes. */
 export type ApprovalOutcomeLike = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable';
-/** The subset of the user-questions service used for a late answer. */
-export interface UserQuestionsLike {
-    answer(agent: AgentLike, callId: string, answer: AskUserQuestionAnswerLike): boolean;
-    /** The durable projection of one call: `{pending:true}` stays answerable. */
-    pending?(sessionId: string, callId: string): {
-        readonly pending?: boolean;
-    } | undefined;
-}
 /** The subset of the session-title service used here. */
 export interface SessionTitleLike {
     get(session: SessionLike): {
         readonly title: string;
     } | undefined;
-}
-/** The subset of the Typert gateway used here. */
-export interface TypertGatewayLike {
-    hasLiveClient(): boolean;
 }
 /** The subset of the workspace registry used for archive reconciliation. */
 export interface WorkspaceRegistryLike {
@@ -202,11 +182,6 @@ export interface SessionQueryLike {
         readonly title: string;
     } | undefined>;
 }
-/**
- * Adapt one cold `readSession` snapshot to the `SessionLike` surface the root
- * and title checks read. The events are already a detached snapshot.
- */
-export declare function coldSessionOf(snapshot: ColdSessionLogLike): SessionLike;
 /** The logger facade the bridge writes through. */
 export interface BridgeLogger {
     info(message: string): void;
@@ -237,8 +212,6 @@ export interface AssistantTextMessage {
 export declare function assistantTextMessageOf(event: SessionEventLike): AssistantTextMessage | undefined;
 /** Read the last assistant text message of one turn, or undefined when it has none. */
 export declare function assistantTextMessageOfTurn(events: readonly SessionEventLike[], turn: number): AssistantTextMessage | undefined;
-/** The bridge's reserved prompt request-id namespace: its own admitted prompts never echo. */
-export declare const BRIDGE_REQUEST_ID_PREFIX = "telegram-";
 /** One direct owner prompt parsed from a `user/message` event. */
 export interface OwnerPromptMessage {
     readonly messageId: string;
@@ -248,45 +221,16 @@ export interface OwnerPromptMessage {
 /**
  * Read one direct owner prompt: only a `user/message` whose source kind is
  * `user`, whose string text blocks join to non-empty text, and whose request
- * identity is outside the bridge's reserved namespace.
+ * identity is outside the mesh's reserved namespace.
  */
-export declare function ownerPromptMessageOf(event: SessionEventLike, reservedRequestPrefix?: string): OwnerPromptMessage | undefined;
-/** Read the assistant text of one turn, last message first. */
-export declare function assistantTextOfTurn(events: readonly SessionEventLike[], turn: number): string | undefined;
-/** Every turn that started and has not ended in a session log. */
-export declare function openTurnsOf(events: readonly SessionEventLike[]): number[];
+export declare function ownerPromptMessageOf(event: SessionEventLike, reservedRequestPrefix: string): OwnerPromptMessage | undefined;
 /** The highest turn that started and has not ended in a session log. */
 export declare function openTurnOf(events: readonly SessionEventLike[]): number | undefined;
 /** Whether a session is a root session (not a subagent child or fork child). */
 export declare function isRootSession(session: SessionLike): boolean;
-/** The tool-call id a session event settles, for late-question checks. */
-export declare function settledQuestionCallOf(event: SessionEventLike): string | undefined;
 /** Extract an error message without ever printing the request that produced it. */
 export declare function errorMessageOf(error: unknown): string;
-/** Whether a session log holds durable admission evidence for one request id. */
-export declare function requestInEvents(events: readonly SessionEventLike[], requestId: string): boolean;
-/**
- * Read the durable user-questions projection for one exact call. Accepts the
- * list projection `{active, settled}` and the single-call `{pending}` shape;
- * unrelated tool calls with the same id are never evidence.
- */
-export declare function questionProjectionState(projection: unknown, callId: string): 'open' | 'continued' | 'closed' | undefined;
-/**
- * Whether the stored log proves one exact call continued past its foreground ask.
- * The timed ask is journaled as `{pending:true, callId}`; a structural scan keeps
- * the proof independent of the list projection cache.
- */
-export declare function questionContinuedInLog(events: readonly SessionEventLike[], callId: string): boolean;
-/** A recorded question answer for the exact call (not an unrelated same-id tool). */
-export declare function questionSettledInLog(events: readonly SessionEventLike[], callId: string): boolean;
-/**
- * Resolve one question's durable state: an exact answer closes, the projection
- * is authoritative, and no positive record means unknown (never open).
- */
-export declare function questionStateFrom(projection: unknown, events: readonly SessionEventLike[], callId: string): 'open' | 'continued' | 'closed' | 'unknown';
 /** DSH's terminal no-answerer sentinel for the question waterfall. */
 export declare const NO_PROVIDER: Error & {
     readonly code: 'NO_PROVIDER';
 };
-/** Whether a waterfall abort reason is the foreground timeout, not a cancel. */
-export declare function isAskTimedOut(reason: unknown): boolean;

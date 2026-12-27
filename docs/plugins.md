@@ -147,41 +147,23 @@ and carries its documented defaults in the fragment row. Its behavior is documen
 
 ## Telegram bridge
 
-[`packages/plugin-telegram`](../packages/plugin-telegram) is a Host-only external-transport bundle:
-one private Telegram forum group with a topic per root session. It mirrors streamed assistant
-messages and error notices, echoes each direct GUI prompt once as a quoted `You:` message with an
-at-most-once durable watermark, carries actionable question and approval messages, admits remote
-prompts and `/stop`, and starts a root session from `/new <idea>` in the General topic — recording
-the Host's returned session id, verifying durable admission before the confirmation, and stopping
-with one General recovery notice on an ambiguous create. It also announces each new root session in
-General with one **Open** action and imports the session's prior conversation when the owner selects
-it; the `/new` session is the exception — its command confirmation is the only new-session message
-and no General notice is sent. A per-topic history cutoff and a durable per-session import watermark
-keep that import ordered and at-most-once, and topics that predate the change are not backfilled.
-Imported messages use the same shared group budget as live traffic (about 20 sends a minute), and
-each part of a split message takes one slot. In the default local bridge mode it long-polls the Bot
-API over HTTPS and opens no local mesh listener. Its `apply` registers the session observer, the
-`session/created`, `session/event`, `agent/error`, and `workspace/session-archived` listeners, and
-both answerer waterfalls with `{ prepend: true }`; no Client half or prompt section ships. The setup
-bundle enables `dsh-studio-telegram`. A profile patch with the machine-local token, owner id, group
-id, and optional `instanceId` starts automatic LAN mesh; an enabled row without credentials only
-advertises itself as joinable. In local bridge mode (`mesh: false`) one instance is one bot and one
-private group: never share a token between independent bridges, and two distinct bots in one group
-fail the owner-and-bot-only audience check. A pre-instance state file is adopted only when its stored bot, owner, and group ids
-are all present and match; otherwise delivery stays suspended until `/start`; changing the instance
-id or group id also requires `/start`, changing the token or owner resets routing, and the token or
-state file is never copied between machines. The served group must contain only the owner and the
-bot, and the owner binds it with `/start` in local bridge mode. In automatic mesh mode the configured
+[`packages/plugin-telegram`](../packages/plugin-telegram) is a Host-only Telegram mesh bundle: one
+private Telegram forum group with a topic per root session. It mirrors streamed assistant messages
+and error notices, echoes each direct GUI prompt once as a quoted `You:` message, carries actionable
+question and approval messages, and provides unified `/machines`, `/sessions`, the `/new` picker,
+`/stop`, and `/inbox` across machines. Assistant Markdown is rendered as Telegram HTML with ordered
+splitting and a plain-text fallback. The setup bundle enables `dsh-studio-telegram`; a profile patch
+with the machine-local token, owner id, group id, and optional `instanceId` starts automatic LAN
+mesh, while an enabled row without credentials only advertises itself as joinable. The configured
 Hub scans the LAN for PCs with the enabled plugin and offers them to the owner as Telegram buttons.
 Selected PCs receive the token, owner/chat ids and cluster roster encrypted, join through a learner
 phase and joint consensus, and become Connectors, Raft voters and standby Hubs. One quorum-elected
-leader with a fencing lease is the only Telegram consumer. The elected Hub provides unified `/machines`,
-`/sessions`, the `/new` picker, `/stop`, `/inbox`, questions and approvals across machines; the
-group still contains only the owner and the shared bot. Automatic mode uses token-derived TLS-PSK
-and needs no certificates or OpenSSL. The advanced static certificate mode still offers one offline
-CA/per-node bundle command and `install.ps1 -TelegramMeshBundle`. The full security model, local and mesh
-setup, quorum, failover, limits, shared-token `409` backoff, migration, and the pending live
-transport spike are in [telegram.md](telegram.md).
+leader with a fencing lease is the only Telegram consumer. Automatic mode uses token-derived TLS-PSK
+and needs no certificates or OpenSSL; static certificate mode remains available with an explicit
+`mesh` object and `install.ps1 -TelegramMeshBundle`. The group contains only the owner and the shared
+bot. The former local bridge (`mesh: false`) was removed; a profile carrying that flag is inert
+until the line is removed. The full security model, setup, quorum, failover, limits, and shared-token
+`409` behavior are in [telegram.md](telegram.md).
 
 | Bundle                                                       | Row                   | Setup default | Guide                      |
 | ------------------------------------------------------------ | --------------------- | ------------- | -------------------------- |
@@ -256,6 +238,301 @@ GitHub write, marked `<!-- dsh-studio:change=<name> -->` and skipped on a rerun 
 only its own draft directory. The run needs an authenticated `gh` and the `openspec` CLI, and stops
 with one line naming the remedy when either is missing. Acceptance evidence:
 [issue-triage-acceptance.md](issue-triage-acceptance.md).
+
+## GitHub CLI
+
+[`packages/plugin-github-cli`](../packages/plugin-github-cli) is the Host-only GitHub CLI workflow
+bundle. Its `dsh-studio-github-cli` row is enabled by default and registers three tools plus the
+on-demand `github-cli` skill:
+
+| Tool        | Purpose                                                                                                                                                                                                                         |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `gh_status` | Reports the selected executable (configured, managed, or PATH fallback), its version and source, managed freshness, managed/system copies, and a sanitized login projection. It stays callable when no executable is available. |
+| `gh_help`   | Reads help from the installed executable for a command path without running that command. Results page by UTF-8 byte offset/limit and the cache is keyed by executable path/version and command.                                |
+| `gh_run`    | Runs explicit argv without the `gh` name and without a shell. It enforces workspace-relative `cwd`, optional `hostname`/`repo` context, deadlines, bounded combined output, cancellation, and the write policy.                 |
+
+The skill is the capability map: repositories, issues and labels, pull requests and reviews,
+releases, Actions runs/workflows/artifacts/caches, projects, search, gists, organizations,
+API/GraphQL, and eligible read-only administration. It teaches help-first flag discovery, JSON/jq,
+pagination, repository targeting, PR review, Actions diagnosis, owner login, and recovery after an
+uncertain write.
+
+### Managed runtime and PATH
+
+The managed copy comes from official `cli/cli` stable releases in the per-user cache
+(`%LOCALAPPDATA%\dsh-studio\github-cli` on Windows, `~/Library/Caches/dsh-studio/github-cli` on
+macOS, and `$XDG_CACHE_HOME/dsh-studio/github-cli` or `~/.cache/dsh-studio/github-cli` on Linux).
+The plugin resolves the latest stable tag dynamically, verifies the exact archive checksum, bounds
+download and unpacked sizes, extracts only `gh.exe`/`gh`, probes its version, and activates immutable
+version directories with an atomic record, a cross-process lock, retained last-good/previous
+versions, and deferred cleanup for locked Windows binaries. Interrupted staging never activates and
+is discarded under the lock on the next update.
+
+`pathMode: process` prepends the activated managed executable directory to the DSH process PATH
+only while that instance owns it. Newly spawned DSH children, including existing direct-`gh`
+consumers such as issue-triage, can therefore use the managed copy. Concurrent plugin instances share
+ownership and disposal preserves unrelated PATH edits. The setup never edits user PATH or shell
+startup files, never touches an existing system/package-manager `gh`, and gives no new environment
+to already-running external terminals. `pathMode: none` leaves PATH alone.
+
+An explicit `executable` override is probed and used instead of managed selection; an invalid
+override fails clearly. Without it, selection prefers the verified managed runtime, then a probed
+PATH copy (excluding the managed cache) as a reported fallback. With neither, `gh_status` returns
+diagnostics and guidance while `gh_help`/`gh_run` fail clearly. “Current” means convergence to the
+latest successfully verified stable release when network and storage permit; a fresh offline
+machine with no copy cannot install.
+
+### Login and credentials
+
+The plugin reuses `gh`'s own configuration and OS credential store. DSH configuration, runtime
+metadata, tool arguments, and results contain no credential copy. `gh_status` invokes fixed
+read-only checks, prefers `auth status --no-refresh` when that executable supports it, and returns
+only allowlisted fields: host, account login, active/valid/verification state, credential-source category,
+plaintext-fallback warning, runtime selection, freshness, and diagnostics. It never forwards raw
+auth output and distinguishes invalid credentials from network failure.
+
+When the requested host is unauthenticated or invalid, status includes a correctly quoted
+owner-terminal command, by default:
+
+```text
+<selected-gh> auth login --hostname github.com --web --git-protocol https
+```
+
+On Windows the returned command uses PowerShell call-operator syntax with a single-quoted
+executable path (`& '<selected-gh>' auth login ...`).
+
+The owner completes the browser/device flow and the agent rechecks `gh_status`. Login, logout,
+account switching, and secret setting remain owner-operated. Existing account selection is
+preserved; the plugin never enables insecure storage automatically.
+
+### Execution, write policy, and limits
+
+`gh_run` executes the fixed selected absolute executable with argv and no shell, closes stdin, turns
+off prompts, paging, debug, and browser/editor forms, clears ambient GitHub token variables, and
+does not expose an arbitrary environment map or approval flag. `gh_help` supplies the installed
+version's command syntax; aliases and extension commands are not treated as built-ins. Credential
+disclosure, authentication changes, `secret set`, token-bearing authorization headers, aliases and
+extension install/exec paths are blocked in every policy; interactive browser/editor/selector forms
+are refused with an owner-terminal instruction. Safe forms such as `secret list`, `ssh-key list`,
+`variable list`, and explicit-body PR/issue creation remain available.
+`gh_run` argv must start with the command rather than leading global flags; only a single `--help`,
+`-h`, or `--version` is accepted without a command. Flags before the subcommand path is complete
+(including nested groups) are also refused, so credential and write policy always apply.
+
+| Field            | Default                   | Meaning                                                                                                                              |
+| ---------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `autoInstall`    | `true`                    | Acquire a managed runtime when none is present                                                                                       |
+| `autoUpdate`     | `true`                    | Refresh an existing managed runtime                                                                                                  |
+| `refreshHours`   | `6`                       | Successful-check interval with jitter and bounded failure backoff                                                                    |
+| `executable`     | unset                     | Probed explicit override; disables managed selection/update for the row                                                              |
+| `cacheDir`       | platform-derived          | Machine-local cache override                                                                                                         |
+| `pathMode`       | `process`                 | `process` prepends only later DSH children; `none` leaves PATH unchanged                                                             |
+| `writePolicy`    | `allow` in setup defaults | `allow` runs verified built-ins; `ask` asks DSH approval for writes/unclassified; `deny` allows only conservatively classified reads |
+| `timeoutMs`      | `120000`                  | Default per-call deadline; hard maximum `900000`                                                                                     |
+| `maxOutputBytes` | `32768`                   | Default combined returned output; hard capture/return maximum `262144`                                                               |
+
+The default `allow` supports dense GitHub work (the setup already grants shell access). Under
+`ask`, the plugin returns a DSH pre-execute `ask` for mutations and unclassified operations and a
+monotonic guard repeats hard exclusions and fails closed if verification did not run. DSH approval
+may be answered by a human or machine; `never` and missing answerers fail closed. A human-only
+confirmation cannot be guaranteed in approval-disabled sessions, and this wrapper is a safer
+interface, not a security boundary against unrestricted shell access or malicious repository
+content. Direct `gh` use through PATH does not acquire the wrapper's policy.
+
+Execution resolves `ctx.sandboxPolicy` with the calling session and parent execution, then calls
+`ctx.sandbox.confine`; if a confined policy has no usable provider the call is refused before
+spawn. `danger-full-access` bypasses confinement and is reported as such. The executor enforces its
+own deadline, captures a head prefix within one combined hard cap while draining excess output
+without killing a command, reports observed/returned byte counts and per-stream truncation, and
+reports timeout/cancellation with possible remote side effects; it never retries an uncertain
+mutation. Raw output is not persisted by default.
+
+### Lifecycle and deferred scope
+
+Disposal unregisters the tools/listeners/guard/provider, cancels timers, downloads, and active
+subprocesses through the lifecycle signal, clears help state, removes only this instance's PATH
+contribution, and retains installed binaries and authentication. A Client settings page, private
+in-app login UI, account-switch UI, persistent external-shell PATH or system-`gh` updates,
+domain-specific wrappers, MCP composition, and automatic extension installation are deferred.
+To disable the bundle, disable `dsh-studio-github-cli` in the profile patch.
+
+## OneDev CLI
+
+[`packages/plugin-onedev-cli`](../packages/plugin-onedev-cli) is a Host and Web Client OneDev CLI
+workflow bundle. Its `dsh-studio-onedev-cli` row is enabled by default, provides a native Configure
+page in Settings → Plugins → OneDev CLI, and registers three tools plus the on-demand `onedev-cli`
+skill:
+
+| Tool         | Purpose                                                                                                                                                                                                                                                                                                                                                  |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tod_status` | Reports the selected executable (configured, managed, or PATH fallback), its version and source, managed freshness, managed/system copies, and a sanitized authentication projection combining saved plugin settings with the tod config-file fallback. It stays callable when no executable is available and never returns tokens or raw config output. |
+| `tod_help`   | Reads Cobra help from the installed executable for a command path using the `--help` flag form without running that command. Results page by UTF-8 byte offset/limit and the cache is keyed by executable path/version and command.                                                                                                                      |
+| `tod_run`    | Runs explicit argv without the `tod` name and without a shell. It enforces workspace-relative `cwd`, deadlines, bounded combined output, cancellation, the write policy, and the tod-specific exclusions.                                                                                                                                                |
+
+The skill is the capability map: projects, issues, pull requests and reviews, code comments,
+builds/logs/reports, local branch stacks, query descriptions, pagination, configuration onboarding,
+and recovery after an uncertain write. It teaches help-first flag discovery and explicit project
+targeting with `--project` or qualified references such as `PROJ-123`.
+
+### Managed runtime and PATH
+
+The managed copy comes from the official OneDev project at <https://code.onedev.io/onedev/tod>. The
+plugin resolves the newest stable `vX.Y.Z` tag from the OneDev tag API
+(`https://code.onedev.io/~api/repositories/1076/tags`), downloads the matching plain binary and
+`.sha256` file from the official public site (`~sites/public/<platform>-<arch>/tod[.exe]`), verifies
+the SHA-256 digest, bounds the download size, probes `tod version`, and activates immutable version
+directories with an atomic record, a cross-process lock, retained last-good/previous versions,
+leases for in-use versions, and deferred cleanup for locked Windows binaries. Interrupted staging
+never activates. The per-user cache is `%LOCALAPPDATA%\dsh-studio\onedev-cli` on Windows,
+`~/Library/Caches/dsh-studio/onedev-cli` on macOS, and `$XDG_CACHE_HOME/dsh-studio/onedev-cli` or
+`~/.cache/dsh-studio/onedev-cli` elsewhere. The public site serves only the current binary, not
+version-addressed downloads.
+
+`pathMode: process` prepends the activated managed executable directory to the DSH process PATH
+only while that instance owns it. Newly spawned DSH children can therefore use the managed copy.
+Concurrent plugin instances share ownership and disposal preserves unrelated PATH edits. The setup
+never edits user PATH or shell startup files, never touches an existing system/package-manager
+`tod`, and gives no new environment to already-running external terminals. `pathMode: none` leaves
+PATH alone.
+
+An explicit `executable` override is probed and used instead of managed selection; an invalid
+override fails clearly. Without it, selection prefers the verified managed runtime, then a probed
+PATH copy (excluding the managed cache) as a reported fallback. With neither, `tod_status` returns
+diagnostics and guidance while `tod_help`/`tod_run` fail clearly. “Current” means convergence to the
+latest successfully verified stable tag when network and storage permit; a fresh offline machine
+with no copy cannot install.
+
+### Configuration and credentials
+
+Owners configure the plugin in **Settings → Plugins → OneDev CLI**; the Configure page is
+registered for both the setup and standalone row ids. The volatile row settings are `serverUrl`
+and optional `trustCertsFile`. The password token field is always empty when the page loads:
+leaving it blank preserves the saved token, while a nonempty value replaces it without trimming.
+The token is stored in the DSH credentials record `dsh-studio-onedev-cli/access-token` as an
+`api-key` record; the page reads only token presence and write availability through the
+authenticated Host route `/plugins/dsh-studio-onedev-cli/token` and never receives the token back.
+Clearing the server URL or trust-certs field unsets that override.
+
+The shipped DSH local credentials provider writes records to plaintext
+`~/.dsh/.credentials.yaml` with owner-only permissions; on Windows its mode check is skipped.
+This is credential separation, not encryption at rest, and DSH ships no OS-keychain provider.
+The token record is shared by plugin instances using the same credentials service and is never
+copied into `~/.config/tod/config`, tool arguments, results, status, or diagnostics. A legacy
+`accessToken` in row configuration is hidden, migrated into the credentials record when absent
+(an existing record wins), and removed through the config editor only after the record is
+established and the value is unchanged. If migration cannot complete, the legacy value remains a
+fallback in profile settings.
+
+For every child it creates, including version probes, managed candidate verification, status, help,
+and `tod_run`, the plugin awaits the current DSH credentials record and removes inherited
+`ONEDEV_SERVER_URL`, `ONEDEV_ACCESS_TOKEN`, and `ONEDEV_TRUST_CERTS_FILE` (any `ONEDEV_*` name,
+case-insensitively) and pins `XDG_CONFIG_HOME` to the owner's `<home>/.config`, because `tod`
+normally prefers `$XDG_CONFIG_HOME/tod/config`. Only nonblank resolved settings add the
+corresponding `ONEDEV_*` override; absent fields leave that variable unset so the conventional
+`~/.config/tod/config` value is used. Saved and stored values therefore apply to later calls
+without restarting the plugin and take precedence over terminal `tod config set` for the same
+field; replace an invalid stored token in native settings. A credentials read failure is not
+record absence and fails the operation with a sanitized message instead of selecting another
+token. The Host environment is not changed globally, and an existing config in another XDG
+location is neither read nor migrated.
+
+`tod_status` runs fixed read-only checks: the selected executable's `config get` output (upstream
+masks the token; the plugin parses only allowlisted server URL, token-present, trust-certs-present,
+and config-path fields and never returns the masked value) combined with resolved credentials and
+row settings, then `get-login-name` when an effective server and token are present. The projection
+returns only runtime selection/freshness, a normalized http(s) server origin, login name when
+verified, config path, token/trust-certs booleans, a credential-storage category, and a fixed
+diagnostic message. `credentialStorage` is `dsh-credentials` when the DSH record token is
+effective, `plugin-settings` for a legacy row token, `tod-config` when no explicit token applies
+but fixed diagnostics establish a fallback token, and `none` otherwise. If fallback diagnostics
+fail while only an explicit token is known, or effective settings, token value, or token source
+change between the configuration and login checks, status reports `unknown` instead of a mixed
+verified result. It distinguishes missing configuration, invalid credentials (for example HTTP
+401), network failure, unknown failures, and an unavailable runtime, and never forwards raw tod
+stdout/stderr or authentication transcripts. The plugin redacts the effective token from child
+output, errors, returned tool data, status, and diagnostics. A terminal `tod` fallback stores its
+token as plaintext in the config file (mode 0600 where supported), distinct from the plaintext DSH
+credentials file and legacy profile settings.
+
+Native settings are the primary onboarding path. When configuration is missing or invalid, status
+retains `loginRequired` and includes an owner-terminal fallback command built from the selected
+executable and the same config selection: on POSIX systems
+`env XDG_CONFIG_HOME="$HOME/.config" '<tod>' config set`, and on Windows a PowerShell block that
+saves, sets, and restores `XDG_CONFIG_HOME` around `& '<tod>' config set`. The owner completes the
+interactive prompts (`server-url`, `access-token`, optional `trust-certs-file`); upstream's token
+prompt uses visible input. Terminal configuration updates only the fallback file and cannot
+override a saved, legacy, or DSH-record token. The plugin never runs configuration, never asks for
+a token in chat, and does not create another credential store. `config set`, `config get`, and
+`config path` stay owner-operated through the runner.
+
+### Execution, write policy, and limits
+
+`tod_run` executes the fixed selected absolute executable with argv and no shell, closes stdin,
+clears ambient OneDev overrides, pins the config location, disables Git prompts/pagers/editors for
+local tod operations, and does not expose an arbitrary environment map, executable, server, token,
+or approval flag. `tod_help` supplies the installed version's syntax using `--help`; it never
+invokes the config-validating `tod help <command>` form. The root command inventory comes from
+Cobra's `Available Commands:` sections; aliases, hidden commands, and commands absent from
+installed help are not treated as built-ins.
+
+The entire `config` family is blocked in every policy. All `tod download` commands are also
+blocked: upstream attaches the configured access token to the resource URL and follows redirects,
+so downloads remain owner-terminal operations. Unknown top-level commands are refused as
+unverified; argv must start with a command rather than leading global flags (only a single root
+`--help` or `-h` is accepted), and flags before the subcommand path is complete are refused so
+credential and write classification applies. Reviewed canonical tod paths are classified as reads
+(list/get/diagnostics, stack list/view, and `get-unit-test-report` in both forms, which prints
+report or artifact bytes to stdout) or writes (creates, edits, comments, reviews, merges,
+checkouts, build run/cancel, `build check-spec`, stack mutations, code-comment replies/resolution).
+Unknown subcommands or flag shapes are never reads; aliases from source (`show`, `restack`,
+`request-for-changes`) and commands documented only on upstream main are not registry entries and
+remain unknown.
+
+| Field            | Default                   | Meaning                                                                                                                              |
+| ---------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `autoInstall`    | `true`                    | Acquire a managed runtime when none is present                                                                                       |
+| `autoUpdate`     | `true`                    | Refresh an existing managed runtime                                                                                                  |
+| `refreshHours`   | `6`                       | Successful-check interval with jitter and bounded failure backoff                                                                    |
+| `executable`     | unset                     | Probed explicit override; disables managed selection/update for the row                                                              |
+| `cacheDir`       | platform-derived          | Machine-local cache override                                                                                                         |
+| `pathMode`       | `process`                 | `process` prepends only later DSH children; `none` leaves PATH unchanged                                                             |
+| `writePolicy`    | `allow` in setup defaults | `allow` runs verified built-ins; `ask` asks DSH approval for writes/unclassified; `deny` allows only conservatively classified reads |
+| `timeoutMs`      | `120000`                  | Default per-call deadline; hard maximum `900000`                                                                                     |
+| `maxOutputBytes` | `32768`                   | Default combined returned output; hard capture/return maximum `262144`                                                               |
+| `serverUrl`      | unset                     | Volatile saved http(s) origin; blank falls back to the tod config file                                                               |
+| `accessToken`    | unset                     | Hidden legacy migration fallback; new tokens are stored in the DSH credentials record                                                |
+| `trustCertsFile` | unset                     | Volatile Host-local PEM path; blank falls back to the tod config file                                                                |
+
+The default `allow` supports dense OneDev work (the setup already grants shell access). Under
+`ask`, the plugin returns a DSH pre-execute `ask` for mutations and unclassified operations and a
+monotonic guard repeats hard exclusions and fails closed if verification did not run. DSH approval
+may be answered by a human or machine; `never` and missing answerers fail closed. A human-only
+confirmation cannot be guaranteed in approval-disabled sessions, and this wrapper is a safer
+interface, not a security boundary against unrestricted shell access, direct `tod` calls, or
+malicious repository content.
+
+Execution resolves `ctx.sandboxPolicy` with the calling session and parent execution, then calls
+`ctx.sandbox.confine`; if a confined policy has no usable provider the call is refused before
+spawn. `danger-full-access` bypasses confinement and is reported as such. The executor enforces its
+own deadline, captures a head prefix within one combined hard cap while draining excess output
+without killing a command, reports observed/returned byte counts and per-stream truncation, and
+reports timeout/cancellation with possible remote or local side effects; it never retries an
+uncertain mutation. Raw output is not persisted by default. Text that looks like binary or a
+truncated JSON prefix is returned as bounded text, not a parsed or lossless artifact.
+
+### Lifecycle and limitations
+
+Disposal unregisters the tools/listeners/guard/provider, cancels timers, downloads, and active
+subprocesses through the lifecycle signal, clears help state, releases leases and locks, removes
+only this instance's PATH contribution, and retains installed binaries and the owner's
+configuration. Token retrieval or deletion controls, extra account or server switching, persistent
+external-shell PATH, system-`tod` updates, and MCP composition are out of scope. The public site is
+mutable and unversioned: checksums come from the same origin and are transfer-consistency checks,
+not independent signatures, and a previously retained version cannot be re-downloaded once
+upstream replaces it. A working tod also requires a compatible OneDev server (tod 4.6.1 reports a
+minimum of 17.2.9+). Direct `tod` use through PATH does not inherit the runner's policy, environment
+clearing, or config pinning. To disable the bundle, disable `dsh-studio-onedev-cli` in the profile
+patch.
 
 ## Session retrospective
 
@@ -1535,7 +1812,7 @@ removed. A profile patch entry on that row is inert; a profile that selected the
 removes it with `dsh plugin --profile <name> remove @dsh-studio/plugin-worktrees`. Its sweep reports
 already written under `~/.dsh-setup/worktree-reports/` are retained as history.
 
-## Weekly Git cleanup
+## Git cleanup
 
 [`packages/plugin-weekly-git-cleanup`](../packages/plugin-weekly-git-cleanup) is a Host-only,
 opt-in bootstrap for one Automation task. The setup mounts its `dsh-studio-weekly-git-cleanup` row
@@ -1737,6 +2014,48 @@ the new tip and retries, preserving concurrent commits. Push and fetch failures 
 block plugin management. The configured remote branch therefore receives each changed selection
 automatically, without interleaving unrelated local edits or moving the local checkout.
 
+## Computer Use recorder
+
+[`packages/plugin-computer-use-recorder`](../packages/plugin-computer-use-recorder)
+is a Windows-only Host+Client bundle. It does not change DSH or tap a private preview stream:
+the Host captures the existing DSH Desktop window with FFmpeg's Windows Graphics Capture
+source (`gfxcapture`), crops the visible preview picture, and keeps the already rendered
+video plus React/CSS pointer and click overlays. Only the cropped preview enters private
+FFV1/Matroska staging and the final gifski encode.
+
+The bundle enables one `computer_recording` lifecycle tool (`start`, `status`, `stop`,
+`cancel`) and the lazy `computer-use-recording` skill. It adds no recording-consent
+question, capture picker, OS permission request or always-on prompt. The invoking
+session's preview must be visible, unobscured, unminimized and geometrically stable; hover
+or focus that reveals preview chrome invalidates the recording. The setup default raises
+the existing `app-cast` `frameRate` to 30 fps. Recording settings live directly in the plugin
+page at **Settings → Plugins → Computer Use recorder**: GIF width and height in pixels
+(default 720×576, even edges 240–1440), maximum file weight in MB (default 20 MB, ceiling
+20,000,000 bytes), frame rate (default 24 fps, range 10–30), and optional maximum duration
+in seconds (empty by default, meaning no duration limit). Saved values are stored in the
+profile row and apply to new recordings without restarting DSH; clearing the duration field
+removes the limit. A tool call may set an explicit `maxDurationSeconds` when no limit is
+configured, or lower a configured limit. The GIF is rendered at the configured width×height;
+the DSH preview itself is not resized. Presentation cadence is measured for status and
+metadata, but low cadence or presentation gaps never reject a preview or destroy an active
+recording.
+
+Output defaults to `.dsh/design/recordings/<id>/recording.gif` plus versioned
+`recording.json`. There is no default duration cutoff: recording continues until `stop`,
+preview loss, or an exhausted resource bound. An explicit duration limit fails the take at
+the limit without publishing a partial GIF. Output defaults to 720×576 at 24 fps and
+20,000,000 bytes. Spatial resolution and quality are reduced to fit the configured byte
+limit; the configured fps is never lowered and the clip is never shortened or accelerated.
+The GIF parser validates
+the complete stream, dimensions, timing and byte cap before publication. Saving is not
+publication authorization.
+
+The design is Windows x64 Desktop only. It depends on observed preview DOM structure and
+on packaged FFmpeg (with `gfxcapture`), gifski and a read-only Windows window locator under
+`runtime/win32-x64`; missing or incompatible runtime assets make recording unavailable.
+The implementation is maintained against the OpenSpec change
+[`add-computer-use-recorder`](../openspec/changes/add-computer-use-recorder/proposal.md).
+
 ## Adding a package
 
 1. Copy the closest existing package shape (`packages/plugin-rust` for a Host-only bundle,
@@ -1803,7 +2122,7 @@ development usable. This makes `dsh-notify-me`, `answer-me-with-html`, and `huas
 without running `install.ps1` or writing the live home.
 
 Session and runtime state is never copied. `sessions/`, `storages/`, `attachments/`, `cache/`,
-`logs/`, `llm-deepseek/`, `.dsh-studio-backups/`, `.anonymous-user-id`, `.dsh-setup-telegram.json`,
+`logs/`, `llm-deepseek/`, `.dsh-studio-backups/`, `.anonymous-user-id`,
 `hindsight-export.json`, and the Desktop profile's `node_modules/`, `.plugin-manager/`, and
 `pnpm-lock.yaml` stay in the live home. The Web host has no Desktop sessions; its own sessions,
 storages, attachments, caches, and logs are created in the development home and persist across

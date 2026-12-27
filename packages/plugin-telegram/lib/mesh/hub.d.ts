@@ -39,11 +39,16 @@ export interface HubTelegram {
     sendMessage(chatId: number, text: string, options?: {
         readonly threadId?: number;
         readonly replyMarkup?: InlineKeyboard | null;
+        readonly parseMode?: 'HTML';
     }): Promise<TelegramMessage>;
     editMessageText(chatId: number, messageId: number, text: string, options?: {
         readonly replyMarkup?: InlineKeyboard | null;
     }): Promise<boolean>;
     answerCallbackQuery(callbackQueryId: string, text?: string): Promise<boolean>;
+    sendChatAction?(chatId: number, threadId?: number): Promise<boolean>;
+    pinChatMessage?(chatId: number, messageId: number, disableNotification?: boolean): Promise<boolean>;
+    unpinChatMessage?(chatId: number, messageId?: number): Promise<boolean>;
+    setMessageReaction?(chatId: number, messageId: number, emoji: string | null): Promise<boolean>;
     createForumTopic(chatId: number, name: string): Promise<{
         readonly message_thread_id: number;
     }>;
@@ -86,6 +91,13 @@ export declare class Hub {
     private readonly topicCreations;
     private readonly activePolls;
     private readonly offeredCandidates;
+    private readonly offerStream;
+    private readonly acceptedTurnEnds;
+    private readonly notifiedTurnEnds;
+    private readonly ownerPromptMessages;
+    private silentBacklogPruned;
+    private topicTitlesRefreshing;
+    private lastTopicTitleRefreshAt;
     constructor(options: HubOptions);
     private get state();
     private get term();
@@ -111,6 +123,8 @@ export declare class Hub {
     /** Fetch peer status and sessions concurrently; offline machines remain visible as offline. */
     private machineViews;
     private enqueue;
+    private allowTurnEnd;
+    private discardSilentTurnBacklog;
     /**
      * Show newly discovered PCs to the owner as buttons. Only the active, bound Hub
      * offers a candidate, and each candidate is offered once per leadership process.
@@ -122,6 +136,12 @@ export declare class Hub {
     private messageItem;
     private enqueueMessage;
     private registerActions;
+    private updateTopicTitle;
+    private syncTopicTitles;
+    private topicByThread;
+    private pinTopicMessage;
+    private setOwnerReaction;
+    private settleOwnerPrompt;
     private ensureTopic;
     private helperContext;
     private classifyUpdate;

@@ -365,6 +365,13 @@ const OWNER_DISABLED_INHERITS_CONFIG: ReadonlySet<string> = new Set([
   'dsh-studio-observability',
 ])
 
+/**
+ * Rows that Computer Use inserts only at runtime. They never appear in a static
+ * `--dump-config`, so the copied-profile check cannot verify their setup
+ * default here; the live rollout verifies the applied `app-cast` config.
+ */
+const RUNTIME_INJECTED_DEFAULTS: ReadonlySet<string> = new Set(['app-cast'])
+
 /** Compare all top-level row fields except the inherited `config` object. */
 function sameRowExceptConfig(left: string, right: string): boolean {
   const parseRow = (block: string): Record<string, unknown> | undefined => {
@@ -447,6 +454,7 @@ export function checkSetupDefaults(
   const ownerRowSet = new Set(ownerRows)
   const problems: string[] = []
   for (const entry of defaults) {
+    if (RUNTIME_INJECTED_DEFAULTS.has(entry.id)) continue
     const ownerPatched = ownerRowSet.has(entry.id)
     const inheritsChangedDefaults =
       OWNER_DISABLED_INHERITS_CONFIG.has(entry.id) &&

@@ -58,6 +58,10 @@ export declare class Connector {
     readonly label: string;
     readonly interactions: ConnectorInteractions;
     private store;
+    private readonly silentTurnNotices;
+    private readonly activeTurns;
+    private readonly typingSentAt;
+    private readonly typingInFlight;
     private ticking;
     private stopped;
     constructor(options: ConnectorOptions);
@@ -71,6 +75,10 @@ export declare class Connector {
     /** Async capabilities include the preset roster when the Host exposes it. */
     statusAsync(): Promise<ConnectorStatus>;
     private titleOf;
+    /** Resolve one session title without walking every cold session in the workspace. */
+    sessionTitle(sessionId: string): Promise<{
+        readonly title?: string;
+    }>;
     private coldSession;
     /** List local root sessions, including cold persisted sessions through the real DSH query API. */
     listSessions(): Promise<readonly MeshSessionRow[]>;
@@ -97,6 +105,7 @@ export declare class Connector {
     sessionArchived(sessionId: string): void;
     /** Flush events and interaction updates to the active Hub. */
     tick(): Promise<void>;
+    private pushTyping;
     onQuestion(request: AskUserQuestionRequestLike, next: () => Promise<AskUserQuestionAnswerLike>): Promise<AskUserQuestionAnswerLike>;
     onApproval(request: ApprovalRequestLike, next: () => Promise<ApprovalOutcomeLike>): Promise<ApprovalOutcomeLike>;
     /** RPC entry point for local connector operations. */

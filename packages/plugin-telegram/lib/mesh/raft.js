@@ -405,6 +405,10 @@ export class RaftNode {
     get isStopped() {
         return this.stopped;
     }
+    /** Fatal error that stopped this instance; undefined after a clean stop. */
+    get failure() {
+        return this.fatalError;
+    }
     /** Loads durable state, applies committed entries, then starts election timers. */
     start() {
         if (this.stopped)

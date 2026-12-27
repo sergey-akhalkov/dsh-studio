@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img">
+  <title>Computer Use recorder</title>
+  <rect x="5" y="11" width="54" height="42" rx="8" fill="#10203a"/>
+  <rect x="11" y="17" width="42" height="30" rx="4" fill="#1d3557"/>
+  <path d="M27 25.5v13l11-6.5-11-6.5Z" fill="#7dd3fc"/>
+  <circle cx="48" cy="47" r="5" fill="#f43f5e"/>
+  <path d="M15 54h34" stroke="#7dd3fc" stroke-width="3" stroke-linecap="round"/>
+</svg>

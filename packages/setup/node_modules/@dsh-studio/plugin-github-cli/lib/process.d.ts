@@ -1,0 +1,22 @@
+export interface ProcessResult {
+    exitCode: number | null;
+    stdout: string;
+    stderr: string;
+    timedOut: boolean;
+    aborted: boolean;
+}
+export interface ProbeOptions {
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    platform?: NodeJS.Platform;
+}
+/** Environment for short runtime probes: no ambient GitHub credentials or paging. */
+export declare function probeEnv(platform?: NodeJS.Platform): NodeJS.ProcessEnv;
+/** Run a bounded probe without a shell or interactive input. */
+export declare function runProbeProcess(executable: string, args: readonly string[], options?: ProbeOptions): Promise<ProcessResult>;
+/** Parse the stable version from `gh --version` output. */
+export declare function parseGhVersion(stdout: string): string | undefined;
+/** Probe an executable and return its verified stable version. */
+export declare function probeGhVersion(executable: string, options?: ProbeOptions): Promise<string | undefined>;
+/** Whether the executable reports exactly the expected stable version. */
+export declare function probeGh(executable: string, expectedVersion: string, options?: ProbeOptions): Promise<boolean>;

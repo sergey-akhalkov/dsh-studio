@@ -12,6 +12,7 @@ import {
   type BridgeLogger,
   isRootSession,
   openTurnOf,
+  ownerPromptMessageOf,
   type SessionControllerLike,
   type SessionEventLike,
   type SessionLike,
@@ -30,6 +31,7 @@ import type {
   MeshSessionRow,
   MeshWorkspace,
 } from './protocol.js'
+import { sessionDisplayTitle, sessionTitleOf } from './protocol.js'
 import { MeshRpcError } from './raft-transport.js'
 
 interface ColdSnapshot {
@@ -159,6 +161,10 @@ export class Connector {
   readonly label: string
   readonly interactions: ConnectorInteractions
   private store: ConnectorStoreShape
+  private readonly silentTurnNotices = new Map<string, number>()
+  private readonly activeTurns = new Set<string>()
+  private readonly typingSentAt = new Map<string, number>()
+  private readonly typingInFlight = new Set<string>()
   private ticking = false
   private stopped = false
 
@@ -248,7 +254,22 @@ export class Connector {
   private titleOf(sessionId: string): string | undefined {
     const live = this.options.sessions?.get(sessionId)
     if (live === undefined) return undefined
-    return this.options.sessionTitle?.get(live)?.title
+    return sessionTitleOf(this.options.sessionTitle?.get(live)?.title)
+  }
+
+  /** Resolve one session title without walking every cold session in the workspace. */
+  async sessionTitle(sessionId: string): Promise<{ readonly title?: string }> {
+    const liveTitle = this.titleOf(sessionId)
+    if (liveTitle !== undefined) return { title: liveTitle }
+    if (this.options.sessionQuery?.readTitle !== undefined) {
+      try {
+        const title = sessionTitleOf((await this.options.sessionQuery.readTitle(sessionId))?.title)
+        if (title !== undefined) return { title }
+      } catch {
+        // An unreadable cold title falls back to the caller's short session label.
+      }
+    }
+    return {}
   }
 
   private coldSession(sessionId: string, snapshot: ColdSnapshot): SessionLike {
@@ -310,7 +331,7 @@ export class Connector {
       }
       rows.push({
         sessionId: item.sessionId,
-        title: title ?? `Session ${item.sessionId.slice(0, 8)}`,
+        title: sessionDisplayTitle(item.sessionId, title),
         running: item.running === true,
         archived: archived.has(item.sessionId),
         ...(cwd === undefined ? {} : { cwd }),
@@ -525,7 +546,26 @@ export class Connector {
   /** Capture root-session assistant output, errors, empty-turn completions and creation notices. */
   observeEvent(session: SessionLike, event: SessionEventLike): void {
     if (this.stopped || !isRootSession(session)) return
-    const title = this.options.sessionTitle?.get(session)?.title
+    if (event.type === 'turn/end') this.activeTurns.delete(session.id)
+    else if (event.type === 'turn/start' || openTurnOf(session.snapshotEvents()) !== undefined)
+      this.activeTurns.add(session.id)
+    const title = sessionTitleOf(this.options.sessionTitle?.get(session)?.title)
+    const prompt = ownerPromptMessageOf(event, 'mesh-')
+    if (prompt !== undefined) {
+      if (!this.options.workspaceRegistry?.archivedSessionIds.includes(session.id)) {
+        this.enqueue({
+          id: `${this.nodeId}:${session.id}:seq:${event.seq}:prompt`,
+          nodeId: this.nodeId,
+          kind: 'prompt',
+          sessionId: session.id,
+          seq: event.seq,
+          text: prompt.text,
+          ...(title === undefined ? {} : { title }),
+          createdAt: event.time,
+        })
+      }
+      return
+    }
     const assistant = assistantTextMessageOf(event)
     if (assistant !== undefined) {
       this.enqueue({
@@ -555,7 +595,7 @@ export class Connector {
           ...(title === undefined ? {} : { title }),
           createdAt: event.time,
         })
-      } else if (assistantTextMessageOfTurn(session.snapshotEvents(), end.turn) === undefined) {
+      } else if (assistantTextMessageOfTurn(session.snapshotEvents(), end.turn) !== undefined) {
         this.enqueue({
           id: `${this.nodeId}:${session.id}:turn:${end.turn}:done`,
           nodeId: this.nodeId,
@@ -564,9 +604,27 @@ export class Connector {
           seq: event.seq,
           text: 'Turn completed.',
           turn: end.turn,
+          notify: false,
           ...(title === undefined ? {} : { title }),
           createdAt: event.time,
         })
+      } else {
+        const now = this.options.now?.() ?? Date.now()
+        const previous = this.silentTurnNotices.get(session.id)
+        if (previous === undefined || now - previous >= 30_000) {
+          this.silentTurnNotices.set(session.id, now)
+          this.enqueue({
+            id: `${this.nodeId}:${session.id}:turn:${end.turn}:done`,
+            nodeId: this.nodeId,
+            kind: 'turn-end',
+            sessionId: session.id,
+            seq: event.seq,
+            text: 'Turn completed.',
+            turn: end.turn,
+            ...(title === undefined ? {} : { title }),
+            createdAt: event.time,
+          })
+        }
       }
     }
   }
@@ -575,7 +633,7 @@ export class Connector {
   sessionStarted(session: SessionLike): void {
     if (this.stopped || !isRootSession(session)) return
     if (session.snapshotEvents().some((event) => event.type === 'session/end-seed')) return
-    const title = this.options.sessionTitle?.get(session)?.title
+    const title = sessionTitleOf(this.options.sessionTitle?.get(session)?.title)
     this.enqueue({
       id: `${this.nodeId}:${session.id}:created`,
       nodeId: this.nodeId,
@@ -605,6 +663,7 @@ export class Connector {
     if (this.stopped || this.ticking) return
     this.ticking = true
     try {
+      this.pushTyping()
       await this.interactions.sync()
       if (this.store.events.length === 0) return
       const batch = this.store.events.slice(0, 50)
@@ -624,6 +683,22 @@ export class Connector {
       // No active Hub or a leader change: the durable local queue retries on the next tick.
     } finally {
       this.ticking = false
+    }
+  }
+
+  private pushTyping(): void {
+    if (this.stopped || this.options.controller === undefined) return
+    const now = this.options.now?.() ?? Date.now()
+    for (const sessionId of this.activeTurns) {
+      if (this.typingInFlight.has(sessionId)) continue
+      const previous = this.typingSentAt.get(sessionId)
+      if (previous !== undefined && now - previous < 4000) continue
+      this.typingSentAt.set(sessionId, now)
+      this.typingInFlight.add(sessionId)
+      void this.options.hub
+        .call('hub.typing', { nodeId: this.nodeId, sessionId })
+        .catch(() => undefined)
+        .finally(() => this.typingInFlight.delete(sessionId))
     }
   }
 
@@ -648,6 +723,10 @@ export class Connector {
       switch (method) {
         case 'connector.status':
           return await this.statusAsync()
+        case 'connector.title':
+          return typeof p.sessionId === 'string' && p.sessionId.length > 0
+            ? await this.sessionTitle(p.sessionId)
+            : {}
         case 'connector.list':
           return { sessions: await this.listSessions() }
         case 'connector.create':

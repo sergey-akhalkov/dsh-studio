@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "GitHub CLI",
+    "description": "Keeps a verified private GitHub CLI, checks login without exposing tokens, exposes gh_status, gh_help and gh_run, and loads GitHub workflow guidance on demand"
+  }
+}

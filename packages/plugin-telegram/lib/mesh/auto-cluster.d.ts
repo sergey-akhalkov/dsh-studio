@@ -51,7 +51,10 @@ export declare function saveAutoClusterState(path: string, state: AutoClusterSta
 export declare function loadAutoClusterState(path: string): AutoClusterState | null;
 /** Latest configuration entry in the durable Raft log, or undefined before the first one. */
 export declare function readPersistedClusterConfig(stateDir: string, nodeId: string): RaftClusterConfig | undefined;
-/** First non-loopback IPv4 address, falling back to loopback for isolated tests. */
+/**
+ * Prefer a real private LAN interface over VPN, WSL/Hyper-V and point-to-point
+ * adapters; an explicit override handles unusual multi-homed machines.
+ */
 export declare function pickAdvertiseHost(): string;
 export interface MeshDiscoveryOptions {
     readonly role: 'member' | 'available';

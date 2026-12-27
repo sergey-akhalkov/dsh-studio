@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import {
-  commandInvocation,
   DEPENDENCY_TIMEOUT_MS,
   defaultCommandRunner,
   dependencyCommandRunner,
@@ -206,13 +205,11 @@ describe('default command runner process trees', () => {
     let pending: Promise<unknown> | undefined
     let pids: number[] = []
     try {
-      const invocation = commandInvocation(process.execPath, [
-        tree,
-        grandchild,
-        parentFile,
-        childFile,
-      ])
-      pending = defaultCommandRunner.run(invocation.command, invocation.args, { timeoutMs: 2500 })
+      pending = defaultCommandRunner.run(
+        process.execPath,
+        [tree, grandchild, parentFile, childFile],
+        { timeoutMs: 2500 },
+      )
       pids = await waitForPids([parentFile, childFile], 10_000)
       expect(pidAlive(pids[0] as number)).toBe(true)
       expect(pidAlive(pids[1] as number)).toBe(true)
@@ -242,16 +239,14 @@ describe('default command runner process trees', () => {
     let pending: Promise<unknown> | undefined
     let pids: number[] = []
     try {
-      const invocation = commandInvocation(process.execPath, [
-        tree,
-        grandchild,
-        parentFile,
-        childFile,
-      ])
-      pending = defaultCommandRunner.run(invocation.command, invocation.args, {
-        signal: abort.signal,
-        timeoutMs: 30_000,
-      })
+      pending = defaultCommandRunner.run(
+        process.execPath,
+        [tree, grandchild, parentFile, childFile],
+        {
+          signal: abort.signal,
+          timeoutMs: 30_000,
+        },
+      )
       pids = await waitForPids([parentFile, childFile], 10_000)
       expect(pidAlive(pids[0] as number)).toBe(true)
       expect(pidAlive(pids[1] as number)).toBe(true)

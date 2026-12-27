@@ -147,9 +147,40 @@ function localIPv4() {
     }
     return result;
 }
-/** First non-loopback IPv4 address, falling back to loopback for isolated tests. */
+/**
+ * Prefer a real private LAN interface over VPN, WSL/Hyper-V and point-to-point
+ * adapters; an explicit override handles unusual multi-homed machines.
+ */
 export function pickAdvertiseHost() {
-    return localIPv4()[0]?.address ?? '127.0.0.1';
+    const override = process.env.DSH_TELEGRAM_MESH_ADVERTISE_HOST?.trim();
+    if (override !== undefined && override !== '')
+        return override;
+    const candidates = [];
+    for (const [name, entries] of Object.entries(networkInterfaces())) {
+        for (const entry of entries ?? []) {
+            if (entry.family !== 'IPv4' || entry.internal)
+                continue;
+            if (entry.address.startsWith('169.254.'))
+                continue;
+            const lower = name.toLowerCase();
+            const virtual = /(vethernet|hyper-v|wsl|virtualbox|vmware|docker|tailscale|zerotier|radmin|vpn|wireguard|openvpn|tap|tun|loopback|redlink|hamachi)/.test(lower);
+            const pointToPoint = entry.netmask === '255.255.255.255';
+            const privateAddress = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(entry.address);
+            const preferredName = /^(wi-?fi|wlan|ethernet|eth\d|en\d)/i.test(name);
+            let score = 0;
+            if (privateAddress)
+                score += 8;
+            if (!pointToPoint)
+                score += 6;
+            if (!virtual)
+                score += 4;
+            if (preferredName)
+                score += 2;
+            candidates.push({ address: entry.address, score });
+        }
+    }
+    candidates.sort((left, right) => right.score - left.score || left.address.localeCompare(right.address));
+    return candidates[0]?.address ?? localIPv4()[0]?.address ?? '127.0.0.1';
 }
 /** UDP LAN discovery with token-authenticated member announcements and joinable candidates. */
 export class MeshDiscovery {

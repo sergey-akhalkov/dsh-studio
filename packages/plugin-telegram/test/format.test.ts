@@ -5,9 +5,10 @@ import {
   splitFormattedHtml,
   splitPlainText,
   stripTelegramHtml,
+  TRIM_MARKER,
   trimFormattedHtml,
+  trimText,
 } from '../src/host/format.js'
-import { TRIM_MARKER, trimText } from '../src/host/outbox.js'
 
 describe('Telegram assistant formatting', () => {
   it('converts bold, inline code, fences, italic, strike, and http links', () => {

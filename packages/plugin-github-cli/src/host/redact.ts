@@ -1,0 +1,17 @@
+const TOKEN_PATTERNS: readonly RegExp[] = [
+  /\bgh[pousr]_[A-Za-z0-9]{20,}\b/gu,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/gu,
+  /\b(?:Bearer|token)\s+[A-Za-z0-9._~+/=-]{12,}\b/giu,
+  /\b(authorization|proxy-authorization|private-token)\s*[:=]\s*[^\s,;]+/giu,
+  /\b(x-access-token)\s*:\s*[^\s,;]+/giu,
+]
+
+/** Remove common credential shapes from diagnostic or command output text. */
+export function redactSecrets(text: string): string {
+  let result = text
+  for (const pattern of TOKEN_PATTERNS)
+    result = result.replace(pattern, (_match, key: string | undefined) =>
+      key === undefined ? '[redacted]' : `${key}: [redacted]`,
+    )
+  return result
+}
