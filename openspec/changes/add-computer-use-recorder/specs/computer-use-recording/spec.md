@@ -165,7 +165,7 @@ The setup SHALL configure the existing preview to 30 fps through complete owner 
 
 ### Requirement: In-plugin recorder settings
 
-The plugin SHALL render its own Configure settings page in the Plugins page for both the setup row and the standalone plugin row, without moving recorder settings to another settings surface. The page SHALL expose GIF width and height (even integers 240–1440 px, default 720×576), maximum weight (0.1–20 MB, default 20 MB / 20,000,000 bytes), frame rate (integer 10–30 fps, default 24 fps) and optional maximum duration in seconds (positive integer when set; empty by default, meaning no duration limit). Saving SHALL persist changed volatile row config into the profile and apply it to subsequent recordings without restarting DSH; clearing the duration field SHALL unset the stored limit, and invalid values SHALL be rejected before mutation. The DSH preview itself SHALL NOT be resized; the encoded GIF SHALL be rendered at the configured width×height.
+The plugin SHALL expose a Configure page in Plugins for setup and standalone rows. It SHALL edit GIF width/height (even 240–1440, default 720×576), max bytes (0.1–20 MB, default 20 MB / 20,000,000 bytes), frame rate (10–30 fps, default 24 fps) and optional max duration (empty default = no limit). Saving SHALL persist changed fields for new recordings without restart and reject invalid values; clearing duration SHALL unset it. The GIF SHALL use the configured size without resizing the preview.
 
 #### Scenario: Defaults shown in the plugin settings
 
@@ -260,7 +260,7 @@ The recorder SHALL expose one lifecycle tool with start, status, stop, and cance
 
 ### Requirement: Bounded recording resources
 
-The recorder SHALL bound concurrency, staging, dimensions, queues, encoding attempts, and deadlines. It SHALL NOT apply a default duration cutoff. Defaults SHALL include unset `maxDurationSeconds` (no upper duration limit), 24 fps, 720×576 output, 20,000,000 output bytes, and two Host-wide recordings. When configured, `maxDurationSeconds` SHALL be a positive integer; a per-call `maxDurationSeconds` MAY set an explicit limit when none is configured or lower a configured limit. Exhausting an active bound before successful completion SHALL fail without partial success.
+The recorder SHALL bound concurrency, staging, dimensions, queues, attempts and deadlines, but SHALL NOT apply a default duration cutoff. Defaults SHALL include unset `maxDurationSeconds` (no limit), 24 fps, 720×576, 20,000,000 bytes and two Host-wide recordings. A set `maxDurationSeconds` SHALL be a positive integer; a call MAY set one when none is configured or lower it. Any exhausted active bound SHALL fail without partial success.
 
 #### Scenario: Invalid request limits
 

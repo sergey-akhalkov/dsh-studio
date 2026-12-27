@@ -33,8 +33,9 @@ remains unverified; it does not mark the change archived or release-ready.
 - `tsc -p tsconfig.check.json --noEmit`, `node scripts/build.ts`, `node scripts/generate.ts`,
   `node scripts/generate.ts --check`, `node scripts/validate-repo.ts`.
 - `validate:composition`, `dogfood` and `validate:installer` passed on the stabilized release tree for
-  `v11.0.0-rc54`; CI `validate`, `gate`, `publish`, `release` and `close-issues` jobs passed and the
-  tag, GitHub Release and Pages market index were verified.
+  `v11.0.0-rc56`; CI `versions`, `validate`, `gate`, `publish`, `release` and `close-issues` jobs passed,
+  and tag `v11.0.0-rc56`, its GitHub Release and the Pages market index were verified. Earlier rc54 also had
+  green validators and CI.
 - Disposable WinForms window checks: real `gfxcapture` + FFV1 capture, packaged gifski finalization, and
   moving/static 2 s GIF outputs. Real `NativeEncoder` check on a 24 fps synthetic stage produced 720×576,
   48 image blocks, 2000 ms, 1,843,088 bytes at quality 100 (accepted first attempt). These are not
@@ -66,6 +67,33 @@ remains unverified; it does not mark the change archived or release-ready.
 - Preview report route authentication and live report ingestion were confirmed on the invoking session;
   no recording-consent dialog was shown.
 
+## Live DSH Desktop acceptance (2026-12-27, rc56)
+
+- Environment: Windows 11 Pro 10.0.26300, AMD64; DSH Desktop 0.4.0-rc.1; setup and recorder plugin
+  `11.0.0-rc56` installed in the live profile via `plugin_manager` from release commit `0abbe46b9` without
+  restart; packaged FFmpeg and gifski `1.34.0`.
+- Opened Settings → Plugins → Computer Use recorder in the live app. The Configure page showed width `720`,
+  height `576`, weight `20`, frame rate `24` and max duration empty, with the hint that empty means no limit.
+- Saved max duration `45` from that page. The profile row received `maxDurationSeconds: 45` and
+  `computer_recording status` returned `limits.maxDurationSeconds: 45`. The next take
+  (`dfe3efb9-eca8-4dd6-82d6-0a64f3a21139`, request `rc56-live-duration-45-20261227`) started with that limit and
+  stopped normally before it was reached: `720×576`, `24 fps`, `7920 ms`, 177 image blocks, `677,203` bytes,
+  quality 100 accepted first. Metadata reported 190 logical frames, `completionReason: "stopped"` and
+  `pluginVersion: "11.0.0-rc56"`.
+- Cleared the max duration field and saved. The profile override was removed, `computer_recording status` then
+  returned only `maxOutputBytes: 20000000` without a duration limit, and the next take
+  (`21956e2c-b49d-46b1-9d1d-74daa07d33d2`, request `rc56-live-default-20261227`) recorded with no duration cap:
+  `720×576`, `24 fps`, `14040 ms`, 326 image blocks, `1,151,330` bytes, quality 100 accepted first. Metadata
+  reported 337 logical frames and `completionReason: "stopped"`.
+- Independent Pillow decoding of both GIFs matched the reported dimensions, block counts and total durations.
+  The 24 fps delays alternate mostly between 40 and 50 ms with longer coalesced holds for unchanged content.
+  Four sampled frames from the default take show the blue DSH pointer at different positions while the chat
+  updates; the preview remained at its own `360×291.34375` CSS pixels and was not resized by the 720×576 output.
+  Measured presentation cadence dipped to 22.45 fps (first take) and 19.93 fps (second take) with gaps up to
+  380.2 ms; both takes were retained without a cadence gate.
+- Both takes were saved in the DSH workspace under `.dsh/design/recordings/<id>/recording.gif` and
+  `recording.json`; the public links are local evidence only and do not authorize publication.
+
 ## Explicitly unverified / remaining
 
 - Full Windows acceptance matrix with a throwaway profile: DPI/zoom variants, multi-session isolation,
@@ -84,6 +112,7 @@ capture-border retention (`display_border=1` with client-area `capture_border=0`
 admission and synthetic leading black-frame trimming.
 The remaining unchecked items are deliberately not claimed: the full throwaway-profile Windows
 acceptance matrix, protected/minimized capture, multi-session/DPI coverage, and release
-signing/licensing review. Live DSH Desktop composition, packaged runtime capture/encoding, visual
-pointer/click/drag/scroll decoding and in-process live-profile rollout are now verified as recorded above.
+signing/licensing review. Live DSH Desktop composition, packaged runtime capture/encoding, settings save and
+clear behavior, 720×576/24 fps decoding, pointer motion, and in-process live-profile rollout are now verified
+as recorded above.
 This is an implementation review, not an archive.
