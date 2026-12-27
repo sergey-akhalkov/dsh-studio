@@ -48,7 +48,7 @@ Owned paths: `packages/plugin-computer-use-recorder/src/host/control/**`, `src/h
 
 Owned paths: `packages/plugin-computer-use-recorder/src/host/skill.ts`, `src/host/runtime/**`, `native/**`, `assets/**`, `runtime.lock.json`, `test/{skill,runtime}/**`, and `docs/{runtime,workflow}.md` within the package.
 
-- [ ] 4.1 Package the read-only PowerShell/Win32 window locator using the frozen interface; verify it only reports approved identity/geometry data, performs no capture or elevation, and handles inaccessible or ambiguous windows without guessing.
+- [x] 4.1 Package the read-only PowerShell/Win32 window locator using the frozen interface; verify it only reports approved identity/geometry data, performs no capture or elevation, and handles inaccessible or ambiguous windows without guessing.
 - [x] 4.2 Prepare pinned Windows x64 FFmpeg and gifski runtime assets with immutable source/build provenance and digests; verify the actual FFmpeg build includes every required capture/filter/codec feature and the gifski binary supports the selected pipe, sizing, quality, timing, and playback options.
 - [ ] 4.3 Include runtime license notices, corresponding-source arrangements, and documented build configuration; verify FFmpeg's actual license obligations and gifski's AGPL-3.0-or-later distribution requirements before runtime publication.
 - [x] 4.4 Implement bounded runtime resolution and capability diagnostics; test missing, corrupt, blocked, wrong-architecture, and incompatible binaries, with no PATH fallback, recording-time download, elevation, or installation script.

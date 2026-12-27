@@ -137,6 +137,7 @@ async function makeHarness(
     windows?: NativeWindow[]
     maxConcurrentRecordings?: number
     encoder?: Encoder
+    spawn?: (args: string[]) => SpawnedProcess
   } = {},
 ) {
   const workspace = await mkdtemp(join(tmpdir(), 'recorder-test-'))
@@ -149,13 +150,13 @@ async function makeHarness(
         : []
     },
   }
-  const fakeProcess = { current: undefined as FakeProcess | undefined }
+  const fakeProcess = { current: undefined as SpawnedProcess | undefined }
   const spawnCalls: string[][] = []
   let encoderRequest: EncodeRequest | undefined
   const runner: ProcessRunner = {
     spawn(_file, args) {
       spawnCalls.push(args)
-      fakeProcess.current = new FakeProcess(args[args.length - 1]!)
+      fakeProcess.current = options.spawn?.(args) ?? new FakeProcess(args[args.length - 1]!)
       return fakeProcess.current
     },
     async run(file, args) {
@@ -431,6 +432,57 @@ describe('RecordingManager lifecycle', () => {
       { agent: harness.agent },
     )
     expect(cancelled.state).toBe('cancelled')
+    await expect(
+      readFile(
+        join(
+          harness.workspace,
+          '.dsh',
+          'design',
+          'recordings',
+          started.recordingId!,
+          'recording.gif',
+        ),
+      ),
+    ).rejects.toThrow()
+  })
+
+  it('fails start when capture exits before producing the first frame', async () => {
+    const exited: SpawnedProcess = {
+      pid: 1,
+      stdin: null,
+      stdout: null,
+      stderr: null,
+      exited: Promise.resolve({
+        code: 1,
+        signal: null,
+        stderr: 'gfxcapture failed',
+        timedOut: false,
+      }),
+      kill() {},
+    }
+    const harness = await makeHarness({ spawn: () => exited })
+    await expect(
+      harness.manager.execute(
+        { operation: 'start', requestId: 'early-exit' },
+        { agent: harness.agent },
+      ),
+    ).rejects.toThrow(/gfxcapture failed/)
+  })
+
+  it('fails an active recording when preview health is lost during capture', async () => {
+    const harness = await makeHarness()
+    const started = await harness.manager.execute(
+      { operation: 'start', requestId: 'rolling-loss' },
+      { agent: harness.agent },
+    )
+    harness.report.previews[0]!.visible = false
+    await new Promise((resolve) => setTimeout(resolve, 350))
+    const status = await harness.manager.execute(
+      { operation: 'status', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    expect(status.state).toBe('failed')
+    expect(status.error?.code).toBe('preview_changed')
     await expect(
       readFile(
         join(
