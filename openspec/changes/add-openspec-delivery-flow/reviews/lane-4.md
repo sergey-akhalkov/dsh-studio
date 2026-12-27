@@ -46,3 +46,25 @@ The prior review also found the observability guidance row still named the remov
   unchanged and are excluded from the policy guards.
 - Pre-existing generated stale vendored source/test copies were replaced by `pnpm gen`; the setup
   now contains only publishable package files.
+
+## Focused re-review after guard hardening
+
+- Reviewer: Codex agent-25, fresh read-only session
+- Reviewed commit: `a5693a96d70390cafa8f39f67acb752377b78d1f` (HEAD `9711b598a4dd7640320bbc4fdeef48a62cf05d57`)
+- Range: guard and test changes in `7526d386b`, `e0a9ec647`, `a5693a96d`
+- Verdict: PASS
+- Date: 2026-12-28
+
+The re-review confirms the per-file line allowlist described in finding 3 was removed. Every active
+line is scanned; negative tests construct their fixture strings dynamically, and only the bounded
+`test/fixtures/negative/` directory plus historical records remain exempt. Regression coverage now
+includes positive removed references in negative-test files, multiline removed calls, the removed
+`api/workflows` HTTP route, and the bounded negative fixture/history case. The test-fixture string
+changes preserve their checked values and behavior. The lane-4 deliverables remain intact: Backlog
+removal, session-retro config/secret decoupling, observability signal row using `verify-change`,
+release helper relocation, and docs/setup cleanup. No blocking findings remain.
+
+Evidence accepted for this re-review: full gate at code `a5693a96d` with `DSH_SKIP_UPDATE=1` passed
+(700 generated files, 24 packages / 6 client bundles, `verify:changed` 186 files / 2954 passed /
+3 skipped, composition and installer all ok); `pnpm validate:repo` passed; `openspec validate
+add-openspec-delivery-flow --strict` passed.
