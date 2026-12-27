@@ -12,11 +12,11 @@ No checked item or runtime validation result is implied by these artifacts.
 
 ## 2. Implement managed runtime selection and refresh
 
-- [ ] 2.1 Implement official stable release resolution and the six platform/architecture mappings in `src/host/runtime.ts`; add fixtures for missing assets, unsupported platforms, HTTP failures, and release filtering.
-- [ ] 2.2 Implement bounded downloads, exact checksum lookup, safe bounded extraction of only the executable, and exact-version probing; test checksum mismatch, traversal/links, malformed and oversized archives, ambiguous executables, and probe failure.
-- [ ] 2.3 Implement immutable version directories, atomic activation, cross-process locking, interrupted-staging recovery, retained last-good/previous versions, and safe deferred cleanup; test concurrent hosts and Windows locked-binary behavior.
-- [ ] 2.4 Implement explicit executable override, absolute-path selection, independent PATH-copy discovery, reported system fallback, and unavailable-runtime diagnostics; test invalid override and first-install offline behavior.
-- [ ] 2.5 Implement `autoInstall`, `autoUpdate`, stale startup refresh, six-hour default scheduling with jitter/backoff, and shared refresh work; test offline last-good operation and disposal during download.
+- [x] 2.1 Implement official stable release resolution and the six platform/architecture mappings in `src/host/runtime.ts`; add fixtures for missing assets, unsupported platforms, HTTP failures, and release filtering.
+- [x] 2.2 Implement bounded downloads, exact checksum lookup, safe bounded extraction of only the executable, and exact-version probing; test checksum mismatch, traversal/links, malformed and oversized archives, ambiguous executables, and probe failure.
+- [x] 2.3 Implement immutable version directories, atomic activation, cross-process locking, interrupted-staging recovery, retained last-good/previous versions, and safe deferred cleanup; test concurrent hosts and Windows locked-binary behavior.
+- [x] 2.4 Implement explicit executable override, absolute-path selection, independent PATH-copy discovery, reported system fallback, and unavailable-runtime diagnostics; test invalid override and first-install offline behavior.
+- [x] 2.5 Implement `autoInstall`, `autoUpdate`, stale startup refresh, six-hour default scheduling with jitter/backoff, and shared refresh work; test offline last-good operation and disposal during download.
 
 ## 3. Implement process PATH and lifecycle ownership
 
