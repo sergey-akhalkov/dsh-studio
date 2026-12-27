@@ -144,7 +144,7 @@ and merged.
 - [x] 5.4 If the panel's visible behavior changed, record and inspect a sanitized GIF showing a
   change card with plain task counts and no review state; otherwise record why GIF is not
   applicable. If recording exposes a defect, fix it and repeat 5.1–5.3 before PR.
-- [ ] 5.5 Open the PR with the change link, review records, gate results, GIF when applicable and
+- [x] 5.5 Open the PR with the change link, review records, gate results, GIF when applicable and
   deferred non-blocking findings; keep the worktree available for review.
 
 ## Workflow follow-up
