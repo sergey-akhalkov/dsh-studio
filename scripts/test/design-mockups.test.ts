@@ -26,7 +26,7 @@ function workspace(): string {
 const CHANGE_DIR = `openspec/changes/${NAME}`
 
 function draft(root: string, value: string): void {
-  write(root, `.dsh/workflows/drafts/${NAME}/interface.md`, `# Interface\n\nmockup: ${value}\n`)
+  write(root, `.dsh/issue-triage/drafts/${NAME}/interface.md`, `# Interface\n\nmockup: ${value}\n`)
 }
 
 function captured(root: string, extension = 'html'): void {

@@ -434,7 +434,7 @@ interface DraftRecord {
 }
 
 function draftRecord(root: string, name: string): DraftRecord {
-  const draftPath = `.dsh/workflows/drafts/${name}/interface.md`
+  const draftPath = `.dsh/issue-triage/drafts/${name}/interface.md`
   const text = readText(root, draftPath)
   if (text === undefined || MOCKUP_LINE.exec(text) === null) {
     return { declared: false, path: null, error: null }
@@ -666,7 +666,7 @@ export function checkDesignMockups(root: string, name: string): DesignMockupResu
   const readmePath = `${changeDir}/mockups/README.md`
   const draft = draftRecord(root, name)
   if (draft.error !== null) {
-    return { recorded: `.dsh/workflows/drafts/${name}/interface.md`, problems: [draft.error] }
+    return { recorded: `.dsh/issue-triage/drafts/${name}/interface.md`, problems: [draft.error] }
   }
   if (draft.declared && draft.path === null) return { recorded: null, problems: [] }
   const readme = readText(root, readmePath)

@@ -99,7 +99,7 @@ lanes 1–3 are merged.
   general release scripts from 4.1. Run `pnpm gen` and verify `pnpm gen:check` passes and
   `git grep -n -i -E 'plugin-backlog|backlog-automation'` finds no live reference outside
   historical archives, release notes, change history and dated acceptance records.
-- [ ] 4.3 Remove review-activity deferral from the dev host. Test first: update
+- [x] 4.3 Remove review-activity deferral from the dev host. Test first: update
   `scripts/test/dev-loop.test.ts` to expect Host rebuilds to apply in place while stale
   `.dsh/workflows/runs` files exist; run it and expect FAIL on the old deferral. Then remove the
   review-run reader and deferral from `scripts/dev.ts`, delete

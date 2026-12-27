@@ -16,7 +16,6 @@ import { parse } from 'yaml'
 import {
   artifactSnapshot,
   changedArtifacts,
-  reviewActivity,
   runDev,
   runHindsightSetup,
 } from '../dev.ts'
@@ -1145,139 +1144,6 @@ describe('classifyArtifacts', () => {
   })
 })
 
-describe('reviewActivity', () => {
-  function withRunStore(check: (root: string) => void): void {
-    const root = mkdtempSync(join(tmpdir(), 'dsh-dev-reviews-'))
-    try {
-      mkdirSync(join(root, '.dsh', 'workflows', 'runs'), { recursive: true })
-      check(root)
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
-  }
-
-  it('holds for every review definition in both live statuses', () => {
-    withRunStore((root) => {
-      const ids: string[] = []
-      for (const definition of ['task-review', 'spec-review', 'integration-review']) {
-        for (const status of ['running', 'blocked']) {
-          const id = `run-${definition}-${status}`
-          storeRun(root, id, { definition: { id: definition }, status })
-          ids.push(id)
-        }
-      }
-      const activity = reviewActivity(root)
-      expect(activity.hold).toBe(true)
-      expect(activity.runs).toEqual([...ids].sort())
-      expect(activity.problem).toBeUndefined()
-    })
-  })
-
-  it('ignores inactive statuses, unrelated workflows, and foreign workspaces', () => {
-    withRunStore((root) => {
-      for (const status of ['completed', 'failed', 'cancelled', 'interrupted']) {
-        storeRun(root, `run-${status}`, { status })
-      }
-      storeRun(root, 'run-verify', { definition: { id: 'verify' } })
-      storeRun(root, 'run-foreign', { workspaceKey: '/elsewhere/checkout' })
-      const activity = reviewActivity(root)
-      expect(activity.hold).toBe(false)
-      expect(activity.runs).toEqual([])
-    })
-  })
-
-  it('counts a live review from another session', () => {
-    withRunStore((root) => {
-      storeRun(root, 'run-a', { session: 'other-session' })
-      storeRun(root, 'run-b', { session: 'this-session', status: 'blocked' })
-      expect(reviewActivity(root).runs).toEqual(['run-a', 'run-b'])
-    })
-  })
-
-  it('matches the checkout with either separator, a trailing slash, and Windows case', () => {
-    withRunStore((root) => {
-      const slashed = root.replaceAll('\\', '/')
-      storeRun(root, 'run-a', { workspaceKey: `${slashed}/` })
-      if (process.platform === 'win32') {
-        storeRun(root, 'run-b', { workspaceKey: slashed.toUpperCase() })
-      }
-      expect(reviewActivity(root).runs).toEqual(
-        process.platform === 'win32' ? ['run-a', 'run-b'] : ['run-a'],
-      )
-    })
-  })
-
-  it('treats absent storage as no activity', () => {
-    const root = mkdtempSync(join(tmpdir(), 'dsh-dev-reviews-'))
-    try {
-      expect(reviewActivity(root)).toEqual({ hold: false, runs: [] })
-      expect(reviewActivity(root, ['run-a'])).toEqual({ hold: false, runs: [] })
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it('ignores temporary files and other non-run files', () => {
-    withRunStore((root) => {
-      const runs = join(root, '.dsh', 'workflows', 'runs')
-      writeFileSync(join(runs, 'run-a.json.1234.abcd.tmp'), '{"status":"running"}\n', 'utf8')
-      writeFileSync(join(runs, 'notes.txt'), '{"status":"running"}\n', 'utf8')
-      expect(reviewActivity(root).hold).toBe(false)
-      storeRun(root, 'run-a')
-      expect(reviewActivity(root).runs).toEqual(['run-a'])
-    })
-  })
-
-  it('reports an unreadable record and keeps the live review visible', () => {
-    withRunStore((root) => {
-      storeRun(root, 'run-a')
-      mkdirSync(join(root, '.dsh', 'workflows', 'runs', 'run-bad.json'))
-      writeFileSync(join(root, '.dsh', 'workflows', 'runs', 'run-torn.json'), '{', 'utf8')
-      const activity = reviewActivity(root)
-      expect(activity.hold).toBe(true)
-      expect(activity.runs).toEqual(['run-a'])
-      expect(activity.problem).toContain('run-bad.json')
-      rmSync(join(root, '.dsh', 'workflows', 'runs', 'run-bad.json'), { recursive: true })
-      rmSync(join(root, '.dsh', 'workflows', 'runs', 'run-torn.json'))
-      expect(reviewActivity(root)).toEqual({ hold: true, runs: ['run-a'] })
-    })
-  })
-
-  it('holds a change-intake run only while its spec review or approval is due', () => {
-    withRunStore((root) => {
-      const authoring = ['requirements', 'architecture', 'interface', 'create-change', 'spec']
-      const steps = (overrides: Record<string, string>) =>
-        [...authoring, 'spec-review', 'approval'].map((id) => ({
-          id,
-          state: overrides[id] ?? 'open',
-        }))
-      const authored = Object.fromEntries(authoring.map((id) => [id, 'done']))
-      storeRun(root, 'run-authoring', { definition: { id: 'change-intake' }, steps: steps({}) })
-      storeRun(root, 'run-review', {
-        definition: { id: 'change-intake' },
-        steps: steps({ ...authored, 'spec-review': 'open' }),
-      })
-      storeRun(root, 'run-approval', {
-        definition: { id: 'change-intake' },
-        steps: steps({ ...authored, 'spec-review': 'done', approval: 'blocked' }),
-      })
-      expect(reviewActivity(root).runs).toEqual(['run-approval', 'run-review'])
-    })
-  })
-
-  it('rechecks known runs only, then rescans once they clear', () => {
-    withRunStore((root) => {
-      storeRun(root, 'run-a')
-      storeRun(root, 'run-b')
-      expect(reviewActivity(root, ['run-a']).runs).toEqual(['run-a'])
-      storeRun(root, 'run-a', { status: 'completed' })
-      expect(reviewActivity(root, ['run-a']).runs).toEqual(['run-b'])
-      storeRun(root, 'run-b', { status: 'completed' })
-      expect(reviewActivity(root, ['run-a', 'run-b'])).toEqual({ hold: false, runs: [] })
-    })
-  })
-})
-
 const FAKE_CLI = [
   "import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'",
   "import { spawn } from 'node:child_process'",
@@ -1543,7 +1409,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 15_000): Promise<vo
   }
 }
 
-/** Write one stored workflow run under a checkout for the runner's scheduling read. */
+/** Write one stale Workflows run to prove the runner ignores it. */
 function storeRun(root: string, id: string, fields: Record<string, unknown> = {}): void {
   const directory = join(root, '.dsh', 'workflows', 'runs')
   mkdirSync(directory, { recursive: true })
@@ -2548,12 +2414,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
     }
   }, 30_000)
 
-  function startDev(
-    harness: Harness,
-    entry: ActiveRun,
-    argv: readonly string[],
-    beforeTriggerWrite?: () => void,
-  ): Promise<number> {
+  function startDev(harness: Harness, entry: ActiveRun, argv: readonly string[]): Promise<number> {
     return runDev({
       argv,
       env: harness.env,
@@ -2567,7 +2428,6 @@ describe('runDev (fake CLI, no Harness installation)', () => {
       watcherCommand: harness.watcherCommand,
       log: (line) => harness.logs.push(line),
       signal: entry.controller?.signal,
-      ...(beforeTriggerWrite === undefined ? {} : { beforeTriggerWrite }),
     })
   }
 
@@ -2580,7 +2440,7 @@ describe('runDev (fake CLI, no Harness installation)', () => {
     await new Promise<void>((resolve) => setTimeout(resolve, milliseconds))
   }
 
-  it('defers host rebuilds while reviews are live and applies the latest output once', async () => {
+  it('applies host rebuilds in place while stale Workflows runs exist', async () => {
     const harness = createHarness()
     const port = await freePort()
     harness.env.FAKE_PORT = String(port)
@@ -2601,48 +2461,25 @@ describe('runDev (fake CLI, no Harness installation)', () => {
       const clientFile = join(harness.pluginDir, 'lib', 'client.js')
 
       touch(hostFile, 5000)
-      await waitFor(() => harness.logs.some((line) => line.includes('host rebuild deferred')))
-      expect(readFileSync(patchPath, 'utf8')).not.toContain('# dev rebuild')
+      await waitFor(() => harness.logs.some((line) => line.includes('host rebuild detected')))
+      const applied = readFileSync(patchPath, 'utf8')
+      expect(applied.match(/# dev rebuild/gu)).toHaveLength(1)
+      expect(applied.endsWith('# dev rebuild 1\n')).toBe(true)
+      expect(readPid(harness, 'host.pid')).toBe(hostPid)
+      expect(harness.logs.some((line) => line.includes('deferred'))).toBe(false)
 
-      // The Client half keeps advancing, including in a mixed rebuild.
       const genBefore = genCount(harness)
       touch(clientFile, 6000)
       await waitFor(() => harness.logs.some((line) => line.includes('client bundle refreshed')))
       expect(genCount(harness)).toBe(genBefore + 1)
-      expect(readFileSync(patchPath, 'utf8')).not.toContain('# dev rebuild')
+      expect(readFileSync(patchPath, 'utf8').match(/# dev rebuild/gu)).toHaveLength(1)
 
       touch(hostFile, 7000)
-      touch(clientFile, 8000)
       await waitFor(
-        () => harness.logs.filter((line) => line.includes('client bundle refreshed')).length >= 2,
+        () => harness.logs.filter((line) => line.includes('host rebuild detected')).length >= 2,
       )
-      expect(readFileSync(patchPath, 'utf8')).not.toContain('# dev rebuild')
+      expect(readFileSync(patchPath, 'utf8').endsWith('# dev rebuild 2\n')).toBe(true)
       expect(readPid(harness, 'host.pid')).toBe(hostPid)
-
-      // One review settling still holds the update; the last one releases it.
-      storeRun(harness.root, 'run-task', {
-        definition: { id: 'task-review' },
-        status: 'completed',
-      })
-      await pause(1500)
-      expect(readFileSync(patchPath, 'utf8')).not.toContain('# dev rebuild')
-
-      storeRun(harness.root, 'run-integration', {
-        definition: { id: 'integration-review' },
-        status: 'completed',
-      })
-      await waitFor(() =>
-        harness.logs.some((line) => line.includes('deferred host rebuild applied')),
-      )
-      const applied = readFileSync(patchPath, 'utf8')
-      expect(applied.match(/# dev rebuild/gu)).toHaveLength(1)
-      expect(applied.trimEnd().endsWith('# dev rebuild 1')).toBe(true)
-      expect(applied).toContain('- id: ui-chat')
-      expect(readPid(harness, 'host.pid')).toBe(hostPid)
-
-      // No further artifact edit is needed to apply; quiet ticks keep one trigger.
-      await pause(1500)
-      expect(readFileSync(patchPath, 'utf8').match(/# dev rebuild/gu)).toHaveLength(1)
 
       entry.controller?.abort()
       expect(await entry.run).toBe(130)
@@ -2679,77 +2516,6 @@ describe('runDev (fake CLI, no Harness installation)', () => {
     }
   }, 30_000)
 
-  it('retains a host rebuild while review state is unreadable, then recovers', async () => {
-    const harness = createHarness()
-    const port = await freePort()
-    harness.env.FAKE_PORT = String(port)
-    const entry: ActiveRun = { controller: new AbortController() }
-    const running: ActiveRun[] = [entry]
-    const broken = join(harness.root, '.dsh', 'workflows', 'runs', 'run-broken.json')
-    try {
-      entry.run = startDev(harness, entry, ['--plugin', 'plugin-alpha'])
-      await waitFor(() => harness.logs.includes(`development page: http://127.0.0.1:${port}/`))
-      const patchPath = join(harness.devHome, 'profiles', 'dev', 'cordis.patch.yml')
-      mkdirSync(broken, { recursive: true })
-      touch(join(harness.pluginDir, 'lib', 'index.js'), 5000)
-      await waitFor(() => harness.logs.some((line) => line.includes('cannot read review state')))
-      expect(readFileSync(patchPath, 'utf8')).not.toContain('# dev rebuild')
-      await pause(1500)
-      expect(readFileSync(patchPath, 'utf8')).not.toContain('# dev rebuild')
-
-      rmSync(broken, { recursive: true })
-      await waitFor(() =>
-        harness.logs.some((line) => line.includes('deferred host rebuild applied')),
-      )
-      expect(readFileSync(patchPath, 'utf8').match(/# dev rebuild/gu)).toHaveLength(1)
-      entry.controller?.abort()
-      expect(await entry.run).toBe(130)
-    } finally {
-      await teardown(harness, running)
-    }
-  }, 30_000)
-
-  it('does not restart the host when a review appears before the fallback', async () => {
-    const harness = createHarness()
-    const port = await freePort()
-    harness.env.FAKE_PORT = String(port)
-    const entry: ActiveRun = { controller: new AbortController() }
-    const running: ActiveRun[] = [entry]
-    const patchPath = join(harness.devHome, 'profiles', 'dev', 'cordis.patch.yml')
-    try {
-      let appeared = false
-      entry.run = startDev(harness, entry, ['--plugin', 'plugin-alpha'], () => {
-        if (appeared) return
-        appeared = true
-        storeRun(harness.root, 'run-late', { definition: { id: 'spec-review' } })
-      })
-      await waitFor(() => harness.logs.includes(`development page: http://127.0.0.1:${port}/`))
-      const hostPid = readPid(harness, 'host.pid')
-      chmodSync(patchPath, 0o444)
-      touch(join(harness.pluginDir, 'lib', 'index.js'), 5000)
-      await waitFor(() => harness.logs.some((line) => line.includes('not restarted')))
-      expect(readPid(harness, 'host.pid')).toBe(hostPid)
-      expect(readFileSync(patchPath, 'utf8')).not.toContain('# dev rebuild')
-
-      // The write path recovers once the review settles and the patch is writable.
-      chmodSync(patchPath, 0o666)
-      storeRun(harness.root, 'run-late', {
-        definition: { id: 'spec-review' },
-        status: 'completed',
-      })
-      await waitFor(() =>
-        harness.logs.some((line) => line.includes('deferred host rebuild applied')),
-      )
-      expect(readFileSync(patchPath, 'utf8').match(/# dev rebuild/gu)).toHaveLength(1)
-      expect(readPid(harness, 'host.pid')).toBe(hostPid)
-      entry.controller?.abort()
-      expect(await entry.run).toBe(130)
-    } finally {
-      if (existsSync(patchPath)) chmodSync(patchPath, 0o666)
-      await teardown(harness, running)
-    }
-  }, 30_000)
-
   it('restarts only the owned host child when the trigger cannot be written', async () => {
     const harness = createHarness()
     const port = await freePort()
@@ -2781,28 +2547,6 @@ describe('runDev (fake CLI, no Harness installation)', () => {
     }
   }, 30_000)
 
-  it('writes no trigger after stopping with deferred host work', async () => {
-    const harness = createHarness()
-    const port = await freePort()
-    harness.env.FAKE_PORT = String(port)
-    const entry: ActiveRun = { controller: new AbortController() }
-    const running: ActiveRun[] = [entry]
-    try {
-      storeRun(harness.root, 'run-live')
-      entry.run = startDev(harness, entry, ['--plugin', 'plugin-alpha'])
-      await waitFor(() => harness.logs.includes(`development page: http://127.0.0.1:${port}/`))
-      const patchPath = join(harness.devHome, 'profiles', 'dev', 'cordis.patch.yml')
-      touch(join(harness.pluginDir, 'lib', 'index.js'), 5000)
-      await waitFor(() => harness.logs.some((line) => line.includes('host rebuild deferred')))
-      entry.controller?.abort()
-      expect(await entry.run).toBe(130)
-      storeRun(harness.root, 'run-live', { status: 'completed' })
-      await pause(1500)
-      expect(readFileSync(patchPath, 'utf8')).not.toContain('# dev rebuild')
-    } finally {
-      await teardown(harness, running)
-    }
-  }, 30_000)
 })
 
 describe('runHindsightSetup', () => {

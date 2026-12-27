@@ -41,7 +41,6 @@ import {
   removeArgs,
   resolveDevHome,
   resolveHome,
-  runHoldsHostUpdate,
   setupRowIds,
   staleRowTargets,
   withPinnedBundles,
@@ -68,8 +67,8 @@ import {
 
 const POLL_INTERVAL_MS = 500
 const GEN_DEBOUNCE_MS = 300
-/** How often a pending Host update rechecks the recorded review state. */
-const REVIEW_RECHECK_MS = 1000
+/** How often a debounced setup regeneration is retried. */
+const GEN_THROTTLE_MS = 1000
 
 /** One child the runner started, with its observed exit state. */
 interface OwnedChild {
@@ -100,8 +99,6 @@ export interface DevRunOptions {
   hindsight?: boolean
   /** Commit-pinned third-party bundles to ensure in the dev profile; defaults to dsh.json. */
   gitBundles?: readonly string[]
-  /** Test seam: called after the review gate passes, immediately before the trigger write. */
-  beforeTriggerWrite?: () => void
 }
 
 /** The inputs of the installer's Hindsight phase; every process seam is injectable. */
@@ -271,83 +268,6 @@ export function changedArtifacts(
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
-}
-
-/**
- * Reviews that hold a Host update in this checkout, plus the first record that
- * could not be read or classified. Only ids are returned; the records are a
- * scheduling signal, never approval evidence.
- */
-export interface ReviewActivity {
-  readonly hold: boolean
-  readonly runs: readonly string[]
-  readonly problem?: string
-}
-
-function readRunRecord(
-  directory: string,
-  id: string,
-): { readonly record?: unknown; readonly problem?: string } {
-  const file = join(directory, `${id}.json`)
-  let text: string
-  try {
-    text = readFileSync(file, 'utf8')
-  } catch (error) {
-    // A record that another pass published or removed is simply gone.
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {}
-    return { problem: `${file} (${errorText(error)})` }
-  }
-  try {
-    const record: unknown = JSON.parse(text)
-    if (typeof record !== 'object' || record === null) {
-      return { problem: `${file} (not a workflow run record)` }
-    }
-    return { record }
-  } catch (error) {
-    return { problem: `${file} (${errorText(error)})` }
-  }
-}
-
-/**
- * Read the review runs in one checkout's `.dsh/workflows/runs`. An absent
- * directory is normal; a run that disappears is ignored. With known ids, only
- * those records are re-read and a full scan happens once they all clear, so a
- * long hold does not parse the run history on every poll.
- */
-export function reviewActivity(cwd: string, known: readonly string[] = []): ReviewActivity {
-  const directory = join(cwd, '.dsh', 'workflows', 'runs')
-  const inspect = (ids: readonly string[]): ReviewActivity => {
-    const runs: string[] = []
-    let problem: string | undefined
-    for (const id of ids) {
-      const read = readRunRecord(directory, id)
-      if (read.problem !== undefined) {
-        // An unreadable record keeps holding: it may have been a live review.
-        problem ??= read.problem
-        continue
-      }
-      if (read.record !== undefined && runHoldsHostUpdate(read.record, cwd)) runs.push(id)
-    }
-    return problem === undefined ? { hold: runs.length > 0, runs } : { hold: true, runs, problem }
-  }
-  if (known.length > 0) {
-    const rechecked = inspect(known)
-    if (rechecked.hold) return rechecked
-    // Every known run cleared: a review may have started since the last scan.
-  }
-  let names: string[]
-  try {
-    names = readdirSync(directory)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { hold: false, runs: [] }
-    return { hold: true, runs: [], problem: `${directory} (${errorText(error)})` }
-  }
-  return inspect(
-    names
-      .filter((name) => name.endsWith('.json'))
-      .map((name) => name.slice(0, -'.json'.length))
-      .sort(),
-  )
 }
 
 function killTree(owned: OwnedChild): boolean {
@@ -716,11 +636,8 @@ export async function runDev(options: DevRunOptions): Promise<number> {
   let pendingHost = false
   let pendingClient = false
   let pendingNeedsGen = false
-  let holdingRuns: string[] = []
-  let deferredDetail: string | undefined
   let genProblem: string | undefined
   let lastGenAt = 0
-  let lastGateAt = 0
 
   const runGen = (): boolean => {
     lastGenAt = Date.now()
@@ -739,43 +656,18 @@ export async function runDev(options: DevRunOptions): Promise<number> {
 
   const applyPending = (): void => {
     if (stopped) return
-    const wasDeferred = deferredDetail !== undefined
-    options.beforeTriggerWrite?.()
-    if (stopped) return
     try {
       const current = readFileSync(paths.patchPath, 'utf8')
       writeFileSync(paths.patchPath, recompositionTrigger(current), 'utf8')
       pendingHost = false
       pendingNeedsGen = false
-      holdingRuns = []
-      deferredDetail = undefined
-      log(
-        wasDeferred
-          ? 'deferred host rebuild applied; the profile recomposition applies the latest host output in place'
-          : 'host rebuild detected; the profile recomposition applies it in place',
-      )
+      log('host rebuild detected; the profile recomposition applies it in place')
     } catch (error) {
-      // A review can start between the gate and this write: check once more
-      // before replacing the host that review is running in.
-      const fresh = reviewActivity(cwd, holdingRuns)
-      holdingRuns = [...fresh.runs]
-      if (fresh.hold) {
-        deferredDetail =
-          fresh.problem === undefined
-            ? `review ${fresh.runs.join(', ')} is live in this checkout`
-            : `cannot read review state (${fresh.problem})`
-        log(
-          `cannot trigger the profile recomposition (${errorText(error)}); ${deferredDetail}, so the development host is not restarted`,
-        )
-        return
-      }
       log(
         `cannot trigger the profile recomposition (${errorText(error)}); restarting the development host`,
       )
       pendingHost = false
       pendingNeedsGen = false
-      holdingRuns = []
-      deferredDetail = undefined
       restartHost()
     }
   }
@@ -784,7 +676,7 @@ export async function runDev(options: DevRunOptions): Promise<number> {
   const flushWork = (force: boolean): void => {
     if (stopped || (!pendingHost && !pendingClient)) return
     if (parsed.mode === 'setup' && (pendingClient || pendingNeedsGen)) {
-      if (!force && Date.now() - lastGenAt < REVIEW_RECHECK_MS) return
+      if (!force && Date.now() - lastGenAt < GEN_THROTTLE_MS) return
       if (!runGen()) return
       pendingNeedsGen = false
     }
@@ -793,21 +685,6 @@ export async function runDev(options: DevRunOptions): Promise<number> {
       log('client bundle refreshed; the open page swaps without a restart')
     }
     if (!pendingHost) return
-    if (!force && Date.now() - lastGateAt < REVIEW_RECHECK_MS) return
-    lastGateAt = Date.now()
-    const activity = reviewActivity(cwd, holdingRuns)
-    holdingRuns = [...activity.runs]
-    if (activity.hold) {
-      const problem =
-        activity.problem === undefined
-          ? `review ${activity.runs.join(', ')} is live in this checkout`
-          : `cannot read review state (${activity.problem})`
-      if (deferredDetail !== problem) {
-        deferredDetail = problem
-        log(`host rebuild deferred: ${problem}; the latest host output applies when it settles`)
-      }
-      return
-    }
     applyPending()
   }
 

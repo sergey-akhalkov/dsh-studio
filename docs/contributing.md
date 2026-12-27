@@ -279,12 +279,9 @@ and keep the requested workspace target last; a failed optional fetch warns and 
 development usable. This makes defaults such as `answer-me-with-html` and `huashu-design` available
 without running the installer or writing the live home.
 
-Before a Host rebuild the runner reads `.dsh/workflows/runs` in the checkout and defers the update
-while any `task-review`, `spec-review`, or `integration-review` run there is `running` or `blocked` —
-any session, including the review and owner-approval steps of a `change-intake` run. It logs
-`host rebuild deferred`, keeps Client output flowing (including the Client half of a mixed rebuild),
-then applies the latest Host output once and logs `deferred host rebuild applied` when the last review
-settles. These records are a scheduling signal, never approval evidence. On Windows it also runs the
+On a Host rebuild the runner writes the recomposition trigger and applies the latest pending Host
+output in place, including the Client half of a mixed rebuild. Stale `.dsh/workflows/runs` files are
+ignored. On Windows it also runs the
 installer's Hindsight-only phase before the host starts; Hindsight is machine-level, so that phase
 still targets the live home and a healthy runtime is skipped. A non-interactive run prints the command
 instead of prompting. A single-consumer external integration enabled in Desktop (for example the
@@ -294,8 +291,7 @@ file isolation does not separate external services or the shared `~/.agents` roo
 Observed on DSH 0.2.2-rc.5 (live verification, documented in [plugins.md](plugins.md)): a Client edit
 swaps the page through `/plugins/events` without a reload (0.23 s plugin mode, 2.31 s setup mode), and a
 Host edit applies in place through a profile recomposition (3.67 s, 5.90 s in setup mode) with the
-session alive. The restart path is only the fallback when the trigger cannot be written; a review that
-appears before that fallback still defers it.
+session alive. The restart path is only the fallback when the trigger cannot be written.
 
 The development reconciliation manages the exact retired standalone packages
 `@dsh-setup/plugin-delegation-rules`, `@dsh-studio/plugin-nuphus-mcp`, and
