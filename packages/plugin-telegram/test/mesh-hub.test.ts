@@ -679,6 +679,35 @@ describe('mesh Hub', () => {
     await waitFor(() => telegram.pins.length === 2)
     expect(telegram.unpins).toContainEqual({ chatId: CHAT, messageId: 1 })
     expect(machine.state.topics['laptop\u0000s-laptop']?.pinnedMessageId).toBe(3)
+    await hub.handleRpc('laptop', 'hub.events', {
+      nodeId: 'laptop',
+      events: [
+        {
+          id: 'laptop:s-laptop:seq:5:assistant',
+          nodeId: 'laptop',
+          kind: 'assistant',
+          sessionId: 's-laptop',
+          seq: 5,
+          text: 'Done again',
+          turn: 2,
+          createdAt: 4,
+        },
+        {
+          id: 'laptop:s-laptop:turn:2:done',
+          nodeId: 'laptop',
+          kind: 'turn-end',
+          sessionId: 's-laptop',
+          seq: 6,
+          text: 'Turn completed.',
+          turn: 2,
+          notify: false,
+          createdAt: 5,
+        },
+      ],
+    })
+    await waitFor(() =>
+      telegram.reactions.some((entry) => entry.messageId === 3 && entry.emoji === '👍'),
+    )
     await waitFor(() => machine.state.pendingUpdates.length === 0)
     expect(peers.creates).toHaveLength(0)
     hub.stop()

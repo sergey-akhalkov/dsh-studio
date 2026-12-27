@@ -1568,7 +1568,9 @@ export class Hub {
                 }
                 const turnSeen = new Set();
                 const kept = events.filter((event) => {
-                    if (event.kind !== 'turn-end')
+                    // Completion receipts settle reactions and must never be suppressed by
+                    // the silent-notification anti-flood window.
+                    if (event.kind !== 'turn-end' || event.notify === false)
                         return true;
                     const key = `${event.nodeId}:${event.sessionId}`;
                     if (turnSeen.has(key))
