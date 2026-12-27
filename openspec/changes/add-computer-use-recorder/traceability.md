@@ -12,7 +12,7 @@ It does not replace the normative spec.
 | Capture only the composited preview picture | FFmpeg `gfxcapture` + `crop` before FFV1 staging, workspace-local output only | `buildCaptureArgs` test; manual 640x360 WGC/FFV1/gifski check |
 | Stable and unobscured presentation | Client visibility/chrome/occlusion checks, geometry invalidation, report lease, health tick | `recorder-core.test.ts` preview acceptance; Client code |
 | Visible interaction feedback | recorded DSH window pixels include preview video + React/CSS overlays; no pointer renderer duplicated | manual WGC capture of a moving test window; design evidence |
-| Adequate preview cadence | setup `app-cast.frameRate: 30`, `requestVideoFrameCallback` telemetry, 2 s preflight, rolling reports | `previewHealthy` 15 fps rejection test; generated setup defaults |
+| Configured preview cadence without destructive gates | setup `app-cast.frameRate: 30`, default output 25 fps, `requestVideoFrameCallback` telemetry for status/metadata, structural preview health | `previewHealthy` ignores low cadence/gaps; 56 recorder tests; generated setup defaults |
 | Continuous 25 fps playback | 25 fps `gfxcapture`/fps/FFV1 stage and gifski pipe, no screenshot/PNG sequence | `buildCaptureArgs`, `buildY4mArgs`, real 2 s capture/encode check |
 | Hard output-size cap with spatial adaptation | `candidateLadder`, normalized final dimensions, `NativeEncoder` measured candidate retries, `parseGif` | media tests and real gifski encode; cap path implemented |
 | One lifecycle tool / idempotent operations | `tools.ts`, `RecordingManager` request/terminal handling | `recorder-core.test.ts` start/stop retry and lifecycle tests |

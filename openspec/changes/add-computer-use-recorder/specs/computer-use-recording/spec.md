@@ -140,9 +140,9 @@ Saved GIFs SHALL preserve the DSH pointer and interaction feedback visible in th
 - **WHEN** DSH presents static or reduced-motion interaction feedback
 - **THEN** decoded playback preserves that presentation without inventing motion
 
-### Requirement: Adequate preview cadence
+### Requirement: Configured preview cadence without destructive gates
 
-The setup SHALL configure the existing preview to 30 fps through complete owner defaults while preserving profile override precedence. Recording SHALL verify adequate presentation cadence; configuration or encoded frame-rate labels alone MUST NOT establish readiness.
+The setup SHALL configure the existing preview to 30 fps through complete owner defaults while preserving profile override precedence. The recorder SHALL default its output timeline to at least 24 fps (25 fps). Presentation cadence SHALL be measured for status and metadata, but low cadence, presentation gaps or missing cadence telemetry MUST NOT make a preview ineligible, abort an active take or fail finalization.
 
 #### Scenario: Default setup configuration
 
@@ -150,16 +150,18 @@ The setup SHALL configure the existing preview to 30 fps through complete owner 
 - **THEN** preview capture is configured to 30 fps
 - **AND** its other specified lifetime and connection settings retain their documented defaults
 
-#### Scenario: Profile retains 15 fps
+#### Scenario: Profile retains 15 fps or presentation dips
 
 - **WHEN** the effective preview produces only 15 fps
-- **THEN** recording reports insufficient source cadence
-- **AND** it does not create apparent 25 fps success through repeated stale frames
+- **OR** presentation in a running session dips or has a gap
+- **THEN** the preview remains eligible and an active recording continues
+- **AND** the output timeline remains at least 24 fps (25 fps by default)
 
 #### Scenario: Cadence cannot be measured
 
 - **WHEN** required presentation telemetry is unavailable or inconclusive
-- **THEN** recording reports cadence unavailable rather than assuming smoothness
+- **THEN** status reports cadence as unmeasured
+- **AND** eligibility and finalization still depend on preview presence, visibility, chrome/occlusion, streaming and geometry, not on a cadence threshold
 
 ### Requirement: Continuous 25 fps playback
 
@@ -179,9 +181,9 @@ A successful recording SHALL preserve the complete admitted start-to-stop interv
 
 #### Scenario: Source stalls
 
-- **WHEN** presentation falls below the required cadence or has an invalid presentation gap
-- **THEN** the recording fails
-- **AND** duplicate frames do not turn the failure into a successful artifact
+- **WHEN** presentation dips below 25 fps or has a presentation gap
+- **THEN** an already admitted recording is not destroyed by the dip
+- **AND** encoding continues on the constant 25 fps logical timeline
 
 ### Requirement: Hard output-size cap with spatial adaptation
 

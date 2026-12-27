@@ -21,11 +21,6 @@ export const DEFAULT_FINALIZATION_TIMEOUT_MS = 120_000;
 export const DEFAULT_MAX_ENCODE_ATTEMPTS = 18;
 export const REPORT_LEASE_MS = 1_000;
 export const MIN_PREFLIGHT_MS = 2_000;
-export const MIN_PRESENTED_FPS = 24.5;
-export const MAX_PRESENTATION_GAP_MS = 80;
-/** Admission stays strict; an active take tolerates brief DSH UI stalls without aborting. */
-export const RECORDING_MIN_PRESENTED_FPS = 18;
-export const RECORDING_MAX_PRESENTATION_GAP_MS = 500;
 export const RUNTIME_MAX_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_CONFIG = Object.freeze({
     maxDurationSeconds: DEFAULT_MAX_DURATION_SECONDS,

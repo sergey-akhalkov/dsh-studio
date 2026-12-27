@@ -208,9 +208,9 @@ Distinguish three measurements:
 
 A configured frame rate or an FFmpeg output counter alone proves neither of the first two.
 
-Before returning `recording`, require a two-second stable preflight with at least 25 presented video samples per second and no presentation gap above 80 ms. Observe video-frame metadata rather than counting changes in image pixels: identical content can be delivered in valid successive samples.
+Observe video-frame metadata for status and metadata rather than counting changes in image pixels: identical content can be delivered in valid successive samples. The setup configures app-cast at 30 fps and the output timeline defaults to 25 fps (at least 24 fps).
 
-Continue the same rolling cadence checks during recording, together with native capture/process progress and renderer liveness. If required telemetry is unsupported or insufficient, report `cadence_unverifiable` or `source_cadence_insufficient`. A genuinely static source that provides no verifiable presentation telemetry may be rejected; do not silently certify it using duplicate output frames.
+Do not impose hard cadence thresholds. Low cadence, presentation gaps or a transient renderer stall while an agent turn streams MUST NOT make a visible preview ineligible, abort an active take or fail finalization. Keep the rolling reports for visibility, chrome/occlusion, geometry, renderer liveness and observed cadence metadata. Finalization fails only when the preview is missing, hidden, obscured, moved/resized or no longer streaming.
 
 Repeated pixels are valid for static content. Normal sampling of a healthy 30 fps preview into 25 fps is also valid. Repeating stale frames to conceal a stalled source, deleting slow intervals, or speeding playback is not.
 

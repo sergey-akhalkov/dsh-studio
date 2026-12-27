@@ -14,7 +14,7 @@ import {
   parseFfmpegDurationMs,
   parseGif,
 } from '../src/host/media.js'
-import { choosePreview, previewHealthy, previewRecordingHealthy } from '../src/host/preview.js'
+import { choosePreview, previewHealthy } from '../src/host/preview.js'
 import { RecordingManager } from '../src/host/recording.js'
 import { ReportStore } from '../src/host/report-store.js'
 import { createRecorderSkillProvider } from '../src/host/skill.js'
@@ -317,24 +317,14 @@ describe('recorder config and preview selection', () => {
     ).toMatchObject({ kind: 'selected' })
   })
 
-  it('rejects a 15 fps preview during preflight', () => {
+  it('does not reject a preview for low cadence or presentation gaps', () => {
     const value = report(1000)
     value.previews[0]!.presentedFps = 15
+    value.previews[0]!.maxGapMs = 900
+    value.previews[0]!.sampleMs = 0
+    expect(previewHealthy(value.previews[0] as never)).toBe(true)
+    value.previews[0]!.visible = false
     expect(previewHealthy(value.previews[0] as never)).toBe(false)
-  })
-
-  it('allows a brief renderer stall after admission but rejects a stalled preview', () => {
-    const preview = report(1000).previews[0]!
-    preview.presentedFps = 20
-    preview.maxGapMs = 300
-    preview.sampleMs = 2_500
-    expect(previewHealthy(preview)).toBe(false)
-    expect(previewRecordingHealthy(preview)).toBe(true)
-    preview.presentedFps = 15
-    expect(previewRecordingHealthy(preview)).toBe(false)
-    preview.presentedFps = 25
-    preview.maxGapMs = 900
-    expect(previewRecordingHealthy(preview)).toBe(false)
   })
 })
 
@@ -908,12 +898,6 @@ describe('RecordingManager lifecycle', () => {
       'visibility',
       (value: ClientReport) => {
         value.previews[0]!.visible = false
-      },
-    ],
-    [
-      'cadence',
-      (value: ClientReport) => {
-        value.previews[0]!.presentedFps = 15
       },
     ],
     [
