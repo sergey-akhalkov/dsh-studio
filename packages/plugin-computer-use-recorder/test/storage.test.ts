@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -59,6 +59,31 @@ describe('recording storage', () => {
     await publishRecording(paths)
     const next = recordingPaths(workspace, id)
     await expect(prepareRecordingDirs(next)).rejects.toThrow(/already exists/)
+  })
+
+  it('refuses a recordings root that is a symlink or junction', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'recorder-storage-link-'))
+    const outside = await mkdtemp(join(tmpdir(), 'recorder-storage-outside-'))
+    const design = join(workspace, '.dsh', 'design')
+    await mkdir(design, { recursive: true })
+    await symlink(
+      outside,
+      join(design, 'recordings'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    )
+    const paths = recordingPaths(workspace, '88888888-8888-4888-8888-888888888888')
+    await expect(prepareRecordingDirs(paths)).rejects.toThrow(/symbolic link/)
+  })
+
+  it('reports a non-directory write target as failure without overwriting files', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'recorder-storage-broken-'))
+    await mkdir(join(workspace, '.dsh', 'design'), { recursive: true })
+    await writeFile(join(workspace, '.dsh', 'design', 'recordings'), 'not a directory')
+    const paths = recordingPaths(workspace, '99999999-9999-4999-8999-999999999999')
+    await expect(prepareRecordingDirs(paths)).rejects.toThrow()
+    expect(await readFile(join(workspace, '.dsh', 'design', 'recordings'), 'utf8')).toBe(
+      'not a directory',
+    )
   })
 
   it('recovers only provably dead owned staging and preserves uncertain directories', async () => {

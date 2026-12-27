@@ -382,6 +382,11 @@ describe('RecordingManager lifecycle', () => {
     expect(metadata.captureMethod).toBe('wgc-dsh-preview')
     expect(metadata.fps).toBe(25)
     expect(metadata.bytes).toBe(stopped.output?.bytes)
+    const serialized = JSON.stringify(metadata)
+    expect(serialized).not.toContain('Demo · Window')
+    expect(serialized).not.toContain('session-1')
+    expect(serialized).not.toContain(harness.workspace)
+    expect(serialized).not.toContain('4242')
     expect(
       await readFile(stopped.output!.gif!).then((value) => value.subarray(0, 3).toString()),
     ).toBe('GIF')
@@ -594,6 +599,12 @@ describe('RecordingManager lifecycle', () => {
       (value: ClientReport) => {
         const preview = value.previews[0]!
         value.previews[0] = { ...preview, rect: { ...preview.rect, x: preview.rect.x + 10 } }
+      },
+    ],
+    [
+      'window geometry',
+      (value: ClientReport) => {
+        value.window.outerWidth += 20
       },
     ],
   ])('fails finalization when preview %s is lost before save', async (_name, mutate) => {

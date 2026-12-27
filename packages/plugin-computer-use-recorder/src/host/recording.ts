@@ -3,6 +3,7 @@ import { basename, join } from 'node:path'
 import {
   CAPTURE_METHOD,
   type CaptureGeometry,
+  type ClientWindowGeometry,
   FRAME_MS,
   type NativeWindow,
   OUTPUT_FPS,
@@ -54,6 +55,7 @@ interface RecordingRecord {
   runtime: RuntimePaths
   geometry?: CaptureGeometry
   preview?: PreviewReport
+  window?: ClientWindowGeometry
   process?: SpawnedProcess
   exitStatus?: ProcessResult
   capturePromise?: Promise<void>
@@ -86,6 +88,18 @@ function sameArgs(a: RecordingToolArgs, b: RecordingToolArgs): boolean {
     a.target === b.target &&
     a.maxDurationSeconds === b.maxDurationSeconds &&
     a.maxOutputBytes === b.maxOutputBytes
+  )
+}
+
+function sameWindowGeometry(a: ClientWindowGeometry, b: ClientWindowGeometry): boolean {
+  return (
+    Math.abs(a.screenX - b.screenX) < 0.5 &&
+    Math.abs(a.screenY - b.screenY) < 0.5 &&
+    Math.abs(a.outerWidth - b.outerWidth) < 0.5 &&
+    Math.abs(a.outerHeight - b.outerHeight) < 0.5 &&
+    Math.abs(a.innerWidth - b.innerWidth) < 0.5 &&
+    Math.abs(a.innerHeight - b.innerHeight) < 0.5 &&
+    Math.abs(a.dpr - b.dpr) < 0.001
   )
 }
 
@@ -194,6 +208,7 @@ export class RecordingManager {
       runtime,
       geometry,
       preview: selected.preview,
+      window: { ...selected.report.window },
       cleanup: [],
       cadence: {
         presentedFps: selected.preview.presentedFps ?? 0,
@@ -333,6 +348,8 @@ export class RecordingManager {
       if (
         !finalStored ||
         !finalStored.report.documentVisible ||
+        (record.window !== undefined &&
+          !sameWindowGeometry(record.window, finalStored.report.window)) ||
         !finalPreview ||
         !previewHealthy(finalPreview) ||
         (record.preview !== undefined && !samePreview(record.preview, finalPreview))
@@ -639,6 +656,13 @@ export class RecordingManager {
         await this.#fail(record, {
           code: 'preview_unavailable',
           message: 'The DSH preview observer stopped reporting.',
+        })
+        return
+      }
+      if (record.window && !sameWindowGeometry(record.window, stored.report.window)) {
+        await this.#fail(record, {
+          code: 'geometry_changed',
+          message: 'The DSH window moved, resized, or changed display scale during recording.',
         })
         return
       }
