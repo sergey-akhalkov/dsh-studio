@@ -2,8 +2,8 @@ import { createSign } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 const API_BASE = 'https://api.github.com';
-const REGISTRY = join('.dsh', 'backlog.json');
-const DEFAULT_SECRET_KEY = 'dsh-studio-backlog/github-app';
+const CONFIG_FILE = join('.dsh', 'session-retro', 'config.json');
+const DEFAULT_SECRET_KEY = 'dsh-studio-session-retro/github-app';
 const SECRET_KEY = /^[^/\s]+\/[^/\s]+$/u;
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -15,10 +15,10 @@ function idString(value) {
         return value.trim();
     return undefined;
 }
-const NOT_CONFIGURED = `the GitHub App is not configured: set app.appId and app.installationId in ${REGISTRY} and store the private key in the profile secret ${DEFAULT_SECRET_KEY}`;
-/** Read the app identity from the checkout's machine-local backlog registry. */
+const NOT_CONFIGURED = `the GitHub App is not configured: set app.appId and app.installationId in ${CONFIG_FILE} and store the private key in the profile secret ${DEFAULT_SECRET_KEY}`;
+/** Read the app identity from the checkout's machine-local session-retro config. */
 export function appSettingsOf(root) {
-    const file = join(root, REGISTRY);
+    const file = join(root, CONFIG_FILE);
     let text;
     try {
         text = readFileSync(file, 'utf8');
@@ -31,10 +31,10 @@ export function appSettingsOf(root) {
         parsed = JSON.parse(text);
     }
     catch {
-        throw new Error(`the backlog registry ${file} is not valid JSON; fix it before the publication`);
+        throw new Error(`the session-retro config ${file} is not valid JSON; fix it before the publication`);
     }
     if (!isRecord(parsed)) {
-        throw new Error(`the backlog registry ${file} is malformed; fix it before the publication`);
+        throw new Error(`the session-retro config ${file} is malformed; fix it before the publication`);
     }
     const app = isRecord(parsed.app) ? parsed.app : {};
     const appId = idString(app.appId);

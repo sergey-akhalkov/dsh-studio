@@ -14,7 +14,7 @@ import {
 
 /**
  * The automatic retrospective must write as the GitHub App, not the owner. The
- * plugin reads the app identity from the machine-local backlog registry, mints
+ * plugin reads the app identity from the machine-local session-retro config, mints
  * one installation token per call, and refuses the publication with one remedy
  * when any part is missing or the request is refused.
  */
@@ -41,8 +41,8 @@ async function tempRoot(): Promise<string> {
   return root
 }
 
-async function writeRegistry(root: string, app: Record<string, unknown>): Promise<void> {
-  const file = join(root, '.dsh', 'backlog.json')
+async function writeConfig(root: string, app: Record<string, unknown>): Promise<void> {
+  const file = join(root, '.dsh', 'session-retro', 'config.json')
   await mkdir(dirname(file), { recursive: true })
   await writeFile(file, JSON.stringify({ app }), 'utf8')
 }
@@ -72,34 +72,34 @@ function tokenResponse(status = 201, token: unknown = APP_TOKEN) {
 }
 
 describe('session-retro app installation token', () => {
-  it('reads the app identity from the backlog registry and names the default secret', async () => {
+  it('reads the app identity from the session-retro config and names the default secret', async () => {
     const root = await tempRoot()
-    await writeRegistry(root, { appId: 12345, installationId: '67890' })
+    await writeConfig(root, { appId: 12345, installationId: '67890' })
     expect(appSettingsOf(root)).toEqual({
       appId: '12345',
       installationId: '67890',
-      privateKeySecret: 'dsh-studio-backlog/github-app',
+      privateKeySecret: 'dsh-studio-session-retro/github-app',
     })
   })
 
-  it('refuses when the registry or the app identity is missing', async () => {
+  it('refuses when the config or the app identity is missing', async () => {
     const root = await tempRoot()
     expect(() => appSettingsOf(root)).toThrow(
-      /GitHub App is not configured.*\.dsh[\\/]backlog\.json/u,
+      /GitHub App is not configured.*\.dsh[\\/]session-retro[\\/]config\.json/u,
     )
-    await writeRegistry(root, { appId: '12345' })
+    await writeConfig(root, { appId: '12345' })
     expect(() => appSettingsOf(root)).toThrow(/GitHub App is not configured/u)
   })
 
   it('mints one installation token from the app JWT and the profile secret', async () => {
     const root = await tempRoot()
-    await writeRegistry(root, { appId: '12345', installationId: '67890' })
+    await writeConfig(root, { appId: '12345', installationId: '67890' })
     const fetched = vi.fn(() => Promise.resolve(tokenResponse()))
     vi.stubGlobal('fetch', fetched)
     const reader = secrets(GRANT)
     const token = await appInstallationToken(root, reader, Date.parse('2026-12-08T12:00:00.000Z'))
     expect(token).toBe(APP_TOKEN)
-    expect(reader.reads).toEqual(['dsh-studio-backlog/github-app'])
+    expect(reader.reads).toEqual(['dsh-studio-session-retro/github-app'])
     expect(fetched).toHaveBeenCalledTimes(1)
     const [url, init] = fetched.mock.calls[0] as unknown as [
       string,
@@ -112,9 +112,9 @@ describe('session-retro app installation token', () => {
 
   it('refuses with one remedy when the secret is missing, unreadable, or the request is refused', async () => {
     const root = await tempRoot()
-    await writeRegistry(root, { appId: '12345', installationId: '67890' })
+    await writeConfig(root, { appId: '12345', installationId: '67890' })
     await expect(appInstallationToken(root, secrets(undefined))).rejects.toThrow(
-      /private key secret "dsh-studio-backlog\/github-app" is missing/u,
+      /private key secret "dsh-studio-session-retro\/github-app" is missing/u,
     )
     await expect(
       appInstallationToken(root, secrets({ kind: 'api-key', key: 'not a key' })),

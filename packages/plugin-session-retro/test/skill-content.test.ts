@@ -200,16 +200,13 @@ describe('session-retro skill content', () => {
       'An empty successful window counts as quiet when the digest is complete.',
     )
     expect(prose).toContain('cannot close an issue and does not count as a quiet window')
-    expect(prose).toContain(
-      'An open issue awaiting release closeout recorded in the machine-local state is not counted as quiet or closed automatically',
-    )
   })
 
   it('caps creates at the configured retro limit and never above three', () => {
     expect(prose).toContain('At most the configured retro cap of new issues per window')
     expect(prose).toContain('never more than three, including retries')
     expect(prose).toContain(
-      'the publisher applies the smaller of `retro.cap` in `.dsh/backlog.json` and that global ceiling',
+      'the publisher applies the smaller of `retro.cap` in `.dsh/session-retro/config.json` and that global ceiling',
     )
     expect(prose).toContain('Count issues already created in the pending window against the cap.')
     expect(prose).toContain('Report every remaining candidate privately')

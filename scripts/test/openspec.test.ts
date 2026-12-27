@@ -349,17 +349,22 @@ describe('repository single-source policy guards', () => {
     )
   })
 
-  it('rejects a reintroduced Backlog package', () => {
-    const packageDir = join(workspace, 'packages', 'plugin-backlog')
-    try {
-      writeFile('packages/plugin-backlog/package.json', '{"name":"@dsh-studio/plugin-backlog"}\n')
-      const result = run()
-      expect(result.status).toBe(1)
-      const stderr = result.stderr?.toString() ?? ''
-      expect(stderr).toContain('packages/plugin-backlog')
-      expect(stderr).toContain('Backlog')
-    } finally {
-      rmSync(packageDir, { recursive: true, force: true })
+  it('rejects reintroduced Backlog package directories even without forbidden content', () => {
+    for (const dir of [
+      'packages/plugin-backlog',
+      'packages/setup/node_modules/@dsh-studio/plugin-backlog',
+    ]) {
+      const packageDir = join(workspace, ...dir.split('/'))
+      writeFile(`${dir}/README.md`, 'harmless placeholder\n')
+      try {
+        const result = run()
+        expect(result.status).toBe(1)
+        const stderr = result.stderr?.toString() ?? ''
+        expect(stderr).toContain(dir)
+        expect(stderr).toContain('Backlog')
+      } finally {
+        rmSync(packageDir, { recursive: true, force: true })
+      }
     }
   })
 
@@ -407,11 +412,33 @@ describe('repository single-source policy guards', () => {
         expect(stderr).toContain('operations.apply.guidance')
       },
     )
+    withFile(path, `${original}\n# workflows({ action: "start" })\n# .dsh/workflows/runs\n`, () => {
+      const result = run()
+      expect(result.status).toBe(1)
+      const stderr = result.stderr?.toString() ?? ''
+      expect(stderr).toContain(path)
+      expect(stderr).toContain('Workflows')
+    })
+  })
+
+  it('rejects positive removed dependencies in a non-negative test file', () => {
+    withFile(
+      'packages/plugin-openspec/test/active-removed-dependency.ts',
+      "import '@dsh-studio/plugin-backlog'\nexport const path = '.dsh/workflows/runs'\n",
+      () => {
+        const result = run()
+        expect(result.status).toBe(1)
+        const stderr = result.stderr?.toString() ?? ''
+        expect(stderr).toContain('packages/plugin-openspec/test/active-removed-dependency.ts')
+        expect(stderr).toContain('Backlog')
+        expect(stderr).toContain('Workflows')
+      },
+    )
   })
 
   it('allows bounded negative fixtures and historical policy records', () => {
     withFile(
-      'packages/plugin-openspec/test/fixtures/removed-policy.ts',
+      'packages/plugin-openspec/test/fixtures/negative/removed-policy.ts',
       "expect(text).not.toContain('.dsh/workflows/runs')\nexpect(row).not.toBe('dsh-studio-backlog')\n",
       () => {
         const clean = run()

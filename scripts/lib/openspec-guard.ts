@@ -37,9 +37,22 @@ const REMOVED_BACKLOG_PATTERNS: ReadonlyArray<{ label: string; pattern: RegExp }
 
 /** Directory names that must stay absent from the live tree. */
 export const REMOVED_BACKLOG_DIRS = [
-  ['packages', 'plugin', 'backlog'].join('/'),
-  ['packages', 'setup', 'node_modules', '@dsh-studio', 'plugin', 'backlog'].join('/'),
+  ['packages', 'plugin-backlog'].join('/'),
+  ['packages', 'setup', 'node_modules', '@dsh-studio', 'plugin-backlog'].join('/'),
 ] as const
+
+/** Test files whose only removed-policy mentions are bounded absence/ignore checks. */
+const BOUNDED_NEGATIVE_TEST_FILES = new Set([
+  'packages/plugin-issue-triage/test/skill-content.test.ts',
+  'packages/plugin-openspec/test/archive-route.test.ts',
+  'packages/plugin-openspec/test/change-detail.test.ts',
+  'packages/plugin-openspec/test/change-list.test.ts',
+  'packages/plugin-session-retro/test/evidence.test.ts',
+  'packages/plugin-session-retro/test/publisher.test.ts',
+  'packages/plugin-working-principles/test/budget.test.ts',
+  'packages/plugin-working-principles/test/skill-provider.test.ts',
+  'scripts/test/openspec.test.ts',
+])
 
 const PLUGIN_POLICY_MARKERS: ReadonlyArray<{ label: string; marker: string }> = [
   { label: 'Explore collaboration block', marker: 'dsh-studio:openspec-explore' },
@@ -57,14 +70,35 @@ function normalized(path: string): string {
   return path.replaceAll('\\', '/')
 }
 
-/** Bounded negative tests and historical records stay outside the live-policy scan. */
+/** Historical records and explicitly bounded negative fixtures stay outside the live scan. */
 export function isPolicyRecordOrFixture(path: string): boolean {
   const value = normalized(path)
   if (value.startsWith('openspec/')) return true
   if (value.startsWith('docs/release-notes/')) return true
   if (HISTORICAL_FILES.has(value)) return true
-  if (value.startsWith('scripts/test/')) return true
-  return /(?:^|\/)test\//u.test(value)
+  if (BOUNDED_NEGATIVE_TEST_FILES.has(value)) return true
+  return /(?:^|\/)test\/fixtures\/negative\//u.test(value)
+}
+
+function scanRemovedContent(path: string, content: string): PolicyProblem[] {
+  const problems: PolicyProblem[] = []
+  for (const { label, pattern } of REMOVED_WORKFLOWS_PATTERNS) {
+    if (pattern.test(content)) {
+      problems.push({
+        path,
+        message: `removed Workflows ${label} reference; remove the dependency or keep it only in a bounded negative test`,
+      })
+    }
+  }
+  for (const { label, pattern } of REMOVED_BACKLOG_PATTERNS) {
+    if (pattern.test(content)) {
+      problems.push({
+        path,
+        message: `removed Backlog ${label} reference; remove the package, row or tool reference`,
+      })
+    }
+  }
+  return problems
 }
 
 /** Active files must not regain a removed Workflows or Backlog dependency. */
@@ -73,22 +107,7 @@ export function scanRemovedDependencies(files: readonly RepositoryFile[]): Polic
   for (const file of files) {
     const path = normalized(file.path)
     if (isPolicyRecordOrFixture(path)) continue
-    for (const { label, pattern } of REMOVED_WORKFLOWS_PATTERNS) {
-      if (pattern.test(file.content)) {
-        problems.push({
-          path,
-          message: `removed Workflows ${label} reference; remove the dependency or keep it only in a bounded negative test`,
-        })
-      }
-    }
-    for (const { label, pattern } of REMOVED_BACKLOG_PATTERNS) {
-      if (pattern.test(file.content)) {
-        problems.push({
-          path,
-          message: `removed Backlog ${label} reference; remove the package, row or tool reference`,
-        })
-      }
-    }
+    problems.push(...scanRemovedContent(path, file.content))
   }
   return problems
 }
@@ -106,7 +125,7 @@ function hasGuidance(value: unknown): boolean {
 
 /** `openspec/config.yaml` owns repository facts, not the plugin's policy copies. */
 export function scanOpenSpecConfigPolicy(text: string): PolicyProblem[] {
-  const problems: PolicyProblem[] = []
+  const problems = scanRemovedContent('openspec/config.yaml', text)
   const lower = text.toLowerCase()
   for (const { label, marker } of PLUGIN_POLICY_MARKERS) {
     if (lower.includes(marker.toLowerCase())) {

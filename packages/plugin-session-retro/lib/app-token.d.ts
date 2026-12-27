@@ -3,9 +3,9 @@
  * authors every retro write; the owner's stored `gh` login is never used.
  *
  * The app id, installation id, and secret key come from the checkout's
- * machine-local `.dsh/backlog.json` settings, and the private key from the
- * profile secret that file names. A short-lived installation token is minted
- * per call and never stored. The token boundary lives in this bundle so
+ * machine-local `.dsh/session-retro/config.json` file, and the private key
+ * from the profile secret that file names. A short-lived installation token is
+ * minted per call and never stored. The token boundary lives in this bundle so
  * session-retro ships alone without a sibling plugin dependency.
  */
 /** The credential-record subset the private-key read needs. */
@@ -23,7 +23,7 @@ interface AppSettings {
     readonly installationId: string;
     readonly privateKeySecret: string;
 }
-/** Read the app identity from the checkout's machine-local backlog registry. */
+/** Read the app identity from the checkout's machine-local session-retro config. */
 export declare function appSettingsOf(root: string): AppSettings;
 /** The private key carried by a credential record, as a PEM. */
 export declare function privateKeyOf(record: SecretRecord | undefined, secretKey: string): string;

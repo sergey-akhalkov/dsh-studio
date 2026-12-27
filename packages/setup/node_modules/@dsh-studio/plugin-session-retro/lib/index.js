@@ -360,7 +360,7 @@ const MAX_PLAN_BYTES = 256 * 1024;
 /** Mint the token or refuse the call with one remedy; no fallback identity exists. */
 async function installationToken(deps, root) {
     if (deps.token === undefined) {
-        throw new Error('session-retro: the GitHub App installation token is unavailable: configure app.appId and app.installationId in .dsh/backlog.json and store the private key in its profile secret');
+        throw new Error('session-retro: the GitHub App installation token is unavailable: configure app.appId and app.installationId in .dsh/session-retro/config.json and store the private key in its profile secret');
     }
     try {
         return await deps.token(root);

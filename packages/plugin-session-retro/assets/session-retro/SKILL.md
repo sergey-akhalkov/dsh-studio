@@ -46,8 +46,8 @@ bundle, so no checkout needs a copied `scripts/session-retro.ts`; the repository
 checkout reports through `gh repo view --json nameWithOwner`, never a hardcoded slug.
 
 Every read and write is authored by the GitHub App, not the owner: the tool mints a short-lived
-installation token from the `app` settings in `.dsh/backlog.json` and the private key in the profile
-secret that file names, and passes it to `gh` through the child environment. When the token
+installation token from the `app` settings in `.dsh/session-retro/config.json` and the private key
+in the profile secret that file names, and passes it to `gh` through the child environment. When the token
 cannot be obtained (no registry, no app id or installation id, no secret, or a refused request), the
 tool refuses the call with that one remedy and sends nothing; never fall back to the owner's `gh`
 login.
@@ -305,18 +305,13 @@ issue with one comment containing `retro:one-off` and records the quiet state pr
 - An interrupted run, a coverage gap, a missed scheduled invocation, or a window with incomplete
   coverage (including positions lost by a repeat collection) cannot close an issue and does not
   count as a quiet window.
-- An open issue awaiting release closeout recorded in the machine-local state is not counted as quiet
-  or closed automatically. Pending release is determined from the configured completion label or a
-  confirmed implementation merge record, including an interrupted label update. The exclusion ends
-  once release closeout completes; a released issue reopened by a later recurrence returns to
-  ordinary quiet-window accounting.
 - Replaying a window preserves its counts; it does not add another `retro:one-off` comment.
 
 ## The cap and overflow
 
 At most the configured retro cap of new issues per window, and never more than three, including
-retries: the publisher applies the smaller of `retro.cap` in `.dsh/backlog.json` and that global
-ceiling. The cap is frozen with the pending window at preflight, so an edit during the run applies
+retries: the publisher applies the smaller of `retro.cap` in `.dsh/session-retro/config.json` and
+that global ceiling. The cap is frozen with the pending window at preflight, so an edit during the run applies
 only to the next window. Count issues already created in the pending window against the cap. Process
 recurrences and lifecycle updates first, then the highest-ranked new ideas. Report every remaining
 candidate privately; never exceed the cap and never publish an overflow report.

@@ -93,11 +93,11 @@
       - id: working-principles
         label: Working principles
         kind: guidance
-        trigger: the working contract is assembled or one of its skills is loaded
-        goal: scope, evidence, and handoff rules are followed
+        trigger: the fallback contract is assembled or verify-change is loaded
+        goal: scope, evidence, and worktree guards are followed
         mounted:
           section: "dsh-studio:working-principles"
-          skill: working-principles
+          skill: verify-change
       - id: rtk
         label: RTK
         kind: guidance

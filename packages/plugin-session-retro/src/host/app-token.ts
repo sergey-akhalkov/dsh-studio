@@ -7,9 +7,9 @@ import { join } from 'node:path'
  * authors every retro write; the owner's stored `gh` login is never used.
  *
  * The app id, installation id, and secret key come from the checkout's
- * machine-local `.dsh/backlog.json` settings, and the private key from the
- * profile secret that file names. A short-lived installation token is minted
- * per call and never stored. The token boundary lives in this bundle so
+ * machine-local `.dsh/session-retro/config.json` file, and the private key
+ * from the profile secret that file names. A short-lived installation token is
+ * minted per call and never stored. The token boundary lives in this bundle so
  * session-retro ships alone without a sibling plugin dependency.
  */
 
@@ -26,8 +26,8 @@ export interface SecretReader {
 }
 
 const API_BASE = 'https://api.github.com'
-const REGISTRY = join('.dsh', 'backlog.json')
-const DEFAULT_SECRET_KEY = 'dsh-studio-backlog/github-app'
+const CONFIG_FILE = join('.dsh', 'session-retro', 'config.json')
+const DEFAULT_SECRET_KEY = 'dsh-studio-session-retro/github-app'
 const SECRET_KEY = /^[^/\s]+\/[^/\s]+$/u
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -46,11 +46,11 @@ interface AppSettings {
   readonly privateKeySecret: string
 }
 
-const NOT_CONFIGURED = `the GitHub App is not configured: set app.appId and app.installationId in ${REGISTRY} and store the private key in the profile secret ${DEFAULT_SECRET_KEY}`
+const NOT_CONFIGURED = `the GitHub App is not configured: set app.appId and app.installationId in ${CONFIG_FILE} and store the private key in the profile secret ${DEFAULT_SECRET_KEY}`
 
-/** Read the app identity from the checkout's machine-local backlog registry. */
+/** Read the app identity from the checkout's machine-local session-retro config. */
 export function appSettingsOf(root: string): AppSettings {
-  const file = join(root, REGISTRY)
+  const file = join(root, CONFIG_FILE)
   let text: string
   try {
     text = readFileSync(file, 'utf8')
@@ -61,10 +61,12 @@ export function appSettingsOf(root: string): AppSettings {
   try {
     parsed = JSON.parse(text)
   } catch {
-    throw new Error(`the backlog registry ${file} is not valid JSON; fix it before the publication`)
+    throw new Error(
+      `the session-retro config ${file} is not valid JSON; fix it before the publication`,
+    )
   }
   if (!isRecord(parsed)) {
-    throw new Error(`the backlog registry ${file} is malformed; fix it before the publication`)
+    throw new Error(`the session-retro config ${file} is malformed; fix it before the publication`)
   }
   const app = isRecord(parsed.app) ? parsed.app : {}
   const appId = idString(app.appId)

@@ -161,7 +161,7 @@ export declare function recoveryStashFile(savedPlan: string): string;
  * settings file is owner state; an unreadable or invalid one refuses
  * publication instead of guessing a cap.
  */
-export declare function retroJobCap(root: string): number;
+export declare function retroCap(root: string): number;
 /**
  * The stable identity of the exact plan a publication applies. The plan's own
  * `processed` map is deliberately excluded: the publisher ignores it and

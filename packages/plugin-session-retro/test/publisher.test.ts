@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { collectEvidence, type SessionQuery } from '../src/host/evidence.ts'
@@ -1399,8 +1399,8 @@ describe('session-retro publication', () => {
     const root = await tempRepo()
     await writeRepoFile(
       root,
-      '.dsh/backlog.json',
-      JSON.stringify({ jobs: [{ id: 'retro', cap: 1 }] }),
+      '.dsh/session-retro/config.json',
+      JSON.stringify({ retro: { cap: 1 } }),
     )
     const fake = new FakeGitHub()
     const planFile = await writePlan(
@@ -1422,8 +1422,8 @@ describe('session-retro publication', () => {
     const root = await tempRepo()
     await writeRepoFile(
       root,
-      '.dsh/backlog.json',
-      JSON.stringify({ jobs: [{ id: 'retro', cap: 9 }] }),
+      '.dsh/session-retro/config.json',
+      JSON.stringify({ retro: { cap: 9 } }),
     )
     const fake = new FakeGitHub()
     const planFile = await writePlan(
@@ -1671,262 +1671,6 @@ describe('session-retro publication', () => {
     expect(replay.error).toBeUndefined()
     expect(issue.comments).toHaveLength(1)
     expect(issue.state).toBe('CLOSED')
-  })
-
-  it('keeps an implemented issue awaiting release open through four quiet windows while an ordinary retro issue closes', async () => {
-    const root = await tempRepo()
-    const fake = new FakeGitHub()
-    const awaitingRelease = fake.seed({
-      number: 21,
-      labels: ['retro', 'openspec-apply-done'],
-      body: '<!-- dsh-studio:retro-key=idea-implemented-1 -->',
-    })
-    const ordinary = fake.seed({
-      number: 22,
-      labels: ['retro'],
-      body: '<!-- dsh-studio:retro-key=idea-quiet-1 -->',
-    })
-    for (let index = 0; index < 4; index += 1) {
-      const now = NOW + index * DAY
-      const window = windowFor(loadProgress(progressFile(root)), now)
-      const planFile = await writePlan(root, planFor(window, []))
-      const { result, error } = runPublish(fake, root, planFile, now)
-      expect(error).toBeUndefined()
-      if (index < 3) expect(result?.closed).toEqual([])
-      else expect(result?.closed).toEqual([22])
-    }
-    expect(awaitingRelease.state).toBe('OPEN')
-    expect(awaitingRelease.comments).toEqual([])
-    expect(ordinary.state).toBe('CLOSED')
-    expect(ordinary.comments).toHaveLength(1)
-    expect(ordinary.comments[0]).toContain('retro:one-off')
-  })
-
-  it('honors the configured completion label and ignores the default literal alone', async () => {
-    const root = await tempRepo()
-    await writeRepoFile(
-      root,
-      '.dsh/backlog.json',
-      JSON.stringify({ labels: { applyDone: 'implementation-merged' } }),
-    )
-    const fake = new FakeGitHub()
-    const configured = fake.seed({
-      number: 31,
-      labels: ['retro', 'implementation-merged'],
-      body: '<!-- dsh-studio:retro-key=idea-configured-1 -->',
-    })
-    const literal = fake.seed({
-      number: 32,
-      labels: ['retro', 'openspec-apply-done'],
-      body: '<!-- dsh-studio:retro-key=idea-literal-1 -->',
-    })
-    const ordinary = fake.seed({
-      number: 33,
-      labels: ['retro'],
-      body: '<!-- dsh-studio:retro-key=idea-quiet-2 -->',
-    })
-    for (let index = 0; index < 4; index += 1) {
-      const now = NOW + index * DAY
-      const window = windowFor(loadProgress(progressFile(root)), now)
-      const planFile = await writePlan(root, planFor(window, []))
-      const { result, error } = runPublish(fake, root, planFile, now)
-      expect(error).toBeUndefined()
-      if (index < 3) expect(result?.closed).toEqual([])
-      else expect(result?.closed).toEqual([32, 33])
-    }
-    expect(configured.state).toBe('OPEN')
-    expect(configured.comments).toEqual([])
-    expect(literal.state).toBe('CLOSED')
-    expect(literal.comments).toHaveLength(1)
-    expect(literal.comments[0]).toContain('retro:one-off')
-    expect(ordinary.state).toBe('CLOSED')
-  })
-
-  it('keeps an issue awaiting release after a confirmed merge whose label update was interrupted', async () => {
-    const root = await tempRepo()
-    const automation = join(dirname(root), `${basename(root)}-automation`)
-    cleanups.push(async () => {
-      await rm(automation, { recursive: true, force: true })
-    })
-    await writeRepoFile(
-      automation,
-      '.dsh/backlog/monitor/7.json',
-      JSON.stringify({
-        kind: 'implementation',
-        mergeConfirmedAt: '2026-12-05T10:00:00.000Z',
-        coveredIssues: [41],
-        completedIssueTransitions: [],
-      }),
-    )
-    const fake = new FakeGitHub()
-    const awaiting = fake.seed({
-      number: 41,
-      labels: ['retro'],
-      body: '<!-- dsh-studio:retro-key=idea-interrupted-1 -->',
-    })
-    const ordinary = fake.seed({
-      number: 42,
-      labels: ['retro'],
-      body: '<!-- dsh-studio:retro-key=idea-quiet-3 -->',
-    })
-    const window = firstWindow()
-    saveProgress(progressFile(root), {
-      version: 1,
-      processed: {},
-      quiet: {
-        41: { windows: ['window-1', 'window-2', 'window-3'] },
-        42: { windows: ['window-1', 'window-2', 'window-3'] },
-      },
-      recentWindows: [],
-      pending: window,
-    })
-    const planFile = await writePlan(root, planFor(window, []))
-    const { result, error } = runPublish(fake, root, planFile)
-    expect(error).toBeUndefined()
-    expect(result?.closed).toEqual([42])
-    expect(awaiting.state).toBe('OPEN')
-    expect(awaiting.comments).toEqual([])
-    expect(result?.quiet['41']).toEqual(['window-1', 'window-2', 'window-3'])
-    expect(ordinary.state).toBe('CLOSED')
-  })
-
-  it('closes a released issue after a recurrence reopens it and four new quiet windows pass', async () => {
-    const root = await tempRepo()
-    const fake = new FakeGitHub()
-    const closeout = [
-      'Shipped in v1.0.0.',
-      '',
-      `- Release: https://github.com/${REPOSITORY}/releases/tag/v1.0.0`,
-      '- Change: `openspec/changes/archive/2026-12-01-idea-released`',
-      '',
-      'If this is still present, please reopen this issue.',
-      '',
-      '<!-- dsh-studio:closed-by=v1.0.0 -->',
-    ].join('\n')
-    const released = fake.seed({
-      number: 51,
-      state: 'CLOSED',
-      labels: ['retro', 'openspec-apply-done'],
-      body: '<!-- dsh-studio:retro-key=idea-released-1 -->',
-      comments: [closeout],
-      timeline: [
-        {
-          event: 'labeled',
-          label: { name: 'openspec-apply-done' },
-          created_at: '2026-12-01T10:00:00Z',
-        },
-        { event: 'commented', body: closeout, created_at: '2026-12-02T10:00:00Z' },
-        { event: 'closed', state_reason: 'completed', created_at: '2026-12-02T10:01:00Z' },
-      ],
-    })
-    const reopenWindow = windowFor(loadProgress(progressFile(root)), NOW)
-    const reopenPlan = await writePlan(
-      root,
-      planFor(reopenWindow, [
-        { key: 'idea-released-1', rank: 1, comment: 'The idea returned in a later session.' },
-      ]),
-    )
-    const reopened = runPublish(fake, root, reopenPlan, NOW)
-    expect(reopened.error).toBeUndefined()
-    expect(reopened.result?.reopened).toEqual([51])
-    expect(released.state).toBe('OPEN')
-    expect(released.labels).toContain('openspec-apply-done')
-    for (let index = 0; index < 4; index += 1) {
-      const now = NOW + (index + 1) * DAY
-      const window = windowFor(loadProgress(progressFile(root)), now)
-      const planFile = await writePlan(root, planFor(window, []))
-      const { result, error } = runPublish(fake, root, planFile, now)
-      expect(error).toBeUndefined()
-      if (index < 3) expect(result?.closed).toEqual([])
-      else expect(result?.closed).toEqual([51])
-    }
-    expect(released.state).toBe('CLOSED')
-    expect(released.comments).toHaveLength(3)
-    expect(released.comments.at(-1)).toContain('retro:one-off')
-    expect(fake.timelineReads.length).toBeGreaterThan(0)
-    expect(fake.timelineReads.every((url) => url.endsWith('/issues/51/timeline'))).toBe(true)
-  })
-
-  it('keeps an issue with a closeout marker excluded when timeline history is unavailable', async () => {
-    const root = await tempRepo()
-    const fake = new FakeGitHub()
-    const closeout = [
-      'Shipped in v1.0.0.',
-      '',
-      `- Release: https://github.com/${REPOSITORY}/releases/tag/v1.0.0`,
-      '- Change: `openspec/changes/archive/2026-12-01-idea-unclosed`',
-      '',
-      'If this is still present, please reopen this issue.',
-      '',
-      '<!-- dsh-studio:closed-by=v1.0.0 -->',
-    ].join('\n')
-    const issue = fake.seed({
-      number: 61,
-      labels: ['retro', 'openspec-apply-done'],
-      body: '<!-- dsh-studio:retro-key=idea-unclosed-1 -->',
-      comments: [closeout],
-    })
-    const window = firstWindow()
-    saveProgress(progressFile(root), {
-      version: 1,
-      processed: {},
-      quiet: { 61: { windows: ['window-1', 'window-2', 'window-3'] } },
-      recentWindows: [],
-      pending: window,
-    })
-    const planFile = await writePlan(root, planFor(window, []))
-    const { result, error } = runPublish(fake, root, planFile)
-    expect(error).toBeUndefined()
-    expect(result?.closed).toEqual([])
-    expect(issue.state).toBe('OPEN')
-    expect(issue.comments).toEqual([closeout])
-    expect(result?.quiet['61']).toEqual(['window-1', 'window-2', 'window-3'])
-    expect(fake.timelineReads).toEqual([`repos/${REPOSITORY}/issues/61/timeline`])
-  })
-
-  it('keeps an issue excluded after its marker was posted but the completed close failed', async () => {
-    const root = await tempRepo()
-    const fake = new FakeGitHub()
-    const closeout = [
-      'Shipped in v1.0.0.',
-      '',
-      `- Release: https://github.com/${REPOSITORY}/releases/tag/v1.0.0`,
-      '- Change: `openspec/changes/archive/2026-12-01-idea-unclosed`',
-      '',
-      'If this is still present, please reopen this issue.',
-      '',
-      '<!-- dsh-studio:closed-by=v1.0.0 -->',
-    ].join('\n')
-    const issue = fake.seed({
-      number: 62,
-      labels: ['retro', 'openspec-apply-done'],
-      body: '<!-- dsh-studio:retro-key=idea-failedclose-1 -->',
-      comments: [closeout],
-      timeline: [
-        {
-          event: 'labeled',
-          label: { name: 'openspec-apply-done' },
-          created_at: '2026-12-01T10:00:00Z',
-        },
-        { event: 'commented', body: closeout, created_at: '2026-12-02T10:00:00Z' },
-      ],
-    })
-    const window = firstWindow()
-    saveProgress(progressFile(root), {
-      version: 1,
-      processed: {},
-      quiet: { 62: { windows: ['window-1', 'window-2', 'window-3'] } },
-      recentWindows: [],
-      pending: window,
-    })
-    const planFile = await writePlan(root, planFor(window, []))
-    const { result, error } = runPublish(fake, root, planFile)
-    expect(error).toBeUndefined()
-    expect(result?.closed).toEqual([])
-    expect(issue.state).toBe('OPEN')
-    expect(issue.comments).toEqual([closeout])
-    expect(result?.quiet['62']).toEqual(['window-1', 'window-2', 'window-3'])
-    expect(fake.timelineReads).toEqual([`repos/${REPOSITORY}/issues/62/timeline`])
   })
 
   it('does not count a gap as a quiet window and resets the streak', async () => {
@@ -3445,13 +3189,12 @@ describe('session_retro_publish tool', () => {
       now: () => NOW,
       token: () => Promise.resolve(APP_TOKEN),
     })
-    const registry = (cap: number): string =>
-      JSON.stringify({ jobs: [{ id: 'retro', enabled: true, cap }] })
-    await writeRepoFile(root, '.dsh/backlog.json', registry(1))
+    const config = (cap: number): string => JSON.stringify({ retro: { cap } })
+    await writeRepoFile(root, '.dsh/session-retro/config.json', config(1))
     await tool.execute({ action: 'preflight', root }, {} as never)
     // The owner raises the cap after the run started; this window keeps the
     // cap frozen at launch.
-    await writeRepoFile(root, '.dsh/backlog.json', registry(3))
+    await writeRepoFile(root, '.dsh/session-retro/config.json', config(3))
     const plan = planFor(window, [
       safeCandidate('frozen-cap-0001', 1),
       safeCandidate('frozen-cap-0002', 2),
