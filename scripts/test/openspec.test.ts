@@ -1,17 +1,21 @@
+import { spawnSync } from 'node:child_process'
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, relative } from 'node:path'
+import { basename, dirname, join, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
   assertFileBytes,
   assertLicenseText,
@@ -27,6 +31,7 @@ import {
   serializeLock,
   skillAssetPath,
 } from '../lib/openspec.ts'
+import { rootDir } from '../lib/workspace.ts'
 import { writeOpenSpecAssets } from '../update-openspec.ts'
 
 const packageDir = fileURLToPath(new URL('../../packages/plugin-openspec/', import.meta.url))
@@ -240,6 +245,209 @@ describe('openspec atomic asset replacement', () => {
       expect(existsSync(join(root, OPENSPEC_ASSETS_DIRECTORY))).toBe(true)
     } finally {
       rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('repository single-source policy guards', () => {
+  let workspace = ''
+
+  beforeAll(() => {
+    workspace = mkdtempSync(join(tmpdir(), 'dsh-openspec-policy-'))
+    const skip = new Set(['.git', '.tmp', '.dsh', '.agents', 'node_modules', 'coverage', 'market'])
+    cpSync(rootDir, workspace, {
+      recursive: true,
+      filter(source) {
+        const rel = relative(rootDir, source)
+        const parts = rel.split(sep)
+        if (parts[0] === '') return true
+        if (skip.has(parts[0] ?? '')) return false
+        if (parts[0] === 'openspec') {
+          return source === join(rootDir, 'openspec') || rel === join('openspec', 'config.yaml')
+        }
+        if (parts.slice(0, 3).join('/') !== 'packages/setup/node_modules') return true
+        return statSync(source).isDirectory() || basename(source) === 'package.json'
+      },
+    })
+    mkdirSync(join(workspace, 'node_modules'))
+    for (const name of ['semver', 'yaml']) {
+      cpSync(
+        realpathSync(join(rootDir, 'node_modules', name)),
+        join(workspace, 'node_modules', name),
+        {
+          recursive: true,
+        },
+      )
+    }
+    const initialized = spawnSync('git', ['init', '--quiet'], {
+      cwd: workspace,
+      encoding: 'utf8',
+    })
+    expect(initialized.status, initialized.stderr?.toString()).toBe(0)
+  })
+
+  afterAll(() => {
+    if (workspace !== '') rmSync(workspace, { recursive: true, force: true })
+  })
+
+  function run(): ReturnType<typeof spawnSync> {
+    return spawnSync(process.execPath, ['scripts/validate-repo.ts'], {
+      cwd: workspace,
+      encoding: 'utf8',
+    })
+  }
+
+  function writeFile(path: string, content: string): void {
+    const full = join(workspace, path)
+    mkdirSync(dirname(full), { recursive: true })
+    writeFileSync(full, content, 'utf8')
+  }
+
+  function removeFile(path: string): void {
+    rmSync(join(workspace, path), { recursive: true, force: true })
+  }
+
+  function withFile(path: string, content: string, check: () => void): void {
+    const full = join(workspace, path)
+    const original = existsSync(full) ? readFileSync(full, 'utf8') : undefined
+    writeFile(path, content)
+    try {
+      check()
+    } finally {
+      if (original === undefined) removeFile(path)
+      else writeFile(path, original)
+    }
+  }
+
+  it('accepts the clean repository checkout', () => {
+    const result = run()
+    expect(result.status, result.stderr?.toString()).toBe(0)
+  })
+
+  it('rejects active Workflows instructions and runtime paths', () => {
+    withFile(
+      'docs/active-workflows-guidance.md',
+      'Run `workflows({ action: "start" })` and read `.dsh/workflows/runs`.\n',
+      () => {
+        const result = run()
+        expect(result.status).toBe(1)
+        const stderr = result.stderr?.toString() ?? ''
+        expect(stderr).toContain('docs/active-workflows-guidance.md')
+        expect(stderr).toContain('Workflows')
+      },
+    )
+    withFile(
+      'scripts/active-workflows.runtime.ts',
+      "export const reviewPath = '.dsh/workflows/runs'\n",
+      () => {
+        const result = run()
+        expect(result.status).toBe(1)
+        const stderr = result.stderr?.toString() ?? ''
+        expect(stderr).toContain('scripts/active-workflows.runtime.ts')
+        expect(stderr).toContain('Workflows')
+      },
+    )
+  })
+
+  it('rejects a reintroduced Backlog package', () => {
+    const packageDir = join(workspace, 'packages', 'plugin-backlog')
+    try {
+      writeFile('packages/plugin-backlog/package.json', '{"name":"@dsh-studio/plugin-backlog"}\n')
+      const result = run()
+      expect(result.status).toBe(1)
+      const stderr = result.stderr?.toString() ?? ''
+      expect(stderr).toContain('packages/plugin-backlog')
+      expect(stderr).toContain('Backlog')
+    } finally {
+      rmSync(packageDir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects a reintroduced Backlog setup row', () => {
+    const path = 'packages/setup/defaults.yml'
+    const original = readFileSync(join(workspace, path), 'utf8')
+    withFile(path, `${original}- id: dsh-studio-backlog\n  disabled: true\n`, () => {
+      const result = run()
+      expect(result.status).toBe(1)
+      const stderr = result.stderr?.toString() ?? ''
+      expect(stderr).toContain(path)
+      expect(stderr).toContain('Backlog')
+    })
+  })
+
+  it('rejects plugin-owned Explore and delivery policy copies in openspec config', () => {
+    const path = 'openspec/config.yaml'
+    const original = readFileSync(join(workspace, path), 'utf8')
+    withFile(
+      path,
+      `${original}\n  <!-- dsh-studio:openspec-explore:begin -->\n  Two independent drafts.\n`,
+      () => {
+        const result = run()
+        expect(result.status).toBe(1)
+        const stderr = result.stderr?.toString() ?? ''
+        expect(stderr).toContain(path)
+        expect(stderr).toContain('plugin asset')
+      },
+    )
+    withFile(path, `${original}\n# Model spec review before the human\n`, () => {
+      const result = run()
+      expect(result.status).toBe(1)
+      const stderr = result.stderr?.toString() ?? ''
+      expect(stderr).toContain(path)
+      expect(stderr).toContain('plugin asset')
+    })
+    withFile(
+      path,
+      `${original}\noperations:\n  apply:\n    guidance:\n      - Freeze shared contracts.\n`,
+      () => {
+        const result = run()
+        expect(result.status).toBe(1)
+        const stderr = result.stderr?.toString() ?? ''
+        expect(stderr).toContain(path)
+        expect(stderr).toContain('operations.apply.guidance')
+      },
+    )
+  })
+
+  it('allows bounded negative fixtures and historical policy records', () => {
+    withFile(
+      'packages/plugin-openspec/test/fixtures/removed-policy.ts',
+      "expect(text).not.toContain('.dsh/workflows/runs')\nexpect(row).not.toBe('dsh-studio-backlog')\n",
+      () => {
+        const clean = run()
+        expect(clean.status, clean.stderr?.toString()).toBe(0)
+      },
+    )
+    const records = [
+      'openspec/changes/archive/1999-01-01-history/proposal.md',
+      'docs/release-notes/v2.0.0.md',
+      'docs/openspec-status.md',
+      'docs/exploratory-testing-acceptance.md',
+      'docs/issue-triage-acceptance.md',
+      'openspec/specs/daily-release/spec.md',
+    ]
+    const saved = new Map<string, string | undefined>()
+    try {
+      for (const path of records) {
+        const full = join(workspace, path)
+        saved.set(path, existsSync(full) ? readFileSync(full, 'utf8') : undefined)
+        const original = saved.get(path) ?? ''
+        writeFile(
+          path,
+          `${original}\nworkflows({ action: "start" })\n.dsh/workflows/runs\ndsh-studio-backlog\n@dsh-studio/plugin-backlog\n`,
+        )
+      }
+      const historical = run()
+      expect(historical.status, historical.stderr?.toString()).toBe(0)
+    } finally {
+      for (const [path, original] of saved) {
+        if (original === undefined) removeFile(path)
+        else writeFile(path, original)
+      }
+      rmSync(join(workspace, 'openspec', 'changes', 'archive', '1999-01-01-history'), {
+        recursive: true,
+        force: true,
+      })
     }
   })
 })

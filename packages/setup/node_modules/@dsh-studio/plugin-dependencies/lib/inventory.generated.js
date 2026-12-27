@@ -377,7 +377,7 @@ export const INVENTORY = {
         {
             "id": "yaml",
             "name": "yaml",
-            "usedBy": "Backlog",
+            "usedBy": "Selection sync",
             "group": "bundled",
             "shape": "release",
             "pinned": "2.9.1",
@@ -386,19 +386,19 @@ export const INVENTORY = {
                 "package": "yaml"
             },
             "owner": {
-                "document": "packages/plugin-backlog/package.json",
+                "document": "packages/plugin-selection-sync/package.json",
                 "field": "dependencies"
             },
             "update": {
                 "class": "edit",
-                "command": "Edit the `yaml` pin to {target} in `packages/plugin-backlog/package.json`, then run `pnpm install`",
+                "command": "Edit the `yaml` pin to {target} in `packages/plugin-selection-sync/package.json`, then run `pnpm install`",
                 "followUp": [
                     "Set the `yaml` entry in `packages/plugin-dependencies/dependencies.yml` to `{target}` before regenerating.",
                     "Run `pnpm build`, `pnpm gen`, and `pnpm validate:repo`.",
-                    "Run the backlog suite."
+                    "Run the selection-sync suite."
                 ]
             },
-            "risk": "Backlog manifests and records are parsed with it; a parser change can reject existing files."
+            "risk": "Selection sync parses and writes profile YAML with it; a parser change can alter generated profile files."
         },
         {
             "id": "schemastery",

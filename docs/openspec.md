@@ -5,9 +5,9 @@ a change proposal carries its proposal, spec deltas, design, and tasks, and the 
 from proposal to implementation, spec sync, and archive. Upstream is MIT licensed, copyright (c) 2024
 OpenSpec Contributors.
 
-`@dsh-studio/plugin-openspec` packages the six core OpenSpec skills for DeepSeek Harness. It ships the
-skills only: the `openspec` CLI is a machine prerequisite, and the setup never installs, pins, or
-vendors it.
+`@dsh-studio/plugin-openspec` packages the six core OpenSpec skills for DeepSeek Harness together
+with plugin-owned delivery guidance and an always-on change-delegation pointer. The `openspec` CLI is
+a machine prerequisite, and the setup never installs, pins, or vendors it.
 
 ## What the plugin ships
 
@@ -21,23 +21,22 @@ copying files into a project:
 - `openspec-sync-specs` — merge a proposal's spec updates into the main specs.
 - `openspec-archive-change` — archive a finished change proposal.
 
-The propose, update-change, and apply-change bodies also append a short plugin-owned "Task lanes"
-addendum before the adapter note. It defines an execution lane as a top-level task group with
-disjoint owned paths and fixes the lane shape at plan time: each level-2 heading names its owned
-paths, or `tasks.md` states one single-lane reason that is a work constraint — a shared hot file,
-generated output, or a serial gate — never the task-review or archive process. Before the first
-implementation task, apply reads those headings once and assigns each independent lane to a worker
-or records its serial decision, with no new tool or state. Shared files, generated output, and the
-full repository gate stay in a serial tail. `openspec-sync-specs` and `openspec-archive-change` add no
-guidance of their own, and no project `openspec/config.yaml` rule is needed. `openspec-explore`
-carries its own addendum instead, described below.
+The propose, update-change, and apply-change bodies append the plugin-owned delivery guidance from
+`assets/guidance/delivery-guidance.md` before the adapter note. It is the single source for generic
+OpenSpec execution: scope and consent, first-use and failure/recovery interface criteria,
+author/reviewer independence, model spec review before human handoff, executable task shape and lane
+review tasks, durable Markdown review records, final conformance and the full gate, integration
+review, GIF evidence and the PR task. `openspec-sync-specs` and `openspec-archive-change` add no
+guidance of their own, and project `openspec/config.yaml` carries only repository facts, language and
+artifact rules. `openspec-explore` carries its own addendum instead, described below.
 
 The full skill bodies load only when the model or a user invokes one; the catalog carries the
 descriptions. The plugin writes no files. It registers one always-on prompt section,
-`dsh-studio:change-delegation` (order 130), carrying the delegation rule for OpenSpec change work;
-the section is on by default, and the row option `alwaysOn: false` disables it while keeping the six
-skills. The plugin has no other configuration. A project or user skill with the same name wins over
-the packaged one, which is why stale local copies must be removed as described below.
+`dsh-studio:change-delegation` (order 130): a short pointer for OpenSpec change work that names lead
+authorship, independent fresh-session review, Codex research or review, secret redaction and
+suspension. The section is on by default, and the row option `alwaysOn: false` disables it while
+keeping the six skills. The plugin has no other configuration. A project or user skill with the same
+name wins over the packaged one, which is why stale local copies must be removed as described below.
 
 ## Explore handoff
 
@@ -205,8 +204,8 @@ and `openspec.lock.json`, which records the upstream repository, version, tag, c
 integrity, generator command and profile, every skill's description, size, and SHA-256, and the
 license hash. An offline test verifies those bytes.
 
-The task-lane and explore-handoff addenda
-(`packages/plugin-openspec/assets/guidance/task-lanes.md` and
+The delivery-guidance and explore-handoff addenda
+(`packages/plugin-openspec/assets/guidance/delivery-guidance.md` and
 `packages/plugin-openspec/assets/guidance/explore-handoff.md`) live outside `assets/openspec`, so
 `pnpm openspec:update` regenerates only the pinned set and leaves the addenda in place. The upstream
 files and the lock remain the only pinned content.
@@ -221,7 +220,7 @@ pnpm test
 ```
 
 Review the generated asset and lock diff, then follow [docs/releasing.md](releasing.md). The running
-plugin never replaces or extends its vendored upstream content; the task-lane and explore-handoff
+plugin never replaces or extends its vendored upstream content; the delivery-guidance and explore-handoff
 addenda are plugin-owned and sit outside the pinned set.
 
 ## Remove the plugin

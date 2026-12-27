@@ -1,7 +1,7 @@
 {
   "name": "@dsh-studio/plugin-working-principles",
   "version": "11.0.0-rc36",
-  "description": "First-party working contract, on by default, plus the working-principles, verify-change, instruction-budget, and interface-design skills",
+  "description": "Minimal always-on fallback contract, plus the on-demand verify-change skill",
   "license": "MIT",
   "icon": "./icon.svg",
   "type": "module",
@@ -26,15 +26,7 @@
     "cordis.patch.yml",
     "cordis.fragment.yml",
     "assets/working-principles/contract.md",
-    "assets/working-principles/SKILL.md",
-    "assets/verify-change/SKILL.md",
-    "assets/instruction-budget/SKILL.md",
-    "assets/interface-design/SKILL.md",
-    "assets/interface-design/references/ui.md",
-    "assets/interface-design/references/cli.md",
-    "assets/interface-design/references/api.md",
-    "assets/interface-design/references/agent-tools.md",
-    "assets/interface-design/references/sources.md"
+    "assets/verify-change/SKILL.md"
   ],
   "engines": {
     "dsh": ">=0.4.0-rc.1"

@@ -93,7 +93,7 @@ lanes 1–3 are merged.
   transforms), update `scripts/lib/release-commit.ts`, `scripts/lib/release-window.ts`,
   `scripts/release-prepare.ts` and their tests, and verify the existing release test files stay
   green before and after the move.
-- [ ] 4.2 Delete `packages/plugin-backlog`, its vendored copy, setup dependency/bundle selection/
+- [x] 4.2 Delete `packages/plugin-backlog`, its vendored copy, setup dependency/bundle selection/
   owner default, dedicated docs, release/acceptance scripts, `tsconfig.json` reference,
   plugin-dependency inventory entries, README/docs references and Backlog fixtures. Keep the
   general release scripts from 4.1. Run `pnpm gen` and verify `pnpm gen:check` passes and
@@ -107,14 +107,14 @@ lanes 1–3 are merged.
   Workflows draft path, and rerun `pnpm exec vitest run scripts/test/dev-loop.test.ts
   scripts/test/design-mockups.test.ts` until PASS. Remove or adapt
   `scripts/manual/accept-session-retro.mjs` so it creates no Workflows review fixture.
-- [ ] 4.4 Update shared documentation and config: rewrite README, `docs/principles.md`,
+- [x] 4.4 Update shared documentation and config: rewrite README, `docs/principles.md`,
   `docs/openspec.md`, `docs/plugins.md`, `docs/install.md`, `docs/contributing.md`,
   `docs/releasing.md` and remaining active skill references for the new flow, the minimal fallback
   and the deleted Backlog; remove `docs/backlog-automation.md`; delete the
   `dsh-studio:openspec-explore` block and generic `operations.apply.guidance` from
   `openspec/config.yaml` while preserving its language, artifact rules and project facts. Verify
   `pnpm exec biome check` on edited Markdown and that the config still resolves the OpenSpec root.
-- [ ] 4.5 Add repository guards. Test first: add cases to `scripts/test/openspec.test.ts` that
+- [x] 4.5 Add repository guards. Test first: add cases to `scripts/test/openspec.test.ts` that
   expect `validate:repo` to reject active Workflows dependencies/instructions, a Backlog package
   or setup row and plugin-owned Explore/delivery policy markers in `openspec/config.yaml`; accept
   bounded negative fixtures/assertions that prove absence; and accept historical change archives,

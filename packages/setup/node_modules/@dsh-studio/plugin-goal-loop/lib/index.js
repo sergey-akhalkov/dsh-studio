@@ -755,7 +755,7 @@ export class GoalLoopRuntime {
             reason: `Goal Loop: independent validation is unavailable (${outcome.detail}); stop not accepted. Continue independent work.`,
         };
     }
-    /** Read-only compatibility surface for optional Loop Guard and Workflows hooks. */
+    /** Read-only compatibility surface for the optional Loop Guard hook. */
     service() {
         return {
             status: (sessionId) => {
@@ -891,7 +891,7 @@ export function apply(ctx) {
         /* another generation owns it */
     }
     try {
-        // shortcut: legacy service name read by optional Loop Guard/Workflows hooks, remove when they read goalLoop.
+        // shortcut: legacy service name read by the optional Loop Guard hook, remove when it reads goalLoop.
         ctx.provide('goalController', service);
     }
     catch {

@@ -7,11 +7,10 @@ import { join } from 'node:path'
  * authors every retro write; the owner's stored `gh` login is never used.
  *
  * The app id, installation id, and secret key come from the checkout's
- * machine-local `.dsh/backlog.json` (the same registry the backlog automation
- * reads), and the private key from the profile secret that registry names. A
- * short-lived installation token is minted per call and never stored. This
- * boundary is a deliberate copy of `packages/plugin-backlog/src/host/github.ts`:
- * the session-retro bundle ships alone and must not depend on a sibling plugin.
+ * machine-local `.dsh/backlog.json` settings, and the private key from the
+ * profile secret that file names. A short-lived installation token is minted
+ * per call and never stored. The token boundary lives in this bundle so
+ * session-retro ships alone without a sibling plugin dependency.
  */
 
 /** The credential-record subset the private-key read needs. */

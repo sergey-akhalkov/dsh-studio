@@ -179,7 +179,8 @@ The installer also installs and enables the official `@deepseek-ai/dsh-subagent-
 bundle at the running DSH version (declared under `installBundles.registry` in [`dsh.json`](../dsh.json)).
 It registers the `subagent-codex` row, the native `codex` subagent provider, and the
 `subagent_codex` tool, and supplies its own pinned Codex CLI payload; native Codex login and
-settings remain authoritative. The OpenSpec change-delegation guidance calls `subagent_codex`. The setup bundle does not depend on or
+settings remain authoritative. The OpenSpec Explore handoff and change-delegation guidance use
+`subagent_codex` for research and optional review. The setup bundle does not depend on or
 vendor the native plugin, so a standalone setup install enables **Codex subagent** separately from
 the Plugins page (or `dsh plugin add @deepseek-ai/dsh-subagent-codex@<dshVersion>`). A registry
 bundle already pinned to another DSH version is updated to the running runtime version. Installing it
@@ -282,9 +283,10 @@ Use this path when you cannot run the installer, for example on a CLI-only machi
 ![DeepSeek Harness Discover tab showing the dsh-setup market index with the setup bundle and plugin entries](images/discover-market.png)
 
 The full setup also ships two guidance bundles. The full packaged Ponytail prompt is always on by
-default and its skill remains available on demand, and the first-party working contract is always on
-by default with two skills on demand. See [ponytail.md](ponytail.md) and [principles.md](principles.md)
-for the prompt cost, the `alwaysOn: false` opt-outs, and removal.
+default and its skill remains available on demand; the first-party working-principles bundle
+contributes a minimal always-on fallback and the on-demand `verify-change` skill. See
+[ponytail.md](ponytail.md) and [principles.md](principles.md) for the prompt cost, the
+`alwaysOn: false` opt-outs, and removal.
 
 Individual plugins are listed as their own entries. Installing one mounts only that plugin; use either
 the full setup or individual plugins for a given plugin, not both. The Ponytail entry behaves the same
@@ -718,9 +720,12 @@ for the retired setup row ids, their inert override rule, and the manual verific
 
 ## OpenSpec
 
-The setup ships the six core OpenSpec skills from `@dsh-studio/plugin-openspec`. The catalog lists them
-in every session, a skill body loads only when invoked, and the skills work on the workspace's own
-`openspec/` root.
+The setup ships the six core OpenSpec skills from `@dsh-studio/plugin-openspec`, plugin-owned delivery
+guidance loaded with propose, update-change and apply-change, and a short always-on
+change-delegation pointer. The catalog lists the six skills in every session, a skill body loads only
+when invoked, and the skills work on the workspace's own `openspec/` root. The delivery guidance is
+the single home for the OpenSpec review, lane, conformance, integration, GIF and PR flow; workspace
+`openspec/config.yaml` files keep repository facts and artifact rules only.
 
 Prerequisite: the `openspec` CLI must be on the PATH of the Harness process. Install the pinned
 release yourself; the setup does not install runtime prerequisites:

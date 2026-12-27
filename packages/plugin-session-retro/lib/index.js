@@ -113,9 +113,9 @@ function workspaceOf(exec) {
     return typeof cwd === 'string' && cwd.trim() !== '' ? cwd : process.cwd();
 }
 /**
- * The optional checkout a call targets. When the retro job runs in another
- * checkout (the backlog automation checkout), the owner's main checkout is
- * passed explicitly so evidence and progress stay there.
+ * The optional checkout a call targets. When the retrospective runs in another
+ * checkout, the owner's main checkout is passed explicitly so evidence and
+ * progress stay there.
  */
 function rootArgument(args) {
     const value = args.root;
@@ -321,7 +321,7 @@ export function buildEvidenceTool(query) {
                 },
                 root: {
                     type: 'string',
-                    description: 'Absolute path of the checkout to read evidence from. Omit in an ordinary session; the backlog retro job passes the owner main checkout, because the job itself runs in the automation checkout.',
+                    description: "Absolute path of the checkout to read evidence from. Omit in an ordinary session; a weekly task running in another checkout passes the owner's main checkout.",
                 },
             },
             additionalProperties: false,
@@ -441,7 +441,7 @@ export function buildPublishTool(deps) {
                 },
                 root: {
                     type: 'string',
-                    description: 'Absolute checkout to run the publisher in. Omit in an ordinary session; the backlog retro job passes the owner main checkout.',
+                    description: "Absolute checkout to run the publisher in. Omit in an ordinary session; a weekly task running in another checkout passes the owner's main checkout.",
                 },
                 plan: {
                     type: 'string',

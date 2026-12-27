@@ -201,12 +201,12 @@ describe('session-retro skill content', () => {
     )
     expect(prose).toContain('cannot close an issue and does not count as a quiet window')
     expect(prose).toContain(
-      'awaiting backlog release closeout is not counted as quiet or closed automatically',
+      'An open issue awaiting release closeout recorded in the machine-local state is not counted as quiet or closed automatically',
     )
   })
 
-  it('caps creates at the configured job limit and never above three', () => {
-    expect(prose).toContain('At most the configured job cap of new issues per window')
+  it('caps creates at the configured retro limit and never above three', () => {
+    expect(prose).toContain('At most the configured retro cap of new issues per window')
     expect(prose).toContain('never more than three, including retries')
     expect(prose).toContain(
       'the publisher applies the smaller of `retro.cap` in `.dsh/backlog.json` and that global ceiling',
@@ -223,7 +223,7 @@ describe('session-retro skill content', () => {
     )
     expect(prose).toContain('Never create an OpenSpec change')
     expect(prose).toContain('including hidden HTML comments')
-    expect(prose).toContain('disable the scheduled backlog retro job')
+    expect(prose).toContain("delete or disable the owner's Harness task")
   })
 
   it('documents recovery for a lost response, a partial write, and the publisher lock', () => {

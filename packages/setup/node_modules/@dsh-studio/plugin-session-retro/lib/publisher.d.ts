@@ -157,9 +157,9 @@ export declare function rememberPendingSubmission(root: string, planText: string
 /** Legacy stash path from older builds; current publications never write it. */
 export declare function recoveryStashFile(savedPlan: string): string;
 /**
- * The configured retro job cap, lowered by the global ceiling of three. The
- * registry is owner state shared with the backlog automation; an unreadable or
- * invalid one refuses publication instead of guessing a cap.
+ * The configured retro cap, lowered by the global ceiling of three. The
+ * settings file is owner state; an unreadable or invalid one refuses
+ * publication instead of guessing a cap.
  */
 export declare function retroJobCap(root: string): number;
 /**

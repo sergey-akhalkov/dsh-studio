@@ -587,13 +587,13 @@ export function recoveryStashFile(savedPlan: string): string {
   return `${savedPlan}.previous`
 }
 
-/** The machine-local backlog registry shared with the backlog automation. */
+/** The machine-local settings file used for retro configuration. */
 const BACKLOG_REGISTRY = join('.dsh', 'backlog.json')
 
-/** Default completion label applied by the backlog automation. */
+/** Default completion label used to recognize a completed implementation. */
 const DEFAULT_APPLY_DONE_LABEL = 'openspec-apply-done'
 
-/** Default automation checkout suffix used by the backlog registry. */
+/** Default automation checkout suffix used by the machine-local settings. */
 const AUTOMATION_CHECKOUT_SUFFIX = '-automation'
 
 /** The release closeout marker in an issue comment, current or legacy spelling. */
@@ -629,9 +629,9 @@ function readBacklogRegistry(
 }
 
 /**
- * The configured retro job cap, lowered by the global ceiling of three. The
- * registry is owner state shared with the backlog automation; an unreadable or
- * invalid one refuses publication instead of guessing a cap.
+ * The configured retro cap, lowered by the global ceiling of three. The
+ * settings file is owner state; an unreadable or invalid one refuses
+ * publication instead of guessing a cap.
  */
 export function retroJobCap(root: string): number {
   const registry = readBacklogRegistry(root)
@@ -649,14 +649,14 @@ export function retroJobCap(root: string): number {
   return Math.min(cap, MAX_CREATES)
 }
 
-/** How the retrospective recognizes issues awaiting backlog release closeout. */
+/** How the retrospective recognizes issues awaiting release closeout. */
 interface PendingReleasePolicy {
   readonly applyDoneLabel: string
   /** Checkouts whose `.dsh/backlog` state may record a confirmed implementation merge. */
   readonly stateRoots: readonly string[]
 }
 
-/** Read the configured completion label and the backlog state checkouts. */
+/** Read the configured completion label and the state checkouts. */
 function pendingReleasePolicy(root: string): PendingReleasePolicy {
   const registry = readBacklogRegistry(root)
   const file = registry?.file ?? resolve(root, BACKLOG_REGISTRY)

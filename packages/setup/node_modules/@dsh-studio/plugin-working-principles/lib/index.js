@@ -3,8 +3,8 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 /**
- * Working-principles plugin: registers a first-party working contract as an
- * always-on system-prompt section and lists on-demand skills beside it.
+ * Working-principles plugin: registers a short fallback working contract as an
+ * always-on system-prompt section and lists the on-demand verify-change skill.
  *
  * Both contributions read the vendored assets that ship inside the package, so
  * installation, catalog listing, and prompt assembly never touch the network.
@@ -22,14 +22,6 @@ const PROVIDER_NAME = 'dsh-studio-working-principles';
 const BUNDLED_SKILL_RANK = 600;
 /** Namespaced prompt-section name, unique inside the system-prompt registry. */
 const SECTION_NAME = 'dsh-studio:working-principles';
-/** Prompt variable carrying the effective assumption policy. */
-export const DEFAULT_ON_PENDING_VARIABLE = 'goal_default_on_pending';
-/** Prompt variable carrying the effective goal creation policy. */
-export const GOAL_CREATION_VARIABLE = 'goal_creation_policy';
-/** Prompt variable carrying the pending-question and blocker policy for the mounted stack. */
-export const GOAL_PENDING_POLICY_VARIABLE = 'goal_pending_policy';
-/** Prompt variable carrying the completion and block-review policy for the mounted stack. */
-export const GOAL_COMPLETION_POLICY_VARIABLE = 'goal_completion_policy';
 /** Directly after the packaged lazy-dev ruleset (`100`), before plan policy (`500`). */
 const SECTION_ORDER = 110;
 const assetsDirectory = fileURLToPath(new URL('../assets', import.meta.url));
@@ -40,24 +32,9 @@ const contractFile = join(assetsDirectory, 'working-principles', 'contract.md');
  */
 const SKILLS = [
     {
-        name: 'working-principles',
-        description: 'Load when the always-on working contract needs its rationale: designing, reviewing a plan, judging whether work is finished, or resolving a scope disagreement.',
-        directory: 'working-principles',
-    },
-    {
         name: 'verify-change',
         description: 'Verify a change before calling it done: reproduce the failure first, reduce one dimension at a time, and judge a run by whether its original trigger fired. Use for bug fixes, regressions, flaky tests, or any claim that a fix works.',
         directory: 'verify-change',
-    },
-    {
-        name: 'instruction-budget',
-        description: 'Audit a workspace instruction file against its documented byte budget and move duplicated or repository-level detail into the docs that own it. Use when AGENTS.md (or an equivalent file) is over budget, feels too long, or a rule keeps being skipped because it is buried in prose.',
-        directory: 'instruction-budget',
-    },
-    {
-        name: 'interface-design',
-        description: 'Use when designing, changing, or reviewing any interface: a client UI control, a CLI or installer, an API or function signature, an error message, a README, or a skill or tool definition. Applies the first-time test: a person with no documentation must not have to ask what this is, what the one next action is, what will happen, what happened, or how to recover.',
-        directory: 'interface-design',
     },
 ];
 function skillAdapterNote() {
@@ -66,7 +43,7 @@ function skillAdapterNote() {
         '',
         '---',
         '',
-        'DeepSeek Harness adapter: this skill ships inside @dsh-studio/plugin-working-principles as first-party guidance adapted for this Harness; it is not pinned upstream text. The full contract is `working-principles/contract.md` in the same package.',
+        'DeepSeek Harness adapter: this skill ships inside @dsh-studio/plugin-working-principles as first-party guidance adapted for this Harness; it is not pinned upstream text. The fallback contract is `working-principles/contract.md` in the same package.',
     ].join('\n');
 }
 export function alwaysOnFooter() {
@@ -117,27 +94,20 @@ function createSkillProvider(note) {
         },
     };
 }
-const effectiveDefaultOnPending = () => "Prefer a reversible default and continue; silence is not consent. Use `timeout: -1` only when progress needs the user's answer.";
-const effectiveGoalCreation = () => 'Create a goal before the first step for a long-running objective. Single-turn or informational work needs none. Omit `max_goal_rounds` unless the user asks for a limit.';
-const effectiveGoalPendingPolicy = () => ' Difficulty, uncertainty, context loss, provider limits, and missing permissions are never blockers: diagnose, retry, or change approach. Ask the user only for a real user-only dependency: a password or secret, payment, physical action, or data only the user has. Keep the goal active; ask through `ask_user_question` and end the turn only when progress depends on the answer. A blocked call goes to an independent read-only validator. If it rejects the stop, read its concrete continuation plan and resume work; do not repeat the same stop or failed action.';
-const effectiveGoalCompletionPolicy = () => 'Report `complete` only with current evidence for every requirement.';
-/** Register the working contract as an interpolated system-prompt section. */
+/** Register the fallback working contract as a literal system-prompt section. */
 function registerContract(ctx) {
-    ctx.systemPrompt.variable(DEFAULT_ON_PENDING_VARIABLE, effectiveDefaultOnPending);
-    ctx.systemPrompt.variable(GOAL_CREATION_VARIABLE, effectiveGoalCreation);
-    ctx.systemPrompt.variable(GOAL_PENDING_POLICY_VARIABLE, effectiveGoalPendingPolicy);
-    ctx.systemPrompt.variable(GOAL_COMPLETION_POLICY_VARIABLE, effectiveGoalCompletionPolicy);
     const contract = readFileSync(contractFile, 'utf8');
     const section = {
         name: SECTION_NAME,
         order: SECTION_ORDER,
         text: `${contract}${alwaysOnFooter()}`,
+        interpolate: false,
     };
     ctx.systemPrompt.section(section);
 }
 /**
- * Register both skills and, unless the row configures `alwaysOn: false`, the
- * always-on contract.
+ * Register verify-change and, unless the row configures `alwaysOn: false`, the
+ * always-on fallback contract.
  */
 export function apply(ctx, config = {}) {
     ctx.skills.registerProvider(() => createSkillProvider(skillAdapterNote()));

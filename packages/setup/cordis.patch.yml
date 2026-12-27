@@ -10,9 +10,6 @@
       name: "@dsh-studio/plugin-admin-indicator"
     - id: dsh-studio-answer-page
       name: "@dsh-studio/plugin-answer-page"
-    - id: dsh-studio-backlog
-      name: "@dsh-studio/plugin-backlog"
-      disabled: true
     - id: dsh-studio-coordinator
       name: "@dsh-studio/plugin-coordinator"
     - id: dsh-studio-dependencies

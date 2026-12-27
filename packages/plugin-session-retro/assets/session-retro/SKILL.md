@@ -19,9 +19,8 @@ publishes a report anywhere. The owner controls activation and cadence.
 
 ## When to use it
 
-Use it when the scheduled task runs (the backlog `retro` job, or the owner's own Harness task for
-this repository) and the run starts in a fresh session, or when the owner explicitly asks for a
-retrospective window.
+Use it when the owner's weekly Harness task for this repository runs in a fresh session, or when the
+owner explicitly asks for a retrospective window.
 
 Do not use it to fix an issue, triage the open backlog (that is `issue-triage`), review a change, or
 run interactively mid-task. One run is one window.
@@ -48,7 +47,7 @@ checkout reports through `gh repo view --json nameWithOwner`, never a hardcoded 
 
 Every read and write is authored by the GitHub App, not the owner: the tool mints a short-lived
 installation token from the `app` settings in `.dsh/backlog.json` and the private key in the profile
-secret that registry names, and passes it to `gh` through the child environment. When the token
+secret that file names, and passes it to `gh` through the child environment. When the token
 cannot be obtained (no registry, no app id or installation id, no secret, or a refused request), the
 tool refuses the call with that one remedy and sends nothing; never fall back to the owner's `gh`
 login.
@@ -306,16 +305,16 @@ issue with one comment containing `retro:one-off` and records the quiet state pr
 - An interrupted run, a coverage gap, a missed scheduled invocation, or a window with incomplete
   coverage (including positions lost by a repeat collection) cannot close an issue and does not
   count as a quiet window.
-- An open issue awaiting backlog release closeout is not counted as quiet or closed automatically.
-  Pending release is determined from the configured completion label or a confirmed implementation
-  merge recorded by backlog automation, including an interrupted label update. The exclusion ends
+- An open issue awaiting release closeout recorded in the machine-local state is not counted as quiet
+  or closed automatically. Pending release is determined from the configured completion label or a
+  confirmed implementation merge record, including an interrupted label update. The exclusion ends
   once release closeout completes; a released issue reopened by a later recurrence returns to
   ordinary quiet-window accounting.
 - Replaying a window preserves its counts; it does not add another `retro:one-off` comment.
 
 ## The cap and overflow
 
-At most the configured job cap of new issues per window, and never more than three, including
+At most the configured retro cap of new issues per window, and never more than three, including
 retries: the publisher applies the smaller of `retro.cap` in `.dsh/backlog.json` and that global
 ceiling. The cap is frozen with the pending window at preflight, so an edit during the run applies
 only to the next window. Count issues already created in the pending window against the cap. Process
@@ -358,5 +357,5 @@ One table with the action, issue number, labels, and reason is enough.
   public content, including hidden HTML comments. A quote has no verifiable public provenance, so the
   publisher rejects every paired quotation, wherever it appears and however short. The publisher
   validates hidden markers too.
-- The owner controls activation and cadence. To stop future runs, disable the scheduled backlog retro
-  job (or the owner's own Harness task) and the `dsh-studio-session-retro` row.
+- The owner controls activation and cadence. To stop future runs, delete or disable the owner's
+  Harness task and the `dsh-studio-session-retro` row.

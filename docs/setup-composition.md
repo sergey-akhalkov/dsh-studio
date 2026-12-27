@@ -77,8 +77,8 @@ with `disabled: false` (a row override sets only that flag and does not restate 
 when a plugin stays installable but must not pay a per-request cost by default; the plugin
 documentation and market card must state the default and the override.
 
-The setup ships several opt-in rows disabled: for example, `dsh-studio-backlog` is mounted but
-inactive until the owner supplies its configuration. A setup default may also disable a
+The setup ships several opt-in rows disabled: for example, `dsh-studio-session-retro` is mounted but
+inactive until the owner enables it and creates its weekly task. A setup default may also disable a
 setup-contributed row; the generator folds the flag into the row's insert entry. The shipped lazy
 default mounts the empty row disabled:
 

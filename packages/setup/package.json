@@ -16,7 +16,6 @@
   "dependencies": {
     "@dsh-studio/plugin-admin-indicator": "11.0.0-rc36",
     "@dsh-studio/plugin-answer-page": "11.0.0-rc36",
-    "@dsh-studio/plugin-backlog": "11.0.0-rc36",
     "@dsh-studio/plugin-coordinator": "11.0.0-rc36",
     "@dsh-studio/plugin-dependencies": "11.0.0-rc36",
     "@dsh-studio/plugin-exploratory-testing": "11.0.0-rc36",
@@ -48,7 +47,6 @@
   "bundleDependencies": [
     "@dsh-studio/plugin-admin-indicator",
     "@dsh-studio/plugin-answer-page",
-    "@dsh-studio/plugin-backlog",
     "@dsh-studio/plugin-coordinator",
     "@dsh-studio/plugin-dependencies",
     "@dsh-studio/plugin-exploratory-testing",
