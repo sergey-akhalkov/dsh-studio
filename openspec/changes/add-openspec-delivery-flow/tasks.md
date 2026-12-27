@@ -122,7 +122,7 @@ lanes 1–3 are merged.
   because the guard is missing. Then add the check to `scripts/validate-repo.ts` and its
   fixtures, and rerun `pnpm exec vitest run scripts/test/openspec.test.ts` and
   `pnpm validate:repo` until PASS.
-- [ ] 4.6 Lane review: fresh read-only reviewer covers 4.1–4.5; record `reviews/lane-4.md`; PASS is
+- [x] 4.6 Lane review: fresh read-only reviewer covers 4.1–4.5; record `reviews/lane-4.md`; PASS is
   required before starting integration and delivery.
 
 ## 5. Integration and delivery
