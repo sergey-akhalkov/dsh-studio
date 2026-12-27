@@ -197,6 +197,8 @@ window.__ModuleLoader__.load({
       const [saved, setSaved] = (0, import_react.useState)(false);
       const [failed, setFailed] = (0, import_react.useState)(false);
       const id = (0, import_react.useId)();
+      const latestRevision = (0, import_react.useRef)(stableRevision);
+      latestRevision.current = stableRevision;
       (0, import_react.useEffect)(() => {
         setFormState((previous) => {
           if (stableRevision === previous.revision) return previous;
@@ -266,11 +268,14 @@ window.__ModuleLoader__.load({
         try {
           const accepted = await form.mutate?.(built.ops, formState.revision);
           if (accepted === true) {
-            const committed = { ...formState.draft, accessToken: "" };
-            setFormState({
-              draft: committed,
-              base: committed,
-              ...formState.revision === void 0 ? {} : { revision: formState.revision }
+            setFormState((previous) => {
+              const committed = { ...previous.draft, accessToken: "" };
+              const revision = latestRevision.current ?? previous.revision;
+              return {
+                draft: committed,
+                base: committed,
+                ...revision === void 0 ? {} : { revision }
+              };
             });
             setSaved(true);
           } else {
