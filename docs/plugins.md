@@ -367,6 +367,23 @@ skill:
 | `tod_help`   | Reads Cobra help from the installed executable for a command path using the `--help` flag form without running that command. Results page by UTF-8 byte offset/limit and the cache is keyed by executable path/version and command.                                                                                                                      |
 | `tod_run`    | Runs explicit argv without the `tod` name and without a shell. It enforces workspace-relative `cwd`, deadlines, bounded combined output, cancellation, the write policy, and the tod-specific exclusions.                                                                                                                                                |
 
+### Change requests and Session list
+
+When the profile enables the official forge bundle, the plugin registers OneDev as a forge provider
+for the host of the saved `serverUrl` origin. Pull requests on that server then render through the
+native Change requests panel and Session-list indicator: title and number, open/draft/merged/closed
+state, source and target branches, reviewer requests and verdicts, merge conflicts, current build
+checks, changed-line counts, and the merge action when OneDev reports the pull request ready to
+merge. A draft can be marked ready. Successful `tod_run` pull-request commands, direct `tod` shell
+commands, `git push` branch discovery, and opening the Session panel bind pull requests to the
+Session.
+
+The provider reads the OneDev REST API with the DSH-stored access token and honors the saved
+`trustCertsFile`. It supports both the newer pull-request diff endpoint and the older
+patch-info/download path used by current OneDev servers. The host uses `serverUrl` saved in
+**Settings → Plugins → OneDev CLI**; a server URL or token present only in `~/.config/tod/config`
+still serves `tod` CLI calls but does not activate this provider.
+
 The skill is the capability map: projects, issues, pull requests and reviews, code comments,
 builds/logs/reports, local branch stacks, query descriptions, pagination, configuration onboarding,
 and recovery after an uncertain write. It teaches help-first flag discovery and explicit project
@@ -530,7 +547,10 @@ not independent signatures, and a previously retained version cannot be re-downl
 upstream replaces it. A working tod also requires a compatible OneDev server (tod 4.6.1 reports a
 minimum of 17.2.9+). Direct `tod` use through PATH does not inherit the runner's policy, environment
 clearing, or config pinning. To disable the bundle, disable `dsh-studio-onedev-cli` in the profile
-patch.
+patch. Change-request integration covers the panel and Session-list summary; review threads,
+discussion activity, viewer lists, auto-merge, branch updates, check reruns, and reviewer search are
+not provided. Pull-request diff statistics are omitted as `+0 −0` when the patch exceeds the
+provider's one-megabyte statistics limit.
 
 ## Session retrospective
 

@@ -113,11 +113,18 @@ export function createTodTools(deps) {
                 throw new TodError(assessment.block.reason, 'TOD_BLOCKED');
             if (deps.config.writePolicy === 'deny' && assessment.kind !== 'read')
                 throw new TodError(`writePolicy "deny" permits only conservatively classified reads; this ${assessment.kind} operation is refused.`, 'TOD_BLOCKED');
-            return deps.executor.execute(exec, executable, parsed.argv, {
+            const output = await deps.executor.execute(exec, executable, parsed.argv, {
                 ...(parsed.cwd === undefined ? {} : { cwd: parsed.cwd }),
                 ...(parsed.timeoutMs === undefined ? {} : { timeoutMs: parsed.timeoutMs }),
                 ...(parsed.maxOutputBytes === undefined ? {} : { maxOutputBytes: parsed.maxOutputBytes }),
             });
+            try {
+                deps.onCommand?.(exec, parsed.argv, output);
+            }
+            catch {
+                // Binding observation must never fail the tod command that already ran.
+            }
+            return output;
         },
     };
     return [statusTool, helpTool, runTool];

@@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { TodAuthService } from './auth.js'
 import {
   credentialSettingsOf,
+  normalizeServerOrigin,
   resolveTodConfig,
   type TodCredentialSettings,
   type TodCredentialsProvider,
@@ -23,6 +24,7 @@ import {
   TodExecutor,
   type WorkingDirectoryServiceLike,
 } from './executor.js'
+import { OneDevForgeProvider, TOD_COMMAND_RULE, todOutputPullRequestUrls } from './forge.js'
 import { HelpCatalog } from './help.js'
 import { defaultProcessPathBook, type ProcessPathBook } from './path.js'
 import { TodResolver } from './resolver.js'
@@ -62,6 +64,20 @@ export interface ApplyOptions {
 
 interface WebServerLike {
   register(route: unknown): () => void
+}
+
+interface ForgeRegistrationLike {
+  (): Promise<void>
+  replace(provider: OneDevForgeProvider): void
+}
+
+interface ForgeServiceLike {
+  register(provider: OneDevForgeProvider): ForgeRegistrationLike
+}
+
+interface ForgeSessionLike {
+  registerCommands(rule: typeof TOD_COMMAND_RULE): () => void
+  track(session: unknown, url: string): void
 }
 
 function serviceOf<T>(ctx: Context, name: string): T | undefined {
@@ -181,7 +197,31 @@ export function apply(
     if (typeof disposer === 'function') disposers.push(disposer as () => void)
   }
   track(ctx.skills.registerProvider(() => createSkillProvider()))
-  for (const tool of createTodTools({ config, resolver, status, help, executor, policy }))
+  for (const tool of createTodTools({
+    config,
+    resolver,
+    status,
+    help,
+    executor,
+    policy,
+    onCommand: (exec, argv, output) => {
+      const session = exec.agent?.session
+      if (session === undefined) return
+      const urls = todOutputPullRequestUrls(argv, output)
+      if (urls.length === 0) return
+      const forgeSession = optionalHostService<ForgeSessionLike>(ctx, 'forgeSession')
+      if (forgeSession === undefined) return
+      for (const url of urls) {
+        try {
+          forgeSession.track(session, url)
+        } catch (error) {
+          log(
+            `OneDev CLI: could not bind pull request ${url}: ${error instanceof Error ? error.message : String(error)}`,
+          )
+        }
+      }
+    },
+  }))
     track(ctx.tools.register(tool))
   track(ctx.on('tools/pre-execute', (exec, next) => policy.preExecute(exec, next)))
   track(ctx.tools.guard((exec) => policy.guard(exec)))
@@ -201,6 +241,88 @@ export function apply(
     inject.call(ctx, ['webServer'], (scope) => {
       const late = optionalHostService<WebServerLike>(scope, 'webServer')
       if (late !== undefined) registerTokenRoute(scope, late)
+    })
+  }
+  if (typeof inject === 'function') {
+    inject.call(ctx, ['forge'], (scope: Context) => {
+      const forge = optionalHostService<ForgeServiceLike>(scope, 'forge')
+      if (forge === undefined) return
+      let registration: ForgeRegistrationLike | undefined
+      let registeredOrigin: string | undefined
+      let generation = 0
+      let disposed = false
+      const syncForge = async (): Promise<void> => {
+        const current = ++generation
+        let settings: TodCredentialSettings
+        try {
+          settings = await credentials()
+        } catch (error) {
+          log(
+            `OneDev Forge: credentials could not be read: ${error instanceof Error ? error.message : String(error)}`,
+          )
+          return
+        }
+        if (disposed || current !== generation) return
+        const origin =
+          settings.serverUrl === undefined ? undefined : normalizeServerOrigin(settings.serverUrl)
+        if (origin === registeredOrigin) return
+        if (origin === undefined) {
+          const previous = registration
+          registration = undefined
+          registeredOrigin = undefined
+          if (previous !== undefined) {
+            try {
+              await previous()
+            } catch {
+              // The scope may already have disposed the registration.
+            }
+          }
+          return
+        }
+        const host = new URL(origin).host.toLowerCase()
+        const provider = new OneDevForgeProvider({ origin, host, credentials, log })
+        try {
+          if (registration === undefined) registration = forge.register(provider)
+          else registration.replace(provider)
+          registeredOrigin = origin
+        } catch (error) {
+          log(
+            `OneDev Forge: provider registration failed: ${error instanceof Error ? error.message : String(error)}`,
+          )
+        }
+      }
+      scope.effect(() => {
+        void syncForge()
+        const on = (
+          scope as unknown as {
+            on?: (event: string, listener: () => void) => () => void
+          }
+        ).on
+        const off =
+          typeof on === 'function'
+            ? on.call(scope, 'loader/volatile-update', () => {
+                void syncForge()
+              })
+            : undefined
+        return async () => {
+          disposed = true
+          off?.()
+          const previous = registration
+          registration = undefined
+          registeredOrigin = undefined
+          if (previous !== undefined) {
+            try {
+              await previous()
+            } catch {
+              // The scope owns the registration and may have disposed it first.
+            }
+          }
+        }
+      })
+    })
+    inject.call(ctx, ['forgeSession'], (scope: Context) => {
+      const forgeSession = optionalHostService<ForgeSessionLike>(scope, 'forgeSession')
+      if (forgeSession !== undefined) forgeSession.registerCommands(TOD_COMMAND_RULE)
     })
   }
 
