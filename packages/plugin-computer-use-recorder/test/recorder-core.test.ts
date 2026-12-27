@@ -232,27 +232,41 @@ async function makeHarness(
       ? {}
       : { maxConcurrentRecordings: options.maxConcurrentRecordings }),
   })
-  const manager = new RecordingManager({
-    config,
-    reports,
-    locator,
-    runtime,
-    runner,
-    encoder,
-    now: () => now,
-    sleep: async (ms) => {
-      now += ms
-    },
-    workingDirectory: () => workspace,
-    version: 'test',
-    dshVersion: 'test',
-  })
+  const makeManager = (overrides: { encoder?: Encoder; report?: ClientReport } = {}) => {
+    const chosenReport = overrides.report ?? storedReport
+    const chosenReports = overrides.report
+      ? {
+          latest(sessionId: string, _maxAgeMs: number, currentNow: number) {
+            return sessionId === chosenReport.sessionId
+              ? [{ report: chosenReport, receivedAt: currentNow }]
+              : []
+          },
+        }
+      : reports
+    return new RecordingManager({
+      config,
+      reports: chosenReports,
+      locator,
+      runtime,
+      runner,
+      encoder: overrides.encoder ?? encoder,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms
+      },
+      workingDirectory: () => workspace,
+      version: 'test',
+      dshVersion: 'test',
+    })
+  }
+  const manager = makeManager()
   const agent = {
     id: 'session-1',
     session: { id: 'session-1', header: { cwd: workspace } },
   } as never
   return {
     manager,
+    makeManager,
     reports,
     report: storedReport,
     workspace,
@@ -553,6 +567,75 @@ describe('RecordingManager lifecycle', () => {
         ),
       ),
     ).rejects.toThrow()
+  })
+
+  it('recovers after plugin replacement while stale finalization cannot publish', async () => {
+    let releaseOld: (() => void) | undefined
+    let oldStarted = false
+    const gate = new Promise<void>((resolve) => {
+      releaseOld = resolve
+    })
+    const oldEncoder: Encoder = {
+      async encode(request) {
+        oldStarted = true
+        await gate
+        const gif = gifBytes(2, 4, request.sourceWidth, request.sourceHeight)
+        await writeFile(request.outputPath, gif)
+        return {
+          bytes: gif.length,
+          width: request.sourceWidth,
+          height: request.sourceHeight,
+          durationMs: request.expectedDurationMs,
+          imageBlocks: 2,
+          attempts: [],
+        }
+      },
+    }
+    const freshEncoder: Encoder = {
+      async encode(request) {
+        const gif = gifBytes(2, 4, request.sourceWidth, request.sourceHeight)
+        await writeFile(request.outputPath, gif)
+        return {
+          bytes: gif.length,
+          width: request.sourceWidth,
+          height: request.sourceHeight,
+          durationMs: request.expectedDurationMs,
+          imageBlocks: 2,
+          attempts: [],
+        }
+      },
+    }
+    const harness = await makeHarness({ encoder: oldEncoder })
+    const old = await harness.manager.execute(
+      { operation: 'start', requestId: 'old-instance' },
+      { agent: harness.agent },
+    )
+    const oldStop = harness.manager.execute(
+      { operation: 'stop', recordingId: old.recordingId },
+      { agent: harness.agent },
+    )
+    for (let attempt = 0; attempt < 100 && !oldStarted; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    expect(oldStarted).toBe(true)
+    await harness.manager.dispose()
+    const replacement = harness.makeManager({ encoder: freshEncoder })
+    const fresh = await replacement.execute(
+      { operation: 'start', requestId: 'new-instance' },
+      { agent: harness.agent },
+    )
+    releaseOld?.()
+    expect((await oldStop).state).toBe('cancelled')
+    await expect(
+      readFile(
+        join(harness.workspace, '.dsh', 'design', 'recordings', old.recordingId!, 'recording.gif'),
+      ),
+    ).rejects.toThrow()
+    const saved = await replacement.execute(
+      { operation: 'stop', recordingId: fresh.recordingId },
+      { agent: harness.agent },
+    )
+    expect(saved.state).toBe('saved')
   })
 
   it('cancels an unfinished recording when the plugin is disposed', async () => {

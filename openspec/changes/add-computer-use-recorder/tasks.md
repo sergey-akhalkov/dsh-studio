@@ -15,7 +15,7 @@ Owned paths: `packages/plugin-computer-use-recorder/src/host/contracts.ts`, `pac
 - [ ] 1.3 Perform a separately authorized Windows PoC using a throwaway profile and sanitized preview to establish renderer-to-HWND mapping and the fixed WGC crop; verify unique mapping, ambiguous-window refusal, physical coordinates, DPI, zoom, window decorations, and no surrounding chat pixels in cropped staging.
 - [ ] 1.4 Qualify the FFmpeg WGC path with the system capture border retained and no picker or new grant; verify actual capture support, cursor exclusion, protected/minimized-window behavior, first-frame readiness, and that no full-window media file is written.
 - [ ] 1.5 Establish cadence and visibility oracles using timed moving and static fixtures; verify 15 fps rejection, 30 fps eligibility, stale-frame detection, supported transient occlusion detection, hover/focus chrome failure, and decoded pointer/click/drag/scroll visibility.
-- [ ] 1.6 Freeze synthetic fixtures for media timing, adaptation, path policy, report expiry, process cancellation, and the full-lifecycle multi-session scenario; verify fixtures contain no private desktop data and can run through fake adapters.
+- [x] 1.6 Freeze synthetic fixtures for media timing, adaptation, path policy, report expiry, process cancellation, and the full-lifecycle multi-session scenario; verify fixtures contain no private desktop data and can run through fake adapters.
 - [x] 1.7 Review the four planning artifacts against the frozen evidence, run strict OpenSpec validation when writes are authorized, and commit the foundation inputs; verify each lane checkout contains those contracts and no implementation-completion claim exceeds the recorded evidence.
 
 ## 2. Lane A — Client preview observation
