@@ -6,7 +6,7 @@ import {
   type EncodeResult,
   type Encoder,
   type EncoderCandidate,
-  FRAME_MS,
+  frameDurationMs,
   OUTPUT_FPS,
   type PreviewRect,
   type RecordingConfig,
@@ -18,23 +18,30 @@ function even(value: number): number {
 }
 
 export function candidateLadder(
-  sourceWidth: number,
-  sourceHeight: number,
-  maxLongEdge: number,
+  outputWidth: number,
+  outputHeight: number,
   maxAttempts: number,
 ): EncoderCandidate[] {
-  const sourceLong = Math.max(sourceWidth, sourceHeight)
-  if (sourceLong <= 0) return []
-  const initial = Math.min(sourceLong, maxLongEdge)
+  const baseWidth = even(outputWidth)
+  const baseHeight = even(outputHeight)
+  if (baseWidth < 2 || baseHeight < 2) return []
   const multipliers = [1, 0.85, 0.7, 0.55, 0.4]
-  const longEdges = multipliers.map((value) => even(initial * value))
-  if (initial >= 240) longEdges.push(240)
-  const uniqueEdges = [...new Set(longEdges.filter((value) => value >= 2 && value <= initial))]
+  const sizes = multipliers.map((value) => ({
+    width: even(baseWidth * value),
+    height: even(baseHeight * value),
+  }))
+  const floorScale = 240 / Math.max(baseWidth, baseHeight)
+  sizes.push({
+    width: even(baseWidth * floorScale),
+    height: even(baseHeight * floorScale),
+  })
+  const seen = new Set<string>()
   const candidates: EncoderCandidate[] = []
-  for (const edge of uniqueEdges) {
-    const scale = edge / sourceLong
-    const width = even(sourceWidth * scale)
-    const height = even(sourceHeight * scale)
+  for (const { width, height } of sizes) {
+    if (width < 2 || height < 2 || width > baseWidth || height > baseHeight) continue
+    const key = `${width}x${height}`
+    if (seen.has(key)) continue
+    seen.add(key)
     for (const quality of [100, 90, 80]) {
       candidates.push({ width, height, quality })
       if (candidates.length >= maxAttempts) return candidates
@@ -62,10 +69,10 @@ export function buildCaptureArgs(
   const graph = [
     // The preview rectangle is in client-area coordinates, so decorations stay excluded (capture_border=0).
     // The visible capture frame is retained explicitly; no borderless-capture request is made.
-    `gfxcapture=hwnd=${hwnd}:max_framerate=${OUTPUT_FPS}:capture_cursor=0:capture_border=0:display_border=1:dup_frames=1`,
+    `gfxcapture=hwnd=${hwnd}:max_framerate=${config.frameRate}:capture_cursor=0:capture_border=0:display_border=1:dup_frames=1`,
     'hwdownload',
     'format=bgra',
-    `fps=${OUTPUT_FPS}`,
+    `fps=${config.frameRate}`,
     `crop=${crop.width}:${crop.height}:${crop.x}:${crop.y}`,
     'format=yuv444p',
   ].join(',')
@@ -101,6 +108,7 @@ export function buildY4mArgs(
   width: number,
   height: number,
   trimStartMs = 0,
+  fps: number = OUTPUT_FPS,
 ): string[] {
   return [
     '-hide_banner',
@@ -112,7 +120,7 @@ export function buildY4mArgs(
     '-vf',
     `scale=${width}:${height}:flags=lanczos`,
     '-r',
-    String(OUTPUT_FPS),
+    String(fps),
     '-pix_fmt',
     'yuv444p',
     '-f',
@@ -142,7 +150,9 @@ export async function inspectStage(
   },
   ffmpeg: string,
   stagePath: string,
+  fps: number = OUTPUT_FPS,
 ): Promise<StageInspection> {
+  const frameMs = frameDurationMs(fps)
   let stderr: string
   try {
     const result = await runner.run(
@@ -167,10 +177,10 @@ export async function inspectStage(
   const durationMs = parseFfmpegDurationMs(stderr)
   const leading = parseBlackIntervals(stderr).find((item) => item.startMs <= 20)
   if (!leading || leading.endMs <= 0) return { durationMs, trimStartMs: 0, allBlack: false }
-  if (durationMs !== undefined && leading.endMs >= durationMs - FRAME_MS) {
+  if (durationMs !== undefined && leading.endMs >= durationMs - frameMs) {
     return { durationMs, trimStartMs: 0, allBlack: true }
   }
-  const trimStartMs = Math.max(FRAME_MS, Math.round(leading.endMs / FRAME_MS) * FRAME_MS)
+  const trimStartMs = Math.max(frameMs, Math.round(leading.endMs / frameMs) * frameMs)
   if (durationMs !== undefined && trimStartMs >= durationMs) {
     return { durationMs, trimStartMs: 0, allBlack: true }
   }
@@ -208,10 +218,11 @@ export function buildGifskiArgs(
   width: number,
   height: number,
   quality: number,
+  fps: number = OUTPUT_FPS,
 ): string[] {
   return [
     '--fps',
-    String(OUTPUT_FPS),
+    String(fps),
     '--quality',
     String(quality),
     '--motion-quality',
@@ -414,10 +425,10 @@ export class NativeEncoder implements Encoder {
   }
 
   async encode(request: EncodeRequest): Promise<EncodeResult> {
+    const frameMs = frameDurationMs(request.frameRate)
     const candidates = candidateLadder(
-      request.sourceWidth,
-      request.sourceHeight,
-      request.maxOutputLongEdge,
+      request.outputWidth,
+      request.outputHeight,
       request.maxAttempts,
     )
     if (candidates.length === 0)
@@ -428,12 +439,19 @@ export class NativeEncoder implements Encoder {
       const remaining = deadline - Date.now()
       if (remaining <= 0)
         throw new RecorderError('encoding_timeout', 'GIF finalization exceeded its deadline.')
-      const ffmpegArgs = buildY4mArgs(request.stagePath, candidate.width, candidate.height)
+      const ffmpegArgs = buildY4mArgs(
+        request.stagePath,
+        candidate.width,
+        candidate.height,
+        0,
+        request.frameRate,
+      )
       const gifskiArgs = buildGifskiArgs(
         request.outputPath,
         candidate.width,
         candidate.height,
         candidate.quality,
+        request.frameRate,
       )
       const result = await (this.#pipeline
         ? this.#pipeline(ffmpegArgs, gifskiArgs, Math.min(remaining, 60_000))
@@ -464,9 +482,9 @@ export class NativeEncoder implements Encoder {
           gif.width !== candidate.width ||
           gif.height !== candidate.height ||
           gif.imageBlocks < 1 ||
-          gif.durationMs < FRAME_MS ||
+          gif.durationMs < frameMs ||
           gif.loopCount === 0 ||
-          Math.abs(gif.durationMs - request.expectedDurationMs) > FRAME_MS
+          Math.abs(gif.durationMs - request.expectedDurationMs) > frameMs
         ) {
           await unlink(request.outputPath).catch(() => undefined)
           continue

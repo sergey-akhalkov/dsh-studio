@@ -64,7 +64,7 @@ export function createRecorderTool(manager: RecordingManager): ToolDefinition {
   return {
     name: TOOL_NAME,
     description:
-      'Record the visible Windows DSH preview of the invoking session as a smooth GIF, including the DSH pointer, clicks and drag feedback. Use status first to check eligibility, then start with a unique requestId, perform the demonstration in the same turn, and stop with the returned recordingId. No recording-consent dialog is shown. The preview must be visible, unobstructed, stable, out of hover/focus, and streaming at adequate cadence. Output is 25 fps, at most 20,000,000 bytes, and no longer than 60 seconds. Saving does not authorize upload or PR changes.',
+      'Record the visible Windows DSH preview of the invoking session as a GIF, including the DSH pointer, clicks and drag feedback. Use status first to check eligibility, then start with a unique requestId, perform the demonstration in the same turn, and stop with the returned recordingId. No recording-consent dialog is shown. The preview must be visible, unobstructed, stable, out of hover/focus, and streaming. Output defaults to 24 fps, 720x576 and at most 20,000,000 bytes (configurable in plugin settings), and no longer than 60 seconds. Saving does not authorize upload or PR changes.',
     parameters: {
       type: 'object',
       properties: {

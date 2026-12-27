@@ -1,6 +1,6 @@
 import { rename, stat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
-import { CAPTURE_METHOD, FRAME_MS, OUTPUT_FPS, REPORT_LEASE_MS, } from './contracts.js';
+import { CAPTURE_METHOD, frameDurationMs, REPORT_LEASE_MS, } from './contracts.js';
 import { errorView, RecorderError } from './errors.js';
 import { buildCaptureArgs, inspectStage } from './media.js';
 import { choosePreview, eligiblePreviews, previewHealthy, samePreview, } from './preview.js';
@@ -41,6 +41,10 @@ export class RecordingManager {
         this.#now = deps.now ?? Date.now;
         this.#sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     }
+    #config() {
+        const config = this.#deps.config;
+        return typeof config === 'function' ? config() : config;
+    }
     async execute(args, exec) {
         if (args.operation === 'start')
             return this.#start(args, exec);
@@ -56,6 +60,7 @@ export class RecordingManager {
         if (this.#disposed)
             throw new RecorderError('plugin_disposed', 'Recorder plugin is disposed.');
         this.#prune(this.#now());
+        const config = this.#config();
         if (typeof args.requestId !== 'string' ||
             args.requestId.trim() === '' ||
             args.requestId.length > 128) {
@@ -76,22 +81,18 @@ export class RecordingManager {
             if (record)
                 return this.#view(record);
         }
-        const duration = args.maxDurationSeconds ?? this.#deps.config.maxDurationSeconds;
-        if (!Number.isInteger(duration) ||
-            duration < 1 ||
-            duration > this.#deps.config.maxDurationSeconds) {
-            throw new RecorderError('invalid_limit', `maxDurationSeconds must be from 1 to ${this.#deps.config.maxDurationSeconds}.`);
+        const duration = args.maxDurationSeconds ?? config.maxDurationSeconds;
+        if (!Number.isInteger(duration) || duration < 1 || duration > config.maxDurationSeconds) {
+            throw new RecorderError('invalid_limit', `maxDurationSeconds must be from 1 to ${config.maxDurationSeconds}.`);
         }
-        const maxBytes = args.maxOutputBytes ?? this.#deps.config.maxOutputBytes;
-        if (!Number.isInteger(maxBytes) ||
-            maxBytes < 65536 ||
-            maxBytes > this.#deps.config.maxOutputBytes) {
-            throw new RecorderError('invalid_limit', `maxOutputBytes must be from 65536 to ${this.#deps.config.maxOutputBytes}.`);
+        const maxBytes = args.maxOutputBytes ?? config.maxOutputBytes;
+        if (!Number.isInteger(maxBytes) || maxBytes < 65536 || maxBytes > config.maxOutputBytes) {
+            throw new RecorderError('invalid_limit', `maxOutputBytes must be from 65536 to ${config.maxOutputBytes}.`);
         }
         if (this.#active().some((item) => item.ownerId === ownerId)) {
             throw new RecorderError('already_active', 'This session already has an active recording.');
         }
-        if (this.#active().length >= this.#deps.config.maxConcurrentRecordings) {
+        if (this.#active().length >= config.maxConcurrentRecordings) {
             throw new RecorderError('capacity_exhausted', 'The Host recording limit is reached.');
         }
         const runtime = await this.#deps.runtime.resolve();
@@ -120,6 +121,7 @@ export class RecordingManager {
             geometry,
             preview: selected.preview,
             window: { ...selected.report.window },
+            config,
             cleanup: [],
             cadence: {
                 presentedFps: selected.preview.presentedFps ?? 0,
@@ -132,7 +134,7 @@ export class RecordingManager {
         this.#requests.set(requestKey, { args: { ...args }, recordingId: id });
         try {
             const argsFfmpeg = buildCaptureArgs(geometry.hwnd, geometry.crop, stagePart, {
-                ...this.#deps.config,
+                ...config,
                 maxDurationSeconds: duration,
             });
             record.process = this.#deps.runner.spawn(runtime.ffmpeg, argsFfmpeg, { cwd: paths.workspace });
@@ -201,8 +203,8 @@ export class RecordingManager {
             previews,
             targets: previews,
             limits: {
-                maxDurationSeconds: this.#deps.config.maxDurationSeconds,
-                maxOutputBytes: this.#deps.config.maxOutputBytes,
+                maxDurationSeconds: this.#config().maxDurationSeconds,
+                maxOutputBytes: this.#config().maxOutputBytes,
             },
         };
     }
@@ -266,12 +268,13 @@ export class RecordingManager {
             const info = await stat(stagePart).catch(() => undefined);
             if (!info || info.size === 0)
                 throw new RecorderError('capture_empty', 'No captured video was written.');
-            if (info.size > this.#deps.config.maxStagingBytes) {
+            if (info.size > record.config.maxStagingBytes) {
                 throw new RecorderError('staging_limit', 'Captured staging exceeds its byte limit.');
             }
             await rename(stagePart, stage);
-            const elapsed = Math.max(FRAME_MS, (record.finishedAt ?? this.#now()) - (record.startedAt ?? record.createdAt));
-            const inspection = await inspectStage(this.#deps.runner, record.runtime.ffmpeg, stage);
+            const elapsed = Math.max(frameDurationMs(record.config.frameRate), (record.finishedAt ?? this.#now()) - (record.startedAt ?? record.createdAt));
+            const frameMs = frameDurationMs(record.config.frameRate);
+            const inspection = await inspectStage(this.#deps.runner, record.runtime.ffmpeg, stage, record.config.frameRate);
             if (inspection.allBlack) {
                 throw new RecorderError('capture_invalid', 'Capture contains only synthetic black or invalid frames.');
             }
@@ -279,7 +282,7 @@ export class RecordingManager {
             const availableDurationMs = inspection.durationMs !== undefined
                 ? inspection.durationMs - trimStartMs
                 : elapsed - trimStartMs;
-            const expectedDurationMs = Math.max(FRAME_MS, Math.round(availableDurationMs / FRAME_MS) * FRAME_MS);
+            const expectedDurationMs = Math.max(frameMs, Math.round(availableDurationMs / frameMs) * frameMs);
             const geometry = record.geometry;
             const encoded = await this.#deps.encoder.encode({
                 ffmpeg: record.runtime.ffmpeg,
@@ -290,10 +293,12 @@ export class RecordingManager {
                 sourceHeight: Math.round(geometry.crop.height),
                 expectedDurationMs,
                 trimStartMs,
-                maxOutputBytes: this.#deps.config.maxOutputBytes,
-                maxOutputLongEdge: this.#deps.config.maxOutputLongEdge,
-                maxAttempts: this.#deps.config.maxEncodeAttempts,
-                deadlineMs: this.#deps.config.finalizationTimeoutMs,
+                frameRate: record.config.frameRate,
+                maxOutputBytes: record.config.maxOutputBytes,
+                outputWidth: record.config.outputWidth,
+                outputHeight: record.config.outputHeight,
+                maxAttempts: record.config.maxEncodeAttempts,
+                deadlineMs: record.config.finalizationTimeoutMs,
             });
             if (record.state === 'cancelled') {
                 record.cleanup.push(...(await discardStaging(record.paths)));
@@ -308,12 +313,12 @@ export class RecordingManager {
                 mimeType: 'image/gif',
                 width: encoded.width,
                 height: encoded.height,
-                fps: OUTPUT_FPS,
-                logicalFrames: Math.max(1, Math.round(encoded.durationMs / FRAME_MS)),
+                fps: record.config.frameRate,
+                logicalFrames: Math.max(1, Math.round(encoded.durationMs / frameMs)),
                 imageBlocks: encoded.imageBlocks,
                 durationMs: encoded.durationMs,
                 bytes: encoded.bytes,
-                maxOutputBytes: this.#deps.config.maxOutputBytes,
+                maxOutputBytes: record.config.maxOutputBytes,
                 sourceWidth: Math.round(geometry.crop.width),
                 sourceHeight: Math.round(geometry.crop.height),
                 adaptation: encoded.attempts,
@@ -439,7 +444,7 @@ export class RecordingManager {
         throw new RecorderError('capture_timeout', 'Capture did not produce a first frame in time.');
     }
     async #waitForPreflight(sessionId, target) {
-        const deadline = this.#now() + this.#deps.config.preflightTimeoutMs;
+        const deadline = this.#now() + this.#config().preflightTimeoutMs;
         let first;
         while (this.#now() < deadline) {
             const reports = this.#deps.reports.latest(sessionId, REPORT_LEASE_MS, this.#now());
@@ -531,7 +536,7 @@ export class RecordingManager {
             height: Math.max(2, Math.round(rect.height * dpr)),
         };
         const pixels = crop.width * crop.height;
-        if (pixels > this.#deps.config.maxCapturePixels) {
+        if (pixels > this.#config().maxCapturePixels) {
             throw new RecorderError('capture_too_large', 'Preview crop exceeds the capture pixel limit.');
         }
         if (crop.x + crop.width > window.clientWidth + 2 ||
@@ -640,7 +645,7 @@ export class RecordingManager {
                 : {}),
             limits: {
                 maxDurationSeconds: record.durationMs,
-                maxOutputBytes: this.#deps.config.maxOutputBytes,
+                maxOutputBytes: record.config.maxOutputBytes,
             },
             ...(record.error !== undefined ? { error: record.error } : {}),
             ...(record.cleanup.length > 0 ? { cleanup: record.cleanup } : {}),

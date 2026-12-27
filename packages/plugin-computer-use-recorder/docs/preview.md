@@ -40,8 +40,8 @@ focus invalidates the recording. Chrome is not hidden with injected CSS.
 
 Presence, visibility, chrome/occlusion and streaming state decide eligibility and keep an active take alive. Measured
 presentation cadence is reported for status and recorded in metadata, but low cadence or presentation gaps never
-invalidate a preview, reject a take or fail finalization. The output timeline is 25 fps by default (at least 24 fps)
-and the setup configures app-cast at 30 fps.
+invalidate a preview, reject a take or fail finalization. The output defaults to 24 fps (configurable from 10 to 30 fps)
+and 720×576 (configurable even edges from 240 to 1440); the setup configures app-cast at 30 fps.
 
 The preview source is bounded by its own CSS size (360 px default, 240–720 px range, also constrained by the Desktop
 viewport). The skill asks the operator to enlarge it before recording. The observer does not move, resize or focus the

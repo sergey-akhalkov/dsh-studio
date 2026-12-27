@@ -11,7 +11,7 @@ Use the Windows-only `computer_recording` tool. It captures the DSH preview wind
 
 1. Load the `computer-use` skill and use an already-authorized, sanitized application and test data.
 2. Open the invoking session in DSH's right sidebar so its preview is visible.
-3. Enlarge the preview toward its 720 CSS-pixel maximum long edge. The default 360-pixel preview may be too small to read.
+3. The GIF defaults to 720×576 regardless of the preview CSS size; enlarging the preview toward its 720 CSS-pixel maximum still improves source legibility. Output size, weight and frame rate are set in Settings → Plugins → Computer Use recorder (defaults: 720×576, 20 MB, 24 fps).
 4. Move the real pointer away and remove focus from the preview so its caption and close button stay hidden. Keep the DSH window visible and unminimized.
 5. Do not move or resize the preview, change sessions, or open DSH dialogs or menus over it during recording.
 6. Call `computer_recording` with `operation: "status"` and check that the target preview is eligible. The preview must already be streaming.
@@ -28,10 +28,10 @@ No recording consent question is shown. The underlying Computer Use authorizatio
 
 ## Limits and failures
 
-- Output is GIF only, 25 fps, at most 20,000,000 bytes, and at most 30 seconds by default. Encoding may lower resolution and spatial quality to fit; it never lowers fps, shortens, or accelerates the clip.
+- Output is GIF only, defaulting to 720×576 at 24 fps, at most 20 MB (20,000,000 bytes), and at most 30 seconds. Plugin settings configure width/height (even 240–1440 px), maximum weight (0.1–20 MB) and frame rate (10–30 fps); saved values apply to new recordings. Encoding may lower resolution and spatial quality to fit; it never lowers the configured fps, shortens, or accelerates the clip.
 - Use `cancel` to discard an unfinished recording. A saved artifact is not deleted by cancel.
 - A preview that is closed, hidden, covered by DSH UI, hovered/focused (chrome visible), or moved/resized makes the recording fail without publishing a partial GIF.
-- Low presented cadence or presentation gaps never make the preview unavailable or destroy a recording. The output timeline is 25 fps by default, and the setup configures app-cast at 30 fps.
+- Low presented cadence or presentation gaps never make the preview unavailable or destroy a recording. The output defaults to 24 fps and the setup configures app-cast at 30 fps.
 - Only the DSH preview picture is saved, never the rest of DSH. Audio, automatic redaction, and editing are not provided.
 
 ## Attach to a PR

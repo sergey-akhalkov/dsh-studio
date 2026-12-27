@@ -17,8 +17,9 @@ describe('recorder Client bundle', () => {
     }
     new Function('window', code)(scope)
     expect(loaded.id).toBe('@dsh-studio/plugin-computer-use-recorder')
-    const exports = loaded.factory?.(() => {
-      throw new Error('the recorder client has no external module imports')
+    const exports = loaded.factory?.((name) => {
+      if (name === 'react' || name === 'react/jsx-runtime') return {}
+      throw new Error(`unexpected external import: ${name}`)
     })
     expect(typeof exports?.apply).toBe('function')
   })

@@ -142,7 +142,7 @@ Saved GIFs SHALL preserve the DSH pointer and interaction feedback visible in th
 
 ### Requirement: Configured preview cadence without destructive gates
 
-The setup SHALL configure the existing preview to 30 fps through complete owner defaults while preserving profile override precedence. The recorder SHALL default its output timeline to at least 24 fps (25 fps). Presentation cadence SHALL be measured for status and metadata, but low cadence, presentation gaps or missing cadence telemetry MUST NOT make a preview ineligible, abort an active take or fail finalization.
+The setup SHALL configure the existing preview to 30 fps through complete owner defaults while preserving profile override precedence. The recorder SHALL default its output timeline to 24 fps and allow 10–30 fps. Presentation cadence SHALL be measured for status and metadata, but low cadence, presentation gaps or missing cadence telemetry MUST NOT make a preview ineligible, abort an active take or fail finalization.
 
 #### Scenario: Default setup configuration
 
@@ -155,7 +155,7 @@ The setup SHALL configure the existing preview to 30 fps through complete owner 
 - **WHEN** the effective preview produces only 15 fps
 - **OR** presentation in a running session dips or has a gap
 - **THEN** the preview remains eligible and an active recording continues
-- **AND** the output timeline remains at least 24 fps (25 fps by default)
+- **AND** the output timeline remains at the configured frame rate (24 fps by default)
 
 #### Scenario: Cadence cannot be measured
 
@@ -163,9 +163,29 @@ The setup SHALL configure the existing preview to 30 fps through complete owner 
 - **THEN** status reports cadence as unmeasured
 - **AND** eligibility and finalization still depend on preview presence, visibility, chrome/occlusion, streaming and geometry, not on a cadence threshold
 
-### Requirement: Continuous 25 fps playback
+### Requirement: In-plugin recorder settings
 
-A successful recording SHALL preserve the complete admitted start-to-stop interval on a 25 fps logical timeline with 40 ms frame periods. It MUST NOT use screenshot polling, omit pauses, accelerate playback, or lower cadence. Equivalent coalescing of identical holds SHALL preserve the same logical timeline.
+The plugin SHALL render its own Configure settings page in the Plugins page for both the setup row and the standalone plugin row, without moving recorder settings to another settings surface. The page SHALL expose GIF width and height (even integers 240–1440 px, default 720×576), maximum weight (0.1–20 MB, default 20 MB / 20,000,000 bytes) and frame rate (integer 10–30 fps, default 24 fps). Saving SHALL persist changed volatile row config into the profile and apply it to subsequent recordings without restarting DSH; invalid values SHALL be rejected before mutation. The DSH preview itself SHALL NOT be resized; the encoded GIF SHALL be rendered at the configured width×height.
+
+#### Scenario: Defaults shown in the plugin settings
+
+- **WHEN** the recorder plugin page opens without saved overrides
+- **THEN** the width field shows 720, height 576, weight 20 MB and frame rate 24 fps
+
+#### Scenario: Changed settings apply to the next take
+
+- **WHEN** the user saves valid changed width, height, weight and frame rate
+- **THEN** only changed fields are written to the row config
+- **AND** the next recording uses the new output dimensions, byte cap and frame rate
+
+#### Scenario: Invalid settings are not saved
+
+- **WHEN** width or height is odd/out of range, weight is outside 0.1–20 MB, or frame rate is outside 10–30 fps
+- **THEN** the page reports the field error and does not call mutate
+
+### Requirement: Configurable continuous playback
+
+A successful recording SHALL preserve the complete admitted start-to-stop interval on the configured logical timeline (default 24 fps, range 10–30) with frame periods of 1000/fps ms. It MUST NOT use screenshot polling, omit pauses, accelerate playback, or lower the configured frame rate. Equivalent coalescing of identical holds and gifski's centisecond delay pattern SHALL preserve the same logical timeline.
 
 #### Scenario: Actions span several calls
 
@@ -176,18 +196,18 @@ A successful recording SHALL preserve the complete admitted start-to-stop interv
 #### Scenario: Successful timing validation
 
 - **WHEN** a saved GIF is independently decoded
-- **THEN** changing content follows the 25 fps logical timeline
-- **AND** playback duration matches the admitted recording interval within 40 ms
+- **THEN** changing content follows the configured fps logical timeline
+- **AND** playback duration matches the admitted recording interval within one configured frame period
 
 #### Scenario: Source stalls
 
-- **WHEN** presentation dips below 25 fps or has a presentation gap
+- **WHEN** presentation dips below the configured frame rate or has a presentation gap
 - **THEN** an already admitted recording is not destroyed by the dip
-- **AND** encoding continues on the constant 25 fps logical timeline
+- **AND** encoding continues on the constant configured fps logical timeline
 
 ### Requirement: Hard output-size cap with spatial adaptation
 
-Every saved GIF SHALL be at most 20,000,000 bytes and within any lower admitted byte limit. The recorder SHALL adapt dimensions and spatial quality while preserving aspect ratio, duration, cadence, and visible feedback. It MUST NOT truncate or accelerate a recording to fit.
+Every saved GIF SHALL be at most 20,000,000 bytes and within any lower admitted byte limit. The recorder SHALL adapt dimensions and spatial quality while preserving the target proportions, duration, cadence, and visible feedback. It MUST NOT truncate or accelerate a recording to fit.
 
 #### Scenario: Initial encoding exceeds the cap
 
@@ -233,7 +253,7 @@ The recorder SHALL expose one lifecycle tool with start, status, stop, and cance
 
 ### Requirement: Bounded recording resources
 
-The recorder SHALL bound duration, concurrency, staging, dimensions, queues, encoding attempts, and deadlines. Defaults SHALL include 30 seconds, 25 fps, 20,000,000 output bytes, and two Host-wide recordings. Duration MUST NOT exceed 60 seconds. Exhausting a bound before successful completion SHALL fail without partial success.
+The recorder SHALL bound duration, concurrency, staging, dimensions, queues, encoding attempts, and deadlines. Defaults SHALL include 30 seconds, 24 fps, 720×576 output, 20,000,000 output bytes, and two Host-wide recordings. Duration MUST NOT exceed 60 seconds. Exhausting a bound before successful completion SHALL fail without partial success.
 
 #### Scenario: Invalid request limits
 

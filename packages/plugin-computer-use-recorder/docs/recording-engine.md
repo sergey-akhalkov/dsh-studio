@@ -10,7 +10,7 @@
   eligibility or finalization threshold.
   The recording becomes active only after FFmpeg reports its first encoded frame through `-progress pipe:1`.
 - `status` reports availability and fresh eligible previews, or one owned recording's state and limits.
-- `stop` is idempotent, ends capture at a 40 ms boundary, probes the staged Matroska duration, encodes candidates,
+- `stop` is idempotent, ends capture at a configured frame boundary (default 24 fps), probes the staged Matroska duration, encodes candidates,
   validates the GIF and atomically publishes the output directory.
 - `cancel` stops capture, rejects late publication and removes unpublished owned staging. A saved artifact is never
   deleted by cancel.
@@ -23,7 +23,7 @@ disposal and plugin disposal cancel unfinished recordings.
 
 The capture command uses an explicit HWND and the filter chain:
 
-`gfxcapture` → `hwdownload`/`bgra` → `fps=25` → `crop` → `yuv444p` → FFV1/Matroska
+`gfxcapture` → `hwdownload`/`bgra` → `fps=<frameRate>` → `crop` → `yuv444p` → FFV1/Matroska
 
 The crop is applied before the FFV1 encoder, so surrounding chat is never written as persistent media. The real system
 cursor is excluded; DSH's rendered pointer and click overlay remain in the captured window pixels. The capture command
@@ -33,8 +33,8 @@ runtime is a pinned FFmpeg build with the `dup_frames` option, which keeps stati
 may therefore contain one coalesced GIF image that represents the full logical duration.
 
 On stop, FFmpeg decodes the complete stage, scales to each candidate dimension and pipes YUV4MPEG to gifski. Candidate
-dimensions start at the smaller of the captured long edge and 1440 px, then 1.0, 0.85, 0.70, 0.55, 0.40 and a 240 px
-floor, with quality levels 100, 90 and 80 at each dimension. Motion and lossy quality stay at 100. Every candidate is
+dimensions start at the configured output width×height (default 720×576), then 1.0, 0.85, 0.70, 0.55, 0.40 and a
+240 px long-edge floor, with quality levels 100, 90 and 80 at each dimension. Motion and lossy quality stay at 100. Every candidate is
 closed, measured against the effective cap (default 20,000,000 bytes), parsed as a complete GIF and checked for the
 expected dimensions, non-looping output and full duration. The first valid candidate is published; if none fits,
 `size_budget_unreachable` is returned without a shortened or oversized file.
@@ -47,9 +47,18 @@ duration.
 ## Limits
 
 Defaults and ceilings are in `src/host/config.ts`: 30 s default / 60 s hard duration, 20,000,000 output bytes,
-1440 px maximum output long edge, 2 concurrent recordings, 1 GiB staging per recording, 8,294,400 capture pixels and
-18 encode attempts. The `-t` capture bound stops FFmpeg at the duration limit. A recording that hits a bound fails;
-it is never reported as a partial success.
+720×576 default output (240–1440 even edges), 24 fps default output (10–30 fps), 2 concurrent recordings, 1 GiB
+staging per recording, 8,294,400 capture pixels and 18 encode attempts. The `-t` capture bound stops FFmpeg at the
+duration limit. A recording that hits a bound fails; it is never reported as a partial success.
+
+## Plugin settings
+
+The plugin detail page under **Settings → Plugins → Computer Use recorder** renders its own Configure form through
+the `plugins.row.config` slot for both the setup row and the standalone row. Width, height, maximum weight and frame
+rate are volatile profile-row fields. Defaults are 720 px width, 576 px height, 20 MB (20,000,000 bytes) and 24 fps;
+width and height accept even values 240–1440, weight accepts 0.1–20 MB, and frame rate accepts 10–30 fps. Saving
+applies the new values to subsequent recordings without restarting DSH. The DSH preview keeps its own CSS size; only
+the encoded GIF is rendered at the configured width×height.
 
 ## Storage and cleanup
 
@@ -78,6 +87,7 @@ successful artifact.
 
 The Host lifecycle, GIF parser, candidate ladder, storage and packaged runtime resolution have unit coverage. A
 disposable WinForms window was captured end to end through the real packaged FFmpeg/gifski pipeline (moving and
-static 2 s clips). A live DSH Desktop take on Windows 11 x64 saved a 19.6 s GIF of the default 360x252 preview with
-pointer, click, double-click, drag and scroll feedback; DPI/zoom variants, multi-session acceptance and the full
-Windows matrix remain pending; see [workflow.md](workflow.md).
+static 2 s clips); a 24 fps stage encoded at 720×576 with exact 48-frame duration. Unit coverage includes the Config
+schema, live per-recording settings snapshots, the settings page, and changed-only save operations. A live DSH Desktop
+take on Windows 11 x64 saved a GIF with pointer, click, double-click, drag and scroll feedback; DPI/zoom variants,
+multi-session acceptance and the full Windows matrix remain pending; see [workflow.md](workflow.md).

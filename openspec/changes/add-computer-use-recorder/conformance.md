@@ -12,24 +12,31 @@ remains unverified; it does not mark the change archived or release-ready.
 - Host lifecycle with owner-derived access, idempotent starts/stops, conflicting-request rejection,
   bounded terminal cache, renderer/session capacity, cancellation, process-tree cleanup, disposed-plugin
   cleanup, and rolling/final preview-health checks.
-- FFmpeg `gfxcapture` command with explicit HWND, cursor exclusion, fixed crop, 25 fps FFV1/Matroska
-  staging; packaged FFmpeg (including `dup_frames`) and gifski 1.34.0; runtime qualification and verified
+- FFmpeg `gfxcapture` command with explicit HWND, cursor exclusion, fixed crop, configured-fps FFV1/Matroska
+  staging (default 24 fps, range 10–30) and target output width×height (default 720×576, editable even
+  240–1440); packaged FFmpeg (including `dup_frames`) and gifski 1.34.0; runtime qualification and verified
   unpacked cache.
 - gifski candidate ladder, exact 20,000,000-byte admission, GIF structure/timing validation, coalesced
   static playback, no-fit cleanup and `recording.gif`/`recording.json` atomic publication.
-- Setup defaults (`app-cast.frameRate: 30` and complete recorder limits), generated setup files,
+- Native in-plugin Configure settings page (registration for setup and standalone rows, en/ru labels,
+  width/height/weight/frame-rate fields, validation, Save/Discard and changed-only profile mutations) with
+  volatile Host Config schema and per-recording config snapshots.
+- Setup defaults (`app-cast.frameRate: 30`, recorder `outputWidth: 720`, `outputHeight: 576`,
+  `maxOutputBytes: 20000000`, `frameRate: 24` and complete limits), generated setup files,
   README/plugin/install documentation, runtime provenance/license files and unit/fixture coverage.
 
 ## Checks run in this worktree
 
-- Narrow recorder suite: 11 test files, 56 tests passing at the time of the latest recorded run.
+- Narrow recorder suite: 12 test files, 63 tests passing at the time of the latest recorded run.
 - `tsc -p tsconfig.check.json --noEmit`, `node scripts/build.ts`, `node scripts/generate.ts`,
   `node scripts/generate.ts --check`, `node scripts/validate-repo.ts`.
 - `validate:composition`, `dogfood` and `validate:installer` passed on the stabilized release tree for
   `v11.0.0-rc54`; CI `validate`, `gate`, `publish`, `release` and `close-issues` jobs passed and the
   tag, GitHub Release and Pages market index were verified.
 - Disposable WinForms window checks: real `gfxcapture` + FFV1 capture, packaged gifski finalization, and
-  moving/static 2 s GIF outputs. These are not DSH-preview acceptance.
+  moving/static 2 s GIF outputs. Real `NativeEncoder` check on a 24 fps synthetic stage produced 720×576,
+  48 image blocks, 2000 ms, 1,843,088 bytes at quality 100 (accepted first attempt). These are not
+  DSH-preview acceptance.
 
 ## Live DSH Desktop acceptance (2026-12-27)
 

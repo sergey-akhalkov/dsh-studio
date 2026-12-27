@@ -11,13 +11,15 @@ data for acceptance. No step changes DSH source, grants an application automatic
 3. Open a session and its right-sidebar preview for an already-authorized disposable application.
 4. Drag the preview near its 720 CSS-pixel long edge, move the real pointer away from it and remove focus so chrome
    stays hidden. Keep the DSH window visible, unminimized and unobstructed by DSH dialogs.
-5. Confirm `app-cast` is effectively at 30 fps and the test application has visible moving state.
+5. Confirm `app-cast` is effectively at 30 fps and the test application has visible moving state. Check the plugin's
+   own settings for the expected defaults: width 720, height 576, weight 20 MB, frame rate 24 fps.
 
 ## Acceptance matrix
 
 | Area                   | Procedure                                                                                    | Evidence                                                                                         |
 | ---------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
 | Availability           | Call `computer_recording status`; check target list, platform and runtime diagnostics        | unavailable/success response                                                                     |
+| Settings               | Open Settings → Plugins → Computer Use recorder; check defaults and save changed values      | width 720, height 576, weight 20 MB, frame rate 24 fps; next take uses saved values              |
 | Start/stop             | Start with a unique requestId, wait for `recording`, run a 2–3 s demonstration, stop         | saved GIF, metadata, byte count                                                                  |
 | Pointer/click feedback | Move, single-click, double-click, drag and scroll in the test app                            | decoded playback shows pointer travel, press/ripple, both clicks, drag trace and scroll movement |
 | Reduced motion         | Enable DSH reduced-motion/static feedback and repeat a short click/drag                      | static pointer and click/trace feedback still appear                                             |

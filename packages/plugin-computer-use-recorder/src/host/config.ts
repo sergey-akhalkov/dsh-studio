@@ -1,7 +1,16 @@
+import z from '@deepseek-ai/schemastery'
 import {
   DEFAULT_CONFIG,
+  DEFAULT_OUTPUT_HEIGHT,
+  DEFAULT_OUTPUT_WIDTH,
   HARD_MAX_OUTPUT_BYTES,
   MAX_DURATION_SECONDS,
+  MAX_OUTPUT_EDGE,
+  MAX_OUTPUT_FPS,
+  MIN_OUTPUT_BYTES,
+  MIN_OUTPUT_EDGE,
+  MIN_OUTPUT_FPS,
+  OUTPUT_FPS,
   type RecordingConfig,
 } from './contracts.js'
 
@@ -35,10 +44,40 @@ function optionalPath(raw: Record<string, unknown>, name: string): string | unde
   return value
 }
 
+function readVolatile(value: unknown): unknown {
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    'get' in value &&
+    typeof (value as { get?: unknown }).get === 'function'
+  ) {
+    return (value as { get(): unknown }).get()
+  }
+  return value
+}
+
+/** Unwrap live references produced for volatile schema fields. */
+export function unwrapRecordingConfig(rawInput?: unknown): Record<string, unknown> {
+  const raw = { ...record(rawInput) }
+  for (const key of ['maxOutputBytes', 'outputWidth', 'outputHeight', 'frameRate'] as const) {
+    raw[key] = readVolatile(raw[key])
+  }
+  return raw
+}
+
+function evenEdgeIn(raw: Record<string, unknown>, name: string, fallback: number): number {
+  const value = integerIn(raw, name, fallback, MIN_OUTPUT_EDGE, MAX_OUTPUT_EDGE)
+  if (value % 2 !== 0) {
+    throw new Error(`computer-use-recorder: ${name} must be an even integer`)
+  }
+  return value
+}
+
 /** Validate configuration; invalid values disable recording instead of being silently relaxed. */
 export function resolveConfig(rawInput?: unknown): RecordingConfig {
-  const raw = record(rawInput)
+  const raw = unwrapRecordingConfig(rawInput)
   return {
+    frameRate: integerIn(raw, 'frameRate', OUTPUT_FPS, MIN_OUTPUT_FPS, MAX_OUTPUT_FPS),
     maxDurationSeconds: integerIn(
       raw,
       'maxDurationSeconds',
@@ -50,16 +89,11 @@ export function resolveConfig(rawInput?: unknown): RecordingConfig {
       raw,
       'maxOutputBytes',
       DEFAULT_CONFIG.maxOutputBytes,
-      65536,
+      MIN_OUTPUT_BYTES,
       HARD_MAX_OUTPUT_BYTES,
     ),
-    maxOutputLongEdge: integerIn(
-      raw,
-      'maxOutputLongEdge',
-      DEFAULT_CONFIG.maxOutputLongEdge,
-      240,
-      1440,
-    ),
+    outputWidth: evenEdgeIn(raw, 'outputWidth', DEFAULT_OUTPUT_WIDTH),
+    outputHeight: evenEdgeIn(raw, 'outputHeight', DEFAULT_OUTPUT_HEIGHT),
     maxConcurrentRecordings: integerIn(
       raw,
       'maxConcurrentRecordings',
@@ -100,3 +134,96 @@ export function resolveConfig(rawInput?: unknown): RecordingConfig {
     gifskiPath: optionalPath(raw, 'gifskiPath'),
   }
 }
+
+/**
+ * Cordis Config schema for the profile row. The three recording controls are
+ * volatile so they appear in the Plugins settings form and update live.
+ */
+const configSchema: ReturnType<typeof z.object> = z.object({
+  outputWidth: z
+    .number()
+    .step(2)
+    .min(MIN_OUTPUT_EDGE)
+    .max(MAX_OUTPUT_EDGE)
+    .default(DEFAULT_OUTPUT_WIDTH)
+    .volatile()
+    .description('GIF width in pixels (even, 240–1440)'),
+  outputHeight: z
+    .number()
+    .step(2)
+    .min(MIN_OUTPUT_EDGE)
+    .max(MAX_OUTPUT_EDGE)
+    .default(DEFAULT_OUTPUT_HEIGHT)
+    .volatile()
+    .description('GIF height in pixels (even, 240–1440)'),
+  maxOutputBytes: z
+    .number()
+    .step(1)
+    .min(MIN_OUTPUT_BYTES)
+    .max(HARD_MAX_OUTPUT_BYTES)
+    .default(DEFAULT_CONFIG.maxOutputBytes)
+    .volatile()
+    .description('Maximum GIF file size in bytes'),
+  frameRate: z
+    .number()
+    .step(1)
+    .min(MIN_OUTPUT_FPS)
+    .max(MAX_OUTPUT_FPS)
+    .default(OUTPUT_FPS)
+    .volatile()
+    .description('GIF frame rate in fps (10–30)'),
+  maxDurationSeconds: z
+    .number()
+    .step(1)
+    .min(1)
+    .max(MAX_DURATION_SECONDS)
+    .default(DEFAULT_CONFIG.maxDurationSeconds)
+    .description('Maximum recording duration in seconds'),
+  maxConcurrentRecordings: z
+    .number()
+    .step(1)
+    .min(1)
+    .max(2)
+    .default(DEFAULT_CONFIG.maxConcurrentRecordings)
+    .description('Maximum concurrent recordings per Host'),
+  maxStagingBytes: z
+    .number()
+    .step(1)
+    .min(1_048_576)
+    .max(1_073_741_824)
+    .default(DEFAULT_CONFIG.maxStagingBytes)
+    .description('Maximum lossless staging bytes per recording'),
+  maxCapturePixels: z
+    .number()
+    .step(1)
+    .min(1)
+    .max(8_294_400)
+    .default(DEFAULT_CONFIG.maxCapturePixels)
+    .description('Maximum capture pixel area'),
+  preflightTimeoutMs: z
+    .number()
+    .step(1)
+    .min(1_000)
+    .max(60_000)
+    .default(DEFAULT_CONFIG.preflightTimeoutMs)
+    .description('Preview preflight timeout in milliseconds'),
+  finalizationTimeoutMs: z
+    .number()
+    .step(1)
+    .min(10_000)
+    .max(300_000)
+    .default(DEFAULT_CONFIG.finalizationTimeoutMs)
+    .description('GIF finalization timeout in milliseconds'),
+  maxEncodeAttempts: z
+    .number()
+    .step(1)
+    .min(1)
+    .max(36)
+    .default(DEFAULT_CONFIG.maxEncodeAttempts)
+    .description('Maximum GIF adaptation attempts'),
+  ffmpegPath: z.string().description('Optional explicit FFmpeg executable path override'),
+  gifskiPath: z.string().description('Optional explicit gifski executable path override'),
+})
+
+/** Cordis schema hook consumed by the Plugins page configuration form. */
+export const Config: ReturnType<typeof z.object> = configSchema

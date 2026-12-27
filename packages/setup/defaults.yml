@@ -51,9 +51,11 @@
     reconnectDelayMs: 1000
 - id: dsh-studio-computer-use-recorder
   config:
+    frameRate: 24
     maxDurationSeconds: 30
     maxOutputBytes: 20000000
-    maxOutputLongEdge: 1440
+    outputWidth: 720
+    outputHeight: 576
     maxConcurrentRecordings: 2
     maxStagingBytes: 1073741824
     maxCapturePixels: 8294400

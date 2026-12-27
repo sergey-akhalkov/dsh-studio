@@ -22,19 +22,33 @@ window.__ModuleLoader__.load({
     };
     var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
-    // packages/plugin-computer-use-recorder/src/client/index.ts
+    // packages/plugin-computer-use-recorder/src/client/index.tsx
     var index_exports = {};
     __export(index_exports, {
-      apply: () => apply
+      EN: () => EN,
+      NS: () => NS,
+      ROW_CONFIG_KEYS: () => ROW_CONFIG_KEYS,
+      RU: () => RU,
+      RecorderSettingsPage: () => RecorderSettingsPage,
+      apply: () => apply2,
+      inject: () => inject
     });
     module.exports = __toCommonJS(index_exports);
+    var import_react = require("react");
 
     // packages/plugin-computer-use-recorder/src/host/contracts.ts
     var REPORT_PATH = "/plugins/dsh-studio-computer-use-recorder/report";
     var REPORT_PROTOCOL = 1;
+    var OUTPUT_FPS = 24;
+    var MIN_OUTPUT_FPS = 10;
+    var MAX_OUTPUT_FPS = 30;
     var HARD_MAX_OUTPUT_BYTES = 2e7;
+    var MIN_OUTPUT_BYTES = 65536;
     var DEFAULT_MAX_DURATION_SECONDS = 30;
-    var DEFAULT_MAX_OUTPUT_LONG_EDGE = 1440;
+    var MIN_OUTPUT_EDGE = 240;
+    var MAX_OUTPUT_EDGE = 1440;
+    var DEFAULT_OUTPUT_WIDTH = 720;
+    var DEFAULT_OUTPUT_HEIGHT = 576;
     var DEFAULT_MAX_CONCURRENT = 2;
     var DEFAULT_MAX_STAGING_BYTES = 1073741824;
     var DEFAULT_MAX_CAPTURE_PIXELS = 8294400;
@@ -44,9 +58,11 @@ window.__ModuleLoader__.load({
     var MIN_PREFLIGHT_MS = 2e3;
     var RUNTIME_MAX_BYTES = 16 * 1024 * 1024;
     var DEFAULT_CONFIG = Object.freeze({
+      frameRate: OUTPUT_FPS,
       maxDurationSeconds: DEFAULT_MAX_DURATION_SECONDS,
       maxOutputBytes: HARD_MAX_OUTPUT_BYTES,
-      maxOutputLongEdge: DEFAULT_MAX_OUTPUT_LONG_EDGE,
+      outputWidth: DEFAULT_OUTPUT_WIDTH,
+      outputHeight: DEFAULT_OUTPUT_HEIGHT,
       maxConcurrentRecordings: DEFAULT_MAX_CONCURRENT,
       maxStagingBytes: DEFAULT_MAX_STAGING_BYTES,
       maxCapturePixels: DEFAULT_MAX_CAPTURE_PIXELS,
@@ -55,7 +71,7 @@ window.__ModuleLoader__.load({
       maxEncodeAttempts: DEFAULT_MAX_ENCODE_ATTEMPTS
     });
 
-    // packages/plugin-computer-use-recorder/src/client/index.ts
+    // packages/plugin-computer-use-recorder/src/client/observer.ts
     var telemetry = /* @__PURE__ */ new WeakMap();
     var selectors = /* @__PURE__ */ new WeakMap();
     var selectorCounter = 0;
@@ -256,6 +272,382 @@ window.__ModuleLoader__.load({
       };
       if (typeof ctx.effect === "function") ctx.effect(() => stop);
       else window.addEventListener("beforeunload", stop, { once: true });
+    }
+
+    // packages/plugin-computer-use-recorder/src/client/settings.ts
+    function isRecord(value) {
+      return typeof value === "object" && value !== null && !Array.isArray(value);
+    }
+    function formatWeight(bytes) {
+      return String(Number((bytes / 1e6).toFixed(4)));
+    }
+    function numericField(record, key, fallback) {
+      const value = record[key];
+      return typeof value === "number" && Number.isFinite(value) ? String(value) : String(fallback);
+    }
+    function draftFromValues(value) {
+      const record = isRecord(value) ? value : {};
+      return {
+        width: numericField(record, "outputWidth", DEFAULT_OUTPUT_WIDTH),
+        height: numericField(record, "outputHeight", DEFAULT_OUTPUT_HEIGHT),
+        weight: typeof record.maxOutputBytes === "number" && Number.isFinite(record.maxOutputBytes) ? formatWeight(record.maxOutputBytes) : formatWeight(DEFAULT_CONFIG.maxOutputBytes),
+        frameRate: numericField(record, "frameRate", DEFAULT_CONFIG.frameRate)
+      };
+    }
+    function weightBytes(draft) {
+      const weight = draft.weight.trim().replace(",", ".");
+      if (!/^\d+(?:\.\d+)?$/u.test(weight)) return void 0;
+      const mb = Number(weight);
+      if (!Number.isFinite(mb)) return void 0;
+      const bytes = Math.round(mb * 1e6);
+      return bytes >= MIN_OUTPUT_BYTES && bytes <= HARD_MAX_OUTPUT_BYTES ? bytes : void 0;
+    }
+    function evenEdgeInvalid(value) {
+      const number = Number(value);
+      return !/^\d+$/u.test(value) || !Number.isSafeInteger(number) || number < MIN_OUTPUT_EDGE || number > MAX_OUTPUT_EDGE || number % 2 !== 0;
+    }
+    function validateRecorderSettings(draft) {
+      const errors = {};
+      if (evenEdgeInvalid(draft.width.trim())) errors.width = true;
+      if (evenEdgeInvalid(draft.height.trim())) errors.height = true;
+      if (weightBytes(draft) === void 0) errors.weight = true;
+      const frameRate = draft.frameRate.trim();
+      const frameRateNumber = Number(frameRate);
+      if (!/^\d+$/u.test(frameRate) || !Number.isSafeInteger(frameRateNumber) || frameRateNumber < MIN_OUTPUT_FPS || frameRateNumber > MAX_OUTPUT_FPS) {
+        errors.frameRate = true;
+      }
+      return errors;
+    }
+    function buildRecorderSettingsOps(draft, initial = draftFromValues({})) {
+      const errors = validateRecorderSettings(draft);
+      if (Object.keys(errors).length > 0) return { ok: false, errors };
+      const ops = [];
+      const width = Number(draft.width.trim());
+      if (width !== Number(initial.width.trim())) {
+        ops.push({ op: "set", path: ["outputWidth"], value: width });
+      }
+      const height = Number(draft.height.trim());
+      if (height !== Number(initial.height.trim())) {
+        ops.push({ op: "set", path: ["outputHeight"], value: height });
+      }
+      const bytes = weightBytes(draft);
+      if (bytes !== weightBytes(initial)) {
+        ops.push({ op: "set", path: ["maxOutputBytes"], value: bytes });
+      }
+      const frameRate = Number(draft.frameRate.trim());
+      if (frameRate !== Number(initial.frameRate.trim())) {
+        ops.push({ op: "set", path: ["frameRate"], value: frameRate });
+      }
+      return { ok: true, ops };
+    }
+    function sameRecorderSettingsDraft(left, right) {
+      return left.width.trim() === right.width.trim() && left.height.trim() === right.height.trim() && left.weight.trim() === right.weight.trim() && left.frameRate.trim() === right.frameRate.trim();
+    }
+
+    // packages/plugin-computer-use-recorder/src/client/index.tsx
+    var import_jsx_runtime = require("react/jsx-runtime");
+    var inject = ["slots", "locale"];
+    var NS = "dsh-studio-computer-use-recorder-settings";
+    var ROW_CONFIG_KEYS = [
+      "@dsh-studio/setup#dsh-studio-computer-use-recorder",
+      "@dsh-studio/plugin-computer-use-recorder#dsh-studio-computer-use-recorder"
+    ];
+    var EN = {
+      summary: "Resolution, file size, and frame rate for Computer Use recordings.",
+      intro: "Recording settings for the Computer Use plugin. Saved values apply to new recordings without restarting DSH.",
+      resolution: "Resolution",
+      width: "Width, px",
+      widthHint: "GIF width in pixels, even number from 240 to 1440. Default: 720.",
+      height: "Height, px",
+      heightHint: "GIF height in pixels, even number from 240 to 1440. Default: 576.",
+      weight: "File size",
+      weightHint: "Maximum GIF weight in megabytes, 0.1\u201320 MB. Default: 20 MB.",
+      frameRate: "Frame rate",
+      frameRateHint: "GIF frame rate from 10 to 30 fps. Default: 24 fps.",
+      save: "Save",
+      saving: "Saving\u2026",
+      discard: "Discard",
+      saved: "Saved. New recordings use these settings.",
+      saveFailed: "The Host refused the change. Check the values and that the profile is writable.",
+      unavailable: "The configuration form is not available. Reload the page and try again.",
+      loading: "Loading settings\u2026",
+      readOnly: "The profile is read-only; these settings cannot be changed here.",
+      note: "The GIF is rendered at the configured width \xD7 height; the DSH preview itself is not resized.",
+      "error.width": "Width must be an even integer from 240 to 1440 px.",
+      "error.height": "Height must be an even integer from 240 to 1440 px.",
+      "error.weight": "File size must be from 0.1 to 20 MB (for example 20 or 12.5).",
+      "error.frameRate": "Frame rate must be an integer from 10 to 30 fps."
+    };
+    var RU = {
+      summary: "\u0420\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u0435, \u0432\u0435\u0441 \u0438 \u0444\u0440\u0435\u0439\u043C\u0440\u0435\u0439\u0442 \u0437\u0430\u043F\u0438\u0441\u0435\u0439 Computer Use.",
+      intro: "\u041D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u0437\u0430\u043F\u0438\u0441\u0438 \u043F\u043B\u0430\u0433\u0438\u043D\u0430 Computer Use. \u0421\u043E\u0445\u0440\u0430\u043D\u0451\u043D\u043D\u044B\u0435 \u0437\u043D\u0430\u0447\u0435\u043D\u0438\u044F \u043F\u0440\u0438\u043C\u0435\u043D\u044F\u044E\u0442\u0441\u044F \u043A \u043D\u043E\u0432\u044B\u043C \u0437\u0430\u043F\u0438\u0441\u044F\u043C \u0431\u0435\u0437 \u043F\u0435\u0440\u0435\u0437\u0430\u043F\u0443\u0441\u043A\u0430 DSH.",
+      resolution: "\u0420\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u0435",
+      width: "\u0428\u0438\u0440\u0438\u043D\u0430, px",
+      widthHint: "\u0428\u0438\u0440\u0438\u043D\u0430 GIF \u0432 \u043F\u0438\u043A\u0441\u0435\u043B\u044F\u0445, \u0447\u0451\u0442\u043D\u043E\u0435 \u0447\u0438\u0441\u043B\u043E \u043E\u0442 240 \u0434\u043E 1440. \u041F\u043E \u0443\u043C\u043E\u043B\u0447\u0430\u043D\u0438\u044E: 720.",
+      height: "\u0412\u044B\u0441\u043E\u0442\u0430, px",
+      heightHint: "\u0412\u044B\u0441\u043E\u0442\u0430 GIF \u0432 \u043F\u0438\u043A\u0441\u0435\u043B\u044F\u0445, \u0447\u0451\u0442\u043D\u043E\u0435 \u0447\u0438\u0441\u043B\u043E \u043E\u0442 240 \u0434\u043E 1440. \u041F\u043E \u0443\u043C\u043E\u043B\u0447\u0430\u043D\u0438\u044E: 576.",
+      weight: "\u0412\u0435\u0441 \u0444\u0430\u0439\u043B\u0430",
+      weightHint: "\u041C\u0430\u043A\u0441\u0438\u043C\u0430\u043B\u044C\u043D\u044B\u0439 \u0432\u0435\u0441 GIF \u0432 \u043C\u0435\u0433\u0430\u0431\u0430\u0439\u0442\u0430\u0445, 0,1\u201320 \u041C\u0411. \u041F\u043E \u0443\u043C\u043E\u043B\u0447\u0430\u043D\u0438\u044E: 20 \u041C\u0411.",
+      frameRate: "\u041A\u0430\u0434\u0440\u043E\u0432 \u0432 \u0441\u0435\u043A\u0443\u043D\u0434\u0443",
+      frameRateHint: "\u0424\u0440\u0435\u0439\u043C\u0440\u0435\u0439\u0442 GIF \u043E\u0442 10 \u0434\u043E 30 fps. \u041F\u043E \u0443\u043C\u043E\u043B\u0447\u0430\u043D\u0438\u044E: 24 fps.",
+      save: "\u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C",
+      saving: "\u0421\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u0438\u0435\u2026",
+      discard: "\u0421\u0431\u0440\u043E\u0441\u0438\u0442\u044C",
+      saved: "\u0421\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u043E. \u041D\u043E\u0432\u044B\u0435 \u0437\u0430\u043F\u0438\u0441\u0438 \u0438\u0441\u043F\u043E\u043B\u044C\u0437\u0443\u044E\u0442 \u044D\u0442\u0438 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438.",
+      saveFailed: "Host \u043E\u0442\u043A\u043B\u043E\u043D\u0438\u043B \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u0435. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u0437\u043D\u0430\u0447\u0435\u043D\u0438\u044F \u0438 \u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E\u0441\u0442\u044C \u043F\u0440\u043E\u0444\u0438\u043B\u044F \u0434\u043B\u044F \u0437\u0430\u043F\u0438\u0441\u0438.",
+      unavailable: "\u0424\u043E\u0440\u043C\u0430 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043A \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u0430. \u041E\u0431\u043D\u043E\u0432\u0438\u0442\u0435 \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0443 \u0438 \u043F\u043E\u043F\u0440\u043E\u0431\u0443\u0439\u0442\u0435 \u0441\u043D\u043E\u0432\u0430.",
+      loading: "\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043A\u2026",
+      readOnly: "\u041F\u0440\u043E\u0444\u0438\u043B\u044C \u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D \u0442\u043E\u043B\u044C\u043A\u043E \u0434\u043B\u044F \u0447\u0442\u0435\u043D\u0438\u044F; \u0438\u0437\u043C\u0435\u043D\u0438\u0442\u044C \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u0437\u0434\u0435\u0441\u044C \u043D\u0435\u043B\u044C\u0437\u044F.",
+      note: "GIF \u0444\u043E\u0440\u043C\u0438\u0440\u0443\u0435\u0442\u0441\u044F \u0432 \u0437\u0430\u0434\u0430\u043D\u043D\u043E\u043C \u0440\u0430\u0437\u043C\u0435\u0440\u0435 \u0448\u0438\u0440\u0438\u043D\u0430 \xD7 \u0432\u044B\u0441\u043E\u0442\u0430; \u0441\u0430\u043C\u043E \u043F\u0440\u0435\u0432\u044C\u044E DSH \u043D\u0435 \u0438\u0437\u043C\u0435\u043D\u044F\u0435\u0442\u0441\u044F.",
+      "error.width": "\u0428\u0438\u0440\u0438\u043D\u0430 \u0434\u043E\u043B\u0436\u043D\u0430 \u0431\u044B\u0442\u044C \u0447\u0451\u0442\u043D\u044B\u043C \u0446\u0435\u043B\u044B\u043C \u0447\u0438\u0441\u043B\u043E\u043C \u043E\u0442 240 \u0434\u043E 1440 px.",
+      "error.height": "\u0412\u044B\u0441\u043E\u0442\u0430 \u0434\u043E\u043B\u0436\u043D\u0430 \u0431\u044B\u0442\u044C \u0447\u0451\u0442\u043D\u044B\u043C \u0446\u0435\u043B\u044B\u043C \u0447\u0438\u0441\u043B\u043E\u043C \u043E\u0442 240 \u0434\u043E 1440 px.",
+      "error.weight": "\u0412\u0435\u0441 \u0444\u0430\u0439\u043B\u0430 \u0434\u043E\u043B\u0436\u0435\u043D \u0431\u044B\u0442\u044C \u043E\u0442 0,1 \u0434\u043E 20 \u041C\u0411 (\u043D\u0430\u043F\u0440\u0438\u043C\u0435\u0440 20 \u0438\u043B\u0438 12,5).",
+      "error.frameRate": "\u0424\u0440\u0435\u0439\u043C\u0440\u0435\u0439\u0442 \u0434\u043E\u043B\u0436\u0435\u043D \u0431\u044B\u0442\u044C \u0446\u0435\u043B\u044B\u043C \u0447\u0438\u0441\u043B\u043E\u043C \u043E\u0442 10 \u0434\u043E 30 fps."
+    };
+    var CSS = `
+    .dsh-recorder-settings { display: flex; flex-direction: column; gap: 18px; max-width: 720px; color: var(--dsw-alias-label-primary); font-size: 13px; }
+    .dsh-recorder-settings__intro { margin: 0; color: var(--dsw-alias-label-secondary); line-height: 1.5; }
+    .dsh-recorder-settings__field { display: flex; flex-direction: column; gap: 6px; }
+    .dsh-recorder-settings__label { color: var(--dsw-alias-label-primary); font-weight: 600; }
+    .dsh-recorder-settings__hint { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.45; }
+    .dsh-recorder-settings__input { box-sizing: border-box; width: 100%; min-height: 36px; padding: 7px 10px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font: inherit; outline: none; }
+    .dsh-recorder-settings__input:focus { border-color: var(--dsw-alias-brand-primary); box-shadow: 0 0 0 1px var(--dsw-alias-brand-primary); }
+    .dsh-recorder-settings__input[aria-invalid="true"] { border-color: var(--dsw-alias-state-error-primary); }
+    .dsh-recorder-settings__input:disabled { opacity: .6; cursor: not-allowed; }
+    .dsh-recorder-settings__error { margin: 0; color: var(--dsw-alias-state-error-primary); font-size: 12px; }
+    .dsh-recorder-settings__note { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; }
+    .dsh-recorder-settings__ok { margin: 0; color: var(--dsw-alias-state-success-primary); font-size: 12px; }
+    .dsh-recorder-settings__actions { display: flex; align-items: center; gap: 8px; padding-top: 2px; }
+    .dsh-recorder-settings__button { min-height: 32px; padding: 6px 14px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); font: inherit; cursor: pointer; }
+    .dsh-recorder-settings__button:disabled { opacity: .5; cursor: not-allowed; }
+    .dsh-recorder-settings__button--primary { border-color: transparent; background: var(--dsw-alias-label-primary); color: var(--dsw-alias-bg-base); }
+    .dsh-recorder-settings__button:hover:not(:disabled) { filter: brightness(1.08); }
+    `;
+    var fallbackTranslate = (key) => EN[key] ?? key;
+    function FieldError({
+      field,
+      errors,
+      t
+    }) {
+      if (errors[field] !== true) return null;
+      return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-recorder-settings__error", role: "alert", children: t(`error.${field}`) });
+    }
+    function RecorderSettingsPage(props) {
+      const t = props.t ?? fallbackTranslate;
+      const form = props.form;
+      const state = form?.state;
+      const stableRevision = state?.revision;
+      const stableStatus = state?.status;
+      const [draft, setDraft] = (0, import_react.useState)(() => draftFromValues(state?.value));
+      const [errors, setErrors] = (0, import_react.useState)({});
+      const [saving, setSaving] = (0, import_react.useState)(false);
+      const [saved, setSaved] = (0, import_react.useState)(false);
+      const [failed, setFailed] = (0, import_react.useState)(false);
+      const lastRevision = (0, import_react.useRef)(/* @__PURE__ */ Symbol("initial"));
+      const id = (0, import_react.useId)();
+      (0, import_react.useEffect)(() => {
+        if (lastRevision.current === stableRevision) return;
+        lastRevision.current = stableRevision;
+        setDraft(draftFromValues(state?.value));
+        setErrors({});
+      }, [stableRevision, stableStatus]);
+      if (props.view === "summary") return t("summary");
+      if (form === void 0 || state === void 0 || form.mutate === void 0) {
+        return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-recorder-settings", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: CSS }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-recorder-settings__note", role: "status", children: t("unavailable") })
+        ] });
+      }
+      if (stableStatus === "loading") {
+        return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-recorder-settings", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: CSS }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-recorder-settings__note", role: "status", children: t("loading") })
+        ] });
+      }
+      if (stableStatus === "unavailable") {
+        return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-recorder-settings", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: CSS }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-recorder-settings__note", role: "status", children: t("unavailable") })
+        ] });
+      }
+      const writable = state.writable !== false;
+      const initialDraft = draftFromValues(state.value);
+      const dirty = !sameRecorderSettingsDraft(draft, initialDraft);
+      const disabled = saving || !writable;
+      const updateDraft = (field, value) => {
+        setDraft((current) => ({ ...current, [field]: value }));
+        setErrors((current) => {
+          if (current[field] === void 0) return current;
+          const next = { ...current };
+          delete next[field];
+          return next;
+        });
+        setSaved(false);
+        setFailed(false);
+      };
+      const discard = () => {
+        setDraft(initialDraft);
+        setErrors({});
+        setSaved(false);
+        setFailed(false);
+      };
+      const save = async () => {
+        const built = buildRecorderSettingsOps(draft, initialDraft);
+        if (!built.ok) {
+          setErrors(built.errors);
+          setSaved(false);
+          setFailed(false);
+          return;
+        }
+        setErrors({});
+        setSaving(true);
+        setSaved(false);
+        setFailed(false);
+        try {
+          const accepted = await form.mutate?.(built.ops, state.revision);
+          if (accepted === true) setSaved(true);
+          else setFailed(true);
+        } catch {
+          setFailed(true);
+        } finally {
+          setSaving(false);
+        }
+      };
+      const fieldId = (field) => `${id}-${field}`;
+      const errorField = (field) => errors[field] === true;
+      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-recorder-settings", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: CSS }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-recorder-settings__intro", children: t("intro") }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-recorder-settings__field", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", { className: "dsh-recorder-settings__label", htmlFor: fieldId("width"), children: t("width") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "input",
+            {
+              id: fieldId("width"),
+              className: "dsh-recorder-settings__input",
+              type: "text",
+              inputMode: "numeric",
+              spellCheck: false,
+              value: draft.width,
+              disabled,
+              "aria-invalid": errorField("width"),
+              "aria-describedby": `${fieldId("width")}-hint`,
+              onChange: (event) => updateDraft("width", event.target.value)
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { id: `${fieldId("width")}-hint`, className: "dsh-recorder-settings__hint", children: t("widthHint") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FieldError, { field: "width", errors, t })
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-recorder-settings__field", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", { className: "dsh-recorder-settings__label", htmlFor: fieldId("height"), children: t("height") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "input",
+            {
+              id: fieldId("height"),
+              className: "dsh-recorder-settings__input",
+              type: "text",
+              inputMode: "numeric",
+              spellCheck: false,
+              value: draft.height,
+              disabled,
+              "aria-invalid": errorField("height"),
+              "aria-describedby": `${fieldId("height")}-hint`,
+              onChange: (event) => updateDraft("height", event.target.value)
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { id: `${fieldId("height")}-hint`, className: "dsh-recorder-settings__hint", children: t("heightHint") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FieldError, { field: "height", errors, t })
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-recorder-settings__field", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", { className: "dsh-recorder-settings__label", htmlFor: fieldId("weight"), children: t("weight") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "input",
+            {
+              id: fieldId("weight"),
+              className: "dsh-recorder-settings__input",
+              type: "text",
+              inputMode: "decimal",
+              spellCheck: false,
+              value: draft.weight,
+              disabled,
+              "aria-invalid": errorField("weight"),
+              "aria-describedby": `${fieldId("weight")}-hint`,
+              onChange: (event) => updateDraft("weight", event.target.value)
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { id: `${fieldId("weight")}-hint`, className: "dsh-recorder-settings__hint", children: t("weightHint") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FieldError, { field: "weight", errors, t })
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-recorder-settings__field", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", { className: "dsh-recorder-settings__label", htmlFor: fieldId("frameRate"), children: t("frameRate") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "input",
+            {
+              id: fieldId("frameRate"),
+              className: "dsh-recorder-settings__input",
+              type: "text",
+              inputMode: "numeric",
+              spellCheck: false,
+              value: draft.frameRate,
+              disabled,
+              "aria-invalid": errorField("frameRate"),
+              "aria-describedby": `${fieldId("frameRate")}-hint`,
+              onChange: (event) => updateDraft("frameRate", event.target.value)
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { id: `${fieldId("frameRate")}-hint`, className: "dsh-recorder-settings__hint", children: t("frameRateHint") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FieldError, { field: "frameRate", errors, t })
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-recorder-settings__note", children: t("note") }),
+        !writable ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-recorder-settings__note", role: "status", children: t("readOnly") }) : null,
+        saved ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-recorder-settings__ok", role: "status", children: t("saved") }) : null,
+        failed ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-recorder-settings__error", role: "alert", children: t("saveFailed") }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-recorder-settings__actions", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "button",
+            {
+              type: "button",
+              className: "dsh-recorder-settings__button dsh-recorder-settings__button--primary",
+              disabled: disabled || !dirty,
+              onClick: () => {
+                void save();
+              },
+              children: saving ? t("saving") : t("save")
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "button",
+            {
+              type: "button",
+              className: "dsh-recorder-settings__button",
+              disabled: disabled || !dirty,
+              onClick: discard,
+              children: t("discard")
+            }
+          )
+        ] })
+      ] });
+    }
+    function apply2(ctx) {
+      apply(ctx);
+      const slots = ctx.get("slots");
+      const locale = ctx.get("locale");
+      if (slots === void 0 || locale === void 0) return;
+      ctx.effect(() => locale.register(NS, "en", EN));
+      ctx.effect(() => locale.register(NS, "ru", RU));
+      ctx.effect(
+        () => slots.inject("plugins.row.config", () => {
+          const disposers = ROW_CONFIG_KEYS.map(
+            (key) => slots.register(
+              { name: "plugins.row.config", key, locale: NS },
+              (props) => RecorderSettingsPage(props)
+            )
+          );
+          return () => {
+            for (const dispose of disposers) dispose();
+          };
+        })
+      );
     }
     return module.exports;
   },

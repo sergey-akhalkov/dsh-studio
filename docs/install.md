@@ -850,7 +850,9 @@ for the invoking session must stay visible, unobscured, out of hover/focus and
 geometrically stable during recording. Other platforms report unavailable. FFmpeg with
 `gfxcapture`, gifski and the window locator must be present in the package runtime
 directory; recording reports `runtime_unavailable` rather than downloading them at
-recording time. See [plugins](plugins.md#computer-use-recorder).
+recording time. In **Settings → Plugins → Computer Use recorder**, set the GIF width and
+height (default 720×576), maximum weight (default 20 MB, cap 20,000,000 bytes), and frame
+rate (default 24 fps, 10–30). See [plugins](plugins.md#computer-use-recorder).
 
 ## What is not included
 

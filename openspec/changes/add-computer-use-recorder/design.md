@@ -41,7 +41,7 @@ The selected design follows from those facts. Reliable session mapping, complete
 
 - Preserve the visible preview composition, including pointer travel, single and double clicks, drag feedback, scroll-related feedback, and reduced-motion/static presentation.
 - Capture continuously between successful start and explicit stop, including pauses between Computer Use calls within the same turn.
-- Produce a 25 fps logical timeline and a GIF no larger than 20,000,000 bytes.
+- Produce a configurable logical timeline (default 24 fps, 10–30), default 720×576 output, and a GIF no larger than 20,000,000 bytes; expose these controls in the plugin's own Configure page.
 - Keep every persistent media intermediate restricted to the preview picture.
 - Use normal plugin integration and setup/profile configuration with no DSH source changes.
 - Reject uncertain ownership, unsupported layouts, or capture restrictions rather than recording an unintended source; tolerate presentation cadence dips.
@@ -61,7 +61,7 @@ The selected design follows from those facts. Reliable session mapping, complete
 
 Use this pipeline:
 
-`DSH Desktop window → FFmpeg gfxcapture/WGC → fixed preview crop → 25 fps FFV1/Matroska staging → FFmpeg spatial conversion/Y4M pipe → gifski → independent validation → GIF and metadata`
+`DSH Desktop window → FFmpeg gfxcapture/WGC → fixed preview crop → configured-fps FFV1/Matroska staging → FFmpeg spatial conversion/Y4M pipe → gifski → independent validation → GIF and metadata`
 
 WGC records the window's rendered pixels. Within the preview picture, those pixels already combine the video and the React/CSS pointer and interaction layers. The recorder therefore preserves the built-in presentation without recreating its animation logic.
 
@@ -147,7 +147,7 @@ A visible caption intersects the picture and cannot be removed by a rectangular 
 - If hover or focus reveals chrome, fail and discard unpublished output.
 - Do not hide chrome with injected CSS or crop away the application's lower content.
 
-Preview dimensions are a source-quality limit. The skill recommends enlarging the preview toward its 720 CSS-pixel maximum before starting. The default 360 CSS-pixel preview may make text difficult to read. Physical pixels depend on scaling, and upscaling cannot restore detail absent from the preview.
+Preview dimensions are a source-quality limit. The skill recommends enlarging the preview toward its 720 CSS-pixel maximum before starting, while the encoded GIF uses its own width×height (default 720×576, configurable even edges 240–1440). The default 360 CSS-pixel preview may make text difficult to read. Physical pixels depend on scaling, and upscaling cannot restore detail absent from the preview.
 
 ### 5. Require visibility and continuous health
 
@@ -196,9 +196,9 @@ Keep the existing lifetime timers. Recording is scoped to one open turn and fail
 
 Profile overrides retain precedence. Standalone installation documents the same prerequisite but does not insert a foreign app-cast row through the plugin fragment. Status reports effective cadence/configuration when available. A profile retaining 15 fps remains eligible; low cadence or gaps never reject a preview or destroy a recording.
 
-### 7. Preserve a genuine 25 fps timeline
+### 7. Preserve a genuine configurable timeline
 
-Set capture's maximum rate to 25 and establish a constant 25 fps staging timeline. Use monotonic timing; each logical output frame represents 40 ms, which GIF can express exactly in centiseconds.
+Set capture's maximum rate, FFmpeg `fps`/`-r`, gifski `--fps` and the staging timeline to the configured frame rate (default 24 fps, range 10–30). Use monotonic timing; each logical output frame represents 1000/fps ms, with gifski's 10 ms GIF delays representing fractional rates such as 24 fps as a variable centisecond pattern.
 
 Distinguish three measurements:
 
@@ -208,21 +208,21 @@ Distinguish three measurements:
 
 A configured frame rate or an FFmpeg output counter alone proves neither of the first two.
 
-Observe video-frame metadata for status and metadata rather than counting changes in image pixels: identical content can be delivered in valid successive samples. The setup configures app-cast at 30 fps and the output timeline defaults to 25 fps (at least 24 fps).
+Observe video-frame metadata for status and metadata rather than counting changes in image pixels: identical content can be delivered in valid successive samples. The setup configures app-cast at 30 fps and the output timeline defaults to 24 fps (range 10–30, editable in the plugin's Configure page).
 
 Do not impose hard cadence thresholds. Low cadence, presentation gaps or a transient renderer stall while an agent turn streams MUST NOT make a visible preview ineligible, abort an active take or fail finalization. Keep the rolling reports for visibility, chrome/occlusion, geometry, renderer liveness and observed cadence metadata. Finalization fails only when the preview is missing, hidden, obscured, moved/resized or no longer streaming.
 
-Repeated pixels are valid for static content. Normal sampling of a healthy 30 fps preview into 25 fps is also valid. Repeating stale frames to conceal a stalled source, deleting slow intervals, or speeding playback is not.
+Repeated pixels are valid for static content. Normal sampling of a healthy 30 fps preview into the configured frame rate is also valid. Repeating stale frames to conceal a stalled source, deleting slow intervals, or speeding playback is not.
 
 FFmpeg's duplicate-frame behavior must be explicitly understood for the pinned build. Do not count synthetic startup black frames as successful capture. Start the recording interval only after preflight and the first valid cropped frame. The tool returns that actual start time.
 
-Stop ends at the next 40 ms timeline boundary. Playback duration must match the admitted interval within one frame. Do not add a final-frame hold, omit thinking pauses, or concatenate separate recording blocks.
+Stop ends at the next configured frame boundary. Playback duration must match the admitted interval within one configured frame period. Do not add a final-frame hold, omit thinking pauses, or concatenate separate recording blocks.
 
 Acceptance uses timed moving fixtures, not only file headers: inspect decoded GIFs for pointer movement, clicks, double clicks, drags, scrolling, and static/reduced-motion feedback.
 
 ### 8. Stage losslessly and adapt only spatial properties
 
-Write cropped 25 fps video to FFV1 in Matroska using a lossless pixel format supported by the qualified build. Keep all timestamps and the full admitted duration. No PNG/JPEG frame files or screenshot attachment pipeline is involved.
+Write cropped configured-fps video to FFV1 in Matroska using a lossless pixel format supported by the qualified build. Keep all timestamps and the full admitted duration. No PNG/JPEG frame files or screenshot attachment pipeline is involved.
 
 On stop:
 
@@ -236,18 +236,18 @@ On stop:
 
 Use a bounded spatial ladder:
 
-- Begin at the smaller of the captured physical long edge and 1440 pixels.
+- Begin at the configured output width×height (default 720×576), exactly as selected in plugin settings.
 - Try each distinct dimension at multipliers `1.0`, `0.85`, `0.70`, `0.55`, `0.40`, and finally a 240-pixel long edge.
 - At each dimension try spatial/lossy quality levels 100, 90, and 80.
 - Keep motion quality at its maximum so adaptation does not intentionally smear interaction motion.
 - Set dimensions explicitly rather than relying on gifski's automatic resizing.
-- Never change the 25 fps timeline or recording duration between attempts.
+- Never change the configured fps timeline or recording duration between attempts.
 
 This gives at most 18 attempts. Try the highest-resolution candidates first. Every attempt starts from lossless staging, never from a previous GIF.
 
 The quality ladder is a design policy, not a measured guarantee of readability or successful size fitting. Candidate validation and acceptance fixtures must verify preservation of small pointer/click features. If the full recording cannot fit within the quality floor, attempt bound, and encoding deadline, return `size_budget_unreachable` or the applicable failure. Return no shortened or oversized GIF.
 
-A GIF encoder may coalesce visually identical frames. Independent validation expands their durations onto the 40 ms logical grid and verifies equivalent playback coverage. Coalescing identical holds is not permission to remove changing frames or lower effective animation cadence.
+A GIF encoder may coalesce visually identical frames and represent a fractional frame period with a variable centisecond delay pattern. Independent validation expands their durations onto the configured logical grid and verifies equivalent playback coverage. Coalescing identical holds is not permission to remove changing frames or lower the configured effective animation frame rate.
 
 The final byte limit is exactly 20,000,000 bytes, including all GIF headers, extensions, image data, and trailer. No estimate or encoder progress value substitutes for the closed-file measurement.
 
@@ -276,10 +276,11 @@ Defaults and hard bounds:
 
 | Setting | Default | Bound |
 | --- | --- | --- |
-| `fps` | 25 | Fixed; no per-call override |
+| `frameRate` | 24 | Integer 10–30; volatile plugin setting; no per-call override |
 | `maxDurationSeconds` | 30 | Integer 1–60; calls may only lower the configured value |
-| `maxOutputBytes` | 20000000 | Integer 65536–20000000; calls may only lower it |
-| `maxOutputLongEdge` | 1440 | Integer 240–1440; never upscale |
+| `maxOutputBytes` | 20000000 | Integer 65536–20000000; volatile plugin setting (UI 0.1–20 MB); calls may only lower it |
+| `outputWidth` | 720 | Even integer 240–1440; volatile plugin setting |
+| `outputHeight` | 576 | Even integer 240–1440; volatile plugin setting |
 | `maxConcurrentRecordings` | 2 | Integer 1–2 per Host |
 | `maxStagingBytes` | 1073741824 | At most 1 GiB per recording |
 | `maxCapturePixels` | 8294400 | At most 8,294,400 cropped pixels per frame |
@@ -399,10 +400,10 @@ Future Windows acceptance uses a disposable DSH profile and sanitized applicatio
 - Crop accuracy at 100%, 125%, 150%, and 200% DPI, browser zoom, and multiple monitors.
 - Hidden, minimized, protected, dismissed, replaced, and internally obscured previews.
 - Hover/focus chrome and transient pointer-events-disabled overlays.
-- App-cast 15 fps and 30 fps previews, source stalls, and renderer throttling; low cadence or gaps never reject a preview or destroy a take, and the output timeline stays at least 24 fps (25 fps by default).
+- App-cast 15 fps and 30 fps previews, source stalls, and renderer throttling; low cadence or gaps never reject a preview or destroy a take, and the output timeline stays at the configured frame rate (24 fps by default).
 - Continuous recording across Computer Use call boundaries.
 - Decoded pointer travel, single/double clicks, drag, scroll, and reduced-motion/static feedback.
-- Full-duration 25 fps playback and measured output at or below 20,000,000 bytes.
+- Full-duration configured-fps playback, default 720×576 output, and measured output at or below 20,000,000 bytes.
 - Spatial adaptation and explicit failure when no candidate fits.
 - Offline packaged runtimes and missing/corrupt runtime diagnostics.
 - Cancellation, limits, atomic storage, ownership, and cleanup.
@@ -420,7 +421,7 @@ Failure of a foundational acceptance gate blocks support or release. It does not
 - [DPI, zoom, or frame-origin error includes surrounding UI] → Validate physical transforms and crop fixtures before support is claimed.
 - [WGC or security policy blocks DSH capture] → Report unavailable without escalation, permission requests, or fallback.
 - [DOM observation misses transient composition changes] → Test supported overlay behavior and reject unknown layouts; never claim universal occlusion detection.
-- [App-cast defaults or profile overrides remain at 15 fps] → Ship 30 fps setup defaults, record measured cadence, and keep takes alive through dips; keep the output timeline at 25 fps.
+- [App-cast defaults or profile overrides remain at 15 fps] → Ship 30 fps setup defaults, record measured cadence, and keep takes alive through dips; keep the output timeline at the configured frame rate (24 fps by default).
 - [Preview timers or session navigation end the source] → Keep one-turn scope and fail without a partial artifact.
 - [Preview resolution limits readable evidence] → Recommend enlargement before recording and never claim raw application resolution.
 - [Spatial adaptation erases small feedback] → Keep motion quality high, enforce a quality floor, and inspect decoded acceptance fixtures and saved evidence.

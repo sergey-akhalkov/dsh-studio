@@ -1,6 +1,6 @@
 import { Window } from 'happy-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { apply } from '../src/client/index.js'
+import { apply } from '../src/client/observer.js'
 
 function previewMarkup(label = 'Demo · Window'): string {
   return `<section aria-label="${label}">

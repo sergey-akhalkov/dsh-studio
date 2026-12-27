@@ -1,25 +1,34 @@
 import { spawn } from 'node:child_process';
 import { readFile, stat, unlink } from 'node:fs/promises';
-import { FRAME_MS, OUTPUT_FPS, } from './contracts.js';
+import { frameDurationMs, OUTPUT_FPS, } from './contracts.js';
 import { RecorderError } from './errors.js';
 function even(value) {
     return Math.max(2, Math.round(value / 2) * 2);
 }
-export function candidateLadder(sourceWidth, sourceHeight, maxLongEdge, maxAttempts) {
-    const sourceLong = Math.max(sourceWidth, sourceHeight);
-    if (sourceLong <= 0)
+export function candidateLadder(outputWidth, outputHeight, maxAttempts) {
+    const baseWidth = even(outputWidth);
+    const baseHeight = even(outputHeight);
+    if (baseWidth < 2 || baseHeight < 2)
         return [];
-    const initial = Math.min(sourceLong, maxLongEdge);
     const multipliers = [1, 0.85, 0.7, 0.55, 0.4];
-    const longEdges = multipliers.map((value) => even(initial * value));
-    if (initial >= 240)
-        longEdges.push(240);
-    const uniqueEdges = [...new Set(longEdges.filter((value) => value >= 2 && value <= initial))];
+    const sizes = multipliers.map((value) => ({
+        width: even(baseWidth * value),
+        height: even(baseHeight * value),
+    }));
+    const floorScale = 240 / Math.max(baseWidth, baseHeight);
+    sizes.push({
+        width: even(baseWidth * floorScale),
+        height: even(baseHeight * floorScale),
+    });
+    const seen = new Set();
     const candidates = [];
-    for (const edge of uniqueEdges) {
-        const scale = edge / sourceLong;
-        const width = even(sourceWidth * scale);
-        const height = even(sourceHeight * scale);
+    for (const { width, height } of sizes) {
+        if (width < 2 || height < 2 || width > baseWidth || height > baseHeight)
+            continue;
+        const key = `${width}x${height}`;
+        if (seen.has(key))
+            continue;
+        seen.add(key);
         for (const quality of [100, 90, 80]) {
             candidates.push({ width, height, quality });
             if (candidates.length >= maxAttempts)
@@ -41,10 +50,10 @@ export function buildCaptureArgs(hwnd, cropInput, stagePath, config) {
     const graph = [
         // The preview rectangle is in client-area coordinates, so decorations stay excluded (capture_border=0).
         // The visible capture frame is retained explicitly; no borderless-capture request is made.
-        `gfxcapture=hwnd=${hwnd}:max_framerate=${OUTPUT_FPS}:capture_cursor=0:capture_border=0:display_border=1:dup_frames=1`,
+        `gfxcapture=hwnd=${hwnd}:max_framerate=${config.frameRate}:capture_cursor=0:capture_border=0:display_border=1:dup_frames=1`,
         'hwdownload',
         'format=bgra',
-        `fps=${OUTPUT_FPS}`,
+        `fps=${config.frameRate}`,
         `crop=${crop.width}:${crop.height}:${crop.x}:${crop.y}`,
         'format=yuv444p',
     ].join(',');
@@ -74,7 +83,7 @@ export function buildCaptureArgs(hwnd, cropInput, stagePath, config) {
         stagePath,
     ];
 }
-export function buildY4mArgs(stagePath, width, height, trimStartMs = 0) {
+export function buildY4mArgs(stagePath, width, height, trimStartMs = 0, fps = OUTPUT_FPS) {
     return [
         '-hide_banner',
         '-loglevel',
@@ -85,7 +94,7 @@ export function buildY4mArgs(stagePath, width, height, trimStartMs = 0) {
         '-vf',
         `scale=${width}:${height}:flags=lanczos`,
         '-r',
-        String(OUTPUT_FPS),
+        String(fps),
         '-pix_fmt',
         'yuv444p',
         '-f',
@@ -101,7 +110,8 @@ export function parseBlackIntervals(stderr) {
     }
     return intervals;
 }
-export async function inspectStage(runner, ffmpeg, stagePath) {
+export async function inspectStage(runner, ffmpeg, stagePath, fps = OUTPUT_FPS) {
+    const frameMs = frameDurationMs(fps);
     let stderr;
     try {
         const result = await runner.run(ffmpeg, [
@@ -124,10 +134,10 @@ export async function inspectStage(runner, ffmpeg, stagePath) {
     const leading = parseBlackIntervals(stderr).find((item) => item.startMs <= 20);
     if (!leading || leading.endMs <= 0)
         return { durationMs, trimStartMs: 0, allBlack: false };
-    if (durationMs !== undefined && leading.endMs >= durationMs - FRAME_MS) {
+    if (durationMs !== undefined && leading.endMs >= durationMs - frameMs) {
         return { durationMs, trimStartMs: 0, allBlack: true };
     }
-    const trimStartMs = Math.max(FRAME_MS, Math.round(leading.endMs / FRAME_MS) * FRAME_MS);
+    const trimStartMs = Math.max(frameMs, Math.round(leading.endMs / frameMs) * frameMs);
     if (durationMs !== undefined && trimStartMs >= durationMs) {
         return { durationMs, trimStartMs: 0, allBlack: true };
     }
@@ -149,10 +159,10 @@ export async function probeStageDurationMs(runner, ffmpeg, stagePath) {
         return undefined;
     }
 }
-export function buildGifskiArgs(outputPath, width, height, quality) {
+export function buildGifskiArgs(outputPath, width, height, quality, fps = OUTPUT_FPS) {
     return [
         '--fps',
-        String(OUTPUT_FPS),
+        String(fps),
         '--quality',
         String(quality),
         '--motion-quality',
@@ -335,7 +345,8 @@ export class NativeEncoder {
         this.#pipeline = pipeline;
     }
     async encode(request) {
-        const candidates = candidateLadder(request.sourceWidth, request.sourceHeight, request.maxOutputLongEdge, request.maxAttempts);
+        const frameMs = frameDurationMs(request.frameRate);
+        const candidates = candidateLadder(request.outputWidth, request.outputHeight, request.maxAttempts);
         if (candidates.length === 0)
             throw new RecorderError('encoding_failed', 'No valid output dimension is available.');
         const attempts = [];
@@ -344,8 +355,8 @@ export class NativeEncoder {
             const remaining = deadline - Date.now();
             if (remaining <= 0)
                 throw new RecorderError('encoding_timeout', 'GIF finalization exceeded its deadline.');
-            const ffmpegArgs = buildY4mArgs(request.stagePath, candidate.width, candidate.height);
-            const gifskiArgs = buildGifskiArgs(request.outputPath, candidate.width, candidate.height, candidate.quality);
+            const ffmpegArgs = buildY4mArgs(request.stagePath, candidate.width, candidate.height, 0, request.frameRate);
+            const gifskiArgs = buildGifskiArgs(request.outputPath, candidate.width, candidate.height, candidate.quality, request.frameRate);
             const result = await (this.#pipeline
                 ? this.#pipeline(ffmpegArgs, gifskiArgs, Math.min(remaining, 60_000))
                 : runPipeline(request.ffmpeg, ffmpegArgs, request.gifski, gifskiArgs, Math.min(remaining, 60_000)));
@@ -368,9 +379,9 @@ export class NativeEncoder {
                     gif.width !== candidate.width ||
                     gif.height !== candidate.height ||
                     gif.imageBlocks < 1 ||
-                    gif.durationMs < FRAME_MS ||
+                    gif.durationMs < frameMs ||
                     gif.loopCount === 0 ||
-                    Math.abs(gif.durationMs - request.expectedDurationMs) > FRAME_MS) {
+                    Math.abs(gif.durationMs - request.expectedDurationMs) > frameMs) {
                     await unlink(request.outputPath).catch(() => undefined);
                     continue;
                 }

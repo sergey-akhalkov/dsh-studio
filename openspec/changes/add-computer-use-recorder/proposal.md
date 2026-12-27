@@ -10,11 +10,12 @@ This design-only revision was prepared by Codex under the user-selected Windows 
 
 - Add the Windows-only Host+Client `@dsh-studio/plugin-computer-use-recorder` bundle, with row `dsh-studio-computer-use-recorder`, enabled by default in the setup.
 - Capture the existing DSH Desktop window through Windows Graphics Capture and crop its visible preview picture, including the already rendered video and React/CSS pointer and interaction overlays.
-- Use continuous FFmpeg capture and lossless staging, followed by gifski encoding at a fixed 25 fps logical timeline.
+- Use continuous FFmpeg capture and lossless staging, followed by gifski encoding at a configurable logical timeline (default 24 fps, 10–30).
 - Enforce a hard output limit of 20,000,000 bytes through spatial adaptation. Never meet the limit by reducing frame rate, shortening coverage, accelerating playback, or omitting intervals.
 - Add one `computer_recording` lifecycle tool with start, status, stop, and cancel operations, session ownership, explicit target selection when needed, bounded concurrency, and safe local output.
 - Require an existing visible preview for the invoking session, a capturable DSH Desktop window, and stable unobscured preview geometry. Measure source cadence for status and metadata without hard rejection thresholds; fail closed only when structural prerequisites are lost.
 - Configure the shipped `app-cast` row to 30 fps through complete setup defaults. Preserve its other documented defaults and profile override precedence; do not modify DSH code or dynamically rewrite the profile.
+- Expose the recorder's own settings page in the Plugins UI for output width, height, maximum weight and frame rate, defaulting to 720×576, 20 MB and 24 fps.
 - Add the lazy `computer-use-recording` skill without an always-on prompt contribution.
 - Ship pinned media runtimes without install-time scripts or recording-time downloads.
 - Keep saving separate from publication authorization. A saved GIF does not authorize an upload, PR modification, commit, or release.

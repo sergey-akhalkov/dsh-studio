@@ -12,6 +12,7 @@ import { parseReport, ReportStore } from './report-store.js';
 import { PackagedRuntimeProvider } from './runtime.js';
 import { createRecorderSkillProvider } from './skill.js';
 import { createRecorderTool } from './tools.js';
+export { Config } from './config.js';
 export const name = PACKAGE_NAME;
 export const inject = ['tools', 'skills'];
 function json(res, status, value) {
@@ -90,18 +91,24 @@ function registerReportRoute(ctx, webServer, reports) {
 }
 /** Register the recorder tool, lazy skill, preview report sink, and lifecycle cleanup. */
 export function apply(ctx, rawConfig) {
-    let config;
-    try {
-        config = resolveConfig(rawConfig);
-    }
-    catch (error) {
-        config = resolveConfig({});
-        ctx.logger?.warn?.(`computer-use-recorder config ignored: ${error instanceof Error ? error.message : String(error)}`);
-    }
+    let warned = false;
+    const currentConfig = () => {
+        try {
+            return resolveConfig(rawConfig);
+        }
+        catch (error) {
+            if (!warned) {
+                warned = true;
+                ctx.logger?.warn?.(`computer-use-recorder config ignored: ${error instanceof Error ? error.message : String(error)}`);
+            }
+            return resolveConfig({});
+        }
+    };
+    const config = currentConfig();
     const packageDir = packageRootFrom(import.meta.url);
     const reports = new ReportStore();
     const manager = new RecordingManager({
-        config,
+        config: currentConfig,
         reports,
         locator: new WindowsNativeLocator(),
         runtime: new PackagedRuntimeProvider(packageDir, config),

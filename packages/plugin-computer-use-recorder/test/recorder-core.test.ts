@@ -3,8 +3,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, expect, it } from 'vitest'
-import { resolveConfig } from '../src/host/config.js'
-import type { ClientReport, NativeWindow } from '../src/host/contracts.js'
+import { Config, resolveConfig } from '../src/host/config.js'
+import type { ClientReport, NativeWindow, RecordingConfig } from '../src/host/contracts.js'
 import {
   buildCaptureArgs,
   buildGifskiArgs,
@@ -139,6 +139,7 @@ async function makeHarness(
     report?: ClientReport
     windows?: NativeWindow[]
     maxConcurrentRecordings?: number
+    config?: RecordingConfig | (() => RecordingConfig)
     encoder?: Encoder
     spawn?: (args: string[]) => SpawnedProcess
     run?: ProcessRunner['run']
@@ -231,12 +232,14 @@ async function makeHarness(
       }
     },
   }
-  const config = resolveConfig({
-    maxDurationSeconds: 30,
-    ...(options.maxConcurrentRecordings === undefined
-      ? {}
-      : { maxConcurrentRecordings: options.maxConcurrentRecordings }),
-  })
+  const config =
+    options.config ??
+    resolveConfig({
+      maxDurationSeconds: 30,
+      ...(options.maxConcurrentRecordings === undefined
+        ? {}
+        : { maxConcurrentRecordings: options.maxConcurrentRecordings }),
+    })
   const makeManager = (overrides: { encoder?: Encoder; report?: ClientReport } = {}) => {
     const chosenReport = overrides.report ?? storedReport
     const chosenReports = overrides.report
@@ -289,9 +292,27 @@ describe('recorder config and preview selection', () => {
   it('validates defaults and rejects limit increases', () => {
     const config = resolveConfig({})
     expect(config.maxOutputBytes).toBe(20_000_000)
+    expect(config.outputWidth).toBe(720)
+    expect(config.outputHeight).toBe(576)
+    expect(config.frameRate).toBe(24)
     expect(config.maxDurationSeconds).toBe(30)
     expect(() => resolveConfig({ maxOutputBytes: 20_000_001 })).toThrow()
     expect(() => resolveConfig({ maxDurationSeconds: 61 })).toThrow()
+    expect(() => resolveConfig({ frameRate: 31 })).toThrow(/frameRate must be an integer/)
+    expect(() => resolveConfig({ outputWidth: 721 })).toThrow(/even integer/)
+    expect(resolveConfig({ frameRate: 10 }).frameRate).toBe(10)
+    expect(
+      resolveConfig({
+        frameRate: { get: () => 20 },
+        outputWidth: { get: () => 1024 },
+        outputHeight: { get: () => 768 },
+      }).frameRate,
+    ).toBe(20)
+    const schemaDefaults = Config({})
+    expect(schemaDefaults.frameRate.get()).toBe(24)
+    expect(schemaDefaults.outputWidth.get()).toBe(720)
+    expect(schemaDefaults.outputHeight.get()).toBe(576)
+    expect(() => Config({ frameRate: 31 })).toThrow()
   })
 
   it('requires an explicit target when several previews are eligible', () => {
@@ -341,13 +362,24 @@ describe('media command construction and GIF validation', () => {
     expect(graph).toContain('capture_cursor=0')
     expect(graph).toContain('capture_border=0')
     expect(graph).toContain('display_border=1')
-    expect(graph).toContain('fps=25')
+    expect(graph).toContain('fps=24')
     expect(graph).toContain('crop=640:360:10:20')
     expect(args[args.indexOf('-t') + 1]).toBe('30')
-    const ladder = candidateLadder(1280, 720, 1440, 18)
-    expect(ladder[0]).toEqual({ width: 1280, height: 720, quality: 100 })
+    const twenty = buildCaptureArgs(
+      '4242',
+      { x: 10, y: 20, width: 640, height: 360 },
+      'stage.part',
+      resolveConfig({ frameRate: 20 }),
+    )
+    expect(twenty.join(' ')).toContain('max_framerate=20')
+    expect(twenty.join(' ')).toContain('fps=20')
+    expect(buildY4mArgs('stage.mkv', 640, 360, 0, 20)).toEqual(expect.arrayContaining(['-r', '20']))
+    const gifski20 = buildGifskiArgs('out.gif', 640, 360, 90, 20)
+    expect(gifski20[gifski20.indexOf('--fps') + 1]).toBe('20')
+    const ladder = candidateLadder(720, 576, 18)
+    expect(ladder[0]).toEqual({ width: 720, height: 576, quality: 100 })
     expect(ladder.length).toBeLessThanOrEqual(18)
-    expect(ladder.some((item) => item.width > 1280 || item.height > 720)).toBe(false)
+    expect(ladder.some((item) => item.width > 720 || item.height > 576)).toBe(false)
     expect(buildY4mArgs('stage.mkv', 640, 360)).toContain('scale=640:360:flags=lanczos')
     expect(buildGifskiArgs('out.gif', 640, 360, 90)).toContain('100')
     expect(parseFfmpegDurationMs('Duration: 00:00:02.04, start: 0.000000, bitrate: 1 kb/s')).toBe(
@@ -378,6 +410,7 @@ describe('media command construction and GIF validation', () => {
       ),
       'ffmpeg.exe',
       'stage.mkv',
+      25,
     )
     expect(partial).toEqual({ durationMs: 2000, trimStartMs: 160, allBlack: false })
     const all = await inspectStage(
@@ -432,7 +465,7 @@ describe('RecordingManager lifecycle', () => {
     expect(stopped.output?.gif).toContain(join('.dsh', 'design', 'recordings'))
     const metadata = JSON.parse(await readFile(stopped.output!.metadata!, 'utf8'))
     expect(metadata.captureMethod).toBe('wgc-dsh-preview')
-    expect(metadata.fps).toBe(25)
+    expect(metadata.fps).toBe(24)
     expect(metadata.bytes).toBe(stopped.output?.bytes)
     const serialized = JSON.stringify(metadata)
     expect(serialized).not.toContain('Demo · Window')
@@ -455,6 +488,57 @@ describe('RecordingManager lifecycle', () => {
     )
     expect(afterSave.state).toBe('saved')
     expect((await readFile(stopped.output!.gif!)).subarray(0, 3).toString()).toBe('GIF')
+  })
+
+  it('applies live settings changes to subsequent recordings', async () => {
+    let current = resolveConfig({
+      outputWidth: 720,
+      outputHeight: 576,
+      maxOutputBytes: 20_000_000,
+      frameRate: 24,
+    })
+    const harness = await makeHarness({ config: () => current })
+    const started = await harness.manager.execute(
+      { operation: 'start', requestId: 'live-settings-1' },
+      { agent: harness.agent },
+    )
+    expect(started.state).toBe('recording')
+    const first = await harness.manager.execute(
+      { operation: 'stop', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    expect(first.state).toBe('saved')
+    expect(harness.getEncoderRequest()).toMatchObject({
+      outputWidth: 720,
+      outputHeight: 576,
+      maxOutputBytes: 20_000_000,
+      frameRate: 24,
+    })
+    current = resolveConfig({
+      outputWidth: 1024,
+      outputHeight: 768,
+      maxOutputBytes: 5_000_000,
+      frameRate: 20,
+    })
+    const status = await harness.manager.execute({ operation: 'status' }, { agent: harness.agent })
+    expect(status.limits?.maxOutputBytes).toBe(5_000_000)
+    const second = await harness.manager.execute(
+      { operation: 'start', requestId: 'live-settings-2' },
+      { agent: harness.agent },
+    )
+    const stopped = await harness.manager.execute(
+      { operation: 'stop', recordingId: second.recordingId },
+      { agent: harness.agent },
+    )
+    expect(stopped.state).toBe('saved')
+    expect(harness.getEncoderRequest()).toMatchObject({
+      outputWidth: 1024,
+      outputHeight: 768,
+      maxOutputBytes: 5_000_000,
+      frameRate: 20,
+    })
+    const metadata = JSON.parse(await readFile(stopped.output!.metadata!, 'utf8'))
+    expect(metadata.fps).toBe(20)
   })
 
   it('rejects a foreign owner and cancels unfinished work', async () => {
@@ -605,8 +689,8 @@ describe('RecordingManager lifecycle', () => {
       { agent: harness.agent },
     )
     expect(stopped.state).toBe('saved')
-    expect(harness.getEncoderRequest()?.trimStartMs).toBe(160)
-    expect(harness.getEncoderRequest()?.expectedDurationMs).toBe(1840)
+    expect(harness.getEncoderRequest()?.trimStartMs).toBeCloseTo(166.6667, 3)
+    expect(harness.getEncoderRequest()?.expectedDurationMs).toBeCloseTo(1833.3333, 3)
   })
 
   it('rejects an all-black capture before invoking the encoder', async () => {

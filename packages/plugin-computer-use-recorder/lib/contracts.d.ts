@@ -7,12 +7,17 @@ export declare const PROVIDER_NAME = "dsh-studio-computer-use-recorder";
 export declare const REPORT_PATH = "/plugins/dsh-studio-computer-use-recorder/report";
 export declare const REPORT_PROTOCOL = 1;
 export declare const CAPTURE_METHOD = "wgc-dsh-preview";
-export declare const OUTPUT_FPS = 25;
-export declare const FRAME_MS = 40;
+export declare const OUTPUT_FPS = 24;
+export declare const MIN_OUTPUT_FPS = 10;
+export declare const MAX_OUTPUT_FPS = 30;
 export declare const HARD_MAX_OUTPUT_BYTES = 20000000;
+export declare const MIN_OUTPUT_BYTES = 65536;
 export declare const MAX_DURATION_SECONDS = 60;
 export declare const DEFAULT_MAX_DURATION_SECONDS = 30;
-export declare const DEFAULT_MAX_OUTPUT_LONG_EDGE = 1440;
+export declare const MIN_OUTPUT_EDGE = 240;
+export declare const MAX_OUTPUT_EDGE = 1440;
+export declare const DEFAULT_OUTPUT_WIDTH = 720;
+export declare const DEFAULT_OUTPUT_HEIGHT = 576;
 export declare const DEFAULT_MAX_CONCURRENT = 2;
 export declare const DEFAULT_MAX_STAGING_BYTES = 1073741824;
 export declare const DEFAULT_MAX_CAPTURE_PIXELS = 8294400;
@@ -22,6 +27,7 @@ export declare const DEFAULT_MAX_ENCODE_ATTEMPTS = 18;
 export declare const REPORT_LEASE_MS = 1000;
 export declare const MIN_PREFLIGHT_MS = 2000;
 export declare const RUNTIME_MAX_BYTES: number;
+export declare function frameDurationMs(frameRate: number): number;
 export interface PreviewRect {
     x: number;
     y: number;
@@ -83,9 +89,11 @@ export interface CaptureGeometry {
     sourceHeight: number;
 }
 export interface RecordingConfig {
+    frameRate: number;
     maxDurationSeconds: number;
     maxOutputBytes: number;
-    maxOutputLongEdge: number;
+    outputWidth: number;
+    outputHeight: number;
     maxConcurrentRecordings: number;
     maxStagingBytes: number;
     maxCapturePixels: number;
@@ -200,8 +208,10 @@ export interface EncodeRequest {
     sourceHeight: number;
     expectedDurationMs: number;
     trimStartMs: number;
+    frameRate: number;
     maxOutputBytes: number;
-    maxOutputLongEdge: number;
+    outputWidth: number;
+    outputHeight: number;
     maxAttempts: number;
     deadlineMs: number;
 }
@@ -249,7 +259,7 @@ export interface RuntimeProvider {
     platform: NodeJS.Platform;
 }
 export interface RecordingDeps {
-    config: RecordingConfig;
+    config: RecordingConfig | (() => RecordingConfig);
     locator: NativeLocator;
     runtime: RuntimeProvider;
     runner: ProcessRunner;
