@@ -26,6 +26,7 @@ describe('managed Explore guidance asset', () => {
     expect(guidance).toContain('complete usable Codex draft verbatim')
     expect(guidance).toContain('never attribute your merged synthesis or report to Codex')
     expect(guidance).toContain('read-only boundary forbidding implementation')
+    expect(guidance).toContain('grants no implementation or review approval')
     expect(guidance).toContain('`stop explore collaboration`')
     expect(guidance).toContain('`stop change delegation`')
     expect(guidance).toContain('`normal mode`')
@@ -49,6 +50,10 @@ describe('managed Explore guidance asset', () => {
   it('contains the optional report, prototype, confinement, verification, and reuse rules', () => {
     expect(guidance).toContain('compatible `answer-me-with-html` policy')
     expect(guidance).toContain('offline, workspace-confined, bounded-prototype policy')
+    expect(guidance).toContain("After inspecting the project's existing components and tokens")
+    expect(guidance).toContain('at most one clearly labelled illustrative prototype')
+    expect(guidance).toContain('scoped animated transitions')
+    expect(guidance).toContain('checking paths against escaping symlinks')
     expect(guidance).toContain('`<workspace>/.tmp/answers/<slug>.md`')
     expect(guidance).toContain('`<workspace>/.tmp/answers/.am`')
     expect(guidance).toContain('update checks disabled')
