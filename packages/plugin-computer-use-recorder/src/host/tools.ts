@@ -16,8 +16,22 @@ function record(value: unknown): Record<string, unknown> {
     : {}
 }
 
-function parseArgs(raw: unknown): RecordingToolArgs {
+const ALLOWED_KEYS = new Set([
+  'operation',
+  'requestId',
+  'recordingId',
+  'target',
+  'maxDurationSeconds',
+  'maxOutputBytes',
+])
+
+export function parseRecorderArgs(raw: unknown): RecordingToolArgs {
   const value = record(raw)
+  for (const key of Object.keys(value)) {
+    if (!ALLOWED_KEYS.has(key)) {
+      throw new Error(`computer_recording does not accept ${key}`)
+    }
+  }
   const operation = value.operation
   if (
     operation !== 'start' &&
@@ -92,7 +106,7 @@ export function createRecorderTool(manager: RecordingManager): ToolDefinition {
     },
     output: JSON_OUTPUT,
     async execute(raw, exec) {
-      return manager.execute(parseArgs(raw), { agent: exec.agent })
+      return manager.execute(parseRecorderArgs(raw), { agent: exec.agent })
     },
   }
 }

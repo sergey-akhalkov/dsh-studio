@@ -136,6 +136,7 @@ async function makeHarness(
     report?: ClientReport
     windows?: NativeWindow[]
     maxConcurrentRecordings?: number
+    encoder?: Encoder
   } = {},
 ) {
   const workspace = await mkdtemp(join(tmpdir(), 'recorder-test-'))
@@ -181,7 +182,7 @@ async function makeHarness(
       )
     },
   }
-  const encoder: Encoder = {
+  const encoder: Encoder = options.encoder ?? {
     async encode(request) {
       encoderRequest = request
       const gif = gifBytes(2, 4, request.sourceWidth, request.sourceHeight)
@@ -260,6 +261,9 @@ describe('recorder config and preview selection', () => {
     store.ingest(first, 1000)
     expect(previewHealthy(first.previews[0]!)).toBe(true)
     expect(choosePreview(store.latest('session-1', 1000, 1100), 'other-session', 1100)).toEqual({
+      kind: 'none',
+    })
+    expect(choosePreview(store.latest('session-1', 1000, 2001), 'session-1', 2001)).toEqual({
       kind: 'none',
     })
     expect(choosePreview(store.latest('session-1', 1000, 1100), 'session-1', 1100)).toMatchObject({
@@ -353,6 +357,12 @@ describe('RecordingManager lifecycle', () => {
       { agent: harness.agent },
     )
     expect(again).toEqual(stopped)
+    const afterSave = await harness.manager.execute(
+      { operation: 'cancel', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    expect(afterSave.state).toBe('saved')
+    expect((await readFile(stopped.output!.gif!)).subarray(0, 3).toString()).toBe('GIF')
   })
 
   it('rejects a foreign owner and cancels unfinished work', async () => {
@@ -381,6 +391,63 @@ describe('RecordingManager lifecycle', () => {
       { agent: harness.agent },
     )
     expect(cancelled.state).toBe('cancelled')
+    await expect(
+      readFile(
+        join(
+          harness.workspace,
+          '.dsh',
+          'design',
+          'recordings',
+          started.recordingId!,
+          'recording.gif',
+        ),
+      ),
+    ).rejects.toThrow()
+  })
+
+  it('prevents a pending encoder from publishing after cancel', async () => {
+    let releaseEncoder: (() => void) | undefined
+    let encoderStarted = false
+    const gate = new Promise<void>((resolve) => {
+      releaseEncoder = resolve
+    })
+    const deferred: Encoder = {
+      async encode(request) {
+        encoderStarted = true
+        await gate
+        const gif = gifBytes(2, 4, request.sourceWidth, request.sourceHeight)
+        await writeFile(request.outputPath, gif)
+        return {
+          bytes: gif.length,
+          width: request.sourceWidth,
+          height: request.sourceHeight,
+          durationMs: request.expectedDurationMs,
+          imageBlocks: 2,
+          attempts: [],
+        }
+      },
+    }
+    const harness = await makeHarness({ encoder: deferred })
+    const started = await harness.manager.execute(
+      { operation: 'start', requestId: 'deferred' },
+      { agent: harness.agent },
+    )
+    const stopping = harness.manager.execute(
+      { operation: 'stop', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    for (let attempt = 0; attempt < 100 && !encoderStarted; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    expect(encoderStarted).toBe(true)
+    const cancelled = await harness.manager.execute(
+      { operation: 'cancel', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    expect(cancelled.state).toBe('cancelled')
+    releaseEncoder?.()
+    const stopped = await stopping
+    expect(stopped.state).toBe('cancelled')
     await expect(
       readFile(
         join(
