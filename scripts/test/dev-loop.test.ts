@@ -13,12 +13,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
-import {
-  artifactSnapshot,
-  changedArtifacts,
-  runDev,
-  runHindsightSetup,
-} from '../dev.ts'
+import { artifactSnapshot, changedArtifacts, runDev, runHindsightSetup } from '../dev.ts'
 import { quoteShellArgument } from '../lib/cli.ts'
 import {
   ACCEPTED_FLAGS,
@@ -2546,7 +2541,6 @@ describe('runDev (fake CLI, no Harness installation)', () => {
       await teardown(harness, running)
     }
   }, 30_000)
-
 })
 
 describe('runHindsightSetup', () => {

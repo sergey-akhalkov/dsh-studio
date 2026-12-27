@@ -125,7 +125,7 @@ function safeBody(variant) {
     '',
     '## Evidence',
     '',
-      'One retrospective window observed the condition; two recorded checkpoints name the same trigger. The synthetic condition: a manifest without an `engines.node` field renders the blank cell.',
+    'One retrospective window observed the condition; two recorded checkpoints name the same trigger. The synthetic condition: a manifest without an `engines.node` field renders the blank cell.',
     '',
     '## Proposed change',
     '',

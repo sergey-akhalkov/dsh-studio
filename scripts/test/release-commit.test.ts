@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { renderReleaseNotes } from '../lib/release-notes.ts'
 import { type Command, checkAutomatedRelease } from '../check-automated-release.ts'
 import {
   parseReleaseCommitMessage,
   releaseCommitMessage,
   validateAutomatedReleaseCommit,
 } from '../lib/release-commit.ts'
+import { renderReleaseNotes } from '../lib/release-notes.ts'
 
 const SHA = 'a1'.repeat(20)
 const PARENT = 'b2'.repeat(20)

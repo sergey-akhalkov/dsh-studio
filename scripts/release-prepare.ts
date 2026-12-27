@@ -2,11 +2,8 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { valid } from 'semver'
-import {
-  transformLockfileText,
-  transformManifestText,
-} from './lib/release-version.ts'
 import { isRcVersion } from './lib/release-test-policy.ts'
+import { transformLockfileText, transformManifestText } from './lib/release-version.ts'
 import {
   archivedChanges,
   describePlan,
