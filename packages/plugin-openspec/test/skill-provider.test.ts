@@ -153,6 +153,46 @@ describe('openspec plugin skills', () => {
     expect(hiddenSections).toHaveLength(0)
   })
 
+  it('resolves optional services through ctx.get when direct access requires injection', () => {
+    const cacheDir = tempCache()
+    const runtime = {
+      status: () => ({ cacheDir }),
+      config: { cacheDir },
+    } as never
+    const providers: Array<() => unknown> = []
+    const sections: SectionShape[] = []
+    const services: Record<string, unknown> = {
+      skills: {
+        registerProvider(create: () => unknown) {
+          providers.push(create)
+        },
+      },
+      systemPrompt: {
+        section(section: SectionShape) {
+          sections.push(section)
+        },
+      },
+    }
+    const ctx = {
+      get(name: string) {
+        return services[name]
+      },
+    }
+    Object.defineProperty(ctx, 'skills', {
+      get() {
+        throw new Error('cannot get property "skills" without inject')
+      },
+    })
+    Object.defineProperty(ctx, 'systemPrompt', {
+      get() {
+        throw new Error('cannot get property "systemPrompt" without inject')
+      },
+    })
+    registerOpenSpecSkills(ctx as never, runtime, () => {}).dispose()
+    expect(providers).toHaveLength(1)
+    expect(sections).toHaveLength(1)
+  })
+
   it('materializes the six official skills from the selected managed CLI', async () => {
     const cacheDir = tempCache()
     const calls: Array<{ args: readonly string[]; cwd?: string; env?: NodeJS.ProcessEnv }> = []

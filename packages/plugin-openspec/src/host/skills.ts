@@ -368,14 +368,11 @@ interface SystemPromptService {
 }
 
 function resolveService<T>(ctx: Context, key: string, method: string): T | undefined {
-  const direct = (ctx as unknown as Record<string, unknown>)[key] as T | undefined
-  if (direct !== undefined && typeof (direct as Record<string, unknown>)[method] === 'function') {
-    return direct
-  }
   try {
-    const lookedUp = (ctx as unknown as { get?: (name: string) => unknown }).get?.(key) as
-      | T
-      | undefined
+    const lookedUp =
+      typeof (ctx as unknown as { get?: unknown }).get === 'function'
+        ? ((ctx as unknown as { get: (name: string) => unknown }).get(key) as T | undefined)
+        : undefined
     if (
       lookedUp !== undefined &&
       typeof (lookedUp as Record<string, unknown>)[method] === 'function'
@@ -383,7 +380,15 @@ function resolveService<T>(ctx: Context, key: string, method: string): T | undef
       return lookedUp
     }
   } catch {
-    // The optional Host service is unavailable.
+    // The optional Host lookup is unavailable.
+  }
+  try {
+    const direct = (ctx as unknown as Record<string, unknown>)[key] as T | undefined
+    if (direct !== undefined && typeof (direct as Record<string, unknown>)[method] === 'function') {
+      return direct
+    }
+  } catch {
+    // Direct property access requires a declared injection and may throw.
   }
   return undefined
 }

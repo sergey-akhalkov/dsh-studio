@@ -292,19 +292,26 @@ export class OpenSpecSkills {
     }
 }
 function resolveService(ctx, key, method) {
-    const direct = ctx[key];
-    if (direct !== undefined && typeof direct[method] === 'function') {
-        return direct;
-    }
     try {
-        const lookedUp = ctx.get?.(key);
+        const lookedUp = typeof ctx.get === 'function'
+            ? ctx.get(key)
+            : undefined;
         if (lookedUp !== undefined &&
             typeof lookedUp[method] === 'function') {
             return lookedUp;
         }
     }
     catch {
-        // The optional Host service is unavailable.
+        // The optional Host lookup is unavailable.
+    }
+    try {
+        const direct = ctx[key];
+        if (direct !== undefined && typeof direct[method] === 'function') {
+            return direct;
+        }
+    }
+    catch {
+        // Direct property access requires a declared injection and may throw.
     }
     return undefined;
 }
