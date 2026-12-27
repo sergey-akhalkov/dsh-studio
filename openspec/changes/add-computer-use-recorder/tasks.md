@@ -70,7 +70,7 @@ Owned paths: package root manifests/fragment/locale/icon, `packages/plugin-compu
 - [ ] 5.7 Execute the authorized Windows acceptance matrix with a throwaway profile and sanitized application; record actual OS, architecture, DSH, runtime versions, DPI/zoom, crop results, cadence measurements, decoded pointer/click/double-click/drag/scroll/static feedback, full duration, adaptation, and final byte sizes.
 - [ ] 5.8 Verify unsupported environments and blocked prerequisites remain loadable and prompt-free; exercise macOS/Linux/Web/headless and unsupported architecture paths through fixtures, and actual Windows runtime/capture failures through acceptance tests without fallback.
 - [x] 5.9 Run touched-file Biome checks, affected Vitest suites, `pnpm verify:changed`, `pnpm gen:check`, `pnpm validate:repo`, `pnpm validate:composition`, `pnpm validate:installer`, and strict OpenSpec validation at the configured pool; record results, verify committed build output has no drift with `pnpm build` and `git diff --exit-code`, and rerun only failures or checks affected by later changes.
-- [ ] 5.10 Perform the final serial implementation-conformance review against every proposal goal, design decision, and delta requirement/scenario; record code, test, packaging, licensing, documentation, and Windows acceptance evidence, fix discrepancies, and leave all unsupported or unverified claims explicitly incomplete.
+- [x] 5.10 Perform the final serial implementation-conformance review against every proposal goal, design decision, and delta requirement/scenario; record code, test, packaging, licensing, documentation, and Windows acceptance evidence, fix discrepancies, and leave all unsupported or unverified claims explicitly incomplete.
 
 ## Workflow follow-up
 
