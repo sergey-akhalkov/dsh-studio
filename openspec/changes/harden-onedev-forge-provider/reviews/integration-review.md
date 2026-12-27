@@ -10,7 +10,7 @@
 | Paginate head lookup with offset/count 100, raw-page progress, dedupe, short/repeated/malformed handling, 10-page cap, filters | `forge.ts:42-43`, `:617-675`; tests `forge.test.ts:395-512` |
 | Document retries, over-cap zero lines, and lookup bounds | `docs/plugins.md:385-390`, `:555-559` |
 | Regenerate and commit `lib/` and setup-vendored output | Commits `380ba7c11`, `a33efda27`; equal SHA-256 for both `lib/forge.js` copies; `pnpm gen:check` |
-| Deliver through UI acceptance, full gate, independent integration review, sanitized GIF, and PR from current `origin/main` | Tasks 2.2-2.5 (pending) |
+| Deliver through UI acceptance, full gate, independent integration review, sanitized GIF, and PR from current `origin/main` | Full gate passed (2.2); independent integration review PASS (2.3); tasks 2.4-2.5 pending |
 | Explicit non-goals unchanged | `proposal.md:23-25`, `design.md:52-57`; no changes to DSH contract, optional forge capabilities, multi-server/fork/subpath |
 
 ### Modified Requirement: OneDev pull-request status and checks
@@ -60,4 +60,55 @@
   scanned 2,173 files with no problems.
 - `pnpm validate:composition` — passed for DSH `0.4.0-rc.1`.
 
-## Independent Integration Review (pending)
+## Independent Integration Review
+
+- **Reviewer / session:** `integration-reviewer`, fresh independent read-only subagent of lead
+  session `session-d716ebcc-7784-477d-bd50-24b746455399` (tree `tree-ee0ef0a8dfc21ab7`)
+- **Reviewed commit:** `212ffc3af` (change base `b2727230c`)
+- **Verdict:** **PASS**
+- **Blocking findings:** None.
+
+### Scenario matrix
+
+Every scenario of the modified requirement `OneDev pull-request status and checks` and the added
+requirement `OneDev head-branch lookup pagination` returned **met**:
+
+- **Status/checks requirements and scenarios:** `forge.ts:862-1138`, `:1287-1324`; tests
+  `forge.test.ts:157-393`. Status snapshot, brief poll, authenticated patch fallback, over-cap
+  reuse, transient retry, each target identity component, and the pending target-change generation
+  guard were each verified with concrete assertions.
+- **Pagination requirement and scenarios:** `forge.ts:42-43`, `:617-675`; tests
+  `forge.test.ts:395-512`. Multiple pages, short final page, repeated raw page, filtered-only
+  continuation, malformed later page, ten-page/1,000-ref cap, and per-page filters were each
+  verified. Non-blocking note: `sourceProject` and non-open exclusions are verified by code
+  inspection without a dedicated test assertion.
+
+### Verification performed by reviewer
+
+- `pnpm exec vitest run packages/plugin-onedev-cli/test/forge.test.ts --retry=0` — 22/22 passed.
+- `openspec validate harden-onedev-forge-provider --strict` — valid.
+- `pnpm gen:check` — 946 generated files match across 26 plugins.
+- `pnpm validate:repo` — 2,173 files scanned, no problems.
+- `pnpm validate:composition` — passed for DSH `0.4.0-rc.1`.
+- `pnpm exec biome check` on `forge.ts`, `forge.test.ts`, `docs/plugins.md` — clean.
+- Fresh `tsc` emit matches committed `lib/` files; both `forge.js` copies hash `09A8D037E413…94FE2`.
+
+### Review and gate validity
+
+- Lane review `reviews/lane-1.md` is valid: PASS on `a33efda27` (code from `380ba7c11`); commits
+  after it changed only review records and `tasks.md`.
+- Spec review `reviews/spec-review.md` is valid: PASS on `c298d8fdc`; proposal, design, and delta
+  spec are unchanged since that commit.
+- Full gate record matches independent spot checks; generated output is fresh-build reproducible.
+- Proposal/design consistency and task traceability: no contradictions. The ordered `Map` described
+  in design is implemented as an array plus `Set`, preserving host order and deduplication.
+  Optional identity fields fall back to empty strings rather than failing snapshots.
+- Security/compatibility: no new dependencies, endpoints, or config keys; bearer token handling is
+  unchanged; pagination is bounded to 10 requests of 100 rows; cache stores only successful or
+  over-cap counts under the ref/head/target tuple with a generation guard.
+- Non-blocking note addressed: the proposal-goal row no longer labels completed task 2.2 as pending.
+  The pre-existing uncommitted `openspec/config.yaml` change was not part of the reviewed diff and
+  remains untouched.
+
+New code, merges, conflicts, or base updates invalidate this PASS and require rerunning the full
+gate and integration review.
