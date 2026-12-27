@@ -96,7 +96,8 @@ export declare class Hub {
     private readonly notifiedTurnEnds;
     private readonly ownerPromptMessages;
     private silentBacklogPruned;
-    private topicTitlesChecked;
+    private topicTitlesRefreshing;
+    private lastTopicTitleRefreshAt;
     constructor(options: HubOptions);
     private get state();
     private get term();
@@ -136,7 +137,7 @@ export declare class Hub {
     private enqueueMessage;
     private registerActions;
     private updateTopicTitle;
-    private refreshProvisionalTopicTitles;
+    private syncTopicTitles;
     private topicByThread;
     private pinTopicMessage;
     private setOwnerReaction;

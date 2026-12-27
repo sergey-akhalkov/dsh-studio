@@ -231,6 +231,10 @@ class FakePeers implements HubPeers {
     desk: [{ sessionId: 's-desk', title: 'Desk task', running: false, archived: false }],
     laptop: [{ sessionId: 's-laptop', title: 'Laptop task', running: true, archived: false }],
   }
+  readonly titles: Record<string, string> = {
+    'desk:s-desk': 'Desk task',
+    'laptop:s-laptop': 'Laptop task',
+  }
   readonly prompts: { nodeId: string; sessionId: string; text: string; requestId: string }[] = []
   readonly creates: { nodeId: string; params: Record<string, unknown> }[] = []
   offline = new Set<string>()
@@ -245,6 +249,10 @@ class FakePeers implements HubPeers {
     switch (method) {
       case 'connector.status':
         return this.statuses[nodeId] as T
+      case 'connector.title': {
+        const title = this.titles[`${nodeId}:${String(p.sessionId)}`]
+        return (title === undefined ? {} : { title }) as T
+      }
       case 'connector.list':
         return { sessions: this.sessions[nodeId as keyof typeof this.sessions] ?? [] } as T
       case 'connector.create':
@@ -1110,5 +1118,44 @@ describe('mesh Hub', () => {
     await expect(
       hub.handleRpc('desk', 'hub.typing', { nodeId: 'desk', sessionId: 'missing' }),
     ).resolves.toEqual({ shown: false })
+  })
+
+  it('syncs the DSH title into the topic and follows later title changes', async () => {
+    const topics = {
+      'desk\u0000s-desk': {
+        nodeId: 'desk',
+        sessionId: 's-desk',
+        threadId: 55,
+        title: 'Session 00cd967b',
+        createdAt: 1,
+      },
+    }
+    const { hub, machine, telegram, peers } = setup({ topics })
+    peers.titles['desk:s-desk'] = 'Плагин OneDev CLI на основе tod'
+    hub.start()
+    await waitFor(() =>
+      telegram.topicEdits.some((entry) => entry.name === 'desk · Плагин OneDev CLI на основе tod'),
+    )
+    expect(machine.state.topics['desk\u0000s-desk']?.title).toBe('Плагин OneDev CLI на основе tod')
+    await hub.handleRpc('desk', 'hub.events', {
+      nodeId: 'desk',
+      events: [
+        {
+          id: 'desk:s-desk:seq:3:assistant',
+          nodeId: 'desk',
+          kind: 'assistant',
+          sessionId: 's-desk',
+          seq: 3,
+          title: 'Новое имя сессии',
+          text: 'updated',
+          createdAt: 3,
+        },
+      ],
+    })
+    await waitFor(() =>
+      telegram.topicEdits.some((entry) => entry.name === 'desk · Новое имя сессии'),
+    )
+    expect(machine.state.topics['desk\u0000s-desk']?.title).toBe('Новое имя сессии')
+    hub.stop()
   })
 })

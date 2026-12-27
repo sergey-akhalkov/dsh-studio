@@ -49,7 +49,6 @@ import {
   type InteractionReport,
   type InteractionView,
   interactionKey,
-  isProvisionalSessionTitle,
   type MeshSessionRow,
   type NewDraft,
   type StoredInteraction,
@@ -223,7 +222,8 @@ export class Hub {
   private readonly notifiedTurnEnds = new Map<string, number>()
   private readonly ownerPromptMessages = new Map<string, number[]>()
   private silentBacklogPruned = false
-  private topicTitlesChecked = false
+  private topicTitlesRefreshing = false
+  private lastTopicTitleRefreshAt = 0
 
   constructor(private readonly options: HubOptions) {
     this.now = options.now ?? Date.now
@@ -350,15 +350,20 @@ export class Hub {
         if (this.active()) {
           this.assertActive()
           await this.recoverNewTerm()
-          if (!this.topicTitlesChecked) {
-            this.topicTitlesChecked = true
-            void this.refreshProvisionalTopicTitles().catch((error: unknown) => {
-              if (!(error instanceof LeaderFencedError)) {
-                this.options.logger?.warn(
-                  `telegram mesh hub: could not refresh topic titles: ${shortError(error)}`,
-                )
-              }
-            })
+          if (!this.topicTitlesRefreshing && this.now() - this.lastTopicTitleRefreshAt >= 30_000) {
+            this.lastTopicTitleRefreshAt = this.now()
+            this.topicTitlesRefreshing = true
+            void this.syncTopicTitles()
+              .catch((error: unknown) => {
+                if (!(error instanceof LeaderFencedError)) {
+                  this.options.logger?.warn(
+                    `telegram mesh hub: could not refresh topic titles: ${shortError(error)}`,
+                  )
+                }
+              })
+              .finally(() => {
+                this.topicTitlesRefreshing = false
+              })
           }
           if (!this.silentBacklogPruned) {
             await this.discardSilentTurnBacklog()
@@ -393,7 +398,6 @@ export class Hub {
     })
     this.recoveredToken = token
     this.retries.clear()
-    this.topicTitlesChecked = false
   }
 
   private async ensureBotIdentity(): Promise<{ id: number; username?: string }> {
@@ -641,7 +645,6 @@ export class Hub {
     const current = this.state.topics[topicKey(topic.nodeId, topic.sessionId)] ?? topic
     const threadId = current.threadId
     if (threadId === undefined || current.title === title) return current
-    if (!isProvisionalSessionTitle(current.sessionId, current.title)) return current
     try {
       await this.gated(() =>
         this.options.telegram.editForumTopic(
@@ -659,39 +662,29 @@ export class Hub {
     return updated
   }
 
-  private async refreshProvisionalTopicTitles(): Promise<void> {
-    const provisional = Object.values(this.state.topics).filter(
-      (topic) =>
-        topic.threadId !== undefined && isProvisionalSessionTitle(topic.sessionId, topic.title),
-    )
-    if (provisional.length === 0) return
-    for (const topic of provisional) {
+  private async syncTopicTitles(): Promise<void> {
+    const topics = Object.values(this.state.topics).filter((topic) => topic.threadId !== undefined)
+    if (topics.length === 0) return
+    for (const topic of topics) {
       const oldFallback = `Session ${topic.sessionId.slice(0, 8)}`
       if (sessionTitleOf(topic.title) === undefined || topic.title === oldFallback) {
         await this.updateTopicTitle(topic, sessionFallbackTitle(topic.sessionId))
       }
     }
-    const nodes = [...new Set(provisional.map((topic) => topic.nodeId))]
-    for (const nodeId of nodes) {
-      let sessions: readonly MeshSessionRow[]
+    for (const topic of topics) {
       try {
-        const listed = await withTimeout(
-          this.connectorCall<{ sessions: readonly MeshSessionRow[] }>(nodeId, 'connector.list', {}),
-          5000,
+        const resolved = await withTimeout(
+          this.connectorCall<{ readonly title?: string }>(topic.nodeId, 'connector.title', {
+            sessionId: topic.sessionId,
+          }),
+          3000,
         )
-        sessions = listed.sessions
-      } catch {
-        continue
-      }
-      for (const row of sessions) {
-        const topic = this.state.topics[topicKey(nodeId, row.sessionId)]
-        if (topic?.threadId === undefined) continue
-        if (!isProvisionalSessionTitle(row.sessionId, topic.title)) continue
-        const actual = sessionTitleOf(row.title)
-        if (actual !== undefined && !isProvisionalSessionTitle(row.sessionId, actual)) {
-          await this.updateTopicTitle(topic, actual)
+        const actual = sessionTitleOf(resolved.title)
+        const current = this.state.topics[topicKey(topic.nodeId, topic.sessionId)]
+        if (actual !== undefined && current !== undefined && actual !== current.title) {
+          await this.updateTopicTitle(current, actual)
         }
-      }
+      } catch {}
     }
   }
 
@@ -756,11 +749,7 @@ export class Hub {
     const normalized = sessionTitleOf(title)
     const existing = this.state.topics[key]
     if (existing?.threadId !== undefined) {
-      if (
-        normalized !== undefined &&
-        normalized !== existing.title &&
-        isProvisionalSessionTitle(sessionId, existing.title)
-      ) {
+      if (normalized !== undefined && normalized !== existing.title) {
         return await this.updateTopicTitle(existing, normalized)
       }
       return existing

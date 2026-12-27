@@ -173,6 +173,7 @@ export class MeshRuntime {
         registerRaftHandlers(this.transport, this.raft);
         for (const method of [
             'connector.status',
+            'connector.title',
             'connector.list',
             'connector.create',
             'connector.prompt',
