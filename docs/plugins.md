@@ -316,7 +316,8 @@ extension install/exec paths are blocked in every policy; interactive browser/ed
 are refused with an owner-terminal instruction. Safe forms such as `secret list`, `ssh-key list`,
 `variable list`, and explicit-body PR/issue creation remain available.
 `gh_run` argv must start with the command rather than leading global flags; only a single `--help`,
-`-h`, or `--version` is accepted without a command, so credential and write policy always apply.
+`-h`, or `--version` is accepted without a command. Flags before the subcommand path is complete
+(including nested groups) are also refused, so credential and write policy always apply.
 
 | Field            | Default                   | Meaning                                                                                                                              |
 | ---------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |

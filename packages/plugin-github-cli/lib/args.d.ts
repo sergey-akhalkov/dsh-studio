@@ -1,8 +1,10 @@
 export interface ParsedGhArgs {
     readonly positionals: readonly string[];
+    readonly leadingPositionals: readonly string[];
     readonly bools: ReadonlyMap<string, boolean>;
     readonly values: ReadonlyMap<string, readonly string[]>;
     readonly ambiguous: boolean;
+    readonly sawFlag: boolean;
     readonly headerValues: readonly string[];
     readonly unknownShortWeb: boolean;
 }

@@ -103,6 +103,29 @@ const CREDENTIAL_BLOCK = {
     code: 'credential',
     reason: 'GitHub credential disclosure and authentication changes are blocked in gh_run; use gh_status for sanitized status and owner-run login instructions.',
 };
+// Commands with no subcommand path; flags may follow them directly.
+const LEAF_COMMANDS = new Set([
+    'api',
+    'help',
+    'status',
+    'licenses',
+    'completion',
+    'browse',
+    'copilot',
+]);
+// First-level command groups whose children are themselves subcommands.
+const NESTED_COMMAND_GROUPS = {
+    repo: new Set(['gitignore', 'license', 'deploy-key', 'autolink']),
+    event: new Set(['subscription']),
+    codespace: new Set(['ports']),
+};
+function hasFlagsBeforeCommandPath(top, parsed) {
+    if (!parsed.sawFlag || LEAF_COMMANDS.has(top))
+        return false;
+    const first = parsed.leadingPositionals[0];
+    const required = first !== undefined && NESTED_COMMAND_GROUPS[top]?.has(first) ? 2 : 1;
+    return parsed.leadingPositionals.length < required;
+}
 function sensitiveHeader(value) {
     return /(?:^|[\s:])(?:authorization|proxy-authorization|private-token|x-github-token)\s*[:=]/iu.test(value);
 }
@@ -151,6 +174,11 @@ export function hardBlockForArgv(argv) {
         return CREDENTIAL_BLOCK;
     if (wantsHelp)
         return undefined;
+    if (hasFlagsBeforeCommandPath(top, parsed))
+        return {
+            code: 'invalid',
+            reason: 'options before the subcommand path is complete are not accepted by gh_run; start argv with the built-in command and subcommands so credential and write policy apply.',
+        };
     if (top === 'browse' || top === 'copilot')
         return {
             code: 'interactive',

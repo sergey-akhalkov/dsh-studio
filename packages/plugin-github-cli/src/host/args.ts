@@ -7,9 +7,11 @@ interface ShortFlagSpec {
 
 export interface ParsedGhArgs {
   readonly positionals: readonly string[]
+  readonly leadingPositionals: readonly string[]
   readonly bools: ReadonlyMap<string, boolean>
   readonly values: ReadonlyMap<string, readonly string[]>
   readonly ambiguous: boolean
+  readonly sawFlag: boolean
   readonly headerValues: readonly string[]
   readonly unknownShortWeb: boolean
 }
@@ -275,10 +277,12 @@ function boolValue(raw: string): boolean | undefined {
  */
 export function parseGhArgs(args: readonly string[], top: string): ParsedGhArgs {
   const positionals: string[] = []
+  const leadingPositionals: string[] = []
   const bools = new Map<string, boolean>()
   const values = new Map<string, string[]>()
   const headerValues: string[] = []
   let ambiguous = false
+  let sawFlag = false
   let unknownShortWeb = false
   const shorts: Readonly<Record<string, ShortFlagSpec>> = {
     ...BASE_SHORT,
@@ -296,14 +300,17 @@ export function parseGhArgs(args: readonly string[], top: string): ParsedGhArgs 
   while (index < args.length) {
     const arg = args[index] as string
     if (arg === '--') {
+      sawFlag = true
       positionals.push(...args.slice(index + 1))
       break
     }
     if (arg === '-' || !arg.startsWith('-')) {
       positionals.push(arg)
+      if (!sawFlag) leadingPositionals.push(arg)
       index += 1
       continue
     }
+    sawFlag = true
     if (arg.startsWith('--')) {
       const body = arg.slice(2)
       const equals = body.indexOf('=')
@@ -391,7 +398,16 @@ export function parseGhArgs(args: readonly string[], top: string): ParsedGhArgs 
     index += consumedNext ? 2 : 1
   }
 
-  return { positionals, bools, values, ambiguous, headerValues, unknownShortWeb }
+  return {
+    positionals,
+    leadingPositionals,
+    bools,
+    values,
+    ambiguous,
+    sawFlag,
+    headerValues,
+    unknownShortWeb,
+  }
 }
 
 export function flagBool(parsed: ParsedGhArgs, name: string): boolean {

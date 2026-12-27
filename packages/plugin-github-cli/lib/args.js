@@ -257,10 +257,12 @@ function boolValue(raw) {
  */
 export function parseGhArgs(args, top) {
     const positionals = [];
+    const leadingPositionals = [];
     const bools = new Map();
     const values = new Map();
     const headerValues = [];
     let ambiguous = false;
+    let sawFlag = false;
     let unknownShortWeb = false;
     const shorts = {
         ...BASE_SHORT,
@@ -279,14 +281,18 @@ export function parseGhArgs(args, top) {
     while (index < args.length) {
         const arg = args[index];
         if (arg === '--') {
+            sawFlag = true;
             positionals.push(...args.slice(index + 1));
             break;
         }
         if (arg === '-' || !arg.startsWith('-')) {
             positionals.push(arg);
+            if (!sawFlag)
+                leadingPositionals.push(arg);
             index += 1;
             continue;
         }
+        sawFlag = true;
         if (arg.startsWith('--')) {
             const body = arg.slice(2);
             const equals = body.indexOf('=');
@@ -378,7 +384,16 @@ export function parseGhArgs(args, top) {
         }
         index += consumedNext ? 2 : 1;
     }
-    return { positionals, bools, values, ambiguous, headerValues, unknownShortWeb };
+    return {
+        positionals,
+        leadingPositionals,
+        bools,
+        values,
+        ambiguous,
+        sawFlag,
+        headerValues,
+        unknownShortWeb,
+    };
 }
 export function flagBool(parsed, name) {
     return parsed.bools.get(name) === true;

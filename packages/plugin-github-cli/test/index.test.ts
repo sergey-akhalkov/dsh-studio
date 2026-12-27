@@ -268,12 +268,14 @@ describe('github-cli Host plugin wiring', () => {
     for (const argv of [
       ['--help', 'auth', 'token', '--help=false'],
       ['--help', 'api', 'repos/o/r', '-X', 'DELETE', '--help=false'],
+      ['repo', '--public', 'view', 'create'],
+      ['secret', '--no-repos-selected', 'list', 'set', '--body', 'fixture', '--org', 'example'],
     ]) {
       await expect(
         runTool.execute({ argv }, runExec(new AbortController().signal, root, 'gh_run', { argv })),
-      ).rejects.toThrow('leading gh options')
+      ).rejects.toThrow('not accepted by gh_run')
     }
-    expect(subprocess.specs).toHaveLength(0)
+    for (const spec of subprocess.specs) expect(spec.argv.slice(1)).toEqual(['--help'])
     await context.cleanup()
   })
 

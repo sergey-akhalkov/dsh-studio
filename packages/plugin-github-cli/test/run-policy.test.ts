@@ -135,6 +135,8 @@ describe('gh_run policy integration', () => {
         ['auth', 'token'],
         ['--help', 'auth', 'token', '--help=false'],
         ['--help', 'api', 'repos/o/r', '-X', 'DELETE', '--help=false'],
+        ['repo', '--public', 'view', 'create'],
+        ['secret', '--no-repos-selected', 'list', 'set', '--body', 'fixture', '--org', 'example'],
       ]) {
         const { policy: ghPolicy } = policy(writePolicy)
         const blocked = execWithArgs({ argv })

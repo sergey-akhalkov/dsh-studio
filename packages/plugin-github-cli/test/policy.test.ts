@@ -179,6 +179,23 @@ describe('GitHub CLI command policy', () => {
     expect(assessCommand(['--version'], builtins).kind).toBe('read')
   })
 
+  it('rejects flags before the subcommand path is complete, including nested groups', () => {
+    for (const argv of [
+      ['repo', '--public', 'view', 'create'],
+      ['secret', '--no-repos-selected', 'list', 'set', '--body', 'fixture', '--org', 'example'],
+      ['repo', 'gitignore', '--json', 'list'],
+      ['codespace', 'ports', '--help=false', 'forward'],
+    ]) {
+      expect(hardBlockForArgv(argv)?.code).toBeDefined()
+      expect(assessCommand(argv, builtins).kind).not.toBe('read')
+    }
+    expect(assessCommand(['repo', 'gitignore', 'list', '--json', 'name'], builtins).kind).toBe(
+      'read',
+    )
+    expect(assessCommand(['pr', 'view', '--json', 'name', '123'], builtins).kind).toBe('read')
+    expect(hardBlockForArgv(['repo', '--public', 'view', 'create', '--help'])).toBeUndefined()
+  })
+
   it('summarizes only the command label for policy reasons', () => {
     expect(summarizeArgv(['pr', 'comment', '1', '--body', 'secret prose'])).toBe('gh pr comment')
     expect(summarizeArgv(['--version'])).toBe('gh')
