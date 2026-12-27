@@ -365,7 +365,16 @@ async function resolveOwnedDirectory(cacheDir, segments) {
                 throw new Error('The context storage contains an unsafe link or non-directory.');
         }
         else {
-            await mkdir(next, { mode: 0o700 });
+            try {
+                await mkdir(next, { mode: 0o700 });
+            }
+            catch (error) {
+                if (codeOf(error) !== 'EEXIST')
+                    throw error;
+            }
+            const created = await lstat(next);
+            if (created.isSymbolicLink() || !created.isDirectory())
+                throw new Error('The context storage contains an unsafe link or non-directory.');
         }
         const resolved = await realpath(next);
         if (!inside(canonicalRoot, resolved))

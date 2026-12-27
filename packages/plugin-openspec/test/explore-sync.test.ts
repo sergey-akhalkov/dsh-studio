@@ -296,6 +296,27 @@ describe('Explore context pre-step synchronization', () => {
     ).toHaveLength(1)
   })
 
+  it('keeps concurrent synchronizations for two different projects independent', async () => {
+    const first = project('schema: spec-driven\ncontext: |\n  First project text.\n')
+    const second = project('schema: spec-driven\ncontext: |\n  Second project text.\n')
+    const firstAgent = { session: {} }
+    const secondAgent = { session: {} }
+    const sessions = new Map([
+      [firstAgent.session, first.workspace],
+      [secondAgent.session, second.workspace],
+    ])
+    const h = harness({ cacheDir: first.cacheDir, sessions })
+    const [a, b] = await Promise.all([h.step(firstAgent), h.step(secondAgent)])
+    expect(a.nextCalled).toBe(true)
+    expect(b.nextCalled).toBe(true)
+    expect(readFileSync(first.configPath, 'utf8')).toContain('First project text.')
+    expect(readFileSync(first.configPath, 'utf8')).not.toContain('Second project text.')
+    expect(readFileSync(second.configPath, 'utf8')).toContain('Second project text.')
+    expect(readFileSync(second.configPath, 'utf8')).not.toContain('First project text.')
+    expect(h.monitor.status(workspaceKey(first.workspace)).state).toBe('updated')
+    expect(h.monitor.status(workspaceKey(second.workspace)).state).toBe('updated')
+  })
+
   it('cancels a pending old binding when a session switches workspaces', async () => {
     const first = project('schema: spec-driven\n')
     const second = project('schema: spec-driven\n')
