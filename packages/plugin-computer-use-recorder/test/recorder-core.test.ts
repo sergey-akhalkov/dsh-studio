@@ -1,6 +1,7 @@
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { describe, expect, it } from 'vitest'
 import { resolveConfig } from '../src/host/config.js'
 import type { ClientReport, NativeWindow } from '../src/host/contracts.js'
@@ -9,6 +10,7 @@ import {
   buildGifskiArgs,
   buildY4mArgs,
   candidateLadder,
+  inspectStage,
   parseFfmpegDurationMs,
   parseGif,
 } from '../src/host/media.js'
@@ -139,6 +141,7 @@ async function makeHarness(
     maxConcurrentRecordings?: number
     encoder?: Encoder
     spawn?: (args: string[]) => SpawnedProcess
+    run?: ProcessRunner['run']
   } = {},
 ) {
   const workspace = await mkdtemp(join(tmpdir(), 'recorder-test-'))
@@ -160,21 +163,23 @@ async function makeHarness(
       fakeProcess.current = options.spawn?.(args) ?? new FakeProcess(args[args.length - 1]!)
       return fakeProcess.current
     },
-    async run(file, args) {
-      if (args.includes('filter=gfxcapture')) {
-        return {
-          code: 0,
-          signal: null,
-          stderr: '',
-          stdout: 'Filter gfxcapture\n  Capture graphics/screen content',
-          timedOut: false,
+    run:
+      options.run ??
+      (async (file, args) => {
+        if (args.includes('filter=gfxcapture')) {
+          return {
+            code: 0,
+            signal: null,
+            stderr: '',
+            stdout: 'Filter gfxcapture\n  Capture graphics/screen content',
+            timedOut: false,
+          }
         }
-      }
-      if (file.includes('gifski') && args.includes('--version')) {
-        return { code: 0, signal: null, stderr: '', stdout: 'gifski 1.34.0', timedOut: false }
-      }
-      return { code: 0, signal: null, stderr: '', stdout: '', timedOut: false }
-    },
+        if (file.includes('gifski') && args.includes('--version')) {
+          return { code: 0, signal: null, stderr: '', stdout: 'gifski 1.34.0', timedOut: false }
+        }
+        return { code: 0, signal: null, stderr: '', stdout: '', timedOut: false }
+      }),
   }
   const runtime: RuntimeProvider = {
     platform: 'win32',
@@ -330,6 +335,8 @@ describe('media command construction and GIF validation', () => {
     const graph = args[args.indexOf('-filter_complex') + 1]!
     expect(graph).toContain('gfxcapture=hwnd=4242')
     expect(graph).toContain('capture_cursor=0')
+    expect(graph).toContain('capture_border=0')
+    expect(graph).toContain('display_border=1')
     expect(graph).toContain('fps=25')
     expect(graph).toContain('crop=640:360:10:20')
     expect(args[args.indexOf('-t') + 1]).toBe('30')
@@ -355,6 +362,31 @@ describe('media command construction and GIF validation', () => {
       complete: true,
     })
     expect(parseGif(gifBytes(2, 4).subarray(0, -1)).complete).toBe(false)
+  })
+
+  it('detects leading black frames and all-black staged video', async () => {
+    const runner = (stderr: string): { run: ProcessRunner['run'] } => ({
+      run: async () => ({ code: 0, signal: null, stderr, timedOut: false }),
+    })
+    const partial = await inspectStage(
+      runner(
+        'Duration: 00:00:02.00, start: 0.000000\n[blackdetect] black_start:0 black_end:0.16 black_duration:0.16\n',
+      ),
+      'ffmpeg.exe',
+      'stage.mkv',
+    )
+    expect(partial).toEqual({ durationMs: 2000, trimStartMs: 160, allBlack: false })
+    const all = await inspectStage(
+      runner(
+        'Duration: 00:00:02.00, start: 0.000000\n[blackdetect] black_start:0 black_end:2.00 black_duration:2.00\n',
+      ),
+      'ffmpeg.exe',
+      'stage.mkv',
+    )
+    expect(all).toEqual({ durationMs: 2000, trimStartMs: 0, allBlack: true })
+    expect(buildY4mArgs('stage.mkv', 640, 360, 160)).toEqual(
+      expect.arrayContaining(['-ss', '0.160']),
+    )
   })
 })
 
@@ -482,6 +514,146 @@ describe('RecordingManager lifecycle', () => {
         { agent: harness.agent },
       ),
     ).rejects.toThrow(/gfxcapture failed/)
+  })
+
+  it('becomes active only after FFmpeg reports its first encoded frame', async () => {
+    const stdout = new PassThrough()
+    let resolveExit: (value: {
+      code: number | null
+      signal: NodeJS.Signals | null
+      stderr: string
+      timedOut: boolean
+    }) => void = () => undefined
+    const exited = new Promise<{
+      code: number | null
+      signal: NodeJS.Signals | null
+      stderr: string
+      timedOut: boolean
+    }>((resolve) => {
+      resolveExit = resolve
+    })
+    const processHandle: SpawnedProcess = {
+      pid: 2,
+      stdin: null,
+      stdout,
+      stderr: null,
+      exited,
+      kill() {
+        resolveExit({ code: 0, signal: null, stderr: '', timedOut: false })
+      },
+    }
+    const harness = await makeHarness({ spawn: () => processHandle })
+    let settled = false
+    const starting = harness.manager
+      .execute({ operation: 'start', requestId: 'progress' }, { agent: harness.agent })
+      .then((view) => {
+        settled = true
+        return view
+      })
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(settled).toBe(false)
+    stdout.write('frame=0\n')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(settled).toBe(false)
+    stdout.write('frame=1\n')
+    const started = await starting
+    expect(started.state).toBe('recording')
+    const cancelled = await harness.manager.execute(
+      { operation: 'cancel', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    expect(cancelled.state).toBe('cancelled')
+  })
+
+  it('trims synthetic leading black frames from the staged recording', async () => {
+    const run: ProcessRunner['run'] = async (file, args) => {
+      if (args.includes('filter=gfxcapture')) {
+        return {
+          code: 0,
+          signal: null,
+          stderr: '',
+          stdout: 'Filter gfxcapture\n  Capture graphics/screen content',
+          timedOut: false,
+        }
+      }
+      if (file.includes('gifski') && args.includes('--version')) {
+        return { code: 0, signal: null, stderr: '', stdout: 'gifski 1.34.0', timedOut: false }
+      }
+      if (args.includes('blackdetect=d=0.04:pix_th=0.10')) {
+        return {
+          code: 0,
+          signal: null,
+          stderr:
+            'Duration: 00:00:02.00, start: 0.000000\n[blackdetect] black_start:0 black_end:0.16 black_duration:0.16\n',
+          stdout: '',
+          timedOut: false,
+        }
+      }
+      return { code: 0, signal: null, stderr: '', stdout: '', timedOut: false }
+    }
+    const harness = await makeHarness({ run })
+    const started = await harness.manager.execute(
+      { operation: 'start', requestId: 'trim-black' },
+      { agent: harness.agent },
+    )
+    const stopped = await harness.manager.execute(
+      { operation: 'stop', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    expect(stopped.state).toBe('saved')
+    expect(harness.getEncoderRequest()?.trimStartMs).toBe(160)
+    expect(harness.getEncoderRequest()?.expectedDurationMs).toBe(1840)
+  })
+
+  it('rejects an all-black capture before invoking the encoder', async () => {
+    const run: ProcessRunner['run'] = async (file, args) => {
+      if (args.includes('filter=gfxcapture')) {
+        return {
+          code: 0,
+          signal: null,
+          stderr: '',
+          stdout: 'Filter gfxcapture\n  Capture graphics/screen content',
+          timedOut: false,
+        }
+      }
+      if (file.includes('gifski') && args.includes('--version')) {
+        return { code: 0, signal: null, stderr: '', stdout: 'gifski 1.34.0', timedOut: false }
+      }
+      if (args.includes('blackdetect=d=0.04:pix_th=0.10')) {
+        return {
+          code: 0,
+          signal: null,
+          stderr:
+            'Duration: 00:00:02.00, start: 0.000000\n[blackdetect] black_start:0 black_end:2.00 black_duration:2.00\n',
+          stdout: '',
+          timedOut: false,
+        }
+      }
+      return { code: 0, signal: null, stderr: '', stdout: '', timedOut: false }
+    }
+    const harness = await makeHarness({ run })
+    const started = await harness.manager.execute(
+      { operation: 'start', requestId: 'all-black' },
+      { agent: harness.agent },
+    )
+    const stopped = await harness.manager.execute(
+      { operation: 'stop', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    expect(stopped.state).toBe('failed')
+    expect(stopped.error?.code).toBe('capture_invalid')
+    await expect(
+      readFile(
+        join(
+          harness.workspace,
+          '.dsh',
+          'design',
+          'recordings',
+          started.recordingId!,
+          'recording.gif',
+        ),
+      ),
+    ).rejects.toThrow()
   })
 
   it('fails an active recording when preview health is lost during capture', async () => {

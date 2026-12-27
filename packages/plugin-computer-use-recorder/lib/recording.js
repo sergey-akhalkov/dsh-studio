@@ -2,7 +2,7 @@ import { rename, stat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { CAPTURE_METHOD, FRAME_MS, OUTPUT_FPS, REPORT_LEASE_MS, } from './contracts.js';
 import { errorView, RecorderError } from './errors.js';
-import { buildCaptureArgs, probeStageDurationMs } from './media.js';
+import { buildCaptureArgs, inspectStage } from './media.js';
 import { choosePreview, eligiblePreviews, previewHealthy, samePreview, } from './preview.js';
 import { qualifyRuntime } from './runtime.js';
 import { discardStaging, newRecordingId, prepareRecordingDirs, publishRecording, recordingPaths, recoverAbandonedStaging, writeMetadata, } from './storage.js';
@@ -135,14 +135,13 @@ export class RecordingManager {
                 ...this.#deps.config,
                 maxDurationSeconds: duration,
             });
-            record.startedAt = this.#now();
             record.process = this.#deps.runner.spawn(runtime.ffmpeg, argsFfmpeg, { cwd: paths.workspace });
             void record.process.exited.then((result) => {
                 record.exitStatus = result;
             });
-            record.process.stdout?.resume?.();
             record.process.stderr?.resume?.();
             await this.#waitCaptureReady(record, stagePart);
+            record.startedAt = this.#now();
             record.state = 'recording';
             record.monitor = setInterval(() => {
                 void this.#tick(record);
@@ -272,10 +271,15 @@ export class RecordingManager {
             }
             await rename(stagePart, stage);
             const elapsed = Math.max(FRAME_MS, (record.finishedAt ?? this.#now()) - (record.startedAt ?? record.createdAt));
-            const probedDurationMs = await probeStageDurationMs(this.#deps.runner, record.runtime.ffmpeg, stage);
-            const expectedDurationMs = probedDurationMs !== undefined
-                ? Math.max(FRAME_MS, Math.round(probedDurationMs / FRAME_MS) * FRAME_MS)
-                : Math.max(FRAME_MS, Math.round(elapsed / FRAME_MS) * FRAME_MS);
+            const inspection = await inspectStage(this.#deps.runner, record.runtime.ffmpeg, stage);
+            if (inspection.allBlack) {
+                throw new RecorderError('capture_invalid', 'Capture contains only synthetic black or invalid frames.');
+            }
+            const trimStartMs = inspection.trimStartMs;
+            const availableDurationMs = inspection.durationMs !== undefined
+                ? inspection.durationMs - trimStartMs
+                : elapsed - trimStartMs;
+            const expectedDurationMs = Math.max(FRAME_MS, Math.round(availableDurationMs / FRAME_MS) * FRAME_MS);
             const geometry = record.geometry;
             const encoded = await this.#deps.encoder.encode({
                 ffmpeg: record.runtime.ffmpeg,
@@ -285,6 +289,7 @@ export class RecordingManager {
                 sourceWidth: Math.round(geometry.crop.width),
                 sourceHeight: Math.round(geometry.crop.height),
                 expectedDurationMs,
+                trimStartMs,
                 maxOutputBytes: this.#deps.config.maxOutputBytes,
                 maxOutputLongEdge: this.#deps.config.maxOutputLongEdge,
                 maxAttempts: this.#deps.config.maxEncodeAttempts,
@@ -386,6 +391,42 @@ export class RecordingManager {
     }
     async #waitCaptureReady(record, stagePart) {
         const deadline = this.#now() + 5_000;
+        const stdout = record.process?.stdout;
+        if (stdout) {
+            await new Promise((resolve, reject) => {
+                let text = '';
+                let settled = false;
+                const finish = (error) => {
+                    if (settled)
+                        return;
+                    settled = true;
+                    clearTimeout(timer);
+                    stdout.removeListener('data', onData);
+                    stdout.resume?.();
+                    if (error)
+                        reject(error);
+                    else
+                        resolve();
+                };
+                const onData = (chunk) => {
+                    text = (text + String(chunk)).slice(-8_192);
+                    if (/frame=\s*[1-9]\d*/u.test(text))
+                        finish();
+                };
+                const timer = setTimeout(() => {
+                    finish(new RecorderError('capture_timeout', 'Capture did not produce a first frame in time.'));
+                }, Math.max(1, deadline - this.#now()));
+                stdout.setEncoding?.('utf8');
+                stdout.on('data', onData);
+                stdout.resume?.();
+                void record.process?.exited.then((result) => {
+                    if (!settled) {
+                        finish(new RecorderError('capture_failed', result.stderr.trim() || 'Capture process exited before recording began.'));
+                    }
+                });
+            });
+            return;
+        }
         while (this.#now() < deadline) {
             await this.#sleep(100);
             if (record.exitStatus) {

@@ -7,6 +7,7 @@
 - `start` validates invocation ownership, effective limits, runtime assets and preview eligibility. It waits for a
   stable healthy preview (at least 2 s of presentation telemetry, at least 24.5 presented fps and a maximum gap of
   80 ms), correlates the native DSH window, creates private staging and starts FFmpeg `gfxcapture`.
+  The recording becomes active only after FFmpeg reports its first encoded frame through `-progress pipe:1`.
 - `status` reports availability and fresh eligible previews, or one owned recording's state and limits.
 - `stop` is idempotent, ends capture at a 40 ms boundary, probes the staged Matroska duration, encodes candidates,
   validates the GIF and atomically publishes the output directory.
@@ -24,7 +25,9 @@ The capture command uses an explicit HWND and the filter chain:
 `gfxcapture` → `hwdownload`/`bgra` → `fps=25` → `crop` → `yuv444p` → FFV1/Matroska
 
 The crop is applied before the FFV1 encoder, so surrounding chat is never written as persistent media. The real system
-cursor is excluded; DSH's rendered pointer and click overlay remain in the captured window pixels. The configured
+cursor is excluded; DSH's rendered pointer and click overlay remain in the captured window pixels. The capture command
+sets `capture_border=0` so the client-area crop remains aligned, and `display_border=1` so the visible capture frame is
+retained rather than silently suppressed. The configured
 runtime is a pinned FFmpeg build with the `dup_frames` option, which keeps static windows flowing; a static recording
 may therefore contain one coalesced GIF image that represents the full logical duration.
 
@@ -34,6 +37,11 @@ floor, with quality levels 100, 90 and 80 at each dimension. Motion and lossy qu
 closed, measured against the effective cap (default 20,000,000 bytes), parsed as a complete GIF and checked for the
 expected dimensions, non-looping output and full duration. The first valid candidate is published; if none fits,
 `size_budget_unreachable` is returned without a shortened or oversized file.
+
+Before encoding, one bounded FFmpeg `blackdetect` pass inspects the closed stage. A leading all-black startup span is
+trimmed from the input and excluded from the expected duration; a stage that is black for its whole duration fails with
+`capture_invalid`. The trim is passed to the Y4M encoder as an input seek, and metadata reports the resulting playback
+duration.
 
 ## Limits
 

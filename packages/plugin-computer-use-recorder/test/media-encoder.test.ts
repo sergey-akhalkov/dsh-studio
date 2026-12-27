@@ -75,6 +75,7 @@ function request(outputPath: string, overrides: Partial<EncodeRequest> = {}): En
     sourceWidth: 2,
     sourceHeight: 2,
     expectedDurationMs: 80,
+    trimStartMs: 0,
     maxOutputBytes: 20_000_000,
     maxOutputLongEdge: 1440,
     maxAttempts: 18,

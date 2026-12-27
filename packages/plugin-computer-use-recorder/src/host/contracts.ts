@@ -223,6 +223,7 @@ export interface EncodeRequest {
   sourceWidth: number
   sourceHeight: number
   expectedDurationMs: number
+  trimStartMs: number
   maxOutputBytes: number
   maxOutputLongEdge: number
   maxAttempts: number

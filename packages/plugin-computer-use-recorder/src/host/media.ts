@@ -60,7 +60,9 @@ export function buildCaptureArgs(
 ): string[] {
   const crop = cropNumbers(cropInput)
   const graph = [
-    `gfxcapture=hwnd=${hwnd}:max_framerate=${OUTPUT_FPS}:capture_cursor=0:capture_border=0:dup_frames=1`,
+    // The preview rectangle is in client-area coordinates, so decorations stay excluded (capture_border=0).
+    // The visible capture frame is retained explicitly; no borderless-capture request is made.
+    `gfxcapture=hwnd=${hwnd}:max_framerate=${OUTPUT_FPS}:capture_cursor=0:capture_border=0:display_border=1:dup_frames=1`,
     'hwdownload',
     'format=bgra',
     `fps=${OUTPUT_FPS}`,
@@ -72,6 +74,9 @@ export function buildCaptureArgs(
     '-loglevel',
     'error',
     '-y',
+    '-progress',
+    'pipe:1',
+    '-nostats',
     '-filter_complex',
     graph,
     '-an',
@@ -91,11 +96,17 @@ export function buildCaptureArgs(
   ]
 }
 
-export function buildY4mArgs(stagePath: string, width: number, height: number): string[] {
+export function buildY4mArgs(
+  stagePath: string,
+  width: number,
+  height: number,
+  trimStartMs = 0,
+): string[] {
   return [
     '-hide_banner',
     '-loglevel',
     'error',
+    ...(trimStartMs > 0 ? ['-ss', (trimStartMs / 1000).toFixed(3)] : []),
     '-i',
     stagePath,
     '-vf',
@@ -108,6 +119,62 @@ export function buildY4mArgs(stagePath: string, width: number, height: number): 
     'yuv4mpegpipe',
     '-',
   ]
+}
+
+export interface StageInspection {
+  durationMs?: number
+  trimStartMs: number
+  allBlack: boolean
+}
+
+export function parseBlackIntervals(stderr: string): Array<{ startMs: number; endMs: number }> {
+  const intervals: Array<{ startMs: number; endMs: number }> = []
+  const pattern = /black_start:\s*([\d.]+)\s+black_end:\s*([\d.]+)/gu
+  for (const match of stderr.matchAll(pattern)) {
+    intervals.push({ startMs: Number(match[1]) * 1000, endMs: Number(match[2]) * 1000 })
+  }
+  return intervals
+}
+
+export async function inspectStage(
+  runner: {
+    run(file: string, args: string[], options?: { timeoutMs?: number }): Promise<{ stderr: string }>
+  },
+  ffmpeg: string,
+  stagePath: string,
+): Promise<StageInspection> {
+  let stderr: string
+  try {
+    const result = await runner.run(
+      ffmpeg,
+      [
+        '-hide_banner',
+        '-i',
+        stagePath,
+        '-vf',
+        'blackdetect=d=0.04:pix_th=0.10',
+        '-an',
+        '-f',
+        'null',
+        '-',
+      ],
+      { timeoutMs: 30_000 },
+    )
+    stderr = result.stderr
+  } catch {
+    return { trimStartMs: 0, allBlack: false }
+  }
+  const durationMs = parseFfmpegDurationMs(stderr)
+  const leading = parseBlackIntervals(stderr).find((item) => item.startMs <= 20)
+  if (!leading || leading.endMs <= 0) return { durationMs, trimStartMs: 0, allBlack: false }
+  if (durationMs !== undefined && leading.endMs >= durationMs - FRAME_MS) {
+    return { durationMs, trimStartMs: 0, allBlack: true }
+  }
+  const trimStartMs = Math.max(FRAME_MS, Math.round(leading.endMs / FRAME_MS) * FRAME_MS)
+  if (durationMs !== undefined && trimStartMs >= durationMs) {
+    return { durationMs, trimStartMs: 0, allBlack: true }
+  }
+  return { durationMs, trimStartMs, allBlack: false }
 }
 
 export function parseFfmpegDurationMs(stderr: string): number | undefined {

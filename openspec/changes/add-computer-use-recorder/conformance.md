@@ -22,7 +22,7 @@ remains unverified; it does not mark the change archived or release-ready.
 
 ## Checks run in this worktree
 
-- Narrow recorder suite: 11 test files, 52 tests passing at the time of the latest recorded run.
+- Narrow recorder suite: 11 test files, 56 tests passing at the time of the latest recorded run.
 - `tsc -p tsconfig.check.json --noEmit`, `node scripts/build.ts`, `node scripts/generate.ts`,
   `node scripts/generate.ts --check`, `node scripts/validate-repo.ts`.
 - Earlier full repository batch: 244 files / 4,302 tests passed, 3 skipped; `validate-installer` passed on the
@@ -35,7 +35,7 @@ remains unverified; it does not mark the change archived or release-ready.
 
 - Live DSH Desktop preview DOM, renderer-to-HWND mapping, DPI/zoom crop and multi-session behavior.
 - Windows acceptance matrix with a throwaway profile and sanitized application; protected/minimized
-  capture behavior and startup black-frame trimming.
+  capture behavior.
 - Live user-permission/no-prompt behavior in the installed Desktop profile.
 - Release signing and legal review of FFmpeg (GPL build) and gifski (AGPL) redistribution obligations.
 - Remaining OpenSpec checkboxes (live capture, acceptance, some client overlap and storage edge cases)
@@ -46,8 +46,9 @@ remains unverified; it does not mark the change archived or release-ready.
 The implementation, generated setup output, source evidence and fixture coverage have been reviewed against
 `proposal.md`, `design.md`, `specs/computer-use-recording/spec.md` and `traceability.md`. The review fixed
 window identity/position matching, complete DSH-window geometry drift detection, final preview-health
-confirmation, bounded terminal caching, process-tree termination and runtime capability qualification.
+confirmation, bounded terminal caching, process-tree termination, runtime capability qualification, visible
+capture-border retention (`display_border=1` with client-area `capture_border=0`), first-frame progress
+admission and synthetic leading black-frame trimming.
 The remaining unchecked items are deliberately not claimed: live DSH Desktop composition, the Windows
-acceptance matrix, visual pointer/click fixture decoding, pointer-events-disabled overlap detection,
-startup black-frame trimming, and release signing/licensing review. This is an implementation review,
+acceptance matrix, visual pointer/click fixture decoding, and release signing/licensing review. This is an implementation review,
 not an archive or release approval.

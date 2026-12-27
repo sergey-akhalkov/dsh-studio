@@ -1,7 +1,23 @@
 import { type EncodeRequest, type EncodeResult, type Encoder, type EncoderCandidate, type PreviewRect, type RecordingConfig } from './contracts.js';
 export declare function candidateLadder(sourceWidth: number, sourceHeight: number, maxLongEdge: number, maxAttempts: number): EncoderCandidate[];
 export declare function buildCaptureArgs(hwnd: string, cropInput: PreviewRect, stagePath: string, config: RecordingConfig): string[];
-export declare function buildY4mArgs(stagePath: string, width: number, height: number): string[];
+export declare function buildY4mArgs(stagePath: string, width: number, height: number, trimStartMs?: number): string[];
+export interface StageInspection {
+    durationMs?: number;
+    trimStartMs: number;
+    allBlack: boolean;
+}
+export declare function parseBlackIntervals(stderr: string): Array<{
+    startMs: number;
+    endMs: number;
+}>;
+export declare function inspectStage(runner: {
+    run(file: string, args: string[], options?: {
+        timeoutMs?: number;
+    }): Promise<{
+        stderr: string;
+    }>;
+}, ffmpeg: string, stagePath: string): Promise<StageInspection>;
 export declare function parseFfmpegDurationMs(stderr: string): number | undefined;
 export declare function probeStageDurationMs(runner: {
     run(file: string, args: string[], options?: {
