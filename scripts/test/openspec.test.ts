@@ -436,6 +436,21 @@ describe('repository single-source policy guards', () => {
     )
   })
 
+  it('rejects a positive removed dependency inside an allowlisted negative test file', () => {
+    const path = 'packages/plugin-openspec/test/archive-route.test.ts'
+    const original = readFileSync(join(workspace, path), 'utf8')
+    const gate = ['workflows', 'ArchiveGate'].join('')
+    const pkg = ['@dsh-studio', 'plugin-backlog'].join('/')
+    withFile(path, `${original}\nctx.get('${gate}')\nimport '${pkg}'\n`, () => {
+      const result = run()
+      expect(result.status).toBe(1)
+      const stderr = result.stderr?.toString() ?? ''
+      expect(stderr).toContain(path)
+      expect(stderr).toContain('Workflows')
+      expect(stderr).toContain('Backlog')
+    })
+  })
+
   it('allows bounded negative fixtures and historical policy records', () => {
     withFile(
       'packages/plugin-openspec/test/fixtures/negative/removed-policy.ts',

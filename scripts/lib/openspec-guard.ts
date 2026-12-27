@@ -41,18 +41,53 @@ export const REMOVED_BACKLOG_DIRS = [
   ['packages', 'setup', 'node_modules', '@dsh-studio', 'plugin-backlog'].join('/'),
 ] as const
 
-/** Test files whose only removed-policy mentions are bounded absence/ignore checks. */
-const BOUNDED_NEGATIVE_TEST_FILES = new Set([
-  'packages/plugin-issue-triage/test/skill-content.test.ts',
-  'packages/plugin-openspec/test/archive-route.test.ts',
-  'packages/plugin-openspec/test/change-detail.test.ts',
-  'packages/plugin-openspec/test/change-list.test.ts',
-  'packages/plugin-session-retro/test/evidence.test.ts',
-  'packages/plugin-session-retro/test/publisher.test.ts',
-  'packages/plugin-working-principles/test/budget.test.ts',
-  'packages/plugin-working-principles/test/skill-provider.test.ts',
-  'scripts/test/openspec.test.ts',
-])
+/**
+ * Bounded negative assertions/fixtures encoded as exact trimmed lines. Every
+ * other line in these files is still scanned; base64 avoids the guard matching
+ * its own allowlist literals.
+ */
+const BOUNDED_NEGATIVE_LINES_B64: Readonly<Record<string, readonly string[]>> = {
+  'packages/plugin-issue-triage/test/skill-content.test.ts': [
+    'ZXhwZWN0KHNraWxsKS5ub3QudG9Db250YWluKCcuZHNoL3dvcmtmbG93cy9kcmFmdHMnKQ==',
+  ],
+  'packages/plugin-openspec/test/archive-route.test.ts': [
+    'aWYgKG5hbWUgPT09ICd3b3JrZmxvd3NBcmNoaXZlR2F0ZScgfHwgbmFtZSA9PT0gJ3dvcmtmbG93c1Jldmlld1N0YXR1cycpIHs=',
+    'cGF0aHM6IFt7IHBhdGg6ICdvcGVuc3BlYy9jaGFuZ2VzL2FkZC1hdXRoL3Jldmlld3MvMDEyMzQ1Njc4OWFiY2RlZi5qc29uJyB9XSw=',
+  ],
+  'packages/plugin-openspec/test/change-detail.test.ts': [
+    'aWYgKG5hbWUgPT09ICd3b3JrZmxvd3NSZXZpZXdTdGF0dXMnIHx8IG5hbWUgPT09ICd3b3JrZmxvd3NBcmNoaXZlR2F0ZScpIHs=',
+  ],
+  'packages/plugin-openspec/test/change-list.test.ts': [
+    'aWYgKG5hbWUgPT09ICd3b3JrZmxvd3NSZXZpZXdTdGF0dXMnIHx8IG5hbWUgPT09ICd3b3JrZmxvd3NBcmNoaXZlR2F0ZScpIHs=',
+  ],
+  'packages/plugin-session-retro/test/evidence.test.ts': [
+    'J29wZW5zcGVjL2NoYW5nZXMvY2hhbmdlLWEvcmV2aWV3cy9wYXNzLmpzb24nLA==',
+    'Jy5kc2gvd29ya2Zsb3dzL3JlY29yZHMvdGFzay1yZXZpZXcvY2hhbmdlLWEvdGFza3MvZmluZGluZy5qc29uJyw=',
+    'Jy5kc2gvd29ya2Zsb3dzL3JlY29yZHMvdGFzay1yZXZpZXcvY2hhbmdlLWEvdGFza3MvYnJva2VuLmpzb24nLA==',
+    'YXdhaXQgd3JpdGVSZXBvRmlsZShyb290LCAnb3BlbnNwZWMvY2hhbmdlcy9jaGFuZ2UtYS9yZXZpZXdzL2Jyb2tlbi5qc29uJywgJ3sgbm90IGpzb24nKQ==',
+  ],
+  'packages/plugin-session-retro/test/publisher.test.ts': [
+    'J29wZW5zcGVjL2NoYW5nZXMvY2hhbmdlLWEvcmV2aWV3cy9hcHByb3ZhbC5qc29uJyw=',
+    'Jy5kc2gvd29ya2Zsb3dzL3JlY29yZHMvdGFzay1yZXZpZXcvY2hhbmdlLWEvdGFza3MvZmluZGluZy5qc29uJyw=',
+  ],
+  'packages/plugin-working-principles/test/budget.test.ts': [
+    'ZXhwZWN0KGNvbnRyYWN0KS5ub3QudG9Db250YWluKCd3b3JrZmxvd3MoJyk=',
+  ],
+  'packages/plugin-working-principles/test/skill-provider.test.ts': [
+    'ZXhwZWN0KHRleHQpLm5vdC50b0NvbnRhaW4oJ3dvcmtmbG93cygnKQ==',
+  ],
+  'scripts/test/openspec.test.ts': [
+    'J1J1biBgd29ya2Zsb3dzKHsgYWN0aW9uOiAic3RhcnQiIH0pYCBhbmQgcmVhZCBgLmRzaC93b3JrZmxvd3MvcnVuc2AuXG4nLA==',
+    'ImV4cG9ydCBjb25zdCByZXZpZXdQYXRoID0gJy5kc2gvd29ya2Zsb3dzL3J1bnMnXG4iLA==',
+    'J3BhY2thZ2VzL3BsdWdpbi1iYWNrbG9nJyw=',
+    'J3BhY2thZ2VzL3NldHVwL25vZGVfbW9kdWxlcy9AZHNoLXN0dWRpby9wbHVnaW4tYmFja2xvZycs',
+    'd2l0aEZpbGUocGF0aCwgYCR7b3JpZ2luYWx9LSBpZDogZHNoLXN0dWRpby1iYWNrbG9nXG4gIGRpc2FibGVkOiB0cnVlXG5gLCAoKSA9PiB7',
+    'd2l0aEZpbGUocGF0aCwgYCR7b3JpZ2luYWx9XG4jIHdvcmtmbG93cyh7IGFjdGlvbjogInN0YXJ0IiB9KVxuIyAuZHNoL3dvcmtmbG93cy9ydW5zXG5gLCAoKSA9PiB7',
+    'ImltcG9ydCAnQGRzaC1zdHVkaW8vcGx1Z2luLWJhY2tsb2cnXG5leHBvcnQgY29uc3QgcGF0aCA9ICcuZHNoL3dvcmtmbG93cy9ydW5zJ1xuIiw=',
+    'ImV4cGVjdCh0ZXh0KS5ub3QudG9Db250YWluKCcuZHNoL3dvcmtmbG93cy9ydW5zJylcbmV4cGVjdChyb3cpLm5vdC50b0JlKCdkc2gtc3R1ZGlvLWJhY2tsb2cnKVxuIiw=',
+    'YCR7b3JpZ2luYWx9XG53b3JrZmxvd3MoeyBhY3Rpb246ICJzdGFydCIgfSlcbi5kc2gvd29ya2Zsb3dzL3J1bnNcbmRzaC1zdHVkaW8tYmFja2xvZ1xuQGRzaC1zdHVkaW8vcGx1Z2luLWJhY2tsb2dcbmAs',
+  ],
+}
 
 const PLUGIN_POLICY_MARKERS: ReadonlyArray<{ label: string; marker: string }> = [
   { label: 'Explore collaboration block', marker: 'dsh-studio:openspec-explore' },
@@ -76,7 +111,6 @@ export function isPolicyRecordOrFixture(path: string): boolean {
   if (value.startsWith('openspec/')) return true
   if (value.startsWith('docs/release-notes/')) return true
   if (HISTORICAL_FILES.has(value)) return true
-  if (BOUNDED_NEGATIVE_TEST_FILES.has(value)) return true
   return /(?:^|\/)test\/fixtures\/negative\//u.test(value)
 }
 
@@ -107,7 +141,22 @@ export function scanRemovedDependencies(files: readonly RepositoryFile[]): Polic
   for (const file of files) {
     const path = normalized(file.path)
     if (isPolicyRecordOrFixture(path)) continue
-    problems.push(...scanRemovedContent(path, file.content))
+    const encoded = BOUNDED_NEGATIVE_LINES_B64[path]
+    if (encoded === undefined) {
+      problems.push(...scanRemovedContent(path, file.content))
+      continue
+    }
+    const allowedLines = new Set(
+      encoded.map((line) => Buffer.from(line, 'base64').toString('utf8')),
+    )
+    const lines = file.content.split(/\r?\n/u)
+    for (const [index, line] of lines.entries()) {
+      const trimmed = line.trim()
+      if (trimmed === '' || allowedLines.has(trimmed)) continue
+      for (const problem of scanRemovedContent(path, trimmed)) {
+        problems.push({ path, message: `${problem.message} (line ${String(index + 1)})` })
+      }
+    }
   }
   return problems
 }
