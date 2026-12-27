@@ -69,5 +69,10 @@ export type ConfigState = {
 export declare function resolveConfig(config: Config | undefined): ConfigState;
 /** Resolve the machine-local state path: the file lives inside the Harness home. */
 export declare function defaultStatePath(env?: NodeJS.ProcessEnv, home?: string): string;
+/**
+ * Unwrap the live references produced for volatile schema fields. Direct
+ * callers (tests and embedders) may still pass ordinary values.
+ */
+export declare function unwrapConfig(config?: Partial<Config>): Config;
 /** Cordis schema hook consumed by the Plugins page configuration form. */
 export declare const Config: ReturnType<typeof z.object>;

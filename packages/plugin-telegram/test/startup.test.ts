@@ -71,6 +71,18 @@ function fakeHost(options: { readonly runEffects?: boolean } = {}): FakeHost {
       list.push(listener)
       listeners.set(name, list)
     },
+    plugin: (
+      plugin: { readonly apply?: (ctx: unknown, config?: unknown) => void },
+      config?: unknown,
+    ) => {
+      plugin.apply?.(ctx, config)
+      return Object.assign(Promise.resolve(), {
+        update: (next: unknown) => {
+          plugin.apply?.(ctx, next)
+          return Promise.resolve()
+        },
+      })
+    },
     effect: (execute: () => (() => void) | void) => {
       if (options.runEffects === false) return
       const disposer = execute()

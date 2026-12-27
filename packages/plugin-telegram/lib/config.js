@@ -73,6 +73,29 @@ export function resolveConfig(config) {
 export function defaultStatePath(env = process.env, home = homedir()) {
     return join(env.DSH_HOME ?? join(home, '.dsh'), STATE_FILE);
 }
+function readVolatileField(value) {
+    if (typeof value === 'object' &&
+        value !== null &&
+        'get' in value &&
+        typeof value.get === 'function') {
+        return value.get();
+    }
+    return value;
+}
+/**
+ * Unwrap the live references produced for volatile schema fields. Direct
+ * callers (tests and embedders) may still pass ordinary values.
+ */
+export function unwrapConfig(config = {}) {
+    const raw = config;
+    return {
+        ...raw,
+        token: readVolatileField(raw.token),
+        ownerId: readVolatileField(raw.ownerId),
+        chatId: readVolatileField(raw.chatId),
+        instanceId: readVolatileField(raw.instanceId),
+    };
+}
 /**
  * Cordis Config schema for the profile row. It projects the machine-local
  * fields into the native Plugins settings form; the host entry remains the
@@ -83,13 +106,15 @@ const configSchema = z.object({
     token: z
         .string()
         .role('secret')
+        .volatile()
         .description('Bot token from @BotFather; stored only in the machine-local profile'),
-    ownerId: z.number().step(1).description('Numeric Telegram user id of the owner'),
+    ownerId: z.number().step(1).volatile().description('Numeric Telegram user id of the owner'),
     chatId: z
         .number()
         .step(1)
+        .volatile()
         .description('Numeric id of the private forum group (negative for a supergroup)'),
-    instanceId: z.string().description('Optional node id; defaults to the computer name'),
+    instanceId: z.string().volatile().description('Optional node id; defaults to the computer name'),
     pollTimeoutSec: z
         .number()
         .min(1)

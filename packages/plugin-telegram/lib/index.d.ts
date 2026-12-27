@@ -21,4 +21,5 @@ export interface AnswerLateDeps {
 export declare function createAnswerLate(deps: AnswerLateDeps): (sessionId: string, callId: string, answer: AskUserQuestionAnswerLike) => Promise<'answered' | 'closed' | 'error'>;
 /** Wire the bridge into one Harness host. */
 export { Config } from './config.js';
-export declare function apply(ctx: Context, config?: TelegramConfig): void;
+/** Keep the schema-owning fiber active while the runtime follows saved settings. */
+export declare function apply(ctx: Context, rawConfig?: TelegramConfig): void;

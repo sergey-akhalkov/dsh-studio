@@ -7,7 +7,7 @@ import { homedir, hostname } from 'node:os';
 import { join } from 'node:path';
 import { ApprovalBroker } from './approvals.js';
 import { Bridge } from './bridge.js';
-import { defaultStatePath, resolveConfig } from './config.js';
+import { defaultStatePath, resolveConfig, unwrapConfig, } from './config.js';
 import { cutoffOf, HistorySource } from './history.js';
 import { isAbsentSessionError, Journal } from './journal.js';
 import { autoClusterStatePath, defaultNodeId, deriveMeshPsk, readPersistedClusterConfig, } from './mesh/auto-cluster.js';
@@ -136,7 +136,7 @@ export function createAnswerLate(deps) {
 }
 /** Wire the bridge into one Harness host. */
 export { Config } from './config.js';
-export function apply(ctx, config = {}) {
+function applyRuntime(ctx, config) {
     const logger = ctx.logger('dsh-studio-telegram');
     const explicitMesh = config.mesh !== undefined && config.mesh !== false;
     const localBridge = config.mesh === false;
@@ -534,6 +534,31 @@ export function apply(ctx, config = {}) {
             bridge?.stop();
         };
     }, 'telegram bridge lifecycle');
+}
+/** Keep the schema-owning fiber active while the runtime follows saved settings. */
+export function apply(ctx, rawConfig = {}) {
+    const logger = ctx.logger('dsh-studio-telegram');
+    const runtime = ctx.plugin({
+        name: 'telegram-runtime',
+        apply: (child, config) => applyRuntime(child, config),
+    }, unwrapConfig(rawConfig));
+    let updates = Promise.resolve();
+    const report = (message, error) => {
+        logger.warn(`${message}: ${errorMessageOf(error)}`);
+    };
+    void Promise.resolve(runtime).catch((error) => {
+        report('telegram runtime failed to start', error);
+    });
+    ctx.on('loader/volatile-update', () => {
+        updates = updates
+            .then(async () => {
+            await runtime;
+            await runtime.update(unwrapConfig(rawConfig));
+        })
+            .catch((error) => {
+            report('telegram runtime failed to apply settings', error);
+        });
+    });
 }
 /** The session-query service reports a missing stored session with this code. */
 function isMissingStoredSession(error) {

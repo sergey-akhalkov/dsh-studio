@@ -30,7 +30,8 @@ import {
   draftFromValues,
   validateTelegramSettings,
 } from '../src/client/settings.ts'
-import { Config } from '../src/host/config.ts'
+import { Config, unwrapConfig } from '../src/host/config.ts'
+import { apply as applyHost } from '../src/host/index.ts'
 
 describe('Telegram native settings page', () => {
   it('builds native settings mutations and validates numeric ids', () => {
@@ -125,12 +126,79 @@ describe('Telegram native settings page', () => {
   it('exports a Cordis schema with write-only token and editable Telegram fields', () => {
     const schema = Config as unknown as {
       readonly type?: string
-      readonly dict?: Record<string, { readonly meta?: { readonly role?: string } }>
+      readonly dict?: Record<
+        string,
+        { readonly meta?: { readonly role?: string; readonly volatile?: boolean } }
+      >
     }
     expect(schema.type).toBe('object')
     expect(Object.keys(schema.dict ?? {})).toEqual(
       expect.arrayContaining(['token', 'ownerId', 'chatId', 'instanceId', 'mesh']),
     )
     expect(schema.dict?.token?.meta?.role).toBe('secret')
+    for (const field of ['token', 'ownerId', 'chatId', 'instanceId'] as const) {
+      expect(schema.dict?.[field]?.meta?.volatile).toBe(true)
+    }
+    expect(schema.dict?.mesh?.meta?.volatile).not.toBe(true)
+  })
+
+  it('unwraps volatile config references while accepting plain config objects', () => {
+    const read = <T>(value: T) => ({ get: () => value })
+    expect(
+      unwrapConfig({
+        enabled: true,
+        token: read('123:secret') as unknown as string,
+        ownerId: read(42) as unknown as number,
+        chatId: read(-100) as unknown as number,
+        instanceId: read('desk') as unknown as string,
+      }),
+    ).toEqual({
+      enabled: true,
+      token: '123:secret',
+      ownerId: 42,
+      chatId: -100,
+      instanceId: 'desk',
+    })
+    expect(unwrapConfig({ token: 'plain', ownerId: 7 })).toEqual({
+      token: 'plain',
+      ownerId: 7,
+    })
+  })
+
+  it('restarts the runtime with saved values when volatile fields update', async () => {
+    const listeners = new Map<string, () => void>()
+    const updates: unknown[] = []
+    let token = '123:old'
+    let ownerId = 42
+    const ctx = {
+      logger: () => ({ info: () => undefined, warn: () => undefined }),
+      get: () => undefined,
+      on: (name: string, listener: () => void) => {
+        listeners.set(name, listener)
+      },
+      plugin: (
+        plugin: { readonly apply?: (scope: unknown, config?: unknown) => void },
+        config?: unknown,
+      ) => {
+        plugin.apply?.(ctx, config)
+        return Object.assign(Promise.resolve(), {
+          update: (next: unknown) => {
+            updates.push(next)
+            return Promise.resolve()
+          },
+        })
+      },
+    }
+    const read = <T>(get: () => T) => ({ get })
+    applyHost(ctx as never, {
+      token: read(() => token) as unknown as string,
+      ownerId: read(() => ownerId) as unknown as number,
+    })
+    expect(updates).toEqual([])
+    token = '123:new'
+    ownerId = 43
+    listeners.get('loader/volatile-update')?.()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(updates).toEqual([{ token: '123:new', ownerId: 43 }])
   })
 })

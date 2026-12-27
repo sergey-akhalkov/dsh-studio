@@ -9,7 +9,12 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { ApprovalBroker } from './approvals.js'
 import { Bridge } from './bridge.js'
-import { defaultStatePath, resolveConfig, type Config as TelegramConfig } from './config.js'
+import {
+  defaultStatePath,
+  resolveConfig,
+  type Config as TelegramConfig,
+  unwrapConfig,
+} from './config.js'
 import { cutoffOf, HistorySource } from './history.js'
 import { isAbsentSessionError, Journal } from './journal.js'
 import {
@@ -198,7 +203,7 @@ export function createAnswerLate(
 /** Wire the bridge into one Harness host. */
 export { Config } from './config.js'
 
-export function apply(ctx: Context, config: TelegramConfig = {}): void {
+function applyRuntime(ctx: Context, config: TelegramConfig): void {
   const logger = ctx.logger('dsh-studio-telegram')
   const explicitMesh = config.mesh !== undefined && config.mesh !== false
   const localBridge = config.mesh === false
@@ -643,6 +648,39 @@ export function apply(ctx: Context, config: TelegramConfig = {}): void {
       bridge?.stop()
     }
   }, 'telegram bridge lifecycle')
+}
+
+interface LoaderEvents {
+  on(name: 'loader/volatile-update', listener: () => void): () => void
+}
+
+/** Keep the schema-owning fiber active while the runtime follows saved settings. */
+export function apply(ctx: Context, rawConfig: TelegramConfig = {}): void {
+  const logger = ctx.logger('dsh-studio-telegram')
+  const runtime = ctx.plugin(
+    {
+      name: 'telegram-runtime',
+      apply: (child: Context, config: TelegramConfig) => applyRuntime(child, config),
+    },
+    unwrapConfig(rawConfig),
+  )
+  let updates = Promise.resolve()
+  const report = (message: string, error: unknown): void => {
+    logger.warn(`${message}: ${errorMessageOf(error)}`)
+  }
+  void Promise.resolve(runtime).catch((error: unknown) => {
+    report('telegram runtime failed to start', error)
+  })
+  ;(ctx as unknown as LoaderEvents).on('loader/volatile-update', () => {
+    updates = updates
+      .then(async () => {
+        await runtime
+        await runtime.update(unwrapConfig(rawConfig))
+      })
+      .catch((error: unknown) => {
+        report('telegram runtime failed to apply settings', error)
+      })
+  })
 }
 
 /** The session-query service reports a missing stored session with this code. */
