@@ -88,6 +88,9 @@ export declare class Hub {
     private readonly activePolls;
     private readonly offeredCandidates;
     private readonly offerStream;
+    private readonly acceptedTurnEnds;
+    private readonly notifiedTurnEnds;
+    private silentBacklogPruned;
     constructor(options: HubOptions);
     private get state();
     private get term();
@@ -113,6 +116,8 @@ export declare class Hub {
     /** Fetch peer status and sessions concurrently; offline machines remain visible as offline. */
     private machineViews;
     private enqueue;
+    private allowTurnEnd;
+    private discardSilentTurnBacklog;
     /**
      * Show newly discovered PCs to the owner as buttons. Only the active, bound Hub
      * offers a candidate, and each candidate is offered once per leadership process.

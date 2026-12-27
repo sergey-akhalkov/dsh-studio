@@ -325,6 +325,7 @@ export type HubCommand =
   | { readonly type: 'topic.bind'; readonly topic: HubTopic }
   | { readonly type: 'actions.register'; readonly actions: Readonly<Record<string, HubAction>> }
   | { readonly type: 'outbox.enqueue'; readonly items: readonly HubOutboxItem[] }
+  | { readonly type: 'outbox.discard'; readonly ids: readonly string[] }
   | {
       readonly type: 'outbox.claim'
       readonly id: string

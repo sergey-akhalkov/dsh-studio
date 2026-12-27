@@ -160,6 +160,7 @@ export class Connector {
   readonly label: string
   readonly interactions: ConnectorInteractions
   private store: ConnectorStoreShape
+  private readonly silentTurnNotices = new Map<string, number>()
   private ticking = false
   private stopped = false
 
@@ -573,17 +574,22 @@ export class Connector {
           createdAt: event.time,
         })
       } else if (assistantTextMessageOfTurn(session.snapshotEvents(), end.turn) === undefined) {
-        this.enqueue({
-          id: `${this.nodeId}:${session.id}:turn:${end.turn}:done`,
-          nodeId: this.nodeId,
-          kind: 'turn-end',
-          sessionId: session.id,
-          seq: event.seq,
-          text: 'Turn completed.',
-          turn: end.turn,
-          ...(title === undefined ? {} : { title }),
-          createdAt: event.time,
-        })
+        const now = this.options.now?.() ?? Date.now()
+        const previous = this.silentTurnNotices.get(session.id)
+        if (previous === undefined || now - previous >= 30_000) {
+          this.silentTurnNotices.set(session.id, now)
+          this.enqueue({
+            id: `${this.nodeId}:${session.id}:turn:${end.turn}:done`,
+            nodeId: this.nodeId,
+            kind: 'turn-end',
+            sessionId: session.id,
+            seq: event.seq,
+            text: 'Turn completed.',
+            turn: end.turn,
+            ...(title === undefined ? {} : { title }),
+            createdAt: event.time,
+          })
+        }
       }
     }
   }

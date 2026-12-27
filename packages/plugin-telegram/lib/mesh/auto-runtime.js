@@ -34,13 +34,19 @@ function initialMembership(options) {
  */
 export class AutoMeshMember {
     nodeId;
-    runtime;
     discovery;
     options;
     candidates = new Map();
+    runtimeValue;
     endpoints;
     advertiseHost;
     offerTimer;
+    healthTimer;
+    recovering = false;
+    recoveryAttempts = 0;
+    recoveryNotBefore = 0;
+    healthySince = 0;
+    quarantined = false;
     started = false;
     stopped = false;
     constructor(options) {
@@ -49,12 +55,31 @@ export class AutoMeshMember {
         this.advertiseHost = options.advertiseHost ?? pickAdvertiseHost();
         const initial = initialMembership(options);
         this.endpoints = { ...initial.endpoints };
+        this.runtimeValue = this.buildRuntime(initial);
+        this.discovery = new MeshDiscovery({
+            role: 'member',
+            nodeId: options.nodeId,
+            label: options.label,
+            port: options.meshPort,
+            discoveryPort: options.discoveryPort,
+            psk: options.psk,
+            ...(options.targets === undefined ? {} : { targets: options.targets }),
+            ...(options.targetPorts === undefined ? {} : { targetPorts: options.targetPorts }),
+            ...(options.discoveryIntervalMs === undefined
+                ? {}
+                : { announceIntervalMs: options.discoveryIntervalMs }),
+            onCandidate: (candidate) => this.onCandidate(candidate),
+            onMember: (member) => this.onMember(member),
+        });
+    }
+    buildRuntime(initial) {
+        const options = this.options;
         const peers = Object.entries(initial.endpoints)
             .filter(([id]) => id !== options.nodeId)
             .map(([id, endpoint]) => ({ id, host: endpoint.host, port: endpoint.port }));
         const timing = options.timing ?? {};
         const deps = options.deps ?? {};
-        this.runtime = new MeshRuntime({
+        return new MeshRuntime({
             nodeId: options.nodeId,
             label: options.label,
             ownerId: options.ownerId,
@@ -83,21 +108,9 @@ export class AutoMeshMember {
             cluster: { add: (nodeId) => this.addCandidate(nodeId) },
             ...deps,
         });
-        this.discovery = new MeshDiscovery({
-            role: 'member',
-            nodeId: options.nodeId,
-            label: options.label,
-            port: options.meshPort,
-            discoveryPort: options.discoveryPort,
-            psk: options.psk,
-            ...(options.targets === undefined ? {} : { targets: options.targets }),
-            ...(options.targetPorts === undefined ? {} : { targetPorts: options.targetPorts }),
-            ...(options.discoveryIntervalMs === undefined
-                ? {}
-                : { announceIntervalMs: options.discoveryIntervalMs }),
-            onCandidate: (candidate) => this.onCandidate(candidate),
-            onMember: (member) => this.onMember(member),
-        });
+    }
+    get runtime() {
+        return this.runtimeValue;
     }
     get clusterId() {
         return clusterIdOf(this.options.psk);
@@ -118,6 +131,8 @@ export class AutoMeshMember {
                 void this.offer();
             }, this.options.offerIntervalMs ?? 2000);
             this.offerTimer.unref?.();
+            this.healthTimer = setInterval(() => this.checkRuntimeHealth(), 1000);
+            this.healthTimer.unref?.();
             void this.offer();
         }
         catch (error) {
@@ -132,7 +147,63 @@ export class AutoMeshMember {
         if (this.offerTimer !== undefined)
             clearInterval(this.offerTimer);
         this.offerTimer = undefined;
-        await Promise.allSettled([this.discovery.stop(), this.runtime.stop()]);
+        if (this.healthTimer !== undefined)
+            clearInterval(this.healthTimer);
+        this.healthTimer = undefined;
+        await Promise.allSettled([this.discovery.stop(), this.runtimeValue.stop()]);
+    }
+    checkRuntimeHealth() {
+        if (this.stopped || this.recovering)
+            return;
+        const failure = this.runtimeValue.raft.failure;
+        if (failure === undefined) {
+            if (this.healthySince !== 0 && Date.now() - this.healthySince >= 30_000) {
+                this.recoveryAttempts = 0;
+                this.healthySince = 0;
+            }
+            return;
+        }
+        if (failure.code !== 'storage') {
+            if (!this.quarantined) {
+                this.quarantined = true;
+                this.options.deps?.logger?.warn(`telegram mesh: Raft stopped (${failure.code}); manual repair is required`);
+            }
+            return;
+        }
+        if (Date.now() < this.recoveryNotBefore)
+            return;
+        void this.recoverRuntime(failure);
+    }
+    async recoverRuntime(failure) {
+        this.recovering = true;
+        this.recoveryAttempts += 1;
+        this.healthySince = 0;
+        const previous = this.runtimeValue;
+        const membership = {
+            voters: [...previous.voters],
+            endpoints: { ...this.endpoints },
+            learner: previous.raft.isLearner,
+        };
+        this.options.deps?.logger?.warn(`telegram mesh: Raft stopped (${failure.code}); restarting the mesh runtime`);
+        try {
+            await previous.stop();
+            if (this.stopped)
+                return;
+            this.endpoints = { ...membership.endpoints };
+            const replacement = this.buildRuntime(membership);
+            this.runtimeValue = replacement;
+            await replacement.start();
+            this.healthySince = Date.now();
+            this.options.deps?.logger?.warn('telegram mesh: mesh runtime restarted after a Raft failure');
+        }
+        catch (error) {
+            this.options.deps?.logger?.warn(`telegram mesh: mesh runtime restart failed: ${error instanceof Error ? error.message : 'unknown error'}`);
+        }
+        finally {
+            this.recoveryNotBefore =
+                Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(this.recoveryAttempts - 1, 6));
+            this.recovering = false;
+        }
     }
     /** Active-Hub hook: show joinable PCs to the owner in Telegram. */
     async offer() {
@@ -214,13 +285,13 @@ export class AutoMeshMember {
     /** Owner selected a discovered PC: enroll it, catch it up and add it as a voter. */
     async addCandidate(nodeId) {
         const entry = this.candidates.get(nodeId);
-        if (entry === undefined)
-            throw new Error('PC is no longer available on the LAN');
         this.runtime.raft.assertActiveLeader();
         if (this.runtime.voters.includes(nodeId)) {
             this.candidates.delete(nodeId);
-            return `✅ ${entry.candidate.label} is already part of the cluster.`;
+            return `✅ ${entry?.candidate.label ?? nodeId} is already part of the cluster.`;
         }
+        if (entry === undefined)
+            throw new Error('PC is no longer available on the LAN');
         const candidate = entry.candidate;
         const endpoints = { ...this.endpoints };
         endpoints[this.nodeId] = endpoints[this.nodeId] ?? {

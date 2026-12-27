@@ -58,6 +58,7 @@ export declare class Connector {
     readonly label: string;
     readonly interactions: ConnectorInteractions;
     private store;
+    private readonly silentTurnNotices;
     private ticking;
     private stopped;
     constructor(options: ConnectorOptions);

@@ -7,6 +7,8 @@ import { DRAFT_KEY, describeAnswer, renderInteractionCard } from './model.js';
 import { interactionKey, topicKey, } from './protocol.js';
 import { MeshRpcError } from './raft-transport.js';
 const MAX_TEXT = 3900;
+const SILENT_TURN_TEXT = '✅ Turn completed without assistant text.';
+const SILENT_TURN_NOTICE_INTERVAL_MS = 30_000;
 /** Raised when this process no longer owns a valid leader lease. */
 export class LeaderFencedError extends Error {
     constructor(message = 'the Hub lost its leader lease') {
@@ -71,6 +73,9 @@ export class Hub {
     offeredCandidates = new Set();
     // Completed outbox ids are never re-enqueued; each Hub process needs a fresh offer id.
     offerStream = randomUUID();
+    acceptedTurnEnds = new Map();
+    notifiedTurnEnds = new Map();
+    silentBacklogPruned = false;
     constructor(options) {
         this.options = options;
         this.now = options.now ?? Date.now;
@@ -194,14 +199,19 @@ export class Hub {
                 if (this.active()) {
                     this.assertActive();
                     await this.recoverNewTerm();
+                    if (!this.silentBacklogPruned) {
+                        await this.discardSilentTurnBacklog();
+                        this.silentBacklogPruned = true;
+                    }
                     const ready = await this.prepareAudience();
                     if (ready)
                         await this.expireInteractions();
-                    worked = await this.processOneUpdate();
-                    if (ready && !worked)
-                        worked = await this.processOneEvent();
-                    if (ready && !worked)
-                        worked = await this.flushOneOutbox();
+                    if (await this.processOneUpdate())
+                        worked = true;
+                    if (ready && (await this.processOneEvent()))
+                        worked = true;
+                    if (ready && (await this.flushOneOutbox()))
+                        worked = true;
                 }
             }
             catch (error) {
@@ -328,6 +338,24 @@ export class Hub {
         if (items.length === 0)
             return;
         await this.propose({ type: 'outbox.enqueue', items });
+    }
+    allowTurnEnd(kind, key) {
+        const marks = kind === 'accepted' ? this.acceptedTurnEnds : this.notifiedTurnEnds;
+        const now = this.now();
+        const previous = marks.get(key);
+        if (previous !== undefined && now - previous < SILENT_TURN_NOTICE_INTERVAL_MS)
+            return false;
+        marks.set(key, now);
+        return true;
+    }
+    async discardSilentTurnBacklog() {
+        const notices = this.state.outbox.filter((item) => item.kind === 'send' && item.text === SILENT_TURN_TEXT);
+        if (notices.length <= 1)
+            return;
+        const latest = notices.reduce((keep, item) => (item.createdAt > keep.createdAt ? item : keep));
+        const ids = notices.filter((item) => item.id !== latest.id).map((item) => item.id);
+        if (ids.length > 0)
+            await this.propose({ type: 'outbox.discard', ids });
     }
     /**
      * Show newly discovered PCs to the owner as buttons. Only the active, bound Hub
@@ -554,8 +582,11 @@ export class Hub {
         this.assertActive();
         if (update.callback_query !== undefined) {
             const query = update.callback_query;
-            await this.answerCallback(query.id);
-            await this.processCallback(query, update.update_id, action);
+            const callback = action;
+            const pendingClusterAdd = callback.kind === 'act' && this.state.actions[callback.token]?.kind === 'cluster-add';
+            if (!pendingClusterAdd)
+                await this.answerCallback(query.id);
+            await this.processCallback(query, update.update_id, callback);
             return;
         }
         if (update.chat_member !== undefined || update.my_chat_member !== undefined) {
@@ -931,18 +962,64 @@ export class Hub {
             }
             case 'cluster-add': {
                 if (this.options.cluster === undefined) {
+                    await this.answerCallback(query.id);
                     await this.enqueueMessage(`cluster-add:${updateId}`, 'Automatic cluster enrollment is not available on this node.', { priority: 0, threadId });
                     return;
                 }
-                let message;
+                await this.answerCallback(query.id, `Adding ${target.nodeId}…`);
+                const card = query.message;
+                const clicked = `act:${actionToken(target)}`;
+                const originalRows = card?.reply_markup?.inline_keyboard ?? [];
+                const remainingRows = originalRows
+                    .map((row) => row.filter((button) => button.callback_data !== clicked))
+                    .filter((row) => row.length > 0);
+                const heading = card?.text?.split('\n\n')[0] ?? 'Found PCs with the Telegram plugin on the LAN:';
+                if (card !== undefined) {
+                    try {
+                        await this.gated(() => this.options.telegram.editMessageText(this.options.chatId, card.message_id, `${heading}\n\n⏳ Adding ${target.nodeId} to the cluster…`, { replyMarkup: remainingRows }));
+                    }
+                    catch (error) {
+                        if (error instanceof LeaderFencedError)
+                            throw error;
+                        this.options.logger?.warn(`telegram mesh hub: could not show cluster-add progress: ${shortError(error)}`);
+                    }
+                }
+                let added = false;
+                let result;
                 try {
-                    message = await this.options.cluster.add(target.nodeId);
+                    result = await this.options.cluster.add(target.nodeId);
+                    added = true;
                 }
                 catch (error) {
+                    if (error instanceof LeaderFencedError)
+                        throw error;
                     this.offeredCandidates.delete(target.nodeId);
-                    message = `Could not add ${target.nodeId}: ${shortError(error)}`;
+                    result = `Could not add ${target.nodeId}: ${shortError(error)}`;
                 }
-                await this.enqueueMessage(`cluster-add:${updateId}`, message, { priority: 0, threadId });
+                const markup = added ? remainingRows : originalRows;
+                const text = added
+                    ? markup.length > 0
+                        ? `${heading}\n\n✅ ${result}`
+                        : `✅ ${result}`
+                    : `${heading}\n\n⚠️ ${result}`;
+                if (card === undefined) {
+                    await this.enqueueMessage(`cluster-add:${updateId}`, text, { priority: 0, threadId });
+                    return;
+                }
+                await this.enqueue([
+                    {
+                        id: `cluster-add:${updateId}:result`,
+                        kind: 'edit',
+                        chatId: this.options.chatId,
+                        messageId: card.message_id,
+                        ...(threadId === undefined ? {} : { threadId }),
+                        text,
+                        replyMarkup: markup,
+                        purpose: 'notice',
+                        priority: 0,
+                        createdAt: this.now(),
+                    },
+                ]);
                 return;
             }
             case 'new-workspace': {
@@ -1171,9 +1248,15 @@ export class Hub {
                 return;
             }
             case 'turn-end': {
+                const key = `${event.nodeId}:${event.sessionId}`;
                 const topic = await this.ensureTopic(event.nodeId, event.sessionId, event.title);
+                const pending = this.state.outbox.some((item) => item.text === SILENT_TURN_TEXT &&
+                    item.id.startsWith(`done:${event.nodeId}:${event.sessionId}:turn:`));
+                const allowed = this.allowTurnEnd('notified', key);
+                if (pending || !allowed)
+                    return;
                 await this.enqueue([
-                    this.messageItem(`done:${event.id}`, '✅ Turn completed without assistant text.', {
+                    this.messageItem(`done:${event.id}`, SILENT_TURN_TEXT, {
                         threadId: topic.threadId,
                         priority: 1,
                     }),
@@ -1357,7 +1440,17 @@ export class Hub {
                     if (event.nodeId !== from)
                         throw new MeshRpcError('forbidden', 'event nodeId does not match authenticated peer');
                 }
-                await this.propose({ type: 'events.ingest', events });
+                const turnSeen = new Set();
+                const kept = events.filter((event) => {
+                    if (event.kind !== 'turn-end')
+                        return true;
+                    const key = `${event.nodeId}:${event.sessionId}`;
+                    if (turnSeen.has(key))
+                        return false;
+                    turnSeen.add(key);
+                    return this.allowTurnEnd('accepted', key);
+                });
+                await this.propose({ type: 'events.ingest', events: kept });
                 return { accepted: events.map((event) => event.id) };
             }
             case 'hub.heartbeat':

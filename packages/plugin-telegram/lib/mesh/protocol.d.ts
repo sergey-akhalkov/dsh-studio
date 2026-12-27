@@ -281,6 +281,9 @@ export type HubCommand = {
     readonly type: 'outbox.enqueue';
     readonly items: readonly HubOutboxItem[];
 } | {
+    readonly type: 'outbox.discard';
+    readonly ids: readonly string[];
+} | {
     readonly type: 'outbox.claim';
     readonly id: string;
     readonly nodeId: string;

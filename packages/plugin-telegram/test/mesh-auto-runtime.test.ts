@@ -494,9 +494,61 @@ describe('automatic Telegram mesh join and failover', () => {
       await waitFor(() => orphan.runtime.voters.length === 2 && !orphan.runtime.raft.isLearner)
       expect(orphan.runtime.raft.isActiveLeader()).toBe(false)
       expect(orphanTelegram.getUpdatesCalls).toBe(0)
+      await expect(restarted.addCandidate('neuro')).resolves.toContain(
+        'already part of the cluster',
+      )
     } finally {
       await Promise.allSettled(members.map((member) => member.stop()))
       rmSync(directory, { recursive: true, force: true })
     }
   }, 30_000)
+
+  it('restarts its runtime after a fatal storage failure', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'dsh-mesh-auto-heal-'))
+    const ports = await freePorts(1)
+    const udpPorts = await freeUdpPorts(1)
+    const psk = deriveMeshPsk(TOKEN)
+    const warnings: string[] = []
+    let member: AutoMeshMember | undefined
+    try {
+      member = new AutoMeshMember({
+        nodeId: 'desk',
+        label: 'Desk',
+        token: TOKEN,
+        ownerId: OWNER,
+        chatId: CHAT,
+        meshPort: ports[0] as number,
+        discoveryPort: udpPorts[0] as number,
+        psk,
+        stateDir: join(directory, 'desk-state'),
+        advertiseHost: '127.0.0.1',
+        targets: ['127.0.0.1'],
+        targetPorts: [udpPorts[0] as number],
+        discoveryIntervalMs: 1000,
+        offerIntervalMs: 1000,
+        timing,
+        deps: deps(new AutoTelegram(false), warnings),
+      })
+      await member.start()
+      await waitFor(() => member?.runtime.raft.isActiveLeader() === true)
+      const previous = member.runtime
+      ;(
+        previous.raft as unknown as {
+          failFatal(code: 'storage', error: unknown): void
+        }
+      ).failFatal('storage', new Error('simulated file lock'))
+      await waitFor(
+        () => member?.runtime !== previous && member?.runtime.raft.isActiveLeader() === true,
+        5000,
+      )
+      expect(previous.raft.isStopped).toBe(true)
+      expect(member.runtime.voters).toEqual(['desk'])
+      expect(warnings.some((warning) => warning.includes('restarted after a Raft failure'))).toBe(
+        true,
+      )
+    } finally {
+      await member?.stop()
+      rmSync(directory, { recursive: true, force: true })
+    }
+  }, 15_000)
 })

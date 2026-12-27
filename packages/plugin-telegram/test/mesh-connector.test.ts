@@ -126,7 +126,7 @@ class FakeController implements SessionControllerLike {
   }
 }
 
-function setup() {
+function setup(options: { now?: () => number } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-mesh-connector-'))
   const sessions = new FakeSessions()
   const titles = new Map<string, string>()
@@ -192,7 +192,7 @@ function setup() {
       agentPresets: {
         list: async () => [{ id: 'standard' }, { id: 'broken', broken: 'bad preset' }],
       },
-      now: () => 1000,
+      now: options.now ?? (() => 1000),
     })
   return { dir, sessions, titles, controller, live, cold, coldChild, calls, statePath, make, query }
 }
@@ -400,6 +400,39 @@ describe('mesh Connector', () => {
     expect(privateEvents[2]?.text).toBe('boom')
     expect(privateEvents.some((event) => event.nodeId !== 'desk')).toBe(false)
     void sessions
+  })
+
+  it('rate-limits silent turn-end notices per session', () => {
+    let now = 1000
+    const { make, live } = setup({ now: () => now })
+    const connector = make()
+    for (let turn = 1; turn <= 4; turn += 1) {
+      const event = {
+        type: 'turn/end',
+        seq: turn,
+        time: now,
+        data: { turn, reason: { kind: 'completed' } },
+      }
+      live.events.push(event)
+      connector.observeEvent(live, event)
+    }
+    now += 30_001
+    const later = {
+      type: 'turn/end',
+      seq: 5,
+      time: now,
+      data: { turn: 5, reason: { kind: 'completed' } },
+    }
+    live.events.push(later)
+    connector.observeEvent(live, later)
+    const events = (
+      connector as unknown as {
+        store: { events: { kind: string; turn?: number }[] }
+      }
+    ).store.events
+    expect(events.filter((event) => event.kind === 'turn-end').map((event) => event.turn)).toEqual([
+      1, 5,
+    ])
   })
 
   it('queues direct GUI owner prompts once and skips bridge-originated prompts', () => {
