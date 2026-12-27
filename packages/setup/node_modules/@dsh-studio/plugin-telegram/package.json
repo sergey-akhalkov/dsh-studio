@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-telegram",
-  "version": "11.0.0-rc43",
+  "version": "11.0.0-rc44",
   "description": "Telegram LAN mesh for DeepSeek Harness: formatted replies, quoted owner echoes, clustered sessions, questions and approvals with elected quorum leadership",
   "license": "MIT",
   "icon": "./icon.svg",

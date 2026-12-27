@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-goal-loop",
-  "version": "11.0.0-rc43",
+  "version": "11.0.0-rc44",
   "description": "Goal Loop: re-arms the native goal driver after technical stops and validates model-initiated stops with a fresh read-only model",
   "license": "MIT",
   "icon": "./icon.svg",
