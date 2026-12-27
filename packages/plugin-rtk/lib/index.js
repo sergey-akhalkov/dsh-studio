@@ -23,7 +23,7 @@ const PROVIDER_NAME = 'dsh-studio-rtk';
 const BUNDLED_SKILL_RANK = 600;
 /** Namespaced prompt-section name, unique inside the system-prompt registry. */
 const SECTION_NAME = 'dsh-studio:rtk';
-/** After the working contract (`110`), before the first-party plan policy (`500`). */
+/** After the fallback contract (`110`), before the first-party plan policy (`500`). */
 const SECTION_ORDER = 120;
 /** Background refresh cadence for the private RTK copy. */
 const UPDATE_INTERVAL_MS = 6 * 60 * 60 * 1000;

@@ -166,7 +166,7 @@ function baseInventory(): Inventory {
         shape: 'release',
         pinned: '2.9.1',
         source: { kind: 'npm', package: 'yaml' },
-        owner: { document: 'packages/plugin-backlog/package.json' },
+        owner: { document: 'packages/plugin-selection-sync/package.json' },
       }),
       row({
         id: 'example-sdk',
@@ -274,8 +274,8 @@ function baseFiles(): Record<string, string> {
       name: '@dsh-studio/plugin-hindsight',
       dependencies: { fflate: '0.8.3' },
     }),
-    'packages/plugin-backlog/package.json': JSON.stringify({
-      name: '@dsh-studio/plugin-backlog',
+    'packages/plugin-selection-sync/package.json': JSON.stringify({
+      name: '@dsh-studio/plugin-selection-sync',
       dependencies: { yaml: '2.9.1' },
     }),
     'packages/plugin-example/package.json': JSON.stringify({

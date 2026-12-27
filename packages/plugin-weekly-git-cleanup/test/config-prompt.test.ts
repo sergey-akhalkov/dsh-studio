@@ -6,15 +6,6 @@ import { resolveConfig } from '../lib/config.js'
 import { REGISTRY_PLACEHOLDER, renderPrompt, TASK_MARKER, TEMPLATE_VERSION } from '../lib/prompt.js'
 
 const packageDir = fileURLToPath(new URL('..', import.meta.url))
-const changeDir = join(
-  packageDir,
-  '..',
-  '..',
-  'openspec',
-  'changes',
-  'archive',
-  '2026-12-27-replace-worktrees-with-weekly-git-cleanup',
-)
 const asset = readFileSync(join(packageDir, 'assets', 'weekly-cleanup.md'), 'utf8')
 
 describe('weekly-git-cleanup config', () => {
@@ -70,11 +61,15 @@ describe('weekly-git-cleanup config', () => {
 })
 
 describe('weekly-git-cleanup prompt asset', () => {
-  it('matches the reviewed change prompt template', () => {
-    expect(asset).toBe(readFileSync(join(changeDir, 'prompt.md'), 'utf8'))
+  it('ships the owner prompt without a Workflows path and keeps the worktree protection', () => {
     expect(TEMPLATE_VERSION).toBe(1)
     expect(asset.startsWith(TASK_MARKER)).toBe(true)
     expect(asset).toContain(REGISTRY_PLACEHOLDER)
+    expect(asset).toContain('`.agents/worktrees/`')
+    expect(asset).toContain('Не удаляй их автоматически')
+    expect(asset).not.toMatch(/\.dsh\/workflows/u)
+    expect(asset).not.toMatch(/workflows/iu)
+    expect(asset).not.toContain('review snapshots')
   })
 
   it('renders the effective Workspace registry path without leaving a placeholder', () => {

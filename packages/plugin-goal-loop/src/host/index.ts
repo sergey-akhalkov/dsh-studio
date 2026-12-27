@@ -922,7 +922,7 @@ export class GoalLoopRuntime {
     }
   }
 
-  /** Read-only compatibility surface for optional Loop Guard and Workflows hooks. */
+  /** Read-only compatibility surface for the optional Loop Guard hook. */
   service(): {
     status(sessionId: string): { state: string; attemptId?: string }
     notify(sessionId: string, event: { kind?: string }): Promise<void>
@@ -1053,7 +1053,7 @@ export function apply(ctx: Context): void {
     /* another generation owns it */
   }
   try {
-    // shortcut: legacy service name read by optional Loop Guard/Workflows hooks, remove when they read goalLoop.
+    // shortcut: legacy service name read by the optional Loop Guard hook, remove when it reads goalLoop.
     ctx.provide('goalController' as never, service as never)
   } catch {
     /* duplicate provider is contained */

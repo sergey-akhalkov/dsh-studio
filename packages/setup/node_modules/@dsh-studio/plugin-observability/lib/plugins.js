@@ -35,7 +35,7 @@ function entryNames(entry) {
         inner?.packageName,
         innerOptions?.name,
         innerOptions?.packageName,
-        // A row id such as `dsh-studio-workflows` names no package; only a
+        // A row id such as `dsh-studio-example` names no package; only a
         // package-shaped id (`@scope/name`, `name.ext`) is read as one.
         ...ids.filter((value) => typeof value === 'string' && looksLikePackageName(value)),
     ];

@@ -18,7 +18,7 @@ const status = {
 }
 
 describe('OpenSpec rulebook', () => {
-  it('shows the exact managed Explore block and no false custom rules for other workflows', () => {
+  it('shows the exact managed Explore block and the delivery guidance on propose and apply', () => {
     const guidance = '## DSH Explore collaboration\nUse two independent drafts.'
     const rulebook = buildOpenSpecRulebook(guidance, status)
     expect(rulebook.policyRevision).toBe(1)
@@ -44,11 +44,23 @@ describe('OpenSpec rulebook', () => {
     expect(explore?.instructions).toContain(guidance)
     expect(explore?.instructions).toContain('<!-- dsh-studio:openspec-explore:end -->')
     expect(explore?.notes.join('\n')).toContain('independently investigate and draft')
-    for (const workflow of rulebook.workflows.filter((entry) => entry.id !== 'explore')) {
+    const propose = rulebook.workflows.find((workflow) => workflow.id === 'propose')
+    expect(propose?.custom).toBe(true)
+    expect(propose?.instructions).toContain('delivery guidance')
+    expect(propose?.instructions).toContain('current target branch')
+    expect(propose?.instructions).toContain('verifying no merge conflicts')
+    const apply = rulebook.workflows.find((workflow) => workflow.id === 'apply')
+    expect(apply?.custom).toBe(true)
+    expect(apply?.instructions).toContain('delivery guidance')
+    for (const workflow of rulebook.workflows.filter((entry) => entry.id === 'archive')) {
       expect(workflow.custom).toBe(false)
       expect(workflow.source).toBe('none')
       expect(workflow.instructions).toContain('No plugin-owned instructions')
+      expect(workflow.notes.join(' ')).toContain(
+        'review records and whole-spec PASS are not required',
+      )
     }
+    expect(apply?.notes.join(' ')).toContain('does not consult review records or a whole-spec PASS')
   })
 
   it('serves the rulebook without acquiring or refreshing the runtime', async () => {

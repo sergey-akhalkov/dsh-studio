@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis';
 /**
- * Working-principles plugin: registers a first-party working contract as an
- * always-on system-prompt section and lists on-demand skills beside it.
+ * Working-principles plugin: registers a short fallback working contract as an
+ * always-on system-prompt section and lists the on-demand verify-change skill.
  *
  * Both contributions read the vendored assets that ship inside the package, so
  * installation, catalog listing, and prompt assembly never touch the network.
@@ -10,22 +10,14 @@ import type { Context } from '@deepseek-ai/cordis';
 export declare const name = "@dsh-studio/plugin-working-principles";
 /** Services both registrations depend on. */
 export declare const inject: string[];
-/** Prompt variable carrying the effective assumption policy. */
-export declare const DEFAULT_ON_PENDING_VARIABLE = "goal_default_on_pending";
-/** Prompt variable carrying the effective goal creation policy. */
-export declare const GOAL_CREATION_VARIABLE = "goal_creation_policy";
-/** Prompt variable carrying the pending-question and blocker policy for the mounted stack. */
-export declare const GOAL_PENDING_POLICY_VARIABLE = "goal_pending_policy";
-/** Prompt variable carrying the completion and block-review policy for the mounted stack. */
-export declare const GOAL_COMPLETION_POLICY_VARIABLE = "goal_completion_policy";
 /** Row configuration; only an explicit false disables the always-on contract. */
 interface BundleConfig {
     alwaysOn?: boolean;
 }
 export declare function alwaysOnFooter(): string;
 /**
- * Register both skills and, unless the row configures `alwaysOn: false`, the
- * always-on contract.
+ * Register verify-change and, unless the row configures `alwaysOn: false`, the
+ * always-on fallback contract.
  */
 export declare function apply(ctx: Context, config?: BundleConfig): void;
 export {};

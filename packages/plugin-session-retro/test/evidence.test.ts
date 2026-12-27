@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -193,11 +192,6 @@ function queryOf(
   )
 }
 
-/** The workflows engine's task id: sha256 of the normalized numbered task text. */
-function taskIdOf(text: string): string {
-  return createHash('sha256').update(text.replace(/\s+/gu, ' ').trim()).digest('hex').slice(0, 16)
-}
-
 /** The bounded digest from one collection; the processed map is tested separately. */
 async function digestOf(
   query: SessionQuery,
@@ -232,7 +226,6 @@ describe('session retrospective window selection', () => {
     expect(digest.ownerFeedback[0]?.session).toBe('s1')
     expect(digest.coverage.map((source) => source.source)).toEqual([
       'sessions',
-      'reviews',
       'checkpoints',
       'changes',
     ])
@@ -523,27 +516,7 @@ describe('session retrospective window selection', () => {
 describe('session retrospective record joins', () => {
   const PARSE_TIME = '2026-12-07T10:00:00.000Z'
 
-  function review(fields: Record<string, unknown>): string {
-    return `${JSON.stringify(
-      {
-        rule: 'task-review',
-        change: 'change-a',
-        scope: 'task',
-        taskId: 't1',
-        digest: 'a'.repeat(64),
-        worktreeDigest: 'b'.repeat(64),
-        verdict: 'PASS',
-        findings: [],
-        target: { provider: 'spawn' },
-        time: PARSE_TIME,
-        ...fields,
-      },
-      null,
-      2,
-    )}\n`
-  }
-
-  it('joins reviews, checkpoints, and changes and counts a linked finding once', async () => {
+  it('joins checkpoints and change artifacts without review coverage', async () => {
     const root = await tempRepo()
     await writeRepoFile(
       root,
@@ -555,20 +528,6 @@ describe('session retrospective record joins', () => {
       'openspec/changes/change-a/tasks.md',
       '# Tasks\n\n- [x] 1.1 Edit `scripts/x.ts`\n- [x] 1.2 Add `packages/y/src/index.ts`\n- [ ] 2.1 Later\n',
     )
-    const finding = review({
-      verdict: 'FINDINGS',
-      findings: [
-        {
-          severity: 'P1',
-          class: 'missing-test',
-          title: 'No test for the retry path',
-          evidence: 'e',
-          fix: 'f',
-        },
-      ],
-    })
-    await writeRepoFile(root, 'openspec/changes/change-a/reviews/t1.json', finding)
-    await writeRepoFile(root, '.dsh/workflows/records/task-review/change-a/tasks/t1.json', finding)
     await writeRepoFile(
       root,
       '.dsh/work-checkpoints/0123456789abcdef/1.json',
@@ -600,16 +559,12 @@ describe('session retrospective record joins', () => {
     ])
     const digest = await digestOf(query, { repoRoot: root, until: CUTOFF })
 
-    // The committed and local copies share the same identity, so the class counts once.
-    expect(digest.findings).toEqual([
-      {
-        class: 'missing-test',
-        count: 1,
-        examples: [
-          { change: 'change-a', title: 'No test for the retry path', evidence: 'e', fix: 'f' },
-        ],
-      },
+    expect(digest.coverage.map((source) => source.source)).toEqual([
+      'sessions',
+      'checkpoints',
+      'changes',
     ])
+    expect('findings' in digest).toBe(false)
     expect(digest.checkpoints).toEqual([
       {
         session: 's1',
@@ -620,19 +575,17 @@ describe('session retrospective record joins', () => {
       },
     ])
     const active = digest.changes.find((change) => change.name === 'change-a')
-    expect(active).toMatchObject({
+    expect(active).toEqual({
+      name: 'change-a',
       state: 'active',
       checkedTasks: 2,
-      reviewRecords: 0,
-      missingReviewRecords: 2,
       fixes: [4],
+      scope: ['packages/y/src/index.ts', 'scripts/x.ts'],
     })
-    expect(active?.scope).toEqual(['packages/y/src/index.ts', 'scripts/x.ts'])
     const archived = digest.changes.find((change) => change.name === 'old')
-    expect(archived).toMatchObject({ state: 'archived', fixes: [9] })
-    expect(digest.complete).toBe(false)
-    expect(digest.gaps.join(' ')).toContain('checked task(s) have no readable review record')
-    expect(digest.coverage.find((source) => source.source === 'reviews')?.missing).toBe(2)
+    expect(archived).toMatchObject({ state: 'archived', fixes: [9], scope: [] })
+    expect(digest.complete).toBe(true)
+    expect(digest.gaps).toEqual([])
 
     // Deterministic ordering: a second collection returns the same digest.
     const again = await digestOf(
@@ -650,7 +603,7 @@ describe('session retrospective record joins', () => {
     expect(again).toEqual(digest)
   })
 
-  it('establishes complete coverage when every checked task id has a full review record', async () => {
+  it('ignores Workflows review records and portable approvals', async () => {
     const root = await tempRepo()
     await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
     await writeRepoFile(
@@ -658,342 +611,67 @@ describe('session retrospective record joins', () => {
       'openspec/changes/change-a/tasks.md',
       '# Tasks\n\n- [x] 1.1 Add a test\n',
     )
-    const approval = review({ taskId: taskIdOf('Add a test') })
-    // The real writer commits the portable approval and the full local record.
-    await writeRepoFile(root, 'openspec/changes/change-a/reviews/pass.json', approval)
     await writeRepoFile(
       root,
-      '.dsh/workflows/records/task-review/change-a/tasks/pass.json',
-      approval,
+      ['openspec', 'changes', 'change-a', 'reviews', 'pass.json'].join('/'),
+      `${JSON.stringify({
+        rule: 'task-review',
+        change: 'change-a',
+        scope: 'task',
+        taskId: 't1',
+        digest: 'a'.repeat(64),
+        verdict: 'PASS',
+        findings: [],
+        time: PARSE_TIME,
+      })}\n`,
+    )
+    await writeRepoFile(
+      root,
+      ['.dsh', 'workflows', 'records', 'task-review', 'change-a', 'tasks', 'finding.json'].join(
+        '/',
+      ),
+      `${JSON.stringify({
+        rule: 'task-review',
+        change: 'change-a',
+        taskId: 't1',
+        digest: 'a'.repeat(64),
+        verdict: 'FINDINGS',
+        findings: [{ class: 'missing-test', title: 'Ignored finding' }],
+        time: PARSE_TIME,
+      })}\n`,
+    )
+    await writeRepoFile(
+      root,
+      ['.dsh', 'workflows', 'records', 'task-review', 'change-a', 'tasks', 'broken.json'].join('/'),
+      '{ not json',
     )
 
     const digest = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
     expect(digest.complete).toBe(true)
     expect(digest.gaps).toEqual([])
-    expect(digest.changes.find((change) => change.name === 'change-a')).toMatchObject({
-      checkedTasks: 1,
-      reviewRecords: 1,
-      missingReviewRecords: 0,
-    })
-  })
-
-  it('treats a portable approval without its full review record as a coverage gap', async () => {
-    const root = await tempRepo()
-    await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
-    await writeRepoFile(
-      root,
-      'openspec/changes/change-a/tasks.md',
-      '# Tasks\n\n- [x] 1.1 Add a test\n',
-    )
-    const approval = review({ taskId: taskIdOf('Add a test') })
-    await writeRepoFile(root, 'openspec/changes/change-a/reviews/t1.json', approval)
-
-    const onlyApproval = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
-    expect(onlyApproval.complete).toBe(false)
-    expect(onlyApproval.gaps.join(' ')).toContain('portable approval only')
-    expect(onlyApproval.changes.find((change) => change.name === 'change-a')).toMatchObject({
-      checkedTasks: 1,
-      reviewRecords: 1,
-      missingReviewRecords: 0,
-    })
-
-    await writeRepoFile(root, '.dsh/workflows/records/task-review/change-a/tasks/t1.json', approval)
-    const withFullRecord = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
-    expect(withFullRecord.complete).toBe(true)
-    expect(withFullRecord.gaps).toEqual([])
-  })
-
-  it('does not let a failed retry cover the portable approval of a lost PASS', async () => {
-    const root = await tempRepo()
-    await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
-    await writeRepoFile(
-      root,
-      'openspec/changes/change-a/tasks.md',
-      '# Tasks\n\n- [x] 1.1 Add a test\n',
-    )
-    const approval = review({ taskId: taskIdOf('Add a test') })
-    await writeRepoFile(root, 'openspec/changes/change-a/reviews/t1.json', approval)
-    const full = '.dsh/workflows/records/task-review/change-a/tasks/t1.json'
-    await writeRepoFile(root, full, approval)
-    const complete = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
-    expect(complete.complete).toBe(true)
-
-    // The original full PASS is lost; a failed retry with the same digest and no
-    // findings must not stand in for it, or the window would claim coverage and
-    // close the issue.
-    await writeRepoFile(root, full, review({ verdict: 'ERROR', findings: [] }))
-    const failed = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
-    expect(failed.complete).toBe(false)
-    expect(failed.gaps.join(' ')).toContain('portable approval only')
-  })
-
-  it('counts a section full review as covering a portable approval of each covered task', async () => {
-    const root = await tempRepo()
-    await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
-    await writeRepoFile(
-      root,
-      'openspec/changes/change-a/tasks.md',
-      '# Tasks\n\n- [x] 1.1 Add a test\n- [x] 1.2 Add a fixture\n',
-    )
-    const taskA = taskIdOf('Add a test')
-    const taskB = taskIdOf('Add a fixture')
-    const digestValue = 'c'.repeat(64)
-    // The real section writer commits one portable approval per covered task and
-    // one full section record whose `taskIds` name them.
-    await writeRepoFile(
-      root,
-      'openspec/changes/change-a/reviews/a.json',
-      review({ taskId: taskA, digest: digestValue }),
-    )
-    await writeRepoFile(
-      root,
-      'openspec/changes/change-a/reviews/b.json',
-      review({ taskId: taskB, digest: digestValue }),
-    )
-    await writeRepoFile(
-      root,
-      '.dsh/workflows/records/task-review/change-a/section.json',
-      review({
-        taskId: 'section-record',
-        section: '1',
-        taskIds: [taskA, taskB],
-        digest: digestValue,
-      }),
-    )
-
-    const digest = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
-    expect(digest.complete).toBe(true)
-    expect(digest.gaps).toEqual([])
-  })
-
-  it('does not let a full review of one task hide a portable-only approval of another', async () => {
-    const root = await tempRepo()
-    await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
-    await writeRepoFile(
-      root,
-      'openspec/changes/change-a/tasks.md',
-      '# Tasks\n\n- [x] 1.1 Add a test\n- [x] 1.2 Add a fixture\n',
-    )
-    const taskA = taskIdOf('Add a test')
-    const taskB = taskIdOf('Add a fixture')
-    const digestValue = 'd'.repeat(64)
-    await writeRepoFile(
-      root,
-      'openspec/changes/change-a/reviews/a.json',
-      review({ taskId: taskA, digest: digestValue }),
-    )
-    // Task B has its full record; task A has only the portable approval. A
-    // window-wide flag would accept this because some full record exists.
-    await writeRepoFile(
-      root,
-      '.dsh/workflows/records/task-review/change-a/tasks/b.json',
-      review({ taskId: taskB, digest: digestValue }),
-    )
-
-    const digest = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
-    expect(digest.complete).toBe(false)
-    expect(digest.gaps.join(' ')).toContain('portable approval only')
-  })
-
-  it('counts a section review taskIds as covering its tasks without borrowing its verdict', async () => {
-    const root = await tempRepo()
-    await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
-    await writeRepoFile(
-      root,
-      'openspec/changes/change-a/tasks.md',
-      '# Tasks\n\n- [x] 1.1 Add a test\n- [x] 1.2 Add a fixture\n',
-    )
-    await writeRepoFile(
-      root,
-      '.dsh/workflows/records/task-review/change-a/tasks/section.json',
-      review({
-        taskId: undefined,
-        section: '1',
-        taskIds: [taskIdOf('Add a test'), taskIdOf('Add a fixture')],
-        verdict: 'FINDINGS',
-        findings: [{ class: 'missing-test', title: 'The section missed a fixture' }],
-      }),
-    )
-
-    const digest = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
-    // The FINDINGS verdict is not a coverage failure: the tasks were reviewed.
-    expect(digest.complete).toBe(true)
-    expect(digest.changes.find((change) => change.name === 'change-a')).toMatchObject({
-      checkedTasks: 2,
-      reviewRecords: 2,
-      missingReviewRecords: 0,
-    })
-    expect(digest.findings.map((finding) => finding.class)).toEqual(['missing-test'])
-  })
-
-  it('reports an unbound undated review as a gap instead of claiming quiet coverage', async () => {
-    const root = await tempRepo()
-    await writeRepoFile(
-      root,
-      '.dsh/workflows/records/task-review/change-a/tasks/undated.json',
-      review({
-        time: undefined,
-        verdict: 'FINDINGS',
-        findings: [{ class: 'missing-test', title: 'A repeat that cannot be dated' }],
-      }),
-    )
-
-    const first = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
-    const second = await digestOf(queryOf([]), {
-      repoRoot: root,
-      since: CUTOFF,
-      until: CUTOFF + 7 * DAY,
-    })
-    // The record may belong to either window, so neither may claim a quiet
-    // absence and its findings are not counted as a fresh observation.
-    expect(first.findings).toEqual([])
-    expect(second.findings).toEqual([])
-    expect(first.complete).toBe(false)
-    expect(second.complete).toBe(false)
-    expect(first.gaps.join(' ')).toContain('may belong to this window')
-    expect(second.gaps.join(' ')).toContain('may belong to this window')
-    expect(first.coverage.find((source) => source.source === 'reviews')?.undated).toBe(1)
-    expect(second.coverage.find((source) => source.source === 'reviews')?.undated).toBe(1)
-  })
-
-  it('counts an undated review once in the window whose session it names', async () => {
-    const root = await tempRepo()
-    await writeRepoFile(
-      root,
-      '.dsh/workflows/records/task-review/change-a/tasks/undated.json',
-      review({
-        time: undefined,
-        session: 'root',
-        verdict: 'FINDINGS',
-        findings: [{ class: 'missing-test', title: 'Bound by its review session' }],
-      }),
-    )
-    const entry = {
-      record: record('root', root),
-      snapshot: snapshot('root', [userMessage('owner', CUTOFF - 2 * HOUR), turnEnd(CUTOFF - HOUR)]),
-    }
-
-    const first = await digestOf(queryOf([entry]), { repoRoot: root, until: CUTOFF })
-    expect(first.complete).toBe(true)
-    expect(first.gaps).toEqual([])
-    expect(first.findings.map((finding) => finding.count)).toEqual([1])
-
-    const second = await digestOf(queryOf([entry]), {
-      repoRoot: root,
-      since: CUTOFF,
-      until: CUTOFF + 7 * DAY,
-    })
-    // The session was read in the first window only, so the finding never
-    // repeats in the next one.
-    expect(second.findings).toEqual([])
-    expect(second.complete).toBe(false)
-  })
-
-  it('does not repeat an undated review when its session resumes in the next window', async () => {
-    const root = await tempRepo()
-    await writeRepoFile(
-      root,
-      '.dsh/workflows/records/task-review/change-a/tasks/undated.json',
-      review({
-        time: undefined,
-        session: 'root',
-        verdict: 'FINDINGS',
-        findings: [{ class: 'missing-test', title: 'A repeat bound to the first window' }],
-      }),
-    )
-    const first = await collectEvidence(
-      queryOf([
-        {
-          record: record('root', root),
-          snapshot: snapshot('root', [
-            userMessage('owner', CUTOFF - 3 * HOUR),
-            turnEnd(CUTOFF - 2 * HOUR),
-          ]),
-        },
-      ]),
-      { repoRoot: root, until: CUTOFF },
-    )
-    expect(first.digest.findings.map((finding) => finding.count)).toEqual([1])
-
-    // The same session resumes with a new turn in the next window. The undated
-    // record names that session, but it was already accounted for by the window
-    // that first processed it: no fresh finding means no comment and no
-    // retro:repeat from one observation.
-    const second = await collectEvidence(
-      queryOf([
-        {
-          record: record('root', root),
-          snapshot: snapshot('root', [
-            userMessage('owner', CUTOFF - 3 * HOUR),
-            turnEnd(CUTOFF - 2 * HOUR),
-            event('turn/start', CUTOFF + HOUR, { turn: 2 }),
-            userMessage('more owner text', CUTOFF + HOUR),
-            event('turn/end', CUTOFF + 2 * HOUR, { turn: 2, reason: { kind: 'completed' } }),
-          ]),
-        },
-      ]),
+    expect('findings' in digest).toBe(false)
+    expect(digest.coverage.map((source) => source.source)).not.toContain('reviews')
+    expect(JSON.stringify(digest)).not.toContain('workflows')
+    expect(digest.changes).toEqual([
       {
-        repoRoot: root,
-        since: CUTOFF,
-        until: CUTOFF + 7 * DAY,
-        processed: first.processed,
+        name: 'change-a',
+        state: 'active',
+        checkedTasks: 1,
+        fixes: [],
+        scope: [],
       },
-    )
-    expect(second.digest.findings).toEqual([])
-    expect(second.digest.complete).toBe(true)
-    expect(second.digest.gaps).toEqual([])
-  })
-
-  it('keeps the change and review phase on each finding example', async () => {
-    const root = await tempRepo()
-    const finding = { class: 'missing-test', title: 'Same text', evidence: 'same', fix: 'same' }
-    await writeRepoFile(
-      root,
-      '.dsh/workflows/records/task-review/change-a/tasks/spec.json',
-      review({ change: 'change-a', phase: 'spec', verdict: 'FINDINGS', findings: [finding] }),
-    )
-    await writeRepoFile(
-      root,
-      '.dsh/workflows/records/task-review/change-b/tasks/task.json',
-      review({ change: 'change-b', phase: 'task', verdict: 'FINDINGS', findings: [finding] }),
-    )
-
-    const digest = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
-    expect(digest.findings[0]?.examples).toEqual([
-      { change: 'change-a', phase: 'spec', title: 'Same text', evidence: 'same', fix: 'same' },
-      { change: 'change-b', phase: 'task', title: 'Same text', evidence: 'same', fix: 'same' },
     ])
   })
 
-  it('does not let a PASS count that matches the checked-task count hide different task ids', async () => {
+  it('reports unreadable checkpoints and keeps reading change artifacts', async () => {
     const root = await tempRepo()
     await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
+    await writeRepoFile(root, 'openspec/changes/change-a/tasks.md', '# Tasks\n\n- [ ] 1.1 Later\n')
     await writeRepoFile(
       root,
-      'openspec/changes/change-a/tasks.md',
-      '# Tasks\n\n- [x] 1.1 Add a test\n',
+      ['openspec', 'changes', 'change-a', 'reviews', 'broken.json'].join('/'),
+      '{ not json',
     )
-    // The record passes a task that is not in the current tasks.md; a count
-    // comparison would accept it, the id comparison does not.
-    await writeRepoFile(
-      root,
-      'openspec/changes/change-a/reviews/stale.json',
-      review({ taskId: taskIdOf('An older edited task') }),
-    )
-
-    const digest = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
-    expect(digest.complete).toBe(false)
-    expect(digest.changes.find((change) => change.name === 'change-a')).toMatchObject({
-      checkedTasks: 1,
-      reviewRecords: 0,
-      missingReviewRecords: 1,
-    })
-    expect(digest.gaps.join(' ')).toContain('checked task(s) have no readable review record')
-  })
-
-  it('reports unreadable sources as explicit coverage gaps', async () => {
-    const root = await tempRepo()
-    await writeRepoFile(root, 'openspec/changes/change-a/reviews/broken.json', '{ not json')
     await writeRepoFile(
       root,
       '.dsh/work-checkpoints/0123456789abcdef/1.json',
@@ -1002,31 +680,32 @@ describe('session retrospective record joins', () => {
 
     const digest = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
     expect(digest.complete).toBe(false)
-    expect(digest.coverage.find((source) => source.source === 'reviews')?.unreadable).toBe(1)
+    expect(digest.coverage.map((source) => source.source)).toEqual([
+      'sessions',
+      'checkpoints',
+      'changes',
+    ])
     expect(digest.coverage.find((source) => source.source === 'checkpoints')?.unreadable).toBe(1)
-    expect(digest.gaps.join(' ')).toContain('review record(s) unreadable')
+    expect(digest.changes.map((change) => change.name)).toEqual(['change-a'])
     expect(digest.gaps.join(' ')).toContain('checkpoint record(s) unreadable')
+    expect(digest.gaps.join(' ')).not.toContain('review record')
   })
 
   it('keeps reading the file sources when the session corpus cannot be listed', async () => {
     const root = await tempRepo()
     await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
-    await writeRepoFile(root, 'openspec/changes/change-a/tasks.md', '# Tasks\n\n- [ ] 1.1 Later\n')
-    await writeRepoFile(
-      root,
-      'openspec/changes/change-a/reviews/fresh.json',
-      review({
-        verdict: 'FINDINGS',
-        findings: [{ class: 'missing-test', title: 'Still counted' }],
-      }),
-    )
+    await writeRepoFile(root, 'openspec/changes/change-a/tasks.md', '# Tasks\n\n- [x] 1.1 Done\n')
 
     const digest = await digestOf(queryOf([], { listSessionsFails: true }), {
       repoRoot: root,
       until: CUTOFF,
     })
-    expect(digest.findings.map((finding) => finding.class)).toEqual(['missing-test'])
     expect(digest.changes.map((change) => change.name)).toEqual(['change-a'])
+    expect(digest.coverage.map((source) => source.source)).toEqual([
+      'sessions',
+      'checkpoints',
+      'changes',
+    ])
     expect(digest.complete).toBe(false)
     expect(digest.gaps.join(' ')).toContain('session corpus is unreadable')
     expect(digest.sessions.unreadable).toBe(1)
@@ -1163,141 +842,23 @@ describe('session retrospective record joins', () => {
     expect(second.digest.checkpoints.map((entry) => entry.turn)).toEqual([2])
   })
 
-  it('keeps the readable sources when a record directory cannot be read', async () => {
+  it('keeps the readable sources when a checkpoint directory cannot be read', async () => {
     const root = await tempRepo()
     // A file where a directory is expected makes readdir fail with ENOTDIR.
-    await writeRepoFile(root, '.dsh/workflows/records', 'not a directory')
     await writeRepoFile(root, '.dsh/work-checkpoints', 'not a directory')
-    await writeRepoFile(
-      root,
-      'openspec/changes/change-a/reviews/t1.json',
-      review({
-        verdict: 'FINDINGS',
-        findings: [{ class: 'missing-test', title: 'Still seen' }],
-      }),
-    )
+    await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
+    await writeRepoFile(root, 'openspec/changes/change-a/tasks.md', '# Tasks\n\n- [x] 1.1 Done\n')
 
     const digest = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
-    expect(digest.findings.map((finding) => finding.class)).toEqual(['missing-test'])
     expect(digest.changes.map((change) => change.name)).toEqual(['change-a'])
-    expect(digest.complete).toBe(false)
-    expect(digest.gaps.join(' ')).toContain('workflow review record directory is unreadable')
-    expect(digest.gaps.join(' ')).toContain('checkpoint record directory is unreadable')
-    expect(
-      digest.coverage.find((source) => source.source === 'reviews')?.unreadable,
-    ).toBeGreaterThan(0)
-    expect(digest.coverage.find((source) => source.source === 'checkpoints')?.unreadable).toBe(1)
-  })
-
-  it('keeps bounded distinct finding examples with their evidence and fix', async () => {
-    const root = await tempRepo()
-    await writeRepoFile(
-      root,
-      'openspec/changes/change-a/reviews/examples.json',
-      review({
-        verdict: 'FINDINGS',
-        findings: [
-          { class: 'missing-test', title: 'A', evidence: 'EA', fix: 'FA' },
-          { class: 'missing-test', title: 'B', evidence: 'EB', fix: 'FB' },
-          { class: 'missing-test', title: 'A', evidence: 'EA', fix: 'FA' },
-          { class: 'missing-test', title: 'C', evidence: 'EC', fix: 'FC' },
-          { class: 'missing-test', title: 'D', evidence: 'ED', fix: 'FD' },
-        ],
-      }),
-    )
-
-    const digest = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
-    const finding = digest.findings[0]
-    expect(finding?.count).toBe(5)
-    expect(finding?.examples).toEqual([
-      { change: 'change-a', title: 'A', evidence: 'EA', fix: 'FA' },
-      { change: 'change-a', title: 'B', evidence: 'EB', fix: 'FB' },
-      { change: 'change-a', title: 'C', evidence: 'EC', fix: 'FC' },
+    expect(digest.coverage.map((source) => source.source)).toEqual([
+      'sessions',
+      'checkpoints',
+      'changes',
     ])
-    // The dropped distinct example could be the only repeat evidence, so the
-    // window cannot support a quiet close.
     expect(digest.complete).toBe(false)
-    expect(digest.gaps.join(' ')).toContain('dropped from their class')
-  })
-
-  it('does not let the evidence bound merge findings that differ after it', async () => {
-    const root = await tempRepo()
-    const prefix = 'The same finding text up to the detail bound '.padEnd(210, 'x')
-    await writeRepoFile(
-      root,
-      'openspec/changes/change-a/reviews/prefix.json',
-      review({
-        verdict: 'FINDINGS',
-        findings: [
-          {
-            class: 'missing-test',
-            title: 'A shared prefix',
-            evidence: `${prefix} then the first defect.`,
-            fix: 'Same fix.',
-          },
-          {
-            class: 'missing-test',
-            title: 'A shared prefix',
-            evidence: `${prefix} then the renewed defect.`,
-            fix: 'Same fix.',
-          },
-        ],
-      }),
-    )
-
-    const digest = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
-    const finding = digest.findings[0]
-    // Deduplication happens on the full source text, so both findings count and
-    // both examples survive; bounding makes them indistinguishable, which is a
-    // coverage gap rather than a merged repeat.
-    expect(finding?.count).toBe(2)
-    expect(finding?.examples).toHaveLength(2)
-    expect(digest.complete).toBe(false)
-    expect(digest.gaps.join(' ')).toContain('indistinguishable after bounding')
-  })
-
-  it('marks the window incomplete when one finding field is truncated', async () => {
-    const root = await tempRepo()
-    const file = 'openspec/changes/change-a/reviews/long.json'
-    // The repeat is named past the 200-character evidence bound, so one example
-    // alone loses it. Comparing two examples can never see that loss.
-    const evidence = `${'irrelevant detail '.repeat(11)}the open repeat is missing its test`
-    await writeRepoFile(
-      root,
-      file,
-      review({
-        verdict: 'FINDINGS',
-        findings: [
-          { class: 'missing-test', title: 'One long example', evidence, fix: 'Add the test' },
-        ],
-      }),
-    )
-
-    const digest = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
-    expect(digest.findings[0]?.examples[0]?.evidence?.endsWith('…')).toBe(true)
-    expect(digest.complete).toBe(false)
-    expect(digest.gaps.join(' ')).toContain('truncated')
-
-    // The same finding inside the bound leaves the window complete, so the gap
-    // is the truncation and not the finding itself.
-    await writeRepoFile(
-      root,
-      file,
-      review({
-        verdict: 'FINDINGS',
-        findings: [
-          {
-            class: 'missing-test',
-            title: 'One long example',
-            evidence: 'the open repeat is missing its test',
-            fix: 'Add the test',
-          },
-        ],
-      }),
-    )
-    const short = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
-    expect(short.complete).toBe(true)
-    expect(short.gaps).toEqual([])
+    expect(digest.gaps.join(' ')).toContain('checkpoint record directory is unreadable')
+    expect(digest.coverage.find((source) => source.source === 'checkpoints')?.unreadable).toBe(1)
   })
 })
 

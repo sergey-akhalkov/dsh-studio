@@ -25,7 +25,6 @@
   "plugins": {
     "dsh-studio-admin-indicator": true,
     "dsh-studio-answer-page": true,
-    "dsh-studio-backlog": false,
     "dsh-studio-computer-use-recorder": true,
     "dsh-studio-coordinator": true,
     "dsh-studio-dependencies": false,

@@ -6,18 +6,20 @@ const contract = readFileSync(
   'utf8',
 )
 
-describe('working-principles goal guidance', () => {
-  it('keeps the goal variables in the always-on contract', () => {
-    expect(contract).toContain('{{goal_creation_policy}}')
-    expect(contract).toContain('{{goal_default_on_pending}}{{goal_pending_policy}}')
-    expect(contract).toContain('{{goal_completion_policy}}')
+describe('working-principles fallback prompt', () => {
+  it('defers to an active workflow and keeps only the short guardrails', () => {
+    expect(contract).toContain('Follow the guidance of an active workflow')
+    expect(contract).toContain('Ask before expanding scope')
+    expect(contract).toContain('material ambiguity')
+    expect(contract).toContain('A claim needs evidence')
+    expect(contract).toContain('Protect secrets and data')
   })
 
-  it('turns a model stop into a validated proposal and continues after rejection', () => {
-    expect(contract).toContain('{{goal_pending_policy}}')
-    expect(contract).toContain('A pending owner question does not pause the goal')
-    expect(contract).toContain('Follow it and change the failed approach')
-    expect(contract).not.toContain('work_checkpoint')
-    expect(contract).not.toContain('goal_controller_propose_completion')
+  it('does not carry removed orchestrator, goal, or review-engine instructions', () => {
+    expect(contract).not.toContain('workflows')
+    expect(contract).not.toContain('goal_creation_policy')
+    expect(contract).not.toContain('review unit')
+    expect(contract).not.toContain('PASS')
+    expect(contract).not.toContain('checkpoint')
   })
 })

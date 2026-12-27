@@ -76,12 +76,12 @@ specs in `openspec/specs/`; a change lives in `openspec/changes/<name>/` as `pro
 delta specs, and `tasks.md`, and is archived under `openspec/changes/archive/<date>-<name>/`.
 
 Flow: **propose** (proposal -> design -> delta specs -> tasks) -> **apply** (implement and tick
-tasks) -> **sync** deltas into main specs -> **archive**. Use the official OpenSpec skills installed
-separately through upstream OpenSpec tooling when available, otherwise follow the same flow manually.
-`@dsh-studio/plugin-openspec` does not ship or install skills; it manages the official standalone
-OpenSpec CLI privately in a user cache and keeps Explore context guidance in existing project config.
-A behavior change that touches a documented requirement updates its delta spec and design rationale in
-the same change.
+tasks) -> **sync** deltas into main specs -> **archive**. `@dsh-studio/plugin-openspec` manages the
+official standalone OpenSpec CLI privately in a user cache, materializes the six official workflow
+skills from the selected CLI into its private cache with plugin-owned delivery guidance, and keeps
+Explore context guidance in existing project config. The delivered skills keep normal user/project
+precedence. A behavior change that touches a documented requirement updates its delta spec and design
+rationale in the same change.
 
 ## 6. Change owner defaults
 
@@ -134,8 +134,9 @@ Any failing step blocks merge or release; a main push with an untagged version a
   `packages/setup/{package.json,cordis.patch.yml,node_modules/**}`): run `pnpm gen`/`pnpm build` and
   commit.
 - **Vendored Ponytail assets are generated** (`packages/plugin-ponytail/assets/**`,
-  `ponytail.lock.json`): refresh with `pnpm ponytail:update`. OpenSpec has no vendored assets or
-  repository updater; its plugin downloads and verifies the official standalone CLI at runtime.
+  `ponytail.lock.json`): refresh with `pnpm ponytail:update`. OpenSpec has no vendored upstream skill
+  assets or repository updater; its plugin downloads and verifies the official standalone CLI at
+  runtime and materializes the matching official skills into its private cache.
 - **`packages/setup` is outside the pnpm workspace on purpose**: never add it or run installs inside
   (pnpm would prune the tracked vendored `node_modules`).
 - **No install-time scripts** in any published manifest; prebuilt `lib/` ships.

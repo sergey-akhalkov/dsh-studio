@@ -69,7 +69,6 @@ window.__ModuleLoader__.load({
     var CHANGES_PATH = "api/plugins/dsh-studio-openspec/changes";
     var RULES_PATH = "api/plugins/dsh-studio-openspec/rules";
     var CHANGE_PATH = "api/plugins/dsh-studio-openspec/change";
-    var LIVE_REVIEWS_PATH = "api/workflows/reviews/live";
     var SPECS_PATH = "api/plugins/dsh-studio-openspec/specs";
     var ARCHIVE_PATH = "api/plugins/dsh-studio-openspec/archive";
     var OPENSPEC_ID = "@dsh-studio/plugin-openspec/panel";
@@ -81,28 +80,10 @@ window.__ModuleLoader__.load({
     function applyDraft(name) {
       return `/openspec-apply-change ${name}`;
     }
-    function repairDraft(action, name, findings = 0) {
-      const review = `workflows(action: "start", definitionId: "spec-review", change: "${name}")`;
-      const integration = `workflows(action: "start", definitionId: "integration-review", change: "${name}")`;
+    function repairDraft(action, name) {
       switch (action) {
         case "finish-planning":
           return `Finish the plan for the OpenSpec change ${name}: complete its design, delta specs and tasks so it is ready to apply.`;
-        case "start-review":
-          return `Review the OpenSpec change ${name} if it has no current spec review PASS: start it with ${review} and report the verdict.`;
-        case "refresh-review":
-          return `The AI spec review of the OpenSpec change ${name} is outdated because the plan changed after the review. Re-run it with ${review} and report the verdict.`;
-        case "fix-findings":
-          return `The AI spec review of the OpenSpec change ${name} reported ${String(findings)} findings. Repair reproduced P0 blockers and blocking conformance gaps (including P1 spec-conformance findings), defer only non-blocking P1 observations in local review records, and re-review only after the reviewed inputs change; do not start an ordinary unchanged round. An exceptional unchanged round requires the owner's separate direct confirmation.`;
-        case "retry-review":
-          return `The AI spec review of the OpenSpec change ${name} failed. A start or transport ERROR keeps its bounded retry; a terminal invalid-output ERROR at unchanged inputs is suppressed until the reviewed inputs change or the owner separately authorizes one exceptional round. Report the verdict or why it could not start.`;
-        case "start-integration-review":
-          return `Review the OpenSpec change ${name} if it has no current integration review PASS: start it with ${integration} and report the verdict.`;
-        case "refresh-integration-review":
-          return `The AI integration review of the OpenSpec change ${name} is outdated because the worktree changed after the review. Re-run it with ${integration} and report the verdict.`;
-        case "fix-integration-findings":
-          return `The AI integration review of the OpenSpec change ${name} reported ${String(findings)} findings. Repair reproduced P0 blockers and blocking conformance gaps (including P1 conformance ledger gaps), defer only non-blocking P1 observations in local review records, and re-review only after the reviewed inputs or conflict coverage change; do not start an ordinary unchanged round. An exceptional unchanged round requires the owner's separate direct confirmation.`;
-        case "retry-integration-review":
-          return `The AI integration review of the OpenSpec change ${name} failed. A start or transport ERROR keeps its bounded retry; a terminal invalid-output ERROR at unchanged inputs is suppressed until the reviewed inputs or conflict coverage change or the owner separately authorizes one exceptional round. Report the verdict or why it could not start.`;
       }
     }
     var CHANGE_SEGMENT = "dsh-resource://openspec/change/";
@@ -271,192 +252,6 @@ window.__ModuleLoader__.load({
       };
       return `${String(n)}${suffix[unit]} ago`;
     }
-    function reviewIdentity(entry) {
-      return `${entry.runId}\0${entry.change}\0${entry.definition}\0${entry.unit}`;
-    }
-    function settledReviews(previous, next) {
-      const current = new Set(next.map((entry) => reviewIdentity(entry)));
-      return previous.filter((entry) => !current.has(reviewIdentity(entry)));
-    }
-    function decodeLiveReviewEntries(body) {
-      if (!isRecord(body) || !Array.isArray(body.live)) return void 0;
-      const entries = [];
-      for (const value of body.live) {
-        if (!isRecord(value)) return void 0;
-        const session = value.session;
-        const runId = value.runId;
-        const change = value.change;
-        const definition = value.definition;
-        const unit = value.unit;
-        const state = value.state;
-        const attempt = value.attempt;
-        const since = value.since;
-        if (typeof session !== "string" || session === "" || typeof runId !== "string" || runId === "" || typeof change !== "string" || change === "" || typeof definition !== "string" || definition === "" || unit !== "spec" && unit !== "tasks" && unit !== "integration" || state !== "starting" && state !== "live" && state !== "waiting" || typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1 || typeof since !== "string" || since === "") {
-          return void 0;
-        }
-        const label = summaryText(value.label);
-        entries.push({
-          session,
-          runId,
-          change,
-          definition,
-          unit,
-          ...label === null ? {} : { label },
-          state,
-          attempt,
-          since
-        });
-      }
-      return entries;
-    }
-    function reviewSpecUnit(spec, t, now) {
-      if (spec === null) {
-        return {
-          label: t("review.specMissing"),
-          dot: "warning",
-          tooltip: t("review.missingSpecTooltip"),
-          action: "start-review"
-        };
-      }
-      if (spec.verdict === "PASS" && spec.current) {
-        const relative = relativeLabel(spec.at, now);
-        const reviewer = spec.model === void 0 ? spec.reviewer : `${spec.reviewer} (${spec.model})`;
-        return {
-          label: t("review.specPass"),
-          dot: "done",
-          tooltip: `${t("review.passTooltip")} ${reviewer}${relative === null ? "" : ` \xB7 ${relative}`}`
-        };
-      }
-      if (!spec.current) {
-        return {
-          label: t("review.specOutdated"),
-          dot: "warning",
-          tooltip: t("review.staleTooltip"),
-          action: "refresh-review"
-        };
-      }
-      if (spec.verdict === "FINDINGS") {
-        return {
-          label: `${t("review.specFindings")}: ${String(spec.findings)} ${t("review.findings")}`,
-          dot: "error",
-          tooltip: t("review.findingsTooltip"),
-          action: "fix-findings",
-          findings: spec.findings
-        };
-      }
-      return {
-        label: t("review.specError"),
-        dot: "error",
-        tooltip: t("review.errorTooltip"),
-        action: "retry-review"
-      };
-    }
-    function reviewLiveUnit(entry, t, now) {
-      if (entry.state === "waiting") {
-        return {
-          label: t("review.waiting"),
-          dot: "ongoing",
-          tooltip: t("review.waitTooltip")
-        };
-      }
-      const relative = relativeLabel(entry.since, now);
-      const tooltip = `${entry.definition} - ${t("review.liveTooltip")}${relative === null ? "" : ` ${relative}`}`;
-      if (entry.unit === "tasks") {
-        return {
-          label: `${t("review.tasksUnit")}${entry.label === void 0 ? "" : ` \xB7 ${entry.label}`}`,
-          dot: "ongoing",
-          tooltip,
-          spinning: true
-        };
-      }
-      if (entry.unit === "integration") {
-        return {
-          label: `${t("review.integrationUnit")} ${String(entry.attempt)}`,
-          dot: "ongoing",
-          tooltip,
-          spinning: true
-        };
-      }
-      return {
-        label: `${t("review.running")} ${String(entry.attempt)}`,
-        dot: "ongoing",
-        tooltip,
-        spinning: true
-      };
-    }
-    function changeProgress(row) {
-      const total = row.totalTasks;
-      const tasks = row.review?.tasks;
-      if (total <= 0 || tasks === null || tasks === void 0) return null;
-      const implemented = Math.min(Math.max(row.completedTasks, 0), total);
-      const reviewed = Math.min(Math.max(tasks.passed, 0), total);
-      const complete = implemented === total && reviewed === total;
-      const partial = Math.min(99, Math.round((implemented + reviewed) / (total * 2) * 100));
-      return {
-        percent: complete ? 100 : partial,
-        implemented,
-        reviewed,
-        total,
-        missing: tasks.missing
-      };
-    }
-    function reviewIntegrationUnit(integration, t, now) {
-      if (integration === null) {
-        return {
-          label: t("review.integrationMissing"),
-          dot: "warning",
-          tooltip: t("review.integrationMissingTooltip"),
-          action: "start-integration-review"
-        };
-      }
-      if (integration.verdict === "PASS" && integration.current) {
-        const relative = relativeLabel(integration.at, now);
-        const reviewer = integration.model === void 0 ? integration.reviewer : `${integration.reviewer} (${integration.model})`;
-        return {
-          label: t("review.integrationPass"),
-          dot: "done",
-          tooltip: `${t("review.integrationPassTooltip")} ${reviewer}${relative === null ? "" : ` \xB7 ${relative}`}`
-        };
-      }
-      if (!integration.current) {
-        return {
-          label: t("review.integrationOutdated"),
-          dot: "warning",
-          tooltip: t("review.integrationStaleTooltip"),
-          action: "refresh-integration-review"
-        };
-      }
-      if (integration.verdict === "FINDINGS") {
-        return {
-          label: `${t("review.integrationFindings")}: ${String(integration.findings)} ${t("review.findings")}`,
-          dot: "error",
-          tooltip: t("review.integrationFindingsTooltip"),
-          action: "fix-integration-findings",
-          findings: integration.findings
-        };
-      }
-      return {
-        label: t("review.integrationError"),
-        dot: "error",
-        tooltip: t("review.integrationErrorTooltip"),
-        action: "retry-integration-review"
-      };
-    }
-    function reviewUnits(review, live, t, now = /* @__PURE__ */ new Date()) {
-      const liveOf = (unit) => live?.find((entry) => entry.unit === unit);
-      const units = [];
-      const specLive = liveOf("spec");
-      if (specLive !== void 0) units.push(reviewLiveUnit(specLive, t, now));
-      else if (review !== void 0) units.push(reviewSpecUnit(review.spec, t, now));
-      const integrationLive = liveOf("integration");
-      if (integrationLive !== void 0) units.push(reviewLiveUnit(integrationLive, t, now));
-      else if (review?.integration !== void 0) {
-        units.push(reviewIntegrationUnit(review.integration, t, now));
-      }
-      const tasksLive = liveOf("tasks");
-      if (tasksLive !== void 0) units.push(reviewLiveUnit(tasksLive, t, now));
-      return units;
-    }
     function isoDate(value) {
       if (value === null || value === void 0) return null;
       const direct = /^(\d{4}-\d{2}-\d{2})/.exec(value);
@@ -608,52 +403,6 @@ window.__ModuleLoader__.load({
     function decodePhase(value) {
       return value === "planning" || value === "ready-to-apply" || value === "applying" || value === "complete" || value === "archived" ? value : void 0;
     }
-    var REVIEW_VERDICTS = /* @__PURE__ */ new Set(["PASS", "FINDINGS", "ERROR"]);
-    function decodeReviewSpec(value) {
-      if (!isRecord(value)) return null;
-      if (typeof value.verdict !== "string" || !REVIEW_VERDICTS.has(value.verdict)) return null;
-      if (typeof value.reviewer !== "string" || value.reviewer === "") return null;
-      const findings = integer(value.findings);
-      if (findings === void 0) return null;
-      return {
-        verdict: value.verdict,
-        current: value.current === true,
-        at: typeof value.at === "string" ? value.at : "",
-        findings,
-        reviewer: value.reviewer,
-        ...typeof value.model === "string" && value.model !== "" ? { model: value.model } : {}
-      };
-    }
-    function decodeReviewTasks(value) {
-      if (!isRecord(value)) return null;
-      const checked = integer(value.checked);
-      const passed = integer(value.passed);
-      if (checked === void 0 || passed === void 0) return null;
-      const missing = Array.isArray(value.missing) ? value.missing.filter((entry) => typeof entry === "string") : [];
-      return {
-        checked,
-        passed,
-        missing,
-        ...typeof value.at === "string" ? { at: value.at } : {}
-      };
-    }
-    function decodeReview(value) {
-      if (!isRecord(value)) return void 0;
-      const rawSpec = value.spec;
-      const rawTasks = value.tasks;
-      const spec = rawSpec === null || rawSpec === void 0 ? null : decodeReviewSpec(rawSpec);
-      if (rawSpec !== null && rawSpec !== void 0 && spec === null) return void 0;
-      const tasks = rawTasks === null || rawTasks === void 0 ? null : decodeReviewTasks(rawTasks);
-      if (rawTasks !== null && rawTasks !== void 0 && tasks === null) return void 0;
-      let integration;
-      const rawIntegration = value.integration;
-      if (rawIntegration === null) integration = null;
-      else if (rawIntegration !== void 0) {
-        const required = isRecord(rawIntegration) && typeof rawIntegration.current === "boolean" && typeof rawIntegration.at === "string" && rawIntegration.at !== "" && (rawIntegration.model === void 0 || typeof rawIntegration.model === "string" && rawIntegration.model.trim() !== "") && (rawIntegration.verdict !== "FINDINGS" || (integer(rawIntegration.findings) ?? 0) > 0);
-        if (required) integration = decodeReviewSpec(rawIntegration) ?? void 0;
-      }
-      return { spec, tasks, ...integration === void 0 ? {} : { integration } };
-    }
     function decodeDeltaCapabilities(value) {
       if (value === void 0) return void 0;
       if (!Array.isArray(value)) return [];
@@ -666,7 +415,6 @@ window.__ModuleLoader__.load({
       const totalTasks = integer(value.totalTasks) ?? 0;
       const phase = decodePhase(value.phase);
       const deltaCapabilities2 = decodeDeltaCapabilities(value.deltaCapabilities);
-      const review = value.review === void 0 ? void 0 : decodeReview(value.review);
       return {
         name: value.name,
         completedTasks,
@@ -681,8 +429,7 @@ window.__ModuleLoader__.load({
         ...value.requirementCount === void 0 ? {} : { requirementCount: integer(value.requirementCount) ?? 0 },
         ...deltaCapabilities2 === void 0 ? {} : { deltaCapabilities: deltaCapabilities2 },
         ...value.modified === void 0 ? {} : { modified: stringOrNull(value.modified) },
-        ...value.commit === void 0 ? {} : { commit: decodeCommit(value.commit) },
-        ...review === void 0 ? {} : { review }
+        ...value.commit === void 0 ? {} : { commit: decodeCommit(value.commit) }
       };
     }
     function decodeChangeRows(value) {
@@ -720,8 +467,7 @@ window.__ModuleLoader__.load({
         counts: decodeCounts(body.counts, changes, archived),
         pending: decodePending(body.pending),
         ...workspace === void 0 ? {} : { workspace },
-        ...version === void 0 ? {} : { version },
-        ...body.reviewAvailable === true ? { reviewAvailable: true } : {}
+        ...version === void 0 ? {} : { version }
       };
     }
     function decodeCountsResponse(body) {
@@ -1061,14 +807,12 @@ window.__ModuleLoader__.load({
     function notifyBinding(notice) {
       for (const listener of [...bindingListeners]) listener(notice);
     }
-    function notifyRowChanged(sessionId, workspace, name, fresh = false, sessionOnly = false) {
+    function notifyRowChanged(sessionId, workspace, name) {
       notifyBinding({
         kind: "row",
         sessionId,
         ...workspace === void 0 ? {} : { workspace },
-        name,
-        ...fresh ? { fresh: true } : {},
-        ...sessionOnly ? { sessionOnly: true } : {}
+        name
       });
     }
     var sessionHolds = /* @__PURE__ */ new Map();
@@ -1322,7 +1066,6 @@ window.__ModuleLoader__.load({
           const version = integer(body.version);
           const bound = {
             ...pending.length === 0 ? change : { ...change, pending },
-            ...body.reviewAvailable === true ? { reviewAvailable: true } : {},
             ...workspace === void 0 ? {} : { workspace },
             ...version === void 0 ? {} : { version }
           };
@@ -1330,7 +1073,6 @@ window.__ModuleLoader__.load({
             change: bound,
             pending,
             ...body.parts === true ? { parts: true } : {},
-            ...body.reviewAvailable === true ? { reviewAvailable: true } : {},
             ...workspace === void 0 ? {} : { workspace },
             ...version === void 0 ? {} : { version }
           };
@@ -1514,21 +1256,6 @@ window.__ModuleLoader__.load({
         false
       );
     }
-    function rememberActiveRow(sessionId, name, row, workspace, version) {
-      const confirmed = workspace ?? workspaceOf(sessionId);
-      if (confirmed === void 0) return;
-      const key = readKey(confirmed, "changes", "", false);
-      const current = lastReads.get(key);
-      if (current === void 0) return;
-      const changes = row === null ? current.changes.filter((entry) => entry.name !== name) : current.changes.some((entry) => entry.name === name) ? current.changes.map((entry) => entry.name === name ? row : entry) : [...current.changes, row];
-      lastReads.set(key, {
-        ...current,
-        changes,
-        counts: { ...current.counts, active: changes.length },
-        ...workspace === void 0 ? {} : { workspace },
-        ...version === void 0 ? {} : { version }
-      });
-    }
     async function requestCapabilities(sessionId, fresh = false) {
       return request(
         sessionId,
@@ -1607,20 +1334,6 @@ window.__ModuleLoader__.load({
     function decodePendingReads(value) {
       if (!Array.isArray(value)) return [];
       return value.filter((entry) => typeof entry === "string");
-    }
-    async function requestLiveReviews(sessionId) {
-      const response = await fetch(`${LIVE_REVIEWS_PATH}?session=${encodeURIComponent(sessionId)}`, {
-        headers: { accept: "application/json" },
-        credentials: "same-origin"
-      });
-      if (response.status === 404) return void 0;
-      if (!response.ok) {
-        throw new Error(`The live review request failed (${String(response.status)}).`);
-      }
-      const body = await response.json();
-      const entries = decodeLiveReviewEntries(body);
-      if (entries === void 0) throw new Error("The live review response was not understood.");
-      return entries;
     }
     async function requestArchive(sessionId, name, workspace) {
       const generation = bindingGeneration(sessionId);
@@ -1753,7 +1466,7 @@ window.__ModuleLoader__.load({
       "rulebook.draft": "Panel draft",
       "rulebook.noDraft": "Panel Archive action",
       "rulebook.target": "Applied to",
-      "rulebook.custom": "Managed project context",
+      "rulebook.custom": "Plugin-managed rules",
       "rulebook.officialOnly": "Official skill only",
       "rulebook.instructions": "Custom instructions",
       "rulebook.noCustom": "Plugin-owned instructions",
@@ -1785,6 +1498,7 @@ window.__ModuleLoader__.load({
       "phase.applying": "applying",
       "phase.complete": "complete",
       "phase.archived": "archived",
+      "phase.planningHint": "Click to ask the agent to finish the plan",
       "change.apply": "Apply change",
       "change.applyShort": "Apply",
       "change.archive": "Archive",
@@ -1793,8 +1507,6 @@ window.__ModuleLoader__.load({
       "change.applyComplete": "the change is complete",
       "change.archiveIncomplete": "every task must be complete before archiving",
       "change.tasks": "tasks",
-      "change.implemented": "implemented",
-      "change.reviewed": "reviewed by AI",
       "change.artifactLabel": "Change artifacts",
       "change.deltas": "delta specs",
       "change.updated": "updated",
@@ -1826,36 +1538,7 @@ window.__ModuleLoader__.load({
       "scenario.but": "BUT",
       "markdown.copy": "Copy",
       "markdown.copied": "Copied",
-      "markdown.footnotes": "Footnotes",
-      "review.specPass": "AI spec review passed",
-      "review.specOutdated": "AI spec review outdated",
-      "review.specFindings": "AI spec review",
-      "review.findings": "findings",
-      "review.specError": "AI spec review failed",
-      "review.specMissing": "AI spec review not run",
-      "review.integrationPass": "AI integration review passed",
-      "review.integrationMissing": "AI integration review not run",
-      "review.integrationOutdated": "AI integration review outdated",
-      "review.integrationFindings": "AI integration review",
-      "review.integrationError": "AI integration review failed",
-      "review.running": "AI spec review running \xB7",
-      "review.tasksUnit": "AI task review",
-      "review.integrationUnit": "AI code review \xB7",
-      "review.waiting": "Waiting for the AI reviewer",
-      "review.passTooltip": "AI spec review of the plan \xB7",
-      "review.staleTooltip": "Click to ask the agent to refresh it: the plan changed after the review, and archive needs it",
-      "review.missingTooltip": "No AI review yet for tasks",
-      "review.missingSpecTooltip": "Click to ask the agent to run it. Archive needs it",
-      "review.findingsTooltip": "Click to ask the agent to fix the findings and re-run the review",
-      "review.errorTooltip": "Click to ask the agent to retry the review",
-      "review.integrationPassTooltip": "AI integration review of the worktree \xB7",
-      "review.integrationMissingTooltip": "Click to ask the agent to run it. Archive needs it",
-      "review.integrationStaleTooltip": "Click to ask the agent to refresh it: the worktree changed after the review, and archive needs it",
-      "review.integrationFindingsTooltip": "Click to ask the agent to fix the findings and re-run the review",
-      "review.integrationErrorTooltip": "Click to ask the agent to retry the review",
-      "review.planningHint": "Click to ask the agent to finish the plan",
-      "review.liveTooltip": "Started",
-      "review.waitTooltip": "Waiting for the AI reviewer to start"
+      "markdown.footnotes": "Footnotes"
     };
     var fallbackTranslate = (key) => EN[key] ?? key;
     var alwaysOpenSession = (select) => select({ openState: "open" });
@@ -2573,125 +2256,6 @@ window.__ModuleLoader__.load({
         timer.current = void 0;
       };
       return schedule;
-    }
-    var LIVE_REVIEW_POLL_MS = 4e3;
-    var liveReviewHubs = /* @__PURE__ */ new Map();
-    function liveReviewHub(sessionId) {
-      const existing = liveReviewHubs.get(sessionId);
-      if (existing !== void 0) return existing;
-      const created = {
-        subscribers: /* @__PURE__ */ new Set(),
-        live: {},
-        observed: [],
-        polling: false,
-        stopped: false
-      };
-      liveReviewHubs.set(sessionId, created);
-      return created;
-    }
-    function hubIsActive(hub) {
-      for (const subscriber of hub.subscribers) if (subscriber.active()) return true;
-      return false;
-    }
-    function hasActiveListSubscriber(sessionId) {
-      const hub = liveReviewHubs.get(sessionId);
-      if (hub === void 0) return false;
-      for (const subscriber of hub.subscribers) {
-        if (subscriber.role === "list") return true;
-      }
-      return false;
-    }
-    function syncLiveReviewHub(hub, sessionId) {
-      if (hub.stopped) return;
-      if (!hubIsActive(hub)) {
-        if (hub.timer !== void 0) clearTimeout(hub.timer);
-        hub.timer = void 0;
-        return;
-      }
-      if (!hub.polling && hub.timer === void 0) void pollLiveReviews(hub, sessionId);
-    }
-    async function pollLiveReviews(hub, sessionId) {
-      if (hub.polling || hub.stopped || !hubIsActive(hub)) return;
-      hub.polling = true;
-      if (hub.timer !== void 0) {
-        clearTimeout(hub.timer);
-        hub.timer = void 0;
-      }
-      try {
-        const entries = await requestLiveReviews(sessionId);
-        if (liveReviewHubs.get(sessionId) !== hub || !hubIsActive(hub)) return;
-        if (entries === void 0) {
-          hub.stopped = true;
-          hub.live = {};
-          hub.observed = [];
-          for (const subscriber of hub.subscribers) subscriber.publish({});
-          return;
-        }
-        const byChange = /* @__PURE__ */ Object.create(null);
-        for (const entry of entries) {
-          const current = byChange[entry.change];
-          if (current === void 0) byChange[entry.change] = [entry];
-          else current.push(entry);
-        }
-        hub.live = byChange;
-        for (const subscriber of hub.subscribers) subscriber.publish(byChange);
-        const done = settledReviews(hub.observed, entries);
-        hub.observed = entries;
-        if (done.length > 0) {
-          const active = [...hub.subscribers].filter((subscriber) => subscriber.active());
-          const lists = active.filter((subscriber) => subscriber.role === "list");
-          const mountedLists = [...hub.subscribers].filter((subscriber) => subscriber.role === "list");
-          const recipients = lists.length > 0 ? lists : mountedLists.length > 0 ? mountedLists : active;
-          for (const subscriber of recipients) subscriber.settled(done);
-        }
-      } catch {
-      } finally {
-        hub.polling = false;
-        if (liveReviewHubs.get(sessionId) === hub && !hub.stopped && hubIsActive(hub)) {
-          hub.timer = setTimeout(() => {
-            hub.timer = void 0;
-            void pollLiveReviews(hub, sessionId);
-          }, LIVE_REVIEW_POLL_MS);
-        }
-      }
-    }
-    function useLiveReviews(sessionId, active, onSettled, role = "list", workspace) {
-      const [live, setLive] = (0, import_react.useState)({});
-      const settled = (0, import_react.useRef)(onSettled);
-      settled.current = onSettled;
-      const activeRef = (0, import_react.useRef)(active);
-      activeRef.current = active;
-      const workspaceRef = (0, import_react.useRef)(workspace);
-      workspaceRef.current = workspace;
-      (0, import_react.useEffect)(() => {
-        const hub = liveReviewHub(sessionId);
-        const subscriber = {
-          role,
-          active: () => activeRef.current,
-          workspace: () => workspaceRef.current,
-          publish: setLive,
-          settled: (entries) => settled.current(entries)
-        };
-        hub.subscribers.add(subscriber);
-        setLive(hub.live);
-        syncLiveReviewHub(hub, sessionId);
-        return () => {
-          hub.subscribers.delete(subscriber);
-          if (hub.subscribers.size === 0) {
-            if (hub.timer !== void 0) clearTimeout(hub.timer);
-            hub.timer = void 0;
-            liveReviewHubs.delete(sessionId);
-          } else {
-            syncLiveReviewHub(hub, sessionId);
-          }
-        };
-      }, [sessionId, role]);
-      (0, import_react.useEffect)(() => {
-        activeRef.current = active;
-        const hub = liveReviewHubs.get(sessionId);
-        if (hub !== void 0) syncLiveReviewHub(hub, sessionId);
-      }, [sessionId, active]);
-      return live;
     }
     function changePartsFor(detail, artifact) {
       const kind = artifact ?? detail.initial ?? initialArtifact(detail);
@@ -3424,25 +2988,6 @@ window.__ModuleLoader__.load({
           }
         );
       };
-      const settledNames = (0, import_react.useRef)(/* @__PURE__ */ new Set());
-      const settleReload = useLiveReload(() => {
-        const names = [...settledNames.current];
-        settledNames.current.clear();
-        for (const name of names) refreshRow(name, "verify");
-      });
-      const onSettled = (entries) => {
-        for (const entry of entries) settledNames.current.add(entry.change);
-        settleReload();
-      };
-      const enginePresent = changes.state.phase === "ready" && (changes.state.value.reviewAvailable === true || changes.state.value.changes.some((row) => row.archived !== true && row.review !== void 0));
-      const live = useLiveReviews(
-        sessionId,
-        segment === "changes" && tab.visible && enginePresent,
-        onSettled,
-        "list",
-        changes.state.phase === "ready" ? changes.state.value.workspace : void 0
-      );
-      const liveReviews = enginePresent ? live : {};
       const knownRows = (0, import_react.useRef)([]);
       if (changes.state.phase === "ready") knownRows.current = changes.state.value.changes;
       const useResource = props.useResource ?? noResource;
@@ -3510,8 +3055,8 @@ window.__ModuleLoader__.load({
             return;
           }
           if (notice.kind === "row") {
-            const mine = notice.sessionOnly === true ? notice.sessionId === sessionId : notice.workspace === void 0 ? notice.sessionId === sessionId : notice.workspace === workspaceOf(sessionId);
-            if (mine) refreshRow(notice.name, notice.fresh === true ? "verify" : false);
+            const mine = notice.workspace === void 0 ? notice.sessionId === sessionId : notice.workspace === workspaceOf(sessionId);
+            if (mine) refreshRow(notice.name, false);
             return;
           }
           if (notice.kind === "advanced") {
@@ -3592,7 +3137,6 @@ window.__ModuleLoader__.load({
             changes: mergedState,
             archive: archive.state,
             capabilities: capabilities.state,
-            live: liveReviews,
             refreshing: segment === "specs" ? capabilities.refreshing : segment === "archive" ? archive.refreshing : changes.refreshing,
             failures: {
               changes: changes.failure,
@@ -3621,7 +3165,7 @@ window.__ModuleLoader__.load({
             onPropose: () => draft(PROPOSE_DRAFT),
             onSeeArchive: () => choose("archive"),
             onApply: (name) => draft(applyDraft(name)),
-            onRepair: (name, action, findings) => draft(repairDraft(action, name, findings)),
+            onRepair: (name, action) => draft(repairDraft(action, name)),
             onArchiveChange: archiveChangeAction,
             archiveState
           }
@@ -3704,46 +3248,6 @@ window.__ModuleLoader__.load({
         dirty.current.clear();
         read.reload(entries.length > 0 ? observationFreshness(entries) : true);
       });
-      const changeWorkspace = workspaceOf(sessionId);
-      const listSnapshot = changeWorkspace === void 0 ? void 0 : lastReadForWorkspace(changeWorkspace, "changes");
-      const enginePresent = read.state.phase === "ready" && read.state.value.reviewAvailable === true || listSnapshot?.reviewAvailable === true || listSnapshot?.changes.some((row) => row.archived !== true && row.review !== void 0) === true;
-      const settledNames = (0, import_react.useRef)(/* @__PURE__ */ new Set());
-      const settleReload = useLiveReload(() => {
-        const names = [...settledNames.current];
-        settledNames.current.clear();
-        for (const settledName of names) {
-          if (hasActiveListSubscriber(sessionId)) {
-            notifyRowChanged(sessionId, workspaceOf(sessionId), settledName, true, true);
-            continue;
-          }
-          void requestActiveRow(sessionId, settledName, "verify").then(
-            (response) => {
-              rememberActiveRow(
-                sessionId,
-                settledName,
-                response.row,
-                response.workspace,
-                response.version
-              );
-            },
-            () => void 0
-          );
-        }
-      });
-      useLiveReviews(
-        sessionId,
-        tab.visible && enginePresent,
-        (entries) => {
-          let mine = false;
-          for (const entry of entries) {
-            if (entry.change !== name) continue;
-            settledNames.current.add(name);
-            mine = true;
-          }
-          if (mine) settleReload();
-        },
-        "detail"
-      );
       const labels = useMarkdownLabels(t);
       const knownDeltas = (0, import_react.useRef)(/* @__PURE__ */ new Set());
       const knownTaskFiles = (0, import_react.useRef)(/* @__PURE__ */ new Set());
@@ -4196,11 +3700,10 @@ window.__ModuleLoader__.load({
               row,
               t: props.t,
               now: props.now,
-              live: props.live?.[row.name],
               onOpen: (name) => props.onOpenChange(name, false),
               onOpenArtifact: (kind) => props.onOpenArtifact(row.name, false, kind),
               onApply: () => props.onApply(row.name),
-              onRepair: (action, findings) => props.onRepair(row.name, action, findings)
+              onRepair: (action) => props.onRepair(row.name, action)
             })
           ) })
         ] }) : null,
@@ -4214,11 +3717,10 @@ window.__ModuleLoader__.load({
               row,
               t: props.t,
               now: props.now,
-              live: props.live?.[row.name],
               onOpen: (name) => props.onOpenChange(name, false),
               onOpenArtifact: (kind) => props.onOpenArtifact(row.name, false, kind),
               onArchive: () => props.onArchiveChange(row.name),
-              onRepair: (action, findings) => props.onRepair(row.name, action, findings),
+              onRepair: (action) => props.onRepair(row.name, action),
               ...archiveFacts(row.name)
             })
           ) })
@@ -4366,41 +3868,11 @@ window.__ModuleLoader__.load({
       if (props.archived === true || props.row.archived === true) return archivedChangeCard(props);
       return activeChangeCard(props);
     }
-    function reviewUnit(unit, key, onRepair) {
-      const state = unit.spinning === true ? Spinner() : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-state", "data-state": unit.dot });
-      const label = /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-verdict-label", children: unit.label });
-      if (unit.action !== void 0) {
-        const action = unit.action;
-        return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
-          "button",
-          {
-            type: "button",
-            className: "dsh-openspec-change-verdict dsh-openspec-change-repair-action",
-            title: unit.tooltip === void 0 ? unit.label : `${unit.label} - ${unit.tooltip}`,
-            onClick: (event) => {
-              event.stopPropagation();
-              onRepair?.(action, unit.findings);
-            },
-            children: [
-              state,
-              label
-            ]
-          },
-          key
-        );
-      }
-      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-verdict", children: [
-        state,
-        unit.tooltip === void 0 ? label : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(primitives2.Tooltip, { label: `${unit.label} - ${unit.tooltip}`, portal: true, children: label })
-      ] }, key);
-    }
     function activeChangeCard(props) {
       const { row, t } = props;
       const phase = phaseOf(row);
       const complete = isComplete(row);
       const updated = relativeLabel(row.modified, props.now);
-      const units = reviewUnits(row.review, props.live, t, props.now);
-      const progress = changeProgress(row);
       const purpose = summaryText(row.why ?? row.summary) === null ? null : row.why ?? row.summary;
       const head = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-card-head", children: [
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-card-title", children: row.name }),
@@ -4420,7 +3892,7 @@ window.__ModuleLoader__.load({
           {
             type: "button",
             className: "dsh-openspec-change-phase dsh-openspec-change-repair-action",
-            title: `${t(`phase.${phase}`)} - ${t("review.planningHint")}`,
+            title: `${t(`phase.${phase}`)} - ${t("phase.planningHint")}`,
             onClick: (event) => {
               event.stopPropagation();
               props.onRepair?.("finish-planning");
@@ -4434,10 +3906,7 @@ window.__ModuleLoader__.load({
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-dot", "data-phase": phase, "aria-hidden": "true" }),
           t(`phase.${phase}`)
         ] }),
-        row.totalTasks > 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t("change.tasksNotWritten") }),
-        units.map(
-          (unit, index) => reviewUnit(unit, `${unit.label}-${String(index)}`, props.onRepair)
-        )
+        row.totalTasks > 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: t("change.tasksNotWritten") })
       ] });
       const nav = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-nav", children: [
         changeNav({ row, t, onOpenArtifact: props.onOpenArtifact }),
@@ -4480,7 +3949,7 @@ window.__ModuleLoader__.load({
           {
             role: "button",
             tabIndex: 0,
-            className: `dsh-openspec-change-row${row.review === void 0 ? "" : " dsh-openspec-change-row-progress"}${progress === null ? "" : " dsh-openspec-change-row-review"}`,
+            className: "dsh-openspec-change-row",
             onClick: () => props.onOpen(row.name),
             onKeyDown: (event) => {
               if (event.target !== event.currentTarget) return;
@@ -4489,84 +3958,35 @@ window.__ModuleLoader__.load({
               props.onOpen(row.name);
             },
             children: [
-              progress === null ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-gutter", children: row.review === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-gutter", children: [
                 /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
                   "span",
                   {
                     className: `dsh-openspec-change-count${row.totalTasks > 0 ? "" : " dsh-openspec-change-count-none"}`,
                     children: row.totalTasks > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-                      String(row.completedTasks),
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-count-total", children: `/${String(row.totalTasks)}` })
+                      /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
+                        String(row.completedTasks),
+                        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-count-total", children: `/${String(row.totalTasks)}` })
+                      ] }),
+                      complete ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                        "span",
+                        {
+                          className: "dsh-openspec-change-dot",
+                          "data-phase": "complete",
+                          "aria-hidden": "true"
+                        }
+                      ) : null
                     ] }) : "\u2014"
                   }
                 ),
                 /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-gutter-label", children: t("change.tasks") })
-              ] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-percent", children: row.totalTasks > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-                  String(row.completedTasks),
-                  /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-percent-unit", children: `/${String(row.totalTasks)}` })
-                ] }) : "\u2014" }),
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-gutter-label", children: t("change.tasks") })
-              ] }) }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-percent-cell", children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
-                  "span",
-                  {
-                    className: "dsh-openspec-change-percent",
-                    title: `${String(progress.implemented)}/${String(progress.total)} ${t("change.implemented")} \xB7 ${String(progress.reviewed)}/${String(progress.total)} ${t("change.reviewed")}`,
-                    children: [
-                      String(progress.percent),
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-percent-unit", children: "%" })
-                    ]
-                  }
-                ) }),
-                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-gutter-line dsh-openspec-change-gutter-facts", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-                    "span",
-                    {
-                      className: "dsh-openspec-change-state",
-                      "data-state": progress.implemented === progress.total ? "done" : "active"
-                    }
-                  ),
-                  /* @__PURE__ */ (0, import_jsx_runtime.jsx)("b", { children: `${String(progress.implemented)}/${String(progress.total)}` }),
-                  " ",
-                  t("change.implemented")
-                ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
-                  "span",
-                  {
-                    className: "dsh-openspec-change-gutter-line dsh-openspec-change-gutter-nav",
-                    title: progress.missing.length === 0 ? void 0 : `${t("review.missingTooltip")} ${progress.missing.join(", ")}`,
-                    children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-                        "span",
-                        {
-                          className: "dsh-openspec-change-state",
-                          "data-state": progress.reviewed === progress.total ? "done" : "active"
-                        }
-                      ),
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("b", { children: `${String(progress.reviewed)}/${String(progress.total)}` }),
-                      " ",
-                      t("change.reviewed")
-                    ]
-                  }
-                )
               ] }),
-              progress === null ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-body", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-body", children: [
                 head,
                 purposeNode,
                 /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-facts", children: facts }),
                 nav,
                 refusal
-              ] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-card-top", children: [
-                  head,
-                  purposeNode
-                ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-facts dsh-openspec-change-facts-cell", children: facts }),
-                /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-nav-cell", children: [
-                  nav,
-                  refusal
-                ] })
               ] })
             ]
           }
@@ -4577,10 +3997,6 @@ window.__ModuleLoader__.load({
       const { row, t } = props;
       const updated = relativeLabel(row.modified, props.now);
       const purpose = row.why ?? row.summary;
-      const progress = changeProgress(row);
-      const units = reviewUnits(row.review, void 0, t, props.now).map(
-        (unit) => unit.action === void 0 ? unit : { label: unit.label, dot: unit.dot }
-      );
       const head = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-card-head", children: [
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-card-title", children: row.name }),
         updated === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-card-count", children: `${t("change.updated")} ${updated}` })
@@ -4593,12 +4009,9 @@ window.__ModuleLoader__.load({
           children: purpose
         }
       );
-      const facts = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-phase", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-dot", "data-phase": "archived", "aria-hidden": "true" }),
-          t("phase.archived")
-        ] }),
-        units.map((unit, index) => reviewUnit(unit, `${unit.label}-${String(index)}`))
+      const facts = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-phase", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-dot", "data-phase": "archived", "aria-hidden": "true" }),
+        t("phase.archived")
       ] });
       const nav = /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-nav", children: [
         changeNav({ row, t, onOpenArtifact: props.onOpenArtifact }),
@@ -4606,12 +4019,12 @@ window.__ModuleLoader__.load({
       ] });
       return (
         // biome-ignore lint/a11y/useSemanticElements: the card's own buttons cannot nest inside a <button>; the row keeps Enter/Space.
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
           "div",
           {
             role: "button",
             tabIndex: 0,
-            className: `dsh-openspec-change-row dsh-openspec-change-row-progress dsh-openspec-card-archived${progress === null ? "" : " dsh-openspec-change-row-review"}`,
+            className: "dsh-openspec-change-row dsh-openspec-card-archived",
             onClick: () => props.onOpen(row.name),
             onKeyDown: (event) => {
               if (event.target !== event.currentTarget) return;
@@ -4619,12 +4032,18 @@ window.__ModuleLoader__.load({
               event.preventDefault();
               props.onOpen(row.name);
             },
-            children: progress === null ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+            children: [
               /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-gutter", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-percent", children: row.totalTasks > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-                  String(row.completedTasks),
-                  /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-percent-unit", children: `/${String(row.totalTasks)}` })
-                ] }) : "\u2014" }),
+                /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                  "span",
+                  {
+                    className: `dsh-openspec-change-count${row.totalTasks > 0 ? "" : " dsh-openspec-change-count-none"}`,
+                    children: row.totalTasks > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+                      String(row.completedTasks),
+                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-count-total", children: `/${String(row.totalTasks)}` })
+                    ] }) : "\u2014"
+                  }
+                ),
                 /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-gutter-label", children: t("change.tasks") })
               ] }),
               /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-body", children: [
@@ -4633,56 +4052,7 @@ window.__ModuleLoader__.load({
                 /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-facts", children: facts }),
                 nav
               ] })
-            ] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-percent-cell", children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
-                "span",
-                {
-                  className: "dsh-openspec-change-percent",
-                  title: `${String(progress.implemented)}/${String(progress.total)} ${t("change.implemented")} \xB7 ${String(progress.reviewed)}/${String(progress.total)} ${t("change.reviewed")}`,
-                  children: [
-                    String(progress.percent),
-                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-percent-unit", children: "%" })
-                  ]
-                }
-              ) }),
-              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-change-gutter-line dsh-openspec-change-gutter-facts", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-                  "span",
-                  {
-                    className: "dsh-openspec-change-state",
-                    "data-state": progress.implemented === progress.total ? "done" : "active"
-                  }
-                ),
-                /* @__PURE__ */ (0, import_jsx_runtime.jsx)("b", { children: `${String(progress.implemented)}/${String(progress.total)}` }),
-                " ",
-                t("change.implemented")
-              ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
-                "span",
-                {
-                  className: "dsh-openspec-change-gutter-line dsh-openspec-change-gutter-nav",
-                  title: progress.missing.length === 0 ? void 0 : `${t("review.missingTooltip")} ${progress.missing.join(", ")}`,
-                  children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-                      "span",
-                      {
-                        className: "dsh-openspec-change-state",
-                        "data-state": progress.reviewed === progress.total ? "done" : "active"
-                      }
-                    ),
-                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)("b", { children: `${String(progress.reviewed)}/${String(progress.total)}` }),
-                    " ",
-                    t("change.reviewed")
-                  ]
-                }
-              ),
-              /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-openspec-card-top", children: [
-                head,
-                purposeNode
-              ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-facts dsh-openspec-change-facts-cell", children: facts }),
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-openspec-change-nav-cell", children: nav })
-            ] })
+            ]
           }
         )
       );
@@ -5469,7 +4839,7 @@ window.__ModuleLoader__.load({
     }
     .dsh-openspec-change-row {
       display: grid;
-      grid-template-columns: 52px minmax(0, 1fr);
+      grid-template-columns: 84px minmax(0, 1fr);
       box-sizing: border-box;
       width: 100%;
       min-width: 0;
@@ -5494,119 +4864,10 @@ window.__ModuleLoader__.load({
       min-width: 0;
       padding: 10px;
     }
-    /* A reviewed row states readiness: one percent over the two counts it is made of. */
-    .dsh-openspec-change-row-progress {
-      grid-template-columns: 132px minmax(0, 1fr);
-    }
-    /*
-     * A ready row splits into three rows so each count sits on the body row it
-     * answers; the percent is centred in the free space above both counts.
-     */
-    .dsh-openspec-change-row-review {
-      position: relative;
-      grid-template-rows: auto auto auto;
-      align-items: start;
-      padding: 8px 0;
-      row-gap: 4px;
-    }
-    .dsh-openspec-change-row-review::after {
-      content: '';
-      position: absolute;
-      top: 0;
-      bottom: 0;
-      left: 132px;
-      width: 1px;
-      background: var(--dsw-alias-border-l1);
-      pointer-events: none;
-    }
-    .dsh-openspec-change-percent-cell {
-      grid-column: 1;
-      grid-row: 1;
-      align-self: stretch;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      min-width: 0;
-      padding: 0 10px;
-    }
-    /* The sign hangs off the numeral so the numeral itself is centred. */
-    .dsh-openspec-change-percent-cell .dsh-openspec-change-percent-unit {
-      display: inline-block;
-      width: 0;
-      margin-left: 0;
-      overflow: visible;
-      white-space: nowrap;
-      position: relative;
-      left: 1px;
-    }
-    .dsh-openspec-change-gutter-facts {
-      grid-column: 1;
-      grid-row: 2;
-      align-self: start;
-      justify-self: start;
-      padding-left: 8px;
-    }
-    .dsh-openspec-change-gutter-nav {
-      grid-column: 1;
-      grid-row: 3;
-      align-self: start;
-      justify-self: start;
-      padding-left: 8px;
-    }
-    .dsh-openspec-card-top {
-      grid-column: 2;
-      grid-row: 1;
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-      min-width: 0;
-      padding: 0 12px;
-    }
-    .dsh-openspec-change-facts-cell {
-      grid-column: 2;
-      grid-row: 2;
-      min-width: 0;
-      padding: 0 12px;
-    }
-    .dsh-openspec-change-nav-cell {
-      grid-column: 2;
-      grid-row: 3;
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-      min-width: 0;
-      padding: 0 12px;
-    }
-    .dsh-openspec-change-nav-cell .dsh-openspec-action-refusal {
-      flex: none;
-    }
-    .dsh-openspec-change-percent {
-      align-self: center;
-      font-size: 26px;
-      line-height: 28px;
-      font-weight: 600;
-      color: var(--dsw-alias-label-primary);
-      font-variant-numeric: tabular-nums;
-      white-space: nowrap;
-    }
-    .dsh-openspec-change-percent-unit {
-      font: var(--dsw-font-xxs-12);
-      color: var(--dsw-alias-label-tertiary);
-      margin-left: 1px;
-    }
-    .dsh-openspec-change-gutter-line {
+    .dsh-openspec-change-count {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
-      font: var(--dsw-font-xxs-12);
-      color: var(--dsw-alias-label-tertiary);
-      white-space: nowrap;
-    }
-    .dsh-openspec-change-gutter-line b {
-      font: var(--dsw-font-xxs-strong-12);
-      color: var(--dsw-alias-label-secondary);
-    }
-    .dsh-openspec-change-count {
+      gap: 4px;
       font: var(--dsw-font-s-strong-14);
       font-variant-numeric: tabular-nums;
       color: var(--dsw-alias-label-primary);
@@ -5663,20 +4924,6 @@ window.__ModuleLoader__.load({
       gap: 4px;
       white-space: nowrap;
     }
-    /* A review unit stays one item: the label truncates, its tooltip carries the full text. */
-    .dsh-openspec-change-verdict {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      min-width: 0;
-      max-width: 100%;
-    }
-    .dsh-openspec-change-verdict-label {
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
     /* Every repair state is one text button: the same hover fill as the actions. */
     .dsh-openspec-change-repair-action {
       padding: 0 5px;
@@ -5690,27 +4937,6 @@ window.__ModuleLoader__.load({
     .dsh-openspec-change-repair-action:hover {
       background: var(--dsw-alias-interactive-bg-hover);
       color: var(--dsw-alias-label-primary);
-    }
-    /* A status dot: one shape and one colour vocabulary for the phase and every review state. */
-    .dsh-openspec-change-state {
-      flex: none;
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: var(--dsw-alias-label-tertiary);
-    }
-    .dsh-openspec-change-state[data-state='done'] {
-      background: var(--dsw-alias-state-success-primary);
-    }
-    /* In progress, not a problem: the informational token the phase dot already uses. */
-    .dsh-openspec-change-state[data-state='active'] {
-      background: var(--dsw-alias-state-business-primary);
-    }
-    .dsh-openspec-change-state[data-state='warning'] {
-      background: var(--dsw-alias-state-warn-primary);
-    }
-    .dsh-openspec-change-state[data-state='error'] {
-      background: var(--dsw-alias-state-error-primary);
     }
     /* Artifact entries and actions are one navigation row: text buttons, hover fill. */
     .dsh-openspec-change-nav {

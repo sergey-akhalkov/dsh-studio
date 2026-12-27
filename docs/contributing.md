@@ -278,23 +278,19 @@ and keep the requested workspace target last; a failed optional fetch warns and 
 development usable. This makes defaults such as `answer-me-with-html` and `huashu-design` available
 without running the installer or writing the live home.
 
-Before a Host rebuild the runner reads `.dsh/workflows/runs` in the checkout and defers the update
-while any `task-review`, `spec-review`, or `integration-review` run there is `running` or `blocked` —
-any session, including the review and owner-approval steps of a `change-intake` run. It logs
-`host rebuild deferred`, keeps Client output flowing (including the Client half of a mixed rebuild),
-then applies the latest Host output once and logs `deferred host rebuild applied` when the last review
-settles. These records are a scheduling signal, never approval evidence. On Windows it also runs the
-installer's Hindsight-only phase before the host starts; Hindsight is machine-level, so that phase
-still targets the live home and a healthy runtime is skipped. A non-interactive run prints the command
-instead of prompting. A single-consumer external integration enabled in Desktop (for example the
-Telegram bridge) still needs to be disabled for the development run or tested with a separate account;
-file isolation does not separate external services or the shared `~/.agents` root.
+On a Host rebuild the runner writes the recomposition trigger and applies the latest pending Host
+output in place, including the Client half of a mixed rebuild. Stale review-run files are ignored. On
+Windows it also runs the installer's Hindsight-only phase before the host starts; Hindsight is
+machine-level, so that phase still targets the live home and a healthy runtime is skipped. A
+non-interactive run prints the command instead of prompting. A single-consumer external integration
+enabled in Desktop (for example the Telegram bridge) still needs to be disabled for the development
+run or tested with a separate account; file isolation does not separate external services or the
+shared `~/.agents` root.
 
 Observed on DSH 0.2.2-rc.5 (live verification, documented in [plugins.md](plugins.md)): a Client edit
 swaps the page through `/plugins/events` without a reload (0.23 s plugin mode, 2.31 s setup mode), and a
 Host edit applies in place through a profile recomposition (3.67 s, 5.90 s in setup mode) with the
-session alive. The restart path is only the fallback when the trigger cannot be written; a review that
-appears before that fallback still defers it.
+session alive. The restart path is only the fallback when the trigger cannot be written.
 
 The development reconciliation manages the exact retired standalone packages
 `@dsh-setup/plugin-delegation-rules`, `@dsh-studio/plugin-nuphus-mcp`, and
@@ -650,9 +646,11 @@ authorized release's prepared tree: see
 - **Vendored Ponytail assets are generated** (`packages/plugin-ponytail/assets/**`,
   `ponytail.lock.json`). Refresh them with `pnpm ponytail:update` and never by hand; the offline
   provenance test pins their sizes and SHA-256, and Biome ignores them so hashes stay stable.
-- **OpenSpec has no vendored assets or repository updater.** Its plugin downloads and verifies the
-  official standalone CLI into a private user cache at runtime; there is no `pnpm openspec:update`
-  and no `openspec.lock.json`. The Explore context guidance asset is handwritten plugin content.
+- **OpenSpec has no vendored upstream skill files or repository updater.** Its plugin downloads and
+  verifies the official standalone CLI into a private user cache at runtime, then materializes the
+  matching official skills from that CLI into its private skill cache; there is no
+  `pnpm openspec:update` and no `openspec.lock.json`. The delivery, change-delegation, and Explore
+  context guidance assets are handwritten plugin content.
 - **`packages/setup` is deliberately outside the pnpm workspace** (`pnpm-workspace.yaml` lists only
   `packages/plugin-*`). Do not add it and do not run installs inside it: pnpm would prune the tracked
   vendored `node_modules` tree. `.gitignore` deliberately re-includes

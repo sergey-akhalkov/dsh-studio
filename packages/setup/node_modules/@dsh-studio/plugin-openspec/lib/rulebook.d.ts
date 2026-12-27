@@ -33,7 +33,8 @@ export interface OpenSpecRulebook {
 /**
  * The single read-only description of every business rule the plugin applies
  * to each OpenSpec workflow. The Explore instructions are the exact managed
- * block written to project context; the other workflows use official skills
- * unchanged and carry no plugin-owned prompt text.
+ * block written to project context; propose and apply use the official skills
+ * with the plugin-owned delivery guidance appended, while archive uses the
+ * official skill unchanged.
  */
 export declare function buildOpenSpecRulebook(guidance: string, runtime: RuntimeStatus | undefined): OpenSpecRulebook;

@@ -1,23 +1,21 @@
 /**
  * Deterministic evidence collection for the session retrospective.
  *
- * The tool reduces completed repository sessions, review records, checkpoints,
- * and change artifacts into one JSON digest. It never returns a transcript: a
- * session contributes only bounded, redacted owner-message excerpts, counts, and
- * usage totals. The digest fields are:
+ * The tool reduces completed repository sessions, checkpoints, and change
+ * artifacts into one JSON digest. It never returns a transcript: a session
+ * contributes only bounded, redacted owner-message excerpts, counts, and usage
+ * totals. The digest fields are:
  *
  * - `window` — frozen eligibility window (`from` absent on the first run);
  * - `complete` — whether every input source was fully readable and joinable;
  * - `coverage` — per source: examined, empty, missing, unreadable, omitted, plus
- *   unbound checkpoints and undated review records;
+ *   unbound checkpoints;
  * - `sessions` — selection counters, skipped inherited/processed events, usage;
  * - `ownerFeedback` — bounded direct-owner excerpts with an opaque session ref;
  * - `injectedMessages` — non-owner user messages, counted but never quoted;
  * - `toolErrors` — failed tool calls linked by call id, summarized per tool;
- * - `findings` — review-finding classes with counts and bounded distinct examples
- *   that carry the change and review phase;
  * - `checkpoints` — session ref, outcome, bottleneck action, remedy targets, turn;
- * - `changes` — active/archived changes with fixes, scope, review completeness;
+ * - `changes` — active/archived changes with fixes, scope, checked-task counts;
  * - `omitted` — examples dropped by the 32 KiB bound, per list;
  * - `gaps` — concrete reasons the window cannot prove a quiet absence.
  *
@@ -38,12 +36,12 @@ export interface SessionQuery {
 }
 /** One digest source's explicit coverage. */
 export interface SourceCoverage {
-    readonly source: 'sessions' | 'reviews' | 'checkpoints' | 'changes';
+    readonly source: 'sessions' | 'checkpoints' | 'changes';
     /** Items found and opened. */
     readonly examined: number;
     /** No item existed at all. */
     readonly empty: boolean;
-    /** Expected items that are absent (a checked task with no review record). */
+    /** Expected items that are absent. */
     readonly missing: number;
     /** Present items that could not be read or parsed. */
     readonly unreadable: number;
@@ -51,8 +49,6 @@ export interface SourceCoverage {
     readonly omitted: number;
     /** Checkpoint records that cannot be bound to a session, turn, and window. */
     readonly unbound?: number;
-    /** Review records without a usable time; a session-bound one is attributed to its window. */
-    readonly undated?: number;
 }
 /** Selection counters for the session corpus. */
 export interface SessionCoverage {
@@ -82,21 +78,6 @@ export interface OwnerFeedback {
     readonly text: string;
     readonly truncated?: true;
 }
-/** One bounded review-finding example with its evidence, fix, and origin. */
-export interface FindingExample {
-    readonly change: string;
-    readonly phase?: string;
-    readonly title?: string;
-    readonly evidence?: string;
-    readonly fix?: string;
-}
-/** One review-finding class and its occurrence count. */
-export interface FindingClass {
-    readonly class: string;
-    readonly count: number;
-    /** Bounded, distinct examples; never a full finding body. */
-    readonly examples: readonly FindingExample[];
-}
 /** Failed tool calls, linked by call id and summarized per tool. */
 export interface ToolErrorSummary {
     readonly total: number;
@@ -117,13 +98,11 @@ export interface CheckpointEvidence {
     readonly bottleneck?: string;
     readonly remedy?: string;
 }
-/** One change's context and review completeness. */
+/** One change's context. */
 export interface ChangeEvidence {
     readonly name: string;
     readonly state: 'active' | 'archived';
     readonly checkedTasks: number;
-    readonly reviewRecords: number;
-    readonly missingReviewRecords: number;
     readonly fixes: readonly number[];
     /** Repository-relative paths the tasks name; active changes only. */
     readonly scope: readonly string[];
@@ -141,12 +120,10 @@ export interface EvidenceDigest {
     readonly ownerFeedback: readonly OwnerFeedback[];
     readonly injectedMessages: number;
     readonly toolErrors: ToolErrorSummary;
-    readonly findings: readonly FindingClass[];
     readonly checkpoints: readonly CheckpointEvidence[];
     readonly changes: readonly ChangeEvidence[];
     readonly omitted: {
         readonly ownerFeedback: number;
-        readonly findings: number;
         readonly checkpoints: number;
         readonly changes: number;
     };

@@ -1,0 +1,45 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { describe, expect, it } from 'vitest'
+
+const packageDir = fileURLToPath(new URL('..', import.meta.url))
+const assetPath = join(packageDir, 'assets', 'guidance', 'change-delegation.md')
+const asset = readFileSync(assetPath, 'utf8')
+const bytes = Buffer.byteLength(asset, 'utf8')
+const estimatedTokens = bytes / 4
+const BUDGET_TOKENS = 200
+const MAX_BYTES = BUDGET_TOKENS * 4
+
+describe('always-on change-delegation pointer budget', () => {
+  it('stays inside the documented 200 estimated-token budget', () => {
+    expect(
+      estimatedTokens,
+      `assets/guidance/change-delegation.md is ${bytes} bytes (~${Math.round(estimatedTokens)} estimated tokens), over the ${BUDGET_TOKENS}-token budget`,
+    ).toBeLessThanOrEqual(BUDGET_TOKENS)
+    expect(bytes).toBeLessThanOrEqual(MAX_BYTES)
+  })
+
+  it('points to delivery guidance and keeps author and reviewer separate', () => {
+    const text = asset.replace(/\s+/gu, ' ')
+    expect(text).toContain('OpenSpec change work follows the packaged delivery guidance')
+    expect(text).toContain('The lead authors')
+    expect(text).toContain('Codex may research')
+    expect(text).toContain('fresh read-only session')
+    expect(text).toContain("never the plan's author")
+    expect(text).toContain('Redact credentials, tokens, keys and secrets')
+    expect(text).toContain('name the redacted categories')
+    expect(text).toContain('Never write a PASS for an unreviewed or failed review')
+    expect(text).toContain('spec, lane and integration review')
+    expect(text).toContain('stop change delegation')
+    expect(text).toContain('normal mode')
+    expect(asset).not.toMatch(/workflows/iu)
+    expect(asset).not.toContain('subagent_codex')
+  })
+
+  it('names no model and uses LF line endings', () => {
+    expect(asset).not.toMatch(/gpt-|deepseek-|claude-/u)
+    expect(asset).not.toContain('\r')
+    expect(asset.endsWith('\n')).toBe(true)
+  })
+})

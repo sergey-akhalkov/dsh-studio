@@ -1,23 +1,21 @@
 /**
  * Deterministic evidence collection for the session retrospective.
  *
- * The tool reduces completed repository sessions, review records, checkpoints,
- * and change artifacts into one JSON digest. It never returns a transcript: a
- * session contributes only bounded, redacted owner-message excerpts, counts, and
- * usage totals. The digest fields are:
+ * The tool reduces completed repository sessions, checkpoints, and change
+ * artifacts into one JSON digest. It never returns a transcript: a session
+ * contributes only bounded, redacted owner-message excerpts, counts, and usage
+ * totals. The digest fields are:
  *
  * - `window` — frozen eligibility window (`from` absent on the first run);
  * - `complete` — whether every input source was fully readable and joinable;
  * - `coverage` — per source: examined, empty, missing, unreadable, omitted, plus
- *   unbound checkpoints and undated review records;
+ *   unbound checkpoints;
  * - `sessions` — selection counters, skipped inherited/processed events, usage;
  * - `ownerFeedback` — bounded direct-owner excerpts with an opaque session ref;
  * - `injectedMessages` — non-owner user messages, counted but never quoted;
  * - `toolErrors` — failed tool calls linked by call id, summarized per tool;
- * - `findings` — review-finding classes with counts and bounded distinct examples
- *   that carry the change and review phase;
  * - `checkpoints` — session ref, outcome, bottleneck action, remedy targets, turn;
- * - `changes` — active/archived changes with fixes, scope, review completeness;
+ * - `changes` — active/archived changes with fixes, scope, checked-task counts;
  * - `omitted` — examples dropped by the 32 KiB bound, per list;
  * - `gaps` — concrete reasons the window cannot prove a quiet absence.
  *
@@ -29,7 +27,6 @@
  * the read handler, so no full transcript is retained.
  */
 
-import { createHash } from 'node:crypto'
 import type { Dirent } from 'node:fs'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -49,12 +46,12 @@ export interface SessionQuery {
 
 /** One digest source's explicit coverage. */
 export interface SourceCoverage {
-  readonly source: 'sessions' | 'reviews' | 'checkpoints' | 'changes'
+  readonly source: 'sessions' | 'checkpoints' | 'changes'
   /** Items found and opened. */
   readonly examined: number
   /** No item existed at all. */
   readonly empty: boolean
-  /** Expected items that are absent (a checked task with no review record). */
+  /** Expected items that are absent. */
   readonly missing: number
   /** Present items that could not be read or parsed. */
   readonly unreadable: number
@@ -62,8 +59,6 @@ export interface SourceCoverage {
   readonly omitted: number
   /** Checkpoint records that cannot be bound to a session, turn, and window. */
   readonly unbound?: number
-  /** Review records without a usable time; a session-bound one is attributed to its window. */
-  readonly undated?: number
 }
 
 /** Selection counters for the session corpus. */
@@ -93,23 +88,6 @@ export interface OwnerFeedback {
   readonly truncated?: true
 }
 
-/** One bounded review-finding example with its evidence, fix, and origin. */
-export interface FindingExample {
-  readonly change: string
-  readonly phase?: string
-  readonly title?: string
-  readonly evidence?: string
-  readonly fix?: string
-}
-
-/** One review-finding class and its occurrence count. */
-export interface FindingClass {
-  readonly class: string
-  readonly count: number
-  /** Bounded, distinct examples; never a full finding body. */
-  readonly examples: readonly FindingExample[]
-}
-
 /** Failed tool calls, linked by call id and summarized per tool. */
 export interface ToolErrorSummary {
   readonly total: number
@@ -129,13 +107,11 @@ export interface CheckpointEvidence {
   readonly remedy?: string
 }
 
-/** One change's context and review completeness. */
+/** One change's context. */
 export interface ChangeEvidence {
   readonly name: string
   readonly state: 'active' | 'archived'
   readonly checkedTasks: number
-  readonly reviewRecords: number
-  readonly missingReviewRecords: number
   readonly fixes: readonly number[]
   /** Repository-relative paths the tasks name; active changes only. */
   readonly scope: readonly string[]
@@ -150,12 +126,10 @@ export interface EvidenceDigest {
   readonly ownerFeedback: readonly OwnerFeedback[]
   readonly injectedMessages: number
   readonly toolErrors: ToolErrorSummary
-  readonly findings: readonly FindingClass[]
   readonly checkpoints: readonly CheckpointEvidence[]
   readonly changes: readonly ChangeEvidence[]
   readonly omitted: {
     readonly ownerFeedback: number
-    readonly findings: number
     readonly checkpoints: number
     readonly changes: number
   }
@@ -196,15 +170,6 @@ const EVENT_CONCURRENCY = 8
 
 /** Bound for one owner excerpt, in characters. */
 const OWNER_EXCERPT_CHARS = 280
-
-/** Bound for the example title of one finding class, in characters. */
-const FINDING_EXAMPLE_CHARS = 160
-
-/** Bound for one example's evidence and fix, in characters each. */
-const FINDING_DETAIL_CHARS = 200
-
-/** Distinct examples kept per finding class. */
-const FINDING_EXAMPLES_PER_CLASS = 3
 
 /** Distinct tools named in the tool-error summary. */
 const TOOL_ERROR_TOOLS = 8
@@ -502,119 +467,9 @@ function reduceSnapshot(
   }
 }
 
-/** Review finding classes the workflows engine emits; unknown classes stay bounded text. */
-const FINDING_CLASS = /^[a-z][a-z0-9-]{0,40}$/u
-
-/** One parsed review record, after validation and dedupe. */
-interface ParsedReview {
-  readonly identity: string
-  readonly change: string
-  readonly phase?: string
-  readonly verdict: string
-  readonly taskId?: string
-  /** The reviewed-inputs digest the record binds; a portable approval mirrors it. */
-  readonly digest?: string
-  /** The tasks a section review covered; every one of them was read. */
-  readonly taskIds: readonly string[]
-  readonly findings: readonly {
-    class: string
-    title?: string
-    evidence?: string
-    fix?: string
-  }[]
-}
-
-/** Parse one review record; a malformed record contributes nothing. */
-function parseReview(record: Record<string, unknown>): ParsedReview | undefined {
-  const rule = text(record.rule)
-  const change = text(record.change)
-  const verdict = text(record.verdict)
-  if (rule === undefined || rule === '' || change === undefined || change === '') return undefined
-  if (verdict !== 'PASS' && verdict !== 'FINDINGS' && verdict !== 'ERROR') return undefined
-  if (!Array.isArray(record.findings)) return undefined
-  const findings: { class: string; title?: string; evidence?: string; fix?: string }[] = []
-  for (const finding of record.findings) {
-    if (!isRecord(finding)) continue
-    const findingClass = text(finding.class)
-    if (findingClass === undefined || !FINDING_CLASS.test(findingClass)) continue
-    const title = text(finding.title)
-    const evidence = text(finding.evidence)
-    const fix = text(finding.fix)
-    findings.push({
-      class: findingClass,
-      ...(title === undefined ? {} : { title }),
-      ...(evidence === undefined ? {} : { evidence }),
-      ...(fix === undefined ? {} : { fix }),
-    })
-  }
-  const digest = text(record.digest)
-  const taskId = text(record.taskId)
-  const section = text(record.section)
-  const phase = text(record.phase)
-  const taskIds = Array.isArray(record.taskIds)
-    ? record.taskIds.filter((entry): entry is string => typeof entry === 'string' && entry !== '')
-    : []
-  return {
-    identity: [rule, change, taskId ?? section ?? '', phase ?? '', digest ?? ''].join('\u0000'),
-    change,
-    ...(phase === undefined ? {} : { phase }),
-    verdict,
-    ...(taskId === undefined ? {} : { taskId }),
-    ...(digest === undefined ? {} : { digest }),
-    taskIds,
-    findings,
-  }
-}
-
-/** Review records, findings per class, and per-change review completeness. */
-interface RecordFacts {
-  readonly findings: FindingClass[]
-  readonly reviews: SourceCoverage
-  readonly changes: ChangeEvidence[]
-  readonly changesCoverage: SourceCoverage
-  readonly checkpoints: CheckpointEvidence[]
-  readonly checkpointsCoverage: SourceCoverage
-  readonly gaps: string[]
-}
-
-/** Review record times are compared only when the record carries a valid one. */
-function reviewTime(record: Record<string, unknown>): number | undefined {
-  const value = record.time
-  if (typeof value === 'string') {
-    const parsed = Date.parse(value)
-    return Number.isNaN(parsed) ? undefined : parsed
-  }
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
-}
-
-/**
- * Whether a record is fresh window evidence. A record without a usable time
- * cannot be bound to any window: counting it as fresh in every window would
- * turn one observation into several independent recurrences.
- */
-function reviewWindow(
-  record: Record<string, unknown>,
-  since?: number,
-  until?: number,
-): 'fresh' | 'stale' | 'undated' {
-  const time = reviewTime(record)
-  if (time === undefined) return 'undated'
-  if (since !== undefined && time < since) return 'stale'
-  if (until !== undefined && time >= until) return 'stale'
-  return 'fresh'
-}
-
-/**
- * The checked task ids of a tasks.md body. The 16-hex id matches the workflows
- * engine's `taskIdOf`: sha256 of the whitespace-normalized numbered task text.
- */
-function checkedTaskIds(tasks: string): string[] {
-  const ids: string[] = []
-  for (const match of tasks.matchAll(/^\s*-\s*\[[xX]\]\s+(\d+(?:\.\d+)*)\s+(\S.*?)\s*$/gmu)) {
-    const body = (match[2] ?? '').replace(/\s+/gu, ' ').trim()
-    ids.push(createHash('sha256').update(body).digest('hex').slice(0, 16))
-  }
-  return ids
+/** Number of checked numbered tasks in a tasks.md body. */
+function checkedTaskCount(tasks: string): number {
+  return [...tasks.matchAll(/^\s*-\s*\[[xX]\]\s+\d+(?:\.\d+)*\s+\S/gmu)].length
 }
 
 /** Repository-relative paths the tasks name in code spans. */
@@ -677,243 +532,28 @@ async function listChanges(
   ]
 }
 
-/** One review file and whether it is the full record or a portable approval. */
-interface ReviewFile {
-  readonly file: string
-  /** `.dsh/workflows/records` holds the full review; a change's `reviews/` a gate approval. */
-  readonly full: boolean
+/** Checkpoint and change facts for one window. */
+interface RecordFacts {
+  readonly changes: ChangeEvidence[]
+  readonly changesCoverage: SourceCoverage
+  readonly checkpoints: CheckpointEvidence[]
+  readonly checkpointsCoverage: SourceCoverage
+  readonly gaps: string[]
 }
 
-/** Read every review record, checkpoint, and change artifact the window covers. */
+/** Read every checkpoint and change artifact the window covers. */
 async function collectRecordFacts(
   repoRoot: string,
-  since: number | undefined,
-  until: number,
   gaps: string[],
   sessionRefs: ReadonlyMap<string, string>,
-  firstProcessed: ReadonlySet<string>,
   freshTurns: ReadonlyMap<string, ReadonlySet<number>>,
 ): Promise<RecordFacts> {
-  const recordsRoot = repoPath(repoRoot, '.dsh', 'workflows', 'records')
-  const reviewFiles: ReviewFile[] = []
-  let reviewsUnreadable = 0
-  try {
-    for (const file of await listJsonFiles(recordsRoot)) {
-      reviewFiles.push({ file: join(recordsRoot, file), full: true })
-    }
-  } catch {
-    reviewsUnreadable += 1
-    gaps.push('the workflow review record directory is unreadable')
-  }
   let changesDirectoriesUnreadable = 0
   const changeDirectories = await listChanges(repoRoot, gaps, () => {
     changesDirectoriesUnreadable += 1
   })
-  for (const change of changeDirectories) {
-    try {
-      for (const file of await listDirectory(join(change.directory, 'reviews'))) {
-        if (file.endsWith('.json')) {
-          reviewFiles.push({ file: join(change.directory, 'reviews', file), full: false })
-        }
-      }
-    } catch {
-      reviewsUnreadable += 1
-      gaps.push(`the review directory of change "${change.name}" is unreadable`)
-    }
-  }
-  reviewFiles.sort((left, right) => left.file.localeCompare(right.file))
-
-  const parsed = new Map<string, ParsedReview>()
-  const fresh: ParsedReview[] = []
-  const freshIdentities = new Set<string>()
-  const freshFullReviews: ParsedReview[] = []
-  const freshApprovals: ParsedReview[] = []
-  const approvalIdentities = new Set<string>()
-  let reviewsUndated = 0
-  let undatedMayBelong = 0
-  for (const entry of reviewFiles) {
-    const record = await readJsonRecord(entry.file)
-    if (record === undefined) {
-      reviewsUnreadable += 1
-      continue
-    }
-    const review = parseReview(record)
-    if (review === undefined) {
-      reviewsUnreadable += 1
-      continue
-    }
-    parsed.set(review.identity, review)
-    const state = reviewWindow(record, since, until)
-    if (state === 'stale') continue
-    if (state === 'undated') {
-      reviewsUndated += 1
-      // A record without a time belongs to the window that first processed its
-      // session. A resumed session is read again, and the same review must not
-      // be counted in both windows. Any other undated record may also belong
-      // here and cannot be proven either way, so the window is not quiet.
-      const session = text(record.session)
-      if (session !== undefined && sessionRefs.has(session) && !firstProcessed.has(session)) {
-        continue
-      }
-      if (session === undefined || !sessionRefs.has(session)) {
-        undatedMayBelong += 1
-        continue
-      }
-    }
-    // A failed attempt observed nothing, so it can never stand behind a gate
-    // approval of the same digest.
-    if (entry.full) {
-      if (review.verdict !== 'ERROR') freshFullReviews.push(review)
-    } else if (review.verdict === 'PASS' && !approvalIdentities.has(review.identity)) {
-      approvalIdentities.add(review.identity)
-      freshApprovals.push(review)
-    }
-    if (!freshIdentities.has(review.identity)) {
-      freshIdentities.add(review.identity)
-      fresh.push(review)
-    }
-  }
-  if (reviewsUnreadable > 0) {
-    gaps.push(`${String(reviewsUnreadable)} review record(s) unreadable or malformed`)
-  }
-  if (undatedMayBelong > 0) {
-    gaps.push(
-      `${String(undatedMayBelong)} review record(s) have no usable time and may belong to this window; the window cannot prove a quiet absence`,
-    )
-  }
-  // A portable task approval is gate state, not a review observation. Each fresh
-  // approval needs the successful full record of the same change and digest that
-  // read its task: the record's own `taskId` for a task review, or the covered
-  // `taskIds` of a section review. A full record for another task proves
-  // nothing about this approval's task, and a failed retry proves nothing at all.
-  const coversApproval = (full: ParsedReview, approval: ParsedReview): boolean => {
-    const taskId = approval.taskId
-    return (
-      taskId !== undefined &&
-      full.verdict === 'PASS' &&
-      full.change === approval.change &&
-      full.digest !== undefined &&
-      full.digest === approval.digest &&
-      (full.taskId === taskId || full.taskIds.includes(taskId))
-    )
-  }
-  const unmatchedApprovals = freshApprovals.filter(
-    (approval) => !freshFullReviews.some((full) => coversApproval(full, approval)),
-  )
-  if (unmatchedApprovals.length > 0) {
-    gaps.push(
-      `${String(unmatchedApprovals.length)} review record(s) are a portable approval only; the full review of the same change and digest is missing`,
-    )
-  }
-
-  const classCounts = new Map<
-    string,
-    {
-      count: number
-      examples: FindingExample[]
-      seen: Set<string>
-      projected: Map<string, string>
-    }
-  >()
-  let droppedExamples = 0
-  let collapsedExamples = 0
-  let truncatedExamples = 0
-  for (const review of fresh) {
-    for (const finding of review.findings) {
-      const entry = classCounts.get(finding.class) ?? {
-        count: 0,
-        examples: [],
-        seen: new Set<string>(),
-        projected: new Map<string, string>(),
-      }
-      entry.count += 1
-      // Deduplicate on the source fields, before bounding can collapse two
-      // distinct findings into the same rendered text.
-      const identity = [
-        review.change,
-        review.phase ?? '',
-        (finding.title ?? '').trim(),
-        (finding.evidence ?? '').trim(),
-        (finding.fix ?? '').trim(),
-      ].join('\u0000')
-      // Bounding drops text per field, so a single example can lose the part
-      // that named the recurrence; waiting for two identical bounded examples
-      // misses that. Every cut field makes the window incomplete.
-      const title =
-        finding.title === undefined ? undefined : bound(finding.title, FINDING_EXAMPLE_CHARS)
-      const evidence =
-        finding.evidence === undefined ? undefined : bound(finding.evidence, FINDING_DETAIL_CHARS)
-      const fix = finding.fix === undefined ? undefined : bound(finding.fix, FINDING_DETAIL_CHARS)
-      const example: FindingExample = {
-        change: review.change,
-        ...(review.phase === undefined ? {} : { phase: review.phase }),
-        ...(title === undefined ? {} : { title: title.text }),
-        ...(evidence === undefined ? {} : { evidence: evidence.text }),
-        ...(fix === undefined ? {} : { fix: fix.text }),
-      }
-      if (!entry.seen.has(identity)) {
-        entry.seen.add(identity)
-        if (title?.truncated === true || evidence?.truncated === true || fix?.truncated === true) {
-          truncatedExamples += 1
-        }
-        // Two distinct findings that bound to the same visible example cannot
-        // be told apart in the digest, so a possible repeat stays unproven.
-        const projected = JSON.stringify([
-          example.change,
-          example.phase ?? '',
-          example.title ?? '',
-          example.evidence ?? '',
-          example.fix ?? '',
-        ])
-        const previous = entry.projected.get(projected)
-        if (previous !== undefined && previous !== identity) collapsedExamples += 1
-        else entry.projected.set(projected, identity)
-        if (entry.examples.length < FINDING_EXAMPLES_PER_CLASS) entry.examples.push(example)
-        // A repeat that only the dropped example carried would stay invisible,
-        // so a dropped distinct example makes the window incomplete.
-        else droppedExamples += 1
-      }
-      classCounts.set(finding.class, entry)
-    }
-  }
-  if (droppedExamples > 0) {
-    gaps.push(
-      `${String(droppedExamples)} distinct finding example(s) were dropped from their class; the window cannot prove a quiet absence`,
-    )
-  }
-  if (collapsedExamples > 0) {
-    gaps.push(
-      `${String(collapsedExamples)} distinct finding example(s) became indistinguishable after bounding; the window cannot prove a quiet absence`,
-    )
-  }
-  if (truncatedExamples > 0) {
-    gaps.push(
-      `${String(truncatedExamples)} finding example(s) were truncated; the window cannot prove a quiet absence`,
-    )
-  }
-  const findings = [...classCounts.entries()]
-    .map(([name, entry]) => ({
-      class: name,
-      count: entry.count,
-      examples: entry.examples,
-    }))
-    .sort((left, right) => right.count - left.count || left.class.localeCompare(right.class))
-
-  // Completeness counts readable review records; the verdict stays separate and
-  // a failed review (ERROR) observed nothing. A section review names every task
-  // it covered in `taskIds`, so one such record can cover several checked tasks.
-  const reviewedTasksByChange = new Map<string, Set<string>>()
-  for (const review of parsed.values()) {
-    if (review.verdict === 'ERROR') continue
-    const set = reviewedTasksByChange.get(review.change) ?? new Set<string>()
-    if (review.taskId !== undefined) set.add(review.taskId)
-    for (const id of review.taskIds) set.add(id)
-    reviewedTasksByChange.set(review.change, set)
-  }
-
   const changes: ChangeEvidence[] = []
   let changesUnreadable = changesDirectoriesUnreadable
-  let missingReviewRecords = 0
   for (const change of changeDirectories) {
     let tasks = ''
     try {
@@ -927,28 +567,14 @@ async function collectRecordFacts(
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') changesUnreadable += 1
     }
-    const checkedIds = checkedTaskIds(tasks)
-    const reviewed = reviewedTasksByChange.get(change.name) ?? new Set<string>()
-    // Completeness is expected of active work; an archived change keeps its
-    // historical context and is not a window coverage gap. Comparing the current
-    // checked ids with the reviewed task ids catches a stale record whose count
-    // matches but whose tasks differ.
-    const covered = checkedIds.filter((id) => reviewed.has(id)).length
-    const missing = change.state === 'active' ? checkedIds.length - covered : 0
-    missingReviewRecords += missing
     const fixes = [...proposal.matchAll(/^Fixes #(\d+)$/gmu)].map((match) => Number(match[1]))
     changes.push({
       name: change.name,
       state: change.state,
-      checkedTasks: checkedIds.length,
-      reviewRecords: covered,
-      missingReviewRecords: missing,
+      checkedTasks: checkedTaskCount(tasks),
       fixes: [...new Set(fixes)].sort((left, right) => left - right),
       scope: change.state === 'active' ? taskScope(tasks) : [],
     })
-  }
-  if (missingReviewRecords > 0) {
-    gaps.push(`${String(missingReviewRecords)} checked task(s) have no readable review record`)
   }
 
   const checkpoints: CheckpointEvidence[] = []
@@ -1016,16 +642,6 @@ async function collectRecordFacts(
   )
 
   return {
-    findings,
-    reviews: {
-      source: 'reviews',
-      examined: reviewFiles.length,
-      empty: reviewFiles.length === 0 && reviewsUnreadable === 0,
-      missing: missingReviewRecords,
-      unreadable: reviewsUnreadable,
-      omitted: 0,
-      ...(reviewsUndated === 0 ? {} : { undated: reviewsUndated }),
-    },
     changes,
     changesCoverage: {
       source: 'changes',
@@ -1104,14 +720,12 @@ function assembleDigest(
   sessionCoverage: SourceCoverage,
 ): EvidenceDigest {
   const ownerFeedback: OwnerFeedback[] = []
-  const findings: FindingClass[] = []
   const checkpoints: CheckpointEvidence[] = []
   const changes: ChangeEvidence[] = []
-  const omitted = { ownerFeedback: 0, findings: 0, checkpoints: 0, changes: 0 }
+  const omitted = { ownerFeedback: 0, checkpoints: 0, changes: 0 }
   let freshDropped = 0
   const lists: DigestList[] = [
     { list: ownerFeedback, name: 'ownerFeedback', items: reduced.owner, fresh },
-    { list: findings, name: 'findings', items: facts.findings, fresh },
     { list: checkpoints, name: 'checkpoints', items: facts.checkpoints, fresh },
     // Archived changes are retained context; trimming one is not a lost fresh
     // observation, so it never marks the window incomplete.
@@ -1122,7 +736,6 @@ function assembleDigest(
     complete: gaps.length === 0 && freshDropped === 0,
     coverage: [
       { ...sessionCoverage, omitted: omitted.ownerFeedback },
-      { ...facts.reviews, omitted: omitted.findings },
       { ...facts.checkpointsCoverage, omitted: omitted.checkpoints },
       { ...facts.changesCoverage, omitted: omitted.changes },
     ],
@@ -1130,7 +743,6 @@ function assembleDigest(
     ownerFeedback,
     injectedMessages: reduced.injected,
     toolErrors: reduced.toolErrors,
-    findings,
     checkpoints,
     changes,
     omitted: { ...omitted },
@@ -1266,8 +878,6 @@ export async function collectEvidence(
   const owner: OwnerFeedback[] = []
   const toolErrors = new Map<string, number>()
   const sessionRefs = new Map<string, string>()
-  /** Sessions this window read without any earlier processed position. */
-  const firstProcessed = new Set<string>()
   const freshTurns = new Map<string, ReadonlySet<number>>()
   let unattributedToolErrors = 0
   let injected = 0
@@ -1312,7 +922,6 @@ export async function collectEvidence(
       eligible += 1
       const sessionId = String(result.entry.record.header.id)
       sessionRefs.set(sessionId, result.ref)
-      if (options.processed?.[sessionId] === undefined) firstProcessed.add(sessionId)
       freshTurns.set(sessionId, result.reduced.freshTurns)
       for (const entry of result.reduced.owner) {
         owner.push(entry)
@@ -1346,15 +955,7 @@ export async function collectEvidence(
     )
   }
 
-  const facts = await collectRecordFacts(
-    options.repoRoot,
-    options.since,
-    options.until,
-    gaps,
-    sessionRefs,
-    firstProcessed,
-    freshTurns,
-  )
+  const facts = await collectRecordFacts(options.repoRoot, gaps, sessionRefs, freshTurns)
   const unreadable = (corpusUnreadable ? 1 : 0) + eventsUnreadable + snapshotsUnreadable
   const sessions: SessionCoverage = {
     examined: records.length,

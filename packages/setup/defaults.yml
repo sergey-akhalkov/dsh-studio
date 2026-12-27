@@ -115,11 +115,11 @@
       - id: working-principles
         label: Working principles
         kind: guidance
-        trigger: the working contract is assembled or one of its skills is loaded
-        goal: scope, evidence, and handoff rules are followed
+        trigger: the fallback contract is assembled or verify-change is loaded
+        goal: scope, evidence, and worktree guards are followed
         mounted:
           section: "dsh-studio:working-principles"
-          skill: working-principles
+          skill: verify-change
       - id: rtk
         label: RTK
         kind: guidance
@@ -207,12 +207,6 @@
 # itself and waits; the owner adds it from the configured Hub in Telegram.
 - id: dsh-studio-telegram
   disabled: false
-# Backlog automation is opt-in and owns scheduled writes: the row mounts
-# disabled so no skill, tool, or task exists until the owner installs the
-# GitHub App, writes the machine-local `.dsh/backlog.json`, and runs the
-# bootstrap. The setup creates no schedule.
-- id: dsh-studio-backlog
-  disabled: true
 # Session retrospective is opt-in: the row mounts disabled, so neither the
 # `session-retro` skill nor its evidence tool is listed until the owner enables
 # the row. Enabling it starts no scan, timer, or GitHub call; the first
