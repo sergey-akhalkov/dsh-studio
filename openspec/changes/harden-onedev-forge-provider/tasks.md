@@ -18,7 +18,7 @@
   - Run `pnpm build` and `pnpm gen`; verify generated output is unchanged by a fresh rebuild (`git diff --exit-code -- packages/plugin-onedev-cli/lib packages/setup/node_modules/@dsh-studio/plugin-onedev-cli`) and `pnpm gen:check` passes.
   - Commit `packages/plugin-onedev-cli/lib/` and `packages/setup/node_modules/@dsh-studio/plugin-onedev-cli/` together with the lane changes; `pnpm verify:changed` alone does not reject stale committed build output.
 
-- [ ] 1.5 Lane review — an independent read-only reviewer verifies tasks 1.1–1.4 against the lane diff, tests that fail on reversion, error paths, generated output, and the delta requirements; the reviewer returns the verdict, and the lead commits `openspec/changes/harden-onedev-forge-provider/reviews/lane-1.md` naming the reviewer and session, reviewed commit, verdict, blocking findings, and their closure. Check this only after PASS; new lane code invalidates it.
+- [x] 1.5 Lane review — an independent read-only reviewer verifies tasks 1.1–1.4 against the lane diff, tests that fail on reversion, error paths, generated output, and the delta requirements; the reviewer returns the verdict, and the lead commits `openspec/changes/harden-onedev-forge-provider/reviews/lane-1.md` naming the reviewer and session, reviewed commit, verdict, blocking findings, and their closure. Check this only after PASS; new lane code invalidates it.
 
 ## 2. Final serial group — serial delivery
 
