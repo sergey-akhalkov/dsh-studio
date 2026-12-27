@@ -1,12 +1,12 @@
 ---
 name: rust
 description: >
-  Rust Playbook for Rust edits and reviews: preserve ownership and error-handling
+  Rust playbook for Rust edits and reviews: preserve ownership and error-handling
   invariants, respect the project's MSRV, choose focused Cargo checks, and diagnose
   build, test and target-directory costs. Use for Rust work only.
 ---
 
-# Rust Playbook
+# Rust playbook
 
 Use this for Rust code changes, reviews and build-cost problems. The project's documented or CI
 gates still decide when work is done; these rules shorten the path to them and keep new code current

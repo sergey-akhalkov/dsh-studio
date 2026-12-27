@@ -128,7 +128,7 @@
         mounted:
           skill: rtk
       - id: rust
-        label: Rust Playbook
+        label: Rust playbook
         kind: guidance
         trigger: the rust skill is loaded
         goal: Rust edits follow the project's toolchain and checks

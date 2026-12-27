@@ -1,9 +1,9 @@
-# Rust Playbook
+# Rust playbook
 
-The `@dsh-studio/plugin-rust` bundle packages the on-demand `rust` skill as **Rust Playbook**:
+The `@dsh-studio/plugin-rust` bundle packages the on-demand `rust` skill as **Rust playbook**:
 first-party guidance for safe Rust edits, MSRV-aware use of newer standard-library APIs, focused
 Cargo checks, and diagnosis of slow builds, slow tests and a growing target directory. The displayed
-title is `Rust Playbook`; the package name, row id `dsh-studio-rust` and skill name `rust` stay
+title is `Rust playbook`; the package name, row id `dsh-studio-rust` and skill name `rust` stay
 stable, so existing profile overrides and local skill precedence keep working.
 
 ## What the plugin ships
@@ -29,7 +29,7 @@ to turn off. A test enforces ceilings of 9,500 bytes for `SKILL.md`, 16,000 for 
 
 ## Install
 
-The full setup includes Rust Playbook and enables its row by default. A profile override setting
+The full setup includes Rust playbook and enables its row by default. A profile override setting
 `dsh-studio-rust` to `disabled: true` keeps it disabled; while disabled, its packaged skill is absent
 from the catalog. To install only this plugin, use its entry in the Discover tab, or install a
 commit-pinned git specification with the application fully quit:
