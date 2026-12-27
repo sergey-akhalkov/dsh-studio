@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-coordinator",
-  "version": "11.0.0-rc44",
+  "version": "11.0.0-rc45",
   "description": "Workspace session coordinator: root-to-root advisory arbitration, one lazily rotated pinned coordinator Session per workspace, a durable board with claims and recorded holders, autonomous fallback, and a quiet users icon in the Session sidebar",
   "license": "MIT",
   "icon": "./icon.svg",
