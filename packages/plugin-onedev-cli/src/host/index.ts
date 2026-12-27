@@ -1,7 +1,13 @@
 import { dirname } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { TodAuthService } from './auth.js'
-import { resolveTodConfig, type TodPluginConfig } from './config.js'
+import {
+  credentialSettingsOf,
+  resolveTodConfig,
+  type TodCredentialSettings,
+  type TodPluginConfig,
+  unwrapTodConfig,
+} from './config.js'
 import {
   type SandboxPolicyServiceLike,
   type SandboxServiceLike,
@@ -25,6 +31,7 @@ import { createTodTools } from './tools.js'
 
 export const name = '@dsh-studio/plugin-onedev-cli'
 export const inject = ['tools', 'skills']
+export { Config } from './config.js'
 
 export interface ApplyOptions {
   fetch?: typeof fetch
@@ -54,7 +61,9 @@ export function apply(
   configInput: TodPluginConfig = {},
   options: ApplyOptions = {},
 ): void {
-  const config = resolveTodConfig(configInput)
+  const rawConfig = configInput
+  const config = resolveTodConfig(unwrapTodConfig(rawConfig))
+  const credentials = (): TodCredentialSettings => credentialSettingsOf(unwrapTodConfig(rawConfig))
   const log = (message: string): void => {
     const logger = (ctx as unknown as { logger?: { warn?: (line: string) => void } }).logger
     if (typeof logger?.warn === 'function') logger.warn(message)
@@ -67,6 +76,7 @@ export function apply(
       ...(options.arch === undefined ? {} : { arch: options.arch }),
       ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
       ...(options.probe === undefined ? {} : { probe: options.probe }),
+      credentials,
       ...(options.now === undefined ? {} : { now: options.now }),
       ...(options.random === undefined ? {} : { random: options.random }),
       ...(options.removeDirectory === undefined
@@ -84,6 +94,7 @@ export function apply(
       ...(config.executable === undefined ? {} : { configuredExecutable: config.executable }),
       ...(options.platform === undefined ? {} : { platform: options.platform }),
       ...(options.probeVersion === undefined ? {} : { probeVersion: options.probeVersion }),
+      credentials,
       ...(options.pathValue === undefined ? {} : { pathValue: options.pathValue }),
     })
   const lifecycle = new AbortController()
@@ -91,6 +102,7 @@ export function apply(
     config,
     lifecycleSignal: lifecycle.signal,
     subprocess: () => serviceOf<SubprocessServiceLike>(ctx, 'subprocess'),
+    credentials,
     sandboxPolicy: () => serviceOf<SandboxPolicyServiceLike>(ctx, 'sandboxPolicy'),
     sandbox: () => serviceOf<SandboxServiceLike>(ctx, 'sandbox'),
     workingDirectory: () => serviceOf<WorkingDirectoryServiceLike>(ctx, 'workingDirectory'),
@@ -106,8 +118,10 @@ export function apply(
     maxLimit: config.maxOutputBytes,
     timeoutMs: Math.min(config.timeoutMs, 60_000),
   })
-  const auth = new TodAuthService((exec, executable, args, runOptions) =>
-    executor.execute(exec, executable, args, { ...runOptions, allowProcessFallbackCwd: true }),
+  const auth = new TodAuthService(
+    (exec, executable, args, runOptions) =>
+      executor.execute(exec, executable, args, { ...runOptions, allowProcessFallbackCwd: true }),
+    { settings: credentials },
   )
   const status = new TodStatusService({
     resolver,

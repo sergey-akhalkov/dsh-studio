@@ -1,6 +1,6 @@
 import { dirname } from 'node:path';
 import { TodAuthService } from './auth.js';
-import { resolveTodConfig } from './config.js';
+import { credentialSettingsOf, resolveTodConfig, unwrapTodConfig, } from './config.js';
 import { TodExecutor, } from './executor.js';
 import { HelpCatalog } from './help.js';
 import { defaultProcessPathBook } from './path.js';
@@ -16,12 +16,15 @@ import { createTodTools } from './tools.js';
  */
 export const name = '@dsh-studio/plugin-onedev-cli';
 export const inject = ['tools', 'skills'];
+export { Config } from './config.js';
 function serviceOf(ctx, name) {
     const get = ctx.get;
     return typeof get === 'function' ? get.call(ctx, name) : undefined;
 }
 export function apply(ctx, configInput = {}, options = {}) {
-    const config = resolveTodConfig(configInput);
+    const rawConfig = configInput;
+    const config = resolveTodConfig(unwrapTodConfig(rawConfig));
+    const credentials = () => credentialSettingsOf(unwrapTodConfig(rawConfig));
     const log = (message) => {
         const logger = ctx.logger;
         if (typeof logger?.warn === 'function')
@@ -34,6 +37,7 @@ export function apply(ctx, configInput = {}, options = {}) {
             ...(options.arch === undefined ? {} : { arch: options.arch }),
             ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
             ...(options.probe === undefined ? {} : { probe: options.probe }),
+            credentials,
             ...(options.now === undefined ? {} : { now: options.now }),
             ...(options.random === undefined ? {} : { random: options.random }),
             ...(options.removeDirectory === undefined
@@ -50,6 +54,7 @@ export function apply(ctx, configInput = {}, options = {}) {
             ...(config.executable === undefined ? {} : { configuredExecutable: config.executable }),
             ...(options.platform === undefined ? {} : { platform: options.platform }),
             ...(options.probeVersion === undefined ? {} : { probeVersion: options.probeVersion }),
+            credentials,
             ...(options.pathValue === undefined ? {} : { pathValue: options.pathValue }),
         });
     const lifecycle = new AbortController();
@@ -57,6 +62,7 @@ export function apply(ctx, configInput = {}, options = {}) {
         config,
         lifecycleSignal: lifecycle.signal,
         subprocess: () => serviceOf(ctx, 'subprocess'),
+        credentials,
         sandboxPolicy: () => serviceOf(ctx, 'sandboxPolicy'),
         sandbox: () => serviceOf(ctx, 'sandbox'),
         workingDirectory: () => serviceOf(ctx, 'workingDirectory'),
@@ -71,7 +77,7 @@ export function apply(ctx, configInput = {}, options = {}) {
         maxLimit: config.maxOutputBytes,
         timeoutMs: Math.min(config.timeoutMs, 60_000),
     });
-    const auth = new TodAuthService((exec, executable, args, runOptions) => executor.execute(exec, executable, args, { ...runOptions, allowProcessFallbackCwd: true }));
+    const auth = new TodAuthService((exec, executable, args, runOptions) => executor.execute(exec, executable, args, { ...runOptions, allowProcessFallbackCwd: true }), { settings: credentials });
     const status = new TodStatusService({
         resolver,
         auth,

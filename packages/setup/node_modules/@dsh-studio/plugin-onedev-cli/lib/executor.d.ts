@@ -1,6 +1,6 @@
 import type { Readable } from 'node:stream';
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
-import { type ResolvedTodConfig } from './config.js';
+import { type ResolvedTodConfig, type TodCredentialSettings } from './config.js';
 import type { ExecutableInfo, TodRunOutput } from './types.js';
 interface SubprocessOutcome {
     exitCode: number | null;
@@ -52,6 +52,8 @@ export interface TodExecutorOptions {
     config: ResolvedTodConfig;
     lifecycleSignal: AbortSignal;
     subprocess: () => SubprocessServiceLike | undefined;
+    /** Read the current owner-saved OneDev connection overrides at each call. */
+    credentials?: () => TodCredentialSettings;
     sandboxPolicy?: () => SandboxPolicyServiceLike | undefined;
     sandbox?: () => SandboxServiceLike | undefined;
     workingDirectory?: () => WorkingDirectoryServiceLike | undefined;

@@ -34,6 +34,7 @@ export class TodResolver {
     #configured;
     #platform;
     #probeVersion;
+    #credentials;
     #pathValue;
     #configuredInfo;
     #configuredChecked = false;
@@ -42,7 +43,10 @@ export class TodResolver {
         this.#configured =
             options.configuredExecutable === undefined ? undefined : resolve(options.configuredExecutable);
         this.#platform = options.platform ?? process.platform;
-        this.#probeVersion = options.probeVersion ?? ((executable) => probeTodVersion(executable));
+        this.#credentials = options.credentials;
+        this.#probeVersion =
+            options.probeVersion ??
+                ((executable) => probeTodVersion(executable, { credentials: this.#credentials?.() }));
         this.#pathValue = options.pathValue ?? (() => process.env.PATH);
     }
     async #configuredCopy() {

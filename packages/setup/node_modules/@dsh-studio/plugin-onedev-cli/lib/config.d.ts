@@ -1,3 +1,4 @@
+import z from '@deepseek-ai/schemastery';
 export declare const DEFAULT_REFRESH_HOURS = 6;
 export declare const DEFAULT_TIMEOUT_MS = 120000;
 export declare const MAX_TIMEOUT_MS = 900000;
@@ -15,6 +16,12 @@ export interface TodPluginConfig {
     writePolicy?: WritePolicy;
     timeoutMs?: number;
     maxOutputBytes?: number;
+    /** Owner-saved OneDev server URL; volatile native setting. */
+    serverUrl?: string;
+    /** Owner-saved OneDev personal access token; write-only native secret setting. */
+    accessToken?: string;
+    /** Optional trust-certs PEM file path; volatile native setting. */
+    trustCertsFile?: string;
 }
 export interface ResolvedTodConfig {
     autoInstall: boolean;
@@ -26,6 +33,28 @@ export interface ResolvedTodConfig {
     writePolicy: WritePolicy;
     timeoutMs: number;
     maxOutputBytes: number;
+    serverUrl?: string;
+    accessToken?: string;
+    trustCertsFile?: string;
 }
+/** The live owner-saved OneDev connection overrides applied to tod children. */
+export interface TodCredentialSettings {
+    readonly serverUrl?: string;
+    readonly accessToken?: string;
+    readonly trustCertsFile?: string;
+}
+/** Normalize an http(s) origin; userinfo, paths, queries, and fragments are rejected. */
+export declare function normalizeServerOrigin(value: string): string | undefined;
 /** Validate the row configuration and fill the documented defaults. */
 export declare function resolveTodConfig(input?: unknown): ResolvedTodConfig;
+/**
+ * Unwrap the live references produced for volatile schema fields. Plain values
+ * used by tests and direct apply callers pass through unchanged.
+ */
+export declare function unwrapTodConfig(config?: unknown): TodPluginConfig;
+/** Extract the currently saved nonblank connection overrides for child calls. */
+export declare function credentialSettingsOf(config: Partial<TodPluginConfig>): TodCredentialSettings;
+/** Compare two saved-credential snapshots without exposing their values. */
+export declare function sameCredentialSettings(left: TodCredentialSettings, right: TodCredentialSettings): boolean;
+/** Cordis schema hook consumed by the Plugins page configuration form. */
+export declare const Config: ReturnType<typeof z.object>;

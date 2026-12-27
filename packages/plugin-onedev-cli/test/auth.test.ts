@@ -186,4 +186,203 @@ describe('sanitized OneDev CLI configuration status', () => {
     )
     await expect(cancelled.check(exec, executable)).rejects.toMatchObject({ name: 'AbortError' })
   })
+
+  it('uses saved plugin settings when fallback config is empty and reports plugin provenance', async () => {
+    const token = 'saved-plugin-token-abcdef'
+    const settings = {
+      serverUrl: 'https://saved.example.com',
+      accessToken: token,
+      trustCertsFile: '/saved/ca.pem',
+    }
+    const calls: string[][] = []
+    const service = new TodAuthService(
+      runnerWith(
+        {
+          'config get': configResult({ serverUrl: '', token: '', trustCerts: '' }),
+          'get-login-name': outputResult({ stdout: 'bob\n' }),
+        },
+        calls,
+      ),
+      { settings: () => settings },
+    )
+    const result = await service.check(exec, executable)
+    expect(result).toMatchObject({
+      state: 'authenticated',
+      serverUrl: 'https://saved.example.com',
+      login: 'bob',
+      tokenConfigured: true,
+      trustCertsConfigured: true,
+      credentialStorage: 'plugin-settings',
+    })
+    expect(result.message).toContain('machine-local profile settings')
+    const serialized = JSON.stringify(result)
+    expect(serialized).not.toContain(token)
+    expect(serialized).not.toContain('/saved/ca.pem')
+    expect(calls).toEqual([['config', 'get'], ['get-login-name']])
+  })
+
+  it('keeps saved token provenance when fallback diagnostics fail', async () => {
+    const token = 'saved-plugin-token-abcdef'
+    const unreadable = new TodAuthService(
+      runnerWith({
+        'config get': outputResult({ exitCode: 1, stderr: 'boom' }),
+        'get-login-name': outputResult({ stdout: 'alice\n' }),
+      }),
+      {
+        settings: () => ({
+          serverUrl: 'https://saved.example.com',
+          accessToken: token,
+        }),
+      },
+    )
+    const authenticated = await unreadable.check(exec, executable)
+    expect(authenticated).toMatchObject({
+      state: 'authenticated',
+      serverUrl: 'https://saved.example.com',
+      login: 'alice',
+      tokenConfigured: true,
+      credentialStorage: 'plugin-settings',
+    })
+    expect(authenticated.message).toContain('machine-local profile settings')
+    expect(JSON.stringify(authenticated)).not.toContain(token)
+
+    const calls: string[][] = []
+    const unknown = await new TodAuthService(
+      runnerWith(
+        {
+          'config get': outputResult({ exitCode: 1, stderr: 'boom' }),
+          'get-login-name': outputResult({ stdout: 'alice\n' }),
+        },
+        calls,
+      ),
+      { settings: () => ({ accessToken: token }) },
+    ).check(exec, executable)
+    expect(unknown).toMatchObject({
+      state: 'unknown',
+      tokenConfigured: true,
+      credentialStorage: 'plugin-settings',
+    })
+    expect(unknown.message).toContain('configuration state is unknown')
+    expect(JSON.stringify(unknown)).not.toContain(token)
+    expect(calls).toEqual([['config', 'get']])
+  })
+
+  it('reports fallback token provenance when only server or trust settings are saved', async () => {
+    const result = await new TodAuthService(
+      runnerWith({
+        'config get': configResult({
+          serverUrl: 'https://file.example.com',
+          token: MASKED_TOKEN,
+        }),
+        'get-login-name': outputResult({ stdout: 'alice\n' }),
+      }),
+      {
+        settings: () => ({
+          serverUrl: 'https://saved.example.com',
+          trustCertsFile: '/saved/ca.pem',
+        }),
+      },
+    ).check(exec, executable)
+    expect(result).toMatchObject({
+      state: 'authenticated',
+      serverUrl: 'https://saved.example.com',
+      tokenConfigured: true,
+      trustCertsConfigured: true,
+      credentialStorage: 'tod-config',
+    })
+    expect(result.message).toContain('mode 0600')
+    expect(JSON.stringify(result)).not.toContain('/saved/ca.pem')
+
+    const missingToken = await new TodAuthService(
+      runnerWith({
+        'config get': configResult({
+          serverUrl: 'https://file.example.com',
+          token: '',
+        }),
+      }),
+      { settings: () => ({ serverUrl: 'https://saved.example.com' }) },
+    ).check(exec, executable)
+    expect(missingToken).toMatchObject({
+      state: 'unauthenticated',
+      serverUrl: 'https://saved.example.com',
+      tokenConfigured: false,
+      credentialStorage: 'none',
+    })
+    expect(missingToken.message).toContain('access token is not configured')
+    expect(missingToken.message).toContain('Settings → Plugins → OneDev CLI')
+  })
+
+  it('guides replacement of an invalid saved token without exposing fallback output', async () => {
+    const token = 'saved-bad-token-abcdef'
+    const result = await new TodAuthService(
+      runnerWith({
+        'config get': configResult(),
+        'get-login-name': outputResult({
+          exitCode: 1,
+          stderr:
+            'failed to check version: non-successful status code received (status: 401 Unauthorized)\n',
+        }),
+      }),
+      {
+        settings: () => ({
+          serverUrl: 'https://saved.example.com',
+          accessToken: token,
+        }),
+      },
+    ).check(exec, executable)
+    expect(result).toMatchObject({
+      state: 'invalid',
+      credentialStorage: 'plugin-settings',
+      tokenConfigured: true,
+    })
+    expect(result.message).toContain('saved plugin token must be replaced')
+    expect(result.message).toContain('Settings → Plugins → OneDev CLI')
+    expect(result.message).not.toContain('401')
+    expect(JSON.stringify(result)).not.toContain(token)
+  })
+
+  it.each(['config get', 'get-login-name'] as const)(
+    'rejects mixed authentication results when settings change during %s',
+    async (changedDuring) => {
+      let settings: { serverUrl?: string; accessToken?: string } = {
+        serverUrl: 'https://saved.example.com',
+        accessToken: 'first-token',
+      }
+      const calls: string[][] = []
+      const runner: TodAuthRunner = async (_exec, _executable, args) => {
+        const key = args.join(' ')
+        calls.push([...args])
+        if (key === 'config get') {
+          const result = configResult({ serverUrl: '', token: '', trustCerts: '' })
+          if (changedDuring === 'config get')
+            settings = { ...settings, accessToken: 'second-token' }
+          return result
+        }
+        if (key === 'get-login-name') {
+          if (changedDuring === 'get-login-name')
+            settings = { ...settings, accessToken: 'second-token' }
+          return outputResult({ stdout: 'alice\n' })
+        }
+        return outputResult({ exitCode: 1, stderr: 'unexpected invocation' })
+      }
+      const result = await new TodAuthService(runner, { settings: () => settings }).check(
+        exec,
+        executable,
+      )
+      expect(result).toMatchObject({
+        state: 'unknown',
+        tokenConfigured: true,
+        credentialStorage: 'plugin-settings',
+      })
+      expect(result.message).toContain('settings changed during the authentication check')
+      expect(result.login).toBeUndefined()
+      expect(result.message).not.toContain('first-token')
+      expect(result.message).not.toContain('second-token')
+      expect(calls).toEqual(
+        changedDuring === 'config get'
+          ? [['config', 'get']]
+          : [['config', 'get'], ['get-login-name']],
+      )
+    },
+  )
 })

@@ -803,12 +803,13 @@ contract, limits, and deferred scope.
 
 ## OneDev CLI
 
-The `dsh-studio-onedev-cli` row is enabled by default and adds `tod_status`, `tod_help`, `tod_run`,
-and the on-demand `onedev-cli` skill. It downloads the latest stable official `tod` plain binary and
-its `.sha256` file from the OneDev tag API and public site into a private per-user cache, verifies
-the checksum and `tod version`, retains the last working version when offline or an update fails,
-and safely defers cleanup of locked versions. It does not require administrator rights, Go, or an
-installer script and does not change a system or package-manager `tod`.
+The `dsh-studio-onedev-cli` row is enabled by default, provides a native Configure page in
+Settings → Plugins → OneDev CLI, and adds `tod_status`, `tod_help`, `tod_run`, and the on-demand
+`onedev-cli` skill. It downloads the latest stable official `tod` plain binary and its `.sha256`
+file from the OneDev tag API and public site into a private per-user cache, verifies the checksum
+and `tod version`, retains the last working version when offline or an update fails, and safely
+defers cleanup of locked versions. It does not require administrator rights, Go, or an installer
+script and does not change a system or package-manager `tod`.
 
 With `pathMode: process` (default), the active managed directory is prepended only to the DSH
 process PATH while the plugin runs, so later DSH children can use it. User PATH, shell startup
@@ -818,20 +819,26 @@ Use `pathMode: none` to leave PATH unchanged, `executable` to pin a probed overr
 site serves only the current binary: checksums come from the same origin and are not a signature,
 and a retained version cannot be re-downloaded after upstream replaces it.
 
-Run `tod_status` first in a session. Plugin calls ignore `ONEDEV_SERVER_URL`,
-`ONEDEV_ACCESS_TOKEN`, and `ONEDEV_TRUST_CERTS_FILE` and pin `XDG_CONFIG_HOME` to your
-`~/.config`, so only `~/.config/tod/config` is used. If configuration is needed, status returns an
-owner-terminal `tod config set` command that sets the same `XDG_CONFIG_HOME` for that command
-(POSIX uses an `env` prefix; Windows uses a PowerShell save/set/restore block). Complete the prompts
-in your terminal and ask the agent to recheck. Upstream's token prompt shows input, and the config
-stores the token as plaintext with platform-specific permissions (mode 0600 where supported). The
-plugin never copies the token into DSH configuration or tool results. `tod_run` exposes the
-installed built-in CLI with argv (no shell); the setup's default `writePolicy: allow` permits
-routine writes, while `ask` uses DSH approval and `deny` allows only verified reads. The `config`
-family and every `tod download` command stay owner-operated (upstream attaches the configured token
-to arbitrary download URLs and redirects), unknown commands or flags are not reads, and DSH file
-confinement is enforced when the composition provides it. See
-[plugins](plugins.md#onedev-cli) for the full contract, limits, and deferred scope.
+Run `tod_status` first in a session. Open **Settings → Plugins → OneDev CLI** to set the server URL,
+personal access token, and optional trust-certs file. The token is write-only: leaving it blank
+keeps the saved token, while a new value replaces it. Saved fields apply to later plugin calls
+without restarting the plugin and override the same field in `~/.config/tod/config`; blank fields
+fall back to that file. Plugin calls ignore inherited `ONEDEV_SERVER_URL`,
+`ONEDEV_ACCESS_TOKEN`, and `ONEDEV_TRUST_CERTS_FILE`, and pin `XDG_CONFIG_HOME` to your
+`~/.config`. Native secret redaction protects forms and exports; the saved token remains in
+machine-local profile configuration without encryption at rest. If configuration is needed, status
+first directs you to native settings and retains an owner-terminal `tod config set` fallback command
+that sets the same `XDG_CONFIG_HOME` (POSIX uses an `env` prefix; Windows uses a PowerShell
+save/set/restore block). The terminal fallback updates only the file and cannot supersede a saved
+plugin field; replace an invalid saved token in settings. Upstream's token prompt shows input, and
+the fallback file stores its token as plaintext with platform-specific permissions (mode 0600
+where supported). The plugin never copies the saved token into `~/.config/tod/config`, tool
+arguments, or results. `tod_run` exposes the installed built-in CLI with argv (no shell); the
+setup's default `writePolicy: allow` permits routine writes, while `ask` uses DSH approval and
+`deny` allows only verified reads. The `config` family and every `tod download` command stay
+owner-operated (upstream attaches the configured token to arbitrary download URLs and redirects),
+unknown commands or flags are not reads, and DSH file confinement is enforced when the composition
+provides it. See [plugins](plugins.md#onedev-cli) for the full contract, limits, and deferred scope.
 
 ## Computer Use recorder
 

@@ -8,6 +8,7 @@ import { type ResolvedTodConfig, resolveTodConfig } from '../src/host/config.js'
 import type {
   SandboxPolicyServiceLike,
   SandboxServiceLike,
+  SubprocessServiceLike,
   TodExecutorOptions,
   WorkingDirectoryServiceLike,
 } from '../src/host/executor.js'
@@ -134,6 +135,112 @@ describe('tod process execution', () => {
         else process.env[key] = value
       }
     }
+  })
+
+  it('applies live owner settings over ambient overrides and keeps instances isolated', async () => {
+    const root = await workspace()
+    const keys = ['ONEDEV_SERVER_URL', 'ONEDEV_ACCESS_TOKEN', 'ONEDEV_TRUST_CERTS_FILE']
+    const previous = new Map(keys.map((key) => [key, process.env[key]]))
+    for (const key of keys) process.env[key] = 'ambient-value'
+    try {
+      let settings: { serverUrl?: string; accessToken?: string; trustCertsFile?: string } = {
+        serverUrl: 'https://onedev.example.com',
+        accessToken: 'saved-opaque-token-123',
+        trustCertsFile: '/certs/ca.pem',
+      }
+      const { executor, subprocess } = setup(
+        root,
+        (_spec, control) => {
+          control.finish({ exitCode: 0, signal: null })
+        },
+        { credentials: () => settings },
+      )
+      await executor.execute(fakeExec(new AbortController().signal, root), executable, [
+        'pr',
+        'get',
+        '1',
+      ])
+      const first = subprocess.specs[0]
+      expect(first?.env?.ONEDEV_SERVER_URL).toBe('https://onedev.example.com')
+      expect(first?.env?.ONEDEV_ACCESS_TOKEN).toBe('saved-opaque-token-123')
+      expect(first?.env?.ONEDEV_TRUST_CERTS_FILE).toBe('/certs/ca.pem')
+      expect(first?.env?.XDG_CONFIG_HOME).toBe(join(homedir(), '.config'))
+      expect(process.env.ONEDEV_SERVER_URL).toBe('ambient-value')
+      expect(process.env.ONEDEV_ACCESS_TOKEN).toBe('ambient-value')
+      expect(process.env.ONEDEV_TRUST_CERTS_FILE).toBe('ambient-value')
+
+      settings = { accessToken: 'second-saved-token-456' }
+      await executor.execute(fakeExec(new AbortController().signal, root), executable, [
+        'issue',
+        'list',
+      ])
+      const second = subprocess.specs[1]
+      expect(second?.env?.ONEDEV_SERVER_URL).toBeUndefined()
+      expect(second?.env?.ONEDEV_ACCESS_TOKEN).toBe('second-saved-token-456')
+      expect(second?.env?.ONEDEV_TRUST_CERTS_FILE).toBeUndefined()
+      expect(first?.env?.ONEDEV_ACCESS_TOKEN).toBe('saved-opaque-token-123')
+    } finally {
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
+  })
+
+  it('redacts the exact saved plugin token from returned output', async () => {
+    const root = await workspace()
+    const token = 'opaque-saved-plugin-token-abcdef'
+    const { executor } = setup(
+      root,
+      (_spec, control) => {
+        control.stdout.write(`echo ${token}`)
+        control.stderr.write(`failed with ${token}`)
+        control.finish({ exitCode: 0, signal: null })
+      },
+      { credentials: () => ({ accessToken: token }) },
+    )
+    const result = await executor.execute(
+      fakeExec(new AbortController().signal, root),
+      executable,
+      ['pr', 'get', '1'],
+    )
+    expect(result.stdout).toContain('[redacted]')
+    expect(result.stderr).toContain('[redacted]')
+    expect(result.stdout).not.toContain(token)
+    expect(result.stderr).not.toContain(token)
+  })
+
+  it('redacts the exact saved plugin token from spawn errors', async () => {
+    const root = await workspace()
+    const token = 'opaque-spawn-error-token-abcdef'
+    const failing: SubprocessServiceLike = {
+      spawn() {
+        throw new Error(`spawn failed with ${token}`)
+      },
+    }
+    const { executor } = setup(
+      root,
+      (_spec, control) => {
+        control.finish({ exitCode: 0, signal: null })
+      },
+      {
+        subprocess: () => failing,
+        credentials: () => ({ accessToken: token }),
+      },
+    )
+    let message = ''
+    try {
+      await executor.execute(fakeExec(new AbortController().signal, root), executable, [
+        'pr',
+        'get',
+        '1',
+      ])
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error)
+    }
+    expect(message).toContain('failed to run OneDev CLI')
+    expect(message).toContain('[redacted]')
+    expect(message).not.toContain(token)
   })
 
   it('confines argv through the DSH sandbox and fails closed without a provider', async () => {

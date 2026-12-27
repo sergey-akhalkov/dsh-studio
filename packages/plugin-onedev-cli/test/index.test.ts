@@ -142,7 +142,7 @@ async function instance(
       maxOutputBytes: 1024,
       refreshHours: 6,
       ...options.config,
-    },
+    } as unknown as TodPluginConfig,
     {
       manager,
       platform: 'win32',
@@ -366,6 +366,207 @@ describe('onedev-cli Host plugin wiring', () => {
     expect(book.read()).toBe(`${dirname(second.managed)};tools;system`)
     await second.context.cleanup()
     expect(book.read()).toBe('tools;system')
+  })
+
+  it('applies live volatile authentication settings without restarting tools or runtime', async () => {
+    const root = await workspace()
+    let serverUrl = 'https://first.example.com'
+    let accessToken = 'first-saved-token'
+    let trustCertsFile = '/certs/first.pem'
+    const read = <T>(get: () => T) => ({ get })
+    const first = await instance(root, {
+      config: {
+        serverUrl: read(() => serverUrl),
+        accessToken: read(() => accessToken),
+        trustCertsFile: read(() => trustCertsFile),
+      } as unknown as TodPluginConfig,
+    })
+    const toolsBefore = [...first.context.tools]
+    const pathBefore = first.path?.read()
+    const managedBefore = first.manager.current
+    const fetchBefore = first.fetchCalls.length
+    const signal = new AbortController().signal
+    const statusTool = toolByName(first.context, 'tod_status')
+    type Status = {
+      authentication: {
+        state: string
+        login?: string
+        serverUrl?: string
+        tokenConfigured: boolean
+        credentialStorage: string
+        message: string
+      }
+    }
+    const status = (await statusTool.execute({}, runExec(signal, root, 'tod_status', {}))) as Status
+    expect(status.authentication).toMatchObject({
+      state: 'authenticated',
+      login: 'alice',
+      serverUrl: 'https://first.example.com',
+      tokenConfigured: true,
+      credentialStorage: 'plugin-settings',
+    })
+    expect(status.authentication.message).toContain('machine-local profile settings')
+    expect(JSON.stringify(status)).not.toContain(accessToken)
+    const configSpec = first.subprocess.specs.find(
+      (spec) => spec.argv[1] === 'config' && spec.argv[2] === 'get',
+    )
+    expect(configSpec?.env).toMatchObject({
+      ONEDEV_SERVER_URL: 'https://first.example.com',
+      ONEDEV_ACCESS_TOKEN: 'first-saved-token',
+      ONEDEV_TRUST_CERTS_FILE: '/certs/first.pem',
+      XDG_CONFIG_HOME: join(homedir(), '.config'),
+    })
+    const loginSpec = first.subprocess.specs.find((spec) => spec.argv[1] === 'get-login-name')
+    expect(loginSpec?.env?.ONEDEV_ACCESS_TOKEN).toBe('first-saved-token')
+
+    await toolByName(first.context, 'tod_help').execute(
+      { command: ['pr', 'get'] },
+      runExec(signal, root, 'tod_help', { command: ['pr', 'get'] }),
+    )
+    const helpSpec = first.subprocess.specs.find(
+      (spec) => spec.argv[1] === 'pr' && spec.argv[2] === 'get' && spec.argv.includes('--help'),
+    )
+    expect(helpSpec?.env?.ONEDEV_ACCESS_TOKEN).toBe('first-saved-token')
+    await toolByName(first.context, 'tod_run').execute(
+      { argv: ['pr', 'get', '1'] },
+      runExec(signal, root, 'tod_run', { argv: ['pr', 'get', '1'] }),
+    )
+    const runSpec = first.subprocess.specs.find(
+      (spec) => spec.argv[1] === 'pr' && spec.argv[2] === 'get' && spec.argv[3] === '1',
+    )
+    expect(runSpec?.env?.ONEDEV_SERVER_URL).toBe('https://first.example.com')
+    expect(runSpec?.env?.ONEDEV_ACCESS_TOKEN).toBe('first-saved-token')
+    expect(runSpec?.env?.ONEDEV_TRUST_CERTS_FILE).toBe('/certs/first.pem')
+
+    serverUrl = 'https://second.example.com'
+    accessToken = 'second-saved-token'
+    trustCertsFile = '/certs/second.pem'
+    const updated = (await statusTool.execute(
+      {},
+      runExec(signal, root, 'tod_status', {}),
+    )) as Status
+    expect(updated.authentication).toMatchObject({
+      state: 'authenticated',
+      serverUrl: 'https://second.example.com',
+      credentialStorage: 'plugin-settings',
+    })
+    expect(JSON.stringify(updated)).not.toContain('second-saved-token')
+    await toolByName(first.context, 'tod_run').execute(
+      { argv: ['issue', 'list'] },
+      runExec(signal, root, 'tod_run', { argv: ['issue', 'list'] }),
+    )
+    const updatedSpec = first.subprocess.specs.find(
+      (spec) => spec.argv[1] === 'issue' && spec.argv[2] === 'list',
+    )
+    expect(updatedSpec?.env?.ONEDEV_SERVER_URL).toBe('https://second.example.com')
+    expect(updatedSpec?.env?.ONEDEV_ACCESS_TOKEN).toBe('second-saved-token')
+    expect(updatedSpec?.env?.ONEDEV_TRUST_CERTS_FILE).toBe('/certs/second.pem')
+    expect(runSpec?.env?.ONEDEV_ACCESS_TOKEN).toBe('first-saved-token')
+
+    expect(first.context.tools).toHaveLength(toolsBefore.length)
+    for (let index = 0; index < toolsBefore.length; index++) {
+      expect(first.context.tools[index]).toBe(toolsBefore[index])
+    }
+    expect(first.path?.read()).toBe(pathBefore)
+    expect(first.manager.current).toBe(managedBefore)
+    expect(first.fetchCalls).toHaveLength(fetchBefore)
+    expect(first.context.providers).toHaveLength(1)
+    await first.context.cleanup()
+  })
+
+  it('keeps an in-flight child launch environment while later calls use saved updates', async () => {
+    const root = await workspace()
+    const held: Array<() => void> = []
+    const holding = new FakeSubprocess((spec, control) => {
+      const args = spec.argv.slice(1)
+      if (args[0] === 'pr' && args[1] === 'get' && args[2] === 'hold') {
+        held.push(() => {
+          control.stdout.write('held')
+          control.finish({ exitCode: 0, signal: null })
+        })
+        return
+      }
+      defaultScript(spec, control)
+    })
+    let serverUrl = 'https://first.example.com'
+    let accessToken = 'first-token'
+    const read = <T>(get: () => T) => ({ get })
+    const { context, subprocess } = await instance(root, {
+      subprocess: holding,
+      config: {
+        serverUrl: read(() => serverUrl),
+        accessToken: read(() => accessToken),
+      } as unknown as TodPluginConfig,
+    })
+    const signal = new AbortController().signal
+    const pending = toolByName(context, 'tod_run').execute(
+      { argv: ['pr', 'get', 'hold'] },
+      runExec(signal, root, 'tod_run', { argv: ['pr', 'get', 'hold'] }),
+    ) as Promise<{ stdout: string }>
+    await waitFor(() => held.length === 1)
+    const heldSpec = subprocess.specs.find((spec) => spec.argv.includes('hold'))
+    expect(heldSpec?.env).toMatchObject({
+      ONEDEV_SERVER_URL: 'https://first.example.com',
+      ONEDEV_ACCESS_TOKEN: 'first-token',
+    })
+
+    serverUrl = 'https://second.example.com'
+    accessToken = 'second-token'
+    held[0]?.()
+    expect((await pending).stdout).toBe('held')
+    await toolByName(context, 'tod_run').execute(
+      { argv: ['pr', 'get', 'next'] },
+      runExec(signal, root, 'tod_run', { argv: ['pr', 'get', 'next'] }),
+    )
+    const nextSpec = subprocess.specs.find((spec) => spec.argv.at(-1) === 'next')
+    expect(nextSpec?.env).toMatchObject({
+      ONEDEV_SERVER_URL: 'https://second.example.com',
+      ONEDEV_ACCESS_TOKEN: 'second-token',
+    })
+    expect(heldSpec?.env?.ONEDEV_SERVER_URL).toBe('https://first.example.com')
+    expect(heldSpec?.env?.ONEDEV_ACCESS_TOKEN).toBe('first-token')
+    await context.cleanup()
+  })
+
+  it('keeps saved credentials isolated between instances sharing a runtime cache', async () => {
+    const root = await workspace()
+    const cacheDir = join(root, 'shared-cache')
+    const first = await instance(join(root, 'first'), {
+      cacheDir,
+      config: {
+        serverUrl: 'https://first.example.com',
+        accessToken: 'first-token',
+      },
+    })
+    const second = await instance(join(root, 'second'), {
+      cacheDir,
+      config: {
+        serverUrl: 'https://second.example.com',
+        accessToken: 'second-token',
+      },
+    })
+    const signal = new AbortController().signal
+    for (const [current, dir] of [
+      [first, 'first'],
+      [second, 'second'],
+    ] as const) {
+      await toolByName(current.context, 'tod_run').execute(
+        { argv: ['pr', 'get', '1'] },
+        runExec(signal, join(root, dir), 'tod_run', { argv: ['pr', 'get', '1'] }),
+      )
+    }
+    const firstSpec = first.subprocess.specs.find(
+      (spec) => spec.argv[1] === 'pr' && spec.argv[2] === 'get' && spec.argv[3] === '1',
+    )
+    const secondSpec = second.subprocess.specs.find(
+      (spec) => spec.argv[1] === 'pr' && spec.argv[2] === 'get' && spec.argv[3] === '1',
+    )
+    expect(firstSpec?.env?.ONEDEV_SERVER_URL).toBe('https://first.example.com')
+    expect(firstSpec?.env?.ONEDEV_ACCESS_TOKEN).toBe('first-token')
+    expect(secondSpec?.env?.ONEDEV_SERVER_URL).toBe('https://second.example.com')
+    expect(secondSpec?.env?.ONEDEV_ACCESS_TOKEN).toBe('second-token')
+    await first.context.cleanup()
+    await second.context.cleanup()
   })
 
   it('supports concurrent calls, cancellation, replacement and shared ownership without leaks', async () => {

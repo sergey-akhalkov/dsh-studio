@@ -4,12 +4,18 @@ import { join } from 'node:path';
 const PROBE_TIMEOUT_MS = 10_000;
 const PROBE_MAX_OUTPUT_BYTES = 64 * 1024;
 /** Environment for short runtime probes: no ambient OneDev credentials or paging. */
-export function probeEnv(platform = process.platform) {
+export function probeEnv(platform = process.platform, credentials = {}) {
     const env = { ...process.env };
     for (const key of Object.keys(env))
         if (/^ONEDEV_/iu.test(key) || key === 'PAGER')
             delete env[key];
     env.XDG_CONFIG_HOME = join(homedir(), '.config');
+    if (credentials.serverUrl !== undefined)
+        env.ONEDEV_SERVER_URL = credentials.serverUrl;
+    if (credentials.accessToken !== undefined)
+        env.ONEDEV_ACCESS_TOKEN = credentials.accessToken;
+    if (credentials.trustCertsFile !== undefined)
+        env.ONEDEV_TRUST_CERTS_FILE = credentials.trustCertsFile;
     env.NO_COLOR = '1';
     env.CLICOLOR = '0';
     void platform;
@@ -36,7 +42,7 @@ export function runProbeProcess(executable, args, options = {}) {
         const child = spawn(executable, [...args], {
             stdio: ['ignore', 'pipe', 'pipe'],
             windowsHide: true,
-            env: probeEnv(options.platform),
+            env: probeEnv(options.platform, options.credentials),
         });
         const onAbort = () => {
             aborted = true;

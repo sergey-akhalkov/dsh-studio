@@ -169,6 +169,7 @@ export class TodRuntimeManager {
     #arch;
     #fetch;
     #probe;
+    #credentials;
     #log;
     #now;
     #random;
@@ -193,7 +194,10 @@ export class TodRuntimeManager {
         this.#platform = options.platform ?? process.platform;
         this.#arch = options.arch ?? process.arch;
         this.#fetch = options.fetch ?? fetch;
-        this.#probe = options.probe ?? ((executable, version) => probeTod(executable, version));
+        this.#credentials = options.credentials;
+        this.#probe =
+            options.probe ??
+                ((executable, version) => probeTod(executable, version, { credentials: this.#credentials?.() }));
         this.#log = options.log ?? (() => { });
         this.#now = options.now ?? Date.now;
         this.#random = options.random ?? Math.random;
