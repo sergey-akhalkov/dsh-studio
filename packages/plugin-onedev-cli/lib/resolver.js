@@ -46,7 +46,7 @@ export class TodResolver {
         this.#credentials = options.credentials;
         this.#probeVersion =
             options.probeVersion ??
-                ((executable) => probeTodVersion(executable, { credentials: this.#credentials?.() }));
+                (async (executable) => probeTodVersion(executable, { credentials: await this.#credentials?.() }));
         this.#pathValue = options.pathValue ?? (() => process.env.PATH);
     }
     async #configuredCopy() {

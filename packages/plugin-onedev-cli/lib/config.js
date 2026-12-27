@@ -1,4 +1,5 @@
 import z from '@deepseek-ai/schemastery';
+import { isValidTodAccessToken } from './shared.js';
 import { TodError } from './types.js';
 export const DEFAULT_REFRESH_HOURS = 6;
 export const DEFAULT_TIMEOUT_MS = 120_000;
@@ -98,7 +99,7 @@ export function resolveTodConfig(input = {}) {
         invalid('serverUrl must be an http(s) origin without credentials, path, query, or fragment');
     const rawAccessToken = optionalAuthString(raw.accessToken, 'accessToken');
     const accessToken = rawAccessToken === '' ? undefined : rawAccessToken;
-    if (accessToken !== undefined && /[\s\0]/u.test(accessToken))
+    if (accessToken !== undefined && !isValidTodAccessToken(accessToken))
         invalid('accessToken must not contain whitespace or control characters');
     const rawTrustCertsFile = optionalAuthString(raw.trustCertsFile, 'trustCertsFile');
     const trustCertsFile = trimmed(rawTrustCertsFile);
@@ -150,7 +151,9 @@ export function credentialSettingsOf(config) {
     const trustCertsFile = trimmed(typeof config.trustCertsFile === 'string' ? config.trustCertsFile : undefined);
     return {
         ...(serverUrl === undefined ? {} : { serverUrl }),
-        ...(accessToken === undefined ? {} : { accessToken }),
+        ...(accessToken === undefined
+            ? {}
+            : { accessToken, accessTokenSource: 'plugin-settings' }),
         ...(trustCertsFile === undefined ? {} : { trustCertsFile }),
     };
 }
@@ -158,6 +161,8 @@ export function credentialSettingsOf(config) {
 export function sameCredentialSettings(left, right) {
     return (left.serverUrl === right.serverUrl &&
         left.accessToken === right.accessToken &&
+        (left.accessTokenSource ?? 'plugin-settings') ===
+            (right.accessTokenSource ?? 'plugin-settings') &&
         left.trustCertsFile === right.trustCertsFile);
 }
 /**
@@ -209,7 +214,8 @@ const configSchema = z.object({
         .pattern(/^[^\s\0]*$/u)
         .role('secret')
         .volatile()
-        .description('OneDev personal access token; stored only in machine-local profile settings'),
+        .hidden()
+        .description('Legacy OneDev token migrated to the DSH credentials store; replaced through Settings'),
     trustCertsFile: z
         .string()
         .pattern(/^[^\0\r\n]*$/u)

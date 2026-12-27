@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const runtime = vi.hoisted(() => ({
   slots: [] as Array<{ value?: unknown }>,
@@ -74,6 +74,7 @@ import {
   validateTodSettings,
   validServerOrigin,
 } from '../src/client/settings.ts'
+import { ONEDEV_TOKEN_PATH } from '../src/host/shared.ts'
 
 interface Element {
   readonly type: unknown
@@ -84,6 +85,11 @@ const packageDir = fileURLToPath(new URL('..', import.meta.url))
 
 type Mutate = (ops: readonly TodSettingsOp[], expectedRevision?: number) => Promise<boolean>
 type ReadyState = NonNullable<NonNullable<TodSettingsProps['form']>['state']>
+let fetchMock: ReturnType<typeof vi.fn>
+
+function jsonResponse(value: unknown, ok = true, status = 200) {
+  return { ok, status, json: async () => value }
+}
 
 function copy(key: string): string {
   const value = EN[key]
@@ -99,6 +105,15 @@ beforeEach(() => {
   runtime.index = 0
   runtime.dirty = false
   runtime.effectsRan = false
+  fetchMock = vi.fn((_input: unknown, init?: { readonly method?: string }) => {
+    if ((init?.method ?? 'GET') === 'GET') return new Promise(() => undefined)
+    return Promise.resolve(jsonResponse({ ok: true, configured: true }))
+  })
+  vi.stubGlobal('fetch', fetchMock)
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
 })
 
 function isElement(value: unknown): value is Element {
@@ -307,10 +322,19 @@ describe('OneDev native settings page', () => {
       ok: true,
       ops: [
         { op: 'unset', path: ['serverUrl'] },
-        { op: 'set', path: ['accessToken'], value: 'exact-token' },
         { op: 'unset', path: ['trustCertsFile'] },
       ],
     })
+    expect(
+      buildTodSettingsOps(
+        {
+          serverUrl: 'https://old.example.com',
+          accessToken: 'exact-token',
+          trustCertsFile: '/certs/ca.pem',
+        },
+        initial,
+      ),
+    ).toEqual({ ok: true, ops: [] })
     expect(
       buildTodSettingsOps(
         {
@@ -452,7 +476,6 @@ describe('OneDev native settings page', () => {
     expect(mutate).toHaveBeenCalledTimes(1)
     expect(mutate.mock.calls[0]?.[0]).toEqual([
       { op: 'set', path: ['serverUrl'], value: 'https://new.example.com' },
-      { op: 'set', path: ['accessToken'], value: 'exact-secret-token' },
     ])
     expect(mutate.mock.calls[0]?.[1]).toBe(1)
     expect(view.button(copy('saving')).props.disabled).toBe(true)
@@ -464,8 +487,20 @@ describe('OneDev native settings page', () => {
     expect(view.text()).toContain(copy('saved'))
     expect(view.input('serverUrl').props.value).toBe('https://new.example.com')
     expect(view.input('accessToken').props.value).toBe('')
+    expect(view.text()).toContain(copy('tokenStored'))
     expect(view.button(copy('save')).props.disabled).toBe(true)
     expect(view.button(copy('discard')).props.disabled).toBe(true)
+    const tokenCall = fetchMock.mock.calls.find(
+      (call) =>
+        call[0] === ONEDEV_TOKEN_PATH &&
+        (call[1] as { readonly method?: string } | undefined)?.method === 'POST',
+    )
+    expect(tokenCall?.[0]).toBe(ONEDEV_TOKEN_PATH)
+    expect(
+      JSON.parse(String((tokenCall?.[1] as { readonly body?: string } | undefined)?.body)),
+    ).toEqual({
+      token: 'exact-secret-token',
+    })
   })
 
   it('reports failed saves without clearing the draft or claiming success', async () => {
@@ -481,6 +516,11 @@ describe('OneDev native settings page', () => {
     expect(view.text()).toContain(copy('saveFailed'))
     expect(view.text()).not.toContain(copy('saved'))
     expect(view.input('accessToken').props.value).toBe('replacement-token')
+    expect(
+      fetchMock.mock.calls.some(
+        (call) => (call[1] as { readonly method?: string } | undefined)?.method === 'POST',
+      ),
+    ).toBe(false)
 
     mutate.mockRejectedValueOnce(new Error('network'))
     view = page(props)
@@ -489,6 +529,70 @@ describe('OneDev native settings page', () => {
     view = page(props)
     expect(view.text()).toContain(copy('saveFailed'))
     expect(view.text()).not.toContain('network')
+  })
+
+  it('saves a token through the DSH credentials route without a form mutation', async () => {
+    fetchMock.mockImplementation((_input: unknown, init?: { readonly method?: string }) => {
+      if ((init?.method ?? 'GET') === 'GET') {
+        return Promise.resolve(jsonResponse({ configured: false }))
+      }
+      return Promise.resolve(jsonResponse({ ok: true, configured: true }))
+    })
+    const { props, mutate } = readyProps()
+    let view = page(props)
+    await settled()
+    view = page(props)
+    expect(view.text()).toContain(copy('tokenMissing'))
+
+    change(view.input('accessToken'), 'new-token')
+    view = page(props)
+    ;(view.button(copy('save')).props.onClick as () => void)()
+    await settled()
+    view = page(props)
+    expect(mutate).not.toHaveBeenCalled()
+    expect(view.text()).toContain(copy('saved'))
+    expect(view.text()).toContain(copy('tokenStored'))
+    expect(view.input('accessToken').props.value).toBe('')
+    const tokenCall = fetchMock.mock.calls.find(
+      (call) => (call[1] as { readonly method?: string } | undefined)?.method === 'POST',
+    )
+    expect(tokenCall?.[0]).toBe(ONEDEV_TOKEN_PATH)
+    expect(
+      JSON.parse(String((tokenCall?.[1] as { readonly body?: string } | undefined)?.body)),
+    ).toEqual({
+      token: 'new-token',
+    })
+  })
+
+  it('keeps the token draft and retries only the token after a credentials failure', async () => {
+    const mutate = vi.fn<Mutate>(async () => true)
+    fetchMock.mockImplementation((_input: unknown, init?: { readonly method?: string }) => {
+      if ((init?.method ?? 'GET') === 'GET') return new Promise(() => undefined)
+      return Promise.resolve(jsonResponse({ error: 'store failed' }, false, 503))
+    })
+    const { props } = readyProps({}, mutate)
+    let view = page(props)
+    change(view.input('serverUrl'), 'https://new.example.com')
+    change(view.input('accessToken'), 'replacement-token')
+    view = page(props)
+    ;(view.button(copy('save')).props.onClick as () => void)()
+    await settled()
+    view = page(props)
+    expect(mutate).toHaveBeenCalledTimes(1)
+    expect(view.text()).toContain(copy('tokenSaveFailed'))
+    expect(view.text()).not.toContain(copy('saved'))
+    expect(view.input('accessToken').props.value).toBe('replacement-token')
+
+    ;(view.button(copy('save')).props.onClick as () => void)()
+    await settled()
+    view = page(props)
+    expect(mutate).toHaveBeenCalledTimes(1)
+    expect(
+      fetchMock.mock.calls.filter(
+        (call) => (call[1] as { readonly method?: string } | undefined)?.method === 'POST',
+      ),
+    ).toHaveLength(2)
+    expect(view.text()).toContain(copy('tokenSaveFailed'))
   })
 
   it('discards drafts back to the current projection without mutating', () => {
@@ -559,7 +663,6 @@ describe('OneDev native settings page', () => {
     expect(mutate).toHaveBeenLastCalledWith(
       [
         { op: 'set', path: ['serverUrl'], value: 'https://mine.example.com' },
-        { op: 'set', path: ['accessToken'], value: 'my-token' },
         { op: 'set', path: ['trustCertsFile'], value: '/external/ca.pem' },
       ],
       2,

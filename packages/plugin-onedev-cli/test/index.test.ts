@@ -8,6 +8,7 @@ import type { TodPluginConfig } from '../src/host/config.js'
 import { apply } from '../src/host/index.js'
 import { ProcessPathBook } from '../src/host/path.js'
 import { TodRuntimeManager } from '../src/host/runtime.js'
+import { ONEDEV_TOKEN_KEY, ONEDEV_TOKEN_PATH } from '../src/host/shared.js'
 import { createTestContext, runExec, toolByName } from './context.js'
 import { FakeSubprocess, PR_HELP, ROOT_HELP, type SpawnSpec } from './fakes.js'
 import { waitFor } from './helpers.js'
@@ -99,6 +100,8 @@ async function instance(
     subprocess?: FakeSubprocess
     pathBook?: ProcessPathBook
     cacheDir?: string
+    services?: Record<string, unknown>
+    entry?: unknown
   } = {},
 ) {
   mkdirSync(root, { recursive: true })
@@ -130,7 +133,11 @@ async function instance(
   const context = createTestContext({
     subprocess,
     workingDirectory: { get: () => root },
+    ...options.services,
   })
+  if (options.entry !== undefined) {
+    ;(context.ctx as unknown as { fiber?: unknown }).fiber = { entry: options.entry }
+  }
   apply(
     context.ctx,
     {
@@ -471,6 +478,154 @@ describe('onedev-cli Host plugin wiring', () => {
     expect(first.manager.current).toBe(managedBefore)
     expect(first.fetchCalls).toHaveLength(fetchBefore)
     expect(first.context.providers).toHaveLength(1)
+    await first.context.cleanup()
+  })
+
+  it('migrates a legacy token and registers the authenticated token route', async () => {
+    const root = await workspace()
+    let stored: { kind: 'api-key'; key?: string } | undefined
+    const store = {
+      async readRecord(key: string) {
+        return key === ONEDEV_TOKEN_KEY ? stored : undefined
+      },
+      async describeRecord(key: string) {
+        return { configured: key === ONEDEV_TOKEN_KEY && stored !== undefined, writable: true }
+      },
+      async modifyRecord(
+        key: string,
+        mutate: (current: { kind: 'api-key'; key?: string } | undefined) => Promise<unknown>,
+      ) {
+        if (key !== ONEDEV_TOKEN_KEY) return undefined
+        const current = stored
+        const next = (await mutate(current)) as { kind: 'api-key'; key?: string } | undefined
+        if (next === undefined) return current
+        stored = next
+        return stored
+      },
+    }
+    let config: Record<string, unknown> = {
+      accessToken: 'legacy-token',
+      serverUrl: 'https://onedev.example.com',
+    }
+    const editor = {
+      async edit(
+        _entry: unknown,
+        change: (
+          current: Record<string, unknown>,
+          inherited: Record<string, unknown>,
+        ) => Record<string, unknown>,
+      ) {
+        config = change(config, {})
+      },
+    }
+    const routes: Array<{
+      readonly kind?: string
+      readonly path?: string
+      readonly auth?: string
+    }> = []
+    const webServer = {
+      register(route: { readonly kind?: string; readonly path?: string; readonly auth?: string }) {
+        routes.push(route)
+        return () => {
+          const index = routes.indexOf(route)
+          if (index >= 0) routes.splice(index, 1)
+        }
+      },
+    }
+    const first = await instance(root, {
+      config: { accessToken: 'legacy-token', serverUrl: 'https://onedev.example.com' },
+      services: { credentials: store, configEditor: editor, webServer },
+      entry: {},
+    })
+    await waitFor(() => stored !== undefined && config.accessToken === undefined)
+    expect(stored).toEqual({ kind: 'api-key', key: 'legacy-token' })
+    expect(config).toEqual({ serverUrl: 'https://onedev.example.com' })
+    expect(routes).toHaveLength(1)
+    expect(routes[0]).toMatchObject({
+      kind: 'exact',
+      path: ONEDEV_TOKEN_PATH,
+      auth: 'required',
+    })
+    await first.context.cleanup()
+    expect(routes).toHaveLength(0)
+  })
+
+  it('reads and updates the shared DSH credentials token for status and child calls', async () => {
+    const root = await workspace()
+    let token = 'store-first-token'
+    const store = {
+      async readRecord(key: string) {
+        return key === ONEDEV_TOKEN_KEY ? { kind: 'api-key' as const, key: token } : undefined
+      },
+      async describeRecord(key: string) {
+        return { configured: key === ONEDEV_TOKEN_KEY, writable: true }
+      },
+      async modifyRecord(
+        key: string,
+        mutate: (
+          current: { kind: 'api-key'; key?: string } | undefined,
+        ) => Promise<{ kind: 'api-key'; key?: string } | undefined>,
+      ) {
+        if (key !== ONEDEV_TOKEN_KEY) return undefined
+        const current = { kind: 'api-key' as const, key: token }
+        const next = await mutate(current)
+        if (next === undefined) return current
+        token = next.key ?? ''
+        return next
+      },
+    }
+    const first = await instance(root, {
+      config: { serverUrl: 'https://saved.example.com' },
+      services: { credentials: store },
+    })
+    const signal = new AbortController().signal
+    const statusTool = toolByName(first.context, 'tod_status')
+    type Status = {
+      authentication: {
+        state: string
+        serverUrl?: string
+        tokenConfigured: boolean
+        credentialStorage: string
+        message: string
+      }
+    }
+    const status = (await statusTool.execute({}, runExec(signal, root, 'tod_status', {}))) as Status
+    expect(status.authentication).toMatchObject({
+      state: 'authenticated',
+      serverUrl: 'https://saved.example.com',
+      tokenConfigured: true,
+      credentialStorage: 'dsh-credentials',
+    })
+    expect(status.authentication.message).toContain('DSH credentials store')
+    expect(JSON.stringify(status)).not.toContain(token)
+    await toolByName(first.context, 'tod_run').execute(
+      { argv: ['pr', 'get', '1'] },
+      runExec(signal, root, 'tod_run', { argv: ['pr', 'get', '1'] }),
+    )
+    const firstSpec = first.subprocess.specs.find(
+      (spec) => spec.argv[1] === 'pr' && spec.argv[2] === 'get' && spec.argv[3] === '1',
+    )
+    expect(firstSpec?.env?.ONEDEV_ACCESS_TOKEN).toBe('store-first-token')
+
+    token = 'store-second-token'
+    const updated = (await statusTool.execute(
+      {},
+      runExec(signal, root, 'tod_status', {}),
+    )) as Status
+    expect(updated.authentication).toMatchObject({
+      state: 'authenticated',
+      credentialStorage: 'dsh-credentials',
+    })
+    expect(JSON.stringify(updated)).not.toContain('store-second-token')
+    await toolByName(first.context, 'tod_run').execute(
+      { argv: ['issue', 'list'] },
+      runExec(signal, root, 'tod_run', { argv: ['issue', 'list'] }),
+    )
+    const secondSpec = first.subprocess.specs.find(
+      (spec) => spec.argv[1] === 'issue' && spec.argv[2] === 'list',
+    )
+    expect(secondSpec?.env?.ONEDEV_ACCESS_TOKEN).toBe('store-second-token')
+    expect(firstSpec?.env?.ONEDEV_ACCESS_TOKEN).toBe('store-first-token')
     await first.context.cleanup()
   })
 

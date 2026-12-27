@@ -405,41 +405,54 @@ with no copy cannot install.
 ### Configuration and credentials
 
 Owners configure the plugin in **Settings → Plugins → OneDev CLI**; the Configure page is
-registered for both the setup and standalone row ids. It edits three volatile machine-local row
-settings: `serverUrl`, a write-only `accessToken`, and optional `trustCertsFile`. The password token
-field is always empty when the page loads: leaving it blank preserves the saved token, while a
-nonempty value replaces it without trimming. Clearing the server URL or trust-certs field unsets
-that override. DSH redacts the secret from form state and exports, but this is not encryption at
-rest; the token is stored in the profile's machine-local configuration and is never copied into
-`~/.config/tod/config`, tool arguments, results, or diagnostics.
+registered for both the setup and standalone row ids. The volatile row settings are `serverUrl`
+and optional `trustCertsFile`. The password token field is always empty when the page loads:
+leaving it blank preserves the saved token, while a nonempty value replaces it without trimming.
+The token is stored in the DSH credentials record `dsh-studio-onedev-cli/access-token` as an
+`api-key` record; the page reads only token presence and write availability through the
+authenticated Host route `/plugins/dsh-studio-onedev-cli/token` and never receives the token back.
+Clearing the server URL or trust-certs field unsets that override.
+
+The shipped DSH local credentials provider writes records to plaintext
+`~/.dsh/.credentials.yaml` with owner-only permissions; on Windows its mode check is skipped.
+This is credential separation, not encryption at rest, and DSH ships no OS-keychain provider.
+The token record is shared by plugin instances using the same credentials service and is never
+copied into `~/.config/tod/config`, tool arguments, results, status, or diagnostics. A legacy
+`accessToken` in row configuration is hidden, migrated into the credentials record when absent
+(an existing record wins), and removed through the config editor only after the record is
+established and the value is unchanged. If migration cannot complete, the legacy value remains a
+fallback in profile settings.
 
 For every child it creates, including version probes, managed candidate verification, status, help,
-and `tod_run`, the plugin removes inherited `ONEDEV_SERVER_URL`, `ONEDEV_ACCESS_TOKEN`, and
-`ONEDEV_TRUST_CERTS_FILE` (any `ONEDEV_*` name, case-insensitively) and pins `XDG_CONFIG_HOME` to
-the owner's `<home>/.config`, because `tod` normally prefers `$XDG_CONFIG_HOME/tod/config`. Only
-nonblank saved plugin fields add the corresponding `ONEDEV_*` override; absent fields leave that
-variable unset so the conventional `~/.config/tod/config` value is used. Saved fields therefore
-apply to later calls without restarting the plugin and take precedence over terminal
-`tod config set` for the same field; replace an invalid saved token in native settings. The Host
-environment is not changed globally, and an existing config in another XDG location is neither
-read nor migrated.
+and `tod_run`, the plugin awaits the current DSH credentials record and removes inherited
+`ONEDEV_SERVER_URL`, `ONEDEV_ACCESS_TOKEN`, and `ONEDEV_TRUST_CERTS_FILE` (any `ONEDEV_*` name,
+case-insensitively) and pins `XDG_CONFIG_HOME` to the owner's `<home>/.config`, because `tod`
+normally prefers `$XDG_CONFIG_HOME/tod/config`. Only nonblank resolved settings add the
+corresponding `ONEDEV_*` override; absent fields leave that variable unset so the conventional
+`~/.config/tod/config` value is used. Saved and stored values therefore apply to later calls
+without restarting the plugin and take precedence over terminal `tod config set` for the same
+field; replace an invalid stored token in native settings. A credentials read failure is not
+record absence and fails the operation with a sanitized message instead of selecting another
+token. The Host environment is not changed globally, and an existing config in another XDG
+location is neither read nor migrated.
 
 `tod_status` runs fixed read-only checks: the selected executable's `config get` output (upstream
 masks the token; the plugin parses only allowlisted server URL, token-present, trust-certs-present,
-and config-path fields and never returns the masked value) combined with saved settings, then
-`get-login-name` when an effective server and token are present. The projection returns only
-runtime selection/freshness, a normalized http(s) server origin, login name when verified, config
-path, token/trust-certs booleans, a credential-storage category, and a fixed diagnostic message.
-`credentialStorage` is `plugin-settings` when a saved token is effective, `tod-config` when no
-saved token applies but fixed diagnostics establish a fallback token, and `none` otherwise. If
-fallback diagnostics fail while only a saved token is known, or saved settings change between the
-configuration and login checks, status reports `unknown` instead of a mixed verified result. It
-distinguishes missing configuration, invalid credentials (for example HTTP 401), network failure,
-unknown failures, and an unavailable runtime, and never forwards raw tod stdout/stderr or
-authentication transcripts. The plugin redacts a saved token from child output, errors, returned
-tool data, status, and diagnostics. A terminal `tod` fallback stores its token as plaintext in the
-config file (mode 0600 where supported); native settings distinguish their machine-local storage
-from that file.
+and config-path fields and never returns the masked value) combined with resolved credentials and
+row settings, then `get-login-name` when an effective server and token are present. The projection
+returns only runtime selection/freshness, a normalized http(s) server origin, login name when
+verified, config path, token/trust-certs booleans, a credential-storage category, and a fixed
+diagnostic message. `credentialStorage` is `dsh-credentials` when the DSH record token is
+effective, `plugin-settings` for a legacy row token, `tod-config` when no explicit token applies
+but fixed diagnostics establish a fallback token, and `none` otherwise. If fallback diagnostics
+fail while only an explicit token is known, or effective settings, token value, or token source
+change between the configuration and login checks, status reports `unknown` instead of a mixed
+verified result. It distinguishes missing configuration, invalid credentials (for example HTTP
+401), network failure, unknown failures, and an unavailable runtime, and never forwards raw tod
+stdout/stderr or authentication transcripts. The plugin redacts the effective token from child
+output, errors, returned tool data, status, and diagnostics. A terminal `tod` fallback stores its
+token as plaintext in the config file (mode 0600 where supported), distinct from the plaintext DSH
+credentials file and legacy profile settings.
 
 Native settings are the primary onboarding path. When configuration is missing or invalid, status
 retains `loginRequired` and includes an owner-terminal fallback command built from the selected
@@ -448,9 +461,9 @@ executable and the same config selection: on POSIX systems
 saves, sets, and restores `XDG_CONFIG_HOME` around `& '<tod>' config set`. The owner completes the
 interactive prompts (`server-url`, `access-token`, optional `trust-certs-file`); upstream's token
 prompt uses visible input. Terminal configuration updates only the fallback file and cannot
-override a saved plugin field. The plugin never runs configuration, never asks for a token in chat,
-and does not create another credential store. `config set`, `config get`, and `config path` stay
-owner-operated through the runner.
+override a saved, legacy, or DSH-record token. The plugin never runs configuration, never asks for
+a token in chat, and does not create another credential store. `config set`, `config get`, and
+`config path` stay owner-operated through the runner.
 
 ### Execution, write policy, and limits
 
@@ -487,7 +500,7 @@ remain unknown.
 | `timeoutMs`      | `120000`                  | Default per-call deadline; hard maximum `900000`                                                                                     |
 | `maxOutputBytes` | `32768`                   | Default combined returned output; hard capture/return maximum `262144`                                                               |
 | `serverUrl`      | unset                     | Volatile saved http(s) origin; blank falls back to the tod config file                                                               |
-| `accessToken`    | unset                     | Volatile write-only native secret; blank preserves the saved token, a new value overrides the fallback token                         |
+| `accessToken`    | unset                     | Hidden legacy migration fallback; new tokens are stored in the DSH credentials record                                                |
 | `trustCertsFile` | unset                     | Volatile Host-local PEM path; blank falls back to the tod config file                                                                |
 
 The default `allow` supports dense OneDev work (the setup already grants shell access). Under

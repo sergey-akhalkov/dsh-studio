@@ -1,4 +1,4 @@
-import type { TodCredentialSettings } from './config.js';
+import type { TodCredentialsProvider } from './config.js';
 import type { RuntimeFreshness } from './types.js';
 export declare const MAX_BINARY_BYTES: number;
 export interface TodRuntimeState {
@@ -26,7 +26,7 @@ export interface TodRuntimeManagerOptions {
     arch?: string;
     fetch?: FetchLike;
     probe?: (executable: string, version: string) => Promise<boolean>;
-    credentials?: () => TodCredentialSettings;
+    credentials?: TodCredentialsProvider;
     log?: (message: string) => void;
     now?: () => number;
     random?: () => number;

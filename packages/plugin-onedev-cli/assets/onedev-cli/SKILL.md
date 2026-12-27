@@ -28,9 +28,10 @@ program name. For example:
 
 If `tod_status` reports missing or invalid configuration, ask the owner to open **Settings →
 Plugins → OneDev CLI** and enter the server URL, write-only personal access token, and optional
-trust-certs path there. The returned `tod config set` terminal command remains a fallback for the
-`~/.config/tod/config` file. Never ask for an access token in chat, never pass a token to
-`tod_run`, and never try to read the token from the config file.
+trust-certs path there. The token is stored in the DSH credentials store; the server URL and
+trust-certs path stay in profile settings. The returned `tod config set` terminal command remains
+a fallback for the `~/.config/tod/config` file. Never ask for an access token in chat, never pass
+a token to `tod_run`, and never try to read either credential file yourself.
 
 ## Capability map
 
@@ -93,17 +94,20 @@ Targeting and content:
 
 ## Configuration, downloads, and recovery
 
-- Configuration is owner-operated. The Settings → Plugins → OneDev CLI page saves the server URL,
-  personal access token (write-only; leave the field blank to keep the current token), and
-  optional trust-certs file into the machine-local plugin settings. Saved values apply to later
-  `tod` calls without restarting; a blank token field keeps the saved token. Unset fields fall back
-  per field to `~/.config/tod/config`. The plugin removes inherited `ONEDEV_*` variables and pins
-  `XDG_CONFIG_HOME` to the owner's `~/.config`, so ambient overrides stay ignored. When
+- Configuration is owner-operated. The Settings → Plugins → OneDev CLI page saves the server URL
+  and optional trust-certs file into volatile machine-local plugin settings, and the personal
+  access token (write-only; leave the field blank to keep the current token) as the DSH credentials
+  record `dsh-studio-onedev-cli/access-token`. Saved values apply to later `tod` calls without
+  restarting. Unset fields fall back per field to `~/.config/tod/config`. The DSH local credentials
+  provider stores its records in plaintext `~/.dsh/.credentials.yaml`; there is no encryption or
+  shipped OS keychain. A legacy `accessToken` in the row config migrates into that record and is
+  removed after the record is established. The plugin removes inherited `ONEDEV_*` variables and
+  pins `XDG_CONFIG_HOME` to the owner's `~/.config`, so ambient overrides stay ignored. When
   `tod_status` reports `loginRequired`, ask the owner to configure the plugin settings (or run the
   returned `tod config set` command in their terminal for the fallback file), then call
-  `tod_status` again. A saved plugin token takes precedence over the file, so an invalid saved token
-  must be replaced in the plugin settings. Do not create a second credential store or write the
-  file yourself.
+  `tod_status` again. The DSH record token takes precedence over the file, so an invalid stored
+  token must be replaced in the plugin settings. Do not create another credential store or write
+  the credentials file yourself.
 - `tod` stores the access token in its config file with mode 0600. `tod_run` blocks every `config`
   command; never try to read the token through the terminal or another tool.
 - `tod download` sends the configured OneDev access token to the resource URL and follows

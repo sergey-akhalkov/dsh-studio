@@ -32,7 +32,7 @@ export interface AuthProjection {
     configPath?: string;
     tokenConfigured: boolean;
     trustCertsConfigured: boolean;
-    credentialStorage: 'plugin-settings' | 'tod-config' | 'none';
+    credentialStorage: 'dsh-credentials' | 'plugin-settings' | 'tod-config' | 'none';
     message?: string;
 }
 export interface TodStatusOutput {

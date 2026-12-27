@@ -5,9 +5,17 @@ import {
   credentialSettingsOf,
   resolveTodConfig,
   type TodCredentialSettings,
+  type TodCredentialsProvider,
   type TodPluginConfig,
   unwrapTodConfig,
 } from './config.js'
+import {
+  migrateLegacyTodToken,
+  optionalHostService,
+  readStoredTodToken,
+  type TodConfigEditorLike,
+  todCredentialServiceOf,
+} from './credentials.js'
 import {
   type SandboxPolicyServiceLike,
   type SandboxServiceLike,
@@ -22,6 +30,7 @@ import { TodRunPolicy } from './run-policy.js'
 import { defaultCacheDir, TodRuntimeManager } from './runtime.js'
 import { createSkillProvider } from './skill.js'
 import { TodStatusService } from './status.js'
+import { createTodTokenRoute } from './token-route.js'
 import { createTodTools } from './tools.js'
 
 /**
@@ -51,6 +60,10 @@ export interface ApplyOptions {
   resolver?: TodResolver
 }
 
+interface WebServerLike {
+  register(route: unknown): () => void
+}
+
 function serviceOf<T>(ctx: Context, name: string): T | undefined {
   const get = (ctx as unknown as { get?: (service: string) => unknown }).get
   return typeof get === 'function' ? (get.call(ctx, name) as T | undefined) : undefined
@@ -63,7 +76,23 @@ export function apply(
 ): void {
   const rawConfig = configInput
   const config = resolveTodConfig(unwrapTodConfig(rawConfig))
-  const credentials = (): TodCredentialSettings => credentialSettingsOf(unwrapTodConfig(rawConfig))
+  let migrationRunner: (() => Promise<boolean>) | undefined
+  const credentials: TodCredentialsProvider = async (): Promise<TodCredentialSettings> => {
+    const settings = credentialSettingsOf(unwrapTodConfig(rawConfig))
+    if (settings.accessToken !== undefined) void migrationRunner?.()
+    const store = todCredentialServiceOf(ctx)
+    if (store === undefined) return settings
+    let stored: string | undefined
+    try {
+      stored = await readStoredTodToken(store)
+    } catch {
+      throw new Error(
+        'OneDev token storage is unavailable: the DSH credentials store could not be read.',
+      )
+    }
+    if (stored === undefined) return settings
+    return { ...settings, accessToken: stored, accessTokenSource: 'dsh-credentials' }
+  }
   const log = (message: string): void => {
     const logger = (ctx as unknown as { logger?: { warn?: (line: string) => void } }).logger
     if (typeof logger?.warn === 'function') logger.warn(message)
@@ -156,6 +185,66 @@ export function apply(
     track(ctx.tools.register(tool))
   track(ctx.on('tools/pre-execute', (exec, next) => policy.preExecute(exec, next)))
   track(ctx.tools.guard((exec) => policy.guard(exec)))
+
+  const inject = (
+    ctx as unknown as {
+      inject?: (names: string[], callback: (scope: Context) => void) => void
+    }
+  ).inject
+  const registerTokenRoute = (scope: Context, webServer: WebServerLike): void => {
+    scope.effect(() => webServer.register(createTodTokenRoute(() => todCredentialServiceOf(scope))))
+  }
+  const webServer = optionalHostService<WebServerLike>(ctx, 'webServer')
+  if (webServer !== undefined) {
+    registerTokenRoute(ctx, webServer)
+  } else if (typeof inject === 'function') {
+    inject.call(ctx, ['webServer'], (scope) => {
+      const late = optionalHostService<WebServerLike>(scope, 'webServer')
+      if (late !== undefined) registerTokenRoute(scope, late)
+    })
+  }
+
+  let migrationPromise: Promise<boolean> | undefined
+  const ensureMigration = (): Promise<boolean> => {
+    if (lifecycle.signal.aborted) return Promise.resolve(false)
+    const legacyToken = credentialSettingsOf(unwrapTodConfig(rawConfig)).accessToken
+    if (legacyToken === undefined) return Promise.resolve(false)
+    if (migrationPromise !== undefined) return migrationPromise
+    const store = todCredentialServiceOf(ctx)
+    if (store === undefined) return Promise.resolve(false)
+    const editor = optionalHostService<TodConfigEditorLike>(ctx, 'configEditor')
+    const entry = (ctx as unknown as { fiber?: { entry?: unknown } }).fiber?.entry
+    migrationPromise = migrateLegacyTodToken({
+      store,
+      ...(editor === undefined ? {} : { editor }),
+      ...(entry === undefined ? {} : { entry }),
+      legacyToken,
+      log,
+      cancelled: () => lifecycle.signal.aborted,
+    })
+      .catch(() => {
+        log('OneDev CLI: legacy token migration failed without exposing its value.')
+        return false
+      })
+      .finally(() => {
+        migrationPromise = undefined
+      })
+    return migrationPromise
+  }
+  migrationRunner = ensureMigration
+  if (credentialSettingsOf(unwrapTodConfig(rawConfig)).accessToken !== undefined) {
+    void ensureMigration()
+  }
+  if (typeof inject === 'function') {
+    for (const service of ['credentials', 'configEditor']) {
+      inject.call(ctx, [service], (scope) => {
+        scope.effect(() => {
+          void ensureMigration()
+          return () => {}
+        })
+      })
+    }
+  }
 
   let disposed = false
   ctx.effect(() => {

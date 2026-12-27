@@ -3,6 +3,7 @@ import {
   normalizeServerOrigin,
   sameCredentialSettings,
   type TodCredentialSettings,
+  type TodCredentialsProvider,
 } from './config.js'
 import type { AuthenticationState, AuthProjection, ExecutableInfo, TodRunOutput } from './types.js'
 
@@ -15,7 +16,7 @@ export type TodAuthRunner = (
 
 export interface TodAuthServiceOptions {
   /** Read the current owner-saved connection settings. */
-  settings?: () => TodCredentialSettings
+  settings?: TodCredentialsProvider
 }
 
 interface RawConfig {
@@ -122,7 +123,7 @@ function effectiveProjection(
   const serverUrl = hasServer ? normalizeServerOrigin(serverSource) : undefined
   const hasToken = tokenFromSettings || tokenFromFile
   const credentialStorage = tokenFromSettings
-    ? 'plugin-settings'
+    ? (saved.accessTokenSource ?? 'plugin-settings')
     : tokenFromFile
       ? 'tod-config'
       : 'none'
@@ -141,8 +142,10 @@ function effectiveProjection(
 }
 
 function authenticatedMessage(storage: AuthProjection['credentialStorage']): string {
+  if (storage === 'dsh-credentials')
+    return 'The OneDev access token is stored in the DSH credentials store; the plugin never returns it.'
   if (storage === 'plugin-settings')
-    return 'The OneDev access token is stored in the machine-local profile settings; the plugin never returns it.'
+    return 'The OneDev access token is stored in legacy machine-local profile settings; the plugin never returns it.'
   return 'tod stores the access token in its config file (mode 0600); the plugin never copies it.'
 }
 
@@ -154,23 +157,19 @@ function authenticatedMessage(storage: AuthProjection['credentialStorage']): str
  */
 export class TodAuthService {
   readonly #run: TodAuthRunner
-  readonly #settings: (() => TodCredentialSettings) | undefined
+  readonly #settings: TodCredentialsProvider | undefined
 
   constructor(run: TodAuthRunner, options: TodAuthServiceOptions = {}) {
     this.#run = run
     this.#settings = options.settings
   }
 
-  #snapshot(): TodCredentialSettings {
-    try {
-      return this.#settings?.() ?? {}
-    } catch {
-      return {}
-    }
+  async #snapshot(): Promise<TodCredentialSettings> {
+    return (await this.#settings?.()) ?? {}
   }
 
   async check(exec: ToolExecution, executable: ExecutableInfo): Promise<AuthProjection> {
-    const saved = this.#snapshot()
+    const saved = await this.#snapshot()
     const configResult = await this.#run(exec, executable, ['config', 'get'], {
       timeoutMs: AUTH_TIMEOUT_MS,
       maxOutputBytes: AUTH_OUTPUT_BYTES,
@@ -191,7 +190,7 @@ export class TodAuthService {
       state: 'unknown',
       message: 'OneDev settings changed during the authentication check; run tod_status again.',
     })
-    if (!sameCredentialSettings(saved, this.#snapshot())) return changed()
+    if (!sameCredentialSettings(saved, await this.#snapshot())) return changed()
 
     if (!effective.hasServer || !effective.hasToken) {
       if (!raw.recognized) {
@@ -224,7 +223,7 @@ export class TodAuthService {
       maxOutputBytes: AUTH_OUTPUT_BYTES,
     })
     if (verification.cancelled) throw abortError()
-    if (!sameCredentialSettings(saved, this.#snapshot())) return changed()
+    if (!sameCredentialSettings(saved, await this.#snapshot())) return changed()
     if (verification.exitCode === 0 && !verification.timedOut) {
       const login = safeText(verification.stdout.split(/\r?\n/u)[0] ?? '', 100)
       return {

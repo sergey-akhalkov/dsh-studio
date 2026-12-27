@@ -221,6 +221,60 @@ describe('sanitized OneDev CLI configuration status', () => {
     expect(calls).toEqual([['config', 'get'], ['get-login-name']])
   })
 
+  it('reports DSH credentials provenance for the shared token record', async () => {
+    const token = 'saved-dsh-token-abcdef'
+    const settings = {
+      serverUrl: 'https://saved.example.com',
+      accessToken: token,
+      accessTokenSource: 'dsh-credentials' as const,
+    }
+    const service = new TodAuthService(
+      runnerWith({
+        'config get': configResult({ serverUrl: '', token: '', trustCerts: '' }),
+        'get-login-name': outputResult({ stdout: 'alice\n' }),
+      }),
+      { settings: async () => settings },
+    )
+    const result = await service.check(exec, executable)
+    expect(result).toMatchObject({
+      state: 'authenticated',
+      serverUrl: 'https://saved.example.com',
+      tokenConfigured: true,
+      credentialStorage: 'dsh-credentials',
+    })
+    expect(result.message).toContain('DSH credentials store')
+    expect(JSON.stringify(result)).not.toContain(token)
+  })
+
+  it('rejects mixed provenance when the token source changes during authentication', async () => {
+    let settings = {
+      serverUrl: 'https://saved.example.com',
+      accessToken: 'same-token',
+      accessTokenSource: 'plugin-settings' as 'plugin-settings' | 'dsh-credentials',
+    }
+    const runner: TodAuthRunner = async (_exec, _executable, args) => {
+      const key = args.join(' ')
+      if (key === 'config get') {
+        return configResult({ serverUrl: '', token: '', trustCerts: '' })
+      }
+      if (key === 'get-login-name') {
+        settings = { ...settings, accessTokenSource: 'dsh-credentials' }
+        return outputResult({ stdout: 'alice\n' })
+      }
+      return outputResult({ exitCode: 1, stderr: 'unexpected invocation' })
+    }
+    const result = await new TodAuthService(runner, { settings: () => settings }).check(
+      exec,
+      executable,
+    )
+    expect(result).toMatchObject({
+      state: 'unknown',
+      credentialStorage: 'plugin-settings',
+    })
+    expect(result.message).toContain('settings changed during the authentication check')
+    expect(result.login).toBeUndefined()
+  })
+
   it('keeps saved token provenance when fallback diagnostics fail', async () => {
     const token = 'saved-plugin-token-abcdef'
     const unreadable = new TodAuthService(

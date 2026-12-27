@@ -1,4 +1,5 @@
 /** Pure draft, validation, and mutation builder for the native OneDev CLI settings page. */
+import { isValidTodAccessToken } from '../host/shared.js'
 
 export type TodSettingsField = 'serverUrl' | 'accessToken' | 'trustCertsFile'
 
@@ -49,16 +50,17 @@ export function validateTodSettings(draft: TodSettingsDraft): TodSettingsErrors 
   const errors: TodSettingsErrors = {}
   const serverUrl = draft.serverUrl.trim()
   if (serverUrl !== '' && !validServerOrigin(serverUrl)) errors.serverUrl = true
-  if (draft.accessToken !== '' && /[\s\0]/u.test(draft.accessToken)) errors.accessToken = true
+  if (draft.accessToken !== '' && !isValidTodAccessToken(draft.accessToken))
+    errors.accessToken = true
   const trustCertsFile = draft.trustCertsFile.trim()
   if (trustCertsFile !== '' && /[\0\r\n]/u.test(trustCertsFile)) errors.trustCertsFile = true
   return errors
 }
 
 /**
- * Build set/unset operations for the changed authentication fields. A blank
- * token draft leaves the saved token untouched; blank URL/path fields unset
- * their override. Other row configuration is never named.
+ * Build set/unset operations for the changed non-secret connection fields.
+ * The token is stored through the DSH credentials route; blank URL/path fields
+ * unset their override. Other row configuration is never named.
  */
 export function buildTodSettingsOps(
   draft: TodSettingsDraft,
@@ -71,9 +73,6 @@ export function buildTodSettingsOps(
   if (serverUrl !== initial.serverUrl.trim()) {
     if (serverUrl === '') ops.push({ op: 'unset', path: ['serverUrl'] })
     else ops.push({ op: 'set', path: ['serverUrl'], value: serverUrl })
-  }
-  if (draft.accessToken !== '') {
-    ops.push({ op: 'set', path: ['accessToken'], value: draft.accessToken })
   }
   const trustCertsFile = draft.trustCertsFile.trim()
   if (trustCertsFile !== initial.trustCertsFile.trim()) {

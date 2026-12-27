@@ -9,7 +9,7 @@ import {
   HARD_CAPTURE_BYTES,
   MAX_TIMEOUT_MS,
   type ResolvedTodConfig,
-  type TodCredentialSettings,
+  type TodCredentialsProvider,
 } from './config.js'
 import { redactSecrets } from './redact.js'
 import type { ExecutableInfo, TodRunOutput, TodRunSandbox } from './types.js'
@@ -67,7 +67,7 @@ export interface TodExecutorOptions {
   lifecycleSignal: AbortSignal
   subprocess: () => SubprocessServiceLike | undefined
   /** Read the current owner-saved OneDev connection overrides at each call. */
-  credentials?: () => TodCredentialSettings
+  credentials?: TodCredentialsProvider
   sandboxPolicy?: () => SandboxPolicyServiceLike | undefined
   sandbox?: () => SandboxServiceLike | undefined
   workingDirectory?: () => WorkingDirectoryServiceLike | undefined
@@ -152,7 +152,7 @@ export class TodExecutor {
     }
   }
 
-  #environment(): NodeJS.ProcessEnv {
+  async #environment(): Promise<NodeJS.ProcessEnv> {
     const env: NodeJS.ProcessEnv = {
       PAGER: 'cat',
       GIT_PAGER: 'cat',
@@ -166,7 +166,7 @@ export class TodExecutor {
     // tod checks variable presence, so inherited OneDev overrides must be
     // removed rather than assigned an empty string.
     for (const key of Object.keys(process.env)) if (/^ONEDEV_/iu.test(key)) env[key] = undefined
-    const credentials = this.#options.credentials?.() ?? {}
+    const credentials = (await this.#options.credentials?.()) ?? {}
     if (credentials.serverUrl !== undefined) env.ONEDEV_SERVER_URL = credentials.serverUrl
     if (credentials.accessToken !== undefined) env.ONEDEV_ACCESS_TOKEN = credentials.accessToken
     if (credentials.trustCertsFile !== undefined)
@@ -236,10 +236,11 @@ export class TodExecutor {
     const started = this.#now()
     let handle: SubprocessHandleLike | undefined
     let spawnError: unknown
-    const childEnv = this.#environment()
-    const launchToken = childEnv.ONEDEV_ACCESS_TOKEN
-    const secrets = launchToken === undefined ? [] : [launchToken]
+    let secrets: readonly string[] = []
     try {
+      const childEnv = await this.#environment()
+      const launchToken = childEnv.ONEDEV_ACCESS_TOKEN
+      secrets = launchToken === undefined ? [] : [launchToken]
       let argv: string[] = [executable.path, ...args]
       let sandbox: TodRunSandbox = { mode: 'unconfined', applied: false }
       const policyService = this.#options.sandboxPolicy?.()
