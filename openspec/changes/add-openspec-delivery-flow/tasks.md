@@ -88,7 +88,7 @@
 **Owns:** shared docs, setup, scripts, generated output and repository config. This group runs after
 lanes 1–3 are merged.
 
-- [ ] 4.1 Move the release helpers used outside Backlog out of `plugin-backlog` into
+- [x] 4.1 Move the release helpers used outside Backlog out of `plugin-backlog` into
   `scripts/lib` (release notes validation/rendering, release markdown helper and version
   transforms), update `scripts/lib/release-commit.ts`, `scripts/lib/release-window.ts`,
   `scripts/release-prepare.ts` and their tests, and verify the existing release test files stay

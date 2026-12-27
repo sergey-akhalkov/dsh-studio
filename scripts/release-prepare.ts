@@ -5,7 +5,7 @@ import { valid } from 'semver'
 import {
   transformLockfileText,
   transformManifestText,
-} from '../packages/plugin-backlog/src/host/release-version.ts'
+} from './lib/release-version.ts'
 import { isRcVersion } from './lib/release-test-policy.ts'
 import {
   archivedChanges,

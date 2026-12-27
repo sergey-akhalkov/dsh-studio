@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { renderReleaseNotes } from '../../packages/plugin-backlog/src/host/release-notes.ts'
+import { renderReleaseNotes } from '../lib/release-notes.ts'
 import { releaseCommitMessage } from '../lib/release-commit.ts'
 import { type Command, recoverRelease } from '../release-recover.ts'
 
