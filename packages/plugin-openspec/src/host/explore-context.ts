@@ -392,7 +392,7 @@ async function readMetadata(path: string): Promise<OwnershipMetadata | undefined
 async function writeAtomic(path: string, data: string | Uint8Array): Promise<void> {
   const temporary = `${path}.${String(process.pid)}.${Math.random().toString(16).slice(2)}.tmp`
   try {
-    await writeFile(temporary, data, { mode: 0o600 })
+    await writeFile(temporary, data, { mode: 0o600, flag: 'wx' })
     await rename(temporary, path)
   } catch (error: unknown) {
     await rm(temporary, { force: true }).catch(() => {})
@@ -404,11 +404,50 @@ async function writeMetadata(path: string, metadata: OwnershipMetadata): Promise
   await writeAtomic(path, `${JSON.stringify(metadata, null, 2)}\n`)
 }
 
+async function resolveOwnedDirectory(
+  cacheDir: string,
+  segments: readonly string[],
+): Promise<{ readonly directory: string }> {
+  let canonicalRoot: string
+  try {
+    canonicalRoot = await realpath(cacheDir)
+  } catch (error: unknown) {
+    if (codeOf(error) !== 'ENOENT') throw error
+    await mkdir(cacheDir, { recursive: true, mode: 0o700 })
+    canonicalRoot = await realpath(cacheDir)
+  }
+  if (!(await stat(canonicalRoot)).isDirectory())
+    throw new Error('The context cache root is not a directory.')
+  let current = canonicalRoot
+  for (const segment of segments) {
+    const next = join(current, segment)
+    let info: Awaited<ReturnType<typeof lstat>> | undefined
+    try {
+      info = await lstat(next)
+    } catch (error: unknown) {
+      if (codeOf(error) !== 'ENOENT') throw error
+    }
+    if (info !== undefined) {
+      if (info.isSymbolicLink() || !info.isDirectory())
+        throw new Error('The context storage contains an unsafe link or non-directory.')
+    } else {
+      await mkdir(next, { mode: 0o700 })
+    }
+    const resolved = await realpath(next)
+    if (!inside(canonicalRoot, resolved)) throw new Error('The context storage escapes the cache.')
+    current = resolved
+  }
+  return { directory: current }
+}
+
 async function backupConfig(directory: string, bytes: Uint8Array): Promise<string> {
   await mkdir(directory, { recursive: true, mode: 0o700 })
   const digest = sha256Hex(bytes)
   const target = join(directory, `${digest}.yaml`)
   try {
+    const info = await lstat(target)
+    if (info.isSymbolicLink() || !info.isFile() || info.nlink > 1)
+      throw new Error('Existing OpenSpec config backup is not a regular owned file.')
     const existing = await readFile(target)
     if (sha256Hex(existing) !== digest)
       throw new Error('Existing OpenSpec config backup is corrupt.')
@@ -421,7 +460,7 @@ async function backupConfig(directory: string, bytes: Uint8Array): Promise<strin
     `.${digest}.${String(process.pid)}.${Math.random().toString(16).slice(2)}.tmp`,
   )
   try {
-    await writeFile(temporary, bytes, { mode: 0o600 })
+    await writeFile(temporary, bytes, { mode: 0o600, flag: 'wx' })
     await rename(temporary, target)
   } catch (error: unknown) {
     await rm(temporary, { force: true }).catch(() => {})
@@ -528,12 +567,23 @@ export async function ensureExploreContext(
         message:
           'The resulting OpenSpec config exceeds the 1 MiB safety limit; it was not modified.',
       }
-    const metadataDirectory = join(
-      options.cacheDir,
-      'project-context',
-      found.workspaceKey,
-      found.configKey,
-    )
+    let metadataDirectory: string
+    try {
+      metadataDirectory = (
+        await resolveOwnedDirectory(options.cacheDir, [
+          'project-context',
+          found.workspaceKey,
+          found.configKey,
+        ])
+      ).directory
+    } catch {
+      return {
+        status: 'error',
+        configPath: found.path,
+        message:
+          'The OpenSpec context storage could not be prepared safely; the config was not modified.',
+      }
+    }
     const metadataPath = join(metadataDirectory, 'meta.json')
     const metadata = await readMetadata(metadataPath)
     const currentBlock = managedExploreBlock(guidance)
@@ -570,7 +620,15 @@ export async function ensureExploreContext(
     checkAlive(options.signal, deadline)
     let backupPath: string | undefined
     try {
-      backupPath = await backupConfig(join(metadataDirectory, 'backups'), bytes)
+      const backupDirectory = (
+        await resolveOwnedDirectory(options.cacheDir, [
+          'project-context',
+          found.workspaceKey,
+          found.configKey,
+          'backups',
+        ])
+      ).directory
+      backupPath = await backupConfig(backupDirectory, bytes)
     } catch {
       return {
         status: 'error',
@@ -582,6 +640,14 @@ export async function ensureExploreContext(
     const finalBytes = Buffer.from(`${bom ? '\uFEFF' : ''}${edited.source}`, 'utf8')
     let previousMetadata: Uint8Array | undefined
     try {
+      const info = await lstat(metadataPath)
+      if (info.isSymbolicLink() || !info.isFile() || info.nlink > 1)
+        return {
+          status: 'error',
+          configPath: found.path,
+          message:
+            'The existing OpenSpec context ownership metadata could not be read; the config was not modified.',
+        }
       previousMetadata = await readFile(metadataPath)
     } catch (error: unknown) {
       if (codeOf(error) !== 'ENOENT')
@@ -622,7 +688,7 @@ export async function ensureExploreContext(
       )
         throw new Error('The OpenSpec config identity changed while preparing the edit.')
       const info = await stat(found.actual)
-      await writeFile(temporary, finalBytes, { mode: info.mode & 0o777 })
+      await writeFile(temporary, finalBytes, { mode: info.mode & 0o777, flag: 'wx' })
       const afterWrite = await readFile(found.actual)
       if (!afterWrite.equals(bytes))
         throw new Error('The OpenSpec config changed while preparing the edit.')

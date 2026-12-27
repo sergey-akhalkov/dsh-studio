@@ -12,11 +12,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
-  listWorkspaceCapabilityRows,
   parseArchivedDeltas,
   REQUIREMENTS_MALFORMED_MESSAGE,
-  readWorkspaceCapability,
-  readWorkspaceChange,
+  listWorkspaceCapabilityRows as runListWorkspaceCapabilityRows,
+  readWorkspaceCapability as runReadWorkspaceCapability,
+  readWorkspaceChange as runReadWorkspaceChange,
   unreportedArchivedChangeMessage,
   unreportedCapabilityMessage,
   unreportedChangeMessage,
@@ -24,11 +24,12 @@ import {
 import {
   artifactReadMessage,
   CAPABILITIES_MALFORMED_MESSAGE,
-  listWorkspaceCapabilities,
   NO_LOCAL_ROOT_MESSAGE,
   OUTSIDE_ROOT_MESSAGE,
-  readWorkspaceChangeRows,
+  listWorkspaceCapabilities as runListWorkspaceCapabilities,
+  readWorkspaceChangeRows as runReadWorkspaceChangeRows,
 } from '../src/host/change-list.ts'
+import { withOpenSpecCli } from '../src/host/cli-context.ts'
 import {
   ARCHIVE_ROUTE,
   CHANGE_DETAIL_ROUTE,
@@ -40,6 +41,28 @@ import {
 } from '../src/host/index.ts'
 import { WORKSPACE_READ_ENTRIES_MAX, WorkspaceReads } from '../src/host/workspace-reads.ts'
 import { testContextStatus, testRuntime, withoutRuntimeMetadata } from './helpers/runtime.ts'
+
+const SELECTION = {
+  executable: process.execPath,
+  version: '2.4.2',
+  source: 'managed' as const,
+  generation: 1,
+}
+
+const listWorkspaceCapabilityRows = (...args: Parameters<typeof runListWorkspaceCapabilityRows>) =>
+  withOpenSpecCli(SELECTION, () => runListWorkspaceCapabilityRows(...args))
+
+const readWorkspaceCapability = (...args: Parameters<typeof runReadWorkspaceCapability>) =>
+  withOpenSpecCli(SELECTION, () => runReadWorkspaceCapability(...args))
+
+const readWorkspaceChange = (...args: Parameters<typeof runReadWorkspaceChange>) =>
+  withOpenSpecCli(SELECTION, () => runReadWorkspaceChange(...args))
+
+const listWorkspaceCapabilities = (...args: Parameters<typeof runListWorkspaceCapabilities>) =>
+  withOpenSpecCli(SELECTION, () => runListWorkspaceCapabilities(...args))
+
+const readWorkspaceChangeRows = (...args: Parameters<typeof runReadWorkspaceChangeRows>) =>
+  withOpenSpecCli(SELECTION, () => runReadWorkspaceChangeRows(...args))
 
 const { spawnMock, execFileMock } = vi.hoisted(() => ({
   spawnMock: vi.fn(),
@@ -70,14 +93,6 @@ function temporaryDirectory(prefix: string): string {
 function workspace(withRoot = true): string {
   const directory = temporaryDirectory('openspec-workspace-')
   if (withRoot) mkdirSync(join(directory, 'openspec'))
-  return directory
-}
-
-/** A PATH that resolves the CLI under either platform branch. */
-function cliPath(): string {
-  const directory = temporaryDirectory('openspec-bin-')
-  writeFileSync(join(directory, 'openspec'), '')
-  writeFileSync(join(directory, 'openspec.CMD'), '')
   return directory
 }
 
@@ -282,8 +297,6 @@ function serveGit(output: string): void {
 
 beforeEach(() => {
   vi.clearAllMocks()
-  vi.stubEnv('PATH', cliPath())
-  vi.stubEnv('PATHEXT', '.CMD')
   execFileMock.mockImplementation(
     (_file: string, _args: string[], _options: unknown, callback: (error: Error) => void) => {
       callback(new Error('not a git repository'))
@@ -1846,6 +1859,9 @@ describe('openspec read routes', () => {
 
   it('serves one active change with its deltas and task files', async () => {
     const cwd = workspace()
+    const ambient = temporaryDirectory('openspec-ambient-')
+    writeFileSync(join(ambient, 'openspec.cmd'), '@exit /b 9\r\n')
+    vi.stubEnv('PATH', ambient)
     const directory = writeChange(cwd, 'add-auth', {
       proposal: '# Why\n\nActive.\n',
       tasks: '- [ ] one\n',
@@ -1877,6 +1893,11 @@ describe('openspec read routes', () => {
     ])
     expect(body.change.taskFiles).toHaveLength(1)
     expect(body.change.archived).toBe(false)
+    expect(spawnMock.mock.calls.length).toBeGreaterThan(0)
+    for (const call of spawnMock.mock.calls) {
+      expect(call[0]).toBe(process.execPath)
+      expect((call[1] as string[])[0]).not.toBe('/d')
+    }
   })
 
   it('serves an archived change and hides it from the active family', async () => {

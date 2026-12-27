@@ -200,7 +200,7 @@ import {
 const NO_LOCAL_ROOT_MESSAGE =
   'No workspace-local OpenSpec root was found. Run `openspec init --tools none` in the workspace root first.'
 const MISSING_CLI_MESSAGE =
-  'The OpenSpec CLI (`openspec`) was not found on PATH. Install it with `npm install -g @fission-ai/openspec`.'
+  'No usable OpenSpec runtime is selected. Wait for the plugin-managed runtime to become ready, or fix the configured executable, then retry.'
 
 const COPY: Record<string, string> = {
   'guide.title': 'OpenSpec',
@@ -2196,6 +2196,72 @@ describe('OpenSpec root view', () => {
     expect(text).toContain('uses a local skill from filesystem')
     expect(text).not.toContain('official Apply skill is missing')
     expect(text).toContain('Retry')
+  })
+
+  it('keeps usable rows during runtime update and exposure warnings without calling the CLI unavailable', () => {
+    const tree = RootView(
+      rootProps({
+        changes: {
+          phase: 'ready',
+          value: {
+            ...listOf([row('add-auth', 'in-progress', 1, 2)]),
+            runtime: {
+              phase: 'ready',
+              selection: {
+                executable: '/opt/openspec/openspec',
+                version: '2.4.2',
+                source: 'managed',
+                generation: 1,
+              },
+              autoInstall: true,
+              updateIntervalHours: 6,
+              lastError: 'update download failed',
+              exposure: 'error',
+              exposureError: 'PATH update refused',
+            },
+          },
+        },
+      }),
+    )
+    const text = textOf(tree)
+    expect(text).toContain('add-auth')
+    expect(text).toContain(
+      'The last runtime update failed: update download failed. Version 2.4.2 remains usable; Retry later.',
+    )
+    expect(text).toContain(
+      'DSH command exposure failed: PATH update refused. Panel operations still use the selected executable.',
+    )
+    expect(text).not.toContain('OpenSpec runtime is unavailable')
+  })
+
+  it('treats a different external CLI version as expected coexistence, not a runtime failure', () => {
+    const tree = RootView(
+      rootProps({
+        changes: {
+          phase: 'ready',
+          value: {
+            ...listOf([]),
+            runtime: {
+              phase: 'ready',
+              selection: {
+                executable: '/opt/external/openspec',
+                version: '2.4.3',
+                source: 'external',
+                generation: 1,
+              },
+              autoInstall: true,
+              updateIntervalHours: 6,
+              exposure: 'external',
+            },
+          },
+        },
+      }),
+    )
+    const text = textOf(tree)
+    expect(text).toContain('external 2.4.3')
+    expect(text).toContain('Runtime: Ready')
+    expect(text).not.toContain('OpenSpec runtime is unavailable')
+    expect(text).not.toContain('The last runtime update failed')
   })
 
   it('distinguishes every recorded Explore context state', () => {

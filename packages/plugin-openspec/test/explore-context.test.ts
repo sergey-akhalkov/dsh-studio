@@ -8,6 +8,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -81,6 +82,10 @@ function metadataDirectory(workspace: string, configPath: string, cacheDir: stri
     .digest('hex')
     .slice(0, 16)
   return join(cacheDir, 'project-context', workspaceKey, configKey)
+}
+
+function directoryLink(target: string, link: string): void {
+  symlinkSync(target, link, process.platform === 'win32' ? 'junction' : 'dir')
 }
 
 afterEach(() => {
@@ -311,6 +316,20 @@ describe('managed OpenSpec Explore context', () => {
     expect(statSync(first.backupPath ?? '').isFile()).toBe(true)
   })
 
+  it('reuses a matching content-addressed backup without overwriting it', async () => {
+    const original = 'schema: spec-driven\ncontext: |\n  User text\n'
+    const { workspace, cacheDir, configPath } = setup(original)
+    const first = await ensureExploreContext(workspace, { guidance: GUIDANCE, cacheDir })
+    expect(first.status).toBe('updated')
+    const backup = readFileSync(first.backupPath ?? '')
+    writeFileSync(configPath, original)
+    const again = await ensureExploreContext(workspace, { guidance: GUIDANCE, cacheDir })
+    expect(again.status).toBe('updated')
+    expect(again.backupPath).toBe(first.backupPath)
+    expect(backups(cacheDir)).toHaveLength(1)
+    expect(readFileSync(first.backupPath ?? '')).toEqual(backup)
+  })
+
   it('rejects unsupported YAML constructs without writing', async () => {
     for (const original of [
       'x: &shared hello\ncontext: *shared\n',
@@ -417,6 +436,42 @@ describe('managed OpenSpec Explore context', () => {
     }
   })
 
+  it('does not overwrite user edits made while a candidate is being prepared', async () => {
+    const original = 'schema: spec-driven\ncontext: |\n  User text\n'
+    const newer = 'schema: spec-driven\ncontext: |\n  Newer user text\n'
+    const { workspace, cacheDir, configPath } = setup(original)
+    let mutated = false
+    const signal = {
+      get aborted() {
+        if (!mutated && backups(cacheDir).length > 0) {
+          mutated = true
+          writeFileSync(configPath, newer)
+        }
+        return false
+      },
+    } as unknown as AbortSignal
+    const conflict = await ensureExploreContext(workspace, {
+      guidance: GUIDANCE,
+      cacheDir,
+      signal,
+    })
+    expect(conflict.status).toBe('error')
+    expect(conflict.message).toMatch(/changed while preparing the edit/u)
+    expect(readFileSync(configPath, 'utf8')).toBe(newer)
+    expect(() =>
+      readFileSync(join(metadataDirectory(workspace, configPath, cacheDir), 'meta.json')),
+    ).toThrow()
+    expect(
+      readdirSync(join(workspace, 'openspec')).filter((name) => name.endsWith('.tmp')),
+    ).toEqual([])
+    const backupPath = backups(cacheDir)[0]
+    expect(readFileSync(backupPath ?? '')).toEqual(Buffer.from(original))
+    const retry = await ensureExploreContext(workspace, { guidance: GUIDANCE, cacheDir })
+    expect(retry.status).toBe('updated')
+    expect(readFileSync(configPath, 'utf8')).toContain('Newer user text')
+    expect(readFileSync(configPath, 'utf8')).toContain(EXPLORE_CONTEXT_START)
+  })
+
   it('rejects an ambiguous hard-linked config without writing', async () => {
     const original = 'schema: spec-driven\ncontext: |\n  User text\n'
     const { workspace, cacheDir, configPath } = setup(original)
@@ -426,6 +481,64 @@ describe('managed OpenSpec Explore context', () => {
     expect(result.status).toBe('error')
     expect(result.message).toMatch(/hard-link/u)
     expect(readFileSync(configPath)).toEqual(before)
+  })
+
+  it('rejects a cache storage junction that escapes the cache root without writing', async () => {
+    const original = 'schema: spec-driven\n'
+    const { workspace, cacheDir, configPath } = setup(original)
+    const outside = mkdtempSync(join(tmpdir(), 'dsh-openspec-outside-'))
+    tempDirs.push(outside)
+    mkdirSync(cacheDir, { recursive: true })
+    directoryLink(outside, join(cacheDir, 'project-context'))
+    const before = readFileSync(configPath)
+    const result = await ensureExploreContext(workspace, { guidance: GUIDANCE, cacheDir })
+    expect(result.status).toBe('error')
+    expect(result.message).toMatch(/storage could not be prepared safely/u)
+    expect(readFileSync(configPath)).toEqual(before)
+    expect(readdirSync(outside)).toEqual([])
+  })
+
+  it('rejects an OpenSpec root junction that resolves outside the workspace', async () => {
+    const original = 'schema: spec-driven\n'
+    const { workspace, cacheDir } = setup(original)
+    const outside = mkdtempSync(join(tmpdir(), 'dsh-openspec-outside-'))
+    tempDirs.push(outside)
+    writeFileSync(join(outside, 'config.yaml'), original)
+    rmSync(join(workspace, 'openspec'), { recursive: true, force: true })
+    directoryLink(outside, join(workspace, 'openspec'))
+    const before = readFileSync(join(outside, 'config.yaml'))
+    const result = await ensureExploreContext(workspace, { guidance: GUIDANCE, cacheDir })
+    expect(result.status).toBe('error')
+    expect(result.message).toMatch(/resolves outside the authorized workspace/u)
+    expect(readFileSync(join(outside, 'config.yaml'))).toEqual(before)
+  })
+
+  it('rejects a non-regular configuration file without writing', async () => {
+    const { workspace, cacheDir, configPath } = setup()
+    mkdirSync(configPath)
+    const result = await ensureExploreContext(workspace, { guidance: GUIDANCE, cacheDir })
+    expect(result.status).toBe('error')
+    expect(result.message).toMatch(/not a regular file/u)
+    expect(statSync(configPath).isDirectory()).toBe(true)
+  })
+
+  it('rejects a symlinked backup directory without replacing the config', async () => {
+    const original = 'schema: spec-driven\ncontext: |\n  User text\n'
+    const { workspace, cacheDir, configPath } = setup(original)
+    const first = await ensureExploreContext(workspace, { guidance: GUIDANCE, cacheDir })
+    expect(first.status).toBe('updated')
+    const backupDirectory = join(metadataDirectory(workspace, configPath, cacheDir), 'backups')
+    const outside = mkdtempSync(join(tmpdir(), 'dsh-openspec-outside-'))
+    tempDirs.push(outside)
+    rmSync(backupDirectory, { recursive: true, force: true })
+    directoryLink(outside, backupDirectory)
+    writeFileSync(configPath, original)
+    const before = readFileSync(configPath)
+    const result = await ensureExploreContext(workspace, { guidance: GUIDANCE, cacheDir })
+    expect(result.status).toBe('error')
+    expect(result.message).toMatch(/backup could not be written/u)
+    expect(readFileSync(configPath)).toEqual(before)
+    expect(readdirSync(outside)).toEqual([])
   })
 
   it('bounds lock waiting and leaves the config unchanged when another writer holds it', async () => {

@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path'
 import { gzipSync, strToU8, zipSync } from 'fflate'
 import { afterEach, describe, expect, it } from 'vitest'
 import { ProcessPathRegistry } from '../src/host/environment.ts'
+import { runProcess } from '../src/host/process.ts'
 import {
   checksumFor,
   compareVersions,
@@ -354,6 +355,37 @@ describe('OpenSpec runtime manager', () => {
     expect(record.current.version).toBe('2.4.2')
   })
 
+  it('delivers the managed directory to a real child process and keeps immutable versions after disposal', async () => {
+    const cacheDir = tempDir()
+    const releases: ReleaseState[] = [{ version: '2.4.2', archive: archiveFor('2.4.2') }]
+    const source = releaseFetch(releases)
+    const { manager, env } = managerFor(cacheDir, source.fetchImpl)
+    const original = env.PATH
+    const probePath = async (path: string | undefined): Promise<string> => {
+      const child = await runProcess(
+        process.execPath,
+        ['-e', 'process.stdout.write(process.env.PATH ?? "")'],
+        { timeoutMs: 10_000, env: { ...process.env, PATH: path } },
+      )
+      expect(child.exitCode).toBe(0)
+      return child.stdout.toString('utf8')
+    }
+    try {
+      const first = await manager.refresh()
+      expect((await probePath(env.PATH)).split(';')[0]).toBe(dirname(first?.executable ?? ''))
+      releases.push({ version: '2.4.3', archive: archiveFor('2.4.3') })
+      const second = await manager.refresh()
+      expect((await probePath(env.PATH)).split(';')[0]).toBe(dirname(second?.executable ?? ''))
+      expect(readFileSync(first?.executable ?? '', 'utf8')).toBe('2.4.2')
+      manager.dispose()
+      expect(env.PATH).toBe(original)
+      expect((await probePath(env.PATH)).split(';')[0]).not.toBe(dirname(second?.executable ?? ''))
+      expect(readFileSync(second?.executable ?? '', 'utf8')).toBe('2.4.3')
+    } finally {
+      manager.dispose()
+    }
+  })
+
   it('keeps the previous version as last-good, updates on a newer release, and never downgrades', async () => {
     const cacheDir = tempDir()
     const releases: ReleaseState[] = [{ version: '2.4.2', archive: archiveFor('2.4.2') }]
@@ -465,6 +497,30 @@ describe('OpenSpec runtime manager', () => {
     expect(a?.version).toBe('2.4.2')
     expect(b?.version).toBe('2.4.2')
     expect(source.downloads()).toBe(1)
+  })
+
+  it('coalesces concurrent refresh calls on one manager into one update pass', async () => {
+    const cacheDir = tempDir()
+    const source = releaseFetch([{ version: '2.4.2', archive: archiveFor('2.4.2') }])
+    let open: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => {
+      open = resolve
+    })
+    const fetchImpl = async (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      await gate
+      return source.fetchImpl(input, init)
+    }
+    const { manager } = managerFor(cacheDir, fetchImpl as typeof fetch)
+    const first = manager.refresh()
+    const second = manager.refresh()
+    expect(second).toBe(first)
+    open?.()
+    await Promise.all([first, second])
+    expect(source.downloads()).toBe(1)
+    expect(manager.status().phase).toBe('ready')
   })
 
   it('keeps the previous selection when selection metadata cannot be published', async () => {
