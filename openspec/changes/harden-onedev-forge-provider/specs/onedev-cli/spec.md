@@ -7,8 +7,8 @@
 The provider SHALL map OneDev pull requests into DSH snapshots and briefs. Brief polls MUST skip
 statistics. Statistics MUST be counted from hunks and cached per head and target identity; only
 successes and over-cap results persist. Transient failures MUST be retried, target changes MUST
-invalidate the cache, and patches over 1 MiB MUST yield zero lines. Both OneDev diff endpoints MUST
-work.
+invalidate the cache, and patches over 1 MiB MUST yield zero lines. Older servers MUST work through
+patch-info and authenticated patch download.
 
 #### Scenario: Status snapshot
 
@@ -25,8 +25,8 @@ work.
 #### Scenario: Patch fallback
 
 - **WHEN** the diff endpoint answers 404
-- **THEN** the provider reads patch info and downloads the patch with the returned project and
-  commit range
+- **THEN** the provider reads patch info and downloads the patch with the resolved bearer token
+  using the returned project and commit range
 
 #### Scenario: Oversized diff
 
@@ -70,6 +70,17 @@ pull-request number, and return every same-project open match found up to the 1,
 
 - **WHEN** the server returns a page containing no new pull-request numbers at the next offset
 - **THEN** the provider stops without duplicate references or an unbounded request loop
+
+#### Scenario: Filtered-only page continues
+
+- **WHEN** a full page yields no surviving same-project matches after filtering and a later page
+  yields a match
+- **THEN** the provider continues past the filtered-only page and returns the later match
+
+#### Scenario: Malformed later page
+
+- **WHEN** a later page is not an array
+- **THEN** the lookup returns the sanitized unavailable failure without partial references
 
 #### Scenario: Safety cap
 

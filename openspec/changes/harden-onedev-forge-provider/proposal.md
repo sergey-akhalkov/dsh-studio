@@ -16,6 +16,8 @@ pull-request gate.
 - Page through OneDev head-branch query results with offset-based requests, deduplication,
   short-page termination, repeated-page protection, and a 1,000-item safety cap.
 - Update the OneDev plugin documentation for retries, oversized patches, and head-lookup bounds.
+- Regenerate and commit the plugin runtime under `lib/` and its setup-vendored copy after the
+  source changes.
 - Deliver the existing provider through real DSH UI acceptance, the full affected gate, independent
   integration review, a sanitized GIF, and a pull request updated from current `origin/main`.
 - Explicit non-goals: changing the DSH snapshot contract for unknown statistics, review threads and

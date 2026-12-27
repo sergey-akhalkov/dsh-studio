@@ -17,8 +17,11 @@ read.
 Only a successful patch count and an explicit over-cap result are cached. `too-large` from a patch
 or patch-info read becomes an over-cap entry with zero lines; any other failure returns zero for
 that snapshot without storing an entry. The in-flight map deduplicates concurrent readers and is
-cleared after both success and failure, so the next status poll retries. The existing one-megabyte
-statistics cap and patch-hunk counting remain unchanged. Brief polls still avoid statistics.
+cleared after both success and failure, so the next status poll retries. The in-flight key includes
+the change request, head commit, and full target identity; a result is committed only while its
+tuple still matches the current desired entry (a generation guard), so a late read for an old
+target cannot overwrite or be joined by a newer target. The existing one-megabyte statistics cap
+and patch-hunk counting remain unchanged. Brief polls still avoid statistics.
 
 ## Head-branch pagination
 
@@ -27,11 +30,14 @@ loop over offsets `0, 100, ..., 900` using the same query, count, and filters. E
 for an array response; invalid responses fail the lookup with the existing sanitized failure.
 
 Collect matching references in host order in a `Map<number, ChangeRequestRef>` so duplicate
-numbers across pages do not repeat. Stop when a page has fewer than 100 rows, when a page adds no
-new matching number, or after ten pages (the 1,000-item signal cap). A safety-cap cutoff returns
-the references already found instead of failing the lookup. The default branch and fork
-exclusions, source-branch equality, same source/target project requirement, and open-state check
-stay on every page.
+numbers across pages do not repeat. Detect progress from raw page rows (their pull-request numbers
+or a stable row fingerprint), not from filtered matches, so a page containing only forks or
+other-project rows does not stop a later valid page. Stop when a page has fewer than 100 rows, when
+the raw page repeats or adds no new raw number, or after ten pages (the 1,000-item signal cap). A
+safety-cap cutoff returns the references already found instead of failing the lookup. Any later
+page that is not an array fails the whole lookup with the existing sanitized failure and returns no
+partial refs. The default branch and fork exclusions, source-branch equality, same source/target
+project requirement, and open-state check stay on every page.
 
 ## Delivery and verification
 
@@ -48,4 +54,4 @@ but visible behavior still requires UI acceptance on a real OneDev pull request.
 over-cap display remains `+0 −0` because the DSH snapshot contract has numeric changed-line fields;
 changing that contract is out of scope. Review threads, discussion activity, viewer lists,
 auto-merge, branch updates, check reruns, reviewer search, multiple servers, forks, and subpath
-deployments remain out of scope.
+deployments remain out of scope; the owner confirmed these boundaries during proposal clarification.
