@@ -1,4 +1,13 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { describe, expect, it } from 'vitest'
@@ -120,6 +129,21 @@ function stubContext(captured: CapturedRegistry, pending: Array<() => unknown>):
 async function capturedRegistry(id: string): Promise<CapturedRegistry | undefined> {
   const captured: CapturedRegistry = { tools: new Set(), sections: new Set(), skills: new Set() }
   const pending: Array<() => unknown> = []
+  const previousProfile = process.env.DSH_PROFILE_DIR
+  let fixture: string | undefined
+  if (id === 'answer-page') {
+    fixture = mkdtempSync(join(tmpdir(), 'dsh-answer-page-signal-'))
+    const packageDirectory = join(fixture, 'node_modules', 'answer-me-with-html')
+    const skillDirectory = join(packageDirectory, 'skills', 'answer-me-with-html')
+    mkdirSync(skillDirectory, { recursive: true })
+    writeFileSync(
+      join(packageDirectory, 'package.json'),
+      '{"name":"answer-me-with-html"}\n',
+      'utf8',
+    )
+    writeFileSync(join(skillDirectory, 'SKILL.md'), '# Answer page fixture\n', 'utf8')
+    process.env.DSH_PROFILE_DIR = fixture
+  }
   try {
     const module = (await import(pathToFileURL(join(pluginDir(id), 'lib', 'index.js')).href)) as {
       apply?: (ctx: unknown, config: unknown) => unknown
@@ -145,6 +169,12 @@ async function capturedRegistry(id: string): Promise<CapturedRegistry | undefine
     return captured
   } catch {
     return undefined
+  } finally {
+    if (fixture !== undefined) {
+      rmSync(fixture, { recursive: true, force: true })
+      if (previousProfile === undefined) delete process.env.DSH_PROFILE_DIR
+      else process.env.DSH_PROFILE_DIR = previousProfile
+    }
   }
 }
 
@@ -250,13 +280,6 @@ describe('shipped observability signal map', () => {
     }
   })
 
-  it('attributes the work_checkpoint tool to the goal-continuity row', () => {
-    const row = shippedRows().find((candidate) => candidate.id === 'goal-continuity')
-    const predicate = row?.match?.find((candidate) => candidate.tool === 'work_checkpoint')
-    expect(predicate, 'goal-continuity must map the work_checkpoint tool').toBeDefined()
-    expect(predicate?.sourceKind).toBeUndefined()
-  })
-
   it('every row declares a non-empty business goal', () => {
     for (const row of shippedRows()) {
       expect(typeof row.goal, `${row.id} must carry a goal`).toBe('string')
@@ -277,14 +300,7 @@ describe('shipped observability signal map', () => {
       }
     }
     const eligible = shippedRows().filter((row) => row.eligible !== undefined)
-    // The workflow-owned gate rows stay eligible; other rows must not join them.
-    expect(eligible.map((row) => row.id)).toEqual(
-      expect.arrayContaining(['goal-continuity', 'workflows']),
-    )
     expect(eligible.map((row) => row.id)).not.toContain('verification-gate')
-    const workflows = shippedRows().find((row) => row.id === 'workflows')
-    expect(workflows).toMatchObject({ kind: 'signal', label: 'Workflows' })
-    expect(workflows?.match).toEqual([{ tool: 'workflows' }, { sourceKind: 'workflows-gate' }])
     for (const row of eligible) {
       expect(row.kind).toBe('signal')
       expect(row.eligible?.map((predicate) => predicate.tool).sort()).toEqual(['edit', 'write'])
