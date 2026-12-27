@@ -14,7 +14,4 @@ packages/setup/node_modules/** text eol=lf
 *.ico binary
 *.woff binary
 *.woff2 binary
-
-# Compressed recorder runtimes must stay byte-identical even inside the
-# vendored setup tree, whose files are otherwise forced to LF text.
 *.gz binary
