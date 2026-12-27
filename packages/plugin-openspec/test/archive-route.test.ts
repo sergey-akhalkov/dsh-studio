@@ -48,6 +48,7 @@ interface FetchRoute {
 interface Harness {
   readonly route: FetchRoute
   readonly routes: Map<string, FetchRoute>
+  readonly removedServiceReads: string[]
 }
 
 interface CliRowFixture {
@@ -117,6 +118,7 @@ function listOf(
 
 function harness(workspaces: ReadonlyMap<string, string>): Harness {
   const routes = new Map<string, FetchRoute>()
+  const removedServiceReads: string[] = []
   const services: Record<string, unknown> = {
     connection: {
       fetch: {
@@ -143,7 +145,7 @@ function harness(workspaces: ReadonlyMap<string, string>): Harness {
   const ctx = {
     get(name: string) {
       if (name === 'workflowsArchiveGate' || name === 'workflowsReviewStatus') {
-        throw new Error('removed Workflows service was read')
+        removedServiceReads.push(name)
       }
       return services[name]
     },
@@ -154,7 +156,7 @@ function harness(workspaces: ReadonlyMap<string, string>): Harness {
   registerChangeRoute(ctx as never)
   const route = routes.get(ARCHIVE_ROUTE)
   if (route === undefined) throw new Error('archive route not registered')
-  return { route, routes }
+  return { route, routes, removedServiceReads }
 }
 
 const temporary: string[] = []
@@ -279,6 +281,7 @@ describe('openspec archive route', () => {
     const target = harness(new Map([['s1', cwd]]))
     const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
     expect(response.status).toBe(200)
+    expect(target.removedServiceReads).toEqual([])
     expect(archiveMock).toHaveBeenCalledTimes(1)
   })
 

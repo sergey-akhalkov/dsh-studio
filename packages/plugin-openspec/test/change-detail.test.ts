@@ -1668,11 +1668,13 @@ interface FetchRoute {
 interface RouteHarness {
   readonly routes: Map<string, FetchRoute>
   request(path: string, query: string): Promise<Response>
+  readonly removedServiceReads: string[]
 }
 
 /** A desktop shell host has `connection.fetch` but no `webServer` service. */
 function routeHarness(workspaces: ReadonlyMap<string, string>): RouteHarness {
   const routes = new Map<string, FetchRoute>()
+  const removedServiceReads: string[] = []
   const services: Record<string, unknown> = {
     connection: {
       fetch: {
@@ -1704,7 +1706,7 @@ function routeHarness(workspaces: ReadonlyMap<string, string>): RouteHarness {
   const ctx = {
     get(name: string) {
       if (name === 'workflowsReviewStatus' || name === 'workflowsArchiveGate') {
-        throw new Error('removed Workflows service was read')
+        removedServiceReads.push(name)
       }
       return services[name]
     },
@@ -1715,6 +1717,7 @@ function routeHarness(workspaces: ReadonlyMap<string, string>): RouteHarness {
   registerChangeRoute(ctx as never)
   return {
     routes,
+    removedServiceReads,
     request(path, query) {
       const route = routes.get(path)
       if (route === undefined) throw new Error(`route ${path} not registered`)
@@ -1836,6 +1839,7 @@ describe('openspec read routes', () => {
     })
     expect(body.archived.map((row) => row.name)).toEqual(['2026-10-27-old'])
     expect(body.counts).toEqual({ active: 1, archived: 1, capabilities: 1 })
+    expect(harness.removedServiceReads).toEqual([])
   })
 
   it('serves one active change with its deltas and task files', async () => {
@@ -1871,6 +1875,7 @@ describe('openspec read routes', () => {
     ])
     expect(body.change.taskFiles).toHaveLength(1)
     expect(body.change.archived).toBe(false)
+    expect(harness.removedServiceReads).toEqual([])
   })
 
   it('serves an archived change and hides it from the active family', async () => {

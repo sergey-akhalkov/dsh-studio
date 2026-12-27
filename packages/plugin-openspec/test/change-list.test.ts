@@ -828,11 +828,13 @@ interface RouteHarness {
   readonly route: FetchRoute
   /** One request to any registered route, for a view this file does not own. */
   request(path: string, query: string): Promise<Response>
+  readonly removedServiceReads: string[]
 }
 
 /** A desktop shell host has `connection.fetch` but no `webServer` service. */
 function routeHarness(workspaces: ReadonlyMap<string, string>): RouteHarness {
   const routes = new Map<string, FetchRoute>()
+  const removedServiceReads: string[] = []
   const services: Record<string, unknown> = {
     connection: {
       fetch: {
@@ -862,7 +864,7 @@ function routeHarness(workspaces: ReadonlyMap<string, string>): RouteHarness {
   const ctx = {
     get(name: string) {
       if (name === 'workflowsReviewStatus' || name === 'workflowsArchiveGate') {
-        throw new Error('removed Workflows service was read')
+        removedServiceReads.push(name)
       }
       return services[name]
     },
@@ -875,6 +877,7 @@ function routeHarness(workspaces: ReadonlyMap<string, string>): RouteHarness {
   }
   return {
     route: routeOf(CHANGES_ROUTE),
+    removedServiceReads,
     request(path, query) {
       return routeOf(path).fetch(new Request(`http://localhost${path}${query}`, { method: 'GET' }))
     },
@@ -947,6 +950,7 @@ describe('change list route', () => {
     }
     expect(body.changes[0]).not.toHaveProperty('review')
     expect(body).not.toHaveProperty('reviewAvailable')
+    expect(harness.removedServiceReads).toEqual([])
   })
 
   it('scopes each session to its own workspace', async () => {
