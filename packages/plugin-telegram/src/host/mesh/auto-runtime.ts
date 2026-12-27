@@ -250,7 +250,29 @@ export class AutoMeshMember {
     if (member.nodeId === this.nodeId) return
     const known =
       this.runtime.voters.includes(member.nodeId) || this.endpoints[member.nodeId] !== undefined
-    if (!known) return
+    if (!known) {
+      // An enrolled learner that missed its previous catch-up announces with the
+      // cluster PSK but is absent from the voter set. Offer it to the owner again
+      // without requiring a manual local reset on that PC.
+      const existing = this.candidates.get(member.nodeId)
+      if (existing === undefined) {
+        this.candidates.set(member.nodeId, {
+          candidate: {
+            nodeId: member.nodeId,
+            label: member.label,
+            host: member.host,
+            port: member.port,
+            joinPort: 0,
+            publicKey: '',
+            seenAt: Date.now(),
+          },
+          receivedAt: Date.now(),
+          enrolled: true,
+        })
+        void this.offer()
+      }
+      return
+    }
     this.endpoints[member.nodeId] = { host: member.host, port: member.port }
     try {
       this.runtime.transport.upsertPeer({

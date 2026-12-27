@@ -391,4 +391,81 @@ describe('automatic Telegram mesh join and failover', () => {
       rmSync(directory, { recursive: true, force: true })
     }
   }, 60_000)
+
+  it('offers and adopts an orphan learner from its authenticated member announcement', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'dsh-mesh-auto-orphan-'))
+    const members: AutoMeshMember[] = []
+    const ports = await freePorts(2)
+    const udpPorts = await freeUdpPorts(2)
+    const psk = deriveMeshPsk(TOKEN)
+    const primaryTelegram = new AutoTelegram(true)
+    const orphanTelegram = new AutoTelegram(false)
+    try {
+      const primary = new AutoMeshMember({
+        nodeId: 'desk',
+        label: 'Desk',
+        token: TOKEN,
+        ownerId: OWNER,
+        chatId: CHAT,
+        meshPort: ports[0] as number,
+        discoveryPort: udpPorts[0] as number,
+        psk,
+        stateDir: join(directory, 'desk-state'),
+        advertiseHost: '127.0.0.1',
+        targets: ['127.0.0.1'],
+        targetPorts: [udpPorts[1] as number],
+        discoveryIntervalMs: 40,
+        offerIntervalMs: 60,
+        timing,
+        deps: deps(primaryTelegram),
+      })
+      members.push(primary)
+      await primary.start()
+      await waitFor(() => primary.runtime.raft.isActiveLeader())
+      await waitFor(() => primary.runtime.raft.state.boundChatId === CHAT)
+
+      const orphan = new AutoMeshMember({
+        nodeId: 'neuro',
+        label: 'Neuro',
+        token: TOKEN,
+        ownerId: OWNER,
+        chatId: CHAT,
+        meshPort: ports[1] as number,
+        discoveryPort: udpPorts[1] as number,
+        psk,
+        stateDir: join(directory, 'neuro-state'),
+        seed: {
+          voters: ['desk'],
+          endpoints: { desk: { host: '127.0.0.1', port: ports[0] as number } },
+        },
+        advertiseHost: '127.0.0.1',
+        targets: ['127.0.0.1'],
+        targetPorts: [udpPorts[0] as number],
+        discoveryIntervalMs: 40,
+        offerIntervalMs: 60,
+        timing,
+        deps: deps(orphanTelegram),
+      })
+      members.push(orphan)
+      await orphan.start()
+
+      await waitFor(() => findButton(primaryTelegram, 'Neuro') !== undefined, 5000)
+      const button = findButton(primaryTelegram, 'Neuro')
+      if (button === undefined) throw new Error('orphan candidate was not offered')
+      primaryTelegram.pushCallback(button)
+      await waitFor(
+        () =>
+          primary.runtime.voters.length === 2 &&
+          primary.runtime.raft.status().jointWith === undefined,
+        20_000,
+      )
+      expect([...primary.runtime.voters].sort()).toEqual(['desk', 'neuro'])
+      await waitFor(() => orphan.runtime.voters.length === 2 && !orphan.runtime.raft.isLearner)
+      expect(orphan.runtime.raft.isActiveLeader()).toBe(false)
+      expect(orphanTelegram.getUpdatesCalls).toBe(0)
+    } finally {
+      await Promise.allSettled(members.map((member) => member.stop()))
+      rmSync(directory, { recursive: true, force: true })
+    }
+  }, 30_000)
 })
