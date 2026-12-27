@@ -9,8 +9,8 @@ design under `openspec/changes/archive/2026-12-27-add-github-cli-plugin`.
 The package is `@dsh-studio/plugin-onedev-cli`, its directory is `packages/plugin-onedev-cli`,
 its row is `dsh-studio-onedev-cli`, and its on-demand skill is `onedev-cli`.
 
-Existing port work is implementation input, not verification evidence. All tasks in this change
-remain pending until implementation and checks establish compliance.
+The implementation was completed in commit `def66442a` on branch `add-onedev-cli-plugin`;
+verification evidence is recorded under Implementation verification below.
 
 The owner selected:
 
@@ -501,5 +501,30 @@ batch gate at the configured worker pool. Run generation drift, repository, comp
 and strict OpenSpec checks. Verify build reproducibility against the prepared tracked output.
 Rerun only failed or subsequently affected checks and record actual results.
 
-This design records planned verification only. No implementation, test, release, or rollout
-success is asserted.
+## Implementation verification
+
+Recorded after implementation on 2026-12-27 in commit `def66442a` on branch
+`add-onedev-cli-plugin`:
+
+- `DSH_SKIP_UPDATE=1 pnpm exec vitest run packages/plugin-onedev-cli/test` — 12 files, 97 tests
+  passed.
+- `DSH_SKIP_UPDATE=1 pnpm verify:changed` — typecheck, lint, build, `gen:check`, `validate:repo`,
+  and affected tests passed. Shared inputs changed, so the full suite ran: 252 files, 4388 tests
+  passed, 3 skipped.
+- `DSH_SKIP_UPDATE=1 pnpm gen:check` — 887 generated files match 26 plugins.
+- `DSH_SKIP_UPDATE=1 pnpm validate:repo` — 1999 files scanned, 26 plugin packages, no problems.
+- `DSH_SKIP_UPDATE=1 pnpm validate:composition` — setup composed on DSH `0.4.0-rc.1`.
+- `DSH_SKIP_UPDATE=1 pnpm validate:installer` — installer checks passed.
+- `DSH_SKIP_UPDATE=1 pnpm build` followed by `pnpm gen` and `git diff --exit-code` after commit
+  `def66442a` — clean; build and generation are reproducible.
+- `openspec validate add-onedev-cli-plugin --strict` — valid before synchronization and archive.
+- `packages/plugin-onedev-cli/test/index.test.ts` covers the full-lifecycle multi-session load:
+  concurrent status/help/run, shared refresh, a cancelled hanging call, replacement/disposal, a
+  surviving second owner, preserved PATH ownership, and no leaked tools, guards, listeners,
+  providers, children, or leases.
+
+The checksum/version mismatch cases, mutable-site protection, lease retention, locked-file
+cleanup, and the full policy matrix are covered by the narrow suites listed above.
+
+No release, push, live-profile rollout, or host restart was performed. Implementation and local
+verification are complete; the public marketplace and installed profiles were not changed.
