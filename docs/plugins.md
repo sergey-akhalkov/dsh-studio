@@ -382,7 +382,12 @@ The provider reads the OneDev REST API with the DSH-stored access token and hono
 `trustCertsFile`. It supports both the newer pull-request diff endpoint and the older
 patch-info/download path used by current OneDev servers. The host uses `serverUrl` saved in
 **Settings → Plugins → OneDev CLI**; a server URL or token present only in `~/.config/tod/config`
-still serves `tod` CLI calls but does not activate this provider.
+still serves `tod` CLI calls but does not activate this provider. Statistics are cached by head
+commit and target identity. Transient patch-read failures are retried on a later poll; only
+successful counts and explicit over-cap results persist. A patch over the one-megabyte limit
+displays `+0 −0` and reuses that result for the same head and target. Head-branch discovery pages
+through up to ten pages of 100 OneDev results, stops on a short or repeated page, and deduplicates
+matches by pull-request number.
 
 The skill is the capability map: projects, issues, pull requests and reviews, code comments,
 builds/logs/reports, local branch stacks, query descriptions, pagination, configuration onboarding,
@@ -550,7 +555,8 @@ clearing, or config pinning. To disable the bundle, disable `dsh-studio-onedev-c
 patch. Change-request integration covers the panel and Session-list summary; review threads,
 discussion activity, viewer lists, auto-merge, branch updates, check reruns, and reviewer search are
 not provided. Pull-request diff statistics are omitted as `+0 −0` when the patch exceeds the
-provider's one-megabyte statistics limit.
+provider's one-megabyte statistics limit; that over-cap result is reused for the same head and
+target, while transient patch-read failures are retried on later polls.
 
 ## Session retrospective
 

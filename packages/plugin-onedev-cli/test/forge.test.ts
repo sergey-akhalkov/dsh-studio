@@ -97,6 +97,25 @@ function patch(): string {
   ].join('\n')
 }
 
+function row(number: number, overrides: Record<string, unknown> = {}) {
+  return {
+    number,
+    sourceBranch: 'feature/widget',
+    sourceProject: 'Group/Project',
+    targetProject: 'Group/Project',
+    status: 'OPEN',
+    ...overrides,
+  }
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((resolved) => {
+    resolve = resolved
+  })
+  return { promise, resolve }
+}
+
 describe('OneDev forge URLs', () => {
   it('maps HTTPS, SSH and SCP remotes and pull-request URLs', () => {
     expect(parseRemote('https://onedev.example.com/Group/Project.git', HOST)).toEqual({
@@ -226,17 +245,124 @@ describe('OneDev forge status', () => {
   })
 
   it('handles large diffs as zero statistics and reports the remaining status', async () => {
-    const { instance } = provider((options) => {
+    const { instance, calls } = provider((options) => {
       if (options.url.includes('get-pull-request-diff')) {
         throw new OneDevHttpError('OneDev response exceeds the size limit', { code: 'too-large' })
       }
       return detail()
     })
-    const results = await instance.status.fetch([REF], SIGNAL)
-    const snapshot = results.get(
-      'onedev:onedev.example.com/group/project#7' as Parameters<typeof results.get>[0],
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const results = await instance.status.fetch([REF], SIGNAL)
+      const snapshot = results.get(
+        'onedev:onedev.example.com/group/project#7' as Parameters<typeof results.get>[0],
+      )
+      expect(snapshot).toMatchObject({ additions: 0, deletions: 0, title: 'Fix the widget' })
+    }
+    expect(calls.filter((call) => call.url.includes('get-pull-request-diff'))).toHaveLength(1)
+  })
+
+  it('retries a transient patch failure at the same head', async () => {
+    let fail = true
+    let patchCalls = 0
+    const { instance } = provider((options) => {
+      if (options.url.includes('get-pull-request-diff')) {
+        patchCalls += 1
+        if (fail)
+          throw new OneDevHttpError('OneDev request failed temporarily', { code: 'unavailable' })
+        return patch()
+      }
+      return detail()
+    })
+    const first = await instance.status.fetch([REF], SIGNAL)
+    const firstSnapshot = first.get(
+      'onedev:onedev.example.com/group/project#7' as Parameters<typeof first.get>[0],
     )
-    expect(snapshot).toMatchObject({ additions: 0, deletions: 0, title: 'Fix the widget' })
+    expect(firstSnapshot).toMatchObject({ additions: 0, deletions: 0 })
+    fail = false
+    const second = await instance.status.fetch([REF], SIGNAL)
+    const secondSnapshot = second.get(
+      'onedev:onedev.example.com/group/project#7' as Parameters<typeof second.get>[0],
+    )
+    expect(secondSnapshot).toMatchObject({ additions: 2, deletions: 1 })
+    expect(patchCalls).toBe(2)
+  })
+
+  it('recomputes statistics when each target identity component changes', async () => {
+    const cases = [
+      ['target branch', detail(), detail({ targetBranch: 'release' })],
+      ['base commit', detail(), detail({ baseCommitHash: 'c'.repeat(40) })],
+      [
+        'target head',
+        detail({
+          updates: [{ number: 1, headCommitHash: HEAD, targetHeadCommitHash: 'c'.repeat(40) }],
+        }),
+        detail({
+          updates: [{ number: 1, headCommitHash: HEAD, targetHeadCommitHash: 'd'.repeat(40) }],
+        }),
+      ],
+    ] as const
+    for (const [name, first, second] of cases) {
+      let current = first
+      let patchCalls = 0
+      const { instance } = provider((options) => {
+        if (options.url.includes('get-pull-request-diff')) {
+          patchCalls += 1
+          return patch()
+        }
+        return current
+      })
+      await instance.status.fetch([REF], SIGNAL)
+      current = second
+      const results = await instance.status.fetch([REF], SIGNAL)
+      const snapshot = results.get(
+        'onedev:onedev.example.com/group/project#7' as Parameters<typeof results.get>[0],
+      )
+      expect(patchCalls, name).toBe(2)
+      expect(snapshot, name).toMatchObject({ additions: 2, deletions: 1 })
+    }
+  })
+
+  it('does not join or overwrite statistics across a pending target change', async () => {
+    let targetBranch = 'main'
+    let patchCalls = 0
+    const firstPatchStarted = deferred<void>()
+    const releaseFirstPatch = deferred<string>()
+    const { instance } = provider(async (options) => {
+      if (options.url.includes('get-pull-request-diff')) {
+        patchCalls += 1
+        if (patchCalls === 1) {
+          firstPatchStarted.resolve()
+          return await releaseFirstPatch.promise
+        }
+        return patch()
+      }
+      return detail({ targetBranch })
+    })
+    const firstPoll = instance.status.fetch([REF], SIGNAL)
+    await firstPatchStarted.promise
+    targetBranch = 'release'
+    const secondPoll = instance.status.fetch([REF], SIGNAL)
+    for (let turn = 0; turn < 20 && patchCalls < 2; turn += 1) await Promise.resolve()
+    expect(patchCalls).toBe(2)
+    const second = await secondPoll
+    const secondSnapshot = second.get(
+      'onedev:onedev.example.com/group/project#7' as Parameters<typeof second.get>[0],
+    )
+    expect(secondSnapshot).toMatchObject({ additions: 2, deletions: 1 })
+    releaseFirstPatch.resolve(
+      ['diff --git a/old.txt b/old.txt', '@@ -0,0 +1 @@', '+old', ''].join('\n'),
+    )
+    const first = await firstPoll
+    const firstSnapshot = first.get(
+      'onedev:onedev.example.com/group/project#7' as Parameters<typeof first.get>[0],
+    )
+    expect(firstSnapshot).toMatchObject({ additions: 1, deletions: 0 })
+    const third = await instance.status.fetch([REF], SIGNAL)
+    const thirdSnapshot = third.get(
+      'onedev:onedev.example.com/group/project#7' as Parameters<typeof third.get>[0],
+    )
+    expect(thirdSnapshot).toMatchObject({ additions: 2, deletions: 1 })
+    expect(patchCalls).toBe(2)
   })
 
   it('reads patches from older OneDev servers through patch-info and download', async () => {
@@ -263,6 +389,7 @@ describe('OneDev forge status', () => {
     expect(download?.url).toContain(`old-commit=${BASE}`)
     expect(download?.url).toContain(`new-commit=${HEAD}`)
     expect(download?.accept).toBe('text/plain')
+    expect(download?.token).toBe('secret-token')
   })
 
   it('finds same-project head branches and skips the default branch', async () => {
@@ -297,6 +424,91 @@ describe('OneDev forge status', () => {
     expect(await instance.findByHead(REF.repository, 'feature/widget', SIGNAL)).toEqual([REF])
     expect(await instance.findByHead(REF.repository, 'main', SIGNAL)).toEqual([])
     expect(calls.filter((url) => url.includes('query-pull-requests'))).toHaveLength(1)
+  })
+
+  it('paginates head lookup and stops after a short page', async () => {
+    const offsets: number[] = []
+    const { instance } = provider((options) => {
+      if (options.url.includes('/tod/get-project')) return JSON.stringify({ defaultBranch: 'main' })
+      const offset = Number(new URL(options.url).searchParams.get('offset'))
+      offsets.push(offset)
+      const rows =
+        offset === 0
+          ? Array.from({ length: 100 }, (_, index) => row(index + 1))
+          : [row(100), row(101), row(102), row(103), row(104)]
+      return JSON.stringify(rows)
+    })
+    const result = await instance.findByHead(REF.repository, 'feature/widget', SIGNAL)
+    if (!Array.isArray(result)) throw new Error('expected references')
+    expect(offsets).toEqual([0, 100])
+    expect(result.map((entry) => entry.number)).toEqual(
+      Array.from({ length: 104 }, (_, index) => index + 1),
+    )
+  })
+
+  it('stops on a repeated raw page without duplicate references', async () => {
+    const offsets: number[] = []
+    const page = Array.from({ length: 100 }, (_, index) => row(index + 1))
+    const { instance } = provider((options) => {
+      if (options.url.includes('/tod/get-project')) return JSON.stringify({ defaultBranch: 'main' })
+      offsets.push(Number(new URL(options.url).searchParams.get('offset')))
+      return JSON.stringify(page)
+    })
+    const result = await instance.findByHead(REF.repository, 'feature/widget', SIGNAL)
+    if (!Array.isArray(result)) throw new Error('expected references')
+    expect(offsets).toEqual([0, 100])
+    expect(result).toHaveLength(100)
+    expect(new Set(result.map((entry) => entry.number)).size).toBe(100)
+  })
+
+  it('continues past a filtered-only page and returns the later match', async () => {
+    const offsets: number[] = []
+    const { instance } = provider((options) => {
+      if (options.url.includes('/tod/get-project')) return JSON.stringify({ defaultBranch: 'main' })
+      const offset = Number(new URL(options.url).searchParams.get('offset'))
+      offsets.push(offset)
+      return JSON.stringify(
+        offset === 0
+          ? Array.from({ length: 100 }, (_, index) =>
+              row(index + 1, { targetProject: 'Group/Other' }),
+            )
+          : [row(7)],
+      )
+    })
+    const result = await instance.findByHead(REF.repository, 'feature/widget', SIGNAL)
+    expect(result).toEqual([REF])
+    expect(offsets).toEqual([0, 100])
+  })
+
+  it('fails cleanly when a later head-lookup page is malformed', async () => {
+    const offsets: number[] = []
+    const { instance } = provider((options) => {
+      if (options.url.includes('/tod/get-project')) return JSON.stringify({ defaultBranch: 'main' })
+      const offset = Number(new URL(options.url).searchParams.get('offset'))
+      offsets.push(offset)
+      return offset === 0
+        ? JSON.stringify(Array.from({ length: 100 }, (_, index) => row(index + 1)))
+        : JSON.stringify({ unexpected: true })
+    })
+    expect(await instance.findByHead(REF.repository, 'feature/widget', SIGNAL)).toEqual({
+      code: 'unavailable',
+      message: 'OneDev returned an invalid pull-request list',
+    })
+    expect(offsets).toEqual([0, 100])
+  })
+
+  it('stops head lookup at the ten-page safety cap', async () => {
+    const offsets: number[] = []
+    const { instance } = provider((options) => {
+      if (options.url.includes('/tod/get-project')) return JSON.stringify({ defaultBranch: 'main' })
+      const offset = Number(new URL(options.url).searchParams.get('offset'))
+      offsets.push(offset)
+      return JSON.stringify(Array.from({ length: 100 }, (_, index) => row(offset + index + 1)))
+    })
+    const result = await instance.findByHead(REF.repository, 'feature/widget', SIGNAL)
+    if (!Array.isArray(result)) throw new Error('expected references')
+    expect(offsets).toEqual([0, 100, 200, 300, 400, 500, 600, 700, 800, 900])
+    expect(result).toHaveLength(1000)
   })
 })
 

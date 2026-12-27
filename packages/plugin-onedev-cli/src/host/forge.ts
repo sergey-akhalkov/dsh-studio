@@ -39,6 +39,8 @@ const FORGE = 'onedev'
 const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 const MAX_DIFF_BYTES = 8 * 1024 * 1024
 const MAX_STATS_BYTES = 1024 * 1024
+const HEAD_LOOKUP_PAGE_SIZE = 100
+const HEAD_LOOKUP_MAX_PAGES = 10
 const MAX_ERROR_CHARS = 500
 const HOST = /^[a-z0-9.-]+(?::\d+)?$/i
 const FULL_SHA = /^[0-9a-f]{40}$|^[0-9a-f]{64}$/i
@@ -561,8 +563,9 @@ export class OneDevForgeProvider implements ForgeProvider {
   readonly #credentials: TodCredentialsProvider
   readonly #request: (options: ForgeHttpOptions) => Promise<string>
   readonly #log: (message: string) => void
-  readonly #stats = new Map<string, { additions: number; deletions: number }>()
-  readonly #statReads = new Map<string, Promise<{ additions: number; deletions: number }>>()
+  readonly #stats = new Map<string, StatsCacheEntry>()
+  readonly #statReads = new Map<string, Promise<StatsCounts>>()
+  readonly #statDesired = new Map<string, { tupleKey: string; generation: number }>()
   readonly #projects = new Map<string, number>()
   readonly status: ForgeStatusProvider
   readonly actions: ForgeActionProvider
@@ -626,26 +629,43 @@ export class OneDevForgeProvider implements ForgeProvider {
       )
       if (stringOf(recordOf(projectDetail).defaultBranch) === branch) return []
       const query = `open and "Source Branch" is "${escapeQuery(branch)}"`
-      const result = await this.#json(
-        `/tod/query-pull-requests?query=${encodeURIComponent(query)}&offset=0&count=100`,
-        signal,
-      )
-      if (!Array.isArray(result))
-        return failure('unavailable', 'OneDev returned an invalid pull-request list')
       const refs: ChangeRequestRef[] = []
-      for (const item of result) {
-        const row = recordOf(item)
-        const number = row.number
-        if (typeof number !== 'number' || !Number.isSafeInteger(number) || number <= 0) continue
-        if (stringOf(row.sourceBranch) !== branch) continue
-        if (stringOf(row.sourceProject) !== project || stringOf(row.targetProject) !== project)
-          continue
-        const status = stringOf(row.status)
-        if (status !== undefined && !status.toUpperCase().startsWith('OPEN')) continue
-        refs.push({
-          repository: { ...repository, owner: repository.owner, name: repository.name },
-          number,
+      const seenNumbers = new Set<number>()
+      const seenRawKeys = new Set<string>()
+      for (let page = 0; page < HEAD_LOOKUP_MAX_PAGES; page += 1) {
+        const offset = page * HEAD_LOOKUP_PAGE_SIZE
+        const result = await this.#json(
+          `/tod/query-pull-requests?query=${encodeURIComponent(query)}&offset=${offset}&count=${HEAD_LOOKUP_PAGE_SIZE}`,
+          signal,
+        )
+        if (!Array.isArray(result))
+          return failure('unavailable', 'OneDev returned an invalid pull-request list')
+        const rawKeys = result.map((item) => {
+          const row = recordOf(item)
+          const number = row.number
+          return typeof number === 'number' && Number.isSafeInteger(number) && number > 0
+            ? `n:${number}`
+            : `r:${JSON.stringify(item)}`
         })
+        const hasNewRaw = rawKeys.some((key) => !seenRawKeys.has(key))
+        for (const key of rawKeys) seenRawKeys.add(key)
+        for (const item of result) {
+          const row = recordOf(item)
+          const number = row.number
+          if (typeof number !== 'number' || !Number.isSafeInteger(number) || number <= 0) continue
+          if (stringOf(row.sourceBranch) !== branch) continue
+          if (stringOf(row.sourceProject) !== project || stringOf(row.targetProject) !== project)
+            continue
+          const status = stringOf(row.status)
+          if (status !== undefined && !status.toUpperCase().startsWith('OPEN')) continue
+          if (seenNumbers.has(number)) continue
+          seenNumbers.add(number)
+          refs.push({
+            repository: { ...repository, owner: repository.owner, name: repository.name },
+            number,
+          })
+        }
+        if (result.length < HEAD_LOOKUP_PAGE_SIZE || !hasNewRaw) break
       }
       return refs
     } catch (error) {
@@ -952,7 +972,7 @@ export class OneDevForgeProvider implements ForgeProvider {
             ? 'failure'
             : 'success'
     const stats = withStats
-      ? await this.#statsFor(ref, headSha, signal)
+      ? await this.#statsFor(ref, headSha, targetIdentityOf(raw), signal)
       : { additions: 0, deletions: 0 }
     const autoMerge = recordOf(raw.autoMerge)
     const baseSha = stringOf(raw.baseCommitHash)
@@ -1054,33 +1074,67 @@ export class OneDevForgeProvider implements ForgeProvider {
   async #statsFor(
     ref: ChangeRequestRef,
     headSha: string,
+    targetIdentity: string,
     signal: AbortSignal,
   ): Promise<{ additions: number; deletions: number }> {
-    const cacheKey = `${keyOf(ref)}@${headSha}`
-    const cached = this.#stats.get(cacheKey)
-    if (cached !== undefined) return cached
-    const running = this.#statReads.get(cacheKey)
+    const refKey = keyOf(ref)
+    const tupleKey = `${headSha}|${targetIdentity}`
+    const desired = this.#statDesired.get(refKey)
+    let generation: number
+    if (desired?.tupleKey === tupleKey) {
+      generation = desired.generation
+    } else {
+      generation = (desired?.generation ?? 0) + 1
+      this.#statDesired.set(refKey, { tupleKey, generation })
+      if (this.#stats.get(refKey)?.tupleKey !== tupleKey) this.#stats.delete(refKey)
+    }
+    const cached = this.#stats.get(refKey)
+    if (cached?.tupleKey === tupleKey) return cached
+    const readKey = `${refKey}@${tupleKey}#${generation}`
+    const running = this.#statReads.get(readKey)
     if (running !== undefined) return await running
-    const read = (async () => {
-      try {
-        const patch = await this.#patch(ref, signal, MAX_STATS_BYTES)
-        const counts = countPatchLines(patch)
-        this.#stats.set(cacheKey, counts)
-        return counts
-      } catch (error) {
-        throwIfCancelled(error, signal)
-        const zero = { additions: 0, deletions: 0 }
-        this.#stats.set(cacheKey, zero)
-        this.#log(
-          `OneDev Forge: pull request #${ref.number} diff statistics are unavailable: ${errorMessage(error)}`,
-        )
-        return zero
-      } finally {
-        this.#statReads.delete(cacheKey)
-      }
-    })()
-    this.#statReads.set(cacheKey, read)
-    return await read
+    const read = this.#readStats(ref, refKey, tupleKey, generation, signal)
+    this.#statReads.set(readKey, read)
+    try {
+      return await read
+    } finally {
+      if (this.#statReads.get(readKey) === read) this.#statReads.delete(readKey)
+    }
+  }
+
+  async #readStats(
+    ref: ChangeRequestRef,
+    refKey: string,
+    tupleKey: string,
+    generation: number,
+    signal: AbortSignal,
+  ): Promise<StatsCounts> {
+    try {
+      const patch = await this.#patch(ref, signal, MAX_STATS_BYTES)
+      const counts = countPatchLines(patch)
+      this.#commitStats(refKey, tupleKey, generation, { ...counts, overCap: false })
+      return counts
+    } catch (error) {
+      throwIfCancelled(error, signal)
+      const zero = { additions: 0, deletions: 0 }
+      if (isOneDevHttpError(error) && error.code === 'too-large')
+        this.#commitStats(refKey, tupleKey, generation, { ...zero, overCap: true })
+      this.#log(
+        `OneDev Forge: pull request #${ref.number} diff statistics are unavailable: ${errorMessage(error)}`,
+      )
+      return zero
+    }
+  }
+
+  #commitStats(
+    refKey: string,
+    tupleKey: string,
+    generation: number,
+    entry: StatsCounts & { overCap: boolean },
+  ): void {
+    const desired = this.#statDesired.get(refKey)
+    if (desired?.generation !== generation || desired.tupleKey !== tupleKey) return
+    this.#stats.set(refKey, { tupleKey, ...entry })
   }
 
   async #diff(
@@ -1248,6 +1302,25 @@ function countPatchLines(patch: string): { additions: number; deletions: number 
     else if (line.startsWith('-')) deletions += 1
   }
   return { additions, deletions }
+}
+
+interface StatsCounts {
+  readonly additions: number
+  readonly deletions: number
+}
+
+interface StatsCacheEntry extends StatsCounts {
+  readonly tupleKey: string
+  readonly overCap: boolean
+}
+
+function targetIdentityOf(raw: RecordValue): string {
+  const branch = stringOf(raw.targetBranch) ?? ''
+  const base = (stringOf(raw.baseCommitHash) ?? '').toLowerCase()
+  const updates = Array.isArray(raw.updates) ? raw.updates : []
+  const latest = recordOf(updates[updates.length - 1])
+  const targetHead = (stringOf(latest.targetHeadCommitHash) ?? '').toLowerCase()
+  return `${branch}|${base}|${targetHead}`
 }
 
 export { countPatchLines, hostOfOrigin, parsePullRequestUrl, parseRemote }

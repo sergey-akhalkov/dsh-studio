@@ -1,16 +1,16 @@
 ## 1. Provider resilience — packages/plugin-onedev-cli/src/host/forge.ts, packages/plugin-onedev-cli/test/forge.test.ts, packages/plugin-onedev-cli/lib/, packages/setup/node_modules/@dsh-studio/plugin-onedev-cli/, docs/plugins.md
 
-- [ ] 1.1 Retry transient statistics failures and key the cache by head and target identity.
+- [x] 1.1 Retry transient statistics failures and key the cache by head and target identity.
   - Test first: add cases in `packages/plugin-onedev-cli/test/forge.test.ts` where a transient patch failure is followed by a successful read at the same head, an over-cap patch is reused without another request, and a change in each identity component (`targetBranch`, `baseCommitHash`, `targetHeadCommitHash`) while the head stays fixed forces a reread. Also cover a target change while the previous patch read is still pending so the newer target cannot join or be overwritten by the old read, and assert the old-server fallback download carries the resolved bearer token. Expected RED: the current code caches the transient zero permanently, ignores target changes, and deduplicates only by head.
   - Implement: replace the per-head statistics map with one entry per change request carrying head, complete target identity, and either counted lines or an over-cap marker; cache only successful counts and explicit over-cap results; key in-flight reads by change request, head, and target identity; commit a result only while its tuple still matches the current desired entry via a generation guard; include `targetBranch`, optional `baseCommitHash`, and latest update `targetHeadCommitHash` in the identity.
   - Verify: `pnpm exec vitest run packages/plugin-onedev-cli/test/forge.test.ts --retry=0` passes with the new cases.
 
-- [ ] 1.2 Paginate head-branch lookup with deduplication and the 1,000-item safety cap.
+- [x] 1.2 Paginate head-branch lookup with deduplication and the 1,000-item safety cap.
   - Test first: add cases in `packages/plugin-onedev-cli/test/forge.test.ts` for matches across two pages, a short final page, a repeated raw page, ten full pages without an eleventh request, a filtered-only full page followed by a matching page, and a non-array later page failing without partial results. Expected RED: the current code requests only offset 0 and has no later-page failure path.
   - Implement: loop offsets `0, 100, ..., 900` against `query-pull-requests` with count 100; detect repetition and progress from raw page rows, stop on a short page, repeated or no-new raw page, or after ten pages; fail on any non-array page; deduplicate matches by pull-request number; keep the existing branch, project, open-state, default-branch, and fork filters on every page.
   - Verify: the same `forge.test.ts` command passes with the pagination cases.
 
-- [ ] 1.3 Document statistics retries, over-cap zero lines, and head-lookup bounds.
+- [x] 1.3 Document statistics retries, over-cap zero lines, and head-lookup bounds.
   - Edit `docs/plugins.md` in the OneDev Change requests section and its limitations paragraph to state that transient patch failures are retried, over-cap patches report `+0 −0` and reuse that result for the same head/target, and branch lookup reads up to ten pages of 100 results.
   - Verify: `pnpm exec biome check --write docs/plugins.md` and `pnpm validate:repo` pass.
 
