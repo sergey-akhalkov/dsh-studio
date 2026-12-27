@@ -10,13 +10,13 @@ Existing solutions cover parts of this need: CLI installation, a model-facing co
 curated GitHub API tools. None of the reviewed solutions combines a verified managed runtime,
 existing GitHub CLI authentication, and discovery of the full installed CLI for this setup.
 
-This is a design-only change. It defines the proposed behavior and implementation plan; it ships
-no runtime package, changes no installed configuration, and makes no implementation or validation
-completion claim. All implementation tasks remain unchecked.
+The design was reviewed before implementation. The package, tools, setup integration, tests, and
+documentation are now implemented in this change; verification evidence is recorded in `design.md`
+and `tasks.md`. Only the final integration-gate, archive, and release items remain open.
 
 ## What Changes
 
-- Design the Host-only `@dsh-studio/plugin-github-cli` package at
+- Add the Host-only `@dsh-studio/plugin-github-cli` package at
   `packages/plugin-github-cli`, with row `dsh-studio-github-cli`.
 - Manage a private, checksum-verified GitHub CLI runtime using official `cli/cli` releases,
   atomic activation, retained working versions, shared-cache locking, and background updates.
@@ -29,7 +29,7 @@ completion claim. All implementation tasks remain unchecked.
   and practical workflows.
 - Define explicit `writePolicy: allow | ask | deny`, with `allow` in setup defaults, credential
   exclusions, bounded execution, and DSH confinement.
-- Plan a full-lifecycle multi-session test: concurrent tool calls, shared runtime refresh,
+- Cover a full-lifecycle multi-session test: concurrent tool calls, shared runtime refresh,
   cancellation, plugin replacement, and disposal without leaked handlers or PATH entries.
 
 ## Capabilities
@@ -41,12 +41,12 @@ completion claim. All implementation tasks remain unchecked.
 
 ### Modified Capabilities
 
-None. Future implementation adds setup composition entries but does not change the documented
+None. The implementation adds setup composition entries but does not change the documented
 contracts of existing plugins.
 
 ## Impact
 
-Future implementation will touch:
+The implementation touches:
 
 - `packages/plugin-github-cli/**`: manifest, Host code, fragment, metadata, icon, skill, and tests.
 - `tsconfig.json`, `pnpm-lock.yaml`, and `packages/setup/defaults.yml`.
@@ -57,5 +57,5 @@ Future implementation will touch:
 Existing issue-triage, session-retro, and backlog consumers that invoke `gh` directly may benefit
 from the process PATH. Their code and authorization behavior are outside this change.
 
-No Client half, settings page, route, or MCP server is proposed. Main-spec synchronization and
-archive follow implementation; this design-only pass leaves `openspec/specs/` unchanged.
+No Client half, settings page, route, or MCP server is included. Main-spec synchronization is
+recorded in `openspec/specs/github-cli/spec.md`; archive and release remain open in `tasks.md`.

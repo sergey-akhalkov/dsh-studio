@@ -3,8 +3,10 @@
 ## Context and scope
 
 The design baseline is setup version `11.0.0-rc31` and supported DSH `0.4.0-rc.1`.
-This change contains design artifacts only. The runtime, tool contracts, tests, and integration
-below describe future implementation.
+The design was reviewed before implementation. The runtime, tool contracts, tests, and integration
+described below are implemented in this change; actual verification evidence is recorded under
+Testing and verification, and the remaining integration-gate, archive, and release work is tracked
+in `tasks.md`.
 
 The owner wants both dependable `gh` availability and immediate model awareness of GitHub
 capabilities. Installing a binary alone does not provide discovery or authentication onboarding;
@@ -418,6 +420,27 @@ After implementation inputs are stable, build and run the narrow suites once, th
 batch gate, generation drift, repository validation, and composition/installer checks appropriate
 to changed setup inputs. Record actual commands, results, and commits; do not infer passing checks
 from this design.
+
+### Implementation verification (2026-12-27)
+
+- Narrow suite after commit `2aed954c9`: `pnpm exec vitest run packages/plugin-github-cli/test`
+  passed 13 files and 84 tests.
+- Real runtime smoke: the built manager downloaded the official `gh 2.108.0` release from
+  `cli/cli`, verified its checksum and version, and activated it in an isolated `.tmp` cache;
+  `gh --version` reported `gh version 2.108.0 (2026-12-16)`.
+- Repository checks passed: `pnpm typecheck`, Biome, `openspec validate
+  add-github-cli-plugin --strict`, `openspec validate --specs` (27/27; `github-cli` strict-clean),
+  `pnpm gen:check` (868 generated files match), `pnpm validate:repo` (1951 files, no problems),
+  `pnpm validate:composition`, `pnpm validate:installer`, and `pnpm build` followed by
+  `git diff --exit-code`.
+- The full `pnpm verify:changed` ran all 249 selected test files because the root `tsconfig.json`
+  change is a shared input. All 84 `github-cli` tests passed, but seven files in unrelated
+  modules failed: OpenSpec panel, backlog dependency/release-tree/command, observability
+  aggregate/signal-map, and weekly-git-cleanup prompt fixture. Those modules and fixtures are not
+  changed by this change. Task 8.2 therefore stays open; archive waits on that gate and authorized
+  review.
+- The accepted requirement set was synced into `openspec/specs/github-cli/spec.md` in commit
+  `d8088fc0b`. The live profile was not modified and no release was performed.
 
 ## Deferred work
 
