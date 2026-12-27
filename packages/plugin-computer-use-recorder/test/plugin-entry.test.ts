@@ -36,7 +36,6 @@ describe('recorder Host entry', () => {
             },
           }
         }
-        if (service === 'connection') return { requestRejection: () => undefined }
         return undefined
       },
       on() {
@@ -53,9 +52,10 @@ describe('recorder Host entry', () => {
     expect((routes[0] as { path: string }).path).toBe(
       '/plugins/dsh-studio-computer-use-recorder/report',
     )
+    expect((routes[0] as { auth: string }).auth).toBe('required')
   })
 
-  it('remains loadable without webServer or connection (headless/Web host)', () => {
+  it('remains loadable without webServer (headless host)', () => {
     const tools: unknown[] = []
     const providers: unknown[] = []
     apply(
@@ -88,5 +88,55 @@ describe('recorder Host entry', () => {
     )
     expect(tools).toHaveLength(1)
     expect(providers).toHaveLength(1)
+  })
+
+  it('registers the report route when webServer mounts after the recorder', () => {
+    const routes: unknown[] = []
+    let deferred: ((serviceCtx: unknown) => void) | undefined
+    const webServer = {
+      getOrigin: () => 'http://127.0.0.1',
+      register(route: unknown) {
+        routes.push(route)
+        return () => undefined
+      },
+    }
+    const base = {
+      logger: { warn: () => undefined },
+      effect(callback: () => (() => void) | void) {
+        callback()
+        return () => undefined
+      },
+      tools: {
+        register() {
+          return () => undefined
+        },
+      },
+      skills: {
+        registerProvider() {
+          return () => undefined
+        },
+      },
+      get() {
+        return undefined
+      },
+      inject(services: string[], callback: (serviceCtx: unknown) => void) {
+        expect(services).toEqual(['webServer'])
+        deferred = callback
+        return () => undefined
+      },
+      on() {
+        return () => undefined
+      },
+    }
+    apply(base as never, {})
+    expect(routes).toHaveLength(0)
+    deferred?.({
+      effect: base.effect,
+      get(service: string) {
+        return service === 'webServer' ? webServer : undefined
+      },
+    })
+    expect(routes).toHaveLength(1)
+    expect((routes[0] as { auth: string }).auth).toBe('required')
   })
 })

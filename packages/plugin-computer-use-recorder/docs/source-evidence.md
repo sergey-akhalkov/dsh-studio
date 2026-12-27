@@ -31,8 +31,8 @@ the supported engine floor remains the repository `dsh.json` range.
   the `sessions.list` main-view retention fallback.
 - It reports only geometry/health metadata (no pixels, no native handles) to
   `POST /plugins/dsh-studio-computer-use-recorder/report`.
-- The Host registers that route only when both `webServer` and `connection` are available, and rejects
-  requests using `connection.requestRejection({ headers })` before parsing or storing a report.
+- The Host registers that route when `webServer` is available and uses its default required
+  authentication, so an unauthenticated request is refused before parsing or storing a report.
 - Reports are bounded (256 KiB body, 32 previews), expire after the 1 s lease, and are accepted only
   with protocol version 1. A missing service, missing binding or missing fresh report makes recording
   unavailable rather than adding a DSH patch or a capture fallback.

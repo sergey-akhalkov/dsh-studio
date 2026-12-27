@@ -26,10 +26,10 @@ main-view retention. It posts a bounded JSON report to:
 
 `POST /plugins/dsh-studio-computer-use-recorder/report`
 
-The Host registers this route only with `webServer` and `connection` present, requires same-origin authenticated
-request headers through `connection.requestRejection`, rejects bodies above 256 KiB and accepts at most 32 previews.
-Reports expire after the 1 s lease. They contain no pixels, no native handles, no titles beyond the panel's own
-accessible label and no executable paths.
+The Host registers this route only when `webServer` is present, with the web server's default authenticated
+access (`auth: 'required'`), which admits requests carrying DSH's live browser credential. It rejects bodies
+above 256 KiB and accepts at most 32 previews. Reports expire after the 1 s lease. They contain no pixels,
+no native handles, no titles beyond the panel's own accessible label and no executable paths.
 
 ## Geometry and chrome policy
 

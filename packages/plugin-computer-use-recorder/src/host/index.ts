@@ -24,10 +24,6 @@ interface WebServerLike {
   getOrigin(): string
 }
 
-interface ConnectionLike {
-  requestRejection(request: { headers: IncomingMessage['headers'] }): 401 | 403 | undefined
-}
-
 function json(res: ServerResponse, status: number, value: unknown): void {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -78,6 +74,35 @@ function dshVersion(): string {
   }
 }
 
+function registerReportRoute(ctx: Context, webServer: WebServerLike, reports: ReportStore): void {
+  const route: WebRoute = {
+    kind: 'exact',
+    path: REPORT_PATH,
+    auth: 'required',
+    handler: async (req, res) => {
+      if (req.method !== 'POST') {
+        res.writeHead(405, { allow: 'POST' })
+        res.end()
+        return
+      }
+      try {
+        const body = await readBody(req, 256 * 1024)
+        const report = parseReport(JSON.parse(body) as unknown)
+        if (!report) {
+          json(res, 400, { error: 'Invalid preview report' })
+          return
+        }
+        reports.ingest(report as ClientReport, Date.now())
+        res.writeHead(204)
+        res.end()
+      } catch (error) {
+        json(res, 400, errorView(error))
+      }
+    },
+  }
+  ctx.effect(() => webServer.register(route))
+}
+
 /** Register the recorder tool, lazy skill, preview report sink, and lifecycle cleanup. */
 export function apply(ctx: Context, rawConfig?: unknown): void {
   let config: RecordingConfig
@@ -108,38 +133,15 @@ export function apply(ctx: Context, rawConfig?: unknown): void {
     on?: (event: string, listener: (...args: any[]) => void) => () => void
   }
   const webServer = context.get?.('webServer') as WebServerLike | undefined
-  const connection = context.get?.('connection') as ConnectionLike | undefined
-  if (webServer && connection) {
-    const route: WebRoute = {
-      kind: 'exact',
-      path: REPORT_PATH,
-      handler: async (req, res) => {
-        if (req.method !== 'POST') {
-          res.writeHead(405, { allow: 'POST' })
-          res.end()
-          return
-        }
-        const rejection = connection.requestRejection({ headers: req.headers })
-        if (rejection !== undefined) {
-          json(res, rejection, { error: rejection === 401 ? 'Unauthorized' : 'Forbidden' })
-          return
-        }
-        try {
-          const body = await readBody(req, 256 * 1024)
-          const report = parseReport(JSON.parse(body) as unknown)
-          if (!report) {
-            json(res, 400, { error: 'Invalid preview report' })
-            return
-          }
-          reports.ingest(report as ClientReport, Date.now())
-          res.writeHead(204)
-          res.end()
-        } catch (error) {
-          json(res, 400, errorView(error))
-        }
-      },
-    }
-    ctx.effect(() => webServer.register(route))
+  if (webServer) {
+    registerReportRoute(ctx, webServer, reports)
+  } else if (typeof ctx.inject === 'function') {
+    ctx.inject(['webServer'], (serviceCtx) => {
+      const late = (serviceCtx as Context & { get?: (name: string) => unknown }).get?.(
+        'webServer',
+      ) as WebServerLike | undefined
+      if (late) registerReportRoute(serviceCtx, late, reports)
+    })
   }
   if (typeof context.on === 'function') {
     const turnEnd = context.on(
