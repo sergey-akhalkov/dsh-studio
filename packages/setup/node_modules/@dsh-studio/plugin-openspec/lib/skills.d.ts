@@ -20,6 +20,7 @@ export declare class OpenSpecSkills {
     private readonly abort;
     private readonly cacheDir;
     private readonly guidance;
+    private readonly exploreGuidance;
     private readonly log;
     private readonly runner;
     constructor(options: {

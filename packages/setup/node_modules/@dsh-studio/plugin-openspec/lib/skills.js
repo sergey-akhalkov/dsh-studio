@@ -26,10 +26,15 @@ const GUIDANCE_SKILLS = new Set([
     'openspec-propose',
     'openspec-update-change',
 ]);
+const EXPLORE_SKILL = 'openspec-explore';
 const ASSET_CANDIDATES = {
     delivery: [
         new URL('../assets/guidance/delivery-guidance.md', import.meta.url),
         new URL('../../assets/guidance/delivery-guidance.md', import.meta.url),
+    ],
+    explore: [
+        new URL('../assets/guidance/explore-context.md', import.meta.url),
+        new URL('../../assets/guidance/explore-context.md', import.meta.url),
     ],
     delegation: [
         new URL('../assets/guidance/change-delegation.md', import.meta.url),
@@ -202,6 +207,7 @@ export class OpenSpecSkills {
     abort = new AbortController();
     cacheDir;
     guidance;
+    exploreGuidance;
     log;
     runner;
     constructor(options) {
@@ -209,6 +215,7 @@ export class OpenSpecSkills {
         this.log = options.log;
         this.runner = options.runner ?? runProcess;
         this.guidance = readGuidance({ key: 'delivery', label: 'delivery-guidance.md' });
+        this.exploreGuidance = readGuidance({ key: 'explore', label: 'explore-context.md' });
         this.catalog = loadCachedCatalog(options.cacheDir);
     }
     sync(selection) {
@@ -285,7 +292,7 @@ export class OpenSpecSkills {
                         kind: 'directory',
                         path: dirname(skill.file).replaceAll('\\', '/'),
                     },
-                    content: `${stripFrontmatter(raw)}${GUIDANCE_SKILLS.has(skill.name) ? `\n\n${this.guidance}` : ''}${adapterNote(catalog.version)}`,
+                    content: `${stripFrontmatter(raw)}${GUIDANCE_SKILLS.has(skill.name) ? `\n\n${this.guidance}` : ''}${skill.name === EXPLORE_SKILL ? `\n\n${this.exploreGuidance}` : ''}${adapterNote(catalog.version)}`,
                 };
             },
         };
