@@ -27,34 +27,34 @@
 
 **Owns:** `packages/plugin-openspec/**`
 
-- [ ] 2.1 Add the single delivery guidance. Test first: add content assertions in
+- [x] 2.1 Add the single delivery guidance. Test first: add content assertions in
   `packages/plugin-openspec/test/skill-provider.test.ts` requiring
   `assets/guidance/delivery-guidance.md`, scope and consent, independent review before human
   handoff, lane review tasks, review records, conformance, integration review, shared-contract
   freeze and worker dispatch, TDD/task shape, worktree, GIF and PR, with no Workflows identifier
   and at most 8,192 bytes; run the test and expect FAIL because the asset is missing. Then add the
   asset and its budget/content checks and rerun the focused test until PASS.
-- [ ] 2.2 Wire delivery guidance and remove task-lanes. Test first: update provider and manifest
+- [x] 2.2 Wire delivery guidance and remove task-lanes. Test first: update provider and manifest
   tests to expect delivery guidance on propose, update and apply, no guidance on Explore/sync/
   archive, no `task-lanes.md`, and the new asset listed in the manifest; run the tests and expect
   FAIL on the old wiring. Then replace the task-lanes asset and wiring, update the package manifest
   and guidance tests, and rerun `pnpm exec vitest run
   packages/plugin-openspec/test/skill-provider.test.ts packages/plugin-openspec/test/budget.test.ts`
   until PASS.
-- [ ] 2.3 Rewrite the always-on change-delegation pointer. Test first: update
+- [x] 2.3 Rewrite the always-on change-delegation pointer. Test first: update
   `change-delegation.test.ts` and `budget.test.ts` to require lead authorship, a fresh non-author
   reviewer, secret redaction, suspension, no Workflows, and at most 800 bytes and 200 estimated
   tokens; run the tests and expect FAIL on the old section. Then rewrite
   `assets/guidance/change-delegation.md` and the relevant tests, and rerun the focused tests until
   PASS.
-- [ ] 2.4 Remove Workflows review integration from the panel. Test first: update
+- [x] 2.4 Remove Workflows review integration from the panel. Test first: update
   `archive-route.test.ts`, `change-list.test.ts`, `change-detail.test.ts` and `panel.test.ts` to
   expect no `workflowsReviewStatus`/`workflowsArchiveGate`, no review fields/click prompts/live
   states/readiness percentage, and archive authorized by completed tasks only; run the tests and
   expect FAIL on the old code. Then remove the host service reads, gate and rollback journal, the
   client review UI and computations, and update tests until `pnpm exec vitest run
   packages/plugin-openspec/test` passes.
-- [ ] 2.5 Lane review: fresh read-only reviewer covers 2.1–2.4; record `reviews/lane-2.md`; PASS
+- [x] 2.5 Lane review: fresh read-only reviewer covers 2.1–2.4; record `reviews/lane-2.md`; PASS
   is required before merging this lane.
 
 ## 3. Runtime consumers of Workflows
