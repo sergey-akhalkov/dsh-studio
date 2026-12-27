@@ -234,3 +234,23 @@ this change does not modify `tools/pre-execute`, tool-result, or agent hooks.
 After implementation inputs are stable, run build/generation, affected-module checks,
 generated drift checks, and applicable setup validators. Do not write to a live
 profile or perform a release.
+
+## Implementation verification
+
+Implemented and verified on 2026-12-27 in commit `724aa09d3e12f1111667fa7538a1bfc49d934f28`
+on branch `add-onedev-cli-plugin`.
+
+- `pnpm exec vitest run packages/plugin-onedev-cli/test`: 15 files, 125 tests passed.
+- `pnpm verify:changed`: passed; static checks and 256 test files with 4427 passed,
+  3 skipped.
+- `pnpm gen:check`: 888 generated files match; `pnpm validate:repo`: 2007 files scanned,
+  no problems.
+- `pnpm validate:composition` and `pnpm validate:installer`: passed.
+- `openspec validate add-onedev-cli-settings-ui --strict`: valid.
+- `pnpm build`: 26 packages built and 7 Client bundles written.
+
+Remaining limitations: native secret redaction is not encryption at rest; the terminal
+fallback stores its token in the plaintext tod config file; no token retrieval or
+deletion control was added. No release, push, live-profile rollout, or Host restart was
+performed. UI behavior was verified through a component harness and the built Client
+loader test, not through a live browser session.

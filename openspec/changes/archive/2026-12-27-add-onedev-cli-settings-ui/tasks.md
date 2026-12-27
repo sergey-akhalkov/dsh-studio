@@ -1,5 +1,8 @@
 # Tasks
 
+All tasks are complete. Evidence is recorded in `design.md` under Implementation
+verification and in commit `724aa09d3e1`.
+
 ## 1. Confirm contracts
 
 - [x] 1.1 Review native form, secret projection, volatile reference, and Client registration contracts against Telegram and installed DSH documentation.
