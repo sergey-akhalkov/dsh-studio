@@ -55,10 +55,10 @@ No checked item or runtime validation result is implied by these artifacts.
 
 ## 8. Verify implementation and close out
 
-- [ ] 8.1 Run the narrow plugin suites with `pnpm exec vitest run packages/plugin-github-cli/test` against built logic and isolated fixtures; record actual command results and commit identity when marking behavior complete.
+- [x] 8.1 Run the narrow plugin suites with `pnpm exec vitest run packages/plugin-github-cli/test` against built logic and isolated fixtures; record actual command results and commit identity when marking behavior complete.
 - [ ] 8.2 Run affected repository integration suites and `pnpm verify:changed` at the configured pool; run checks after implementation stabilizes and rerun only failures or checks affected by later edits.
-- [ ] 8.3 Run `pnpm gen:check`, `pnpm validate:repo`, `pnpm validate:composition`, and `pnpm validate:installer` for the setup integration; verify committed build/generation output is reproducible and record evidence.
-- [ ] 8.4 Validate `add-github-cli-plugin` with the repository's OpenSpec strict validation command; reconcile implemented behavior with the design and delta scenarios.
+- [x] 8.3 Run `pnpm gen:check`, `pnpm validate:repo`, `pnpm validate:composition`, and `pnpm validate:installer` for the setup integration; verify committed build/generation output is reproducible and record evidence.
+- [x] 8.4 Validate `add-github-cli-plugin` with the repository's OpenSpec strict validation command; reconcile implemented behavior with the design and delta scenarios.
 - [ ] 8.5 After implementation verification, sync the delta into `openspec/specs/github-cli/spec.md` and archive according to the OpenSpec workflow; leave the main spec unchanged during the design-only pass.
 - [ ] 8.6 For a subsequently authorized release, follow `docs/releasing.md`: prepare a new shared version, run the required release gate without bypasses, inspect/stage the intended diff, commit, push, and verify CI/release/index results.
 - [ ] 8.7 After a green release, run `pnpm dogfood`, back up profile files, apply the released commit through in-process `plugin_manager`, and verify version/bundle under the required live-write authorization; do not restart/reload the host or run `install.ps1` from a hosted shell.
