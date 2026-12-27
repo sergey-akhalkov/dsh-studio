@@ -363,6 +363,15 @@ const PROCEDURES = new Map([
         steps: REPO_STEPS,
     },
     {
+        row: 'dsh-notify-me',
+        documents: [
+            docPin(DSH_JSON, 'github:chromoany/dsh-notify-me#', '"'),
+            docPin(INSTALL_PS1, 'github:chromoany/dsh-notify-me#', "'"),
+        ],
+        inventory: [inventoryPin('dsh-notify-me', 'pinned: ')],
+        steps: REPO_STEPS,
+    },
+    {
         row: 'hindsight-package',
         documents: [
             jsonPin('packages/plugin-hindsight/package.json', '@vectorize-io/hindsight-coding-agents'),
