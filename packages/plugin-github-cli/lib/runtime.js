@@ -578,7 +578,10 @@ export class GhRuntimeManager {
             this.#timer = setTimeout(() => { void run(); }, delay);
             this.#timer.unref();
         };
-        void run();
+        void run().catch((error) => {
+            if (!this.#disposed)
+                this.#log(`GitHub CLI refresh scheduler failed: ${redactSecrets(String(error))}`);
+        });
     }
     /** Stop timers and abort any in-flight download, keeping installed files. */
     async dispose() {

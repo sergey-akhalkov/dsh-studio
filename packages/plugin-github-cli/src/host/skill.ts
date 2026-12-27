@@ -1,5 +1,6 @@
+import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { SkillCandidate, SkillProvider } from '@deepseek-ai/dsh-skill'
 
@@ -9,7 +10,10 @@ const PROVIDER_NAME = 'dsh-studio-github-cli'
 /** Bundled skill rank from @deepseek-ai/dsh-skill, kept runtime-dependency free. */
 const BUNDLED_SKILL_RANK = 600
 
-const assetsDirectory = fileURLToPath(new URL('../assets', import.meta.url))
+const moduleDirectory = dirname(fileURLToPath(import.meta.url))
+const assetsDirectory = existsSync(join(moduleDirectory, '..', 'assets'))
+  ? join(moduleDirectory, '..', 'assets')
+  : join(moduleDirectory, '..', '..', 'assets')
 const skillDirectory = join(assetsDirectory, 'github-cli')
 const skillFile = join(skillDirectory, 'SKILL.md')
 

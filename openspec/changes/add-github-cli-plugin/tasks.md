@@ -20,30 +20,30 @@ No checked item or runtime validation result is implied by these artifacts.
 
 ## 3. Implement process PATH and lifecycle ownership
 
-- [ ] 3.1 Implement `pathMode: process | none` with process-level contribution ownership, activation replacement, and preservation of pre-existing/unrelated PATH entries; test multiple plugin owners and explicit override behavior.
-- [ ] 3.2 Implement disposal of registrations, timers, locks, downloads, and active subprocesses while retaining runtimes/authentication; test disable, replacement, and repeated disposal.
-- [ ] 3.3 Add the full-lifecycle multi-session fixture: simultaneous status/help/run, shared refresh, cancellation, replacement, and one remaining owner; assert no leaked handlers, tools, children, timers, or PATH contributions.
+- [x] 3.1 Implement `pathMode: process | none` with process-level contribution ownership, activation replacement, and preservation of pre-existing/unrelated PATH entries; test multiple plugin owners and explicit override behavior.
+- [x] 3.2 Implement disposal of registrations, timers, locks, downloads, and active subprocesses while retaining runtimes/authentication; test disable, replacement, and repeated disposal.
+- [x] 3.3 Add the full-lifecycle multi-session fixture: simultaneous status/help/run, shared refresh, cancellation, replacement, and one remaining owner; assert no leaked handlers, tools, children, timers, or PATH contributions.
 
 ## 4. Implement sanitized authentication and onboarding
 
-- [ ] 4.1 Implement fixed read-only status checks and version-aware `--no-refresh` support in the authentication adapter; test structured auth failure despite exit zero and network failure distinct from invalid credentials.
-- [ ] 4.2 Implement the allowlisted status projection, credential-source categories, managed/system comparison, freshness, and unavailable-runtime diagnostics; test that raw auth output and fixture secrets never reach results or plugin diagnostics.
-- [ ] 4.3 Render correctly quoted owner-terminal web-login instructions using the selected executable and validated hostname; test preservation of account selection and reporting of plaintext fallback without enabling insecure storage.
+- [x] 4.1 Implement fixed read-only status checks and version-aware `--no-refresh` support in the authentication adapter; test structured auth failure despite exit zero and network failure distinct from invalid credentials.
+- [x] 4.2 Implement the allowlisted status projection, credential-source categories, managed/system comparison, freshness, and unavailable-runtime diagnostics; test that raw auth output and fixture secrets never reach results or plugin diagnostics.
+- [x] 4.3 Render correctly quoted owner-terminal web-login instructions using the selected executable and validated hostname; test preservation of account selection and reporting of plaintext fallback without enabling insecure storage.
 
 ## 5. Implement tools and execution policy
 
-- [ ] 5.1 Register exactly `gh_status`, `gh_help`, and `gh_run` with routing descriptions and the shared visible guidance; test registration, visibility, and teardown.
-- [ ] 5.2 Implement installed help discovery, command-path validation, bounded pagination, and executable/version cache invalidation; test root/nested help and activation changes.
-- [ ] 5.3 Implement fixed-binary argv execution, workspace-relative cwd, validated host/repository context, closed stdin, and non-interactive environment controls; test literal argv fidelity, conflicting targets, and interactive-command refusal.
-- [ ] 5.4 Integrate DSH confinement and file-effect checks for cwd, `@file`, `--input`, output paths, and local repository operations; test refusal when confinement cannot be preserved.
-- [ ] 5.5 Implement conservative command/API classification and `allow | ask | deny` through the supported monotonic guard path; test field-implied POST, GraphQL mutations, unknown commands/options, `ask` with approval `never`, missing answerers, and stricter pre-existing denials.
-- [ ] 5.6 Implement credential exclusions and safe diagnostic redaction at the execution boundary; test short/long/attached/repeated flag variants, token headers, credential-helper output, login/logout/account changes, secret setting, and indirection handling while preserving eligible `secret list` and `ssh-key list`.
-- [ ] 5.7 Implement enforced deadlines, cancellation, bounded capture/return, byte counts, truncation metadata, and excess-output draining; test that output overflow does not kill a mutation, truncated JSON stays text, and timeout/cancel never triggers automatic replay.
+- [x] 5.1 Register exactly `gh_status`, `gh_help`, and `gh_run` with routing descriptions and the shared visible guidance; test registration, visibility, and teardown.
+- [x] 5.2 Implement installed help discovery, command-path validation, bounded pagination, and executable/version cache invalidation; test root/nested help and activation changes.
+- [x] 5.3 Implement fixed-binary argv execution, workspace-relative cwd, validated host/repository context, closed stdin, and non-interactive environment controls; test literal argv fidelity, conflicting targets, and interactive-command refusal.
+- [x] 5.4 Integrate DSH confinement and file-effect checks for cwd, `@file`, `--input`, output paths, and local repository operations; test refusal when confinement cannot be preserved.
+- [x] 5.5 Implement conservative command/API classification and `allow | ask | deny` through the supported monotonic guard path; test field-implied POST, GraphQL mutations, unknown commands/options, `ask` with approval `never`, missing answerers, and stricter pre-existing denials.
+- [x] 5.6 Implement credential exclusions and safe diagnostic redaction at the execution boundary; test short/long/attached/repeated flag variants, token headers, credential-helper output, login/logout/account changes, secret setting, and indirection handling while preserving eligible `secret list` and `ssh-key list`.
+- [x] 5.7 Implement enforced deadlines, cancellation, bounded capture/return, byte counts, truncation metadata, and excess-output draining; test that output overflow does not kill a mutation, truncated JSON stays text, and timeout/cancel never triggers automatic replay.
 
 ## 6. Package the skill and documentation
 
-- [ ] 6.1 Add the on-demand `github-cli` skill under package assets and register its provider; include the major-capability quick map, help-first discovery, JSON/jq, pagination, targeting, PR review, Actions, login, and uncertain-write recovery.
-- [ ] 6.2 Test skill asset publication and provider lifecycle; verify that no separate always-on prompt section is registered.
+- [x] 6.1 Add the on-demand `github-cli` skill under package assets and register its provider; include the major-capability quick map, help-first discovery, JSON/jq, pagination, targeting, PR review, Actions, login, and uncertain-write recovery.
+- [x] 6.2 Test skill asset publication and provider lifecycle; verify that no separate always-on prompt section is registered.
 - [ ] 6.3 Add the README plugin row and update `docs/plugins.md` and `docs/install.md` with runtime selection, owner login, process PATH limits, write policy, approval limitations, offline behavior, and deferred scope.
 - [ ] 6.4 Run `pnpm exec biome check --write <touched-markdown-files>` after documentation edits and inspect the resulting diff.
 
