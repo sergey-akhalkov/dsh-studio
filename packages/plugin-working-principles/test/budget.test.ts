@@ -6,24 +6,20 @@ const contract = readFileSync(
   'utf8',
 )
 
-describe('working contract after the goal-loop simplification', () => {
-  it('stays within the reviewed section budget', () => {
-    expect(Buffer.byteLength(contract, 'utf8')).toBeLessThan(6_000)
+describe('working-principles fallback contract', () => {
+  it('stays within the shortened fallback budget', () => {
+    expect(Buffer.byteLength(contract, 'utf8')).toBeLessThanOrEqual(1200)
   })
 
-  it('describes the loop without the removed reviewer stack or checkpoint protocol', () => {
-    expect(contract).toContain('{{goal_creation_policy}}')
-    expect(contract).toContain('{{goal_default_on_pending}}{{goal_pending_policy}}')
-    expect(contract).toContain('{{goal_completion_policy}}')
+  it('contains only fallback rules, not removed OpenSpec or goal procedures', () => {
+    expect(contract).toContain('active workflow')
+    expect(contract).toContain("Stay within the user's request")
+    expect(contract).toContain('observed result')
+    expect(contract).toContain('isolated worktree')
+    expect(contract).not.toContain('workflows(')
+    expect(contract).not.toContain('job_output')
+    expect(contract).not.toContain('goal_creation_policy')
     expect(contract).not.toContain('work_checkpoint')
-    expect(contract).not.toContain('goal-continuity')
-    expect(contract).not.toContain('Goal Controller')
-    expect(contract).not.toContain('goal_controller_propose_completion')
-  })
-
-  it('requires independent validation and following the returned plan', () => {
-    expect(contract).toContain('only a proposal for an independent validator')
-    expect(contract).toContain('A rejected stop returns a concrete continuation plan')
-    expect(contract).toContain('Only the user can pause or stop the goal')
+    expect(contract).not.toContain('one initial review')
   })
 })
