@@ -52,10 +52,28 @@ a task, edit any file, or archive a change that is not complete.
 - **WHEN** the workspace reports no changes
 - **THEN** the empty state offers the Explore and Propose actions, both of which fill their composer draft without submitting
 
+#### Scenario: Browsing has no write side effects
+
+- **WHEN** the user browses changes, archives, capabilities, artifacts, and history or closes the panel
+- **THEN** no workspace file changes and no CLI command that writes project data is run
+- **AND** observing context status does not invoke context validation or synchronization
+
 #### Scenario: Nothing else mutates
 
 - **WHEN** the user browses changes, archived changes, capabilities, and history, and closes the panel
 - **THEN** no workspace file changes and no OpenSpec command that writes is run
+
+#### Scenario: Authorized completed-change Archive
+
+- **WHEN** the user clicks Archive for a completed change and the Host confirms authorization,
+  current artifacts, and the retained safety conditions
+- **THEN** the guarded archive operation may execute once
+- **AND** the panel invalidates affected workspace data after success
+
+#### Scenario: Archive is ineligible
+
+- **WHEN** a change is incomplete or its required authorization, artifacts, or safety conditions are missing
+- **THEN** the Host rejects the archive request before the write command runs
 
 ### Requirement: Change-card actions
 

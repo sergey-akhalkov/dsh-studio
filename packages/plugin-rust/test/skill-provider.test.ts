@@ -80,7 +80,7 @@ const expectedAdapterNote = [
   '',
   '---',
   '',
-  'DeepSeek Harness adapter: this Rust Playbook skill ships inside @dsh-studio/plugin-rust as first-party guidance adapted for this Harness; it is not pinned upstream text. Its detailed references are `references/cargo-workflows.md` and `references/std-replacements.md` in the same package.',
+  'DeepSeek Harness adapter: this Rust playbook skill ships inside @dsh-studio/plugin-rust as first-party guidance adapted for this Harness; it is not pinned upstream text. Its detailed references are `references/cargo-workflows.md` and `references/std-replacements.md` in the same package.',
 ].join('\n')
 
 describe('rust plugin', () => {
@@ -120,9 +120,9 @@ describe('rust plugin', () => {
     )
   })
 
-  it('names the market card Rust Playbook', () => {
-    expect(marketMeta.meta.title).toBe('Rust Playbook')
-    expect(marketMeta.meta.description).toContain('Rust Playbook')
+  it('names the market card Rust playbook', () => {
+    expect(marketMeta.meta.title).toBe('Rust playbook')
+    expect(marketMeta.meta.description).toContain('Rust playbook')
   })
 
   it('keeps the playbook assets within their compact byte budget', () => {

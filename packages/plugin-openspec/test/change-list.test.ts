@@ -4,22 +4,36 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join, sep } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
-  archiveWorkspaceChange,
-  cliOnPath,
   commitFor,
   commitWebBase,
   GIT_MAX_OUTPUT_BYTES,
   GIT_TIMEOUT_MS,
   LIST_TIMEOUT_MS,
-  listWorkspaceChanges,
   MALFORMED_MESSAGE,
   MISSING_CLI_MESSAGE,
   NO_LOCAL_ROOT_MESSAGE,
   proposalWhy,
   readGitLog,
+  archiveWorkspaceChange as runArchiveWorkspaceChange,
+  listWorkspaceChanges as runListWorkspaceChanges,
   TIMEOUT_MESSAGE,
 } from '../src/host/change-list.ts'
+import { invalidateOpenSpecCli, withOpenSpecCli } from '../src/host/cli-context.ts'
 import { CHANGES_ROUTE, registerChangeRoute, SPECS_ROUTE } from '../src/host/index.ts'
+import { testContextStatus, testRuntime } from './helpers/runtime.ts'
+
+const SELECTION = {
+  executable: process.execPath,
+  version: '2.4.2',
+  source: 'managed' as const,
+  generation: 1,
+}
+
+const listWorkspaceChanges = (...args: Parameters<typeof runListWorkspaceChanges>) =>
+  withOpenSpecCli(SELECTION, () => runListWorkspaceChanges(...args))
+
+const archiveWorkspaceChange = (workspace: string, name: string) =>
+  withOpenSpecCli(SELECTION, () => runArchiveWorkspaceChange(workspace, name))
 
 const { spawnMock, execFileMock, readdirMock, readFileMock, actualFs } = vi.hoisted(() => ({
   spawnMock: vi.fn(),
@@ -74,15 +88,6 @@ function temporaryDirectory(prefix: string): string {
 function workspace(withRoot: boolean): string {
   const directory = temporaryDirectory('openspec-workspace-')
   if (withRoot) mkdirSync(join(directory, 'openspec'))
-  return directory
-}
-
-/** A PATH that resolves the CLI under either platform branch. */
-function cliPath(): string {
-  const directory = temporaryDirectory('openspec-bin-')
-  writeFileSync(join(directory, 'openspec'), '')
-  // Match the stubbed PATHEXT casing so discovery works on case-sensitive filesystems.
-  writeFileSync(join(directory, 'openspec.CMD'), '')
   return directory
 }
 
@@ -234,8 +239,6 @@ readFileMock.mockImplementation((...args: unknown[]) =>
 
 beforeEach(() => {
   vi.clearAllMocks()
-  vi.stubEnv('PATH', cliPath())
-  vi.stubEnv('PATHEXT', '.CMD')
   // Git is optional: every unconfigured read behaves like a non-repository.
   execFileMock.mockImplementation(
     (_file: string, _args: string[], _options: unknown, callback: (error: Error) => void) => {
@@ -342,20 +345,14 @@ describe('openspec change list', () => {
       commit: { short: 'def5678' },
     })
     expect(spawnMock.mock.calls[0]?.[2]).toMatchObject({ cwd })
-    expect(spawnMock.mock.calls.map((call) => call[1])).toEqual(
-      process.platform === 'win32'
-        ? [
-            ['/d', '/s', '/c', 'openspec "list" "--all" "--json"'],
-            ['/d', '/s', '/c', 'openspec "list" "--specs" "--json"'],
-          ]
-        : [
-            ['list', '--all', '--json'],
-            ['list', '--specs', '--json'],
-          ],
-    )
-    if (process.platform === 'win32') {
-      expect(spawnMock.mock.calls[0]?.[2]).toMatchObject({ windowsVerbatimArguments: true })
-    }
+    expect(spawnMock.mock.calls.map((call) => call[1])).toEqual([
+      ['list', '--all', '--json'],
+      ['list', '--specs', '--json'],
+    ])
+    expect(spawnMock.mock.calls.map((call) => call[0])).toEqual([
+      process.execPath,
+      process.execPath,
+    ])
   })
 
   it('reports each row delta capability ids, including a nested id and none', async () => {
@@ -512,10 +509,8 @@ describe('openspec change list', () => {
     await rejection
   })
 
-  it('maps a missing CLI to the prerequisite error', async () => {
-    vi.stubEnv('PATH', temporaryDirectory('openspec-empty-bin-'))
-    expect(cliOnPath()).toBe(false)
-    await expect(listWorkspaceChanges(workspace(true))).rejects.toThrow(MISSING_CLI_MESSAGE)
+  it('refuses a missing selected runtime before spawning', async () => {
+    await expect(runListWorkspaceChanges(workspace(true))).rejects.toThrow(MISSING_CLI_MESSAGE)
     expect(spawnMock).not.toHaveBeenCalled()
   })
 
@@ -872,7 +867,7 @@ function routeHarness(workspaces: ReadonlyMap<string, string>): RouteHarness {
       return services[name]
     },
   }
-  registerChangeRoute(ctx as never)
+  registerChangeRoute(ctx as never, testRuntime(), testContextStatus)
   const routeOf = (path: string): FetchRoute => {
     const registered = routes.get(path)
     if (registered === undefined) throw new Error(`route ${path} not registered`)
@@ -906,6 +901,8 @@ describe('change list route', () => {
     const pending = harness.route.fetch(
       new Request(`http://localhost${CHANGES_ROUTE}?session=s1`, { method: 'GET' }),
     )
+    expect(spawnMock.mock.calls[0]?.[0]).toBe(process.execPath)
+    expect(spawnMock.mock.calls[0]?.[1]).toEqual(['list', '--all', '--json'])
     answerList(
       children,
       listOutput(cwd, [
@@ -930,6 +927,39 @@ describe('change list route', () => {
     expect(body.changes.map((row) => row.name)).toEqual(['add-auth'])
     expect(body.archived.map((row) => row.name)).toEqual(['2026-10-27-old'])
     expect(body.counts).toEqual({ active: 1, archived: 1, capabilities: 1 })
+  })
+
+  it('adds runtime, context, and workflow metadata without changing successful fields', async () => {
+    const cwd = workspace(true)
+    writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive work.\n' })
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    const children = spawnQueue()
+    const pending = harness.request(CHANGES_ROUTE, '?session=s1')
+    answerList(
+      children,
+      listOutput(cwd, [{ name: 'add-auth', completedTasks: 0, totalTasks: 0, status: 'no-tasks' }]),
+      specsOutput(cwd, []),
+    )
+    const response = await pending
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as Record<string, unknown>
+    expect(body).toMatchObject({
+      changes: [{ name: 'add-auth' }],
+      counts: { active: 1, archived: 0, capabilities: 0 },
+      runtime: {
+        phase: 'ready',
+        selection: { executable: process.execPath, version: '2.4.2', generation: 1 },
+      },
+      context: { state: 'not-checked' },
+      workflows: {
+        complete: false,
+        workflows: {
+          explore: { state: 'unknown', skill: 'openspec-explore' },
+          propose: { state: 'unknown', skill: 'openspec-propose' },
+          applyChange: { state: 'unknown', skill: 'openspec-apply-change' },
+        },
+      },
+    })
   })
 
   it('omits review state and review availability from the change list', async () => {
@@ -1012,7 +1042,10 @@ describe('change list route', () => {
       new Request(`http://localhost${CHANGES_ROUTE}?session=s1`, { method: 'GET' }),
     )
     expect(response.status).toBe(500)
-    await expect(response.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE, code: 'root' })
+    await expect(response.json()).resolves.toMatchObject({
+      error: NO_LOCAL_ROOT_MESSAGE,
+      code: 'root',
+    })
     expect(spawnMock).not.toHaveBeenCalled()
   })
 
@@ -1497,7 +1530,7 @@ describe('change list route', () => {
     complete(specsChildren[0], 1, '', 'inventory unavailable')
     const specsResponse = await specsPending
     expect(specsResponse.status).toBe(500)
-    await expect(specsResponse.json()).resolves.toEqual({
+    await expect(specsResponse.json()).resolves.toMatchObject({
       error: '`openspec list --specs` failed: inventory unavailable',
     })
     expect(
@@ -1519,14 +1552,17 @@ describe('change list route', () => {
     complete(malformed[0], 0, 'not json')
     const malformedResponse = await malformedPending
     expect(malformedResponse.status).toBe(500)
-    await expect(malformedResponse.json()).resolves.toEqual({ error: MALFORMED_MESSAGE })
+    await expect(malformedResponse.json()).resolves.toMatchObject({ error: MALFORMED_MESSAGE })
 
     const rootless = routeHarness(new Map([['s1', workspace(false)]]))
     const noRoot = await rootless.route.fetch(
       new Request(`http://localhost${CHANGES_ROUTE}?session=s1&active=1`, { method: 'GET' }),
     )
     expect(noRoot.status).toBe(500)
-    await expect(noRoot.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE, code: 'root' })
+    await expect(noRoot.json()).resolves.toMatchObject({
+      error: NO_LOCAL_ROOT_MESSAGE,
+      code: 'root',
+    })
     expect(spawnMock).toHaveBeenCalledTimes(1)
   })
 
@@ -1548,7 +1584,7 @@ describe('change list route', () => {
       await vi.advanceTimersByTimeAsync(LIST_TIMEOUT_MS)
       const response = await pending
       expect(response.status).toBe(500)
-      await expect(response.json()).resolves.toEqual({ error: TIMEOUT_MESSAGE })
+      await expect(response.json()).resolves.toMatchObject({ error: TIMEOUT_MESSAGE })
       kill.mockRestore()
     } finally {
       vi.useRealTimers()
@@ -1561,7 +1597,7 @@ describe('change list route', () => {
         return undefined
       },
     }
-    expect(() => registerChangeRoute(ctx as never)).not.toThrow()
+    expect(() => registerChangeRoute(ctx as never, testRuntime(), testContextStatus)).not.toThrow()
   })
 })
 
@@ -1573,11 +1609,24 @@ describe('archive runner', () => {
     complete(children[0], 0, 'archived\n')
     await expect(pending).resolves.toBeUndefined()
     const call = spawnMock.mock.calls[0]
+    expect(call?.[0]).toBe(process.execPath)
     expect(call?.[2]).toMatchObject({ cwd })
     const commandline = ((call?.[1] as string[] | undefined) ?? []).join(' ')
     expect(commandline).toContain('archive')
     expect(commandline).toContain('add-auth')
     expect(commandline).toContain('--yes')
+  })
+
+  it('keeps an in-flight archive on its acquired executable after the selection changes', async () => {
+    const cwd = workspace(true)
+    const children = spawnQueue()
+    const pending = archiveWorkspaceChange(cwd, 'add-auth')
+    expect(spawnMock).toHaveBeenCalledTimes(1)
+    expect(spawnMock.mock.calls[0]?.[0]).toBe(process.execPath)
+    invalidateOpenSpecCli()
+    complete(children[0], 0, 'archived\n')
+    await expect(pending).resolves.toBeUndefined()
+    expect(spawnMock).toHaveBeenCalledTimes(1)
   })
 
   it('refuses a percent-expansion name before spawning', async () => {

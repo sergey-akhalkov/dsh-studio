@@ -532,7 +532,7 @@ The gate SHALL apply a reviewer-scoped tool allowlist through the reviewer child
 #### Scenario: Allowlist is applied
 
 - **WHEN** the reviewer starts
-- **THEN** its effective tool surface is the read-only allowlist and `mcp_call`, `delegate`, `edit`, `write`, `pwsh`, and the goal tools are inaccessible
+- **THEN** its effective tool surface is the read-only allowlist and `delegate`, `edit`, `write`, `pwsh`, and the goal tools are inaccessible
 
 #### Scenario: Preset-only tools remain valid
 

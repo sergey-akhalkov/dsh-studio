@@ -56,7 +56,7 @@ Intermediate commits run narrow checks; `pnpm verify:changed` covers a batch/rel
   `openspec/**`, and `install.ps1` (carefully).
 - **Generated, never hand-edited**: plugin `cordis.patch.yml` (`pnpm gen`), `lib/**` (`pnpm build`),
   `packages/setup/{package.json,cordis.patch.yml,node_modules/@dsh-studio/**}` (`pnpm gen`),
-  `market/**` (CI release), vendored Ponytail/OpenSpec assets (their update scripts).
+  `market/**` (CI release), vendored Ponytail assets (`pnpm ponytail:update`).
 - Generated output is committed: after a source change, run `pnpm gen` and/or `pnpm build`, then
   commit; CI rejects drift.
 
@@ -76,10 +76,12 @@ specs in `openspec/specs/`; a change lives in `openspec/changes/<name>/` as `pro
 delta specs, and `tasks.md`, and is archived under `openspec/changes/archive/<date>-<name>/`.
 
 Flow: **propose** (proposal -> design -> delta specs -> tasks) -> **apply** (implement and tick
-tasks) -> **sync** deltas into main specs -> **archive**. Use the packaged OpenSpec skills (shipped by
-`@dsh-studio/plugin-openspec`) when available, otherwise follow the same flow manually. A behavior
-change that touches a documented requirement updates its delta spec and design rationale in the same
-change.
+tasks) -> **sync** deltas into main specs -> **archive**. `@dsh-studio/plugin-openspec` manages the
+official standalone OpenSpec CLI privately in a user cache, materializes the six official workflow
+skills from the selected CLI into its private cache with plugin-owned delivery guidance, and keeps
+Explore context guidance in existing project config. The delivered skills keep normal user/project
+precedence. A behavior change that touches a documented requirement updates its delta spec and design
+rationale in the same change.
 
 ## 6. Change owner defaults
 
@@ -131,8 +133,10 @@ Any failing step blocks merge or release; a main push with an untagged version a
 - **Never hand-edit generated files** (`packages/*/cordis.patch.yml`, `packages/*/lib/**`,
   `packages/setup/{package.json,cordis.patch.yml,node_modules/**}`): run `pnpm gen`/`pnpm build` and
   commit.
-- **Vendored Ponytail/OpenSpec assets are generated** (`packages/plugin-{ponytail,openspec}/assets/**`,
-  `*.lock.json`): refresh with `pnpm ponytail:update` / `pnpm openspec:update --version X.Y.Z`.
+- **Vendored Ponytail assets are generated** (`packages/plugin-ponytail/assets/**`,
+  `ponytail.lock.json`): refresh with `pnpm ponytail:update`. OpenSpec has no vendored upstream skill
+  assets or repository updater; its plugin downloads and verifies the official standalone CLI at
+  runtime and materializes the matching official skills into its private cache.
 - **`packages/setup` is outside the pnpm workspace on purpose**: never add it or run installs inside
   (pnpm would prune the tracked vendored `node_modules`).
 - **No install-time scripts** in any published manifest; prebuilt `lib/` ships.

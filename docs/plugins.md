@@ -107,8 +107,8 @@ artifact.
 The adapter capability remains available. A bundle may ship a Host module that contributes guidance
 while the server itself is configured elsewhere, and a bundle that owns its server may combine the
 two row shapes: the adapter row mounts the approved package and the guidance row mounts its own
-module, and the rows stay independent. The setup's `dsh-studio-mcp-lazy` row ships disabled with no
-configured servers; a profile adds a lazy entry or a static adapter row when it needs one.
+module, and the rows stay independent. The setup ships no static adapter row; a profile adds its own
+`@deepseek-ai/dsh-mcp-client` row when it needs a server.
 
 The adapter's configuration is static and machine-independent: it names the executable and arguments,
 not a project path. Project activation happens at runtime, and the shared MCP client instance serves
@@ -130,11 +130,6 @@ Disabling it takes only the row id:
 Do not install the setup bundle and an individual plugin bundle for the same plugin at once: the same
 row id would mount twice.
 
-A server that should stay dormant until the model needs it has its own bundle instead of a static
-adapter row: [`packages/plugin-mcp-lazy`](../packages/plugin-mcp-lazy) mounts no per-server tools and
-reaches configured stdio servers through `mcp_tools` and `mcp_call`, so the model-facing tool set
-never grows with the server count. See [lazy-mcp.md](lazy-mcp.md).
-
 ## Host-only behavior bundle
 
 A Host-only bundle that changes runtime behavior rather than adding skills or UI needs the standard
@@ -151,8 +146,11 @@ and carries its documented defaults in the fragment row. Its behavior is documen
 private Telegram forum group with a topic per root session. It mirrors streamed assistant messages
 and error notices, echoes each direct GUI prompt once as a quoted `You:` message, carries actionable
 question and approval messages, and provides unified `/machines`, `/sessions`, the `/new` picker,
-`/stop`, and `/inbox` across machines. Assistant Markdown is rendered as Telegram HTML with ordered
-splitting and a plain-text fallback. The setup bundle enables `dsh-studio-telegram`; a profile patch
+`/stop`, and `/inbox` across machines. Voice notes and files sent in a session topic become normal
+user prompts (voice through the built-in speech service, files through DSH attachments), and the
+agent can share GIFs, HTML, and other artifacts back with `telegram_send_file`. Assistant Markdown
+is rendered as Telegram HTML with ordered splitting and a plain-text fallback. The setup bundle
+enables `dsh-studio-telegram`; a profile patch
 with the machine-local token, owner id, group id, and optional `instanceId` starts automatic LAN
 mesh, while an enabled row without credentials only advertises itself as joinable. The configured
 Hub scans the LAN for PCs with the enabled plugin and offers them to the owner as Telegram buttons.
@@ -192,7 +190,7 @@ installed upstream skill directory so `scripts/am.mjs` and the upstream referenc
 no upstream bytes, renderer, tool, or Client half, and lists no skill while the native bundle is
 absent. The plugin also registers one short always-on system-prompt section
 (`dsh-studio:answer-page`, order 140) that triggers a page for a diagram-shaped or explicitly requested
-reply, deferring automatic Explore exclusions to the Explore guidance. The section is bounded by a 150
+reply, deferring automatic Explore exclusions to the Explore context guidance. The section is bounded by a 150
 estimated-token budget; the registered text measures 599 bytes (149.75 estimated tokens), checked by
 the package budget test. `alwaysOn: false` keeps the installed skill and adapter and drops only the
 section. The native bundle is commit-pinned in `dsh.json` and `install.ps1`, installed before the setup
@@ -356,6 +354,184 @@ contribution, and retains installed binaries and authentication. A Client settin
 in-app login UI, account-switch UI, persistent external-shell PATH or system-`gh` updates,
 domain-specific wrappers, MCP composition, and automatic extension installation are deferred.
 To disable the bundle, disable `dsh-studio-github-cli` in the profile patch.
+
+## OneDev CLI
+
+[`packages/plugin-onedev-cli`](../packages/plugin-onedev-cli) is a Host and Web Client OneDev CLI
+workflow bundle. Its `dsh-studio-onedev-cli` row is enabled by default, provides a native Configure
+page in Settings → Plugins → OneDev CLI, and registers three tools plus the on-demand `onedev-cli`
+skill:
+
+| Tool         | Purpose                                                                                                                                                                                                                                                                                                                                                  |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tod_status` | Reports the selected executable (configured, managed, or PATH fallback), its version and source, managed freshness, managed/system copies, and a sanitized authentication projection combining saved plugin settings with the tod config-file fallback. It stays callable when no executable is available and never returns tokens or raw config output. |
+| `tod_help`   | Reads Cobra help from the installed executable for a command path using the `--help` flag form without running that command. Results page by UTF-8 byte offset/limit and the cache is keyed by executable path/version and command.                                                                                                                      |
+| `tod_run`    | Runs explicit argv without the `tod` name and without a shell. It enforces workspace-relative `cwd`, deadlines, bounded combined output, cancellation, the write policy, and the tod-specific exclusions.                                                                                                                                                |
+
+The skill is the capability map: projects, issues, pull requests and reviews, code comments,
+builds/logs/reports, local branch stacks, query descriptions, pagination, configuration onboarding,
+and recovery after an uncertain write. It teaches help-first flag discovery and explicit project
+targeting with `--project` or qualified references such as `PROJ-123`.
+
+### Managed runtime and PATH
+
+The managed copy comes from the official OneDev project at <https://code.onedev.io/onedev/tod>. The
+plugin resolves the newest stable `vX.Y.Z` tag from the OneDev tag API
+(`https://code.onedev.io/~api/repositories/1076/tags`), downloads the matching plain binary and
+`.sha256` file from the official public site (`~sites/public/<platform>-<arch>/tod[.exe]`), verifies
+the SHA-256 digest, bounds the download size, probes `tod version`, and activates immutable version
+directories with an atomic record, a cross-process lock, retained last-good/previous versions,
+leases for in-use versions, and deferred cleanup for locked Windows binaries. Interrupted staging
+never activates. The per-user cache is `%LOCALAPPDATA%\dsh-studio\onedev-cli` on Windows,
+`~/Library/Caches/dsh-studio/onedev-cli` on macOS, and `$XDG_CACHE_HOME/dsh-studio/onedev-cli` or
+`~/.cache/dsh-studio/onedev-cli` elsewhere. The public site serves only the current binary, not
+version-addressed downloads.
+
+`pathMode: process` prepends the activated managed executable directory to the DSH process PATH
+only while that instance owns it. Newly spawned DSH children can therefore use the managed copy.
+Concurrent plugin instances share ownership and disposal preserves unrelated PATH edits. The setup
+never edits user PATH or shell startup files, never touches an existing system/package-manager
+`tod`, and gives no new environment to already-running external terminals. `pathMode: none` leaves
+PATH alone.
+
+An explicit `executable` override is probed and used instead of managed selection; an invalid
+override fails clearly. Without it, selection prefers the verified managed runtime, then a probed
+PATH copy (excluding the managed cache) as a reported fallback. With neither, `tod_status` returns
+diagnostics and guidance while `tod_help`/`tod_run` fail clearly. “Current” means convergence to the
+latest successfully verified stable tag when network and storage permit; a fresh offline machine
+with no copy cannot install.
+
+### Configuration and credentials
+
+Owners configure the plugin in **Settings → Plugins → OneDev CLI**; the Configure page is
+registered for both the setup and standalone row ids. The volatile row settings are `serverUrl`
+and optional `trustCertsFile`. The password token field is always empty when the page loads:
+leaving it blank preserves the saved token, while a nonempty value replaces it without trimming.
+The token is stored in the DSH credentials record `dsh-studio-onedev-cli/access-token` as an
+`api-key` record; the page reads only token presence and write availability through the
+authenticated Host route `/plugins/dsh-studio-onedev-cli/token` and never receives the token back.
+Clearing the server URL or trust-certs field unsets that override.
+
+The shipped DSH local credentials provider writes records to plaintext
+`~/.dsh/.credentials.yaml` with owner-only permissions; on Windows its mode check is skipped.
+This is credential separation, not encryption at rest, and DSH ships no OS-keychain provider.
+The token record is shared by plugin instances using the same credentials service and is never
+copied into `~/.config/tod/config`, tool arguments, results, status, or diagnostics. A legacy
+`accessToken` in row configuration is hidden, migrated into the credentials record when absent
+(an existing record wins), and removed through the config editor only after the record is
+established and the value is unchanged. If migration cannot complete, the legacy value remains a
+fallback in profile settings.
+
+For every child it creates, including version probes, managed candidate verification, status, help,
+and `tod_run`, the plugin awaits the current DSH credentials record and removes inherited
+`ONEDEV_SERVER_URL`, `ONEDEV_ACCESS_TOKEN`, and `ONEDEV_TRUST_CERTS_FILE` (any `ONEDEV_*` name,
+case-insensitively) and pins `XDG_CONFIG_HOME` to the owner's `<home>/.config`, because `tod`
+normally prefers `$XDG_CONFIG_HOME/tod/config`. Only nonblank resolved settings add the
+corresponding `ONEDEV_*` override; absent fields leave that variable unset so the conventional
+`~/.config/tod/config` value is used. Saved and stored values therefore apply to later calls
+without restarting the plugin and take precedence over terminal `tod config set` for the same
+field; replace an invalid stored token in native settings. A credentials read failure is not
+record absence and fails the operation with a sanitized message instead of selecting another
+token. The Host environment is not changed globally, and an existing config in another XDG
+location is neither read nor migrated.
+
+`tod_status` runs fixed read-only checks: the selected executable's `config get` output (upstream
+masks the token; the plugin parses only allowlisted server URL, token-present, trust-certs-present,
+and config-path fields and never returns the masked value) combined with resolved credentials and
+row settings, then `get-login-name` when an effective server and token are present. The projection
+returns only runtime selection/freshness, a normalized http(s) server origin, login name when
+verified, config path, token/trust-certs booleans, a credential-storage category, and a fixed
+diagnostic message. `credentialStorage` is `dsh-credentials` when the DSH record token is
+effective, `plugin-settings` for a legacy row token, `tod-config` when no explicit token applies
+but fixed diagnostics establish a fallback token, and `none` otherwise. If fallback diagnostics
+fail while only an explicit token is known, or effective settings, token value, or token source
+change between the configuration and login checks, status reports `unknown` instead of a mixed
+verified result. It distinguishes missing configuration, invalid credentials (for example HTTP
+401), network failure, unknown failures, and an unavailable runtime, and never forwards raw tod
+stdout/stderr or authentication transcripts. The plugin redacts the effective token from child
+output, errors, returned tool data, status, and diagnostics. A terminal `tod` fallback stores its
+token as plaintext in the config file (mode 0600 where supported), distinct from the plaintext DSH
+credentials file and legacy profile settings.
+
+Native settings are the primary onboarding path. When configuration is missing or invalid, status
+retains `loginRequired` and includes an owner-terminal fallback command built from the selected
+executable and the same config selection: on POSIX systems
+`env XDG_CONFIG_HOME="$HOME/.config" '<tod>' config set`, and on Windows a PowerShell block that
+saves, sets, and restores `XDG_CONFIG_HOME` around `& '<tod>' config set`. The owner completes the
+interactive prompts (`server-url`, `access-token`, optional `trust-certs-file`); upstream's token
+prompt uses visible input. Terminal configuration updates only the fallback file and cannot
+override a saved, legacy, or DSH-record token. The plugin never runs configuration, never asks for
+a token in chat, and does not create another credential store. `config set`, `config get`, and
+`config path` stay owner-operated through the runner.
+
+### Execution, write policy, and limits
+
+`tod_run` executes the fixed selected absolute executable with argv and no shell, closes stdin,
+clears ambient OneDev overrides, pins the config location, disables Git prompts/pagers/editors for
+local tod operations, and does not expose an arbitrary environment map, executable, server, token,
+or approval flag. `tod_help` supplies the installed version's syntax using `--help`; it never
+invokes the config-validating `tod help <command>` form. The root command inventory comes from
+Cobra's `Available Commands:` sections; aliases, hidden commands, and commands absent from
+installed help are not treated as built-ins.
+
+The entire `config` family is blocked in every policy. All `tod download` commands are also
+blocked: upstream attaches the configured access token to the resource URL and follows redirects,
+so downloads remain owner-terminal operations. Unknown top-level commands are refused as
+unverified; argv must start with a command rather than leading global flags (only a single root
+`--help` or `-h` is accepted), and flags before the subcommand path is complete are refused so
+credential and write classification applies. Reviewed canonical tod paths are classified as reads
+(list/get/diagnostics, stack list/view, and `get-unit-test-report` in both forms, which prints
+report or artifact bytes to stdout) or writes (creates, edits, comments, reviews, merges,
+checkouts, build run/cancel, `build check-spec`, stack mutations, code-comment replies/resolution).
+Unknown subcommands or flag shapes are never reads; aliases from source (`show`, `restack`,
+`request-for-changes`) and commands documented only on upstream main are not registry entries and
+remain unknown.
+
+| Field            | Default                   | Meaning                                                                                                                              |
+| ---------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `autoInstall`    | `true`                    | Acquire a managed runtime when none is present                                                                                       |
+| `autoUpdate`     | `true`                    | Refresh an existing managed runtime                                                                                                  |
+| `refreshHours`   | `6`                       | Successful-check interval with jitter and bounded failure backoff                                                                    |
+| `executable`     | unset                     | Probed explicit override; disables managed selection/update for the row                                                              |
+| `cacheDir`       | platform-derived          | Machine-local cache override                                                                                                         |
+| `pathMode`       | `process`                 | `process` prepends only later DSH children; `none` leaves PATH unchanged                                                             |
+| `writePolicy`    | `allow` in setup defaults | `allow` runs verified built-ins; `ask` asks DSH approval for writes/unclassified; `deny` allows only conservatively classified reads |
+| `timeoutMs`      | `120000`                  | Default per-call deadline; hard maximum `900000`                                                                                     |
+| `maxOutputBytes` | `32768`                   | Default combined returned output; hard capture/return maximum `262144`                                                               |
+| `serverUrl`      | unset                     | Volatile saved http(s) origin; blank falls back to the tod config file                                                               |
+| `accessToken`    | unset                     | Hidden legacy migration fallback; new tokens are stored in the DSH credentials record                                                |
+| `trustCertsFile` | unset                     | Volatile Host-local PEM path; blank falls back to the tod config file                                                                |
+
+The default `allow` supports dense OneDev work (the setup already grants shell access). Under
+`ask`, the plugin returns a DSH pre-execute `ask` for mutations and unclassified operations and a
+monotonic guard repeats hard exclusions and fails closed if verification did not run. DSH approval
+may be answered by a human or machine; `never` and missing answerers fail closed. A human-only
+confirmation cannot be guaranteed in approval-disabled sessions, and this wrapper is a safer
+interface, not a security boundary against unrestricted shell access, direct `tod` calls, or
+malicious repository content.
+
+Execution resolves `ctx.sandboxPolicy` with the calling session and parent execution, then calls
+`ctx.sandbox.confine`; if a confined policy has no usable provider the call is refused before
+spawn. `danger-full-access` bypasses confinement and is reported as such. The executor enforces its
+own deadline, captures a head prefix within one combined hard cap while draining excess output
+without killing a command, reports observed/returned byte counts and per-stream truncation, and
+reports timeout/cancellation with possible remote or local side effects; it never retries an
+uncertain mutation. Raw output is not persisted by default. Text that looks like binary or a
+truncated JSON prefix is returned as bounded text, not a parsed or lossless artifact.
+
+### Lifecycle and limitations
+
+Disposal unregisters the tools/listeners/guard/provider, cancels timers, downloads, and active
+subprocesses through the lifecycle signal, clears help state, releases leases and locks, removes
+only this instance's PATH contribution, and retains installed binaries and the owner's
+configuration. Token retrieval or deletion controls, extra account or server switching, persistent
+external-shell PATH, system-`tod` updates, and MCP composition are out of scope. The public site is
+mutable and unversioned: checksums come from the same origin and are transfer-consistency checks,
+not independent signatures, and a previously retained version cannot be re-downloaded once
+upstream replaces it. A working tod also requires a compatible OneDev server (tod 4.6.1 reports a
+minimum of 17.2.9+). Direct `tod` use through PATH does not inherit the runner's policy, environment
+clearing, or config pinning. To disable the bundle, disable `dsh-studio-onedev-cli` in the profile
+patch.
 
 ## Session retrospective
 
@@ -881,31 +1057,47 @@ shipped map in `packages/setup/defaults.yml`:
     hypotheses: []
 ```
 
-## OpenSpec apply picker
+## OpenSpec runtime and workflow skills
 
-[`packages/plugin-openspec`](../packages/plugin-openspec) adds one Client command, `/openspec-apply`.
-Typing it opens the native `popupSelect` shell with one row per unfinished change in the open
-session's workspace, labeled with the change name and its `completed/total` task progress. Completed
-changes are omitted, so a root whose changes are all closed shows the shell's empty state. The rows
-come from `GET /api/plugins/dsh-studio-openspec/changes?session=<id>`: a read-only, session-scoped Host
-fetch route registered on the carrier-neutral `connection.fetch` registry, so the Web `/api` bridge
-and the desktop shell carrier both serve it. It runs the documented `openspec list --json` CLI in the
-session's workspace under a 60-second process-tree timeout. A workspace without its own `openspec/`
-root, or one whose CLI resolution returns an ancestor root or a store, reports the no-root error
-instead of another root's changes; an absent CLI, a timeout, and unreadable output report their own
-readable errors. The shell owns the search field, keyboard handling, empty state, error strip, and
-styling.
+[`packages/plugin-openspec`](../packages/plugin-openspec) privately manages the official standalone
+OpenSpec CLI in a per-user cache. It discovers the newest complete stable official release for the
+host platform, verifies the archive against `SHA256SUMS`, probes `--version`, keeps immutable
+versioned copies and a last-good selection, and checks for updates periodically. There is no
+automatic npm fallback and no global installation; the existing global npm OpenSpec 1.15.0
+installation and its shims are untouched. The row options are `autoInstall` (default `true`), an
+absolute `cacheDir`, an absolute native `executable` override (not a shell shim), and
+`updateIntervalHours` (1–168, default 6). `alwaysOn: false` hides the change-delegation prompt
+section while keeping the delivered skills. An invalid executable override is a configuration
+error and never falls back.
 
-Picking a row writes `/openspec-apply-change <name>` into the composer draft and never submits; the
-user sends the line and the ordinary skill-invocation path runs it. The picker itself adds no React,
-CSS, icons, bundle row, or install script, and a host without the Web services or without the Client
-command service stays skills-only. The package's panel (below) uses the shipped component library as a
-host-provided external module; a host without the right-sidebar services keeps the picker and the six
-skills.
+Host and panel operations call the selected absolute executable. For a managed selection the plugin
+prepends the current managed directory to the Host process `PATH`, so newly launched DSH commands,
+agents, and terminals resolve it; opening a new DSH terminal picks up the current selection. Already
+running shells keep their inherited environment and can still access retained versions. There are no
+persistent `PATH` or shell-profile edits and no changes to external terminals; aliases, shell
+functions, startup configuration, command caches, or explicit environment overrides can still
+change shell resolution. The cache roots are `%LOCALAPPDATA%/dsh-studio/openspec` on Windows,
+`~/Library/Caches/dsh-studio/openspec` on macOS, and
+`${XDG_CACHE_HOME:-~/.cache}/dsh-studio/openspec` on Linux, unless an absolute `cacheDir` overrides
+the root.
+
+The plugin materializes the six official upstream workflow skills (`openspec-explore`,
+`openspec-propose`, `openspec-apply-change`, `openspec-update-change`, `openspec-sync-specs`, and
+`openspec-archive-change`) from the selected managed CLI into its private
+`<cacheRoot>/skill-cache/<version>/` staging directory and delivers them as on-demand catalog
+entries. The materialization runs only in that private directory with an isolated home environment
+and refreshes whenever the runtime selection changes; it never installs or rewrites project or
+user-level skill files. The plugin appends its delivery guidance to `openspec-propose`,
+`openspec-update-change`, and `openspec-apply-change`, keeps Explore collaboration guidance in the
+managed project context, and registers a short always-on `dsh-studio:change-delegation` section
+(order 130). The `/openspec-apply` command and picker remain removed. Normal user and project skill
+precedence applies; local copies win, and the panel reports missing skills and local overrides
+without overwriting them. See [openspec.md](openspec.md) for the runtime contract, skill delivery,
+Explore collaboration, optional report policy, and removal behavior.
 
 ## OpenSpec panel
 
-[`packages/plugin-openspec`](../packages/plugin-openspec) also contributes one OpenSpec tab type to the
+[`packages/plugin-openspec`](../packages/plugin-openspec) contributes one OpenSpec tab type to the
 right sidebar. A Start-page card, the sidebar's panel list, and client navigation open its root page
 (`sidebar://openspec`): a workspace header with the workspace totals (`N changes · N specs · N
 archived`), `Explore` and `Propose` actions that fill `/openspec-explore ` and `/openspec-propose `
@@ -995,14 +1187,14 @@ archived name. A CLI-reported name that a Windows `cmd.exe` could re-parse (`%VA
 punctuation outside the slug grammar) is refused before the CLI runs.
 After the CLI succeeds the route names only a row that was not in the pre-archive archive list and
 whose date-stripped name matches; when it cannot identify one, the response is a success without an
-address. All routes stay additive: the `changes` array keeps its active-only legacy contract
-and `status` values, so the `/openspec-apply` picker and an already-loaded older client keep working.
-Like the change list they resolve the workspace from the session, refuse a workspace without its own
-`openspec/` root, and read artifact bodies only for items the CLI reports. Commit facts come from a
-bounded read-only `git log` in the Host; when the workspace is not a git repository or git is
-unavailable, rows and details render without commit facts and no error is shown. The DSH component
-library is consumed as a host-provided external module, and a host without the right-sidebar services
-registers no panel and keeps the picker and the six skills.
+address. All routes stay additive: the `changes` array keeps its active-only legacy contract and
+`status` values for an already-loaded older client. Like the change list they resolve the workspace
+from the session, refuse a workspace without its own `openspec/` root, and read artifact bodies only
+for items the CLI reports. Commit facts come from a bounded read-only `git log` in the Host; when the
+workspace is not a git repository or git is unavailable, rows and details render without commit
+facts and no error is shown. The DSH component library is consumed as a host-provided external
+module, and a host without the right-sidebar services registers no panel while runtime management,
+Explore context sync, and separately installed official workflow skills remain unaffected.
 
 A named change detail validates the name against current CLI membership of the requested family
 before containment checks and file reads: the active family comes from `list --json`, the archived
@@ -1050,7 +1242,7 @@ duplicate of that new version joins that read. A stale retry reads the current v
 rather than forcing a new CLI run.
 
 Page memory is keyed by the Host-issued workspace identity and is painted only after the current
-connection confirms that identity. A picker read started while the panel was closed grants no paint
+connection confirms that identity. A Host read started while the panel was closed grants no paint
 permission, and a late response for an old binding or root is discarded. Tabs, drafts, selected
 segment, filters, sort, query and scroll stay session- and tab-local and are not shared between
 sessions; a successful archive is the one session-authorized write and invalidates affected
@@ -1072,7 +1264,7 @@ independently without discarding the rows, and a late older-version reply is ign
 active-row file save keeps confirmed Archive and Specs counters and Host capability data across the
 row version; removing a row reopens the Archive total and the empty-Changes preview. A counter or
 preview reply that confirms a newer Host version than the displayed list, including after Retry or
-a picker check, reconciles the list once and re-requests only the still-missing reads instead of
+a panel check, reconciles the list once and re-requests only the still-missing reads instead of
 leaving a counter pending.
 
 Native observation uses the shipped file provider over the Host's `workspaceFiles.changes` feed.
@@ -1142,23 +1334,87 @@ context measured p95 3,934.7 ms, missing its 3.5 s target (median 2,245.9 ms; 2 
 owner accepted the documented cold-open p95 exception on 2026-12-18 while the 3.5 s target remains
 recorded as missed, not a claimed pass.
 
-## OpenSpec guidance and mockups
+## OpenSpec rulebook on the Plugins page
 
-The packaged `openspec-propose`, `openspec-update-change`, and `openspec-apply-change` skills append
-the plugin-owned delivery guidance from `assets/guidance/delivery-guidance.md` (8,185 bytes, within
-the 8,192-byte budget). It is the single source for generic OpenSpec execution: scope and consent,
-interface first-use and failure/recovery criteria, author/reviewer independence, model spec review
-before human handoff (including `skip_specs: true` plans), executable task shape and lane review
-tasks, durable Markdown review records, final conformance and the full gate, integration review, GIF
-evidence and the PR task. The guidance lives outside `assets/openspec`, needs no project-local
-`openspec/config.yaml` policy entry, and remains in place across pinned OpenSpec asset refreshes.
+The OpenSpec plugin row registers a read-only settings and rulebook view in the `plugins.row.config`
+slot under both `@dsh-studio/setup#dsh-studio-openspec` and
+`@dsh-studio/plugin-openspec#dsh-studio-openspec`. It reads
+`GET /api/plugins/dsh-studio-openspec/rules`; the route needs no live session or usable runtime, so
+the page still describes the managed rules while installation is pending or the runtime is
+unavailable. The row summary and page show the exact managed Explore context block (both markers,
+`policy-revision: 1`, and the guidance), the policy synchronization facts (optional Host
+`agent/pre-step` hook before `next()`, five-second bound, five-minute success recheck, and
+thirty-second failure backoff), and the current runtime summary (phase, selected
+executable/version/source, private cache path, `autoInstall`, `updateIntervalHours`, PATH exposure,
+and `lastError`).
 
-The bundle also registers the always-on `dsh-studio:change-delegation` section (order 130, 639 bytes
-and about 160 estimated tokens, within its 800-byte and 200-token budget) for OpenSpec change work
-only. It names the lead as author and repairer; Codex may research or review but never reviews a plan
-it authored; the reviewer is a fresh non-author read-only session; secrets and credentials are
-redacted before Codex calls; and `stop change delegation` or `normal mode` suspends the delegation.
-`alwaysOn: false` drops only this section and keeps the six skills.
+It also lists all four workflow rules: Explore uses the managed project context and the delivered
+`openspec-explore` skill with `/openspec-explore `; Propose uses the
+delivered `openspec-propose` skill with the plugin-owned delivery guidance and `/openspec-propose `;
+Apply uses the delivered `openspec-apply-change` skill with the delivery guidance and
+`/openspec-apply-change <name>` only for an incomplete change; Archive uses the delivered
+`openspec-archive-change` skill unchanged, has no draft, and keeps the panel `Archive` action's
+completion and user-click safeguards. Propose and Apply include the PR branch-freshness rule that
+syncs the working branch with the current target branch and verifies the PR has no merge conflicts;
+the project-wide Explore block is inactive outside Explore.
+
+The view is read-only: it cannot edit anything, write configuration, install or refresh the runtime,
+install skills, or trigger context synchronization. Retry after a read error only fetches the
+rulebook again. Runtime settings remain profile configuration and are not editable on this page.
+
+## OpenSpec Explore context
+
+For a workspace that already has its own `openspec/` root and an existing `openspec/config.yaml`
+(or `config.yml` only when `config.yaml` is absent), `@dsh-studio/plugin-openspec` maintains one
+marked, plugin-owned block in the `context` string. It never creates a missing workspace root or
+config; it runs `openspec init` only in its private skill-cache staging directory to materialize
+skills. The exact markers are
+`<!-- dsh-studio:openspec-explore:begin -->` and `<!-- dsh-studio:openspec-explore:end -->`; the
+block carries `policy-revision: 1` and Explore-conditional guidance that applies only to the
+official Explore workflow or an explicit Explore request.
+
+The manager preserves existing user context, comments, field order, unrelated values, untouched
+bytes, BOM, and line endings. Source configs and resulting contexts are limited to 1 MiB and 50,000
+UTF-8 bytes. Invalid or unsupported YAML, unsafe link/file targets, duplicate or incomplete markers,
+and manually edited or unowned blocks are rejected without overwriting. Ownership metadata and
+content-addressed backups live outside the project under
+`<cacheRoot>/project-context/<workspace-key>/<config-key>/backups/<content-hash>.yaml`; backup or
+metadata failures prevent replacement. Writers serialize on a per-config lock revalidated around an
+atomic replace.
+
+An optional Host `agent/pre-step` hook awaits one coalesced attempt before `next()`, bounded to five
+seconds; failures never block an agent step and the work needs no CLI or network. Successes recheck
+after five minutes, skipped or failed attempts back off for thirty seconds. The panel reports
+`not-checked`, `updated`, `unchanged`, `skipped`, `error`, or `unavailable` for the confirmed
+workspace. Browsing, Retry, and draft insertion never write context. Disabling or removing the
+plugin leaves the managed block, backups, ownership metadata, and user skills in place with no
+automatic rollback or cleanup; restoring the context manually is a separate explicit action.
+
+For a substantive Explore investigation, the current DSH model and Codex each investigate and draft
+independently. Codex receives a fresh, read-only, text-only `subagent_codex` call with the same
+user task verbatim in its original language after secret redaction, framed as the user's request
+with only minimal user-visible context — no lead-gathered facts or evidence pack, research,
+preferences, analysis, or draft. The lead investigates and drafts without reading Codex's answer,
+then compares both drafts against verified evidence and merges the best ideas into one lead-owned
+proposal preserving disagreements, trade-offs, and open questions. Follow-ups use fresh calls with
+no accumulated research or draft and never `send_message`; redaction applies on every call.
+Present the complete usable Codex draft verbatim under a Codex attribution line, then the separately
+identified merged proposal and adopted Codex ideas; never attribute lead synthesis or reports to
+Codex. `stop explore collaboration`, `stop change delegation`, and `normal mode` suspend
+collaboration for the session until the user explicitly resumes it; page controls are independent.
+Explore never implements, lets Codex write, installs anything, renders reports through Codex, or
+issues review verdicts.
+
+Optional Explore reports and prototypes use the resolved `answer-me-with-html` skill only when its
+policy is compatible with offline rendering, workspace-confined writes, and bounded prototypes;
+normal local precedence is preserved, and this plugin does not modify
+`packages/plugin-answer-page`. Reports are lead-authored under `<workspace>/.tmp/answers/` with
+renderer state under `.tmp/answers/.am`, are sanitized and verified, and preserve the chat answer
+and any previous report when the skill is incompatible or rendering fails. This is optional Explore
+guidance, not an always-on prompt section. See [openspec.md](openspec.md#explore-collaboration-and-optional-reports)
+and [answer-pages.md](answer-pages.md).
+
+## OpenSpec mockups
 
 The repository also validates an owner-approved design mockup. The interface draft
 (`.dsh/issue-triage/drafts/<name>/interface.md`) records `mockup: <path>` or `mockup: none`, and that draft
@@ -1258,9 +1514,11 @@ its value, the plugin or feature that uses it (`usedBy`), the shape's comparison
 one-line risk. A release row compares against the newest admissible release (the declared range, or the
 pinned major series when no range is declared); a commit row against the newest published release
 tag's commit by ancestry; a fork row against its upstream package version; a range row against the
-running runtime; and a presence row against its declared installation locations. `usedBy` is display
-metadata for the table, the Environment, the prompt, and the detail; the owning document stays the pin
-authority. The installer-owned Hindsight row moves `$ToolVersion` and `$ApiVersion` together, because
+running runtime; and a presence row against its declared installation locations. The OpenSpec
+runtime is one unpinned managed-runtime presence row, `openspec-runtime`, observed from the OpenSpec
+plugin's runtime service instead of ambient `PATH`; it is not a global npm prerequisite. `usedBy` is
+display metadata for the table, the Environment, the prompt, and the detail; the owning document
+stays the pin authority. The installer-owned Hindsight row moves `$ToolVersion` and `$ApiVersion` together, because
 the profile records the latter as `HINDSIGHT_EMBED_API_VERSION`. Each row's registry matches its
 install identity: npm for a production dependency or `@` pin, PyPI for a `==` pin or the installer's
 `uv tool install`. A prerequisite command must appear as complete tokens, and Windows PowerShell 5.1+
@@ -1287,13 +1545,18 @@ publishes only prerelease tags. The state words are `Update`, `Current`,
 cannot be selected states the reason in the row detail. The header checkbox selects every
 available update and shows a mixed state for a partial selection. The table header is sticky.
 
-**The Environment.** DeepSeek Harness, Node.js, uv, rtk, Python, Playwright, and ffmpeg
-are reported in the separate **Environment** section (`reported, not updated ·
+**The Environment.** DeepSeek Harness, Node.js, the OpenSpec runtime, uv, rtk, Python, Playwright, and
+ffmpeg are reported in the separate **Environment** section (`reported, not updated ·
 N missing`), two columns wide and one column narrow. Each item shows its name, used-by chip, state, and
 a subline: `running X · window Y` for a range row, and `presence · found at <path>`, `presence · not
 found at the declared locations`, or `presence · could not check the declared locations` for a presence
-row. The copy never claims a command is on `PATH` unless the resolved path proves it. Environment items
-carry no checkbox, enter neither the selection nor the announced count, and offer no update action.
+row. The OpenSpec runtime item reports its selected version and whether the source is plugin-managed
+or an external override, or the observed unavailable/configuration/unsupported state or update
+warning; it is observed from the plugin's runtime service, never inferred from PATH. The copy never
+claims a command is on `PATH` unless the resolved path proves it. Environment items carry no checkbox,
+enter neither the selection nor the announced count, and offer no update action. The dashboard never
+installs or updates OpenSpec and never runs its refresh; a runtime update becomes observable without
+a setup release.
 
 **Row detail.** Expanding a table row or an Environment item shows the check result, used by, pin owner,
 package or repository, machine presence, the exact refresh command, the follow-up steps including the
@@ -1383,6 +1646,52 @@ working tree, index, or local branch. An identical remote file is a no-op; a rej
 the new tip and retries, preserving concurrent commits. Push and fetch failures are logged and never
 block plugin management. The configured remote branch therefore receives each changed selection
 automatically, without interleaving unrelated local edits or moving the local checkout.
+
+## Computer Use recorder
+
+[`packages/plugin-computer-use-recorder`](../packages/plugin-computer-use-recorder)
+is a Windows-only Host+Client bundle. It does not change DSH or tap a private preview stream:
+the Host captures the existing DSH Desktop window with FFmpeg's Windows Graphics Capture
+source (`gfxcapture`) at the window's native pixel size. The whole visible DSH window,
+including its interface, preview, and rendered pointer/click overlays, enters private
+FFV1/Matroska staging and the final gifski encode. The preview remains the eligibility and
+session-health signal; it is no longer the only recorded region.
+
+The bundle enables one `computer_recording` lifecycle tool (`start`, `status`, `stop`,
+`cancel`) and the lazy `computer-use-recording` skill. It adds no recording-consent
+question, capture picker, OS permission request or always-on prompt. The invoking
+session's preview must be visible, unobscured, unminimized and geometrically stable; hover
+or focus that reveals preview chrome invalidates the recording. The setup default raises
+the existing `app-cast` `frameRate` to 30 fps. Recording settings live directly in the plugin
+page at **Settings → Plugins → Computer Use recorder**: GIF width and height in pixels
+(used in fixed mode, defaults 720×576, even edges 240–1440), output-size mode (**Window
+size (native)** by default, or **Specify resolution**), maximum file weight in MB (default
+20 MB, ceiling 20,000,000 bytes), frame rate (default 24 fps, range 10–30), and optional
+maximum duration in seconds (empty by default, meaning no duration limit). Native mode uses
+the DSH window's real pixel size for the GIF; fixed mode uses the configured width×height.
+The preview itself is not resized. Saved values are stored in the profile row and apply to
+new recordings without restarting DSH; clearing the duration field removes the limit. A tool
+call may set an explicit `maxDurationSeconds` when no limit is configured, or lower a
+configured limit. Presentation cadence is measured for status and metadata, but low cadence
+or presentation gaps never reject a preview or destroy an active recording.
+
+Output defaults to `.dsh/design/recordings/<id>/recording.gif` plus versioned
+`recording.json`. There is no default duration cutoff: recording continues until `stop`,
+preview loss, or an exhausted resource bound. An explicit duration limit fails the take at
+the limit without publishing a partial GIF. Output defaults to native window size at 24 fps
+and 20,000,000 bytes. The final GIF encoder starts with the full target size at quality 100
+and may reduce resolution and spatial quality to fit the configured byte limit; the
+configured fps is never lowered and the clip is never shortened or accelerated. Because the
+whole DSH window is recorded, keep secrets and unrelated private content out of view during
+a take. The GIF parser validates
+the complete stream, dimensions, timing and byte cap before publication. Saving is not
+publication authorization.
+
+The design is Windows x64 Desktop only. It depends on observed preview DOM structure and
+on packaged FFmpeg (with `gfxcapture`), gifski and a read-only Windows window locator under
+`runtime/win32-x64`; missing or incompatible runtime assets make recording unavailable.
+The implementation is maintained against the OpenSpec change
+[`add-computer-use-recorder`](../openspec/changes/add-computer-use-recorder/proposal.md).
 
 ## Adding a package
 

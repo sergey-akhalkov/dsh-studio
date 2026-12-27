@@ -7,6 +7,7 @@ import { homedir, hostname } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { resolveConfig, type Config as TelegramConfig, unwrapConfig } from './config.js'
+import { createTelegramFileTool, type ToolRegistryLike } from './file-share-tool.js'
 import {
   type AutoClusterState,
   autoClusterStatePath,
@@ -29,12 +30,14 @@ import type {
   AskUserQuestionAnswerLike,
   AskUserQuestionRequestLike,
   BridgeLogger,
+  FileUploadsLike,
   SessionControllerLike,
   SessionEventLike,
   SessionLike,
   SessionQueryLike,
   SessionsLike,
   SessionTitleLike,
+  SpeechToTextLike,
   WorkspaceRegistryLike,
 } from './surfaces.js'
 import { errorMessageOf } from './surfaces.js'
@@ -89,6 +92,10 @@ function applyRuntime(ctx: Context, config: TelegramConfig): void {
     logger.warn('telegram bridge: required Host services are unavailable; the bridge is inert')
     return
   }
+  const mediaServices = () => ({
+    fileUploads: ctx.get('fileUploads') as FileUploadsLike | undefined,
+    speechToText: ctx.get('speechToText') as SpeechToTextLike | undefined,
+  })
   const dshHome = process.env.DSH_HOME ?? join(homedir(), '.dsh')
   const meshDeps: AutoMeshDeps = {
     controller,
@@ -97,9 +104,25 @@ function applyRuntime(ctx: Context, config: TelegramConfig): void {
     sessionQuery: sessionQuery as MeshRuntimeOptions['sessionQuery'],
     workspaceRegistry: workspaceRegistry as MeshRuntimeOptions['workspaceRegistry'],
     agentPresets: ctx.get('agentPresets') as MeshRuntimeOptions['agentPresets'],
+    services: mediaServices,
     logger: logger as BridgeLogger,
   }
+  let activeRuntime: MeshRuntime | undefined
+  const registerTool = (owner: Context): void => {
+    const tools = owner.get('tools') as ToolRegistryLike | undefined
+    if (tools === undefined || typeof tools.register !== 'function') return
+    const tool = createTelegramFileTool(() => activeRuntime)
+    owner.effect(() => {
+      const dispose = tools.register(tool)
+      return () => {
+        if (typeof dispose === 'function') dispose()
+      }
+    }, 'telegram file-share tool')
+  }
+  if (typeof ctx.inject === 'function') ctx.inject(['tools'], registerTool)
+  else registerTool(ctx)
   const wireMeshRuntime = (runtime: MeshRuntime): void => {
+    activeRuntime = runtime
     const connector = runtime.connector
     listen(ctx, 'session/event', (session: SessionLike, event: SessionEventLike) =>
       connector.observeEvent(session, event),
@@ -158,6 +181,7 @@ function applyRuntime(ctx: Context, config: TelegramConfig): void {
       sessionQuery: sessionQuery as MeshRuntimeOptions['sessionQuery'],
       workspaceRegistry: workspaceRegistry as MeshRuntimeOptions['workspaceRegistry'],
       agentPresets,
+      services: mediaServices,
       pollTimeoutSec: resolvedConfig.pollTimeoutSec,
       questionTtlMs: resolvedConfig.questionTtlMs,
       approvalWaitMs: resolvedConfig.approvalWaitMs,

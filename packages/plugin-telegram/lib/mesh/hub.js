@@ -1,11 +1,18 @@
 /** Active elected Hub: single Telegram poller, replicated state driver and outbox sender. */
+import { randomUUID } from 'node:crypto';
 import { formatOwnerQuote, formatTelegramHtml, isParseEntitiesError, splitFormattedHtml, stripTelegramHtml, trimFormattedHtml, } from '../format.js';
+import { MAX_OUTBOUND_FILE_BYTES, sanitizeFileName } from '../media.js';
 import { TelegramError, } from '../telegram-client.js';
 import { actionToken, classifyHubCallback, classifyHubMessage, findInteraction, renderInboxPanel, renderInteractionOutcome, renderMachinesPanel, renderNewMachines, renderNewPresets, renderNewWorkspaces, renderSessionsPanel, } from './hub-router.js';
 import { DRAFT_KEY, describeAnswer, renderInteractionCard } from './model.js';
-import { interactionKey, topicKey, } from './protocol.js';
+import { interactionKey, sessionDisplayTitle, sessionFallbackTitle, sessionTitleOf, topicKey, } from './protocol.js';
 import { MeshRpcError } from './raft-transport.js';
 const MAX_TEXT = 3900;
+const SILENT_TURN_TEXT = '✅ Turn completed without assistant text.';
+const SILENT_TURN_NOTICE_INTERVAL_MS = 30_000;
+const OWNER_PROMPT_SEEN_REACTION = '👀';
+const OWNER_PROMPT_DONE_REACTION = '👍';
+const OWNER_PROMPT_FAILED_REACTION = '🤔';
 /** Raised when this process no longer owns a valid leader lease. */
 export class LeaderFencedError extends Error {
     constructor(message = 'the Hub lost its leader lease') {
@@ -13,6 +20,11 @@ export class LeaderFencedError extends Error {
         this.name = 'LeaderFencedError';
     }
 }
+const MAX_FILE_SHARE_CHUNKS = 200;
+const MAX_FILE_SHARE_RAW_CHUNK = 512 * 1024;
+const PENDING_FILE_SHARE_TTL_MS = 5 * 60_000;
+const MAX_PENDING_FILE_SHARES = 8;
+const MAX_PENDING_FILE_SHARE_BYTES = 128 * 1024 * 1024;
 function errorCode(error) {
     if (typeof error === 'object' && error !== null && 'code' in error) {
         const code = error.code;
@@ -68,6 +80,15 @@ export class Hub {
     topicCreations = new Map();
     activePolls = new Set();
     offeredCandidates = new Set();
+    // Completed outbox ids are never re-enqueued; each Hub process needs a fresh offer id.
+    offerStream = randomUUID();
+    acceptedTurnEnds = new Map();
+    notifiedTurnEnds = new Map();
+    ownerPromptMessages = new Map();
+    pendingFileShares = new Map();
+    silentBacklogPruned = false;
+    topicTitlesRefreshing = false;
+    lastTopicTitleRefreshAt = 0;
     constructor(options) {
         this.options = options;
         this.now = options.now ?? Date.now;
@@ -120,6 +141,7 @@ export class Hub {
     stop() {
         this.stopping = true;
         this.running = false;
+        this.pendingFileShares.clear();
         for (const controller of this.activePolls)
             controller.abort(new LeaderFencedError('hub stopped'));
         this.activePolls.clear();
@@ -187,18 +209,38 @@ export class Hub {
     async workLoop() {
         while (this.running && !this.stopping) {
             let worked = false;
+            if (this.pendingFileShares.size > 0)
+                this.prunePendingFileShares();
             try {
                 if (this.active()) {
                     this.assertActive();
                     await this.recoverNewTerm();
+                    if (!this.topicTitlesRefreshing && this.now() - this.lastTopicTitleRefreshAt >= 30_000) {
+                        this.lastTopicTitleRefreshAt = this.now();
+                        this.topicTitlesRefreshing = true;
+                        void this.syncTopicTitles()
+                            .catch((error) => {
+                            if (!(error instanceof LeaderFencedError)) {
+                                this.options.logger?.warn(`telegram mesh hub: could not refresh topic titles: ${shortError(error)}`);
+                            }
+                        })
+                            .finally(() => {
+                            this.topicTitlesRefreshing = false;
+                        });
+                    }
+                    if (!this.silentBacklogPruned) {
+                        await this.discardSilentTurnBacklog();
+                        this.silentBacklogPruned = true;
+                    }
                     const ready = await this.prepareAudience();
                     if (ready)
                         await this.expireInteractions();
-                    worked = await this.processOneUpdate();
-                    if (ready && !worked)
-                        worked = await this.processOneEvent();
-                    if (ready && !worked)
-                        worked = await this.flushOneOutbox();
+                    if (await this.processOneUpdate())
+                        worked = true;
+                    if (ready && (await this.processOneEvent()))
+                        worked = true;
+                    if (ready && (await this.flushOneOutbox()))
+                        worked = true;
                 }
             }
             catch (error) {
@@ -217,6 +259,7 @@ export class Hub {
         const token = `${lease.term}:${lease.epoch}`;
         if (this.recoveredToken === token)
             return;
+        this.pendingFileShares.clear();
         await this.propose({
             type: 'outbox.recover',
             nodeId: this.options.nodeId,
@@ -292,8 +335,8 @@ export class Hub {
             return;
         await this.gated(() => this.options.telegram.answerCallbackQuery(id, text)).catch(() => undefined);
     }
-    async connectorCall(nodeId, method, params) {
-        return await this.options.peers.call(nodeId, method, params);
+    async connectorCall(nodeId, method, params, options) {
+        return await this.options.peers.call(nodeId, method, params, options);
     }
     /** Fetch peer status and sessions concurrently; offline machines remain visible as offline. */
     async machineViews(includeSessions) {
@@ -325,6 +368,24 @@ export class Hub {
         if (items.length === 0)
             return;
         await this.propose({ type: 'outbox.enqueue', items });
+    }
+    allowTurnEnd(kind, key) {
+        const marks = kind === 'accepted' ? this.acceptedTurnEnds : this.notifiedTurnEnds;
+        const now = this.now();
+        const previous = marks.get(key);
+        if (previous !== undefined && now - previous < SILENT_TURN_NOTICE_INTERVAL_MS)
+            return false;
+        marks.set(key, now);
+        return true;
+    }
+    async discardSilentTurnBacklog() {
+        const notices = this.state.outbox.filter((item) => item.kind === 'send' && item.text === SILENT_TURN_TEXT);
+        if (notices.length <= 1)
+            return;
+        const latest = notices.reduce((keep, item) => (item.createdAt > keep.createdAt ? item : keep));
+        const ids = notices.filter((item) => item.id !== latest.id).map((item) => item.id);
+        if (ids.length > 0)
+            await this.propose({ type: 'outbox.discard', ids });
     }
     /**
      * Show newly discovered PCs to the owner as buttons. Only the active, bound Hub
@@ -370,7 +431,7 @@ export class Hub {
         await this.enqueueMessage(`cluster-offer:${fresh
             .map((candidate) => candidate.nodeId)
             .sort()
-            .join(',')}`, lines.join('\n'), { priority: 0, replyMarkup: rows });
+            .join(',')}:${this.offerStream}`, lines.join('\n'), { priority: 0, replyMarkup: rows });
         for (const candidate of fresh)
             this.offeredCandidates.add(candidate.nodeId);
         return fresh.map((candidate) => candidate.nodeId);
@@ -400,35 +461,130 @@ export class Hub {
             return;
         await this.propose({ type: 'actions.register', actions });
     }
+    async updateTopicTitle(topic, title) {
+        const current = this.state.topics[topicKey(topic.nodeId, topic.sessionId)] ?? topic;
+        const threadId = current.threadId;
+        if (threadId === undefined || current.title === title)
+            return current;
+        try {
+            await this.gated(() => this.options.telegram.editForumTopic(this.options.chatId, threadId, topicName(current.nodeId, title)));
+        }
+        catch (error) {
+            if (error instanceof LeaderFencedError)
+                throw error;
+            return current;
+        }
+        const updated = { ...current, title };
+        await this.propose({ type: 'topic.bind', topic: updated });
+        return updated;
+    }
+    async syncTopicTitles() {
+        const topics = Object.values(this.state.topics).filter((topic) => topic.threadId !== undefined);
+        if (topics.length === 0)
+            return;
+        for (const topic of topics) {
+            const oldFallback = `Session ${topic.sessionId.slice(0, 8)}`;
+            if (sessionTitleOf(topic.title) === undefined || topic.title === oldFallback) {
+                await this.updateTopicTitle(topic, sessionFallbackTitle(topic.sessionId));
+            }
+        }
+        for (const topic of topics) {
+            try {
+                const resolved = await withTimeout(this.connectorCall(topic.nodeId, 'connector.title', {
+                    sessionId: topic.sessionId,
+                }), 3000);
+                const actual = sessionTitleOf(resolved.title);
+                const current = this.state.topics[topicKey(topic.nodeId, topic.sessionId)];
+                if (actual !== undefined && current !== undefined && actual !== current.title) {
+                    await this.updateTopicTitle(current, actual);
+                }
+            }
+            catch { }
+        }
+    }
+    topicByThread(threadId) {
+        return Object.values(this.state.topics).find((topic) => topic.threadId === threadId);
+    }
+    async pinTopicMessage(topic, messageId) {
+        const telegram = this.options.telegram;
+        const pin = telegram.pinChatMessage;
+        if (pin === undefined)
+            return;
+        const current = this.state.topics[topicKey(topic.nodeId, topic.sessionId)] ?? topic;
+        if (current.pinnedMessageId === messageId)
+            return;
+        try {
+            const pinned = await this.gated(() => pin.call(telegram, this.options.chatId, messageId, true));
+            if (!pinned)
+                return;
+            const previous = current.pinnedMessageId;
+            const unpin = telegram.unpinChatMessage;
+            if (previous !== undefined && previous !== messageId && unpin !== undefined) {
+                await this.gated(() => unpin.call(telegram, this.options.chatId, previous)).catch((error) => {
+                    if (error instanceof LeaderFencedError)
+                        throw error;
+                });
+            }
+            const latest = this.state.topics[topicKey(current.nodeId, current.sessionId)] ?? current;
+            await this.propose({
+                type: 'topic.bind',
+                topic: { ...latest, pinnedMessageId: messageId },
+            });
+        }
+        catch (error) {
+            if (error instanceof LeaderFencedError)
+                throw error;
+            this.options.logger?.warn(`telegram mesh hub: could not pin the owner message: ${shortError(error)}`);
+        }
+    }
+    async setOwnerReaction(messageId, emoji) {
+        const telegram = this.options.telegram;
+        const react = telegram.setMessageReaction;
+        if (react === undefined)
+            return;
+        try {
+            await this.gated(() => react.call(telegram, this.options.chatId, messageId, emoji));
+        }
+        catch (error) {
+            if (error instanceof LeaderFencedError)
+                throw error;
+            this.options.logger?.warn(`telegram mesh hub: could not update the prompt reaction: ${shortError(error)}`);
+        }
+    }
+    async settleOwnerPrompt(key, emoji) {
+        const queue = this.ownerPromptMessages.get(key);
+        if (queue === undefined || queue.length === 0)
+            return;
+        const messageId = queue.shift();
+        if (queue.length === 0)
+            this.ownerPromptMessages.delete(key);
+        if (messageId !== undefined)
+            await this.setOwnerReaction(messageId, emoji);
+    }
     async ensureTopic(nodeId, sessionId, title) {
         const key = topicKey(nodeId, sessionId);
+        const normalized = sessionTitleOf(title);
         const existing = this.state.topics[key];
-        if (existing !== undefined) {
-            if (existing.threadId !== undefined) {
-                if (title !== undefined &&
-                    title !== existing.title &&
-                    existing.title.startsWith('New session')) {
-                    await this.gated(() => this.options.telegram.editForumTopic(this.options.chatId, existing.threadId, topicName(nodeId, title))).catch(() => false);
-                    const updated = { ...existing, title };
-                    await this.propose({ type: 'topic.bind', topic: updated });
-                    return updated;
-                }
-                return existing;
+        if (existing?.threadId !== undefined) {
+            if (normalized !== undefined && normalized !== existing.title) {
+                return await this.updateTopicTitle(existing, normalized);
             }
+            return existing;
         }
         const pending = this.topicCreations.get(key);
         if (pending !== undefined)
             return await pending;
         const creation = (async () => {
             this.assertActive();
-            const labelTitle = topicName(nodeId, title ?? `Session ${sessionId.slice(0, 8)}`);
+            const displayTitle = sessionDisplayTitle(sessionId, title);
+            const labelTitle = topicName(nodeId, displayTitle);
             const created = await this.gated(() => this.options.telegram.createForumTopic(this.options.chatId, labelTitle));
             this.assertActive();
             const topic = {
                 nodeId,
                 sessionId,
                 threadId: created.message_thread_id,
-                title: title ?? `Session ${sessionId.slice(0, 8)}`,
+                title: displayTitle,
                 createdAt: this.now(),
             };
             await this.propose({ type: 'topic.bind', topic });
@@ -551,8 +707,11 @@ export class Hub {
         this.assertActive();
         if (update.callback_query !== undefined) {
             const query = update.callback_query;
-            await this.answerCallback(query.id);
-            await this.processCallback(query, update.update_id, action);
+            const callback = action;
+            const pendingClusterAdd = callback.kind === 'act' && this.state.actions[callback.token]?.kind === 'cluster-add';
+            if (!pendingClusterAdd)
+                await this.answerCallback(query.id);
+            await this.processCallback(query, update.update_id, callback);
             return;
         }
         if (update.chat_member !== undefined || update.my_chat_member !== undefined) {
@@ -568,7 +727,7 @@ export class Hub {
                 return;
             case 'unsupported':
                 if (this.state.boundChatId === this.options.chatId) {
-                    await this.enqueueMessage(`unsupported:${update.update_id}`, 'Only text messages and inline buttons are supported by this Hub.', {
+                    await this.enqueueMessage(`unsupported:${update.update_id}`, 'Only text, media in a session topic, and inline buttons are supported by this Hub.', {
                         priority: 1,
                         ...(message.message_thread_id === undefined
                             ? {}
@@ -588,6 +747,8 @@ export class Hub {
                 return await this.handleNew(update, typed);
             case 'prompt':
                 return await this.handlePrompt(update, typed.nodeId, typed.sessionId, typed.text);
+            case 'media':
+                return await this.handleMedia(update, typed.nodeId, typed.sessionId, typed.media);
             case 'stop':
                 return await this.handleStop(update, typed.nodeId, typed.sessionId, typed.threadId);
             case 'reply':
@@ -787,11 +948,33 @@ export class Hub {
         });
     }
     async handlePrompt(update, nodeId, sessionId, text) {
+        await this.deliverPrompt(update, nodeId, sessionId, { text });
+    }
+    async handleMedia(update, nodeId, sessionId, media) {
+        await this.deliverPrompt(update, nodeId, sessionId, { media });
+    }
+    async deliverPrompt(update, nodeId, sessionId, payload) {
         const result = await this.connectorCall(nodeId, 'connector.prompt', {
             requestId: requestBase(update, 'mesh-prompt'),
             sessionId,
-            text,
-        });
+            ...payload,
+        }, payload.media === undefined ? undefined : { timeoutMs: 180_000 });
+        const messageId = update.message?.message_id;
+        if (messageId !== undefined) {
+            if (result.outcome === 'delivered') {
+                const key = `${nodeId}:${sessionId}`;
+                const queue = this.ownerPromptMessages.get(key) ?? [];
+                queue.push(messageId);
+                this.ownerPromptMessages.set(key, queue);
+                const topic = this.state.topics[topicKey(nodeId, sessionId)];
+                if (topic !== undefined)
+                    await this.pinTopicMessage(topic, messageId);
+                await this.setOwnerReaction(messageId, OWNER_PROMPT_SEEN_REACTION);
+            }
+            else {
+                await this.setOwnerReaction(messageId, OWNER_PROMPT_FAILED_REACTION);
+            }
+        }
         if (result.notice !== undefined) {
             await this.enqueueMessage(`prompt-notice:${update.update_id}`, `⚠️ ${result.notice}`, {
                 priority: 0,
@@ -808,6 +991,153 @@ export class Hub {
             priority: 0,
             threadId,
         });
+    }
+    prunePendingFileShares() {
+        const cutoff = this.now() - PENDING_FILE_SHARE_TTL_MS;
+        for (const [key, share] of this.pendingFileShares) {
+            if (share.lastActivityAt < cutoff)
+                this.pendingFileShares.delete(key);
+        }
+    }
+    /** Assemble one chunked outgoing file on the active Hub and deliver it through the lease gate. */
+    async receiveFileShare(from, p) {
+        if (this.state.boundChatId !== this.options.chatId ||
+            this.state.boundOwnerId !== this.options.ownerId ||
+            !(await this.prepareAudience())) {
+            throw new MeshRpcError('not-ready', 'Hub is not bound or the audience is not verified');
+        }
+        this.prunePendingFileShares();
+        const transferId = p.transferId;
+        const sessionId = p.sessionId;
+        const index = p.index;
+        const totalChunks = p.totalChunks;
+        const totalBytes = p.totalBytes;
+        if (typeof transferId !== 'string' ||
+            !/^[A-Za-z0-9._-]{8,80}$/.test(transferId) ||
+            typeof sessionId !== 'string' ||
+            sessionId.length === 0 ||
+            sessionId.length > 200 ||
+            typeof index !== 'number' ||
+            !Number.isSafeInteger(index) ||
+            typeof totalChunks !== 'number' ||
+            !Number.isSafeInteger(totalChunks) ||
+            totalChunks < 1 ||
+            totalChunks > MAX_FILE_SHARE_CHUNKS ||
+            typeof totalBytes !== 'number' ||
+            !Number.isSafeInteger(totalBytes) ||
+            totalBytes < 0 ||
+            totalBytes > MAX_OUTBOUND_FILE_BYTES ||
+            index < 0 ||
+            index >= totalChunks) {
+            throw new MeshRpcError('bad-request', 'invalid file transfer metadata');
+        }
+        const name = sanitizeFileName(typeof p.name === 'string' ? p.name : '', '');
+        if (name === '')
+            throw new MeshRpcError('bad-request', 'invalid file name');
+        const mimeType = p.mimeType === undefined
+            ? undefined
+            : typeof p.mimeType === 'string' && p.mimeType.length <= 120
+                ? p.mimeType
+                : undefined;
+        if (p.mimeType !== undefined && mimeType === undefined) {
+            throw new MeshRpcError('bad-request', 'invalid file media type');
+        }
+        const caption = p.caption === undefined
+            ? undefined
+            : typeof p.caption === 'string' && [...p.caption].length <= 1024
+                ? p.caption
+                : undefined;
+        if (p.caption !== undefined && caption === undefined) {
+            throw new MeshRpcError('bad-request', 'invalid file caption');
+        }
+        if (typeof p.data !== 'string')
+            throw new MeshRpcError('bad-request', 'missing file chunk');
+        const bytes = Buffer.from(p.data, 'base64');
+        if (bytes.byteLength > MAX_FILE_SHARE_RAW_CHUNK || bytes.toString('base64') !== p.data) {
+            throw new MeshRpcError('bad-request', 'invalid file chunk encoding');
+        }
+        const key = `${from}\u0000${transferId}`;
+        let share = this.pendingFileShares.get(key);
+        if (share === undefined) {
+            if (index !== 0)
+                throw new MeshRpcError('bad-request', 'file transfer has no beginning');
+            let pendingBytes = 0;
+            for (const pending of this.pendingFileShares.values())
+                pendingBytes += pending.totalBytes;
+            if (this.pendingFileShares.size >= MAX_PENDING_FILE_SHARES ||
+                pendingBytes + totalBytes > MAX_PENDING_FILE_SHARE_BYTES) {
+                throw new MeshRpcError('not-ready', 'too many pending file transfers');
+            }
+            const existingTopic = this.state.topics[topicKey(from, sessionId)];
+            let threadId;
+            if (existingTopic !== undefined) {
+                threadId = existingTopic.threadId;
+            }
+            else {
+                let rows;
+                try {
+                    const listed = await withTimeout(this.connectorCall(from, 'connector.list', {}, { timeoutMs: 3500 }), 5000);
+                    rows = listed.sessions;
+                }
+                catch (error) {
+                    throw new MeshRpcError('not-ready', `cannot verify the session on ${from}: ${shortError(error)}`);
+                }
+                const row = rows.find((item) => item.sessionId === sessionId);
+                if (row === undefined || row.archived) {
+                    throw new MeshRpcError('bad-request', 'file sharing requires a live root session on its machine');
+                }
+                const topic = await this.ensureTopic(from, sessionId, row.title);
+                threadId = topic.threadId;
+            }
+            share = {
+                sessionId,
+                name,
+                ...(mimeType === undefined ? {} : { mimeType }),
+                ...(caption === undefined ? {} : { caption }),
+                totalChunks,
+                totalBytes,
+                threadId,
+                chunks: new Array(totalChunks).fill(undefined),
+                lastActivityAt: this.now(),
+            };
+            this.pendingFileShares.set(key, share);
+        }
+        else if (share.sessionId !== sessionId ||
+            share.name !== name ||
+            share.totalChunks !== totalChunks ||
+            share.totalBytes !== totalBytes ||
+            share.mimeType !== mimeType ||
+            share.caption !== caption) {
+            throw new MeshRpcError('bad-request', 'file transfer metadata changed');
+        }
+        if (share.chunks[index] !== undefined) {
+            throw new MeshRpcError('bad-request', 'duplicate file chunk');
+        }
+        const received = share.chunks.reduce((sum, chunk) => sum + (chunk?.byteLength ?? 0), 0);
+        if (received + bytes.byteLength > share.totalBytes) {
+            throw new MeshRpcError('bad-request', 'file chunks exceed the declared size');
+        }
+        share.chunks[index] = bytes;
+        share.lastActivityAt = this.now();
+        if (share.chunks.some((chunk) => chunk === undefined))
+            return { done: false };
+        if (received + bytes.byteLength !== share.totalBytes) {
+            this.pendingFileShares.delete(key);
+            throw new MeshRpcError('bad-request', 'file chunks do not match the declared size');
+        }
+        this.pendingFileShares.delete(key);
+        const sendFile = this.options.telegram.sendFile;
+        if (sendFile === undefined) {
+            throw new MeshRpcError('not-ready', 'this Telegram client cannot upload files');
+        }
+        const message = await this.gated(() => sendFile.call(this.options.telegram, this.options.chatId, {
+            name: share.name,
+            bytes: Buffer.concat(share.chunks),
+            ...(share.mimeType === undefined ? {} : { mimeType: share.mimeType }),
+            ...(share.caption === undefined ? {} : { caption: share.caption }),
+            threadId: share.threadId,
+        }));
+        return { done: true, messageId: message.message_id };
     }
     async handleReply(update, callRef, copyId, text) {
         const found = findInteraction(this.state, callRef);
@@ -907,7 +1237,7 @@ export class Hub {
             case 'select-session': {
                 const session = await this.sessionRow(target.nodeId, target.sessionId);
                 const topic = await this.ensureTopic(target.nodeId, target.sessionId, session?.title);
-                await this.enqueueMessage(`linked:${updateId}`, `🔗 ${session?.archived ? 'Archived session — read-only' : 'Session linked'}: ${session?.title ?? target.sessionId.slice(0, 8)}\nSend text in this topic to continue it.`, { priority: 0, threadId: topic.threadId });
+                await this.enqueueMessage(`linked:${updateId}`, `🔗 ${session?.archived ? 'Archived session — read-only' : 'Session linked'}: ${sessionDisplayTitle(target.sessionId, session?.title)}\nSend text in this topic to continue it.`, { priority: 0, threadId: topic.threadId });
                 return;
             }
             case 'new-machine': {
@@ -928,18 +1258,64 @@ export class Hub {
             }
             case 'cluster-add': {
                 if (this.options.cluster === undefined) {
+                    await this.answerCallback(query.id);
                     await this.enqueueMessage(`cluster-add:${updateId}`, 'Automatic cluster enrollment is not available on this node.', { priority: 0, threadId });
                     return;
                 }
-                let message;
+                await this.answerCallback(query.id, `Adding ${target.nodeId}…`);
+                const card = query.message;
+                const clicked = `act:${actionToken(target)}`;
+                const originalRows = card?.reply_markup?.inline_keyboard ?? [];
+                const remainingRows = originalRows
+                    .map((row) => row.filter((button) => button.callback_data !== clicked))
+                    .filter((row) => row.length > 0);
+                const heading = card?.text?.split('\n\n')[0] ?? 'Found PCs with the Telegram plugin on the LAN:';
+                if (card !== undefined) {
+                    try {
+                        await this.gated(() => this.options.telegram.editMessageText(this.options.chatId, card.message_id, `${heading}\n\n⏳ Adding ${target.nodeId} to the cluster…`, { replyMarkup: remainingRows }));
+                    }
+                    catch (error) {
+                        if (error instanceof LeaderFencedError)
+                            throw error;
+                        this.options.logger?.warn(`telegram mesh hub: could not show cluster-add progress: ${shortError(error)}`);
+                    }
+                }
+                let added = false;
+                let result;
                 try {
-                    message = await this.options.cluster.add(target.nodeId);
+                    result = await this.options.cluster.add(target.nodeId);
+                    added = true;
                 }
                 catch (error) {
+                    if (error instanceof LeaderFencedError)
+                        throw error;
                     this.offeredCandidates.delete(target.nodeId);
-                    message = `Could not add ${target.nodeId}: ${shortError(error)}`;
+                    result = `Could not add ${target.nodeId}: ${shortError(error)}`;
                 }
-                await this.enqueueMessage(`cluster-add:${updateId}`, message, { priority: 0, threadId });
+                const markup = added ? remainingRows : originalRows;
+                const text = added
+                    ? markup.length > 0
+                        ? `${heading}\n\n✅ ${result}`
+                        : `✅ ${result}`
+                    : `${heading}\n\n⚠️ ${result}`;
+                if (card === undefined) {
+                    await this.enqueueMessage(`cluster-add:${updateId}`, text, { priority: 0, threadId });
+                    return;
+                }
+                await this.enqueue([
+                    {
+                        id: `cluster-add:${updateId}:result`,
+                        kind: 'edit',
+                        chatId: this.options.chatId,
+                        messageId: card.message_id,
+                        ...(threadId === undefined ? {} : { threadId }),
+                        text,
+                        replyMarkup: markup,
+                        purpose: 'notice',
+                        priority: 0,
+                        createdAt: this.now(),
+                    },
+                ]);
                 return;
             }
             case 'new-workspace': {
@@ -1101,20 +1477,7 @@ export class Hub {
     async deliverEvent(event) {
         switch (event.kind) {
             case 'session-created': {
-                if (event.title !== undefined)
-                    void event.title;
-                const action = {
-                    kind: 'select-session',
-                    nodeId: event.nodeId,
-                    sessionId: event.sessionId,
-                };
-                if (this.state.topics[topicKey(event.nodeId, event.sessionId)] !== undefined)
-                    return;
-                const token = actionToken(action);
-                await this.registerActions({ [token]: action });
-                await this.enqueue([
-                    this.messageItem(`created-notice:${event.id}`, `🆕 New session on ${event.nodeId}: ${event.title ?? `Session ${event.sessionId.slice(0, 8)}`}`, { priority: 1, replyMarkup: [[{ text: 'Open', callback_data: `act:${token}` }]] }),
-                ]);
+                await this.ensureTopic(event.nodeId, event.sessionId, event.title);
                 return;
             }
             case 'session-archived': {
@@ -1152,7 +1515,7 @@ export class Hub {
             }
             case 'error': {
                 const topic = await this.ensureTopic(event.nodeId, event.sessionId, event.title);
-                const text = `❌ Session error: ${(event.text ?? 'unknown error').slice(0, 1500)}`;
+                const text = `⚠️ Session error: ${(event.text ?? 'unknown error').slice(0, 1500)}`;
                 const attention = {
                     id: `event:${event.id}`,
                     kind: 'error',
@@ -1165,12 +1528,22 @@ export class Hub {
                 await this.enqueue([
                     this.messageItem(`error:${event.id}`, text, { threadId: topic.threadId, priority: 1 }),
                 ]);
+                await this.settleOwnerPrompt(`${event.nodeId}:${event.sessionId}`, OWNER_PROMPT_FAILED_REACTION);
                 return;
             }
             case 'turn-end': {
+                const key = `${event.nodeId}:${event.sessionId}`;
+                await this.settleOwnerPrompt(key, OWNER_PROMPT_DONE_REACTION);
+                if (event.notify === false)
+                    return;
                 const topic = await this.ensureTopic(event.nodeId, event.sessionId, event.title);
+                const pending = this.state.outbox.some((item) => item.text === SILENT_TURN_TEXT &&
+                    item.id.startsWith(`done:${event.nodeId}:${event.sessionId}:turn:`));
+                const allowed = this.allowTurnEnd('notified', key);
+                if (pending || !allowed)
+                    return;
                 await this.enqueue([
-                    this.messageItem(`done:${event.id}`, '✅ Turn completed without assistant text.', {
+                    this.messageItem(`done:${event.id}`, SILENT_TURN_TEXT, {
                         threadId: topic.threadId,
                         priority: 1,
                     }),
@@ -1289,6 +1662,11 @@ export class Hub {
                         status: 'sent',
                         messageId: message.message_id,
                     });
+                    if (item.id.startsWith('prompt:') && item.threadId !== undefined) {
+                        const topic = this.topicByThread(item.threadId);
+                        if (topic !== undefined)
+                            await this.pinTopicMessage(topic, message.message_id);
+                    }
                 }
                 else {
                     if (messageId === undefined)
@@ -1354,11 +1732,38 @@ export class Hub {
                     if (event.nodeId !== from)
                         throw new MeshRpcError('forbidden', 'event nodeId does not match authenticated peer');
                 }
-                await this.propose({ type: 'events.ingest', events });
+                const turnSeen = new Set();
+                const kept = events.filter((event) => {
+                    // Completion receipts settle reactions and must never be suppressed by
+                    // the silent-notification anti-flood window.
+                    if (event.kind !== 'turn-end' || event.notify === false)
+                        return true;
+                    const key = `${event.nodeId}:${event.sessionId}`;
+                    if (turnSeen.has(key))
+                        return false;
+                    turnSeen.add(key);
+                    return this.allowTurnEnd('accepted', key);
+                });
+                await this.propose({ type: 'events.ingest', events: kept });
                 return { accepted: events.map((event) => event.id) };
             }
+            case 'hub.fileShare':
+                return await this.receiveFileShare(from, p);
             case 'hub.heartbeat':
                 return { ok: true, nodeId: this.options.nodeId, term: this.term };
+            case 'hub.typing': {
+                if (p.nodeId !== from)
+                    throw new MeshRpcError('forbidden', 'typing nodeId does not match authenticated peer');
+                if (typeof p.sessionId !== 'string' || p.sessionId.length === 0)
+                    return { shown: false };
+                const topic = this.state.topics[topicKey(from, p.sessionId)];
+                const telegram = this.options.telegram;
+                const sendChatAction = telegram.sendChatAction;
+                if (topic === undefined || sendChatAction === undefined)
+                    return { shown: false };
+                const shown = await this.gated(() => sendChatAction.call(telegram, this.options.chatId, topic.threadId));
+                return { shown };
+            }
             case 'hub.interactionReport': {
                 if (this.state.boundChatId !== this.options.chatId || !(await this.prepareAudience())) {
                     throw new MeshRpcError('not-ready', 'Hub is not bound or audience is not verified');

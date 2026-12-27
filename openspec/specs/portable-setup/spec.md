@@ -75,7 +75,7 @@ The installer MUST NOT modify the profile's own patch file or its non-bundle set
 
 ### Requirement: Non-destructive owner-profile verification
 
-The repository SHALL provide a dogfood command that verifies installation on a throwaway Desktop copy without writing the live profile, disturbing another Harness home, or stopping or restarting the Harness. The installer MUST refuse to close the Harness hosting the calling shell. Dogfood MUST refuse legacy copies, copy retained archives before composition, and preserve effective owner settings except for missing explicitly retired rows. For a surviving owner-patched row that specifies only `disabled` on `dsh-studio-mcp-lazy` or `dsh-studio-observability`, dogfood SHALL preserve the owner's flag while allowing the inherited non-owner `config` to change; every other surviving owner-patched row keeps strict comparison, and when the owner explicitly sets `config`, dogfood SHALL compare that config strictly.
+The repository SHALL provide a dogfood command that verifies installation on a throwaway Desktop copy without writing the live profile, disturbing another Harness home, or stopping or restarting the Harness. The installer MUST refuse to close the Harness hosting the calling shell. Dogfood MUST refuse legacy copies, copy retained archives before composition, and preserve effective owner settings except for missing explicitly retired rows. For a surviving owner-patched row that specifies only `disabled` on `dsh-studio-observability`, dogfood SHALL preserve the owner's flag while allowing the inherited non-owner `config` to change; every other surviving owner-patched row keeps strict comparison, and when the owner explicitly sets `config`, dogfood SHALL compare that config strictly.
 
 #### Scenario: Dogfood on the owner's machine
 
@@ -92,9 +92,14 @@ The repository SHALL provide a dogfood command that verifies installation on a t
 - **WHEN** the owner's profile patch still targets a retired first-party static MCP adapter row such as `dsh-setup-nuphus-mcp`, and the installed composition omits that row
 - **THEN** the dogfood preservation check reports the intended retirement, does not fail for the missing retired row, and still fails when an active owner-patched row disappears
 
+#### Scenario: Retired lazy MCP row override
+
+- **WHEN** the owner's profile patch still targets `dsh-setup-mcp-lazy` or `dsh-studio-mcp-lazy`, and the installed composition omits that row
+- **THEN** the dogfood preservation check reports the intended retirement and does not fail for the missing retired row
+
 #### Scenario: Owner-only disabled inherits changed defaults
 
-- **WHEN** the owner's profile patch sets only `disabled` on `dsh-studio-mcp-lazy` or `dsh-studio-observability` and the inherited setup `config` changes in a setup update
+- **WHEN** the owner's profile patch sets only `disabled` on `dsh-studio-observability` and the inherited setup `config` changes in a setup update
 - **THEN** dogfood preserves the owner's `disabled` flag, accepts the changed inherited `config`, and reports no owner-config change
 
 #### Scenario: Explicit owner config remains strict
@@ -416,7 +421,7 @@ The setup patch SHALL include a `preset-goal-reviewer` declaration from the goal
 
 #### Scenario: Inherited global tools
 
-- **WHEN** `mcp_call`, `delegate`, `edit`, `write`, and `pwsh` are mounted globally in the profile
+- **WHEN** `delegate`, `edit`, `write`, and `pwsh` are mounted globally in the profile
 - **THEN** the gate's child-scope allowlist exposes none of them
 
 #### Scenario: Mutation attempt is denied
@@ -722,7 +727,7 @@ observability override copied from the shipped map.
 
 ### Requirement: Retired identity ids
 
-An id with no current counterpart MUST keep its original spelling in migration instructions. The documentation SHALL describe the removed `dsh-setup-delegation-rules` row as inert without a replacement plugin, describe retired adapter and desktop guidance rows as no-ops only while the installed composition contains no such row, and explain that an independently selected standalone bundle still provides its row until the user removes it.
+An id with no current counterpart MUST keep its original spelling in migration instructions. The documentation SHALL describe retired delegation, adapter, lazy MCP, and desktop guidance rows as inert without a replacement plugin or first-party row, explain that a profile-owned static `@deepseek-ai/dsh-mcp-client` row supplies an MCP server, and explain that an independently selected standalone bundle provides its row until the user removes it.
 
 #### Scenario: Delegation-rules retirement documented
 
@@ -732,7 +737,12 @@ An id with no current counterpart MUST keep its original spelling in migration i
 #### Scenario: Retired adapter opt-out documented
 
 - **WHEN** the installation documentation is read
-- **THEN** it explains that a retired adapter row controls no server, that a lazy entry is controlled by the complete `servers` list, and that a profile-owned static adapter requires removing the corresponding lazy entry
+- **THEN** it explains that a retired adapter row controls no server, that the setup ships no lazy proxy row, and that a profile-owned static adapter supplies each server
+
+#### Scenario: Retired lazy MCP row documented
+
+- **WHEN** a profile retains an override for `dsh-setup-mcp-lazy` or `dsh-studio-mcp-lazy` and the installed composition contains no such row
+- **THEN** the override remains inert, the documentation routes each server to a profile-owned static `@deepseek-ai/dsh-mcp-client` row, and the setup does not rewrite the profile patch
 
 #### Scenario: Retired desktop guidance has no counterpart
 
@@ -743,6 +753,11 @@ An id with no current counterpart MUST keep its original spelling in migration i
 
 - **WHEN** a user reads the migration guidance for a previously selected standalone desktop automation bundle
 - **THEN** the guide explains that the selection and dependency are independently owned and remain effective while selected, how to remove both to stop the standalone row, and that a setup update leaves profile-owned server definitions and global runtimes untouched
+
+#### Scenario: Existing standalone lazy MCP installation
+
+- **WHEN** a user reads the migration guidance for the removed Lazy MCP bundle
+- **THEN** the guide explains that an independently selected standalone package and its dependency are user-owned, how to remove both, and that a setup update leaves profile-owned server definitions untouched
 
 ### Requirement: Resolved setup source
 
@@ -878,41 +893,6 @@ The setup owner defaults SHALL set `defaultEnabled: true` and `maxTasks: 256` on
 - **WHEN** a live root switches Team mode off or on while it has a descendant
 - **THEN** the descendant uses the root's updated mode on its next model step
 
-### Requirement: Owner defaults and local precedence
-
-The setup patch SHALL carry the default model and reasoning effort, theme, UI preferences, agent preset selection, Agent teamwork for new root sessions, the Observability map attributing tools and injected message source kinds to shipped plugins, and `dsh-studio-mcp-lazy` mounted disabled with no configured servers and no static MCP adapter row. The profile patch MUST retain precedence. The setup MUST NOT read or rewrite it.
-
-#### Scenario: Fresh profile defaults
-
-- **WHEN** the setup is installed into a profile whose own patch is empty
-- **THEN** the setup's model, theme, UI, preset, and Agent teamwork defaults are effective without further configuration
-
-#### Scenario: Disabled lazy default
-
-- **WHEN** the setup is installed with no MCP override in the profile patch
-- **THEN** the composed profile mounts `dsh-studio-mcp-lazy` disabled with an empty `servers` list, the model-facing request contains no proxy tools, and no static adapter row is mounted
-
-#### Scenario: Local override
-
-- **WHEN** the profile patch already sets a value that the setup also sets
-- **THEN** the profile value is effective and the profile patch file is not modified by installation
-
-#### Scenario: Profile-owned static adapter
-
-- **WHEN** the profile patch adds a static `@deepseek-ai/dsh-mcp-client` row for its own server
-- **THEN** the static adapter is effective, the disabled lazy row starts no process, and the setup ships no such static row
-
-#### Scenario: Observability attribution default
-
-- **WHEN** the setup is installed with no observability override in the profile patch
-- **THEN** the composed observability row carries the shipped signal map, and the Observability view attributes a mapped tool to its plugin row
-- **AND** the map carries no signal for disabled or removed MCP integrations
-
-#### Scenario: Profile opts in to lazy MCP
-
-- **WHEN** a profile patch sets `disabled: false` and supplies a complete `config.servers` list on the lazy row
-- **THEN** the row is enabled with that server list, the proxy tools are registered, and the shipped default is unchanged
-
 ### Requirement: Profile-owned Windows desktop control
 
 Windows desktop control SHALL remain a profile-owned DSH capability. The setup MUST NOT ship a desktop automation MCP server, its guidance package or skill, an associated prerequisite or runtime inventory row, or an Observability signal for that integration. The setup and installer MUST NOT add, select, duplicate, or configure the experimental DSH Computer use bundle.
@@ -931,3 +911,33 @@ Windows desktop control SHALL remain a profile-owned DSH capability. The setup M
 
 - **WHEN** a machine has a separately installed automation runtime or the profile patch defines its own MCP server
 - **THEN** the setup update performs no global package installation or removal for that runtime and leaves the profile patch byte-identical
+
+### Requirement: Owner defaults and profile-owned MCP
+
+The setup patch SHALL carry the default model and reasoning effort, theme, UI preferences, agent preset selection, Agent teamwork for new root sessions, and the Observability map attributing tools and injected message source kinds to shipped plugins. The profile patch MUST retain precedence. The setup MUST NOT read or rewrite it.
+
+#### Scenario: Fresh profile defaults
+
+- **WHEN** the setup is installed into a profile whose own patch is empty
+- **THEN** the setup's model, theme, UI, preset, and Agent teamwork defaults are effective without further configuration
+
+#### Scenario: No shipped MCP server
+
+- **WHEN** the setup is installed with no MCP override in the profile patch
+- **THEN** the composed profile mounts no lazy MCP row or proxy tools and no static adapter row
+
+#### Scenario: Local override
+
+- **WHEN** the profile patch already sets a value that the setup also sets
+- **THEN** the profile value is effective and the profile patch file is not modified by installation
+
+#### Scenario: Profile-owned static adapter
+
+- **WHEN** the profile patch adds a static `@deepseek-ai/dsh-mcp-client` row for its own server
+- **THEN** the static adapter is effective and the setup ships no such static row
+
+#### Scenario: Observability attribution default
+
+- **WHEN** the setup is installed with no observability override in the profile patch
+- **THEN** the composed observability row carries the shipped signal map, and the Observability view attributes a mapped tool to its plugin row
+- **AND** the map carries no signal for disabled or removed MCP integrations

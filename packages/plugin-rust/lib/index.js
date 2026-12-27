@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 /**
- * Rust Playbook plugin: registers the packaged `rust` skill in the catalog. The
+ * Rust playbook plugin: registers the packaged `rust` skill in the catalog. The
  * body and its references ship beside the built module, so listing and loading
  * never touch the network.
  */
@@ -20,7 +20,7 @@ const PROVIDER_NAME = 'dsh-studio-rust';
  */
 const BUNDLED_SKILL_RANK = 600;
 /** Catalog text; a test keeps it identical to the asset's frontmatter. */
-const SKILL_DESCRIPTION = "Rust Playbook for Rust edits and reviews: preserve ownership and error-handling invariants, respect the project's MSRV, choose focused Cargo checks, and diagnose build, test and target-directory costs. Use for Rust work only.";
+const SKILL_DESCRIPTION = "Rust playbook for Rust edits and reviews: preserve ownership and error-handling invariants, respect the project's MSRV, choose focused Cargo checks, and diagnose build, test and target-directory costs. Use for Rust work only.";
 const assetsDirectory = fileURLToPath(new URL('../assets/rust', import.meta.url));
 const skillFile = join(assetsDirectory, 'SKILL.md');
 const invocation = { modelInvocable: true, userInvocable: true };
@@ -30,7 +30,7 @@ function skillAdapterNote() {
         '',
         '---',
         '',
-        'DeepSeek Harness adapter: this Rust Playbook skill ships inside @dsh-studio/plugin-rust as first-party guidance adapted for this Harness; it is not pinned upstream text. Its detailed references are `references/cargo-workflows.md` and `references/std-replacements.md` in the same package.',
+        'DeepSeek Harness adapter: this Rust playbook skill ships inside @dsh-studio/plugin-rust as first-party guidance adapted for this Harness; it is not pinned upstream text. Its detailed references are `references/cargo-workflows.md` and `references/std-replacements.md` in the same package.',
     ].join('\n');
 }
 /** Build the provider that lists one candidate and reads its body on demand. */

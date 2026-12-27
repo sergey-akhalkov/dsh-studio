@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "OpenSpec",
-    "description": "Six on-demand OpenSpec core skills packaged from OpenSpec 1.15.0 (MIT, Fission-AI/OpenSpec) with plugin-owned delivery guidance appended to propose, update and apply, a short always-on author/reviewer pointer, and a read-only right-sidebar panel: workspace header with Explore and Propose drafts, counted Changes, Specs and Archive segments, change cards with a plain task-count gutter and phase facts over one navigation row with Apply and Archive actions, archived cards with date and commit, structured requirement and scenario cards, a spec History timeline, searchable archive and read-only change tabs; requires the openspec CLI on PATH (npm install -g @fission-ai/openspec@1.15.0); specs stay in each workspace's openspec/ root"
+    "description": "Private managed official OpenSpec standalone runtime with new-DSH-command exposure and recovery, automatic project-context guidance for the official Explore skill, and a read-only right-sidebar panel for the workspace's active and archived changes, capability specs, specification history and git provenance. Explore, Propose and Apply use the official OpenSpec skills, with literal composer drafts and observational runtime, context and workflow diagnostics. Specs stay in each workspace's own openspec/ root."
   }
 }

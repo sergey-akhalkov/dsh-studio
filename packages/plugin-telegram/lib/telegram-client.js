@@ -24,6 +24,10 @@ export const ALLOWED_UPDATES = [
     'chat_member',
     'my_chat_member',
 ];
+/** Telegram Bot API refuses `getFile` and file downloads above this size. */
+export const TELEGRAM_DOWNLOAD_LIMIT_BYTES = 20 * 1024 * 1024;
+/** Telegram Bot API refuses one uploaded document above this size. */
+export const TELEGRAM_UPLOAD_LIMIT_BYTES = 50 * 1024 * 1024;
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -50,6 +54,19 @@ function isTimeout(error) {
 }
 /** The disabled link-preview object required on every session-text send and edit. */
 export const LINK_PREVIEW_DISABLED = { is_disabled: true };
+/** A missing receipt cannot prove delivery; classify it as an unknown outcome. */
+function requireReceipt(result, method, chatId) {
+    if (!isRecord(result) ||
+        typeof result.message_id !== 'number' ||
+        !Number.isSafeInteger(result.message_id) ||
+        result.message_id <= 0 ||
+        !isRecord(result.chat) ||
+        typeof result.chat.id !== 'number' ||
+        !Number.isSafeInteger(result.chat.id) ||
+        result.chat.id !== chatId) {
+        throw new TelegramError('network', `${method}: no valid receipt`);
+    }
+}
 /** One Bot API client. */
 export class TelegramClient {
     token;
@@ -64,15 +81,14 @@ export class TelegramClient {
         this.fetchImpl = options.fetchImpl ?? fetch;
         this.requestTimeoutMs = options.requestTimeoutMs ?? 20_000;
     }
-    async call(method, params, signal, timeoutMs) {
+    async request(method, init, signal, timeoutMs) {
         const timeout = AbortSignal.timeout(timeoutMs ?? this.requestTimeoutMs);
         const composed = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
         let response;
         try {
             response = await this.fetchImpl(`${this.baseUrl}/bot${this.token}/${method}`, {
                 method: 'POST',
-                headers: { 'content-type': 'application/json' },
-                body: JSON.stringify(params),
+                ...init,
                 signal: composed,
             });
         }
@@ -121,6 +137,12 @@ export class TelegramClient {
         if (status >= 400)
             throw new TelegramError('bad-request', `${method}: ${description}`, undefined, status);
         throw new TelegramError('network', `${method}: unexpected response`, undefined, status);
+    }
+    async call(method, params, signal, timeoutMs) {
+        return await this.request(method, {
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(params),
+        }, signal, timeoutMs);
     }
     /** Confirm the bot identity; the id keys the stored state. */
     async getMe() {
@@ -196,18 +218,139 @@ export class TelegramClient {
                 ? {}
                 : { reply_markup: { inline_keyboard: options.replyMarkup } }),
         });
-        // A missing receipt cannot prove delivery; classify it as an unknown outcome
-        // so no caller records or acknowledges a message that may not exist.
+        requireReceipt(result, 'sendMessage', chatId);
+        return result;
+    }
+    /** Look up a Telegram-hosted file and its temporary download path. */
+    async getFile(fileId, signal) {
+        const result = await this.call('getFile', { file_id: fileId }, signal);
         if (!isRecord(result) ||
-            typeof result.message_id !== 'number' ||
-            !Number.isSafeInteger(result.message_id) ||
-            result.message_id <= 0 ||
-            !isRecord(result.chat) ||
-            typeof result.chat.id !== 'number' ||
-            !Number.isSafeInteger(result.chat.id) ||
-            result.chat.id !== chatId) {
-            throw new TelegramError('network', 'sendMessage: no valid receipt');
+            typeof result.file_id !== 'string' ||
+            result.file_id === '' ||
+            (result.file_unique_id !== undefined && typeof result.file_unique_id !== 'string') ||
+            (result.file_path !== undefined && typeof result.file_path !== 'string') ||
+            (result.file_size !== undefined &&
+                (typeof result.file_size !== 'number' ||
+                    !Number.isSafeInteger(result.file_size) ||
+                    result.file_size < 0))) {
+            throw new TelegramError('bad-request', 'getFile: malformed file');
         }
+        return result;
+    }
+    /**
+     * Download one Telegram file body without placing the token in errors.
+     * Paths come from `getFile`; each segment is encoded and traversal is refused.
+     */
+    async downloadFile(filePath, options = {}) {
+        const maxBytes = options.maxBytes ?? TELEGRAM_DOWNLOAD_LIMIT_BYTES;
+        const segments = filePath.split('/');
+        if (filePath === '' ||
+            filePath.startsWith('/') ||
+            segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
+            throw new TelegramError('bad-request', 'downloadFile: invalid file path');
+        }
+        const url = `${this.baseUrl}/file/bot${this.token}/${segments
+            .map((segment) => encodeURIComponent(segment))
+            .join('/')}`;
+        const timeout = AbortSignal.timeout(120_000);
+        const composed = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]);
+        let response;
+        try {
+            response = await this.fetchImpl(url, { method: 'GET', signal: composed });
+        }
+        catch (error) {
+            if (options.signal?.aborted)
+                throw new TelegramError('aborted', 'downloadFile: aborted');
+            if (isTimeout(error))
+                throw new TelegramError('network', 'downloadFile: timed out');
+            throw new TelegramError('network', 'downloadFile: request failed');
+        }
+        if (!response.ok) {
+            const text = (await response.text().catch(() => '')).slice(0, 1000);
+            let description = `HTTP ${String(response.status)}`;
+            let retryAfter;
+            try {
+                const parsed = JSON.parse(text);
+                if (isRecord(parsed)) {
+                    if (typeof parsed.description === 'string')
+                        description = parsed.description;
+                    const parameters = parsed.parameters;
+                    if (isRecord(parameters) && typeof parameters.retry_after === 'number') {
+                        retryAfter = parameters.retry_after;
+                    }
+                }
+            }
+            catch {
+                // A non-JSON error body is represented by its status only.
+            }
+            description = description.replaceAll(this.token, '<redacted>');
+            if (response.status === 401)
+                throw new TelegramError('unauthorized', 'downloadFile: unauthorized', undefined, 401);
+            if (response.status === 403)
+                throw new TelegramError('forbidden', `downloadFile: ${description}`, undefined, 403);
+            if (response.status === 429) {
+                const retryAfterMs = Math.max(1, retryAfter ?? 1) * 1000;
+                this.onRateLimited?.(retryAfterMs);
+                throw new TelegramError('rate-limited', 'downloadFile: rate limited', retryAfterMs, 429);
+            }
+            if (response.status >= 500)
+                throw new TelegramError('server', `downloadFile: ${description}`, undefined, response.status);
+            throw new TelegramError('bad-request', `downloadFile: ${description}`, undefined, response.status);
+        }
+        const announced = Number(response.headers.get('content-length') ?? '');
+        if (Number.isFinite(announced) && announced > maxBytes) {
+            await response.body?.cancel().catch(() => undefined);
+            throw new TelegramError('bad-request', 'downloadFile: file exceeds the size limit');
+        }
+        const chunks = [];
+        let total = 0;
+        const reader = response.body?.getReader();
+        if (reader !== undefined) {
+            try {
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done)
+                        break;
+                    if (value === undefined)
+                        continue;
+                    total += value.byteLength;
+                    if (total > maxBytes) {
+                        await reader.cancel().catch(() => undefined);
+                        throw new TelegramError('bad-request', 'downloadFile: file exceeds the size limit');
+                    }
+                    chunks.push(value);
+                }
+            }
+            catch (error) {
+                if (error instanceof TelegramError)
+                    throw error;
+                if (options.signal?.aborted)
+                    throw new TelegramError('aborted', 'downloadFile: aborted');
+                if (isTimeout(error))
+                    throw new TelegramError('network', 'downloadFile: timed out');
+                throw new TelegramError('network', 'downloadFile: body read failed');
+            }
+            finally {
+                reader.releaseLock();
+            }
+        }
+        return Buffer.concat(chunks);
+    }
+    /** Send one local file as a Telegram animation (GIF) or document. */
+    async sendFile(chatId, file) {
+        const form = new FormData();
+        form.set('chat_id', String(chatId));
+        if (file.threadId !== undefined)
+            form.set('message_thread_id', String(file.threadId));
+        if (file.caption !== undefined && file.caption !== '') {
+            form.set('caption', file.caption.slice(0, 1024));
+        }
+        const isGif = file.mimeType === 'image/gif' || /\.gif$/i.test(file.name);
+        const method = isGif ? 'sendAnimation' : 'sendDocument';
+        const field = isGif ? 'animation' : 'document';
+        form.set(field, new Blob([new Uint8Array(file.bytes)], { type: file.mimeType ?? 'application/octet-stream' }), file.name);
+        const result = await this.request(method, { body: form }, undefined, 120_000);
+        requireReceipt(result, method, chatId);
         return result;
     }
     /** Edit one message quietly; a null keyboard removes the inline keyboard. */
@@ -239,6 +382,29 @@ export class TelegramClient {
             chat_id: chatId,
             action: 'typing',
             ...(threadId === undefined ? {} : { message_thread_id: threadId }),
+        });
+    }
+    /** Pin one message in a topic without a notification sound. */
+    pinChatMessage(chatId, messageId, disableNotification = true) {
+        return this.call('pinChatMessage', {
+            chat_id: chatId,
+            message_id: messageId,
+            disable_notification: disableNotification,
+        });
+    }
+    /** Unpin one bot-managed message; omitted message ids unpin everything. */
+    unpinChatMessage(chatId, messageId) {
+        return this.call('unpinChatMessage', {
+            chat_id: chatId,
+            ...(messageId === undefined ? {} : { message_id: messageId }),
+        });
+    }
+    /** Replace the bot's reaction on one message (used as a read/processed marker). */
+    setMessageReaction(chatId, messageId, emoji) {
+        return this.call('setMessageReaction', {
+            chat_id: chatId,
+            message_id: messageId,
+            reaction: emoji === null ? [] : [{ type: 'emoji', emoji }],
         });
     }
     /**

@@ -95,7 +95,8 @@ retry or undo. Reuse shipped components, tokens and patterns.
 ### Final conformance, integration review, GIF and PR
 
 The final serial group contains, in order, conformance, full gate, integration review, conditional
-GIF and PR tasks. No implementation work follows this group.
+GIF and PR tasks. The PR task also updates the working branch from the current target branch and
+verifies the PR has no merge conflicts. No implementation work follows this group.
 
 1. **Conformance.** Map every delta requirement and scenario, proposal goal and design decision to
    concrete code and test/check evidence; fix every gap before the full gate.
@@ -113,6 +114,11 @@ GIF and PR tasks. No implementation work follows this group.
    to the PR. For no visible behavior, state why a GIF is not applicable. A local path is not an
    attachment: the PR task remains open if no authorized upload mechanism is available. If the demo
    exposes a defect, fix it and repeat conformance, the full gate, integration review and GIF.
-5. **PR.** Open the PR with the change link, review records, gate results, GIF when applicable and
-   deferred non-blocking findings. Keep the worktree for review. Merge, spec sync and archive remain
-   separate actions; do not merge automatically.
+5. **PR.** Before opening or updating the PR, fetch the target branch (`origin/main` or the
+   repository's default branch) and merge or rebase it into the working branch. Resolve every
+   conflict, rerun the full gate and integration review if code or the base changed, push, and
+   confirm the PR is mergeable with no merge conflicts before asking the user to merge. Every
+   change's `tasks.md` final serial group MUST include this branch-update and mergeability task.
+   Open the PR with the change link, review records, gate results, GIF when applicable and deferred
+   non-blocking findings. Keep the worktree for review. Merge, spec sync and archive remain separate
+   actions; do not merge automatically.

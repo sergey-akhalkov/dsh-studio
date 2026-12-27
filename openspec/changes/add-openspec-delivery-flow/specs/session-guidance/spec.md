@@ -52,42 +52,6 @@ working-principles bundle no longer ships an `instruction-budget` skill.
 - **WHEN** the working-principles plugin's skill catalog is listed
 - **THEN** it contains `verify-change` and no `instruction-budget` skill
 
-### Requirement: Change-delegation section
-
-The bundle SHALL register literal always-on section `dsh-studio:change-delegation` for OpenSpec
-change work only. It SHALL point to delivery guidance: lead authors, Codex may research, reviewer
-is fresh and never the author, secrets are redacted. It MUST NOT mention Workflows or let Codex
-author the plan it reviews. It SHALL name suspension; `alwaysOn: false` removes only this section;
-max 800 UTF-8 bytes and 200 estimated tokens.
-
-#### Scenario: Fresh session
-
-- **WHEN** a session starts in a profile where the OpenSpec row is active with default configuration
-- **THEN** the prompt contains the short change-delegation pointer and the catalog still lists the
-  six packaged skills
-
-#### Scenario: Row switch
-
-- **WHEN** the profile patch sets `alwaysOn: false` on the OpenSpec row
-- **THEN** the prompt omits only the change-delegation section and the six skills remain cataloged
-  and loadable
-
-#### Scenario: Suspension
-
-- **WHEN** the user says "stop change delegation" or "normal mode"
-- **THEN** the section states that Codex delegation is suspended for the rest of the session and
-  names no command the Harness does not provide
-
-#### Scenario: Author and reviewer separation
-
-- **WHEN** the pointer is read
-- **THEN** it says the reviewer is a fresh non-author session and never the plan's author
-
-#### Scenario: No Workflows dependency
-
-- **WHEN** the pointer is read
-- **THEN** it names no Workflows review, service, command or record
-
 ## REMOVED Requirements
 
 ### Requirement: Delegation guidance

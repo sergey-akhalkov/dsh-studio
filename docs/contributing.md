@@ -2,35 +2,34 @@
 
 This page carries the repository detail that [AGENTS.md](../AGENTS.md) summarizes. The fast path is
 capped at 16,000 bytes by `scripts/lib/workspace.ts` and enforced by `pnpm validate:repo`;
-`AGENTS.md` currently measures 12,721 bytes. Put new repository-wide detail here (or in an
+`AGENTS.md` currently measures 15,996 bytes. Put new repository-wide detail here (or in an
 existing page) rather than in `AGENTS.md`.
 
 ## Repository map: handwritten vs generated
 
-| Path                                                                | Role                                                                                      | Hand-edit?                                              |
-| ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------- |
-| `packages/plugin-*/src/**`, `test/**`                               | Plugin Host/Client sources and unit tests                                                 | yes                                                     |
-| `packages/plugin-*/package.json`                                    | Plugin manifest (`dsh.bundle`, `dsh.client`, `engines.dsh`, exports, peers)               | yes                                                     |
-| `packages/plugin-*/cordis.fragment.yml`                             | Row ids the plugin mounts (input to generation)                                           | yes                                                     |
-| `packages/plugin-*/locale/en.json`, `icon.svg`                      | Market title/description and card icon                                                    | yes                                                     |
-| `packages/plugin-*/tsconfig.json`                                   | Composite Host project (`src/host` -> `lib`)                                              | yes                                                     |
-| `packages/plugin-*/cordis.patch.yml`                                | Generated bundle patch                                                                    | **no** (`pnpm gen`)                                     |
-| `packages/plugin-*/lib/index.js`, `lib/index.d.ts`                  | Generated Host runtime (tsc)                                                              | **no** (`pnpm build`)                                   |
-| `packages/plugin-*/lib/client.js`                                   | Generated Client bundle (esbuild + loader wrapper)                                        | **no** (`pnpm build`)                                   |
-| `packages/plugin-ponytail/assets/**`, `ponytail.lock.json`          | Vendored upstream prompt, license, and provenance lock                                    | **no** (`pnpm ponytail:update`)                         |
-| `packages/plugin-openspec/assets/openspec/**`, `openspec.lock.json` | Generated OpenSpec core skills, license, and provenance lock                              | **no** (`pnpm openspec:update`)                         |
-| `packages/plugin-openspec/assets/guidance/**`                       | Plugin-owned delivery, change-delegation and Explore guidance                             | yes                                                     |
-| `packages/setup/defaults.yml`, `locale/en.json`, `icon.svg`         | Owner defaults and setup card metadata                                                    | yes                                                     |
-| `packages/setup/package.json`                                       | Generated setup manifest (plugin deps, hoisted plugin runtime deps, `bundleDependencies`) | **no** (`pnpm gen`; version only via `release:prepare`) |
-| `packages/setup/cordis.patch.yml`                                   | Generated aggregated setup patch                                                          | **no** (`pnpm gen`)                                     |
-| `packages/setup/node_modules/@dsh-studio/**`                        | Generated vendored plugin copies; tracked despite `.gitignore`                            | **no** (`pnpm gen`)                                     |
-| `scripts/**`                                                        | Build, generation, market, validation, release helpers                                    | yes                                                     |
-| `install.ps1`                                                       | Standalone installer (duplicates `dsh.json` metadata on purpose)                          | yes, carefully                                          |
-| `dsh.json`                                                          | Supported DSH versions, engines range, installer bundle lists, repository URL             | yes                                                     |
-| `docs/**`, `README.md`                                              | User documentation                                                                        | yes                                                     |
-| `openspec/**`                                                       | Requirements: proposal, design, delta specs, tasks                                        | yes (see [openspec.md](openspec.md))                    |
-| `market/**`                                                         | Generated Pages artifact (`index.json` + `icons/`); gitignored                            | **no** (CI release only)                                |
-| `.tmp/`, `.dsh/`, `*.tsbuildinfo`, `coverage/`                      | Local scratch/state                                                                       | not committed                                           |
+| Path                                                          | Role                                                                                      | Hand-edit?                                              |
+| ------------------------------------------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| `packages/plugin-*/src/**`, `test/**`                         | Plugin Host/Client sources and unit tests                                                 | yes                                                     |
+| `packages/plugin-*/package.json`                              | Plugin manifest (`dsh.bundle`, `dsh.client`, `engines.dsh`, exports, peers)               | yes                                                     |
+| `packages/plugin-*/cordis.fragment.yml`                       | Row ids the plugin mounts (input to generation)                                           | yes                                                     |
+| `packages/plugin-*/locale/en.json`, `icon.svg`                | Market title/description and card icon                                                    | yes                                                     |
+| `packages/plugin-*/tsconfig.json`                             | Composite Host project (`src/host` -> `lib`)                                              | yes                                                     |
+| `packages/plugin-*/cordis.patch.yml`                          | Generated bundle patch                                                                    | **no** (`pnpm gen`)                                     |
+| `packages/plugin-*/lib/index.js`, `lib/index.d.ts`            | Generated Host runtime (tsc)                                                              | **no** (`pnpm build`)                                   |
+| `packages/plugin-*/lib/client.js`                             | Generated Client bundle (esbuild + loader wrapper)                                        | **no** (`pnpm build`)                                   |
+| `packages/plugin-ponytail/assets/**`, `ponytail.lock.json`    | Vendored upstream prompt, license, and provenance lock                                    | **no** (`pnpm ponytail:update`)                         |
+| `packages/plugin-openspec/assets/guidance/explore-context.md` | Handwritten Explore-conditional guidance injected from project config                     | yes                                                     |
+| `packages/setup/defaults.yml`, `locale/en.json`, `icon.svg`   | Owner defaults and setup card metadata                                                    | yes                                                     |
+| `packages/setup/package.json`                                 | Generated setup manifest (plugin deps, hoisted plugin runtime deps, `bundleDependencies`) | **no** (`pnpm gen`; version only via `release:prepare`) |
+| `packages/setup/cordis.patch.yml`                             | Generated aggregated setup patch                                                          | **no** (`pnpm gen`)                                     |
+| `packages/setup/node_modules/@dsh-studio/**`                  | Generated vendored plugin copies; tracked despite `.gitignore`                            | **no** (`pnpm gen`)                                     |
+| `scripts/**`                                                  | Build, generation, market, validation, release helpers                                    | yes                                                     |
+| `install.ps1`                                                 | Standalone installer (duplicates `dsh.json` metadata on purpose)                          | yes, carefully                                          |
+| `dsh.json`                                                    | Supported DSH versions, engines range, installer bundle lists, repository URL             | yes                                                     |
+| `docs/**`, `README.md`                                        | User documentation                                                                        | yes                                                     |
+| `openspec/**`                                                 | Requirements: proposal, design, delta specs, tasks                                        | yes (see [openspec.md](openspec.md))                    |
+| `market/**`                                                   | Generated Pages artifact (`index.json` + `icons/`); gitignored                            | **no** (CI release only)                                |
+| `.tmp/`, `.dsh/`, `*.tsbuildinfo`, `coverage/`                | Local scratch/state                                                                       | not committed                                           |
 
 Consequences of "generated files are committed": after changing sources you must run the generator
 and/or build and commit the result; CI rejects a commit whose generated files differ from a fresh
@@ -38,31 +37,30 @@ rebuild (`git diff --exit-code` after `pnpm build`, plus `pnpm gen:check`).
 
 ## Commands reference
 
-| Command                                       | Effect                                                                                                                                                                                     | Run after                                                                             |
-| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
-| `pnpm gen`                                    | Rewrites per-plugin `cordis.patch.yml`, `packages/setup/{package.json,cordis.patch.yml}`, vendored tree; removes stale vendored files                                                      | fragment, plugin manifest/`files`, `defaults.yml`, or `dsh.json` engines change       |
-| `pnpm gen:check`                              | Byte-compares generated files and reports missing/changed/unexpected; exits 1 on drift                                                                                                     | before committing                                                                     |
-| `pnpm ponytail:update --version X.Y.Z`        | Refreshes the vendored Ponytail prompt and lock from a pinned upstream release                                                                                                             | updating the vendored prompt                                                          |
-| `pnpm openspec:update --version X.Y.Z`        | Regenerates the vendored OpenSpec core skills and lock from a pinned upstream release                                                                                                      | updating the vendored skills                                                          |
-| `pnpm build`                                  | `tsc -b` Host output + esbuild Client bundles                                                                                                                                              | any `src/**` change                                                                   |
-| `pnpm build:watch`                            | Rebuild Host (tsc watch) and Client bundles on change                                                                                                                                      | plugin development loop                                                               |
-| `pnpm dev`                                    | Run the Web development host in an isolated `${DSH_HOME}-dev` home with a fresh Desktop settings copy (`--plugin <name>` links one package)                                                | plugin development loop                                                               |
-| `pnpm typecheck`                              | `tsc -p tsconfig.check.json` (packages src+test, scripts, DOM/react libs)                                                                                                                  | any TS change                                                                         |
-| `pnpm lint` / `pnpm lint:fix` / `pnpm format` | Biome check / autofix / format                                                                                                                                                             | before commit                                                                         |
-| `pnpm test`                                   | Vitest (all `packages/*/test/**` and `scripts/test/**`)                                                                                                                                    | inside the integration-batch `pnpm check`                                             |
-| `pnpm exec vitest run <file>`                 | One test file                                                                                                                                                                              | focused work                                                                          |
-| `pnpm exec vitest run <file> -t "<name>"`     | One test by name in one file                                                                                                                                                               | focused work                                                                          |
-| `pnpm check`                                  | The full local suite: `typecheck` -> `lint` -> `build` -> `test` for every package                                                                                                         | shared root configuration changes or an explicit full run                             |
-| `pnpm validate`                               | `check` -> `gen:check` -> `validate:repo`; the two standalone compatibility validators stay explicit                                                                                       | explicit full validation                                                              |
-| `pnpm verify:changed`                         | Repository-wide `typecheck`/`lint`/`build`/`gen:check`/`validate:repo`, plus Vitest only for modules changed since `origin/main`                                                           | every stable release, and an integration batch with changed modules                   |
-| `pnpm verify:changed:static`                  | The same repository-wide static checks without affected-module Vitest                                                                                                                      | rc releases (chosen automatically by `release:prepare`), and static-only revalidation |
-| `pnpm test:runtime <file>`                    | Per-file Vitest runtime, slowest first, against the configured budget (the package script lands with this change)                                                                          | a change touching a dominant suite                                                    |
-| `pnpm validate:repo`                          | Static manifests, composition, installer metadata, dependency inventory, repository guards (removed Workflows/Backlog, config policy copies), machine-path/secret scan, `AGENTS.md` budget | before commit                                                                         |
-| `pnpm validate:composition`                   | Installs `packages/setup` into a throwaway `ci` profile with the published DSH CLI and checks the composed `--dump-config`                                                                 | setup/plugin composition change                                                       |
-| `pnpm validate:installer`                     | Runs `install.ps1` against a throwaway profile (Windows only; skipped elsewhere)                                                                                                           | installer or composition change                                                       |
-| `pnpm dogfood`                                | Runs `install.ps1` against a throwaway copy of the live `desktop` profile and proves the live profile is unchanged (Windows only)                                                          | every release before the live rollout; installer/composition changes; manual installs |
-| `pnpm generate:market`                        | Builds the gitignored `market/` artifact from HEAD (or `--commit`/`--timestamp`); needs a git commit                                                                                       | verifying release output                                                              |
-| `pnpm release:prepare --version X.Y.Z`        | Sets one version in root, every plugin, setup, pinned workspace deps and lockfile importers, then runs `pnpm gen` + `verify:changed` (or `verify:changed:static` for rc)                   | starting a release                                                                    |
+| Command                                       | Effect                                                                                                                                                                   | Run after                                                                             |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
+| `pnpm gen`                                    | Rewrites per-plugin `cordis.patch.yml`, `packages/setup/{package.json,cordis.patch.yml}`, vendored tree; removes stale vendored files                                    | fragment, plugin manifest/`files`, `defaults.yml`, or `dsh.json` engines change       |
+| `pnpm gen:check`                              | Byte-compares generated files and reports missing/changed/unexpected; exits 1 on drift                                                                                   | before committing                                                                     |
+| `pnpm ponytail:update --version X.Y.Z`        | Refreshes the vendored Ponytail prompt and lock from a pinned upstream release                                                                                           | updating the vendored prompt                                                          |
+| `pnpm build`                                  | `tsc -b` Host output + esbuild Client bundles                                                                                                                            | any `src/**` change                                                                   |
+| `pnpm build:watch`                            | Rebuild Host (tsc watch) and Client bundles on change                                                                                                                    | plugin development loop                                                               |
+| `pnpm dev`                                    | Run the Web development host in an isolated `${DSH_HOME}-dev` home with a fresh Desktop settings copy (`--plugin <name>` links one package)                              | plugin development loop                                                               |
+| `pnpm typecheck`                              | `tsc -p tsconfig.check.json` (packages src+test, scripts, DOM/react libs)                                                                                                | any TS change                                                                         |
+| `pnpm lint` / `pnpm lint:fix` / `pnpm format` | Biome check / autofix / format                                                                                                                                           | before commit                                                                         |
+| `pnpm test`                                   | Vitest (all `packages/*/test/**` and `scripts/test/**`)                                                                                                                  | inside the integration-batch `pnpm check`                                             |
+| `pnpm exec vitest run <file>`                 | One test file                                                                                                                                                            | focused work                                                                          |
+| `pnpm exec vitest run <file> -t "<name>"`     | One test by name in one file                                                                                                                                             | focused work                                                                          |
+| `pnpm check`                                  | The full local suite: `typecheck` -> `lint` -> `build` -> `test` for every package                                                                                       | shared root configuration changes or an explicit full run                             |
+| `pnpm validate`                               | `check` -> `gen:check` -> `validate:repo`; the two standalone compatibility validators stay explicit                                                                     | explicit full validation                                                              |
+| `pnpm verify:changed`                         | Repository-wide `typecheck`/`lint`/`build`/`gen:check`/`validate:repo`, plus Vitest only for modules changed since `origin/main`                                         | every stable release, and an integration batch with changed modules                   |
+| `pnpm verify:changed:static`                  | The same repository-wide static checks without affected-module Vitest                                                                                                    | rc releases (chosen automatically by `release:prepare`), and static-only revalidation |
+| `pnpm test:runtime <file>`                    | Per-file Vitest runtime, slowest first, against the configured budget (the package script lands with this change)                                                        | a change touching a dominant suite                                                    |
+| `pnpm validate:repo`                          | Static manifests, fragments, defaults, installer metadata copy, machine-path/secret scan, `AGENTS.md` budget                                                             | before commit                                                                         |
+| `pnpm validate:composition`                   | Installs `packages/setup` into a throwaway `ci` profile with the published DSH CLI and checks the composed `--dump-config`                                               | setup/plugin composition change                                                       |
+| `pnpm validate:installer`                     | Runs `install.ps1` against a throwaway profile (Windows only; skipped elsewhere)                                                                                         | installer or composition change                                                       |
+| `pnpm dogfood`                                | Runs `install.ps1` against a throwaway copy of the live `desktop` profile and proves the live profile is unchanged (Windows only)                                        | every release before the live rollout; installer/composition changes; manual installs |
+| `pnpm generate:market`                        | Builds the gitignored `market/` artifact from HEAD (or `--commit`/`--timestamp`); needs a git commit                                                                     | verifying release output                                                              |
+| `pnpm release:prepare --version X.Y.Z`        | Sets one version in root, every plugin, setup, pinned workspace deps and lockfile importers, then runs `pnpm gen` + `verify:changed` (or `verify:changed:static` for rc) | starting a release                                                                    |
 
 Useful environment variables: `DSH_CLI` (CLI command to use instead of the newest-compatible `pnpm dlx @deepseek-ai/dsh@<version>` fallback),
 `DSH_KEEP=1` (keep throwaway Harness homes), `DSH_VERSION` (`validate:installer` DSH version),
@@ -282,12 +280,12 @@ without running the installer or writing the live home.
 
 On a Host rebuild the runner writes the recomposition trigger and applies the latest pending Host
 output in place, including the Client half of a mixed rebuild. Stale review-run files are ignored. On
-Windows it also runs the
-installer's Hindsight-only phase before the host starts; Hindsight is machine-level, so that phase
-still targets the live home and a healthy runtime is skipped. A non-interactive run prints the command
-instead of prompting. A single-consumer external integration enabled in Desktop (for example the
-Telegram bridge) still needs to be disabled for the development run or tested with a separate account;
-file isolation does not separate external services or the shared `~/.agents` root.
+Windows it also runs the installer's Hindsight-only phase before the host starts; Hindsight is
+machine-level, so that phase still targets the live home and a healthy runtime is skipped. A
+non-interactive run prints the command instead of prompting. A single-consumer external integration
+enabled in Desktop (for example the Telegram bridge) still needs to be disabled for the development
+run or tested with a separate account; file isolation does not separate external services or the
+shared `~/.agents` root.
 
 Observed on DSH 0.2.2-rc.5 (live verification, documented in [plugins.md](plugins.md)): a Client edit
 swaps the page through `/plugins/events` without a reload (0.23 s plugin mode, 2.31 s setup mode), and a
@@ -339,18 +337,6 @@ stopping the app. A Harness-home reset while the app runs is worse: it can remov
 session's own file, which surfaces as `This turn failed ENOENT`. `install.ps1` refuses the
 hosted-shell desktop case itself, so a stray attempt fails before changing anything.
 
-## OpenSpec guidance and fallback sources
-
-`@dsh-studio/plugin-openspec` owns generic OpenSpec execution policy in
-`assets/guidance/delivery-guidance.md` (loaded with propose, update-change and apply-change), the
-short always-on `change-delegation.md` pointer and the Explore-only `explore-handoff.md`.
-`openspec/config.yaml` carries repository facts, language and artifact rules only; repository
-validation rejects plugin-owned Explore or delivery policy markers there. Repository validation also
-rejects active Workflows review/run dependencies and any reintroduced Backlog package or setup row,
-while accepting bounded negative tests and historical records. The always-on fallback and its single
-`verify-change` skill live in `@dsh-studio/plugin-working-principles`; see [principles.md](principles.md)
-and [openspec.md](openspec.md).
-
 ## Change owner defaults
 
 Edit `packages/setup/defaults.yml`: an entry carries `id` plus `config` and/or `disabled`, and its id
@@ -389,14 +375,13 @@ A row has one of five shapes, and only that shape's comparison is asked for:
 Refresh each shape with its row's action, then set the row's `pinned` value in
 `packages/plugin-dependencies/dependencies.yml` to the same target before regenerating:
 
-- `release`: a `script` when the repository has an update script (`pnpm openspec:update --version
-  <target>`, `pnpm ponytail:update --version <target>`), an `edit` when the pin lives in a manifest,
-  NOTICE, defaults file, or installer, and
-  `machine` only for a global install. `<target>` is the release the check reported. A vendored
-  OpenSpec release also moves the `openspec-cli` row, its `prerequisiteCoverage` command, and the
-  documented install command in `docs/install.md`; moving only the CLI row must move the vendored
-  assets and lock too. The installer-owned Hindsight row moves `$ToolVersion` and `$ApiVersion` in
-  `install.ps1` together.
+- `release`: a `script` when the repository has an update script (`pnpm ponytail:update --version
+  <target>`), an `edit` when the pin lives in a manifest, NOTICE, defaults file, or installer, and
+  `machine` only for a global install. `<target>` is the release the check reported. The
+  installer-owned Hindsight row moves `$ToolVersion` and `$ApiVersion` in `install.ps1` together.
+  `openspec-runtime` is an unpinned `presence` row observed from the OpenSpec plugin's selected
+  runtime service (`managed-runtime` location), never ambient `PATH` or a pinned global npm
+  prerequisite; the dashboard only observes it and never installs or refreshes it.
 - `commit`: edit both owners of the pin, `dsh.json` -> `installBundles.git` and the `$GitBundles`
   entry in `install.ps1`, to the target commit.
 - `fork`: follow the fork README's rebase procedure, then update its NOTICE and the bundled
@@ -661,9 +646,11 @@ authorized release's prepared tree: see
 - **Vendored Ponytail assets are generated** (`packages/plugin-ponytail/assets/**`,
   `ponytail.lock.json`). Refresh them with `pnpm ponytail:update` and never by hand; the offline
   provenance test pins their sizes and SHA-256, and Biome ignores them so hashes stay stable.
-- **Vendored OpenSpec assets are generated** (`packages/plugin-openspec/assets/**`,
-  `openspec.lock.json`). Refresh them with `pnpm openspec:update --version X.Y.Z` and never by hand;
-  the offline provenance test pins their sizes and SHA-256.
+- **OpenSpec has no vendored upstream skill files or repository updater.** Its plugin downloads and
+  verifies the official standalone CLI into a private user cache at runtime, then materializes the
+  matching official skills from that CLI into its private skill cache; there is no
+  `pnpm openspec:update` and no `openspec.lock.json`. The delivery, change-delegation, and Explore
+  context guidance assets are handwritten plugin content.
 - **`packages/setup` is deliberately outside the pnpm workspace** (`pnpm-workspace.yaml` lists only
   `packages/plugin-*`). Do not add it and do not run installs inside it: pnpm would prune the tracked
   vendored `node_modules` tree. `.gitignore` deliberately re-includes
@@ -675,7 +662,7 @@ authorized release's prepared tree: see
 - **Row ids are global** and match `^dsh-studio-...$`; a `defaults.yml` id may name a setup row only if
   that row exists, and ids must be unique. Plugin fragments cannot mount another package's code,
   except the approved `@deepseek-ai/dsh-mcp-client` adapter row, which a code-bearing package may
-  declare beside its own. The setup ships no static adapter row and no enabled lazy MCP servers.
+  declare beside its own. The setup ships no static adapter row and no MCP server or proxy plugin.
 - **A configuration patch replaces the entire `config` object.** Every configuration default must
   restate the full config for its row; a disable default carries no config, and a setup-row disable
   is folded into the row's insert entry.

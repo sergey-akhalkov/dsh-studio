@@ -44,6 +44,7 @@ export interface ConnectorEvent {
   readonly title?: string
   readonly text?: string
   readonly turn?: number
+  readonly notify?: boolean
   readonly createdAt: number
 }
 
@@ -125,6 +126,36 @@ export interface ConnectorCreateResult {
   readonly sessionId: string
 }
 
+/** One Telegram media payload downloaded and admitted by the session's Connector. */
+export interface ConnectorMedia {
+  readonly kind: 'voice' | 'attachment'
+  readonly fileId: string
+  readonly fileName?: string
+  readonly mimeType?: string
+  readonly fileSize?: number
+  readonly duration?: number
+  readonly caption?: string
+}
+
+/** One chunk of an outgoing file sent from a Connector to the active Hub. */
+export interface HubFileShareChunk {
+  readonly transferId: string
+  readonly sessionId: string
+  readonly name: string
+  readonly mimeType?: string
+  readonly caption?: string
+  readonly index: number
+  readonly totalChunks: number
+  readonly totalBytes: number
+  readonly data: string
+}
+
+/** Hub receipt for a file-share chunk; the final chunk carries the Telegram message id. */
+export interface HubFileShareResult {
+  readonly done: boolean
+  readonly messageId?: number
+}
+
 /** Result of a prompt admission. */
 export interface ConnectorPromptResult {
   readonly accepted: true
@@ -155,6 +186,7 @@ export const CONNECTOR_METHODS = [
 /** RPC methods served by the active Hub. */
 export const HUB_METHODS = [
   'hub.events',
+  'hub.fileShare',
   'hub.interactionReport',
   'hub.interactionPoll',
   'hub.interactionClose',
@@ -261,6 +293,7 @@ export interface HubTopic {
   readonly threadId: number
   readonly title: string
   readonly createdAt: number
+  readonly pinnedMessageId?: number
 }
 
 /** Complete replicated Hub state; every mutation is a deterministic command. */
@@ -305,6 +338,39 @@ export function topicKey(nodeId: string, sessionId: string): string {
   return `${nodeId}\u0000${sessionId}`
 }
 
+/** Trim a session title; blank titles are treated as absent. */
+export function sessionTitleOf(title: string | undefined): string | undefined {
+  const clean = title?.replace(/\s+/g, ' ').trim()
+  return clean === undefined || clean === '' ? undefined : clean
+}
+
+/** Short readable suffix without the opaque `session-` UUID prefix. */
+export function shortSessionId(sessionId: string): string {
+  const bare = sessionId.startsWith('session-') ? sessionId.slice('session-'.length) : sessionId
+  return bare.slice(0, 8) || 'unknown'
+}
+
+/** Human-readable fallback when DSH has not produced a session title yet. */
+export function sessionFallbackTitle(sessionId: string): string {
+  return `Session ${shortSessionId(sessionId)}`
+}
+
+/** Resolve a display label without ever showing the bare `session-` prefix. */
+export function sessionDisplayTitle(sessionId: string, title?: string): string {
+  return sessionTitleOf(title) ?? sessionFallbackTitle(sessionId)
+}
+
+/** Titles that may still be replaced by DSH once a real title exists. */
+export function isProvisionalSessionTitle(sessionId: string, title: string): boolean {
+  const clean = sessionTitleOf(title)
+  return (
+    clean === undefined ||
+    clean.startsWith('New session') ||
+    clean === sessionFallbackTitle(sessionId) ||
+    clean === `Session ${sessionId.slice(0, 8)}`
+  )
+}
+
 /** Stable interaction key. */
 export function interactionKey(nodeId: string, callRef: string): string {
   return `${nodeId}\u0000${callRef}`
@@ -325,6 +391,7 @@ export type HubCommand =
   | { readonly type: 'topic.bind'; readonly topic: HubTopic }
   | { readonly type: 'actions.register'; readonly actions: Readonly<Record<string, HubAction>> }
   | { readonly type: 'outbox.enqueue'; readonly items: readonly HubOutboxItem[] }
+  | { readonly type: 'outbox.discard'; readonly ids: readonly string[] }
   | {
       readonly type: 'outbox.claim'
       readonly id: string

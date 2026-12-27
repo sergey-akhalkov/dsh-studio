@@ -10,6 +10,9 @@ import * as primitives from '@deepseek-ai/dsh-client-ui-primitives'
 /** Document-relative Host route for the change list (active rows + archive). */
 export const CHANGES_PATH = 'api/plugins/dsh-studio-openspec/changes'
 
+/** Read-only rulebook shown on the plugin's settings page. */
+export const RULES_PATH = 'api/plugins/dsh-studio-openspec/rules'
+
 /** Document-relative Host route for one change's artifacts and progress. */
 export const CHANGE_PATH = 'api/plugins/dsh-studio-openspec/change'
 
@@ -68,7 +71,7 @@ export interface ChangePresence {
 /** Derived change status the redesigned cards render. */
 export type Phase = 'planning' | 'ready-to-apply' | 'applying' | 'complete' | 'archived'
 
-/** Legacy CLI status the picker reads; kept for an already-loaded older client. */
+/** Legacy CLI status retained for compatibility with older clients. */
 export type CliStatus = 'no-tasks' | 'complete' | 'in-progress'
 
 /** Read-only git fact attached to a row or detail when git is available. */
@@ -122,6 +125,105 @@ export interface ChangeListResponse {
   readonly workspace?: string
   /** The workspace data version this response describes. */
   readonly version?: number
+  /** Observational private-runtime state; absent on older hosts. */
+  readonly runtime?: RuntimeStatusInfo
+  /** Observational Explore-context state for the confirmed workspace. */
+  readonly context?: ContextSyncInfo
+  /** Effective official workflow-skill availability. */
+  readonly workflows?: WorkflowAvailabilityInfo
+}
+
+export type RuntimePhaseInfo =
+  | 'starting'
+  | 'installing'
+  | 'updating'
+  | 'ready'
+  | 'unavailable'
+  | 'unsupported'
+  | 'configuration-error'
+
+export interface RuntimeStatusInfo {
+  readonly phase: RuntimePhaseInfo
+  readonly selection?: {
+    readonly executable: string
+    readonly version: string
+    readonly source: 'managed' | 'external'
+    readonly generation: number
+  }
+  readonly cacheDir?: string
+  readonly autoInstall: boolean
+  readonly updateIntervalHours: number
+  readonly lastAttempt?: string
+  readonly lastError?: string
+  readonly exposure: 'active' | 'inactive' | 'external' | 'error'
+  readonly exposureError?: string
+}
+
+export type ContextSyncStateInfo =
+  | 'not-checked'
+  | 'updated'
+  | 'unchanged'
+  | 'skipped'
+  | 'error'
+  | 'unavailable'
+
+export interface ContextSyncInfo {
+  readonly state: ContextSyncStateInfo
+  readonly message?: string
+  readonly configPath?: string
+  readonly backupPath?: string
+  readonly policyRevision?: number
+  readonly updatedAt?: string
+}
+
+export interface WorkflowObservationInfo {
+  readonly state: 'available' | 'missing' | 'overridden' | 'unknown'
+  readonly skill: string
+  readonly source?: string
+  readonly provider?: string
+}
+
+export interface WorkflowAvailabilityInfo {
+  readonly complete: boolean
+  readonly workflows: {
+    readonly explore: WorkflowObservationInfo
+    readonly propose: WorkflowObservationInfo
+    readonly applyChange: WorkflowObservationInfo
+  }
+}
+
+export interface RulebookRuntimeInfo {
+  readonly phase: RuntimePhaseInfo
+  readonly selection: NonNullable<RuntimeStatusInfo['selection']> | null
+  readonly autoInstall: boolean
+  readonly updateIntervalHours: number
+  readonly cacheDir: string | null
+  readonly exposure: RuntimeStatusInfo['exposure']
+  readonly lastError: string | null
+}
+
+export interface RulebookWorkflowInfo {
+  readonly id: 'explore' | 'propose' | 'apply' | 'archive'
+  readonly label: string
+  readonly skill: string
+  readonly draft: string | null
+  readonly custom: boolean
+  readonly source: 'managed-project-context' | 'none'
+  readonly target?: string
+  readonly instructions: string
+  readonly notes: readonly string[]
+}
+
+export interface OpenSpecRulebookInfo {
+  readonly policyRevision: number
+  readonly sync: {
+    readonly trigger: string
+    readonly timeoutSeconds: number
+    readonly successRecheck: string
+    readonly failureBackoff: string
+  }
+  readonly runtime: RulebookRuntimeInfo | null
+  readonly workflows: readonly RulebookWorkflowInfo[]
 }
 
 /** The totals read: the counts a family's own read resolved. */
@@ -1682,7 +1784,7 @@ function loseBinding(sessionId: string, message: string): void {
 
 /**
  * Apply one Host response's binding. Only a mounted panel view holds the paint
- * permission, so a picker check that ran while the panel was closed can never
+ * permission, so a background check that ran while the panel was closed can never
  * leave a workspace behind for the next opening to paint. A response that
  * confirms a different workspace rebinds the whole page at once: every mounted
  * view clears the previous binding before anything new is painted.
@@ -1694,7 +1796,7 @@ function applyBinding(
   version: number | undefined,
   held: boolean,
 ): void {
-  // The picker's check is a read, not this connection's paint permission.
+  // A background check is a read, not this connection's paint permission.
   if (!held || !sessionHeld(sessionId)) return
   const current = workspaceOf(sessionId)
   if (bindingGeneration(sessionId) !== generation) {
@@ -1732,7 +1834,7 @@ export function rebindSession(sessionId: string): void {
 
 /**
  * One panel read. The Host returns `{ error }` for every failure, exactly like
- * the picker's change-list route, so the message reaches the panel unchanged.
+ * the change-list route, so the message reaches the panel unchanged.
  * A response that carries the Host-issued workspace identity records it and the
  * value under that identity; a path or session id never establishes either.
  * A response that belongs to a binding this page already left is discarded, and
@@ -1752,7 +1854,7 @@ async function request<T>(
 ): Promise<T> {
   const generation = bindingGeneration(sessionId)
   // Only a connection that holds this session may grant paint permission; a
-  // picker or other check that starts while the panel is closed may not.
+  // other check that starts while the panel is closed may not.
   const heldAtStart = sessionHeld(sessionId)
   const response = await fetch(path, {
     headers: { accept: 'application/json' },
@@ -1826,37 +1928,6 @@ export async function requestChangeList(
     'The OpenSpec change list response was not understood.',
     decodeChangeList,
   )
-}
-
-/**
- * The apply picker's forced check: source verification with no remembered
- * version. Sending one would let a version older than another session's write
- * join that post-write read, which can answer a completed change from cache.
- */
-export async function requestPickerChangeList(sessionId: string): Promise<ChangeListResponse> {
-  const previousWorkspace = workspaceOf(sessionId)
-  const previousVersion = versionOf(sessionId)
-  const value = await request(
-    sessionId,
-    'changes',
-    '',
-    false,
-    `${CHANGES_PATH}?session=${encodeURIComponent(sessionId)}&active=1&fresh=1`,
-    'The OpenSpec change list request failed',
-    'The OpenSpec change list response was not understood.',
-    decodeChangeList,
-  )
-  const workspace = workspaceOf(sessionId)
-  const version = versionOf(sessionId)
-  if (
-    workspace !== undefined &&
-    workspace === previousWorkspace &&
-    version !== undefined &&
-    (previousVersion === undefined || version > previousVersion)
-  ) {
-    notifyBinding({ kind: 'advanced', sessionId, workspace, version })
-  }
-  return value
 }
 
 /** Read one segment total; each family is counted and fails on its own. */

@@ -37,6 +37,7 @@ import {
   SPECS_ROUTE,
   workspaceIdentity,
 } from '../src/host/index.ts'
+import { testContextStatus, testRuntime } from './helpers/runtime.ts'
 
 interface FetchRoute {
   readonly path: string
@@ -156,7 +157,7 @@ function harness(workspaces: ReadonlyMap<string, string>): Harness {
       return callback()
     },
   }
-  registerChangeRoute(ctx as never)
+  registerChangeRoute(ctx as never, testRuntime(), testContextStatus)
   const route = routes.get(ARCHIVE_ROUTE)
   if (route === undefined) throw new Error('archive route not registered')
   return { route, routes, removedServiceReads }
@@ -201,7 +202,10 @@ function deferred<T>(): Deferred<T> {
 }
 
 function bodyOf(response: Response): Promise<Record<string, unknown>> {
-  return response.json() as Promise<Record<string, unknown>>
+  return response.json().then((body: Record<string, unknown>) => {
+    const { runtime: _runtime, context: _context, workflows: _workflows, ...rest } = body
+    return rest
+  })
 }
 
 afterEach(() => {

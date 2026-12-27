@@ -1,7 +1,18 @@
 /** Connector half running on every DSH Host: local authority plus a durable event queue. */
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { readFile, stat } from 'node:fs/promises'
+import { basename, dirname, isAbsolute } from 'node:path'
+import {
+  blockedShareReason,
+  decodeVoiceToWav,
+  inlineImageMediaTypeOf,
+  MAX_INBOUND_MEDIA_BYTES,
+  MAX_OUTBOUND_FILE_BYTES,
+  MAX_VOICE_SECONDS,
+  sanitizeFileName,
+  truncateCaption,
+} from '../media.js'
 import {
   type ApprovalOutcomeLike,
   type ApprovalRequestLike,
@@ -10,14 +21,17 @@ import {
   assistantTextMessageOf,
   assistantTextMessageOfTurn,
   type BridgeLogger,
+  type FileUploadsLike,
   isRootSession,
   openTurnOf,
   ownerPromptMessageOf,
+  type PromptContentPartLike,
   type SessionControllerLike,
   type SessionEventLike,
   type SessionLike,
   type SessionsLike,
   type SessionTitleLike,
+  type SpeechToTextLike,
   turnEndOf,
 } from '../surfaces.js'
 import { ConnectorInteractions, type HubRpc } from './connector-interactions.js'
@@ -25,12 +39,16 @@ import type {
   ConnectorCreateRequest,
   ConnectorCreateResult,
   ConnectorEvent,
+  ConnectorMedia,
   ConnectorPromptResult,
   ConnectorStatus,
   ConnectorStopResult,
+  HubFileShareChunk,
+  HubFileShareResult,
   MeshSessionRow,
   MeshWorkspace,
 } from './protocol.js'
+import { sessionDisplayTitle, sessionTitleOf } from './protocol.js'
 import { MeshRpcError } from './raft-transport.js'
 
 interface ColdSnapshot {
@@ -58,6 +76,26 @@ export interface ConnectorWorkspaceRegistry {
 /** Agent-preset registry surface used by a Connector. */
 export interface ConnectorPresetRegistry {
   list(): Promise<readonly { readonly id: string; readonly broken?: string }[]>
+}
+
+/** Download surface used on the session's machine for incoming Telegram media. */
+export interface TelegramMediaSource {
+  getFile(
+    fileId: string,
+    signal?: AbortSignal,
+  ): Promise<{ readonly file_path?: string; readonly file_size?: number }>
+  downloadFile(
+    filePath: string,
+    options?: { readonly signal?: AbortSignal; readonly maxBytes?: number },
+  ): Promise<Uint8Array>
+}
+
+/** Prompt payload accepted from the Hub: text, media, or both. */
+export interface ConnectorPromptRequest {
+  readonly requestId: string
+  readonly sessionId: string
+  readonly text?: string
+  readonly media?: ConnectorMedia
 }
 
 interface CommandRecord {
@@ -147,6 +185,15 @@ export interface ConnectorOptions {
   readonly sessionQuery?: ConnectorSessionQuery | undefined
   readonly workspaceRegistry?: ConnectorWorkspaceRegistry | undefined
   readonly agentPresets?: ConnectorPresetRegistry | undefined
+  readonly media?: TelegramMediaSource | undefined
+  readonly fileUploads?: FileUploadsLike | undefined
+  readonly speechToText?: SpeechToTextLike | undefined
+  readonly services?:
+    | (() => {
+        readonly fileUploads?: FileUploadsLike | undefined
+        readonly speechToText?: SpeechToTextLike | undefined
+      })
+    | undefined
   readonly questionTtlMs?: number
   readonly approvalWaitMs?: number
   readonly now?: () => number
@@ -160,6 +207,11 @@ export class Connector {
   readonly label: string
   readonly interactions: ConnectorInteractions
   private store: ConnectorStoreShape
+  private readonly silentTurnNotices = new Map<string, number>()
+  private readonly activeTurns = new Set<string>()
+  private readonly typingSentAt = new Map<string, number>()
+  private readonly typingInFlight = new Set<string>()
+  private readonly promptsInFlight = new Map<string, Promise<ConnectorPromptResult>>()
   private ticking = false
   private stopped = false
 
@@ -249,7 +301,22 @@ export class Connector {
   private titleOf(sessionId: string): string | undefined {
     const live = this.options.sessions?.get(sessionId)
     if (live === undefined) return undefined
-    return this.options.sessionTitle?.get(live)?.title
+    return sessionTitleOf(this.options.sessionTitle?.get(live)?.title)
+  }
+
+  /** Resolve one session title without walking every cold session in the workspace. */
+  async sessionTitle(sessionId: string): Promise<{ readonly title?: string }> {
+    const liveTitle = this.titleOf(sessionId)
+    if (liveTitle !== undefined) return { title: liveTitle }
+    if (this.options.sessionQuery?.readTitle !== undefined) {
+      try {
+        const title = sessionTitleOf((await this.options.sessionQuery.readTitle(sessionId))?.title)
+        if (title !== undefined) return { title }
+      } catch {
+        // An unreadable cold title falls back to the caller's short session label.
+      }
+    }
+    return {}
   }
 
   private coldSession(sessionId: string, snapshot: ColdSnapshot): SessionLike {
@@ -311,7 +378,7 @@ export class Connector {
       }
       rows.push({
         sessionId: item.sessionId,
-        title: title ?? `Session ${item.sessionId.slice(0, 8)}`,
+        title: sessionDisplayTitle(item.sessionId, title),
         running: item.running === true,
         archived: archived.has(item.sessionId),
         ...(cwd === undefined ? {} : { cwd }),
@@ -372,22 +439,151 @@ export class Connector {
     return result
   }
 
-  /** Admit one text prompt to a local session, requiring a true durable flush. */
-  async prompt(request: {
-    readonly requestId: string
-    readonly sessionId: string
-    readonly text: string
-  }): Promise<ConnectorPromptResult> {
+  /** Build the Host prompt content, downloading and staging Telegram media when present. */
+  private async promptContent(
+    sessionId: string,
+    text: string | undefined,
+    media: ConnectorMedia | undefined,
+    signal: AbortSignal,
+  ): Promise<readonly PromptContentPartLike[]> {
+    const parts: PromptContentPartLike[] = []
+    const plain = text?.trim() ?? ''
+    if (plain !== '') parts.push({ type: 'text', text: plain })
+    if (media === undefined) return parts
+    const lazy = this.options.services?.()
+    const speechService = this.options.speechToText ?? lazy?.speechToText
+    const caption = media.caption?.trim() ?? ''
+    if (caption !== '') parts.push({ type: 'text', text: caption })
+    if (media.fileId.trim() === '') throw new Error('Telegram media reference is empty.')
+    if (
+      media.kind === 'voice' &&
+      media.duration !== undefined &&
+      media.duration > MAX_VOICE_SECONDS
+    ) {
+      throw new Error(`The voice message is longer than ${MAX_VOICE_SECONDS} seconds.`)
+    }
+    if (media.kind === 'voice' && speechService === undefined) {
+      throw new Error(
+        'Voice transcription is unavailable on this machine. Enable the built-in Voice Input bundle and its DeepSeek speech recognition on the session host.',
+      )
+    }
+    if (media.fileSize !== undefined && media.fileSize > MAX_INBOUND_MEDIA_BYTES) {
+      throw new Error('Telegram media exceeds the 20 MiB download limit.')
+    }
+    const source = this.options.media
+    if (source === undefined) {
+      throw new Error('Telegram media download is unavailable on this machine.')
+    }
+    let file: Awaited<ReturnType<TelegramMediaSource['getFile']>>
+    let bytes: Uint8Array
+    try {
+      file = await source.getFile(media.fileId, signal)
+      if (file.file_path === undefined || file.file_path === '') {
+        throw new Error('Telegram returned no download path for the media.')
+      }
+      if (file.file_size !== undefined && file.file_size > MAX_INBOUND_MEDIA_BYTES) {
+        throw new Error('Telegram media exceeds the 20 MiB download limit.')
+      }
+      bytes = await source.downloadFile(file.file_path, {
+        signal,
+        maxBytes: MAX_INBOUND_MEDIA_BYTES,
+      })
+    } catch (error) {
+      if (signal.aborted) throw new Error('Telegram media download timed out.')
+      throw error
+    }
+    if (bytes.byteLength === 0) throw new Error('Telegram media is empty.')
+    if (media.kind === 'voice') {
+      const wav = await decodeVoiceToWav(bytes)
+      const speech = speechService
+      if (speech === undefined) {
+        throw new Error('Voice transcription is unavailable on this machine.')
+      }
+      let transcript: string
+      try {
+        const spec = speech.resolve({ audio: wav })
+        transcript = (await speech.transcribe(spec, signal)).text.trim()
+      } catch (error) {
+        throw new Error(`Voice transcription failed: ${messageOf(error)}`)
+      }
+      if (transcript === '') throw new Error('No speech was recognized in the voice message.')
+      if ([...transcript].length > 4096) {
+        throw new Error('The voice transcript is longer than 4096 characters.')
+      }
+      parts.push({ type: 'text', text: transcript })
+      return parts
+    }
+    const name = sanitizeFileName(media.fileName, 'attachment')
+    const imageType = inlineImageMediaTypeOf(bytes)
+    if (imageType !== undefined) {
+      parts.push({
+        type: 'image',
+        mediaType: imageType,
+        data: Buffer.from(bytes).toString('base64'),
+        name,
+      })
+      return parts
+    }
+    const uploads = this.options.fileUploads ?? lazy?.fileUploads
+    if (uploads === undefined) {
+      throw new Error(
+        'File attachments are unavailable on this machine: the Host file-upload service is not available.',
+      )
+    }
+    let receiptId: string
+    try {
+      const staged = await uploads.uploadStream({
+        sessionId,
+        name,
+        signal,
+        data: (async function* () {
+          yield bytes
+        })(),
+      })
+      receiptId = staged.receiptId
+    } catch (error) {
+      throw new Error(`Could not attach the downloaded file: ${messageOf(error)}`)
+    }
+    if (typeof receiptId !== 'string' || receiptId === '') {
+      throw new Error('The Host file upload returned no receipt.')
+    }
+    parts.push({ type: 'file', receiptId })
+    return parts
+  }
+
+  /** Share one in-flight admission per request id so retries do not repeat media work. */
+  async prompt(request: ConnectorPromptRequest): Promise<ConnectorPromptResult> {
+    const running = this.promptsInFlight.get(request.requestId)
+    if (running !== undefined) return await running
+    const run = this.runPrompt(request).finally(() => {
+      if (this.promptsInFlight.get(request.requestId) === run) {
+        this.promptsInFlight.delete(request.requestId)
+      }
+    })
+    this.promptsInFlight.set(request.requestId, run)
+    return await run
+  }
+
+  /** Admit one prompt with optional Telegram media, requiring a true durable flush. */
+  private async runPrompt(request: ConnectorPromptRequest): Promise<ConnectorPromptResult> {
     const controller = this.options.controller
     const sessions = this.options.sessions
     if (controller === undefined || sessions === undefined) {
       return { accepted: true, outcome: 'unavailable', notice: 'The session service is not ready.' }
     }
-    if (request.text.trim() === '' || [...request.text].length > 4096) {
+    const text = request.text?.trim() ?? ''
+    if (request.media === undefined && (text === '' || [...text].length > 4096)) {
       return {
         accepted: true,
         outcome: 'rejected',
         notice: 'The prompt must contain 1–4096 characters.',
+      }
+    }
+    if (text !== '' && [...text].length > 4096) {
+      return {
+        accepted: true,
+        outcome: 'rejected',
+        notice: 'The prompt text must contain at most 4096 characters.',
       }
     }
     if (this.options.workspaceRegistry?.archivedSessionIds.includes(request.sessionId) === true) {
@@ -398,7 +594,11 @@ export class Connector {
       }
     }
     const key = `prompt:${request.requestId}`
-    const keyArgs = argKey({ sessionId: request.sessionId, text: request.text })
+    const keyArgs = argKey({
+      sessionId: request.sessionId,
+      text: request.text,
+      ...(request.media === undefined ? {} : { media: request.media }),
+    })
     const existing = this.store.commands[key]
     if (existing?.status === 'done' && existing.argKey === keyArgs)
       return existing.result as ConnectorPromptResult
@@ -416,16 +616,38 @@ export class Connector {
       status: 'attempted',
       argKey: keyArgs,
     })
-    const abort = new AbortController()
+    // Keep media work below the Hub's 180 s prompt RPC deadline.
+    const signal = AbortSignal.timeout(170_000)
+    let content: readonly PromptContentPartLike[]
+    try {
+      content = await this.promptContent(request.sessionId, request.text, request.media, signal)
+    } catch (error) {
+      const code = errorCode(error)
+      if (
+        code === 'network' ||
+        code === 'server' ||
+        code === 'rate-limited' ||
+        code === 'timeout'
+      ) {
+        throw error
+      }
+      const result: ConnectorPromptResult = {
+        accepted: true,
+        outcome: 'rejected',
+        notice: messageOf(error).slice(0, 1000),
+      }
+      this.commitCommand(key, { status: 'done', argKey: keyArgs, result })
+      return result
+    }
     try {
       await controller.prompt(
         {
           requestId: request.requestId,
           sessionId: request.sessionId,
           mode: 'queue',
-          content: [{ type: 'text', text: request.text }],
+          content,
         },
-        abort.signal,
+        signal,
       )
     } catch (error) {
       if (errorCode(error) === 'session/not-found') {
@@ -433,6 +655,15 @@ export class Connector {
           accepted: true,
           outcome: 'rejected',
           notice: 'The session no longer exists on this machine.',
+        }
+        this.commitCommand(key, { status: 'done', argKey: keyArgs, result })
+        return result
+      }
+      if (errorCode(error) === 'session/attachment-invalid') {
+        const result: ConnectorPromptResult = {
+          accepted: true,
+          outcome: 'rejected',
+          notice: messageOf(error).slice(0, 1000),
         }
         this.commitCommand(key, { status: 'done', argKey: keyArgs, result })
         return result
@@ -445,6 +676,92 @@ export class Connector {
     const result: ConnectorPromptResult = { accepted: true, outcome: 'delivered' }
     this.commitCommand(key, { status: 'done', argKey: keyArgs, result })
     return result
+  }
+
+  /** Send one local file to the owner's Telegram topic through the active Hub. */
+  async shareFile(request: {
+    readonly sessionId: string
+    readonly path: string
+    readonly caption?: string
+    readonly signal?: AbortSignal
+  }): Promise<{ readonly messageId: number; readonly name: string; readonly bytes: number }> {
+    request.signal?.throwIfAborted()
+    const session = this.options.sessions?.get(request.sessionId)
+    if (session === undefined || !isRootSession(session)) {
+      throw new Error('Only a live root session can share files to Telegram.')
+    }
+    if (this.options.workspaceRegistry?.archivedSessionIds.includes(request.sessionId) === true) {
+      throw new Error('This session is archived; unarchive it before sharing files.')
+    }
+    if (!isAbsolute(request.path)) throw new Error('The file path must be absolute.')
+    let info: Awaited<ReturnType<typeof stat>>
+    try {
+      info = await stat(request.path)
+    } catch {
+      throw new Error('The file does not exist or cannot be read.')
+    }
+    if (!info.isFile()) throw new Error('Only a regular file can be shared.')
+    if (info.size > MAX_OUTBOUND_FILE_BYTES) {
+      throw new Error('The file exceeds Telegram’s 50 MiB upload limit.')
+    }
+    const rawName = basename(request.path)
+    const blocked = blockedShareReason(rawName)
+    if (blocked !== undefined) throw new Error(`Cannot share ${rawName}: ${blocked}.`)
+    const name = sanitizeFileName(rawName, 'file')
+    let bytes: Buffer
+    try {
+      bytes = await readFile(request.path, { signal: request.signal })
+    } catch (error) {
+      if (request.signal?.aborted === true) throw error
+      throw new Error('The file could not be read.')
+    }
+    if (bytes.byteLength > MAX_OUTBOUND_FILE_BYTES) {
+      throw new Error('The file exceeds Telegram’s 50 MiB upload limit.')
+    }
+    const caption = request.caption?.trim()
+    const normalizedCaption =
+      caption === undefined || caption === '' ? undefined : truncateCaption(caption)
+    const mimeType = name.toLowerCase().endsWith('.gif') ? 'image/gif' : undefined
+    const transferId = randomUUID()
+    const chunkSize = 384 * 1024
+    const totalChunks = Math.max(1, Math.ceil(bytes.byteLength / chunkSize))
+    for (let index = 0; index < totalChunks; index += 1) {
+      request.signal?.throwIfAborted()
+      const chunk = bytes.subarray(
+        index * chunkSize,
+        Math.min(bytes.byteLength, (index + 1) * chunkSize),
+      )
+      const params: HubFileShareChunk = {
+        transferId,
+        sessionId: request.sessionId,
+        name,
+        ...(mimeType === undefined ? {} : { mimeType }),
+        ...(normalizedCaption === undefined ? {} : { caption: normalizedCaption }),
+        index,
+        totalChunks,
+        totalBytes: bytes.byteLength,
+        data: chunk.toString('base64'),
+      }
+      let result: HubFileShareResult
+      try {
+        result = await this.options.hub.call<HubFileShareResult>('hub.fileShare', params, {
+          timeoutMs: 130_000,
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        })
+      } catch (error) {
+        throw new Error(`Telegram file transfer failed: ${messageOf(error)}`)
+      }
+      if (result.done) {
+        if (typeof result.messageId !== 'number' || result.messageId <= 0) {
+          throw new Error('Telegram finished the file transfer without a valid receipt.')
+        }
+        return { messageId: result.messageId, name, bytes: bytes.byteLength }
+      }
+      if (index === totalChunks - 1) {
+        throw new Error('Telegram did not confirm the final file chunk.')
+      }
+    }
+    throw new Error('Telegram did not confirm the file transfer.')
   }
 
   /** Stop the current turn once per requestId; the DSH controller keeps the queued inbox. */
@@ -526,7 +843,10 @@ export class Connector {
   /** Capture root-session assistant output, errors, empty-turn completions and creation notices. */
   observeEvent(session: SessionLike, event: SessionEventLike): void {
     if (this.stopped || !isRootSession(session)) return
-    const title = this.options.sessionTitle?.get(session)?.title
+    if (event.type === 'turn/end') this.activeTurns.delete(session.id)
+    else if (event.type === 'turn/start' || openTurnOf(session.snapshotEvents()) !== undefined)
+      this.activeTurns.add(session.id)
+    const title = sessionTitleOf(this.options.sessionTitle?.get(session)?.title)
     const prompt = ownerPromptMessageOf(event, 'mesh-')
     if (prompt !== undefined) {
       if (!this.options.workspaceRegistry?.archivedSessionIds.includes(session.id)) {
@@ -572,7 +892,7 @@ export class Connector {
           ...(title === undefined ? {} : { title }),
           createdAt: event.time,
         })
-      } else if (assistantTextMessageOfTurn(session.snapshotEvents(), end.turn) === undefined) {
+      } else if (assistantTextMessageOfTurn(session.snapshotEvents(), end.turn) !== undefined) {
         this.enqueue({
           id: `${this.nodeId}:${session.id}:turn:${end.turn}:done`,
           nodeId: this.nodeId,
@@ -581,9 +901,27 @@ export class Connector {
           seq: event.seq,
           text: 'Turn completed.',
           turn: end.turn,
+          notify: false,
           ...(title === undefined ? {} : { title }),
           createdAt: event.time,
         })
+      } else {
+        const now = this.options.now?.() ?? Date.now()
+        const previous = this.silentTurnNotices.get(session.id)
+        if (previous === undefined || now - previous >= 30_000) {
+          this.silentTurnNotices.set(session.id, now)
+          this.enqueue({
+            id: `${this.nodeId}:${session.id}:turn:${end.turn}:done`,
+            nodeId: this.nodeId,
+            kind: 'turn-end',
+            sessionId: session.id,
+            seq: event.seq,
+            text: 'Turn completed.',
+            turn: end.turn,
+            ...(title === undefined ? {} : { title }),
+            createdAt: event.time,
+          })
+        }
       }
     }
   }
@@ -592,7 +930,7 @@ export class Connector {
   sessionStarted(session: SessionLike): void {
     if (this.stopped || !isRootSession(session)) return
     if (session.snapshotEvents().some((event) => event.type === 'session/end-seed')) return
-    const title = this.options.sessionTitle?.get(session)?.title
+    const title = sessionTitleOf(this.options.sessionTitle?.get(session)?.title)
     this.enqueue({
       id: `${this.nodeId}:${session.id}:created`,
       nodeId: this.nodeId,
@@ -622,6 +960,7 @@ export class Connector {
     if (this.stopped || this.ticking) return
     this.ticking = true
     try {
+      this.pushTyping()
       await this.interactions.sync()
       if (this.store.events.length === 0) return
       const batch = this.store.events.slice(0, 50)
@@ -641,6 +980,22 @@ export class Connector {
       // No active Hub or a leader change: the durable local queue retries on the next tick.
     } finally {
       this.ticking = false
+    }
+  }
+
+  private pushTyping(): void {
+    if (this.stopped || this.options.controller === undefined) return
+    const now = this.options.now?.() ?? Date.now()
+    for (const sessionId of this.activeTurns) {
+      if (this.typingInFlight.has(sessionId)) continue
+      const previous = this.typingSentAt.get(sessionId)
+      if (previous !== undefined && now - previous < 4000) continue
+      this.typingSentAt.set(sessionId, now)
+      this.typingInFlight.add(sessionId)
+      void this.options.hub
+        .call('hub.typing', { nodeId: this.nodeId, sessionId })
+        .catch(() => undefined)
+        .finally(() => this.typingInFlight.delete(sessionId))
     }
   }
 
@@ -665,14 +1020,16 @@ export class Connector {
       switch (method) {
         case 'connector.status':
           return await this.statusAsync()
+        case 'connector.title':
+          return typeof p.sessionId === 'string' && p.sessionId.length > 0
+            ? await this.sessionTitle(p.sessionId)
+            : {}
         case 'connector.list':
           return { sessions: await this.listSessions() }
         case 'connector.create':
           return await this.create(p as unknown as ConnectorCreateRequest)
         case 'connector.prompt':
-          return await this.prompt(
-            p as unknown as { requestId: string; sessionId: string; text: string },
-          )
+          return await this.prompt(p as unknown as ConnectorPromptRequest)
         case 'connector.stop':
           return await this.stopRun(p as unknown as { requestId: string; sessionId: string })
         default:

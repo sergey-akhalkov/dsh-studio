@@ -33,7 +33,9 @@ configured Hub.
   Automatic enrollment sends the token and owner/chat ids to a PC only after the owner selects it in
   Telegram. Automatic mesh RPC uses TLS-PSK with a key derived from that token (persistent credentials
   live in the Harness home), while the static certificate mode uses per-node mutual-TLS identities.
-  See [LAN mesh mode](#lan-mesh-mode).
+  Inbound media files are additionally downloaded directly from Telegram's file endpoint by the
+  Connector that owns the session, using that same shared token; the Hub remains the only consumer
+  of update polling, outbound text, and outbound files. See [LAN mesh mode](#lan-mesh-mode).
 
 ## Setup
 
@@ -65,6 +67,12 @@ configured Hub.
 4. Start or reload the Harness host. The configured owner and chat are pre-bound and the audience
    check verifies the group before any delivery. Added PCs need no Telegram configuration:
    install/enable the plugin there and select the PC from the configured Hub in Telegram.
+
+Voice transcription uses DSH's built-in Voice Input bundle
+(`@deepseek-ai/dsh-experimental-voice-input-bundle`) and its `speechToText` service; the installer
+selects that optional bundle, and recognition needs a DeepSeek account sign-in or API key (the
+automatic provider order prefers the DeepSeek cloud recognizer). File admission on the session's
+machine needs DSH's `fileUploads` service, which the shipped Web app mounts.
 
 ## LAN mesh mode
 
@@ -98,13 +106,34 @@ sessions, report events and relay interactive requests; they never poll the shar
   ordinary single-select question, multi-select and multi-question Done batches), and approvals.
   Assistant messages use the shared Markdown-to-Telegram-HTML formatting, splitting, and plain-text
   fallback. Direct GUI owner prompts are echoed once as a quoted `<blockquote>You: …</blockquote>`
-  in the session topic; prompts admitted from Telegram are not echoed. Attachments, voice,
-  tool-call/reasoning display, model switching, queue editing, unarchive, and fork/rename are not
-  part of the mesh interface.
+  in the session topic; prompts admitted from Telegram are not echoed.
+- **Inbound media.** A voice note, photo, animation/GIF, audio/video file, or document sent by the owner
+  in a session topic is downloaded on the machine that owns the session and admitted as one normal
+  user prompt. A voice note is decoded from OGG/Opus to canonical 16 kHz mono PCM16 WAV and
+  transcribed through DSH's configured `speechToText` provider; the transcript is queued exactly
+  like a message typed in the topic. PNG, JPEG, WebP, and GIF bytes are attached inline as image
+  content, and every other file is stored through DSH file uploads and cited in the prompt by its
+  receipt. A caption becomes prompt text. Telegram albums arrive as separate messages and therefore
+  become separate prompts. The Bot API download limit is 20 MiB and the speech service accepts at
+  most 120 seconds of audio; a refused or failed attachment produces a Telegram notice and nothing
+  is queued. Media outside a session topic is refused.
+- **Outbound files.** The agent can call the `telegram_send_file` tool with `file_path` and an
+  optional plain-text `caption` to share a finished local artifact in the session's Telegram topic.
+  GIF files are sent with `sendAnimation`; other files are sent as documents. The maximum upload is
+  50 MiB. Source-code and obvious credential files (`.env`, private keys, certificates) are refused
+  by extension. File bytes travel in bounded chunks over authenticated mesh RPC to the active Hub,
+  which sends them only through its leader-lease gate; chunks stay in Hub memory and are never
+  stored in Raft. A failed or unknown upload outcome is reported to the agent and is not retried
+  automatically. The tool is available only in a live root session and only while the bridge has an
+  active runtime.
 - The Raft log is durable but currently unbounded: it is not compacted or snapshotted. Back up the
   mesh state directory and add compaction before high-volume long-term use. Raft safety also
   assumes bounded clock drift and process pauses; the runtime enforces a handoff delay of at least
   `max(pollTimeoutSec + 5 s, leaseDurationMs + rpcTimeoutMs + 1 s)`.
+- Telegram media download is limited to 20 MiB, upload to 50 MiB, and voice recognition to 120
+  seconds. A missing Voice Input bundle or DeepSeek credential refuses a voice note with a notice;
+  it does not fall back to sending raw audio to the model. The source-code filter is extension-based:
+  renamed or archived source files are not detected.
 
 ### Automatic cluster setup (default)
 

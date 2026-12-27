@@ -5,6 +5,7 @@
 import { homedir, hostname } from 'node:os';
 import { join } from 'node:path';
 import { resolveConfig, unwrapConfig } from './config.js';
+import { createTelegramFileTool } from './file-share-tool.js';
 import { autoClusterStatePath, defaultNodeId, deriveMeshPsk, readPersistedClusterConfig, } from './mesh/auto-cluster.js';
 import { AUTO_DEFAULT_PORTS, AutoJoinAgent, AutoMeshMember, tryLoadAutoClusterState, } from './mesh/auto-runtime.js';
 import { MeshRuntime } from './mesh/runtime.js';
@@ -46,6 +47,10 @@ function applyRuntime(ctx, config) {
         logger.warn('telegram bridge: required Host services are unavailable; the bridge is inert');
         return;
     }
+    const mediaServices = () => ({
+        fileUploads: ctx.get('fileUploads'),
+        speechToText: ctx.get('speechToText'),
+    });
     const dshHome = process.env.DSH_HOME ?? join(homedir(), '.dsh');
     const meshDeps = {
         controller,
@@ -54,9 +59,29 @@ function applyRuntime(ctx, config) {
         sessionQuery: sessionQuery,
         workspaceRegistry: workspaceRegistry,
         agentPresets: ctx.get('agentPresets'),
+        services: mediaServices,
         logger: logger,
     };
+    let activeRuntime;
+    const registerTool = (owner) => {
+        const tools = owner.get('tools');
+        if (tools === undefined || typeof tools.register !== 'function')
+            return;
+        const tool = createTelegramFileTool(() => activeRuntime);
+        owner.effect(() => {
+            const dispose = tools.register(tool);
+            return () => {
+                if (typeof dispose === 'function')
+                    dispose();
+            };
+        }, 'telegram file-share tool');
+    };
+    if (typeof ctx.inject === 'function')
+        ctx.inject(['tools'], registerTool);
+    else
+        registerTool(ctx);
     const wireMeshRuntime = (runtime) => {
+        activeRuntime = runtime;
         const connector = runtime.connector;
         listen(ctx, 'session/event', (session, event) => connector.observeEvent(session, event));
         listen(ctx, 'session/created', (session) => connector.sessionStarted(session));
@@ -100,6 +125,7 @@ function applyRuntime(ctx, config) {
             sessionQuery: sessionQuery,
             workspaceRegistry: workspaceRegistry,
             agentPresets,
+            services: mediaServices,
             pollTimeoutSec: resolvedConfig.pollTimeoutSec,
             questionTtlMs: resolvedConfig.questionTtlMs,
             approvalWaitMs: resolvedConfig.approvalWaitMs,

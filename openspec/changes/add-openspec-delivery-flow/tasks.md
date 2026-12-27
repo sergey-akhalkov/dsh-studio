@@ -146,6 +146,9 @@ and merged.
   applicable. If recording exposes a defect, fix it and repeat 5.1–5.3 before PR.
 - [x] 5.5 Open the PR with the change link, review records, gate results, GIF when applicable and
   deferred non-blocking findings; keep the worktree available for review.
+- [ ] 5.6 Refresh the working branch from the current `origin/main`, resolve every conflict while
+  preserving both the managed runtime/Explore-context architecture and this change's skill delivery,
+  guidance and removals, rerun the full gate, push, and verify the PR has no merge conflicts.
 
 ## Workflow follow-up
 

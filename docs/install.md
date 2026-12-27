@@ -172,6 +172,8 @@ installer selects them; the setup bundle does not duplicate their rows or add th
 - **Terminal** — `@deepseek-ai/dsh-experimental-terminal-bundle`
 - **Change requests & worktrees** — `@deepseek-ai/dsh-experimental-forge-bundle`
 - **Conversation-following titles** — `@deepseek-ai/dsh-experimental-session-titles-bundle`
+- **Voice Input** — `@deepseek-ai/dsh-experimental-voice-input-bundle` (speech recognition used by
+  Telegram voice notes, with the DeepSeek cloud provider preferred when credentials exist)
 
 ### Native Codex bundle
 
@@ -179,8 +181,8 @@ The installer also installs and enables the official `@deepseek-ai/dsh-subagent-
 bundle at the running DSH version (declared under `installBundles.registry` in [`dsh.json`](../dsh.json)).
 It registers the `subagent-codex` row, the native `codex` subagent provider, and the
 `subagent_codex` tool, and supplies its own pinned Codex CLI payload; native Codex login and
-settings remain authoritative. The OpenSpec Explore handoff and change-delegation guidance use
-`subagent_codex` for research and optional review. The setup bundle does not depend on or
+settings remain authoritative. The OpenSpec Explore context guidance calls `subagent_codex` for
+substantive Explore investigations. The setup bundle does not depend on or
 vendor the native plugin, so a standalone setup install enables **Codex subagent** separately from
 the Plugins page (or `dsh plugin add @deepseek-ai/dsh-subagent-codex@<dshVersion>`). A registry
 bundle already pinned to another DSH version is updated to the running runtime version. Installing it
@@ -283,10 +285,9 @@ Use this path when you cannot run the installer, for example on a CLI-only machi
 ![DeepSeek Harness Discover tab showing the dsh-setup market index with the setup bundle and plugin entries](images/discover-market.png)
 
 The full setup also ships two guidance bundles. The full packaged Ponytail prompt is always on by
-default and its skill remains available on demand; the first-party working-principles bundle
-contributes a minimal always-on fallback and the on-demand `verify-change` skill. See
-[ponytail.md](ponytail.md) and [principles.md](principles.md) for the prompt cost, the
-`alwaysOn: false` opt-outs, and removal.
+default and its skill remains available on demand, and the first-party working contract is always on
+by default with two skills on demand. See [ponytail.md](ponytail.md) and [principles.md](principles.md)
+for the prompt cost, the `alwaysOn: false` opt-outs, and removal.
 
 Individual plugins are listed as their own entries. Installing one mounts only that plugin; use either
 the full setup or individual plugins for a given plugin, not both. The Ponytail entry behaves the same
@@ -337,13 +338,14 @@ leaves the copied and live profile files unchanged, and points to the copy-only 
 legacy bundle or edits the copied patch.
 
 The owner-row check accepts the retired legacy row ids (`dsh-setup-nuphus-mcp`,
-`dsh-setup-nuphus-guidance`, `dsh-studio-nuphus-guidance`, `dsh-setup-delegation-rules`, and the
-pre-rebrand `dsh-setup-goal-continuity`) as absentable
+`dsh-setup-nuphus-guidance`, `dsh-studio-nuphus-guidance`, `dsh-setup-delegation-rules`,
+`dsh-setup-mcp-lazy`, `dsh-studio-mcp-lazy`, and the pre-rebrand `dsh-setup-goal-continuity`) as
+absentable
 no-ops only when the installed composition omits those rows; every active owner-patched row must
 still keep its effective config. Only for a surviving owner row whose patch sets just `disabled` on
-`dsh-studio-mcp-lazy` or `dsh-studio-observability` may the inherited setup config change while
-the owner flag is preserved; every other surviving owner row keeps strict comparison, and an
-explicitly owner-set `config` is compared strictly. Accepting `dsh-setup-goal-continuity` as
+`dsh-studio-observability` may the inherited setup config change while the owner flag is preserved;
+every other surviving owner row keeps strict comparison, and an explicitly owner-set `config` is
+compared strictly. Accepting `dsh-setup-goal-continuity` as
 retired does not migrate its owner config to `dsh-studio-goal-continuity`: the installer never
 edits the profile patch, so dogfood warns about the unmigrated config, and
 [Retarget profile-patch overrides](#retarget-profile-patch-overrides) remains the manual source.
@@ -532,7 +534,6 @@ id not listed here in its old spelling.
 | `dsh-setup-huashu-design`       | `dsh-studio-huashu-design`       |
 | `dsh-setup-issue-triage`        | `dsh-studio-issue-triage`        |
 | `dsh-setup-loop-guard`          | `dsh-studio-loop-guard`          |
-| `dsh-setup-mcp-lazy`            | `dsh-studio-mcp-lazy`            |
 | `dsh-setup-observability`       | `dsh-studio-observability`       |
 | `dsh-setup-openspec`            | `dsh-studio-openspec`            |
 | `dsh-setup-ponytail`            | `dsh-studio-ponytail`            |
@@ -552,12 +553,15 @@ The retired ids below have no current counterpart and keep their old spelling. L
 are; their overrides load as no-ops only while the installed composition contains no row with that
 id. The setup never rewrites the profile patch:
 
-- `dsh-setup-nuphus-mcp` is a retired static adapter row that configures nothing. Control servers
-  with the `dsh-studio-mcp-lazy` `servers` list or a profile-owned static
-  `@deepseek-ai/dsh-mcp-client` row, as [lazy-mcp.md](lazy-mcp.md) describes. Selecting both the
-  lazy entry and a static adapter row for one server makes the lazy call fail with the one-home
-  error, so keep one; an old opt-out on this row no longer disables the server, and the lazy list is
-  where the server is removed.
+- `dsh-setup-nuphus-mcp` is a retired static adapter row that configures nothing. The setup ships
+  no lazy proxy row; configure a server with a profile-owned static `@deepseek-ai/dsh-mcp-client`
+  row instead. An old opt-out on this row no longer disables the server, and the profile's own
+  adapter row is where the server is removed.
+- `dsh-setup-mcp-lazy` and `dsh-studio-mcp-lazy` were removed with the Lazy MCP plugin. Both ids
+  are inert without that package. Move each server to a profile-owned static
+  `@deepseek-ai/dsh-mcp-client` row, or remove an independently selected standalone package's
+  dependency and bundle selection; see
+  [Retired Lazy MCP integration](#retired-lazy-mcp-integration).
 - `dsh-setup-nuphus-guidance` and `dsh-studio-nuphus-guidance` were retired with the standalone
   desktop automation guidance bundle. They have no replacement first-party row or package. An
   override for either id is inert only when the installed composition contains no such row: if an
@@ -687,20 +691,21 @@ release), then install the new spec with the app fully closed from an external P
 installer against a copy of the profile with `pnpm dogfood` first. Do not run the live install from a
 shell hosted by the running app.
 
-## Lazy MCP
+## Retired Lazy MCP integration
 
-The setup ships `dsh-studio-mcp-lazy` disabled with an empty `servers` list. No proxy tools and no
-external MCP servers are active by default. A profile opts in with `disabled: false` and supplies
-the complete server list under `config`; see [lazy-mcp.md](lazy-mcp.md) for the fields, lifecycle,
-and limits. A profile can also add its own static `@deepseek-ai/dsh-mcp-client` row for a single
-server instead.
+The setup no longer ships `@dsh-studio/plugin-mcp-lazy`, the `dsh-studio-mcp-lazy` row, its
+`mcp_tools`/`mcp_call` proxy tools, or its dependency-inventory entry. A normal setup update removes
+only the setup-owned contribution: it never edits the profile patch or removes an independently
+selected standalone package and its dependency. Move every server a lazy entry used to carry to a
+profile-owned static `@deepseek-ai/dsh-mcp-client` row, or keep using the standalone plugin while
+that release remains installable. Retired `dsh-setup-mcp-lazy` and `dsh-studio-mcp-lazy` overrides
+become no-ops; rollback to a release that still ships the plugin is a version downgrade.
 
 ## Retired Nuphus integration
 
-The setup no longer ships Nuphus MCP guidance, its skill, the `nuphus-mcp` lazy server, its
-prerequisite coverage, or its Observability row. A normal setup update removes only that setup-owned
-contribution and never edits the profile patch, deletes global packages, or erases profile-owned MCP
-server definitions.
+The setup no longer ships Nuphus MCP guidance, its skill, its prerequisite coverage, or its
+Observability row. A normal setup update removes only that setup-owned contribution and never edits
+the profile patch, deletes global packages, or erases profile-owned MCP server definitions.
 
 An independently selected standalone package is user-owned. Its dependency and bundle selection are
 not removed by the setup, and while it remains selected its guidance row is still composed rather
@@ -713,34 +718,70 @@ longer needed. Other profile dependencies and bundle selections, including an in
 selected Computer use bundle, are unrelated and stay untouched.
 
 Profile-owned server definitions also stay in the profile patch until the user removes them: a
-`nuphus-mcp` entry in the complete lazy `servers` list or a user-authored
-`@deepseek-ai/dsh-mcp-client` static adapter remains effective if configured there. The setup does
-not remove or rewrite them. See [Retarget profile-patch overrides](#retarget-profile-patch-overrides)
-for the retired setup row ids, their inert override rule, and the manual verification procedure.
+user-authored `@deepseek-ai/dsh-mcp-client` static adapter remains effective if configured there.
+The setup does not remove or rewrite them. See
+[Retarget profile-patch overrides](#retarget-profile-patch-overrides) for the retired setup row ids,
+their inert override rule, and the manual verification procedure.
 
 ## OpenSpec
 
-The setup ships the six core OpenSpec skills from `@dsh-studio/plugin-openspec`, plugin-owned delivery
-guidance loaded with propose, update-change and apply-change, and a short always-on
-change-delegation pointer. The catalog lists the six skills in every session, a skill body loads only
-when invoked, and the skills work on the workspace's own `openspec/` root. The delivery guidance is
-the single home for the OpenSpec review, lane, conformance, integration, GIF and PR flow; workspace
-`openspec/config.yaml` files keep repository facts and artifact rules only.
+The setup ships `@dsh-studio/plugin-openspec`, which manages the official standalone OpenSpec CLI
+privately in a per-user cache. It selects the newest complete stable official release for the host
+platform, verifies the archive against upstream `SHA256SUMS`, probes `--version`, keeps immutable
+versioned copies and a last-good selection, and checks for updates periodically. No global npm
+installation is required, and there is no automatic npm fallback; an existing global npm OpenSpec
+1.15.0 installation and its shims are left untouched. See [openspec.md](openspec.md) for the cache
+locations and retention/recovery behavior.
 
-Prerequisite: the `openspec` CLI must be on the PATH of the Harness process. Install the pinned
-release yourself; the setup does not install runtime prerequisites:
+Accepted executable selections: Windows x64/arm64, macOS x64/arm64, and Linux x64/arm64 on glibc or
+musl. The row accepts `autoInstall` (default `true`), an absolute `cacheDir`, an absolute native
+`executable` override (not a shell shim), `updateIntervalHours` (1–168, default 6), and `alwaysOn`
+(default `true`; `false` hides the change-delegation prompt section while keeping the delivered
+skills).
 
-```sh
-npm install -g @fission-ai/openspec@1.15.0
-```
+The plugin materializes the six official OpenSpec workflow skills from the selected managed CLI into
+its private `<cacheRoot>/skill-cache/<version>/` staging directory with an isolated home
+environment and delivers them as on-demand catalog entries for every session. It refreshes them
+when the runtime selection changes and never installs or rewrites skills in a workspace or
+user-level skill directory. The plugin appends its plugin-owned delivery guidance to
+`openspec-propose`, `openspec-update-change`, and `openspec-apply-change` (including the rule that
+the PR task must sync the branch with the current target branch and verify it has no merge
+conflicts), keeps Explore collaboration guidance in existing project context, and contributes a
+short always-on change-delegation pointer. The `/openspec-apply` picker remains removed. Normal
+user/project skill precedence applies; local copies win, and the panel reports overrides without
+overwriting them.
 
-The command's version and the vendored skill version are one upstream record; both are listed in the
-dependency inventory, and validation fails when the command drifts from the vendored assets.
+Host and panel operations use the selected absolute executable. For a managed selection the plugin
+prepends the current managed directory to the Host process `PATH`, so newly launched DSH commands,
+agents, and terminals resolve it; opening a new DSH terminal picks up the current selection. Already
+running shells keep their inherited environment and can still reach retained versions. There are no
+persistent `PATH` or shell-profile edits and no changes to external terminals; shell aliases,
+functions, startup configuration, command caches, or explicit environment overrides can still change
+resolution. An invalid explicit override reports a configuration error without falling back.
 
-Without the CLI, the skills stay listed and every command fails with a "command not found" error.
-First use in a workspace runs `openspec init --tools none` at the workspace root. If the workspace
-already has `.dsh/skills/openspec-*` copies from an earlier skill-installing init, delete them so the
-packaged definitions win. See [openspec.md](openspec.md) for the full workflow and update contract.
+The plugin never creates a missing workspace `openspec/` root or configuration file and never
+initializes the user's project; it runs `openspec init` only inside its private skill-cache staging
+directory to materialize skills. For a workspace with an existing OpenSpec root and an existing
+`openspec/config.yaml` (or `config.yml` only when `config.yaml` is absent), it
+maintains a marked Explore-conditional guidance block in the project `context` field, preserving
+existing context, comments, field order, unrelated values, untouched bytes, BOM, and line endings.
+Ownership metadata and content-addressed backups live under the plugin cache; unsupported YAML,
+unsafe link/file targets, duplicate or incomplete markers, and manually edited or unowned managed
+blocks are rejected without overwriting. Browsing, Retry, and draft insertion never write context.
+
+The plugin contributes one native right-sidebar panel, read-only except authorized `Archive` for a
+completed change with a current whole-spec `PASS` and the existing safeguards. Its `Explore`,
+`Propose`, and `Apply change` actions insert literal composer drafts (`/openspec-explore `,
+`/openspec-propose `, `/openspec-apply-change <name>`) without submitting; there is no picker and no
+new command. The panel reports runtime, Explore context, and official workflow skill diagnostics.
+The plugin row's Plugins-page settings view is a read-only rulebook (the exact Explore context
+block, synchronization facts, runtime summary, and the four workflow rules); it cannot edit
+configuration or install, refresh, or synchronize anything. Runtime options remain profile
+configuration.
+Disabling or uninstalling the plugin leaves the managed context block, its backups and ownership
+metadata, user skills, the runtime cache, and the existing global npm installation in place; no
+automatic rollback or cleanup runs. See [openspec.md](openspec.md) for the full runtime, context,
+collaboration, panel, and manual-restoration contract.
 
 ## Hindsight memory
 
@@ -806,12 +847,73 @@ execution, and browser/editor flows stay excluded or owner-operated; DSH file co
 enforced when the composition provides it. See [plugins](plugins.md#github-cli) for the full
 contract, limits, and deferred scope.
 
+## OneDev CLI
+
+The `dsh-studio-onedev-cli` row is enabled by default, provides a native Configure page in
+Settings → Plugins → OneDev CLI, and adds `tod_status`, `tod_help`, `tod_run`, and the on-demand
+`onedev-cli` skill. It downloads the latest stable official `tod` plain binary and its `.sha256`
+file from the OneDev tag API and public site into a private per-user cache, verifies the checksum
+and `tod version`, retains the last working version when offline or an update fails, and safely
+defers cleanup of locked versions. It does not require administrator rights, Go, or an installer
+script and does not change a system or package-manager `tod`.
+
+With `pathMode: process` (default), the active managed directory is prepended only to the DSH
+process PATH while the plugin runs, so later DSH children can use it. User PATH, shell startup
+files, and already-open external terminals are not changed; those terminals keep their own `tod`.
+Use `pathMode: none` to leave PATH unchanged, `executable` to pin a probed override, or
+`autoInstall: false`/`autoUpdate: false` to control acquisition and refresh. The upstream public
+site serves only the current binary: checksums come from the same origin and are not a signature,
+and a retained version cannot be re-downloaded after upstream replaces it.
+
+Run `tod_status` first in a session. Open **Settings → Plugins → OneDev CLI** to set the server URL,
+personal access token, and optional trust-certs file. The token is write-only: leaving it blank
+keeps the saved token, while a new value replaces it. The token is stored in the DSH credentials
+record `dsh-studio-onedev-cli/access-token`; the server URL and trust-certs path are volatile plugin
+settings. Saved and stored values apply to later plugin calls without restarting the plugin and
+override the same field in `~/.config/tod/config`; blank fields fall back to that file. Plugin
+calls ignore inherited `ONEDEV_SERVER_URL`, `ONEDEV_ACCESS_TOKEN`, and
+`ONEDEV_TRUST_CERTS_FILE`, and pin `XDG_CONFIG_HOME` to your `~/.config`. The DSH local credentials
+provider stores records in plaintext `~/.dsh/.credentials.yaml` with owner-only permissions (its
+Windows mode check is skipped); this is not encryption at rest, and DSH ships no OS-keychain
+provider. A legacy token in profile settings is migrated into the DSH record when absent and then
+removed when unchanged. If configuration is needed, status first directs you to native settings
+and retains an owner-terminal `tod config set` fallback command that sets the same
+`XDG_CONFIG_HOME` (POSIX uses an `env` prefix; Windows uses a PowerShell save/set/restore block).
+The terminal fallback updates only the file and cannot supersede a stored or legacy token; replace
+an invalid stored token in settings. Upstream's token prompt shows input, and the fallback file
+stores its token as plaintext with platform-specific permissions (mode 0600 where supported). The
+plugin never copies the stored token into `~/.config/tod/config`, tool arguments, or results.
+`tod_run` exposes the installed built-in CLI with argv (no shell); the setup's default
+`writePolicy: allow` permits routine writes, while `ask` uses DSH approval and `deny` allows only
+verified reads. The `config` family and every `tod download` command stay owner-operated (upstream
+attaches the configured token to arbitrary download URLs and redirects), unknown commands or flags
+are not reads, and DSH file confinement is enforced when the composition provides it. See
+[plugins](plugins.md#onedev-cli) for the full contract, limits, and deferred scope.
+
+## Computer Use recorder
+
+The setup includes the Windows-only Computer Use recorder bundle. It records the visible
+DSH Desktop window natively (the DSH interface, preview, and pointer/click overlays) through
+Windows Graphics Capture and saves a size-bounded GIF; it adds no consent dialog or new
+permission request. The setup default configures the existing `app-cast` row to 30 fps. The
+preview for the invoking session must stay visible, unobscured, out of hover/focus and
+geometrically stable during recording. Other platforms report unavailable. FFmpeg with
+`gfxcapture`, gifski and the window locator must be present in the package runtime
+directory; recording reports `runtime_unavailable` rather than downloading them at
+recording time. In **Settings → Plugins → Computer Use recorder**, choose native window
+size (default) or a fixed GIF width and height (defaults 720×576), set the maximum weight
+(default 20 MB, cap 20,000,000 bytes), and frame rate (default 24 fps, 10–30); the optional
+maximum duration in seconds defaults to empty, which means no duration limit. Since the
+whole DSH window is captured, keep secrets and unrelated private content out of view during
+a take. See [plugins](plugins.md#computer-use-recorder).
+
 ## What is not included
 
 - Credentials and provider keys: authenticate in the app; nothing secret is in the repository.
 - Runtime prerequisites such as `uv` for the local Hindsight runtime,
-  `@fission-ai/openspec` for the OpenSpec skills, or Python/Playwright/`ffmpeg` for the
-  huashu-design export scripts: install them yourself; the setup does not run system installers. The
+  or Python/Playwright/`ffmpeg` for the huashu-design export scripts: install them yourself; the
+  setup does not run system installers. The OpenSpec standalone CLI is managed privately by its
+  plugin; official OpenSpec workflow skills are installed separately through upstream tooling. The
   installer's Hindsight phase starts the local daemon when `uv` and a key are available; a missing
   prerequisite warns and skips that phase.
 - Your profile's local overrides: these stay in the profile's own patch file.
@@ -820,6 +922,7 @@ contract, limits, and deferred scope.
   [autonomy.md](autonomy.md).
 - Your own agent skills and instructions: they live in `~/.agents` and are consumed independently.
   The setup does ship packaged third-party content: the Ponytail prompt, whose vendored bytes and
-  upstream pin are documented in [ponytail.md](ponytail.md), and the OpenSpec core skills, documented
-  in [openspec.md](openspec.md); the installer additionally installs the pinned third-party bundles
-  described above. Removal steps for every opt-out are in those sections.
+  upstream pin are documented in [ponytail.md](ponytail.md). The OpenSpec plugin no longer ships
+  workflow skills; it manages its standalone CLI privately and its Explore context guidance is
+  documented in [openspec.md](openspec.md). The installer additionally installs the pinned
+  third-party bundles described above. Removal steps for every opt-out are in those sections.

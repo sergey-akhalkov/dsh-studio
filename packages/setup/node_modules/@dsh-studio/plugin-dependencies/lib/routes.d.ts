@@ -6,7 +6,7 @@
  */
 import { type CheckOutcome, type CheckRow } from './check.js';
 import type { Inventory, InventoryRow } from './inventory.js';
-import { type PresenceEnvironment } from './presence.js';
+import { type PresenceEnvironment, type PresenceResult } from './presence.js';
 import { CheckBudget, type Fetcher } from './sources.js';
 /** The route the Client registration starts and the page reads. */
 export declare const DEPENDENCIES_ROUTE = "/api/plugins/dsh-studio-dependencies/list";
@@ -54,6 +54,7 @@ export interface DependenciesRouteOptions {
     readonly inventory?: Inventory;
     readonly fetcher?: Fetcher;
     readonly presence?: PresenceEnvironment;
+    readonly managedRuntime?: () => Promise<PresenceResult> | PresenceResult;
     readonly runtimeVersion?: string;
     readonly nodeVersion?: string;
     readonly inFlight?: number;
@@ -69,6 +70,7 @@ export interface DependenciesRouteOptions {
             node: string;
         };
         presence: PresenceEnvironment;
+        managedRuntime?: () => Promise<PresenceResult> | PresenceResult;
         now: () => Date;
     }) => Promise<CheckOutcome>;
 }

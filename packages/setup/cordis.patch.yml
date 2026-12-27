@@ -10,6 +10,8 @@
       name: "@dsh-studio/plugin-admin-indicator"
     - id: dsh-studio-answer-page
       name: "@dsh-studio/plugin-answer-page"
+    - id: dsh-studio-computer-use-recorder
+      name: "@dsh-studio/plugin-computer-use-recorder"
     - id: dsh-studio-coordinator
       name: "@dsh-studio/plugin-coordinator"
     - id: dsh-studio-dependencies
@@ -75,13 +77,10 @@
         maxResetsPerSession: 2
         previewChars: 80
         finalFallback: stop
-    - id: dsh-studio-mcp-lazy
-      name: "@dsh-studio/plugin-mcp-lazy"
-      config:
-        servers: []
-      disabled: true
     - id: dsh-studio-observability
       name: "@dsh-studio/plugin-observability"
+    - id: dsh-studio-onedev-cli
+      name: "@dsh-studio/plugin-onedev-cli"
     - id: dsh-studio-openspec
       name: "@dsh-studio/plugin-openspec"
     - id: dsh-studio-ponytail
@@ -134,6 +133,30 @@
   config:
     defaultEnabled: true
     maxTasks: 256
+- id: app-cast
+  config:
+    frameRate: 30
+    resizeSettleMs: 120
+    maxWindowsPerSession: 3
+    minWindowSize: 80
+    idleTimeoutMs: 60000
+    turnEndTimeoutMs: 10000
+    helperTimeoutMs: 10000
+    connectTimeoutMs: 10000
+    reconnectDelayMs: 1000
+- id: dsh-studio-computer-use-recorder
+  config:
+    frameRate: 24
+    maxOutputBytes: 20000000
+    outputSizeMode: native
+    outputWidth: 720
+    outputHeight: 576
+    maxConcurrentRecordings: 2
+    maxStagingBytes: 1073741824
+    maxCapturePixels: 8294400
+    preflightTimeoutMs: 10000
+    finalizationTimeoutMs: 120000
+    maxEncodeAttempts: 18
 - id: dsh-studio-hindsight
   config:
     serverMode: self-hosted
@@ -190,16 +213,8 @@
         goal: bulky command output stays bounded and readable
         mounted:
           skill: rtk
-      - id: openspec
-        label: OpenSpec
-        kind: guidance
-        trigger: the change-delegation rules are assembled or an OpenSpec skill is loaded
-        goal: a change is proposed, applied, and archived by its artifacts
-        mounted:
-          section: dsh-studio:change-delegation
-          skill: openspec-propose
       - id: rust
-        label: Rust Playbook
+        label: Rust playbook
         kind: guidance
         trigger: the rust skill is loaded
         goal: Rust edits follow the project's toolchain and checks
@@ -241,6 +256,15 @@
     timeout: 300
     skillWatchMaxProjects: 4
 - id: dsh-studio-github-cli
+  config:
+    autoInstall: true
+    autoUpdate: true
+    refreshHours: 6
+    pathMode: process
+    writePolicy: allow
+    timeoutMs: 120000
+    maxOutputBytes: 32768
+- id: dsh-studio-onedev-cli
   config:
     autoInstall: true
     autoUpdate: true

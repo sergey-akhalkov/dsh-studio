@@ -242,6 +242,11 @@ export class WorkspaceReads {
     return state.version
   }
 
+  /** A runtime selection change: invalidate every workspace's retained and in-flight reads. */
+  invalidateAll(): void {
+    for (const workspace of [...this.states.keys()]) this.invalidate(workspace)
+  }
+
   /** Touch one workspace state, creating it and evicting the least recently used. */
   /**
    * Record one observation token. Returns true for a token not applied before,

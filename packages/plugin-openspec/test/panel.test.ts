@@ -15,6 +15,7 @@ const { element } = vi.hoisted(() => ({
 }))
 
 vi.mock('react', () => ({
+  Fragment: Symbol('react.fragment'),
   useState: (initial: unknown) => (active.hooks as HooksFace).useState(initial),
   useEffect: (callback: () => void | (() => void), deps?: readonly unknown[]) =>
     (active.hooks as HooksFace).useEffect(callback, deps),
@@ -112,6 +113,8 @@ import {
   RootBody,
   RootView,
   type RootViewProps,
+  RulebookSettings,
+  RulebookView,
   registerPanel,
   TaskChecklist,
 } from '../src/client/index.tsx'
@@ -170,7 +173,6 @@ import {
   requestCapability,
   requestChange,
   requestChangeList,
-  requestPickerChangeList,
   type SegmentStorage,
   SessionLostError,
   SPECS_ADDRESS,
@@ -190,7 +192,7 @@ import {
 const NO_LOCAL_ROOT_MESSAGE =
   'No workspace-local OpenSpec root was found. Run `openspec init --tools none` in the workspace root first.'
 const MISSING_CLI_MESSAGE =
-  'The OpenSpec CLI (`openspec`) was not found on PATH. Install it with `npm install -g @fission-ai/openspec`.'
+  'No usable OpenSpec runtime is selected. Wait for the plugin-managed runtime to become ready, or fix the configured executable, then retry.'
 
 const COPY: Record<string, string> = {
   'guide.title': 'OpenSpec',
@@ -212,6 +214,59 @@ const COPY: Record<string, string> = {
   'group.recentlyArchived': 'Recently archived',
   'state.loading': 'Loading…',
   'state.retry': 'Retry',
+  'status.runtime': 'Runtime',
+  'status.context': 'Explore context',
+  'status.starting': 'Starting',
+  'status.installing': 'Installing',
+  'status.updating': 'Updating',
+  'status.ready': 'Ready',
+  'status.unavailable': 'Unavailable',
+  'status.unsupported': 'Unsupported platform',
+  'status.configurationError': 'Configuration error',
+  'status.notChecked': 'Not checked',
+  'status.unchanged': 'Current',
+  'status.updated': 'Updated',
+  'status.skipped': 'Skipped',
+  'status.error': 'Needs attention',
+  'status.managed': 'managed',
+  'status.external': 'external',
+  'status.exposure.active': 'new DSH commands inherit it',
+  'status.exposure.inactive': 'new DSH commands do not inherit it',
+  'status.exposure.external': 'external executable',
+  'status.exposure.error': 'DSH command exposure failed',
+  'workflow.explore': 'Explore',
+  'workflow.propose': 'Propose',
+  'workflow.applyChange': 'Apply',
+  'rulebook.summary': 'Managed rules for Explore, Propose, Apply, and Archive · read-only',
+  'rulebook.title': 'OpenSpec rules',
+  'rulebook.readOnly': 'Read-only preview of the exact rules the plugin applies.',
+  'rulebook.policy': 'Policy revision',
+  'rulebook.runtime': 'Runtime configuration',
+  'rulebook.runtimeUnavailable': 'Runtime status is unavailable.',
+  'rulebook.status': 'Status',
+  'rulebook.selection': 'Selected executable',
+  'rulebook.cache': 'Private cache',
+  'rulebook.autoInstall': 'Automatic installation',
+  'rulebook.updateInterval': 'Update check interval',
+  'rulebook.exposure': 'DSH command exposure',
+  'rulebook.on': 'On',
+  'rulebook.off': 'Off',
+  'rulebook.sync': 'Context synchronization',
+  'rulebook.syncTrigger': 'Trigger',
+  'rulebook.timeout': 'Timeout',
+  'rulebook.successRecheck': 'Success recheck',
+  'rulebook.failureBackoff': 'Failure backoff',
+  'rulebook.skill': 'Skill',
+  'rulebook.draft': 'Panel draft',
+  'rulebook.noDraft': 'Panel Archive action',
+  'rulebook.target': 'Applied to',
+  'rulebook.custom': 'Managed project context',
+  'rulebook.officialOnly': 'Official skill only',
+  'rulebook.instructions': 'Custom instructions',
+  'rulebook.noCustom': 'Plugin-owned instructions',
+  'rulebook.behavior': 'Behavior and safeguards',
+  'rulebook.loading': 'Loading OpenSpec rules…',
+  'rulebook.error': 'The OpenSpec rules could not be loaded.',
   'specs.emptyTitle': 'No accepted specs yet',
   'specs.emptyBody': 'Archive a completed change to add one.',
   'specs.archive': 'Open archive',
@@ -1899,7 +1954,7 @@ describe('OpenSpec panel registration', () => {
     })
     expect(definition?.guide?.[0]?.title()).toBe('OpenSpec')
     expect(definition?.guide?.[0]?.description?.()).toContain('OpenSpec')
-    expect(fake.injections).toEqual(['sidebar.right.pane.tab'])
+    expect(fake.injections).toEqual(['sidebar.right.pane.tab', 'plugins.row.config'])
     expect(fake.slotOptions[0]).toMatchObject({
       name: 'sidebar.right.pane.tab',
       key: OPENSPEC_ID,
@@ -1922,17 +1977,21 @@ describe('OpenSpec panel registration', () => {
     expect(fake.injects).toEqual([
       ['sidebarRight', 'sidebarRightTabs', 'slots', 'locale', 'resources'],
     ])
-    expect(fake.commands).toHaveLength(1)
-    expect((fake.commands[0] as { name: string }).name).toBe('openspec-apply')
+    expect(fake.commands).toEqual([])
     expect(fake.locales).toHaveLength(1)
     expect(fake.tabs).toHaveLength(1)
-    expect(fake.bodies).toHaveLength(1)
+    expect(fake.bodies).toHaveLength(3)
+    expect(fake.slotOptions.map((option) => option.key)).toEqual([
+      OPENSPEC_ID,
+      '@dsh-studio/setup#dsh-studio-openspec',
+      '@dsh-studio/plugin-openspec#dsh-studio-openspec',
+    ])
   })
 
-  it('registers no panel without the right-sidebar services, while the picker still registers', () => {
+  it('registers no command or panel without the right-sidebar services', () => {
     const fake = panelFake(true, false)
     expect(() => apply(fake.ctx as never)).not.toThrow()
-    expect(fake.commands).toHaveLength(1)
+    expect(fake.commands).toEqual([])
     expect(fake.tabs).toEqual([])
     expect(fake.locales).toEqual([])
     expect(fake.injections).toEqual([])
@@ -2065,6 +2124,252 @@ describe('OpenSpec root view', () => {
     expect(options.map((option) => option.label)).toEqual(['Changes 2', 'Specs 19', 'Archive 34'])
     expect(actionCard(view, 'Explore')).toBeDefined()
     expect(actionCard(view, 'Propose')).toBeDefined()
+    body.destroy()
+  })
+
+  it('shows observational runtime, context, and official workflow diagnostics', () => {
+    const tree = RootView(
+      rootProps({
+        changes: {
+          phase: 'ready',
+          value: {
+            ...listOf([]),
+            runtime: {
+              phase: 'ready',
+              selection: {
+                executable: '/opt/openspec/openspec',
+                version: '2.4.2',
+                source: 'managed',
+                generation: 1,
+              },
+              autoInstall: true,
+              updateIntervalHours: 6,
+              lastError: 'refresh failed',
+              exposure: 'active',
+            },
+            context: { state: 'error', message: 'managed block was modified' },
+            workflows: {
+              complete: true,
+              workflows: {
+                explore: { state: 'missing', skill: 'openspec-explore' },
+                propose: {
+                  state: 'overridden',
+                  skill: 'openspec-propose',
+                  source: 'project-agents',
+                  provider: 'filesystem',
+                },
+                applyChange: { state: 'available', skill: 'openspec-apply-change' },
+              },
+            },
+          },
+        },
+      }),
+    )
+    const text = textOf(tree)
+    expect(text).toContain('Runtime: Ready')
+    expect(text).toContain('managed 2.4.2')
+    expect(text).toContain('/opt/openspec/openspec')
+    expect(text).toContain('Explore context: Needs attention')
+    expect(text).toContain('refresh failed')
+    expect(text).toContain('official Explore skill is missing')
+    expect(text).toContain('uses a local skill from filesystem')
+    expect(text).not.toContain('official Apply skill is missing')
+    expect(text).toContain('Retry')
+  })
+
+  it('keeps usable rows during runtime update and exposure warnings without calling the CLI unavailable', () => {
+    const tree = RootView(
+      rootProps({
+        changes: {
+          phase: 'ready',
+          value: {
+            ...listOf([row('add-auth', 'in-progress', 1, 2)]),
+            runtime: {
+              phase: 'ready',
+              selection: {
+                executable: '/opt/openspec/openspec',
+                version: '2.4.2',
+                source: 'managed',
+                generation: 1,
+              },
+              autoInstall: true,
+              updateIntervalHours: 6,
+              lastError: 'update download failed',
+              exposure: 'error',
+              exposureError: 'PATH update refused',
+            },
+          },
+        },
+      }),
+    )
+    const text = textOf(tree)
+    expect(text).toContain('add-auth')
+    expect(text).toContain(
+      'The last runtime update failed: update download failed. Version 2.4.2 remains usable; Retry later.',
+    )
+    expect(text).toContain(
+      'DSH command exposure failed: PATH update refused. Panel operations still use the selected executable.',
+    )
+    expect(text).not.toContain('OpenSpec runtime is unavailable')
+  })
+
+  it('treats a different external CLI version as expected coexistence, not a runtime failure', () => {
+    const tree = RootView(
+      rootProps({
+        changes: {
+          phase: 'ready',
+          value: {
+            ...listOf([]),
+            runtime: {
+              phase: 'ready',
+              selection: {
+                executable: '/opt/external/openspec',
+                version: '2.4.3',
+                source: 'external',
+                generation: 1,
+              },
+              autoInstall: true,
+              updateIntervalHours: 6,
+              exposure: 'external',
+            },
+          },
+        },
+      }),
+    )
+    const text = textOf(tree)
+    expect(text).toContain('external 2.4.3')
+    expect(text).toContain('Runtime: Ready')
+    expect(text).not.toContain('OpenSpec runtime is unavailable')
+    expect(text).not.toContain('The last runtime update failed')
+  })
+
+  it('distinguishes every recorded Explore context state', () => {
+    const labels: Record<string, string> = {
+      'not-checked': 'Not checked',
+      updated: 'Updated',
+      unchanged: 'Current',
+      skipped: 'Skipped',
+      error: 'Needs attention',
+      unavailable: 'Unavailable',
+    }
+    for (const [state, label] of Object.entries(labels)) {
+      const tree = RootView(
+        rootProps({
+          changes: {
+            phase: 'ready',
+            value: { ...listOf([]), context: { state: state as never } },
+          },
+        }),
+      )
+      expect(textOf(tree)).toContain(`Explore context: ${label}`)
+    }
+  })
+
+  it('renders the full read-only rulebook with runtime settings and every workflow', () => {
+    const tree = RulebookView({
+      t,
+      rulebook: {
+        policyRevision: 1,
+        sync: {
+          trigger: 'optional Host agent/pre-step hook before next()',
+          timeoutSeconds: 5,
+          successRecheck: '5 minutes',
+          failureBackoff: '30 seconds',
+        },
+        runtime: {
+          phase: 'ready',
+          selection: {
+            executable: '/opt/openspec/openspec',
+            version: '2.4.2',
+            source: 'managed',
+            generation: 1,
+          },
+          autoInstall: true,
+          updateIntervalHours: 6,
+          cacheDir: '/opt/cache/dsh-studio/openspec',
+          exposure: 'active',
+          lastError: null,
+        },
+        workflows: [
+          {
+            id: 'explore',
+            label: 'Explore',
+            skill: 'openspec-explore',
+            draft: '/openspec-explore ',
+            custom: true,
+            source: 'managed-project-context',
+            target: 'openspec/config.yaml context',
+            instructions:
+              '<!-- dsh-studio:openspec-explore:begin -->\npolicy-revision: 1\n\nTwo independent drafts.\n<!-- dsh-studio:openspec-explore:end -->',
+            notes: ['The managed block remains after plugin removal.'],
+          },
+          {
+            id: 'propose',
+            label: 'Propose',
+            skill: 'openspec-propose',
+            draft: '/openspec-propose ',
+            custom: false,
+            source: 'none',
+            instructions: 'No plugin-owned instructions for Propose.',
+            notes: [],
+          },
+          {
+            id: 'apply',
+            label: 'Apply',
+            skill: 'openspec-apply-change',
+            draft: '/openspec-apply-change <name>',
+            custom: false,
+            source: 'none',
+            instructions: 'No plugin-owned instructions for Apply.',
+            notes: [],
+          },
+          {
+            id: 'archive',
+            label: 'Archive',
+            skill: 'openspec-archive-change',
+            draft: null,
+            custom: false,
+            source: 'none',
+            instructions: 'No plugin-owned instructions for Archive.',
+            notes: ['Panel Archive is the only panel-initiated project write.'],
+          },
+        ],
+      },
+    })
+    const text = textOf(tree)
+    expect(text).toContain('OpenSpec rules')
+    expect(text).toContain('Policy revision 1')
+    expect(text).toContain('optional Host agent/pre-step hook before next()')
+    expect(text).toContain('Runtime configuration')
+    expect(text).toContain('managed 2.4.2')
+    expect(text).toContain('/opt/cache/dsh-studio/openspec')
+    expect(text).toContain('Explore')
+    expect(text).toContain('Two independent drafts.')
+    expect(text).toContain('The managed block remains after plugin removal.')
+    expect(text).toContain('Managed project context')
+    expect(text).toContain('Official skill only')
+    expect(text).toContain('No plugin-owned instructions for Propose.')
+    expect(text).toContain('/openspec-apply-change <name>')
+    expect(text).toContain('Panel Archive is the only panel-initiated project write.')
+  })
+
+  it('shows a retryable error when the rulebook route is unavailable', async () => {
+    const fetchMock = vi.fn(async () => response({}, false, 503))
+    vi.stubGlobal('fetch', fetchMock)
+    const body = mount(RulebookSettings as never, { view: 'page', t })
+    body.render()
+    await settle()
+    body.render()
+    const text = textOf(body.tree)
+    expect(text).toContain('The OpenSpec rules could not be loaded')
+    expect(text).toContain('Retry')
+    const retry = typed(body.tree, 'Button')[0]?.props.onClick as (() => void) | undefined
+    expect(retry).toBeTypeOf('function')
+    retry?.()
+    body.render()
+    await settle()
+    body.render()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
     body.destroy()
   })
 
@@ -4662,38 +4967,6 @@ describe('OpenSpec panel snapshot paint', () => {
     expect(text(reopened)).toContain('new-active')
     expect(text(reopened)).not.toContain('old-active')
     reopened.destroy()
-  })
-
-  it('grants no paint permission to a picker check that ran while the panel was closed', async () => {
-    const oldRow = row('old-active', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'Old root.' })
-    const newRow = row('new-active', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'New root.' })
-    let root = 'w1'
-    const fetchMock = vi.fn(async () =>
-      response({
-        changes: root === 'w1' ? [oldRow] : [newRow],
-        archived: [],
-        counts: { active: 1, archived: 0, capabilities: 0 },
-        workspace: root,
-        version: 0,
-      }),
-    )
-    vi.stubGlobal('fetch', fetchMock)
-    // The apply picker verifies the active family while no panel view is open.
-    await requestPickerChangeList('s1')
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-    root = 'w2'
-
-    const body = mount(RootBody as never, rootBodyProps() as never)
-    const text = (): string => textOf(RootView(viewProps(body.tree, RootView) as never))
-    body.render()
-    // The picker's check is not this connection's confirmation: no old rows.
-    expect(text()).toContain('Loading…')
-    expect(text()).not.toContain('old-active')
-    await settle()
-    body.render()
-    expect(text()).toContain('new-active')
-    expect(text()).not.toContain('old-active')
-    body.destroy()
   })
 
   it('rejects a late counter reply from a closed panel’s connection', async () => {
@@ -10273,57 +10546,6 @@ describe('section1 follow-up fixes', () => {
     } as never)
     expect(changed).toHaveBeenCalledWith(undefined, 'v2')
     watch.destroy()
-  })
-
-  it('reconciles an open list once when the picker confirms a newer version', async () => {
-    let listCalls = 0
-    const fetchMock = vi.fn(async (url: string) => {
-      const target = String(url)
-      if (target.includes('fresh=1')) {
-        return response({
-          changes: [row('add-auth', 'complete', 2, 2, EMPTY_PRESENCE)],
-          archived: [],
-          counts: { active: 1, archived: 4, capabilities: 5 },
-          pending: [],
-          workspace: 'w',
-          version: 2,
-        })
-      }
-      listCalls += 1
-      return response({
-        changes: [row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE)],
-        archived: [],
-        counts:
-          listCalls === 1
-            ? { active: 1, archived: 0, capabilities: 0 }
-            : { active: 1, archived: 4, capabilities: 5 },
-        pending: [],
-        workspace: 'w',
-        version: listCalls === 1 ? 1 : 2,
-      })
-    })
-    vi.stubGlobal('fetch', fetchMock)
-    const body = mount(RootBody as never, rootBodyProps() as never)
-    const labels = (): string[] =>
-      (
-        segmented(RootView(viewProps(body.tree, RootView) as never)).props.options as Array<{
-          label: string
-        }>
-      ).map((option) => option.label)
-    body.render()
-    await settle()
-    body.render()
-    await settle()
-    body.render()
-    expect(labels()).toEqual(['Changes 1', 'Specs 0', 'Archive 0'])
-    await requestPickerChangeList('s1')
-    await settle()
-    body.render()
-    await settle()
-    body.render()
-    expect(listCalls).toBe(2)
-    expect(labels()).toEqual(['Changes 1', 'Specs 5', 'Archive 4'])
-    body.destroy()
   })
 
   it('reopens Archive for a removed row even when the removal keeps the row version', async () => {

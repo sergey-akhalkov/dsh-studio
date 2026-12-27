@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { describe, expect, it } from 'vitest'
@@ -10,70 +10,6 @@ import { rootDir } from '../lib/workspace.ts'
  * repository root. This exercises the real generated entry, not a mock.
  */
 describe('vendored setup imports', () => {
-  it('resolves the lazy MCP bundle from the vendored tree', async () => {
-    const entry = join(
-      rootDir,
-      'packages/setup/node_modules/@dsh-studio/plugin-mcp-lazy/lib/index.js',
-    )
-    expect(readFileSync(entry, 'utf8')).toContain('@modelcontextprotocol/client')
-    const module = (await import(pathToFileURL(entry).href)) as {
-      name: string
-      TOOLS_TOOL: string
-      CALL_TOOL: string
-      apply: (ctx: unknown, config: unknown, options?: unknown) => void
-    }
-    expect(module.name).toBe('@dsh-studio/plugin-mcp-lazy')
-    expect(module.TOOLS_TOOL).toBe('mcp_tools')
-    expect(module.CALL_TOOL).toBe('mcp_call')
-  })
-
-  it('refuses a lazy call when an enabled static adapter row exists', async () => {
-    const entry = join(
-      rootDir,
-      'packages/setup/node_modules/@dsh-studio/plugin-mcp-lazy/lib/index.js',
-    )
-    const module = (await import(pathToFileURL(entry).href)) as {
-      apply: (ctx: unknown, config: unknown, options?: unknown) => void
-    }
-    const definitions = new Map<
-      string,
-      { execute: (args: unknown, exec: unknown) => Promise<unknown> }
-    >()
-    const ctx = {
-      tools: {
-        register: (definition: { name: string; execute: never }) => {
-          definitions.set(definition.name, definition)
-          return () => undefined
-        },
-        schemas: () => [],
-      },
-      effect: () => () => undefined,
-      get: (name: string) =>
-        name === 'loader'
-          ? {
-              entries: () => [
-                {
-                  disabled: false,
-                  options: {
-                    id: 'dsh-setup-demo',
-                    name: '@deepseek-ai/dsh-mcp-client',
-                    config: { serverName: 'demo' },
-                  },
-                },
-              ],
-            }
-          : undefined,
-    }
-    module.apply(ctx, {
-      servers: [{ serverName: 'demo', transport: 'stdio', command: 'demo-mcp' }],
-    })
-    const tool = definitions.get('mcp_tools')
-    expect(tool).toBeDefined()
-    await expect(
-      tool?.execute({ server: 'demo' }, { signal: new AbortController().signal }),
-    ).rejects.toThrow(/also mounted as a static adapter/)
-  })
-
   it('resolves the vendored OpenSpec host entry', async () => {
     const entry = join(
       rootDir,
@@ -81,14 +17,16 @@ describe('vendored setup imports', () => {
     )
     const module = (await import(pathToFileURL(entry).href)) as {
       name: string
-      inject: string[]
+      inject?: string[]
     }
     expect(module.name).toBe('@dsh-studio/plugin-openspec')
-    expect(module.inject).toEqual(['skills', 'systemPrompt'])
+    expect(module.inject).toBeUndefined()
   })
 
-  it('ships no removed vendored Nuphus package', () => {
-    const removed = join(rootDir, 'packages/setup/node_modules/@dsh-studio/plugin-nuphus-mcp')
-    expect(existsSync(removed)).toBe(false)
+  it('ships no removed vendored packages', () => {
+    for (const name of ['plugin-nuphus-mcp', 'plugin-mcp-lazy']) {
+      const removed = join(rootDir, 'packages/setup/node_modules/@dsh-studio', name)
+      expect(existsSync(removed)).toBe(false)
+    }
   })
 })

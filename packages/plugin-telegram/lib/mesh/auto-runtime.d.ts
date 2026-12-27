@@ -18,6 +18,10 @@ export interface AutoMeshDeps {
     readonly sessionQuery?: MeshRuntimeOptions['sessionQuery'];
     readonly workspaceRegistry?: MeshRuntimeOptions['workspaceRegistry'];
     readonly agentPresets?: MeshRuntimeOptions['agentPresets'];
+    readonly media?: MeshRuntimeOptions['media'];
+    readonly fileUploads?: MeshRuntimeOptions['fileUploads'];
+    readonly speechToText?: MeshRuntimeOptions['speechToText'];
+    readonly services?: MeshRuntimeOptions['services'];
     readonly telegram?: MeshRuntimeOptions['telegram'];
     readonly logger?: BridgeLogger;
 }
@@ -51,20 +55,30 @@ export interface AutoMeshMemberOptions {
  */
 export declare class AutoMeshMember {
     readonly nodeId: string;
-    readonly runtime: MeshRuntime;
     readonly discovery: MeshDiscovery;
     private readonly options;
     private readonly candidates;
+    private runtimeValue;
     private endpoints;
     private advertiseHost;
     private offerTimer;
+    private healthTimer;
+    private recovering;
+    private recoveryAttempts;
+    private recoveryNotBefore;
+    private healthySince;
+    private quarantined;
     private started;
     private stopped;
     constructor(options: AutoMeshMemberOptions);
+    private buildRuntime;
+    get runtime(): MeshRuntime;
     get clusterId(): string;
     get voters(): readonly string[];
     start(): Promise<void>;
     stop(): Promise<void>;
+    private checkRuntimeHealth;
+    private recoverRuntime;
     /** Active-Hub hook: show joinable PCs to the owner in Telegram. */
     private offer;
     private onCandidate;

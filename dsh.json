@@ -9,7 +9,8 @@
       "@deepseek-ai/dsh-experimental-session-search",
       "@deepseek-ai/dsh-experimental-terminal-bundle",
       "@deepseek-ai/dsh-experimental-forge-bundle",
-      "@deepseek-ai/dsh-experimental-session-titles-bundle"
+      "@deepseek-ai/dsh-experimental-session-titles-bundle",
+      "@deepseek-ai/dsh-experimental-voice-input-bundle"
     ],
     "registry": ["@deepseek-ai/dsh-subagent-codex"],
     "git": [

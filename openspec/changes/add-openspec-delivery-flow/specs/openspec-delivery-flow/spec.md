@@ -5,11 +5,11 @@
 ### Requirement: Single plugin-owned delivery guidance
 
 The OpenSpec guidance bundle SHALL ship one generic execution policy as
-`assets/guidance/delivery-guidance.md`, loaded with `openspec-propose`,
-`openspec-update-change` and `openspec-apply-change`. That asset SHALL be the only packaged source
-for generic scope, review, task-shape, worktree, delivery and PR rules; a project's
-`openspec/config.yaml` MUST NOT duplicate them. The guidance MUST NOT reference a removed Workflows
-service, command, review record or gate.
+`assets/guidance/delivery-guidance.md`, appended to the loaded bodies of the official
+`openspec-propose`, `openspec-update-change` and `openspec-apply-change` skills. It SHALL be the
+only packaged source for generic scope, review, task-shape, worktree, delivery and PR rules;
+`openspec/config.yaml` MUST NOT duplicate them, and the guidance MUST NOT reference removed
+Workflows services.
 
 #### Scenario: Loaded skills receive the policy
 
@@ -21,7 +21,7 @@ service, command, review record or gate.
 #### Scenario: Explore stays separate
 
 - **WHEN** the model loads `openspec-explore`
-- **THEN** it receives the Explore handoff guidance and no delivery guidance
+- **THEN** it receives no delivery guidance; Explore policy remains in the managed project context
 
 #### Scenario: Repository config carries facts only
 
@@ -320,8 +320,10 @@ exposes a defect, code changes SHALL invalidate the gate.
 ### Requirement: Final PR task
 
 The PR task SHALL open the PR after integration PASS and GIF preparation, include the change link,
-review records, checks, GIF and deferred non-blocking findings, and keep the worktree. Merge, spec
-sync and archive SHALL remain separate actions.
+review records, checks, GIF and deferred findings, and keep the worktree. Before opening or updating
+it, the task SHALL refresh the branch from the current target branch, resolve conflicts, rerun
+required checks when code or base changed, and verify no merge conflicts. Every change's final
+`tasks.md` group SHALL include that refresh and check. Merge, spec sync and archive stay separate.
 
 #### Scenario: PR review
 
@@ -333,6 +335,12 @@ sync and archive SHALL remain separate actions.
 
 - **WHEN** the PR is open and reviewed
 - **THEN** no merge, spec sync or archive has been performed by the PR task
+
+#### Scenario: Branch refreshed before PR
+
+- **WHEN** the PR is opened or updated after the target branch advanced
+- **THEN** the working branch contains the current target branch, conflicts are resolved, required
+  checks are rerun when code or the base changed, and the PR is mergeable with no merge conflicts
 
 ### Requirement: Repository guards for a single source
 

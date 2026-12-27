@@ -180,6 +180,24 @@ activation requirements are removed while the general release scripts remain. Th
 `goal-continuity` runtime was already replaced by the validated `goal-loop` wrapper in base commit
 `1219b7798`, so this change carries no goal-continuity delta.
 
+### D10. Managed runtime stays; plugin skill delivery uses materialized official skills
+
+Keep the managed standalone runtime, PATH exposure, automatic updates, Explore context
+synchronization and panel reads from main. When a runtime selection is available and whenever it
+changes, run the selected executable's `openspec init --tools dsh --scope project` in a private
+staging directory under `<cacheDir>/skill-cache/` with an isolated home environment and bounded
+process handling. Validate the six official `SKILL.md` files, publish them atomically under
+`<cacheDir>/skill-cache/<version>/`, and serve them through the plugin's bundled-rank skill provider.
+A failed refresh keeps the previous usable catalog; the plugin never writes workspace or user skill
+files. Append the plugin-owned `delivery-guidance.md` to propose, update-change and apply-change,
+keep the short `change-delegation.md` always-on pointer with `alwaysOn: false` opt-out, and keep
+Explore collaboration in the managed project context rather than appending a second Explore addendum.
+
+The guidance and every future change's final `tasks.md` serial group include branch freshness and
+mergeability: fetch the current target branch, merge or rebase it into the working branch, resolve
+every conflict, rerun required checks when code or the base changed, and verify the GitHub PR has no
+merge conflicts before asking the user to merge. The delivery-guidance budget is 10,240 UTF-8 bytes.
+
 ## Risks / Trade-offs
 
 - **A prompt-only review gate can be skipped.** → Make the gate, record paths, reviewed commit and
@@ -219,3 +237,7 @@ activation requirements are removed while the general release scripts remain. Th
 6. Regenerate and run affected tests, `pnpm gen:check`, `pnpm validate:repo`, and the final
    integration gate. The change is reversible by reverting the commit; no data migration or
    compatibility layer is required. Historical archives are not edited.
+7. Merge the current `origin/main` into the working branch before delivery, keep the managed runtime
+   and Explore context work from main, and resolve conflicts in favor of the combined architecture
+   above. Refresh the branch again before updating the PR and confirm GitHub reports no merge
+   conflicts.

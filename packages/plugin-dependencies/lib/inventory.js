@@ -13,6 +13,7 @@ const LOCATION_KINDS = new Set([
     'home-bin',
     'uv-tool-bin',
     'uv-tool-venv',
+    'managed-runtime',
 ]);
 const ROW_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
 const COMMIT = /^[0-9a-f]{40}$/u;
@@ -86,6 +87,9 @@ function readPresence(value, at) {
     }
     if (locations.length === 0)
         throw new Error(`${at}.locations must not be empty`);
+    if (locations.includes('managed-runtime') && locations.length !== 1) {
+        throw new Error(`${at}: managed-runtime must be the only presence location`);
+    }
     return { command, locations: locations };
 }
 function readFork(value, at) {

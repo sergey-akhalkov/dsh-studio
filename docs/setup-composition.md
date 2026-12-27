@@ -40,17 +40,17 @@ dependencies: pnpm installs the bundled copies directly, no registry or second f
 Each plugin therefore stays independently installable, while the setup bundle remains one
 self-contained package.
 
-A plugin may itself have runtime dependencies — the lazy MCP bundle depends on
-`@modelcontextprotocol/client`. pnpm does not install a bundled dependency's own dependencies, so
-the generator hoists every plugin's runtime `dependencies` into the setup manifest's regular
-`dependencies` (outside `bundleDependencies`). The profile install then fetches them, including
-the MCP client SDK tree, from the registry.
+A plugin may itself have runtime dependencies — the OpenSpec bundle depends on `fflate` and `yaml`.
+pnpm does not install a bundled dependency's own dependencies, so the generator hoists every
+plugin's runtime `dependencies` into the setup manifest's regular `dependencies` (outside
+`bundleDependencies`). The profile install then fetches them from the registry. The OpenSpec plugin
+reuses the existing `fflate` and `yaml` production versions; they ship inside the existing plugin
+package and setup delivery, adding no package, row, market entry, or install script.
 
 A linked checkout skips that profile install, so its vendored copy resolves a registry-only runtime
-dependency from the checkout's own root install instead. The repository therefore declares
-`@modelcontextprotocol/client` (the lazy MCP bundle's runtime dependency) in its root
-`devDependencies`: `pnpm install` makes it resolvable from `packages/setup/node_modules`, and no
-large third-party tree is committed.
+dependency from the checkout's own root install instead. A plugin that adds such a dependency must
+also declare it in the repository root `devDependencies`: `pnpm install` makes it resolvable from
+`packages/setup/node_modules`, and no large third-party tree is committed.
 
 The copies are generated from the plugin packages and never edited by hand. `pnpm gen:check` also
 reports stale or extra files under `packages/setup/node_modules`, so a removed plugin cannot leave a
@@ -79,18 +79,8 @@ documentation and market card must state the default and the override.
 
 The setup ships several opt-in rows disabled: for example, `dsh-studio-session-retro` is mounted but
 inactive until the owner enables it and creates its weekly task. A setup default may also disable a
-setup-contributed row; the generator folds the flag into the row's insert entry. The shipped lazy
-default mounts the empty row disabled:
-
-```yaml
-- id: dsh-studio-mcp-lazy
-  disabled: true
-```
-
-A profile patch enables the row with `disabled: false` and lists its own servers under `config`.
-A profile that wants a static adapter instead inserts its own `@deepseek-ai/dsh-mcp-client` row and
-removes the server from the lazy `servers` list; the lazy one-home guard fails the lazy call while
-both homes exist. The setup never reads or rewrites the profile patch.
+setup-contributed row; the generator folds the flag into the row's insert entry. The setup never
+reads or rewrites the profile patch.
 
 ## Changing defaults
 

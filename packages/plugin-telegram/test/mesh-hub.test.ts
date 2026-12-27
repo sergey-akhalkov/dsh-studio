@@ -9,6 +9,7 @@ import {
 import { applyHubCommand, HubStateMachine } from '../src/host/mesh/model.js'
 import {
   type ConnectorEvent,
+  type ConnectorMedia,
   type ConnectorStatus,
   emptyHubState,
   type HubCommand,
@@ -19,6 +20,7 @@ import {
 import {
   type InlineKeyboard,
   TelegramError,
+  type TelegramFileUpload,
   type TelegramMessage,
   type TelegramUpdate,
 } from '../src/host/telegram-client.js'
@@ -69,6 +71,13 @@ class FakeTelegram implements HubTelegram {
   readonly edits: { messageId: number; text: string; replyMarkup?: InlineKeyboard | null }[] = []
   readonly offsets: (number | undefined)[] = []
   readonly topics: string[] = []
+  readonly topicEdits: { threadId: number; name: string }[] = []
+  readonly answers: (string | undefined)[] = []
+  readonly typing: { chatId: number; threadId?: number }[] = []
+  readonly pins: { chatId: number; messageId: number }[] = []
+  readonly unpins: { chatId: number; messageId?: number }[] = []
+  readonly reactions: { messageId: number; emoji: string | null }[] = []
+  readonly files: { chatId: number; file: TelegramFileUpload; messageId: number }[] = []
   nextMessageId = 500
   nextThreadId = 100
   private waiters: (() => void)[] = []
@@ -142,6 +151,13 @@ class FakeTelegram implements HubTelegram {
       ...(options.threadId === undefined ? {} : { message_thread_id: options.threadId }),
     }
   }
+  async sendFile(chatId: number, file: TelegramFileUpload): Promise<TelegramMessage> {
+    this.calls.push('sendFile')
+    expect(chatId).toBe(CHAT)
+    const messageId = this.nextMessageId++
+    this.files.push({ chatId, file, messageId })
+    return { message_id: messageId, chat: { id: CHAT } }
+  }
   async editMessageText(
     _chatId: number,
     messageId: number,
@@ -156,8 +172,40 @@ class FakeTelegram implements HubTelegram {
     })
     return true
   }
-  async answerCallbackQuery(): Promise<boolean> {
+  async answerCallbackQuery(_id: string, text?: string): Promise<boolean> {
     this.calls.push('answerCallbackQuery')
+    this.answers.push(text)
+    return true
+  }
+  async sendChatAction(chatId: number, threadId?: number): Promise<boolean> {
+    this.calls.push('sendChatAction')
+    this.typing.push({
+      chatId,
+      ...(threadId === undefined ? {} : { threadId }),
+    })
+    return true
+  }
+  async pinChatMessage(chatId: number, messageId: number): Promise<boolean> {
+    this.calls.push('pinChatMessage')
+    this.pins.push({ chatId, messageId })
+    return true
+  }
+  async unpinChatMessage(chatId: number, messageId?: number): Promise<boolean> {
+    this.calls.push('unpinChatMessage')
+    this.unpins.push({
+      chatId,
+      ...(messageId === undefined ? {} : { messageId }),
+    })
+    return true
+  }
+  async setMessageReaction(
+    chatId: number,
+    messageId: number,
+    emoji: string | null,
+  ): Promise<boolean> {
+    void chatId
+    this.calls.push('setMessageReaction')
+    this.reactions.push({ messageId, emoji })
     return true
   }
   async createForumTopic(_chatId: number, name: string): Promise<{ message_thread_id: number }> {
@@ -165,8 +213,9 @@ class FakeTelegram implements HubTelegram {
     this.topics.push(name)
     return { message_thread_id: this.nextThreadId++ }
   }
-  async editForumTopic(): Promise<boolean> {
+  async editForumTopic(_chatId: number, threadId: number, name: string): Promise<boolean> {
     this.calls.push('editForumTopic')
+    this.topicEdits.push({ threadId, name })
     return true
   }
 }
@@ -192,8 +241,19 @@ class FakePeers implements HubPeers {
     desk: [{ sessionId: 's-desk', title: 'Desk task', running: false, archived: false }],
     laptop: [{ sessionId: 's-laptop', title: 'Laptop task', running: true, archived: false }],
   }
-  readonly prompts: { nodeId: string; sessionId: string; text: string; requestId: string }[] = []
+  readonly titles: Record<string, string> = {
+    'desk:s-desk': 'Desk task',
+    'laptop:s-laptop': 'Laptop task',
+  }
+  readonly prompts: {
+    nodeId: string
+    sessionId: string
+    text: string
+    requestId: string
+    media?: ConnectorMedia
+  }[] = []
   readonly creates: { nodeId: string; params: Record<string, unknown> }[] = []
+  promptOutcome: 'delivered' | 'rejected' = 'delivered'
   offline = new Set<string>()
   nodeIds(): readonly string[] {
     return ['desk', 'laptop']
@@ -206,6 +266,10 @@ class FakePeers implements HubPeers {
     switch (method) {
       case 'connector.status':
         return this.statuses[nodeId] as T
+      case 'connector.title': {
+        const title = this.titles[`${nodeId}:${String(p.sessionId)}`]
+        return (title === undefined ? {} : { title }) as T
+      }
       case 'connector.list':
         return { sessions: this.sessions[nodeId as keyof typeof this.sessions] ?? [] } as T
       case 'connector.create':
@@ -215,10 +279,11 @@ class FakePeers implements HubPeers {
         this.prompts.push({
           nodeId,
           sessionId: String(p.sessionId),
-          text: String(p.text),
+          text: typeof p.text === 'string' ? p.text : '',
           requestId: String(p.requestId),
+          ...(p.media === undefined ? {} : { media: p.media as ConnectorMedia }),
         })
-        return { accepted: true, outcome: 'delivered' } as T
+        return { accepted: true, outcome: this.promptOutcome } as T
       case 'connector.stop':
         return { stopped: true, notice: 'Stop requested.' } as T
       default:
@@ -261,7 +326,34 @@ function callbackUpdate(updateId: number, data: string, threadId?: number): Tele
   }
 }
 
-function setup(options: { bound?: boolean; topics?: HubState['topics'] } = {}) {
+function cardCallbackUpdate(
+  updateId: number,
+  data: string,
+  message: { messageId: number; text: string; replyMarkup: InlineKeyboard },
+): TelegramUpdate {
+  return {
+    update_id: updateId,
+    callback_query: {
+      id: `cb-${updateId}`,
+      from: { id: OWNER },
+      data,
+      message: {
+        message_id: message.messageId,
+        chat: { id: CHAT, type: 'supergroup' },
+        text: message.text,
+        reply_markup: { inline_keyboard: message.replyMarkup },
+      },
+    },
+  }
+}
+
+function setup(
+  options: {
+    bound?: boolean
+    topics?: HubState['topics']
+    cluster?: { add(nodeId: string): Promise<string> }
+  } = {},
+) {
   let initial = emptyHubState()
   if (options.bound !== false)
     initial = applyHubCommand(initial, { type: 'hub.bind', chatId: CHAT, ownerId: OWNER })
@@ -282,6 +374,7 @@ function setup(options: { bound?: boolean; topics?: HubState['topics'] } = {}) {
     proposer,
     peers,
     telegram,
+    ...(options.cluster === undefined ? {} : { cluster: options.cluster }),
   })
   cleanups.push(() => hub.stop())
   return { hub, machine, leadership, proposer, telegram, peers }
@@ -564,6 +657,74 @@ describe('mesh Hub', () => {
       text: 'Run the tests',
       requestId: 'mesh-prompt-1001-1-1',
     })
+    await waitFor(() => telegram.pins.length === 1)
+    expect(telegram.pins[0]).toEqual({ chatId: CHAT, messageId: 1 })
+    expect(telegram.reactions).toContainEqual({ messageId: 1, emoji: '👀' })
+    expect(machine.state.topics['laptop\u0000s-laptop']?.pinnedMessageId).toBe(1)
+    await hub.handleRpc('laptop', 'hub.events', {
+      nodeId: 'laptop',
+      events: [
+        {
+          id: 'laptop:s-laptop:seq:3:assistant',
+          nodeId: 'laptop',
+          kind: 'assistant',
+          sessionId: 's-laptop',
+          seq: 3,
+          text: 'Done from laptop',
+          turn: 1,
+          createdAt: 2,
+        },
+        {
+          id: 'laptop:s-laptop:turn:1:done',
+          nodeId: 'laptop',
+          kind: 'turn-end',
+          sessionId: 's-laptop',
+          seq: 4,
+          text: 'Turn completed.',
+          turn: 1,
+          notify: false,
+          createdAt: 3,
+        },
+      ],
+    })
+    await waitFor(() => telegram.reactions.some((entry) => entry.emoji === '👍'))
+    expect(telegram.sent.some((entry) => entry.text === 'Done from laptop')).toBe(true)
+    expect(
+      telegram.sent.some((entry) => entry.text.includes('Turn completed without assistant text')),
+    ).toBe(false)
+    telegram.queue(messageUpdate(3, 'Run them again', 77))
+    await waitFor(() => telegram.pins.length === 2)
+    expect(telegram.unpins).toContainEqual({ chatId: CHAT, messageId: 1 })
+    expect(machine.state.topics['laptop\u0000s-laptop']?.pinnedMessageId).toBe(3)
+    await hub.handleRpc('laptop', 'hub.events', {
+      nodeId: 'laptop',
+      events: [
+        {
+          id: 'laptop:s-laptop:seq:5:assistant',
+          nodeId: 'laptop',
+          kind: 'assistant',
+          sessionId: 's-laptop',
+          seq: 5,
+          text: 'Done again',
+          turn: 2,
+          createdAt: 4,
+        },
+        {
+          id: 'laptop:s-laptop:turn:2:done',
+          nodeId: 'laptop',
+          kind: 'turn-end',
+          sessionId: 's-laptop',
+          seq: 6,
+          text: 'Turn completed.',
+          turn: 2,
+          notify: false,
+          createdAt: 5,
+        },
+      ],
+    })
+    await waitFor(() =>
+      telegram.reactions.some((entry) => entry.messageId === 3 && entry.emoji === '👍'),
+    )
     await waitFor(() => machine.state.pendingUpdates.length === 0)
     expect(peers.creates).toHaveLength(0)
     hub.stop()
@@ -771,5 +932,463 @@ describe('mesh Hub', () => {
       ),
     ).toBe(true)
     hub.stop()
+  })
+
+  it('shows cluster-add progress and result on the offer card', async () => {
+    const added: string[] = []
+    const { hub, machine, telegram } = setup({
+      cluster: {
+        add: async (nodeId) => {
+          added.push(nodeId)
+          return `✅ ${nodeId} (${nodeId}) added to the cluster. Members: pc, ${nodeId}`
+        },
+      },
+    })
+    hub.start()
+    await hub.offerClusterCandidates([
+      { nodeId: 'neuro', label: 'neuro' },
+      { nodeId: 'studio', label: 'Studio' },
+    ])
+    await waitFor(() => telegram.sent.length === 1)
+    const offer = must(telegram.sent[0], 'offer')
+    const keyboard = offer.replyMarkup ?? []
+    const button = must(
+      keyboard.flat().find((entry) => entry.text.includes('neuro')),
+      'neuro button',
+    )
+    telegram.queue(
+      cardCallbackUpdate(2, button.callback_data, {
+        messageId: offer.messageId,
+        text: offer.text,
+        replyMarkup: keyboard,
+      }),
+    )
+    await waitFor(() => telegram.edits.length >= 2 && machine.state.outbox.length === 0)
+    expect(telegram.answers.at(-1)).toContain('Adding neuro')
+    expect(telegram.edits[0]?.text).toContain('⏳ Adding neuro')
+    expect(telegram.edits[0]?.replyMarkup?.flat().map((entry) => entry.text)).toEqual(['➕ Studio'])
+    const result = telegram.edits.at(-1)
+    expect(result?.messageId).toBe(offer.messageId)
+    expect(result?.text).toContain('✅ neuro (neuro) added to the cluster')
+    expect(result?.text).toContain('Found PCs')
+    expect(result?.replyMarkup?.flat().map((entry) => entry.text)).toEqual(['➕ Studio'])
+    expect(telegram.sent).toHaveLength(1)
+    expect(added).toEqual(['neuro'])
+    hub.stop()
+  })
+
+  it('shows cluster-add failure and restores the retry button', async () => {
+    const { hub, machine, telegram } = setup({
+      cluster: { add: async () => Promise.reject(new Error('learner did not catch up')) },
+    })
+    hub.start()
+    await hub.offerClusterCandidates([{ nodeId: 'neuro', label: 'neuro' }])
+    await waitFor(() => telegram.sent.length === 1)
+    const offer = must(telegram.sent[0], 'offer')
+    const keyboard = offer.replyMarkup ?? []
+    const button = must(keyboard.flat()[0], 'neuro button')
+    telegram.queue(
+      cardCallbackUpdate(2, button.callback_data, {
+        messageId: offer.messageId,
+        text: offer.text,
+        replyMarkup: keyboard,
+      }),
+    )
+    await waitFor(() => telegram.edits.length >= 2 && machine.state.outbox.length === 0)
+    expect(telegram.edits[0]?.replyMarkup?.flat()).toEqual([])
+    const result = telegram.edits.at(-1)
+    expect(result?.messageId).toBe(offer.messageId)
+    expect(result?.text).toContain('⚠️ Could not add neuro: learner did not catch up')
+    expect(result?.text).toContain('Found PCs')
+    expect(result?.replyMarkup?.flat().map((entry) => entry.text)).toEqual(['➕ neuro'])
+    expect(telegram.sent).toHaveLength(1)
+    hub.stop()
+  })
+
+  it('drops duplicate silent-turn events at Hub intake', async () => {
+    const { hub, machine } = setup()
+    const events: ConnectorEvent[] = Array.from({ length: 50 }, (_, turn) => ({
+      id: `neuro:s1:turn:${turn}:done`,
+      nodeId: 'neuro',
+      kind: 'turn-end',
+      sessionId: 's1',
+      seq: turn,
+      text: 'Turn completed.',
+      turn,
+      createdAt: turn,
+    }))
+    const result = (await hub.handleRpc('neuro', 'hub.events', {
+      nodeId: 'neuro',
+      events,
+    })) as { accepted: readonly string[] }
+    expect(result.accepted).toHaveLength(50)
+    expect(machine.state.pendingEvents).toHaveLength(1)
+  })
+
+  it('coalesces silent turns without starving outbox delivery', async () => {
+    const { hub, machine, telegram } = setup()
+    const silentText = '✅ Turn completed without assistant text.'
+    const notices = [0, 1, 2].map((turn) => ({
+      id: `done:neuro:s1:turn:${turn}:done`,
+      kind: 'send' as const,
+      chatId: CHAT,
+      text: silentText,
+      purpose: 'message' as const,
+      priority: 1,
+      createdAt: turn,
+    }))
+    machine.apply(1, 1, {
+      type: 'outbox.enqueue',
+      items: [
+        ...notices,
+        {
+          id: 'real-answer',
+          kind: 'send',
+          chatId: CHAT,
+          text: 'Real answer',
+          purpose: 'message',
+          priority: 0,
+          createdAt: 4,
+        },
+      ],
+    })
+    const events: ConnectorEvent[] = Array.from({ length: 50 }, (_, index) => ({
+      id: `neuro:s1:turn:${index + 10}:done`,
+      nodeId: 'neuro',
+      kind: 'turn-end',
+      sessionId: 's1',
+      seq: index + 10,
+      text: 'Turn completed.',
+      turn: index + 10,
+      createdAt: index + 10,
+    }))
+    machine.apply(2, 1, { type: 'events.ingest', events })
+    hub.start()
+    await waitFor(() => telegram.sent.some((entry) => entry.text === 'Real answer'))
+    expect(machine.state.pendingEvents.length).toBeGreaterThan(0)
+    await waitFor(
+      () => machine.state.pendingEvents.length === 0 && machine.state.outbox.length === 0,
+    )
+    expect(telegram.sent.filter((entry) => entry.text === 'Real answer')).toHaveLength(1)
+    expect(telegram.sent.filter((entry) => entry.text === silentText)).toHaveLength(1)
+    expect(machine.state.completedOutboxIds).toEqual(
+      expect.arrayContaining(['done:neuro:s1:turn:0:done', 'done:neuro:s1:turn:1:done']),
+    )
+    expect(machine.state.attention).toHaveLength(0)
+    hub.stop()
+  })
+
+  it('uses a readable fallback topic title and renames it when the real title arrives', async () => {
+    const { hub, machine, telegram } = setup()
+    const sessionId = 'session-8793d514-8bee-4c4d-ad1c-db7fb357b2cb'
+    const first: ConnectorEvent = {
+      id: `neuro:${sessionId}:seq:1:assistant`,
+      nodeId: 'neuro',
+      kind: 'assistant',
+      sessionId,
+      seq: 1,
+      text: 'hello',
+      createdAt: 1,
+    }
+    await hub.handleRpc('neuro', 'hub.events', { nodeId: 'neuro', events: [first] })
+    hub.start()
+    await waitFor(() => telegram.sent.some((entry) => entry.text === 'hello'))
+    expect(telegram.topics[0]).toBe('neuro · Session 8793d514')
+    expect(machine.state.topics[`neuro\u0000${sessionId}`]?.title).toBe('Session 8793d514')
+
+    const second: ConnectorEvent = {
+      id: `neuro:${sessionId}:seq:2:assistant`,
+      nodeId: 'neuro',
+      kind: 'assistant',
+      sessionId,
+      seq: 2,
+      title: 'Real title',
+      text: 'again',
+      createdAt: 2,
+    }
+    await hub.handleRpc('neuro', 'hub.events', { nodeId: 'neuro', events: [second] })
+    await waitFor(() => telegram.sent.some((entry) => entry.text === 'again'))
+    await waitFor(() => telegram.topicEdits.some((entry) => entry.name === 'neuro · Real title'))
+    expect(machine.state.topics[`neuro\u0000${sessionId}`]?.title).toBe('Real title')
+    hub.stop()
+  })
+
+  it('repairs an existing malformed fallback topic title', async () => {
+    const sessionId = 'session-8793d514-8bee-4c4d-ad1c-db7fb357b2cb'
+    const { hub, machine, telegram } = setup({
+      topics: {
+        [`neuro\u0000${sessionId}`]: {
+          nodeId: 'neuro',
+          sessionId,
+          threadId: 77,
+          title: 'Session session-',
+          createdAt: 1,
+        },
+      },
+    })
+    hub.start()
+    await waitFor(() =>
+      telegram.topicEdits.some((entry) => entry.name === 'neuro · Session 8793d514'),
+    )
+    expect(
+      telegram.topicEdits.find((entry) => entry.name === 'neuro · Session 8793d514')?.threadId,
+    ).toBe(77)
+    expect(machine.state.topics[`neuro\u0000${sessionId}`]?.title).toBe('Session 8793d514')
+    hub.stop()
+  })
+
+  it('creates and links a new session topic without posting a General notice', async () => {
+    const { hub, machine, telegram } = setup()
+    const sessionId = 'session-8793d514-8bee-4c4d-ad1c-db7fb357b2cb'
+    await hub.handleRpc('neuro', 'hub.events', {
+      nodeId: 'neuro',
+      events: [
+        {
+          id: `neuro:${sessionId}:created`,
+          nodeId: 'neuro',
+          kind: 'session-created',
+          sessionId,
+          seq: 0,
+          createdAt: 1,
+        },
+      ],
+    })
+    hub.start()
+    await waitFor(() => telegram.topics.length === 1)
+    expect(telegram.topics[0]).toBe('neuro · Session 8793d514')
+    expect(telegram.sent.filter((entry) => entry.text.includes('New session'))).toHaveLength(0)
+    expect(machine.state.topics[`neuro\u0000${sessionId}`]?.threadId).toBeTypeOf('number')
+    hub.stop()
+  })
+
+  it('shows typing only for a known session topic', async () => {
+    const { hub, telegram } = setup({
+      topics: {
+        'desk\u0000s-desk': {
+          nodeId: 'desk',
+          sessionId: 's-desk',
+          threadId: 55,
+          title: 'Desk task',
+          createdAt: 1,
+        },
+      },
+    })
+    await expect(
+      hub.handleRpc('desk', 'hub.typing', { nodeId: 'desk', sessionId: 's-desk' }),
+    ).resolves.toEqual({ shown: true })
+    expect(telegram.typing).toEqual([{ chatId: CHAT, threadId: 55 }])
+    await expect(
+      hub.handleRpc('desk', 'hub.typing', { nodeId: 'desk', sessionId: 'missing' }),
+    ).resolves.toEqual({ shown: false })
+  })
+
+  it('syncs the DSH title into the topic and follows later title changes', async () => {
+    const topics = {
+      'desk\u0000s-desk': {
+        nodeId: 'desk',
+        sessionId: 's-desk',
+        threadId: 55,
+        title: 'Session 00cd967b',
+        createdAt: 1,
+      },
+    }
+    const { hub, machine, telegram, peers } = setup({ topics })
+    peers.titles['desk:s-desk'] = 'Плагин OneDev CLI на основе tod'
+    hub.start()
+    await waitFor(() =>
+      telegram.topicEdits.some((entry) => entry.name === 'desk · Плагин OneDev CLI на основе tod'),
+    )
+    expect(machine.state.topics['desk\u0000s-desk']?.title).toBe('Плагин OneDev CLI на основе tod')
+    await hub.handleRpc('desk', 'hub.events', {
+      nodeId: 'desk',
+      events: [
+        {
+          id: 'desk:s-desk:seq:3:assistant',
+          nodeId: 'desk',
+          kind: 'assistant',
+          sessionId: 's-desk',
+          seq: 3,
+          title: 'Новое имя сессии',
+          text: 'updated',
+          createdAt: 3,
+        },
+      ],
+    })
+    await waitFor(() =>
+      telegram.topicEdits.some((entry) => entry.name === 'desk · Новое имя сессии'),
+    )
+    expect(machine.state.topics['desk\u0000s-desk']?.title).toBe('Новое имя сессии')
+    hub.stop()
+  })
+
+  it('marks a rejected owner prompt with a friendly reaction', async () => {
+    const topics = {
+      'desk\u0000s-desk': {
+        nodeId: 'desk',
+        sessionId: 's-desk',
+        threadId: 55,
+        title: 'Desk task',
+        createdAt: 1,
+      },
+    }
+    const { hub, telegram, peers } = setup({ topics })
+    peers.promptOutcome = 'rejected'
+    telegram.queue(messageUpdate(1, 'Try this', 55))
+    hub.start()
+    await waitFor(() =>
+      telegram.reactions.some((entry) => entry.messageId === 1 && entry.emoji === '🤔'),
+    )
+    expect(telegram.pins).toHaveLength(0)
+    hub.stop()
+  })
+
+  it('routes a topic voice note to its connector for transcription and prompt admission', async () => {
+    const topics = {
+      'desk\u0000s-desk': {
+        nodeId: 'desk',
+        sessionId: 's-desk',
+        threadId: 42,
+        title: 'Desk task',
+        createdAt: 1,
+      },
+    }
+    const { hub, telegram, peers } = setup({ topics })
+    telegram.queue({
+      update_id: 15,
+      message: {
+        message_id: 15,
+        chat: { id: CHAT, type: 'supergroup' },
+        from: { id: OWNER },
+        message_thread_id: 42,
+        voice: { file_id: 'voice-1', mime_type: 'audio/ogg', duration: 2, file_size: 900 },
+      },
+    })
+    hub.start()
+    await waitFor(() => peers.prompts.some((prompt) => prompt.media?.fileId === 'voice-1'))
+    const prompt = must(
+      peers.prompts.find((entry) => entry.media?.fileId === 'voice-1'),
+      'voice prompt',
+    )
+    expect(prompt).toMatchObject({
+      nodeId: 'desk',
+      sessionId: 's-desk',
+      text: '',
+      media: {
+        kind: 'voice',
+        fileId: 'voice-1',
+        fileName: 'voice.ogg',
+        mimeType: 'audio/ogg',
+        duration: 2,
+        fileSize: 900,
+      },
+    })
+    expect(prompt.requestId).toContain('mesh-prompt')
+    await waitFor(() =>
+      telegram.reactions.some((entry) => entry.messageId === 15 && entry.emoji === '👀'),
+    )
+    hub.stop()
+  })
+
+  it('refuses media outside a session topic without calling a connector', async () => {
+    const { hub, telegram, peers } = setup()
+    telegram.queue({
+      update_id: 16,
+      message: {
+        message_id: 16,
+        chat: { id: CHAT, type: 'supergroup' },
+        from: { id: OWNER },
+        document: { file_id: 'doc-1', file_name: 'report.pdf', mime_type: 'application/pdf' },
+      },
+    })
+    hub.start()
+    await waitFor(() =>
+      telegram.sent.some((entry) => entry.text.includes('media in a session topic')),
+    )
+    expect(peers.prompts).toHaveLength(0)
+    hub.stop()
+  })
+
+  it('assembles chunked outgoing files and sends them through the lease-gated Telegram upload', async () => {
+    const { hub, telegram, machine } = setup()
+    const bytes = Buffer.from('GIF89a-preview-bytes')
+    const base = {
+      transferId: 'transfer-1',
+      sessionId: 's-laptop',
+      name: 'preview.gif',
+      mimeType: 'image/gif',
+      caption: 'Preview',
+      totalChunks: 2,
+      totalBytes: bytes.length,
+    }
+    await expect(
+      hub.handleRpc('laptop', 'hub.fileShare', {
+        ...base,
+        index: 0,
+        data: bytes.subarray(0, 5).toString('base64'),
+      }),
+    ).resolves.toEqual({ done: false })
+    expect(telegram.files).toHaveLength(0)
+    await expect(
+      hub.handleRpc('laptop', 'hub.fileShare', {
+        ...base,
+        index: 1,
+        data: bytes.subarray(5).toString('base64'),
+      }),
+    ).resolves.toEqual({ done: true, messageId: 500 })
+    expect(telegram.files).toHaveLength(1)
+    const sent = must(telegram.files[0], 'uploaded file')
+    expect(sent.file).toMatchObject({
+      name: 'preview.gif',
+      mimeType: 'image/gif',
+      caption: 'Preview',
+    })
+    expect(Buffer.from(sent.file.bytes).equals(bytes)).toBe(true)
+    const topic = must(
+      Object.values(machine.state.topics).find(
+        (entry) => entry.nodeId === 'laptop' && entry.sessionId === 's-laptop',
+      ),
+      'laptop topic',
+    )
+    expect(sent.file.threadId).toBe(topic.threadId)
+  })
+
+  it('rejects malformed file-share chunks and unbound file uploads', async () => {
+    const { hub, machine } = setup()
+    const base = {
+      transferId: 'transfer-bad',
+      sessionId: 's-laptop',
+      name: 'preview.gif',
+      index: 0,
+      totalChunks: 1,
+      totalBytes: 3,
+    }
+    await expect(
+      hub.handleRpc('laptop', 'hub.fileShare', { ...base, data: '!!!' }),
+    ).rejects.toMatchObject({ code: 'bad-request' })
+    await expect(
+      hub.handleRpc('laptop', 'hub.fileShare', {
+        ...base,
+        totalBytes: 60 * 1024 * 1024,
+        data: 'AAAA',
+      }),
+    ).rejects.toMatchObject({ code: 'bad-request' })
+    await expect(
+      hub.handleRpc('laptop', 'hub.fileShare', {
+        ...base,
+        transferId: 'transfer-unknown',
+        sessionId: 'missing-session',
+        data: Buffer.from('abc').toString('base64'),
+      }),
+    ).rejects.toMatchObject({ code: 'bad-request' })
+    expect(
+      Object.values(machine.state.topics).some((topic) => topic.sessionId === 'missing-session'),
+    ).toBe(false)
+    const unbound = setup({ bound: false })
+    await expect(
+      unbound.hub.handleRpc('laptop', 'hub.fileShare', {
+        ...base,
+        data: Buffer.from('abc').toString('base64'),
+      }),
+    ).rejects.toMatchObject({ code: 'not-ready' })
   })
 })

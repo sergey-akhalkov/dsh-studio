@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Computer Use recorder",
+    "description": "Record the visible Windows DSH Desktop window natively as a smooth GIF with pointer and click feedback, using Windows Graphics Capture, FFmpeg and gifski. Windows only; no extra permission dialog."
+  }
+}

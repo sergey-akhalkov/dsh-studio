@@ -8,7 +8,11 @@
 import { type CheckOutcome, type CheckRow, runCheck } from './check.js'
 import { INVENTORY } from './inventory.generated.js'
 import type { Inventory, InventoryRow } from './inventory.js'
-import { type PresenceEnvironment, systemPresenceEnvironment } from './presence.js'
+import {
+  type PresenceEnvironment,
+  type PresenceResult,
+  systemPresenceEnvironment,
+} from './presence.js'
 import { CheckBudget, type Fetcher, sourceLink } from './sources.js'
 import { validHttpsUrl, validTagText, validVersionText } from './version.js'
 
@@ -62,6 +66,7 @@ export interface DependenciesRouteOptions {
   readonly inventory?: Inventory
   readonly fetcher?: Fetcher
   readonly presence?: PresenceEnvironment
+  readonly managedRuntime?: () => Promise<PresenceResult> | PresenceResult
   readonly runtimeVersion?: string
   readonly nodeVersion?: string
   readonly inFlight?: number
@@ -74,6 +79,7 @@ export interface DependenciesRouteOptions {
     budget: CheckBudget
     runtimes: { dsh?: string; node: string }
     presence: PresenceEnvironment
+    managedRuntime?: () => Promise<PresenceResult> | PresenceResult
     now: () => Date
   }) => Promise<CheckOutcome>
 }
@@ -217,6 +223,7 @@ export function createDependenciesRoute(
       budget,
       runtimes: runtimes(dsh),
       presence,
+      ...(options.managedRuntime === undefined ? {} : { managedRuntime: options.managedRuntime }),
       now: () => new Date(now()),
     })
       .then((outcome) => {

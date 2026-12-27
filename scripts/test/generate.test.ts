@@ -93,15 +93,15 @@ describe('defaults', () => {
   })
 
   it('accepts a setup-contributed row with no config and a disable override', () => {
-    expect(parseDefaults('- id: dsh-studio-mcp-lazy\n  disabled: true\n')).toEqual([
-      { id: 'dsh-studio-mcp-lazy', disabled: true },
+    expect(parseDefaults('- id: dsh-studio-example\n  disabled: true\n')).toEqual([
+      { id: 'dsh-studio-example', disabled: true },
     ])
     expect(
       parseDefaults(
-        '- id: dsh-studio-mcp-lazy\n  config:\n    servers: []\n- id: dsh-studio-adapter\n  disabled: true\n',
+        '- id: dsh-studio-example\n  config:\n    flag: true\n- id: dsh-studio-adapter\n  disabled: true\n',
       ),
     ).toEqual([
-      { id: 'dsh-studio-mcp-lazy', config: { servers: [] } },
+      { id: 'dsh-studio-example', config: { flag: true } },
       { id: 'dsh-studio-adapter', disabled: true },
     ])
   })
@@ -130,13 +130,13 @@ describe('defaults', () => {
 })
 
 describe('defaults targets', () => {
-  const rows = new Set(['dsh-studio-mcp-lazy'])
+  const rows = new Set(['dsh-studio-example'])
 
   it('accepts an existing setup row and a shipped-row default', () => {
     expect(
       validateDefaultsTargets(
         [
-          { id: 'dsh-studio-mcp-lazy', disabled: true },
+          { id: 'dsh-studio-example', disabled: true },
           { id: 'ui-theme', config: { preference: 'dark' } },
         ],
         rows,
@@ -195,11 +195,11 @@ describe('patch rendering', () => {
 
   it('keeps a setup-row configuration as a separate override', () => {
     const patch = renderSetupPatch(
-      [{ id: 'dsh-studio-mcp-lazy', name: '@dsh-studio/plugin-mcp-lazy' }],
-      [{ id: 'dsh-studio-mcp-lazy', config: { servers: [] } }],
+      [{ id: 'dsh-studio-example', name: '@dsh-studio/plugin-example' }],
+      [{ id: 'dsh-studio-example', config: { flag: true } }],
     )
-    expect(patch.match(/- id: dsh-studio-mcp-lazy/g)).toHaveLength(2)
-    expect(patch).toContain('servers: []')
+    expect(patch.match(/- id: dsh-studio-example/g)).toHaveLength(2)
+    expect(patch).toContain('flag: true')
   })
 })
 
@@ -381,6 +381,31 @@ describe('setup manifest', () => {
     expect(
       [...files.keys()].some((path) =>
         path.replaceAll('\\', '/').includes(`${HINDSIGHT_PACKAGE}/`),
+      ),
+    ).toBe(false)
+  })
+
+  it('hoists the Ogg Opus decoder without vendoring its minified binaries', () => {
+    const files = computeGenerated(
+      [
+        {
+          pkg: workspacePackage('@dsh-studio/plugin-telegram', {
+            dependencies: { 'ogg-opus-decoder': '1.6.0' },
+          }),
+          rows: [{ id: 'dsh-studio-telegram', name: '@dsh-studio/plugin-telegram' }],
+        },
+      ],
+      [],
+      '0.1.0',
+      VERSIONS,
+    )
+    const manifest = JSON.parse(
+      files.get(SETUP_MANIFEST_FILE)?.toString() ?? '{}',
+    ) as PackageManifest
+    expect(manifest.dependencies?.['ogg-opus-decoder']).toBe('1.6.0')
+    expect(
+      [...files.keys()].some((path) =>
+        path.replaceAll('\\', '/').includes('node_modules/ogg-opus-decoder/'),
       ),
     ).toBe(false)
   })

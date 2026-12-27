@@ -17,7 +17,7 @@ import {
   startEnrollmentServer,
 } from './auto-cluster.js'
 import { emptyHubState } from './protocol.js'
-import type { RaftClusterConfig, RaftPeerEndpoint } from './raft.js'
+import type { RaftClusterConfig, RaftError, RaftPeerEndpoint } from './raft.js'
 import { MeshRuntime, type MeshRuntimeOptions } from './runtime.js'
 
 export interface AutoMeshTiming {
@@ -36,6 +36,10 @@ export interface AutoMeshDeps {
   readonly sessionQuery?: MeshRuntimeOptions['sessionQuery']
   readonly workspaceRegistry?: MeshRuntimeOptions['workspaceRegistry']
   readonly agentPresets?: MeshRuntimeOptions['agentPresets']
+  readonly media?: MeshRuntimeOptions['media']
+  readonly fileUploads?: MeshRuntimeOptions['fileUploads']
+  readonly speechToText?: MeshRuntimeOptions['speechToText']
+  readonly services?: MeshRuntimeOptions['services']
   readonly telegram?: MeshRuntimeOptions['telegram']
   readonly logger?: BridgeLogger
 }
@@ -110,13 +114,19 @@ function initialMembership(options: AutoMeshMemberOptions): InitialMembership {
  */
 export class AutoMeshMember {
   readonly nodeId: string
-  readonly runtime: MeshRuntime
   readonly discovery: MeshDiscovery
   private readonly options: AutoMeshMemberOptions
   private readonly candidates = new Map<string, CandidateState>()
+  private runtimeValue: MeshRuntime
   private endpoints: Record<string, RaftPeerEndpoint>
   private advertiseHost: string
   private offerTimer: ReturnType<typeof setInterval> | undefined
+  private healthTimer: ReturnType<typeof setInterval> | undefined
+  private recovering = false
+  private recoveryAttempts = 0
+  private recoveryNotBefore = 0
+  private healthySince = 0
+  private quarantined = false
   private started = false
   private stopped = false
 
@@ -126,12 +136,32 @@ export class AutoMeshMember {
     this.advertiseHost = options.advertiseHost ?? pickAdvertiseHost()
     const initial = initialMembership(options)
     this.endpoints = { ...initial.endpoints }
+    this.runtimeValue = this.buildRuntime(initial)
+    this.discovery = new MeshDiscovery({
+      role: 'member',
+      nodeId: options.nodeId,
+      label: options.label,
+      port: options.meshPort,
+      discoveryPort: options.discoveryPort,
+      psk: options.psk,
+      ...(options.targets === undefined ? {} : { targets: options.targets }),
+      ...(options.targetPorts === undefined ? {} : { targetPorts: options.targetPorts }),
+      ...(options.discoveryIntervalMs === undefined
+        ? {}
+        : { announceIntervalMs: options.discoveryIntervalMs }),
+      onCandidate: (candidate) => this.onCandidate(candidate),
+      onMember: (member) => this.onMember(member),
+    })
+  }
+
+  private buildRuntime(initial: InitialMembership): MeshRuntime {
+    const options = this.options
     const peers = Object.entries(initial.endpoints)
       .filter(([id]) => id !== options.nodeId)
       .map(([id, endpoint]) => ({ id, host: endpoint.host, port: endpoint.port }))
     const timing = options.timing ?? {}
     const deps = options.deps ?? {}
-    this.runtime = new MeshRuntime({
+    return new MeshRuntime({
       nodeId: options.nodeId,
       label: options.label,
       ownerId: options.ownerId,
@@ -160,21 +190,10 @@ export class AutoMeshMember {
       cluster: { add: (nodeId) => this.addCandidate(nodeId) },
       ...deps,
     })
-    this.discovery = new MeshDiscovery({
-      role: 'member',
-      nodeId: options.nodeId,
-      label: options.label,
-      port: options.meshPort,
-      discoveryPort: options.discoveryPort,
-      psk: options.psk,
-      ...(options.targets === undefined ? {} : { targets: options.targets }),
-      ...(options.targetPorts === undefined ? {} : { targetPorts: options.targetPorts }),
-      ...(options.discoveryIntervalMs === undefined
-        ? {}
-        : { announceIntervalMs: options.discoveryIntervalMs }),
-      onCandidate: (candidate) => this.onCandidate(candidate),
-      onMember: (member) => this.onMember(member),
-    })
+  }
+
+  get runtime(): MeshRuntime {
+    return this.runtimeValue
   }
 
   get clusterId(): string {
@@ -196,6 +215,8 @@ export class AutoMeshMember {
         void this.offer()
       }, this.options.offerIntervalMs ?? 2000)
       this.offerTimer.unref?.()
+      this.healthTimer = setInterval(() => this.checkRuntimeHealth(), 1000)
+      this.healthTimer.unref?.()
       void this.offer()
     } catch (error) {
       await this.stop()
@@ -208,7 +229,65 @@ export class AutoMeshMember {
     this.stopped = true
     if (this.offerTimer !== undefined) clearInterval(this.offerTimer)
     this.offerTimer = undefined
-    await Promise.allSettled([this.discovery.stop(), this.runtime.stop()])
+    if (this.healthTimer !== undefined) clearInterval(this.healthTimer)
+    this.healthTimer = undefined
+    await Promise.allSettled([this.discovery.stop(), this.runtimeValue.stop()])
+  }
+
+  private checkRuntimeHealth(): void {
+    if (this.stopped || this.recovering) return
+    const failure = this.runtimeValue.raft.failure
+    if (failure === undefined) {
+      if (this.healthySince !== 0 && Date.now() - this.healthySince >= 30_000) {
+        this.recoveryAttempts = 0
+        this.healthySince = 0
+      }
+      return
+    }
+    if (failure.code !== 'storage') {
+      if (!this.quarantined) {
+        this.quarantined = true
+        this.options.deps?.logger?.warn(
+          `telegram mesh: Raft stopped (${failure.code}); manual repair is required`,
+        )
+      }
+      return
+    }
+    if (Date.now() < this.recoveryNotBefore) return
+    void this.recoverRuntime(failure)
+  }
+
+  private async recoverRuntime(failure: RaftError): Promise<void> {
+    this.recovering = true
+    this.recoveryAttempts += 1
+    this.healthySince = 0
+    const previous = this.runtimeValue
+    const membership: InitialMembership = {
+      voters: [...previous.voters],
+      endpoints: { ...this.endpoints },
+      learner: previous.raft.isLearner,
+    }
+    this.options.deps?.logger?.warn(
+      `telegram mesh: Raft stopped (${failure.code}); restarting the mesh runtime`,
+    )
+    try {
+      await previous.stop()
+      if (this.stopped) return
+      this.endpoints = { ...membership.endpoints }
+      const replacement = this.buildRuntime(membership)
+      this.runtimeValue = replacement
+      await replacement.start()
+      this.healthySince = Date.now()
+      this.options.deps?.logger?.warn('telegram mesh: mesh runtime restarted after a Raft failure')
+    } catch (error) {
+      this.options.deps?.logger?.warn(
+        `telegram mesh: mesh runtime restart failed: ${error instanceof Error ? error.message : 'unknown error'}`,
+      )
+    } finally {
+      this.recoveryNotBefore =
+        Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(this.recoveryAttempts - 1, 6))
+      this.recovering = false
+    }
   }
 
   /** Active-Hub hook: show joinable PCs to the owner in Telegram. */
@@ -250,7 +329,29 @@ export class AutoMeshMember {
     if (member.nodeId === this.nodeId) return
     const known =
       this.runtime.voters.includes(member.nodeId) || this.endpoints[member.nodeId] !== undefined
-    if (!known) return
+    if (!known) {
+      // An enrolled learner that missed its previous catch-up announces with the
+      // cluster PSK but is absent from the voter set. Offer it to the owner again
+      // without requiring a manual local reset on that PC.
+      const existing = this.candidates.get(member.nodeId)
+      if (existing === undefined) {
+        this.candidates.set(member.nodeId, {
+          candidate: {
+            nodeId: member.nodeId,
+            label: member.label,
+            host: member.host,
+            port: member.port,
+            joinPort: 0,
+            publicKey: '',
+            seenAt: Date.now(),
+          },
+          receivedAt: Date.now(),
+          enrolled: true,
+        })
+        void this.offer()
+      }
+      return
+    }
     this.endpoints[member.nodeId] = { host: member.host, port: member.port }
     try {
       this.runtime.transport.upsertPeer({
@@ -266,12 +367,12 @@ export class AutoMeshMember {
   /** Owner selected a discovered PC: enroll it, catch it up and add it as a voter. */
   async addCandidate(nodeId: string): Promise<string> {
     const entry = this.candidates.get(nodeId)
-    if (entry === undefined) throw new Error('PC is no longer available on the LAN')
     this.runtime.raft.assertActiveLeader()
     if (this.runtime.voters.includes(nodeId)) {
       this.candidates.delete(nodeId)
-      return `✅ ${entry.candidate.label} is already part of the cluster.`
+      return `✅ ${entry?.candidate.label ?? nodeId} is already part of the cluster.`
     }
+    if (entry === undefined) throw new Error('PC is no longer available on the LAN')
     const candidate = entry.candidate
     const endpoints: Record<string, RaftPeerEndpoint> = { ...this.endpoints }
     endpoints[this.nodeId] = endpoints[this.nodeId] ?? {

@@ -1,7 +1,7 @@
 {
   "name": "@dsh-studio/plugin-telegram",
-  "version": "11.0.0-rc36",
-  "description": "Telegram LAN mesh for DeepSeek Harness: formatted replies, quoted owner echoes, clustered sessions, questions and approvals with elected quorum leadership",
+  "version": "11.0.0-rc61",
+  "description": "Telegram LAN mesh for DeepSeek Harness: formatted replies, quoted owner echoes, clustered sessions, questions and approvals, two-way voice and file exchange with elected quorum leadership",
   "license": "MIT",
   "icon": "./icon.svg",
   "type": "module",
@@ -39,7 +39,8 @@
     "@deepseek-ai/cordis": "~4.3.0"
   },
   "dependencies": {
-    "@deepseek-ai/schemastery": "~3.18.5"
+    "@deepseek-ai/schemastery": "~3.18.5",
+    "ogg-opus-decoder": "1.6.0"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.3.0"

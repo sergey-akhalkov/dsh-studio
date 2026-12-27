@@ -54,7 +54,6 @@ function baseInventory(): Inventory {
   return {
     version: 1,
     prerequisiteCoverage: [
-      coverage('openspec-cli', 'docs/install.md', 'npm install -g @fission-ai/openspec@1.0.0'),
       coverage('uv', 'docs/install.md', '`uv` on `PATH`'),
       coverage('rtk', 'docs/rtk.md', 'rtk --version'),
       coverage('python', 'docs/install.md', 'python -m playwright install chromium'),
@@ -67,19 +66,20 @@ function baseInventory(): Inventory {
     },
     rows: [
       row({
-        id: 'openspec-assets',
+        id: 'ponytail-assets',
         shape: 'release',
         pinned: '1.0.0',
-        source: { kind: 'github', repository: 'o/assets' },
-        owner: { document: 'packages/plugin-a/openspec.lock.json' },
+        source: { kind: 'github', repository: 'o/ponytail' },
+        owner: { document: 'packages/plugin-ponytail/ponytail.lock.json' },
       }),
       row({
-        id: 'openspec-cli',
-        shape: 'release',
-        pinned: '1.0.0',
+        id: 'openspec-runtime',
+        shape: 'presence',
         group: 'runtime',
-        source: { kind: 'npm', package: '@fission-ai/openspec' },
-        presence: { command: 'openspec', locations: ['path'] },
+        source: { kind: 'github', repository: 'Fission-AI/OpenSpec' },
+        owner: { document: 'docs/openspec.md', field: 'Runtime configuration' },
+        presence: { command: 'openspec', locations: ['managed-runtime'] },
+        update: { class: 'machine', command: 'Configure the OpenSpec runtime', followUp: [] },
       }),
       row({
         id: 'sample-py',
@@ -169,11 +169,11 @@ function baseInventory(): Inventory {
         owner: { document: 'packages/plugin-selection-sync/package.json' },
       }),
       row({
-        id: 'mcp-client',
+        id: 'example-sdk',
         shape: 'release',
-        pinned: '2.2.0',
-        source: { kind: 'npm', package: '@modelcontextprotocol/client' },
-        owner: { document: 'packages/plugin-mcp/package.json' },
+        pinned: '1.2.3',
+        source: { kind: 'npm', package: '@example/sdk' },
+        owner: { document: 'packages/plugin-example/package.json' },
       }),
       row({
         id: 'hindsight-embed',
@@ -252,8 +252,8 @@ function baseFiles(): Record<string, string> {
       enginesDsh: '>=0.2.2-rc.2 <0.3.0',
       installBundles: { git: [`github:o/design#${PIN}`] },
     }),
-    'packages/plugin-a/openspec.lock.json': JSON.stringify({
-      upstream: { repository: 'https://github.com/o/assets', version: '1.0.0' },
+    'packages/plugin-ponytail/ponytail.lock.json': JSON.stringify({
+      upstream: { repository: 'https://github.com/o/ponytail', version: '1.0.0' },
     }),
     'packages/setup/defaults.yml': [
       '- id: x',
@@ -278,9 +278,9 @@ function baseFiles(): Record<string, string> {
       name: '@dsh-studio/plugin-selection-sync',
       dependencies: { yaml: '2.9.1' },
     }),
-    'packages/plugin-mcp/package.json': JSON.stringify({
-      name: '@dsh-studio/plugin-mcp',
-      dependencies: { '@modelcontextprotocol/client': '2.2.0' },
+    'packages/plugin-example/package.json': JSON.stringify({
+      name: '@dsh-studio/plugin-example',
+      dependencies: { '@example/sdk': '1.2.3' },
     }),
     'packages/setup/node_modules/@deepseek-ai/schemastery/package.json': JSON.stringify({
       name: '@deepseek-ai/schemastery',
@@ -300,12 +300,12 @@ function baseFiles(): Record<string, string> {
     }),
     'install.ps1': installScript(),
     'docs/install.md': [
-      'npm install -g @fission-ai/openspec@1.0.0',
       '`uv` on `PATH`',
       'python -m playwright install chromium',
       'pip install playwright',
       'ffmpeg',
     ].join('\n'),
+    'docs/openspec.md': 'Runtime configuration: private managed OpenSpec runtime.',
     'docs/rtk.md': 'rtk --version',
   }
 }
@@ -352,9 +352,9 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
   it('fails on a pin disagreement and names the document and both values', () => {
     const messages = problems(
       baseFiles(),
-      replaceRow(baseInventory(), 'openspec-assets', { pinned: '1.0.1' }),
+      replaceRow(baseInventory(), 'ponytail-assets', { pinned: '1.0.1' }),
     )
-    expect(messages.join('\n')).toContain('packages/plugin-a/openspec.lock.json')
+    expect(messages.join('\n')).toContain('packages/plugin-ponytail/ponytail.lock.json')
     expect(messages.join('\n')).toContain('1.0.0')
     expect(messages.join('\n')).toContain('1.0.1')
   })
@@ -415,43 +415,45 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
     expect(problems(files).join('\n')).toContain('playwright')
   })
 
-  it('fails when the documented OpenSpec CLI command names another version', () => {
-    const files = {
-      ...baseFiles(),
-      'packages/plugin-a/openspec.lock.json': JSON.stringify({
-        upstream: { repository: 'https://github.com/o/assets', version: '1.0.1' },
-      }),
-    }
-    const inventory = replaceRow(baseInventory(), 'openspec-assets', { pinned: '1.0.1' })
-    expect(problems(files, inventory).join('\n')).toContain(
-      'documented OpenSpec CLI command names 1.0.0, the vendored assets are 1.0.1',
+  it('rejects a pinned OpenSpec runtime row', () => {
+    const inventory = replaceRow(baseInventory(), 'openspec-runtime', { pinned: '1.0.0' })
+    expect(problems(baseFiles(), inventory).join('\n')).toContain('managed runtime is unpinned')
+  })
+
+  it('rejects an OpenSpec runtime row that observes ambient PATH', () => {
+    const inventory = replaceRow(baseInventory(), 'openspec-runtime', {
+      presence: { command: 'openspec', locations: ['path'] },
+    })
+    expect(problems(baseFiles(), inventory).join('\n')).toContain(
+      'must observe the managed-runtime presence',
     )
   })
 
-  it('fails when only the documented CLI command moves to another version', () => {
+  it('rejects an OpenSpec runtime row owned by another document', () => {
+    const inventory = replaceRow(baseInventory(), 'openspec-runtime', {
+      owner: { document: 'docs/install.md' },
+    })
+    expect(problems(baseFiles(), inventory).join('\n')).toContain(
+      'row owner must be docs/openspec.md',
+    )
+  })
+
+  it('rejects obsolete OpenSpec CLI and asset inventory rows', () => {
     const inventory = {
       ...baseInventory(),
-      prerequisiteCoverage: baseInventory().prerequisiteCoverage.map((entry) =>
-        entry.id === 'openspec-cli'
-          ? { ...entry, command: 'npm install -g @fission-ai/openspec@1.0.0-rc.1' }
-          : entry,
-      ),
+      rows: [
+        ...baseInventory().rows,
+        row({
+          id: 'openspec-cli',
+          shape: 'release',
+          pinned: '1.0.0',
+          source: { kind: 'npm', package: '@fission-ai/openspec' },
+          owner: { document: 'docs/install.md' },
+        }),
+      ],
     }
     expect(problems(baseFiles(), inventory).join('\n')).toContain(
-      'documented OpenSpec CLI command names 1.0.0, the coverage entry names 1.0.0-rc.1',
-    )
-  })
-
-  it('fails when only the document names the new CLI version', () => {
-    const files = {
-      ...baseFiles(),
-      'docs/install.md': (baseFiles()['docs/install.md'] ?? '').replace(
-        'openspec@1.0.0',
-        'openspec@1.0.0-rc.1',
-      ),
-    }
-    expect(problems(files).join('\n')).toContain(
-      'documented OpenSpec CLI command names 1.0.0-rc.1, the coverage entry names 1.0.0',
+      'obsolete OpenSpec inventory row(s): openspec-cli',
     )
   })
 
@@ -544,25 +546,6 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
     expect(checkDependencies(inventory, overlayRepo(baseRepo, proposed))).toEqual([])
   })
 
-  it('fails when only the OpenSpec CLI row pin moves', () => {
-    const inventory = replaceRow(baseInventory(), 'openspec-cli', { pinned: '9.9.9' })
-    expect(problems(baseFiles(), inventory).join('\n')).toContain(
-      'documented OpenSpec CLI command names 1.0.0, row "openspec-cli" pins 9.9.9',
-    )
-  })
-
-  it('fails when the OpenSpec CLI coverage entry is removed', () => {
-    const inventory = {
-      ...baseInventory(),
-      prerequisiteCoverage: baseInventory().prerequisiteCoverage.filter(
-        (entry) => entry.id !== 'openspec-cli',
-      ),
-    }
-    expect(problems(baseFiles(), inventory).join('\n')).toContain(
-      'prerequisite coverage "openspec-cli" is missing',
-    )
-  })
-
   it('fails when the installer argument pins a different literal version', () => {
     const files = {
       ...baseFiles(),
@@ -613,11 +596,11 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
   })
 
   it('fails when a provenance row names another source', () => {
-    const inventory = replaceRow(baseInventory(), 'openspec-assets', {
+    const inventory = replaceRow(baseInventory(), 'ponytail-assets', {
       source: { kind: 'npm', package: 'unrelated' },
     })
     expect(problems(baseFiles(), inventory).join('\n')).toContain(
-      'provenance row "openspec-assets" must name the locked GitHub repository',
+      'provenance row "ponytail-assets" must name the locked GitHub repository',
     )
   })
 

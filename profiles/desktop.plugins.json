@@ -19,12 +19,13 @@
     "huashu-design",
     "answer-me-with-html",
     "dsh-notify-me",
-    "@dsh-studio/setup",
-    "@deepseek-ai/dsh-subagent-codex"
+    "@deepseek-ai/dsh-subagent-codex",
+    "@dsh-studio/setup"
   ],
   "plugins": {
     "dsh-studio-admin-indicator": true,
     "dsh-studio-answer-page": true,
+    "dsh-studio-computer-use-recorder": true,
     "dsh-studio-coordinator": true,
     "dsh-studio-dependencies": false,
     "dsh-studio-exploratory-testing": false,
@@ -34,8 +35,8 @@
     "dsh-studio-huashu-design": true,
     "dsh-studio-issue-triage": false,
     "dsh-studio-loop-guard": true,
-    "dsh-studio-mcp-lazy": false,
     "dsh-studio-observability": false,
+    "dsh-studio-onedev-cli": true,
     "dsh-studio-openspec": true,
     "dsh-studio-ponytail": true,
     "dsh-studio-question-timeout": true,

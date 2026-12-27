@@ -335,10 +335,13 @@ export function computeGenerated(
   // The vendored plugin copies cannot resolve their own dependencies from the
   // setup's node_modules, so small runtime dependency trees are vendored beside
   // them. A large registry-only tree is declared in the setup manifest and
-  // installed by the profile instead: the MCP client SDK tree is large
+  // installed by the profile instead: the registry-only tree is large
   // third-party code.
+  // The WebAssembly speech decoder carries binary-ish minified sources that the
+  // repository path scanner treats as machine paths; install it from the registry
+  // like the large Hindsight runtime tree instead of vendoring it.
   const registryInstalled = (name: string): boolean =>
-    name.startsWith('@modelcontextprotocol/') || name === HINDSIGHT_PACKAGE
+    name === HINDSIGHT_PACKAGE || name === 'ogg-opus-decoder'
   const runtimeDependencies = new Map<string, string>()
   const storeCandidates = (name: string): string[] => {
     const store = join('node_modules', '.pnpm')

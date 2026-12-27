@@ -1,41 +1,38 @@
 import type { Context } from '@deepseek-ai/cordis';
+import { type ContextSyncMonitor } from './explore-sync.js';
+import { OpenSpecRuntimeManager } from './runtime.js';
 /**
- * OpenSpec plugin: registers the six generated core skills from a pinned
- * upstream release as on-demand catalog entries in the profile's global skill
- * layer, plus one short always-on change-delegation rule read from a
- * plugin-owned asset. The skill bodies load from the vendored assets only when
- * invoked.
- *
- * The OpenSpec CLI is a machine prerequisite, not a bundle dependency: this
- * module never installs, downloads, or fetches it. The Web-only change-list
- * route runs the documented CLI on demand for the `/openspec-apply` picker;
- * the adapter note carried by every loaded skill states the prerequisite and
- * the project-local root/cleanup rules at the point of use, the task-lifecycle
- * skills also carry the plugin-owned delivery guidance, and `openspec-explore`
- * carries the plugin-owned explore-handoff guidance.
+ * OpenSpec plugin: manages a verified standalone OpenSpec CLI in a private
+ * cache and exposes its selected executable to the retained right-sidebar panel
+ * and to newly launched DSH children. The plugin also provides the official
+ * upstream OpenSpec skills as on-demand catalog entries, materialized from
+ * the selected managed CLI and refreshed automatically when the runtime
+ * selection changes; the task-lifecycle skills carry plugin-owned delivery
+ * guidance, `openspec-explore` carries the explore handoff, and a short
+ * always-on change-delegation section points at that guidance.
  */
 /** Cordis plugin name, equal to the package name. */
 export declare const name = "@dsh-studio/plugin-openspec";
-/** Services both registrations depend on. */
-export declare const inject: string[];
-/** Refuse a lock that no longer contains every skill the guidance targets. */
-export declare function assertGuidanceTargets(skills: ReadonlyArray<{
-    name: string;
-}>): void;
-/** Row configuration; only an explicit false hides the always-on rule. */
+/** Row configuration; `alwaysOn: false` hides the change-delegation section. */
 interface BundleConfig {
+    autoInstall?: boolean;
+    cacheDir?: string;
+    executable?: string;
+    updateIntervalHours?: number;
     alwaysOn?: boolean;
 }
-/** Register the pinned skill set and the change-delegation rule from the committed assets. */
+/** Register the private runtime and retained panel routes. */
 export declare function apply(ctx: Context, config?: BundleConfig): void;
 /**
- * Read-only fetch routes the Client picker and panel ask for the session
+ * Read-only fetch routes the Client panel asks for the session
  * workspace's OpenSpec data. They live under `/api` so the carrier-neutral
  * `connection.fetch` registry serves them: the Web carrier through the `/api`
  * bridge and the desktop shell carrier through its directly dispatched Fetch
  * handler.
  */
 export declare const CHANGES_ROUTE = "/api/plugins/dsh-studio-openspec/changes";
+/** Read-only rulebook and current runtime summary shown on the plugin settings page. */
+export declare const RULES_ROUTE = "/api/plugins/dsh-studio-openspec/rules";
 /** One change's artifact bodies and progress, addressed by its CLI-reported name. */
 export declare const CHANGE_DETAIL_ROUTE = "/api/plugins/dsh-studio-openspec/change";
 /** The capability inventory, or one capability's spec body when `id` is given. */
@@ -55,13 +52,19 @@ export declare function canonicalWorkspace(workspace: string): string;
  */
 export declare function workspaceIdentity(workspace: string): string;
 /**
+ * Register the read-only rulebook route without requiring an OpenSpec runtime
+ * or a live session. The settings page must still explain the managed rules
+ * while installation is pending or unavailable.
+ */
+export declare function registerRulebookRoute(ctx: Context, runtime: OpenSpecRuntimeManager, guidance: string): void;
+/**
  * Register the OpenSpec routes when the Host services exist.
  *
  * The plain Web profile provides `connection`, `agents`, and
  * `workingDirectory` after this row mounts, so an absent probe waits through
  * cordis `inject` instead of silently registering nothing; the child context
  * owns the registrations. A host without `inject` (or an older host without
- * `connection.fetch`) keeps the six skills and registers nothing.
+ * `connection.fetch`) keeps the runtime manager and registers no routes.
  */
-export declare function registerChangeRoute(ctx: Context): void;
+export declare function registerChangeRoute(ctx: Context, runtime: OpenSpecRuntimeManager, contextStatus: ContextSyncMonitor): void;
 export {};

@@ -103,14 +103,13 @@ function rowConfig(row: string): Record<string, unknown> {
   return config as Record<string, unknown>
 }
 
-/** Validate that the composition ships an empty, disabled lazy proxy and no static adapter. */
-export function assertNoLazyServersComposition(dump: string, label: string): void {
-  const lazyRow = rowBlock(dump, 'dsh-studio-mcp-lazy')
-  if (lazyRow === '') throw new Error(`${label}: dsh-studio-mcp-lazy row is missing`)
-  if (!rowHasLine(lazyRow, 'disabled: true')) throw new Error(`${label}: lazy MCP row is enabled`)
-  const servers = rowConfig(lazyRow).servers
-  if (!Array.isArray(servers) || servers.length !== 0) {
-    throw new Error(`${label}: lazy MCP row configures servers`)
+/** Validate that the composition mounts no removed MCP plugin and no static adapter. */
+export function assertNoRemovedMcpComposition(dump: string, label: string): void {
+  if (rowBlock(dump, 'dsh-studio-mcp-lazy') !== '') {
+    throw new Error(`${label}: removed dsh-studio-mcp-lazy row is mounted`)
+  }
+  if (/plugin-mcp-lazy|mcp_tools|mcp_call/u.test(dump)) {
+    throw new Error(`${label}: composed dump still mentions the removed Lazy MCP plugin`)
   }
   if (rowBlock(dump, 'dsh-studio-nuphus-guidance') !== '') {
     throw new Error(`${label}: removed dsh-studio-nuphus-guidance row is mounted`)
@@ -159,7 +158,11 @@ export function findPackageManifest(profileDir: string, name: string): string | 
   return undefined
 }
 
-const REMOVED_NUPHUS_PACKAGE = '@dsh-studio/plugin-nuphus-mcp'
+const REMOVED_PACKAGES = [
+  '@dsh-studio/plugin-nuphus-mcp',
+  '@dsh-studio/plugin-mcp-lazy',
+  '@modelcontextprotocol/client',
+] as const
 
 interface DependencyManifest {
   dependencies?: Record<string, string>
@@ -199,9 +202,11 @@ function assertNoRemovedPackage(profileDir: string, label: string, packageName: 
   }
 }
 
-/** Reject the removed Nuphus package in the profile, installed setup, or installed files. */
-export function assertNoRemovedNuphusPackage(profileDir: string, label: string): void {
-  assertNoRemovedPackage(profileDir, label, REMOVED_NUPHUS_PACKAGE)
+/** Reject every removed package in the profile, installed setup, or installed files. */
+export function assertNoRemovedPackages(profileDir: string, label: string): void {
+  for (const packageName of REMOVED_PACKAGES) {
+    assertNoRemovedPackage(profileDir, label, packageName)
+  }
 }
 
 function walkTextFiles(directory: string): string[] {
@@ -326,9 +331,9 @@ function main(): number {
         if (install.status !== 0) throw failure(install)
       })
 
-      step('installed setup and profile omit the removed Nuphus package', () => {
+      step('installed setup and profile omit the removed packages', () => {
         if (install.status !== 0) throw failure(install)
-        assertNoRemovedNuphusPackage(profileDir, 'fresh profile')
+        assertNoRemovedPackages(profileDir, 'fresh profile')
       })
 
       step('append only the setup bundle to the profile bundle selection', () => {
@@ -345,7 +350,6 @@ function main(): number {
       step('compose the setup rows and owner defaults', () => {
         if (dump.status !== 0) throw failure(dump)
         for (const marker of [
-          'dsh-studio-mcp-lazy',
           'dsh-studio-goal-loop',
           'preset-goal-validator',
           'goal-round-driver',
@@ -431,8 +435,8 @@ function main(): number {
         }
       })
 
-      step('ship the empty lazy MCP row disabled and no static adapter', () => {
-        assertNoLazyServersComposition(dump.stdout, 'fresh profile')
+      step('ship no removed Lazy MCP row and no static adapter', () => {
+        assertNoRemovedMcpComposition(dump.stdout, 'fresh profile')
       })
 
       const overlay = (name: string, text: string): string => {

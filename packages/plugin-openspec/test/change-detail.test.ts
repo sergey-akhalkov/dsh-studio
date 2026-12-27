@@ -12,11 +12,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
-  listWorkspaceCapabilityRows,
   parseArchivedDeltas,
   REQUIREMENTS_MALFORMED_MESSAGE,
-  readWorkspaceCapability,
-  readWorkspaceChange,
+  listWorkspaceCapabilityRows as runListWorkspaceCapabilityRows,
+  readWorkspaceCapability as runReadWorkspaceCapability,
+  readWorkspaceChange as runReadWorkspaceChange,
   unreportedArchivedChangeMessage,
   unreportedCapabilityMessage,
   unreportedChangeMessage,
@@ -24,11 +24,12 @@ import {
 import {
   artifactReadMessage,
   CAPABILITIES_MALFORMED_MESSAGE,
-  listWorkspaceCapabilities,
   NO_LOCAL_ROOT_MESSAGE,
   OUTSIDE_ROOT_MESSAGE,
-  readWorkspaceChangeRows,
+  listWorkspaceCapabilities as runListWorkspaceCapabilities,
+  readWorkspaceChangeRows as runReadWorkspaceChangeRows,
 } from '../src/host/change-list.ts'
+import { withOpenSpecCli } from '../src/host/cli-context.ts'
 import {
   ARCHIVE_ROUTE,
   CHANGE_DETAIL_ROUTE,
@@ -39,6 +40,29 @@ import {
   workspaceIdentity,
 } from '../src/host/index.ts'
 import { WORKSPACE_READ_ENTRIES_MAX, WorkspaceReads } from '../src/host/workspace-reads.ts'
+import { testContextStatus, testRuntime, withoutRuntimeMetadata } from './helpers/runtime.ts'
+
+const SELECTION = {
+  executable: process.execPath,
+  version: '2.4.2',
+  source: 'managed' as const,
+  generation: 1,
+}
+
+const listWorkspaceCapabilityRows = (...args: Parameters<typeof runListWorkspaceCapabilityRows>) =>
+  withOpenSpecCli(SELECTION, () => runListWorkspaceCapabilityRows(...args))
+
+const readWorkspaceCapability = (...args: Parameters<typeof runReadWorkspaceCapability>) =>
+  withOpenSpecCli(SELECTION, () => runReadWorkspaceCapability(...args))
+
+const readWorkspaceChange = (...args: Parameters<typeof runReadWorkspaceChange>) =>
+  withOpenSpecCli(SELECTION, () => runReadWorkspaceChange(...args))
+
+const listWorkspaceCapabilities = (...args: Parameters<typeof runListWorkspaceCapabilities>) =>
+  withOpenSpecCli(SELECTION, () => runListWorkspaceCapabilities(...args))
+
+const readWorkspaceChangeRows = (...args: Parameters<typeof runReadWorkspaceChangeRows>) =>
+  withOpenSpecCli(SELECTION, () => runReadWorkspaceChangeRows(...args))
 
 const { spawnMock, execFileMock } = vi.hoisted(() => ({
   spawnMock: vi.fn(),
@@ -69,14 +93,6 @@ function temporaryDirectory(prefix: string): string {
 function workspace(withRoot = true): string {
   const directory = temporaryDirectory('openspec-workspace-')
   if (withRoot) mkdirSync(join(directory, 'openspec'))
-  return directory
-}
-
-/** A PATH that resolves the CLI under either platform branch. */
-function cliPath(): string {
-  const directory = temporaryDirectory('openspec-bin-')
-  writeFileSync(join(directory, 'openspec'), '')
-  writeFileSync(join(directory, 'openspec.CMD'), '')
   return directory
 }
 
@@ -281,8 +297,6 @@ function serveGit(output: string): void {
 
 beforeEach(() => {
   vi.clearAllMocks()
-  vi.stubEnv('PATH', cliPath())
-  vi.stubEnv('PATHEXT', '.CMD')
   execFileMock.mockImplementation(
     (_file: string, _args: string[], _options: unknown, callback: (error: Error) => void) => {
       callback(new Error('not a git repository'))
@@ -1717,14 +1731,16 @@ function routeHarness(workspaces: ReadonlyMap<string, string>): RouteHarness {
       return callback()
     },
   }
-  registerChangeRoute(ctx as never)
+  registerChangeRoute(ctx as never, testRuntime(), testContextStatus)
   return {
     routes,
     removedServiceReads,
     request(path, query) {
       const route = routes.get(path)
       if (route === undefined) throw new Error(`route ${path} not registered`)
-      return route.fetch(new Request(`http://localhost${path}${query}`, { method: 'GET' }))
+      return withoutRuntimeMetadata(
+        route.fetch(new Request(`http://localhost${path}${query}`, { method: 'GET' })),
+      )
     },
   }
 }
@@ -1847,6 +1863,9 @@ describe('openspec read routes', () => {
 
   it('serves one active change with its deltas and task files', async () => {
     const cwd = workspace()
+    const ambient = temporaryDirectory('openspec-ambient-')
+    writeFileSync(join(ambient, 'openspec.cmd'), '@exit /b 9\r\n')
+    vi.stubEnv('PATH', ambient)
     const directory = writeChange(cwd, 'add-auth', {
       proposal: '# Why\n\nActive.\n',
       tasks: '- [ ] one\n',
@@ -1879,6 +1898,11 @@ describe('openspec read routes', () => {
     expect(body.change.taskFiles).toHaveLength(1)
     expect(body.change.archived).toBe(false)
     expect(harness.removedServiceReads).toEqual([])
+    expect(spawnMock.mock.calls.length).toBeGreaterThan(0)
+    for (const call of spawnMock.mock.calls) {
+      expect(call[0]).toBe(process.execPath)
+      expect((call[1] as string[])[0]).not.toBe('/d')
+    }
   })
 
   it('serves an archived change and hides it from the active family', async () => {
@@ -4050,7 +4074,7 @@ describe('openspec read routes', () => {
       },
     }
 
-    registerChangeRoute(ctx as never)
+    registerChangeRoute(ctx as never, testRuntime(), testContextStatus)
     expect(registered).toEqual([])
     expect(deps).toEqual(['connection', 'agents', 'workingDirectory'])
     expect(runInjected).toBeDefined()
@@ -4098,7 +4122,7 @@ describe('openspec read routes', () => {
         injectCalled = true
       },
     }
-    registerChangeRoute(ctx as never)
+    registerChangeRoute(ctx as never, testRuntime(), testContextStatus)
     expect(registered).toEqual([CHANGES_ROUTE, CHANGE_DETAIL_ROUTE, SPECS_ROUTE, ARCHIVE_ROUTE])
     expect(injectCalled).toBe(false)
   })
@@ -4117,9 +4141,13 @@ describe('openspec read routes', () => {
         }
       },
     }
-    expect(() => registerChangeRoute(partial as never)).not.toThrow()
+    expect(() =>
+      registerChangeRoute(partial as never, testRuntime(), testContextStatus),
+    ).not.toThrow()
     expect(registered).toEqual([])
-    expect(() => registerChangeRoute({ get: () => undefined } as never)).not.toThrow()
+    expect(() =>
+      registerChangeRoute({ get: () => undefined } as never, testRuntime(), testContextStatus),
+    ).not.toThrow()
   })
 })
 
@@ -4445,12 +4473,14 @@ describe('spec-review regressions', () => {
     const harness = routeHarness(new Map([['s1', cwd]]))
     const route = harness.routes.get(ARCHIVE_ROUTE)
     if (route === undefined) throw new Error('archive route not registered')
-    const response = await route.fetch(
-      new Request(`http://localhost${ARCHIVE_ROUTE}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ session: 's1', name: 'add-auth' }),
-      }),
+    const response = await withoutRuntimeMetadata(
+      route.fetch(
+        new Request(`http://localhost${ARCHIVE_ROUTE}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ session: 's1', name: 'add-auth' }),
+        }),
+      ),
     )
     expect(response.status).toBe(500)
     await expect(response.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE, code: 'root' })

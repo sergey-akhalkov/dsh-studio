@@ -1,19 +1,12 @@
 /**
- * OpenSpec apply picker: `/openspec-apply` opens DSH's native `popupSelect`
- * shell with the session workspace's unfinished changes. A pick writes the
- * literal `/openspec-apply-change <name>` into the composer draft and never
- * submits, so the ordinary skill-invocation path runs when the user sends it.
+ * OpenSpec client: one read-only right-sidebar tab type (counted Changes |
+ * Specs | Archive segments, structured change and capability views, and no
+ * write but composer drafts and authorized Archive) plus a read-only rulebook
+ * on the plugin row's settings page.
  *
- * The shell owns search, keyboard handling, the empty state, the error strip,
- * and styling; this module supplies option data and the selection handler only.
- *
- * The OpenSpec panel below adds one read-only right-sidebar tab type: a root
- * with counted Changes | Specs | Archive segments, structured change and
- * capability views, and no write but the composer drafts.
- *
- * shortcut: the structural commandUi / sessions / conversation faces below are
- * copied from DSH 0.2.1-rc.5; re-verify them when the supported DSH version
- * moves. A host without the command service registers nothing.
+ * shortcut: the structural sidebar, slot, and locale faces below are copied
+ * from a supported DSH release; re-verify them when the supported DSH version
+ * moves. A host without the needed services registers nothing.
  */
 
 import type {
@@ -31,7 +24,7 @@ import {
   Tag,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ReactNode } from 'react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AbsentItemError,
   ARTIFACT_KINDS,
@@ -52,6 +45,7 @@ import {
   type ChangeParts,
   type ChangeRow,
   type CommitFact,
+  type ContextSyncInfo,
   type CountsResponse,
   canOpenOpenSpec,
   capabilityAddress,
@@ -84,6 +78,7 @@ import {
   notifyRowChanged,
   OPENSPEC_ID,
   OPENSPEC_KIND,
+  type OpenSpecRulebookInfo,
   observationContinuous,
   observationFreshness,
   observedChange,
@@ -105,6 +100,10 @@ import {
   ROOT_ADDRESS,
   ROOT_SEGMENTS,
   type RootSegment,
+  RULES_PATH,
+  type RulebookRuntimeInfo,
+  type RulebookWorkflowInfo,
+  type RuntimeStatusInfo,
   readSegment,
   relativeLabel,
   rememberObservedVersion,
@@ -123,7 +122,6 @@ import {
   requestChangeProgress,
   requestChangeRest,
   requestChangeTasks,
-  requestPickerChangeList,
   requestPreview,
   requestTotalSegment,
   type SegmentStorage,
@@ -136,6 +134,7 @@ import {
   type TaskFile,
   type TaskLine,
   type TotalsSegment,
+  type WorkflowAvailabilityInfo,
   type WorkspaceCounts,
   workspaceOf,
   writeSegment,
@@ -148,39 +147,11 @@ import {
  */
 export { CHANGES_PATH } from './panel.ts'
 
-/** Client services the picker needs; a host without them stays inert. */
-export const inject = ['commandUi', 'sessions', 'conversation']
-
-interface SessionLike {
-  readonly sessionId: string
-}
+/** Client services the panel handoff needs; a host without them stays inert. */
+export const inject = ['sessions', 'conversation']
 
 interface AgentContextLike {
   readonly remote: unknown
-}
-
-interface PopupOption {
-  readonly id: string
-  readonly label: string
-  readonly detail?: string
-}
-
-interface PopupSpec {
-  readonly kind: 'popupSelect'
-  options(session: SessionLike): Promise<PopupOption[]>
-  onSelect(option: PopupOption, session: SessionLike): Promise<void>
-}
-
-interface CommandContribution {
-  readonly name: string
-  readonly label: () => string
-  readonly description: () => string
-  readonly available: (session: SessionLike) => boolean
-  readonly ui: PopupSpec
-}
-
-interface CommandUi {
-  register(contribution: CommandContribution): () => void
 }
 
 interface Sessions {
@@ -199,47 +170,7 @@ interface ClientContext {
   inject(deps: readonly string[], callback: (ctx: ClientContext) => void): () => void
 }
 
-/** The picker lists unfinished active changes only; archived rows never reach it. */
-function optionsOf(changes: readonly ChangeRow[]): PopupOption[] {
-  return changes
-    .filter((change) => change.status !== 'complete')
-    .map((change) => ({
-      id: change.name,
-      label: change.name,
-      detail: `${String(change.completedTasks)}/${String(change.totalTasks)}`,
-    }))
-}
-
 export function apply(ctx: ClientContext): void {
-  const commands = ctx.get('commandUi') as CommandUi | undefined
-  const sessions = ctx.get('sessions') as Sessions | undefined
-  const conversation = ctx.get('conversation') as Conversation | undefined
-  if (commands === undefined || sessions === undefined || conversation === undefined) return
-
-  ctx.effect(() =>
-    commands.register({
-      name: 'openspec-apply',
-      label: () => 'OpenSpec: apply a change',
-      description: () =>
-        'Pick an unfinished OpenSpec change and fill the apply-change command line',
-      available: () => true,
-      ui: {
-        kind: 'popupSelect',
-        // The picker offers unfinished work only, so it verifies the active
-        // family when it opens instead of trusting a stored list snapshot.
-        options: async (session) =>
-          optionsOf((await requestPickerChangeList(session.sessionId)).changes),
-        onSelect: async (option, session) => {
-          const actx = sessions.scope(session.sessionId)
-          if (actx === undefined) {
-            throw new Error('The session is not open, so the command line was not filled.')
-          }
-          conversation.input.for(actx).setDraft(`/openspec-apply-change ${option.id}`)
-        },
-      },
-    }),
-  )
-
   ctx.inject(PANEL_SERVICES, (panelCtx) => {
     registerPanel(panelCtx)
   })
@@ -250,7 +181,7 @@ export function apply(ctx: ClientContext): void {
  * changes, archived changes, and accepted capability specs.
  */
 
-/** Services the panel needs on top of the picker's; absent means no panel. */
+/** Services the retained right-sidebar panel needs; absent means no panel. */
 const PANEL_SERVICES = ['sidebarRight', 'sidebarRightTabs', 'slots', 'locale', 'resources']
 
 /** Panel copy, registered into the Client locale registry. */
@@ -274,6 +205,59 @@ const EN: Record<string, string> = {
   'state.loading': 'Loading…',
   'state.refreshing': 'Updating…',
   'state.retry': 'Retry',
+  'status.runtime': 'Runtime',
+  'status.context': 'Explore context',
+  'status.starting': 'Starting',
+  'status.installing': 'Installing',
+  'status.updating': 'Updating',
+  'status.ready': 'Ready',
+  'status.unavailable': 'Unavailable',
+  'status.unsupported': 'Unsupported platform',
+  'status.configurationError': 'Configuration error',
+  'status.notChecked': 'Not checked',
+  'status.unchanged': 'Current',
+  'status.updated': 'Updated',
+  'status.skipped': 'Skipped',
+  'status.error': 'Needs attention',
+  'status.managed': 'managed',
+  'status.external': 'external',
+  'status.exposure.active': 'new DSH commands inherit it',
+  'status.exposure.inactive': 'new DSH commands do not inherit it',
+  'status.exposure.external': 'external executable',
+  'status.exposure.error': 'DSH command exposure failed',
+  'workflow.explore': 'Explore',
+  'workflow.propose': 'Propose',
+  'workflow.applyChange': 'Apply',
+  'rulebook.summary': 'Managed rules for Explore, Propose, Apply, and Archive · read-only',
+  'rulebook.title': 'OpenSpec rules',
+  'rulebook.readOnly': 'Read-only preview of the exact rules the plugin applies.',
+  'rulebook.policy': 'Policy revision',
+  'rulebook.runtime': 'Runtime configuration',
+  'rulebook.runtimeUnavailable': 'Runtime status is unavailable.',
+  'rulebook.status': 'Status',
+  'rulebook.selection': 'Selected executable',
+  'rulebook.cache': 'Private cache',
+  'rulebook.autoInstall': 'Automatic installation',
+  'rulebook.updateInterval': 'Update check interval',
+  'rulebook.exposure': 'DSH command exposure',
+  'rulebook.on': 'On',
+  'rulebook.off': 'Off',
+  'rulebook.sync': 'Context synchronization',
+  'rulebook.syncTrigger': 'Trigger',
+  'rulebook.timeout': 'Timeout',
+  'rulebook.successRecheck': 'Success recheck',
+  'rulebook.failureBackoff': 'Failure backoff',
+  'rulebook.skill': 'Skill',
+  'rulebook.draft': 'Panel draft',
+  'rulebook.noDraft': 'Panel Archive action',
+  'rulebook.target': 'Applied to',
+  'rulebook.custom': 'Plugin-managed rules',
+  'rulebook.officialOnly': 'Official skill only',
+  'rulebook.instructions': 'Custom instructions',
+  'rulebook.noCustom': 'Plugin-owned instructions',
+  'rulebook.behavior': 'Behavior and safeguards',
+  'rulebook.loading': 'Loading OpenSpec rules…',
+  'rulebook.error': 'The OpenSpec rules could not be loaded.',
   'specs.emptyTitle': 'No accepted specs yet',
   'specs.emptyBody': 'Archive a completed change to add one.',
   'specs.archive': 'Open archive',
@@ -492,6 +476,235 @@ export function registerPanel(ctx: ClientContext): void {
         <OpenSpecTab {...props} handoff={handoff} />
       )),
     ),
+  )
+  ctx.effect(() =>
+    slots.inject('plugins.row.config', () => {
+      const component = (props: TabBodyProps): ReactNode => {
+        const view = (props as unknown as { readonly view?: 'summary' | 'page' }).view
+        return <RulebookSettings view={view ?? 'page'} t={t} />
+      }
+      const disposeSetup = slots.register(
+        {
+          name: 'plugins.row.config',
+          key: '@dsh-studio/setup#dsh-studio-openspec',
+          locale: NS,
+        },
+        component,
+      )
+      const disposeDirect = slots.register(
+        {
+          name: 'plugins.row.config',
+          key: '@dsh-studio/plugin-openspec#dsh-studio-openspec',
+          locale: NS,
+        },
+        component,
+      )
+      return () => {
+        disposeSetup()
+        disposeDirect()
+      }
+    }),
+  )
+}
+
+interface RulebookState {
+  readonly phase: 'loading' | 'ready' | 'error'
+  readonly rulebook?: OpenSpecRulebookInfo
+  readonly message?: string
+}
+
+function decodeRulebook(value: unknown): OpenSpecRulebookInfo | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const record = value as { readonly policyRevision?: unknown; readonly workflows?: unknown }
+  if (typeof record.policyRevision !== 'number' || !Array.isArray(record.workflows))
+    return undefined
+  return value as OpenSpecRulebookInfo
+}
+
+/** Fetch the read-only rulebook shown on the plugin row's settings page. */
+export function RulebookSettings(props: {
+  readonly view: 'summary' | 'page'
+  readonly t: Translate
+}): ReactNode {
+  const { t } = props
+  const [state, setState] = useState<RulebookState>({ phase: 'loading' })
+  const [attempt, setAttempt] = useState(0)
+  useEffect(() => {
+    if (props.view !== 'page') return
+    let cancelled = false
+    setState({ phase: 'loading' })
+    void fetch(RULES_PATH, {
+      headers: { accept: 'application/json' },
+      credentials: 'same-origin',
+    })
+      .then(async (response) => {
+        if (!response.ok) throw new Error(`${t('rulebook.error')} (${String(response.status)}).`)
+        const value = decodeRulebook(await response.json())
+        if (value === undefined) throw new Error(t('rulebook.error'))
+        if (!cancelled) setState({ phase: 'ready', rulebook: value })
+      })
+      .catch((error: unknown) => {
+        if (!cancelled)
+          setState({
+            phase: 'error',
+            message: error instanceof Error ? error.message : String(error),
+          })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [attempt, props.view, t])
+  if (props.view === 'summary') return <span>{t('rulebook.summary')}</span>
+  if (state.phase === 'loading') {
+    return (
+      <div className="dsh-openspec-rulebook">
+        <style>{PANEL_CSS}</style>
+        <p className="dsh-openspec-state" role="status">
+          {t('rulebook.loading')}
+        </p>
+      </div>
+    )
+  }
+  if (state.phase === 'error' || state.rulebook === undefined) {
+    return (
+      <div className="dsh-openspec-rulebook">
+        <style>{PANEL_CSS}</style>
+        {errorState({
+          message: state.message ?? t('rulebook.error'),
+          t,
+          onRetry: () => setAttempt((value) => value + 1),
+        })}
+      </div>
+    )
+  }
+  return (
+    <RulebookView
+      rulebook={state.rulebook}
+      t={t}
+      onRetry={() => setAttempt((value) => value + 1)}
+    />
+  )
+}
+
+function runtimeSummary(runtime: RulebookRuntimeInfo, t: Translate): readonly [string, string][] {
+  const selection = runtime.selection
+  return [
+    [t('rulebook.status'), runtimePhaseLabel(runtime.phase, t)],
+    [
+      t('rulebook.selection'),
+      selection === null
+        ? t('status.unavailable')
+        : `${selection.source === 'managed' ? t('status.managed') : t('status.external')} ${selection.version} · ${selection.executable}`,
+    ],
+    [t('rulebook.cache'), runtime.cacheDir ?? t('status.unavailable')],
+    [t('rulebook.autoInstall'), runtime.autoInstall ? t('rulebook.on') : t('rulebook.off')],
+    [t('rulebook.updateInterval'), `${String(runtime.updateIntervalHours)} h`],
+    [
+      t('rulebook.exposure'),
+      `${t(`status.exposure.${runtime.exposure}`)}${runtime.lastError === null ? '' : ` · ${runtime.lastError}`}`,
+    ],
+  ]
+}
+
+function RulebookWorkflowCard(props: {
+  readonly workflow: RulebookWorkflowInfo
+  readonly t: Translate
+}): ReactNode {
+  const { workflow, t } = props
+  return (
+    <article key={workflow.id} className="dsh-openspec-rule-card" data-workflow={workflow.id}>
+      <div className="dsh-openspec-rule-card-head">
+        <h4>{workflow.label}</h4>
+        <span className="dsh-openspec-rule-badge" data-custom={workflow.custom ? 'true' : 'false'}>
+          {workflow.custom ? t('rulebook.custom') : t('rulebook.officialOnly')}
+        </span>
+      </div>
+      <dl className="dsh-openspec-rule-facts">
+        <dt>{t('rulebook.skill')}</dt>
+        <dd>
+          <code>{workflow.skill}</code>
+        </dd>
+        <dt>{t('rulebook.draft')}</dt>
+        <dd>{workflow.draft === null ? t('rulebook.noDraft') : <code>{workflow.draft}</code>}</dd>
+        {workflow.target === undefined ? null : (
+          <>
+            <dt>{t('rulebook.target')}</dt>
+            <dd>
+              <code>{workflow.target}</code>
+            </dd>
+          </>
+        )}
+      </dl>
+      <h5>{workflow.custom ? t('rulebook.instructions') : t('rulebook.noCustom')}</h5>
+      {workflow.custom ? (
+        <pre className="dsh-openspec-rule-code">{workflow.instructions}</pre>
+      ) : (
+        <p className="dsh-openspec-rule-text">{workflow.instructions}</p>
+      )}
+      {workflow.notes.length === 0 ? null : (
+        <>
+          <h5>{t('rulebook.behavior')}</h5>
+          <ul className="dsh-openspec-rule-notes">
+            {workflow.notes.map((note) => (
+              <li key={note}>{note}</li>
+            ))}
+          </ul>
+        </>
+      )}
+    </article>
+  )
+}
+
+/** Pure rendering of one fetched rulebook; used by the settings slot and tests. */
+export function RulebookView(props: {
+  readonly rulebook: OpenSpecRulebookInfo
+  readonly t: Translate
+  readonly onRetry?: () => void
+}): ReactNode {
+  const { rulebook, t } = props
+  const sync = rulebook.sync
+  return (
+    <div className="dsh-openspec-rulebook">
+      <style>{PANEL_CSS}</style>
+      <header className="dsh-openspec-rulebook-header">
+        <div>
+          <h3>{t('rulebook.title')}</h3>
+          <p>{t('rulebook.readOnly')}</p>
+        </div>
+        <span className="dsh-openspec-rule-badge">
+          {t('rulebook.policy')} {String(rulebook.policyRevision)}
+        </span>
+      </header>
+      <section className="dsh-openspec-rule-card">
+        <h4>{t('rulebook.sync')}</h4>
+        <dl className="dsh-openspec-rule-facts">
+          <dt>{t('rulebook.syncTrigger')}</dt>
+          <dd>{sync.trigger}</dd>
+          <dt>{t('rulebook.timeout')}</dt>
+          <dd>{`${String(sync.timeoutSeconds)} s`}</dd>
+          <dt>{t('rulebook.successRecheck')}</dt>
+          <dd>{sync.successRecheck}</dd>
+          <dt>{t('rulebook.failureBackoff')}</dt>
+          <dd>{sync.failureBackoff}</dd>
+        </dl>
+      </section>
+      <section className="dsh-openspec-rule-card">
+        <h4>{t('rulebook.runtime')}</h4>
+        {rulebook.runtime === null ? (
+          <p className="dsh-openspec-rule-text">{t('rulebook.runtimeUnavailable')}</p>
+        ) : (
+          <dl className="dsh-openspec-rule-facts">
+            {runtimeSummary(rulebook.runtime, t).map(([label, value]) => (
+              <Fragment key={label}>
+                <dt>{label}</dt>
+                <dd>{value}</dd>
+              </Fragment>
+            ))}
+          </dl>
+        )}
+      </section>
+      {rulebook.workflows.map((workflow) => RulebookWorkflowCard({ workflow, t }))}
+    </div>
   )
 }
 
@@ -2813,6 +3026,185 @@ function errorState(props: {
   )
 }
 
+interface PanelDiagnostics {
+  readonly runtime?: RuntimeStatusInfo
+  readonly context?: ContextSyncInfo
+  readonly workflows?: WorkflowAvailabilityInfo
+}
+
+function runtimePhaseLabel(phase: RuntimeStatusInfo['phase'], t: Translate): string {
+  switch (phase) {
+    case 'starting':
+      return t('status.starting')
+    case 'installing':
+      return t('status.installing')
+    case 'updating':
+      return t('status.updating')
+    case 'ready':
+      return t('status.ready')
+    case 'unavailable':
+      return t('status.unavailable')
+    case 'unsupported':
+      return t('status.unsupported')
+    case 'configuration-error':
+      return t('status.configurationError')
+  }
+}
+
+function contextStateLabel(state: ContextSyncInfo['state'], t: Translate): string {
+  switch (state) {
+    case 'not-checked':
+      return t('status.notChecked')
+    case 'unchanged':
+      return t('status.unchanged')
+    case 'updated':
+      return t('status.updated')
+    case 'skipped':
+      return t('status.skipped')
+    case 'unavailable':
+      return t('status.unavailable')
+    case 'error':
+      return t('status.error')
+  }
+}
+
+function workflowLabel(name: 'explore' | 'propose' | 'applyChange', t: Translate): string {
+  return name === 'explore'
+    ? t('workflow.explore')
+    : name === 'propose'
+      ? t('workflow.propose')
+      : t('workflow.applyChange')
+}
+
+function diagnosticsWarnings(diagnostics: PanelDiagnostics, t: Translate): string[] {
+  const warnings: string[] = []
+  const { runtime, context, workflows } = diagnostics
+  if (runtime !== undefined) {
+    if (
+      runtime.phase === 'installing' ||
+      runtime.phase === 'updating' ||
+      runtime.phase === 'starting'
+    ) {
+      warnings.push(
+        `OpenSpec runtime is ${runtimePhaseLabel(runtime.phase, t).toLowerCase()}. Panel reads resume when a validated executable is selected.`,
+      )
+    }
+    if (runtime.selection === undefined) {
+      if (
+        runtime.phase === 'unavailable' ||
+        runtime.phase === 'unsupported' ||
+        runtime.phase === 'configuration-error'
+      ) {
+        warnings.push(
+          `OpenSpec runtime is unavailable: ${runtime.lastError ?? runtimePhaseLabel(runtime.phase, t)}. Fix the runtime configuration or platform prerequisite, then Retry.`,
+        )
+      }
+    } else {
+      if (runtime.lastError !== undefined && runtime.phase === 'ready') {
+        warnings.push(
+          `The last runtime update failed: ${runtime.lastError}. Version ${runtime.selection.version} remains usable; Retry later.`,
+        )
+      }
+      if (runtime.exposure === 'error') {
+        warnings.push(
+          `DSH command exposure failed: ${runtime.exposureError ?? 'unknown error'}. Panel operations still use the selected executable.`,
+        )
+      } else if (runtime.exposure === 'inactive' && runtime.selection.source === 'managed') {
+        warnings.push(
+          'The selected OpenSpec runtime is usable, but new DSH commands do not inherit its PATH entry.',
+        )
+      }
+    }
+  }
+  if (workflows !== undefined) {
+    let unknownReported = false
+    for (const name of ['explore', 'propose', 'applyChange'] as const) {
+      const observation = workflows.workflows[name]
+      const label = workflowLabel(name, t)
+      if (observation.state === 'missing') {
+        warnings.push(
+          `The official ${label} skill is missing (${observation.skill}). Install the official OpenSpec workflow skills for this workspace, then Retry.`,
+        )
+      } else if (observation.state === 'overridden') {
+        warnings.push(
+          `${label} uses a local skill from ${observation.provider ?? 'an unknown provider'} instead of the official ${observation.skill}; it may not read the managed project context.`,
+        )
+      } else if (observation.state === 'unknown' && !unknownReported) {
+        unknownReported = true
+        warnings.push(
+          'Workflow skill availability could not be observed. Retry after the skill catalog is available.',
+        )
+      }
+    }
+  }
+  if (
+    context !== undefined &&
+    (context.state === 'error' || context.state === 'unavailable' || context.state === 'skipped')
+  ) {
+    warnings.push(
+      `Explore context is ${contextStateLabel(context.state, t).toLowerCase()}${context.message === undefined ? '' : `: ${context.message}`}. Browsing and Retry never write project files; fix the reported prerequisite and Retry.`,
+    )
+  }
+  return warnings
+}
+
+function diagnosticsLines(diagnostics: PanelDiagnostics, t: Translate): string[] {
+  const lines: string[] = []
+  const { runtime, context } = diagnostics
+  if (runtime !== undefined) {
+    const selection = runtime.selection
+    const parts = [`${t('status.runtime')}: ${runtimePhaseLabel(runtime.phase, t)}`]
+    if (selection !== undefined) {
+      parts.push(
+        `${selection.source === 'managed' ? t('status.managed') : t('status.external')} ${selection.version}`,
+      )
+      parts.push(t(`status.exposure.${runtime.exposure}`))
+      parts.push(selection.executable)
+    }
+    lines.push(parts.join(' · '))
+  }
+  if (context !== undefined) {
+    const detail = context.message === undefined ? '' : ` · ${context.message}`
+    lines.push(`${t('status.context')}: ${contextStateLabel(context.state, t)}${detail}`)
+  }
+  return lines
+}
+
+function panelDiagnostics(props: {
+  readonly diagnostics: PanelDiagnostics
+  readonly t: Translate
+  readonly onRetry: () => void
+}): ReactNode {
+  const warnings = diagnosticsWarnings(props.diagnostics, props.t)
+  const lines = diagnosticsLines(props.diagnostics, props.t)
+  if (warnings.length === 0 && lines.length === 0) return null
+  return (
+    <div className="dsh-openspec-diagnostics">
+      {warnings.length === 0 ? null : (
+        <div className="dsh-openspec-error">
+          <primitives.IconWarningTriangleOutlineRegular size={14} />
+          <p role="alert">
+            {warnings.map((warning, index) => (
+              <span key={warning}>
+                {index === 0 ? null : <br />}
+                {warning}
+              </span>
+            ))}
+          </p>
+          <Button type="button" variant="outline" size="sm" onClick={props.onRetry}>
+            {props.t('state.retry')}
+          </Button>
+        </div>
+      )}
+      {lines.map((line) => (
+        <p key={line} className="dsh-openspec-diagnostics-line">
+          {line}
+        </p>
+      ))}
+    </div>
+  )
+}
+
 export interface RootViewProps {
   readonly segment: RootSegment
   readonly changes: ReadState<ChangeListResponse>
@@ -2826,6 +3218,8 @@ export interface RootViewProps {
   /** A failed after-paint totals or archive-preview read; the rows stay. */
   readonly backgroundError?: string
   onRetryBackground?(): void
+  /** Observational runtime, context, and official workflow availability. */
+  readonly diagnostics?: PanelDiagnostics
   readonly specQuery: string
   readonly archiveQuery: string
   readonly specOrder: SpecOrder
@@ -2863,6 +3257,15 @@ type SpecOrder = 'newest' | 'oldest'
 export function RootView(props: RootViewProps): ReactNode {
   const { t } = props
   const list = props.changes.phase === 'ready' ? props.changes.value : undefined
+  const diagnostics: PanelDiagnostics | undefined =
+    props.diagnostics ??
+    (list === undefined
+      ? undefined
+      : {
+          ...(list.runtime === undefined ? {} : { runtime: list.runtime }),
+          ...(list.context === undefined ? {} : { context: list.context }),
+          ...(list.workflows === undefined ? {} : { workflows: list.workflows }),
+        })
   const inventory = props.capabilities.phase === 'ready' ? props.capabilities.value : undefined
   // The Archive segment's own confirmed read owns its count once it has one; the
   // first Changes response only fills it in while Archive has not been read.
@@ -2960,6 +3363,9 @@ export function RootView(props: RootViewProps): ReactNode {
           })}
         </div>
       </header>
+      {diagnostics === undefined
+        ? null
+        : panelDiagnostics({ diagnostics, t, onRetry: props.onRetry })}
       <SegmentedControl
         id="dsh-openspec-root"
         value={props.segment}
@@ -4790,6 +5196,18 @@ export const PANEL_CSS = `
   color: var(--dsw-alias-label-primary);
   font: var(--dsw-font-xs-13);
 }
+.dsh-openspec-diagnostics {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.dsh-openspec-diagnostics-line {
+  margin: 0;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+  overflow-wrap: anywhere;
+}
 .dsh-openspec-empty-title {
   margin: 0;
   font: var(--dsw-font-s-strong-14);
@@ -4987,6 +5405,116 @@ export const PANEL_CSS = `
   min-width: 84px;
   font: var(--dsw-font-xxs-12);
   color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-rulebook {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+.dsh-openspec-rulebook-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.dsh-openspec-rulebook-header h3 {
+  margin: 0 0 4px;
+  font: var(--dsw-font-s-strong-14);
+}
+.dsh-openspec-rulebook-header p {
+  margin: 0;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xs-13);
+}
+.dsh-openspec-rule-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-sizing: border-box;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+}
+.dsh-openspec-rule-card h4 {
+  margin: 0;
+  font: var(--dsw-font-s-strong-14);
+}
+.dsh-openspec-rule-card h5 {
+  margin: 4px 0 0;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xxs-strong-12);
+}
+.dsh-openspec-rule-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.dsh-openspec-rule-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 999px;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xxxs-strong-11);
+}
+.dsh-openspec-rule-badge[data-custom='true'] {
+  border-color: var(--dsw-alias-state-business-primary);
+  color: var(--dsw-alias-state-business-primary);
+}
+.dsh-openspec-rule-facts {
+  display: grid;
+  grid-template-columns: minmax(120px, max-content) minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 0;
+  font: var(--dsw-font-xs-13);
+}
+.dsh-openspec-rule-facts dt {
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-openspec-rule-facts dd {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-rule-code {
+  box-sizing: border-box;
+  max-height: 420px;
+  margin: 0;
+  padding: 12px;
+  overflow: auto;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-module-platform);
+  color: var(--dsw-alias-label-primary);
+  font: var(--dsw-font-markdown-code);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.dsh-openspec-rule-text {
+  margin: 0;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+}
+.dsh-openspec-rule-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding-left: 18px;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+}
+@media (max-width: 600px) {
+  .dsh-openspec-rule-facts {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .dsh-openspec-card,

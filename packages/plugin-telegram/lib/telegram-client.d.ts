@@ -26,6 +26,24 @@ export interface TelegramChat {
     readonly title?: string;
     readonly is_forum?: boolean;
 }
+/** One downloadable Telegram file or media payload. */
+export interface TelegramFile {
+    readonly file_id: string;
+    readonly file_unique_id?: string;
+    readonly file_size?: number;
+    readonly file_path?: string;
+    readonly mime_type?: string;
+    readonly file_name?: string;
+    readonly duration?: number;
+}
+/** One size of a Telegram photo. */
+export interface TelegramPhotoSize {
+    readonly file_id: string;
+    readonly file_unique_id?: string;
+    readonly width?: number;
+    readonly height?: number;
+    readonly file_size?: number;
+}
 /** Minimal Telegram message. */
 export interface TelegramMessage {
     readonly message_id: number;
@@ -33,11 +51,22 @@ export interface TelegramMessage {
     readonly chat: TelegramChat;
     readonly from?: TelegramUser;
     readonly text?: string;
+    readonly caption?: string;
+    readonly voice?: TelegramFile;
+    readonly audio?: TelegramFile;
+    readonly document?: TelegramFile;
+    readonly animation?: TelegramFile;
+    readonly video?: TelegramFile;
+    readonly video_note?: TelegramFile;
+    readonly photo?: readonly TelegramPhotoSize[];
     readonly message_thread_id?: number;
     readonly is_topic_message?: boolean;
     readonly reply_to_message?: TelegramMessage;
     readonly forum_topic_created?: {
         readonly name: string;
+    };
+    readonly reply_markup?: {
+        readonly inline_keyboard?: InlineKeyboard;
     };
 }
 /** One inline keyboard button. */
@@ -89,6 +118,25 @@ export interface TelegramUpdate {
 export declare const UPDATE_PAGE_LIMIT = 100;
 /** The update kinds polling asks for; membership events are required for the audience gate. */
 export declare const ALLOWED_UPDATES: readonly ["message", "callback_query", "chat_member", "my_chat_member"];
+/** Telegram Bot API refuses `getFile` and file downloads above this size. */
+export declare const TELEGRAM_DOWNLOAD_LIMIT_BYTES: number;
+/** Telegram Bot API refuses one uploaded document above this size. */
+export declare const TELEGRAM_UPLOAD_LIMIT_BYTES: number;
+/** File metadata returned by `getFile`. */
+export interface TelegramFileInfo {
+    readonly file_id: string;
+    readonly file_unique_id?: string;
+    readonly file_size?: number;
+    readonly file_path?: string;
+}
+/** One local file uploaded to Telegram. */
+export interface TelegramFileUpload {
+    readonly name: string;
+    readonly bytes: Uint8Array;
+    readonly mimeType?: string;
+    readonly caption?: string;
+    readonly threadId?: number;
+}
 /** Client options; `fetchImpl` and `baseUrl` exist for the local fake server test. */
 export interface TelegramClientOptions {
     readonly token: string;
@@ -117,6 +165,7 @@ export declare class TelegramClient {
     /** Called with Telegram's retry_after so the shared queue pauses too. */
     onRateLimited?: (retryAfterMs: number) => void;
     constructor(options: TelegramClientOptions);
+    private request;
     private call;
     /** Confirm the bot identity; the id keys the stored state. */
     getMe(): Promise<{
@@ -132,6 +181,18 @@ export declare class TelegramClient {
     getUpdates(offset: number | undefined, timeoutSec: number, signal?: AbortSignal): Promise<TelegramUpdate[]>;
     /** Send one new message; session-derived text always disables link previews. */
     sendMessage(chatId: number, text: string, options?: SendOptions): Promise<TelegramMessage>;
+    /** Look up a Telegram-hosted file and its temporary download path. */
+    getFile(fileId: string, signal?: AbortSignal): Promise<TelegramFileInfo>;
+    /**
+     * Download one Telegram file body without placing the token in errors.
+     * Paths come from `getFile`; each segment is encoded and traversal is refused.
+     */
+    downloadFile(filePath: string, options?: {
+        readonly signal?: AbortSignal;
+        readonly maxBytes?: number;
+    }): Promise<Uint8Array>;
+    /** Send one local file as a Telegram animation (GIF) or document. */
+    sendFile(chatId: number, file: TelegramFileUpload): Promise<TelegramMessage>;
     /** Edit one message quietly; a null keyboard removes the inline keyboard. */
     editMessageText(chatId: number, messageId: number, text: string, options?: SendOptions): Promise<boolean>;
     /** Delete one message (used for deduplicated failures). */
@@ -140,6 +201,12 @@ export declare class TelegramClient {
     answerCallbackQuery(callbackQueryId: string, text?: string): Promise<boolean>;
     /** Show the typing state while a turn runs. */
     sendChatAction(chatId: number, threadId?: number): Promise<boolean>;
+    /** Pin one message in a topic without a notification sound. */
+    pinChatMessage(chatId: number, messageId: number, disableNotification?: boolean): Promise<boolean>;
+    /** Unpin one bot-managed message; omitted message ids unpin everything. */
+    unpinChatMessage(chatId: number, messageId?: number): Promise<boolean>;
+    /** Replace the bot's reaction on one message (used as a read/processed marker). */
+    setMessageReaction(chatId: number, messageId: number, emoji: string | null): Promise<boolean>;
     /**
      * Create a forum topic. A network or 5xx outcome is reported as
      * `unknown-creation`, because Telegram offers neither an idempotency key nor

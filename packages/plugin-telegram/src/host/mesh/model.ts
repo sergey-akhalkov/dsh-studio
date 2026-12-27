@@ -295,6 +295,19 @@ export function applyHubCommand(previous: HubState, command: HubCommand): HubSta
       }
       return { ...state, outbox: [...state.outbox, ...additions] }
     }
+    case 'outbox.discard': {
+      const ids = new Set(command.ids)
+      const removed = state.outbox.filter((item) => ids.has(item.id))
+      if (removed.length === 0) return state
+      return {
+        ...state,
+        outbox: state.outbox.filter((item) => !ids.has(item.id)),
+        completedOutboxIds: uniqueRecent(
+          state.completedOutboxIds,
+          removed.map((item) => item.id),
+        ),
+      }
+    }
     case 'outbox.claim': {
       const next = state.outbox.map((item) =>
         item.id === command.id && item.status === 'pending'

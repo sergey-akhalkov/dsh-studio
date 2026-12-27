@@ -1,5 +1,6 @@
 /** Symmetric runtime: every node runs a Connector, a Raft voter and a hot-standby Hub. */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { TelegramClient } from '../telegram-client.js';
 import { Connector } from './connector.js';
@@ -9,6 +10,25 @@ import { emptyHubState } from './protocol.js';
 import { RaftNode, } from './raft.js';
 import { createMeshRaftTransport, MeshRpcError, MeshTransport, registerRaftHandlers, } from './raft-transport.js';
 import { loadMeshTls, meshPeers, meshVoters } from './settings.js';
+const REPLACE_ATTEMPTS = 5;
+function isRetryableReplaceError(error) {
+    const code = error?.code;
+    return code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
+}
+/** Windows antivirus and readers can briefly lock the destination during replace. */
+export async function replaceFileWithRetry(replace, source, target) {
+    for (let attempt = 0;; attempt += 1) {
+        try {
+            await replace(source, target);
+            return;
+        }
+        catch (error) {
+            if (attempt >= REPLACE_ATTEMPTS - 1 || !isRetryableReplaceError(error))
+                throw error;
+            await new Promise((resolve) => setTimeout(resolve, 25 * 2 ** attempt));
+        }
+    }
+}
 /** Durable Raft term/vote/log file. Corrupt state fails closed; it is never silently reset. */
 class FileRaftStorage {
     options;
@@ -21,11 +41,11 @@ class FileRaftStorage {
         const raw = JSON.parse(readFileSync(this.options.path, 'utf8'));
         return raw;
     }
-    save(state) {
+    async save(state) {
         mkdirSync(dirname(this.options.path), { recursive: true });
         const temp = `${this.options.path}.${process.pid}.tmp`;
-        writeFileSync(temp, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
-        renameSync(temp, this.options.path);
+        await writeFile(temp, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+        await replaceFileWithRetry(rename, temp, this.options.path);
     }
 }
 /** Owns transport, Raft, Connector and Hub for one process. */
@@ -98,7 +118,7 @@ export class MeshRuntime {
             onConfigChange: (config) => this.applyClusterConfig(config),
         });
         const hubRpc = {
-            call: (method, params) => this.callHub(method, params),
+            call: (method, params, options) => this.callHub(method, params, options),
         };
         this.connector = new Connector({
             nodeId: options.nodeId,
@@ -111,6 +131,14 @@ export class MeshRuntime {
             sessionQuery: options.sessionQuery,
             workspaceRegistry: options.workspaceRegistry,
             agentPresets: options.agentPresets,
+            ...(options.media === undefined
+                ? options.token === undefined || options.token.trim() === ''
+                    ? {}
+                    : { media: new TelegramClient({ token: options.token }) }
+                : { media: options.media }),
+            ...(options.fileUploads === undefined ? {} : { fileUploads: options.fileUploads }),
+            ...(options.speechToText === undefined ? {} : { speechToText: options.speechToText }),
+            ...(options.services === undefined ? {} : { services: options.services }),
             ...(options.questionTtlMs === undefined ? {} : { questionTtlMs: options.questionTtlMs }),
             ...(options.approvalWaitMs === undefined ? {} : { approvalWaitMs: options.approvalWaitMs }),
             ...(options.logger === undefined ? {} : { logger: options.logger }),
@@ -129,7 +157,7 @@ export class MeshRuntime {
         const peers = {
             localNodeId: options.nodeId,
             nodeIds: () => [...this.raft.voters],
-            call: (nodeId, method, params) => this.callConnector(nodeId, method, params),
+            call: (nodeId, method, params, options) => this.callConnector(nodeId, method, params, options),
         };
         this.hub = new Hub({
             nodeId: options.nodeId,
@@ -153,6 +181,7 @@ export class MeshRuntime {
         registerRaftHandlers(this.transport, this.raft);
         for (const method of [
             'connector.status',
+            'connector.title',
             'connector.list',
             'connector.create',
             'connector.prompt',
@@ -162,6 +191,8 @@ export class MeshRuntime {
         }
         for (const method of [
             'hub.events',
+            'hub.fileShare',
+            'hub.typing',
             'hub.interactionReport',
             'hub.interactionPoll',
             'hub.interactionClose',
@@ -194,18 +225,19 @@ export class MeshRuntime {
         void from;
         return await this.connector.handle(method, params);
     }
-    async callConnector(nodeId, method, params) {
+    async callConnector(nodeId, method, params, options) {
         if (nodeId === this.nodeId)
-            return (await this.handleConnectorRpc(this.nodeId, method, params));
-        return await this.transport.request(nodeId, method, params);
+            return (await raceAbort(this.handleConnectorRpc(this.nodeId, method, params), options?.signal));
+        return await this.transport.request(nodeId, method, params, options);
     }
-    async callHub(method, params) {
+    async callHub(method, params, options) {
         const leader = this.raft.leaderId;
         if (leader === null)
             throw new MeshRpcError('no-leader', 'no active Hub leader is known yet');
-        if (leader === this.nodeId)
-            return (await this.hub.handleRpc(this.nodeId, method, params));
-        return await this.transport.request(leader, method, params);
+        if (leader === this.nodeId) {
+            return (await raceAbort(this.hub.handleRpc(this.nodeId, method, params), options?.signal));
+        }
+        return await this.transport.request(leader, method, params, options);
     }
     /** Start listening before Raft starts sending; begin connector ticks and the Hub loops. */
     async start() {
@@ -235,4 +267,23 @@ export class MeshRuntime {
 }
 function messageOf(error) {
     return error instanceof Error ? error.message : 'unknown error';
+}
+function raceAbort(promise, signal) {
+    if (signal === undefined)
+        return promise;
+    if (signal.aborted) {
+        promise.catch(() => undefined);
+        return Promise.reject(new MeshRpcError('aborted', 'RPC was aborted'));
+    }
+    return new Promise((resolve, reject) => {
+        const finish = (settle) => {
+            signal.removeEventListener('abort', onAbort);
+            settle();
+        };
+        const onAbort = () => {
+            finish(() => reject(new MeshRpcError('aborted', 'RPC was aborted')));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        promise.then((value) => finish(() => resolve(value)), (error) => finish(() => reject(error)));
+    });
 }

@@ -15,10 +15,13 @@ fallback remains only for work done without OpenSpec.
 
 ## What Changes
 
-- Make `plugin-openspec` the single owner of the generic OpenSpec process. Ship one plugin-owned
-  delivery guidance appended to `openspec-propose`, `openspec-update-change` and
-  `openspec-apply-change`; keep `openspec-explore` guidance separate and keep all project config
-  limited to repository facts.
+- Keep the managed official OpenSpec CLI runtime and Explore context manager from main, and restore
+  plugin-delivered workflow skills: materialize the six official skills from the selected managed
+  CLI into the plugin's private cache, refresh them when the runtime updates, serve them as
+  on-demand catalog entries, and append the single plugin-owned delivery guidance to
+  `openspec-propose`, `openspec-update-change` and `openspec-apply-change`. Keep Explore context
+  guidance separate, keep project config limited to repository facts, and keep normal user/project
+  skill precedence.
 - Add the model spec-review gate. `propose` authors the complete plan, then an independent reviewer
   in a separate session checks it until PASS; only then does the plan reach the user. `update`
   invalidates a stale PASS, and `apply` refuses to start without a current one.
@@ -30,8 +33,11 @@ fallback remains only for work done without OpenSpec.
   Integration review runs on the combined tree after all lane reviews, fixes and the full gate, and
   blocks PR creation until PASS.
 - Add explicit final tasks for a sanitized GIF of visible behavior and for opening the PR with the
-  GIF, review records and verification evidence. Keep the worktree until review; merge, sync and
-  archive stay separate.
+  GIF, review records and verification evidence. Before opening or updating the PR, refresh the
+  working branch from the current target branch, resolve conflicts, rerun required checks when code
+  or the base changed, and verify the PR has no merge conflicts; every future change's `tasks.md`
+  final serial group includes that branch-refresh and mergeability task. Keep the worktree until
+  review; merge, sync and archive stay separate.
 - Put TDD, worktree isolation, lane rules and executable task shape into the delivery guidance.
   Scope and consent questions move into Explore and Propose; the fallback retains only one short
   guard against scope expansion.
@@ -64,8 +70,12 @@ fallback remains only for work done without OpenSpec.
 
 ### Modified Capabilities
 
-- `openspec-skills`: Replace the task-lane addendum with the delivery-guidance addendum and its
-  skill wiring; preserve the pinned upstream assets and the Explore-only handoff.
+- `openspec-skills`: Materialize the six official workflow skills from the selected managed CLI and
+  refresh them with runtime updates; replace the old registration ban with automatic skill delivery
+  and the delivery-guidance addendum, preserve local precedence, and update the rulebook.
+- `openspec-runtime` and `openspec-explore`: Keep managed runtime installation, PATH, recovery and
+  Explore context synchronization, while allowing private skill-cache materialization and scoping
+  Explore-only customization to the managed context.
 - `session-guidance`: Replace the large working contract with the fallback contract, shrink the
   always-on change-delegation section to a pointer, update prompt budgets, and remove the
   superseded goal, interface-design, checkpoint, review-dispatch and focus requirements.
@@ -88,5 +98,6 @@ fallback remains only for work done without OpenSpec.
   currently consume Workflows data.
 - Removes Workflows services and tests from the OpenSpec panel and from active guides; no new
   runtime engine, dependency or review service is introduced.
-- Keeps the six pinned upstream OpenSpec skills byte-identical and leaves historical
-  `openspec/changes/archive/**` and release-note records untouched.
+- Materializes the official skills from the selected managed CLI at runtime instead of vendoring
+  upstream skill files, and leaves historical `openspec/changes/archive/**` and release-note
+  records untouched.

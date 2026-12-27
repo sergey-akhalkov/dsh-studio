@@ -432,10 +432,10 @@ describe('page states', () => {
 describe('table anatomy', () => {
   it('renders name plus package, used by, current, latest, and the status word', () => {
     const release = wire({
-      id: 'mcp-client',
-      name: 'MCP client SDK',
-      usedBy: 'MCP lazy',
-      sourceLabel: '@modelcontextprotocol/client',
+      id: 'example-sdk',
+      name: 'Example SDK',
+      usedBy: 'Example plugin',
+      sourceLabel: '@example/sdk',
       shape: 'release',
       state: 'update',
       current: '2.2.0',
@@ -454,9 +454,9 @@ describe('table anatomy', () => {
       'package',
     )
     expect(pkg.type).toBe('code')
-    expect(pkg.props.title).toBe('@modelcontextprotocol/client')
-    expect(textOf(render.tree)).toContain('@modelcontextprotocol/client')
-    expect(text).toContain('MCP lazy')
+    expect(pkg.props.title).toBe('@example/sdk')
+    expect(textOf(render.tree)).toContain('@example/sdk')
+    expect(text).toContain('Example plugin')
     expect(text).toContain('2.2.0')
     expect(text).toContain('3.0.0')
     expect(text).toContain('state.update')
@@ -472,7 +472,7 @@ describe('table anatomy', () => {
       must(
         findAll(
           render.tree,
-          (element) => element.type === 'tr' && element.props['data-id'] === 'mcp-client',
+          (element) => element.type === 'tr' && element.props['data-id'] === 'example-sdk',
         )[0],
         'row',
       ).props['data-state'],
@@ -486,11 +486,11 @@ describe('table anatomy', () => {
           render.tree,
           (element) =>
             element.type === 'button' &&
-            element.props['aria-controls'] === 'dsh-deps-expand-mcp-client',
+            element.props['aria-controls'] === 'dsh-deps-expand-example-sdk',
         )[0],
         'row disclosure',
       ).props.title,
-    ).toBe('@modelcontextprotocol/client')
+    ).toBe('@example/sdk')
   })
 
   it('marks a prerelease fallback with Pre and explains it in the row detail', () => {
@@ -763,6 +763,59 @@ describe('Environment', () => {
     const { tree } = renderView(ready([unknown]))
     expect(textOf(tree)).toContain('env.presenceUnknown')
     expect(textOf(tree)).not.toContain('env.presenceAbsent')
+  })
+
+  it('shows the managed OpenSpec runtime version and source without update selection', () => {
+    const runtime = wire({
+      id: 'openspec-runtime',
+      name: 'OpenSpec',
+      usedBy: 'OpenSpec',
+      sourceLabel: 'Fission-AI/OpenSpec',
+      group: 'runtime',
+      shape: 'presence',
+      state: 'installed',
+      current: null,
+      target: null,
+      latest: null,
+      presence: {
+        state: 'installed',
+        path: 'cache/openspec.exe',
+        version: '2.4.2',
+        source: 'managed',
+        detail: 'OpenSpec 2.4.2 is available (plugin-managed private runtime).',
+      },
+    })
+    const render = renderView(ready([runtime]))
+    const text = textOf(render.tree)
+    expect(text).toContain('env.runtime:version=2.4.2,source=env.runtimeManaged')
+    expect(text).not.toContain('env.runtimeWarning')
+    expect(findAll(render.tree, (element) => element.type === 'Checkbox')).toHaveLength(0)
+    ;(disclosure(render.tree, 'dsh-deps-env-detail-openspec-runtime').props.onClick as () => void)()
+    expect(textOf(render.tree)).toContain('plugin-managed private runtime')
+  })
+
+  it('marks an external override warning without offering an update action', () => {
+    const runtime = wire({
+      id: 'openspec-runtime',
+      name: 'OpenSpec',
+      shape: 'presence',
+      state: 'installed',
+      current: null,
+      target: null,
+      latest: null,
+      presence: {
+        state: 'installed',
+        version: '2.4.3',
+        source: 'external',
+        detail:
+          'OpenSpec 2.4.3 is available (external executable override). Update warning: refresh failed.',
+      },
+    })
+    const { tree } = renderView(ready([runtime]))
+    const text = textOf(tree)
+    expect(text).toContain('env.runtime:version=2.4.3,source=env.runtimeExternal')
+    expect(text).toContain('env.runtimeWarning')
+    expect(findAll(tree, (element) => element.type === 'Checkbox')).toHaveLength(0)
   })
 
   it('renders a needs-attention runtime with its version and window and no checkbox', () => {

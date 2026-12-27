@@ -33,6 +33,7 @@ export interface ConnectorEvent {
     readonly title?: string;
     readonly text?: string;
     readonly turn?: number;
+    readonly notify?: boolean;
     readonly createdAt: number;
 }
 /** One option of a relayed user question. */
@@ -103,6 +104,33 @@ export interface ConnectorCreateRequest {
 export interface ConnectorCreateResult {
     readonly sessionId: string;
 }
+/** One Telegram media payload downloaded and admitted by the session's Connector. */
+export interface ConnectorMedia {
+    readonly kind: 'voice' | 'attachment';
+    readonly fileId: string;
+    readonly fileName?: string;
+    readonly mimeType?: string;
+    readonly fileSize?: number;
+    readonly duration?: number;
+    readonly caption?: string;
+}
+/** One chunk of an outgoing file sent from a Connector to the active Hub. */
+export interface HubFileShareChunk {
+    readonly transferId: string;
+    readonly sessionId: string;
+    readonly name: string;
+    readonly mimeType?: string;
+    readonly caption?: string;
+    readonly index: number;
+    readonly totalChunks: number;
+    readonly totalBytes: number;
+    readonly data: string;
+}
+/** Hub receipt for a file-share chunk; the final chunk carries the Telegram message id. */
+export interface HubFileShareResult {
+    readonly done: boolean;
+    readonly messageId?: number;
+}
 /** Result of a prompt admission. */
 export interface ConnectorPromptResult {
     readonly accepted: true;
@@ -124,7 +152,7 @@ export type ConnectorQuestionResult = {
 /** RPC methods served by a Connector on every machine. */
 export declare const CONNECTOR_METHODS: readonly ["connector.status", "connector.list", "connector.create", "connector.prompt", "connector.stop"];
 /** RPC methods served by the active Hub. */
-export declare const HUB_METHODS: readonly ["hub.events", "hub.interactionReport", "hub.interactionPoll", "hub.interactionClose", "hub.heartbeat"];
+export declare const HUB_METHODS: readonly ["hub.events", "hub.fileShare", "hub.interactionReport", "hub.interactionPoll", "hub.interactionClose", "hub.heartbeat"];
 /** One callback action stored in replicated Hub state. */
 export type HubAction = {
     readonly kind: 'select-session';
@@ -226,6 +254,7 @@ export interface HubTopic {
     readonly threadId: number;
     readonly title: string;
     readonly createdAt: number;
+    readonly pinnedMessageId?: number;
 }
 /** Complete replicated Hub state; every mutation is a deterministic command. */
 export interface HubState {
@@ -249,6 +278,16 @@ export interface HubState {
 export declare function emptyHubState(): HubState;
 /** Stable topic key. */
 export declare function topicKey(nodeId: string, sessionId: string): string;
+/** Trim a session title; blank titles are treated as absent. */
+export declare function sessionTitleOf(title: string | undefined): string | undefined;
+/** Short readable suffix without the opaque `session-` UUID prefix. */
+export declare function shortSessionId(sessionId: string): string;
+/** Human-readable fallback when DSH has not produced a session title yet. */
+export declare function sessionFallbackTitle(sessionId: string): string;
+/** Resolve a display label without ever showing the bare `session-` prefix. */
+export declare function sessionDisplayTitle(sessionId: string, title?: string): string;
+/** Titles that may still be replaced by DSH once a real title exists. */
+export declare function isProvisionalSessionTitle(sessionId: string, title: string): boolean;
 /** Stable interaction key. */
 export declare function interactionKey(nodeId: string, callRef: string): string;
 /** One deterministic state-machine command committed through Raft. */
@@ -280,6 +319,9 @@ export type HubCommand = {
 } | {
     readonly type: 'outbox.enqueue';
     readonly items: readonly HubOutboxItem[];
+} | {
+    readonly type: 'outbox.discard';
+    readonly ids: readonly string[];
 } | {
     readonly type: 'outbox.claim';
     readonly id: string;

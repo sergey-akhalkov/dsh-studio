@@ -662,6 +662,11 @@ export class RaftNode<TState> {
     return this.stopped
   }
 
+  /** Fatal error that stopped this instance; undefined after a clean stop. */
+  get failure(): RaftError | undefined {
+    return this.fatalError
+  }
+
   /** Loads durable state, applies committed entries, then starts election timers. */
   start(): Promise<void> {
     if (this.stopped)
