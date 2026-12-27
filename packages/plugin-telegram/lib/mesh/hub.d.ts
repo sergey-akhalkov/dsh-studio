@@ -87,6 +87,7 @@ export declare class Hub {
     private readonly topicCreations;
     private readonly activePolls;
     private readonly offeredCandidates;
+    private readonly offerStream;
     constructor(options: HubOptions);
     private get state();
     private get term();

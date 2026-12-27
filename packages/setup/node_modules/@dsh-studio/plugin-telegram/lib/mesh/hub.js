@@ -1,4 +1,5 @@
 /** Active elected Hub: single Telegram poller, replicated state driver and outbox sender. */
+import { randomUUID } from 'node:crypto';
 import { formatOwnerQuote, formatTelegramHtml, isParseEntitiesError, splitFormattedHtml, stripTelegramHtml, trimFormattedHtml, } from '../format.js';
 import { TelegramError, } from '../telegram-client.js';
 import { actionToken, classifyHubCallback, classifyHubMessage, findInteraction, renderInboxPanel, renderInteractionOutcome, renderMachinesPanel, renderNewMachines, renderNewPresets, renderNewWorkspaces, renderSessionsPanel, } from './hub-router.js';
@@ -68,6 +69,8 @@ export class Hub {
     topicCreations = new Map();
     activePolls = new Set();
     offeredCandidates = new Set();
+    // Completed outbox ids are never re-enqueued; each Hub process needs a fresh offer id.
+    offerStream = randomUUID();
     constructor(options) {
         this.options = options;
         this.now = options.now ?? Date.now;
@@ -370,7 +373,7 @@ export class Hub {
         await this.enqueueMessage(`cluster-offer:${fresh
             .map((candidate) => candidate.nodeId)
             .sort()
-            .join(',')}`, lines.join('\n'), { priority: 0, replyMarkup: rows });
+            .join(',')}:${this.offerStream}`, lines.join('\n'), { priority: 0, replyMarkup: rows });
         for (const candidate of fresh)
             this.offeredCandidates.add(candidate.nodeId);
         return fresh.map((candidate) => candidate.nodeId);

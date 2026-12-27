@@ -392,7 +392,7 @@ describe('automatic Telegram mesh join and failover', () => {
     }
   }, 60_000)
 
-  it('offers and adopts an orphan learner from its authenticated member announcement', async () => {
+  it('reoffers and adopts an orphan learner after a Hub restart', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'dsh-mesh-auto-orphan-'))
     const members: AutoMeshMember[] = []
     const ports = await freePorts(2)
@@ -449,17 +449,48 @@ describe('automatic Telegram mesh join and failover', () => {
       members.push(orphan)
       await orphan.start()
 
-      await waitFor(() => findButton(primaryTelegram, 'Neuro') !== undefined, 5000)
-      const button = findButton(primaryTelegram, 'Neuro')
-      if (button === undefined) throw new Error('orphan candidate was not offered')
-      primaryTelegram.pushCallback(button)
       await waitFor(
         () =>
-          primary.runtime.voters.length === 2 &&
-          primary.runtime.raft.status().jointWith === undefined,
+          findButton(primaryTelegram, 'Neuro') !== undefined &&
+          primary.runtime.raft.state.outbox.length === 0,
+        5000,
+      )
+      await primary.stop()
+
+      const restartedTelegram = new AutoTelegram(true)
+      const restarted = new AutoMeshMember({
+        nodeId: 'desk',
+        label: 'Desk',
+        token: TOKEN,
+        ownerId: OWNER,
+        chatId: CHAT,
+        meshPort: ports[0] as number,
+        discoveryPort: udpPorts[0] as number,
+        psk,
+        stateDir: join(directory, 'desk-state'),
+        advertiseHost: '127.0.0.1',
+        targets: ['127.0.0.1'],
+        targetPorts: [udpPorts[1] as number],
+        discoveryIntervalMs: 40,
+        offerIntervalMs: 60,
+        timing,
+        deps: deps(restartedTelegram),
+      })
+      members.push(restarted)
+      await restarted.start()
+      await waitFor(() => restarted.runtime.raft.isActiveLeader())
+
+      await waitFor(() => findButton(restartedTelegram, 'Neuro') !== undefined, 5000)
+      const button = findButton(restartedTelegram, 'Neuro')
+      if (button === undefined) throw new Error('orphan candidate was not offered')
+      restartedTelegram.pushCallback(button)
+      await waitFor(
+        () =>
+          restarted.runtime.voters.length === 2 &&
+          restarted.runtime.raft.status().jointWith === undefined,
         20_000,
       )
-      expect([...primary.runtime.voters].sort()).toEqual(['desk', 'neuro'])
+      expect([...restarted.runtime.voters].sort()).toEqual(['desk', 'neuro'])
       await waitFor(() => orphan.runtime.voters.length === 2 && !orphan.runtime.raft.isLearner)
       expect(orphan.runtime.raft.isActiveLeader()).toBe(false)
       expect(orphanTelegram.getUpdatesCalls).toBe(0)

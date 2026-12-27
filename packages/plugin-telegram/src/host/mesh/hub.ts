@@ -1,5 +1,6 @@
 /** Active elected Hub: single Telegram poller, replicated state driver and outbox sender. */
 
+import { randomUUID } from 'node:crypto'
 import {
   formatOwnerQuote,
   formatTelegramHtml,
@@ -202,6 +203,8 @@ export class Hub {
   private readonly topicCreations = new Map<string, Promise<HubTopic>>()
   private readonly activePolls = new Set<AbortController>()
   private readonly offeredCandidates = new Set<string>()
+  // Completed outbox ids are never re-enqueued; each Hub process needs a fresh offer id.
+  private readonly offerStream = randomUUID()
 
   constructor(private readonly options: HubOptions) {
     this.now = options.now ?? Date.now
@@ -532,7 +535,7 @@ export class Hub {
       `cluster-offer:${fresh
         .map((candidate) => candidate.nodeId)
         .sort()
-        .join(',')}`,
+        .join(',')}:${this.offerStream}`,
       lines.join('\n'),
       { priority: 0, replyMarkup: rows },
     )
