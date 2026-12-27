@@ -31,7 +31,7 @@ No recording consent question is shown. The underlying Computer Use authorizatio
 - Output is GIF only, 25 fps, at most 20,000,000 bytes, and at most 30 seconds by default. Encoding may lower resolution and spatial quality to fit; it never lowers fps, shortens, or accelerates the clip.
 - Use `cancel` to discard an unfinished recording. A saved artifact is not deleted by cancel.
 - A preview that is closed, hidden, covered by DSH UI, hovered/focused (chrome visible), or moved/resized makes the recording fail without publishing a partial GIF.
-- If the preview shows only 15 fps, recording is unavailable until app-cast is configured to at least 25 fps (the setup default is 30).
+- Low presented cadence or presentation gaps never make the preview unavailable or destroy a recording. The output timeline is 25 fps by default, and the setup configures app-cast at 30 fps.
 - Only the DSH preview picture is saved, never the rest of DSH. Audio, automatic redaction, and editing are not provided.
 
 ## Attach to a PR

@@ -25,21 +25,44 @@ remains unverified; it does not mark the change archived or release-ready.
 - Narrow recorder suite: 11 test files, 56 tests passing at the time of the latest recorded run.
 - `tsc -p tsconfig.check.json --noEmit`, `node scripts/build.ts`, `node scripts/generate.ts`,
   `node scripts/generate.ts --check`, `node scripts/validate-repo.ts`.
-- Earlier full repository batch: 244 files / 4,302 tests passed, 3 skipped; `validate-installer` passed on the
-  stabilized tree after setup generation. These broad checks should be rerun after any further source
-  change.
+- `validate:composition`, `dogfood` and `validate:installer` passed on the stabilized release tree for
+  `v11.0.0-rc54`; CI `validate`, `gate`, `publish`, `release` and `close-issues` jobs passed and the
+  tag, GitHub Release and Pages market index were verified.
 - Disposable WinForms window checks: real `gfxcapture` + FFV1 capture, packaged gifski finalization, and
   moving/static 2 s GIF outputs. These are not DSH-preview acceptance.
 
+## Live DSH Desktop acceptance (2026-12-27)
+
+- Environment: Windows 11 Pro 10.0.26300, AMD64; DSH Desktop 0.4.0-rc.1; setup and recorder plugin
+  `11.0.0-rc54` installed in the live profile via `plugin_manager` without restart; packaged FFmpeg
+  `2026-12-24-git-2e805fa820-essentials_build-www.gyan.dev` and gifski `1.34.0`.
+- Live fixes found during acceptance: the preview report route used a non-existent
+  `connection.requestRejection` method and now uses the web server's required authentication; the
+  presentation sample window retained less than its required two-second preflight span; cadence
+  thresholds were removed from eligibility, rolling checks and finalization at the owner's direction so
+  DSH renderer dips never destroy a take. Default output cadence is 25 fps with setup `app-cast` at 30 fps.
+- Successful take `81d6c936-3a83-437b-a59c-15afbe0c72d7`: `computer_recording` started, a sanitized
+  animated WinForms fixture was driven with a single click, double-click, drag and wheel scroll, and stop
+  saved `recording.gif` and `recording.json` locally. The fixed preview crop was the default 360x252 CSS
+  pixels with device pixel ratio 1; no DSH chat content was included.
+- Decoded GIF evidence: 360x252, 19,600 ms, 25 fps logical timeline (490 logical frames), 425 image
+  blocks with durations that are multiples of 40 ms, 342,759 bytes, adaptation quality 100 accepted on
+  the first attempt. The frames show the blue pointer moving, click/double-click press feedback, a yellow
+  drag rectangle, wheel feedback, the scrolled list, and changed interaction counters (clicks 3→6,
+  double-clicks 1→2, drags 1→2, wheel events 0→1, scroll offset 0→120).
+- Measured live cadence during the take dipped to 21.77 fps minimum with a maximum 236.1 ms gap; the take
+  was retained and encoded at 25 fps as required by the revised requirement. The preview was at its
+  default 360 px width rather than the recommended enlarged 720 px size.
+- Preview report route authentication and live report ingestion were confirmed on the invoking session;
+  no recording-consent dialog was shown.
+
 ## Explicitly unverified / remaining
 
-- Live DSH Desktop preview DOM, renderer-to-HWND mapping, DPI/zoom crop and multi-session behavior.
-- Windows acceptance matrix with a throwaway profile and sanitized application; protected/minimized
-  capture behavior.
-- Live user-permission/no-prompt behavior in the installed Desktop profile.
+- Full Windows acceptance matrix with a throwaway profile: DPI/zoom variants, multi-session isolation,
+  protected/minimized-window behavior, and a fresh-DSH-start run of the recorder.
 - Release signing and legal review of FFmpeg (GPL build) and gifski (AGPL) redistribution obligations.
-- Remaining OpenSpec checkboxes (live capture, acceptance, some client overlap and storage edge cases)
-  are intentionally left unchecked; see [tasks.md](tasks.md).
+- Remaining OpenSpec checkboxes (full acceptance matrix, platform failure matrix and related items) are
+  intentionally left unchecked; see [tasks.md](tasks.md).
 
 ## Final conformance disposition
 
@@ -49,6 +72,8 @@ window identity/position matching, complete DSH-window geometry drift detection,
 confirmation, bounded terminal caching, process-tree termination, runtime capability qualification, visible
 capture-border retention (`display_border=1` with client-area `capture_border=0`), first-frame progress
 admission and synthetic leading black-frame trimming.
-The remaining unchecked items are deliberately not claimed: live DSH Desktop composition, the Windows
-acceptance matrix, visual pointer/click fixture decoding, and release signing/licensing review. This is an implementation review,
-not an archive or release approval.
+The remaining unchecked items are deliberately not claimed: the full throwaway-profile Windows
+acceptance matrix, protected/minimized capture, multi-session/DPI coverage, and release
+signing/licensing review. Live DSH Desktop composition, packaged runtime capture/encoding, visual
+pointer/click/drag/scroll decoding and in-process live-profile rollout are now verified as recorded above.
+This is an implementation review, not an archive.

@@ -44,7 +44,7 @@ The selected design follows from those facts. Reliable session mapping, complete
 - Produce a 25 fps logical timeline and a GIF no larger than 20,000,000 bytes.
 - Keep every persistent media intermediate restricted to the preview picture.
 - Use normal plugin integration and setup/profile configuration with no DSH source changes.
-- Reject uncertain ownership, unsupported layouts, insufficient cadence, or capture restrictions rather than recording an unintended source.
+- Reject uncertain ownership, unsupported layouts, or capture restrictions rather than recording an unintended source; tolerate presentation cadence dips.
 
 **Non-Goals:**
 
@@ -160,11 +160,11 @@ Require:
 - A wholly visible picture surface with the supported video/overlay structure.
 - No intersecting DSH dialog, menu, notification, other preview, or unsupported covering layer.
 - Hidden preview caption/close chrome.
-- Stable geometry and adequate presentation cadence.
+- Stable geometry; presentation cadence is measured for status and metadata without a hard acceptance threshold.
 
 Observe DOM mutations, resize/layout changes, document visibility, session changes, video state, and connection lifecycle. Check supported stacking and overlay containers as well as hit testing: point hit tests alone can miss pointer-events-disabled visual overlays. Unknown intersecting composition fails closed.
 
-External OS windows and DSH-internal overlays are different: WGC window capture does not use a desktop screenshot, but a DSH dialog covering the preview is part of the captured DSH window. External occlusion does not authorize broader capture; renderer throttling or cadence loss under occlusion still fails.
+External OS windows and DSH-internal overlays are different: WGC window capture does not use a desktop screenshot, but a DSH dialog covering the preview is part of the captured DSH window. External occlusion does not authorize broader capture; only structural preview loss, geometry drift, chrome/occlusion, or loss of the streaming preview fails.
 
 Use generation-tagged reports and a short liveness lease. Check health through capture termination and obtain a final valid report before publication. A stale report, app freeze, source loss, dismissal, session switch, or observation failure invalidates the whole recording.
 
@@ -194,7 +194,7 @@ This is a setup-wide preview configuration change. It increases preview work eve
 
 Keep the existing lifetime timers. Recording is scoped to one open turn and fails if preview expiry interrupts it. Do not fabricate activity to keep the preview alive.
 
-Profile overrides retain precedence. Standalone installation documents the same prerequisite but does not insert a foreign app-cast row through the plugin fragment. Status reports effective cadence/configuration when available. A profile still producing 15 fps is unavailable for recording.
+Profile overrides retain precedence. Standalone installation documents the same prerequisite but does not insert a foreign app-cast row through the plugin fragment. Status reports effective cadence/configuration when available. A profile retaining 15 fps remains eligible; low cadence or gaps never reject a preview or destroy a recording.
 
 ### 7. Preserve a genuine 25 fps timeline
 
@@ -399,7 +399,7 @@ Future Windows acceptance uses a disposable DSH profile and sanitized applicatio
 - Crop accuracy at 100%, 125%, 150%, and 200% DPI, browser zoom, and multiple monitors.
 - Hidden, minimized, protected, dismissed, replaced, and internally obscured previews.
 - Hover/focus chrome and transient pointer-events-disabled overlays.
-- App-cast 15 fps refusal, 30 fps success, source stalls, and renderer throttling.
+- App-cast 15 fps and 30 fps previews, source stalls, and renderer throttling; low cadence or gaps never reject a preview or destroy a take, and the output timeline stays at least 24 fps (25 fps by default).
 - Continuous recording across Computer Use call boundaries.
 - Decoded pointer travel, single/double clicks, drag, scroll, and reduced-motion/static feedback.
 - Full-duration 25 fps playback and measured output at or below 20,000,000 bytes.
@@ -420,7 +420,7 @@ Failure of a foundational acceptance gate blocks support or release. It does not
 - [DPI, zoom, or frame-origin error includes surrounding UI] → Validate physical transforms and crop fixtures before support is claimed.
 - [WGC or security policy blocks DSH capture] → Report unavailable without escalation, permission requests, or fallback.
 - [DOM observation misses transient composition changes] → Test supported overlay behavior and reject unknown layouts; never claim universal occlusion detection.
-- [App-cast defaults or profile overrides remain at 15 fps] → Ship 30 fps setup defaults and independently measure presentation cadence.
+- [App-cast defaults or profile overrides remain at 15 fps] → Ship 30 fps setup defaults, record measured cadence, and keep takes alive through dips; keep the output timeline at 25 fps.
 - [Preview timers or session navigation end the source] → Keep one-turn scope and fail without a partial artifact.
 - [Preview resolution limits readable evidence] → Recommend enlargement before recording and never claim raw application resolution.
 - [Spatial adaptation erases small feedback] → Keep motion quality high, enforce a quality floor, and inspect decoded acceptance fixtures and saved evidence.

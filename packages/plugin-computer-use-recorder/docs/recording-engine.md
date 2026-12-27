@@ -5,8 +5,9 @@
 `computer_recording` is the only direct tool. Its operations are `start`, `status`, `stop` and `cancel`.
 
 - `start` validates invocation ownership, effective limits, runtime assets and preview eligibility. It waits for a
-  stable healthy preview (at least 2 s of presentation telemetry, at least 24.5 presented fps and a maximum gap of
-  80 ms), correlates the native DSH window, creates private staging and starts FFmpeg `gfxcapture`.
+  visible, chrome-free, unobscured, streaming preview, correlates the native DSH window, creates private staging and
+  starts FFmpeg `gfxcapture`. Presentation cadence is recorded for status and metadata but never acts as a hard
+  eligibility or finalization threshold.
   The recording becomes active only after FFmpeg reports its first encoded frame through `-progress pipe:1`.
 - `status` reports availability and fresh eligible previews, or one owned recording's state and limits.
 - `stop` is idempotent, ends capture at a 40 ms boundary, probes the staged Matroska duration, encodes candidates,
@@ -68,7 +69,8 @@ workspace.
 
 Readiness failures (`runtime_unavailable`, `preview_unavailable`, `window_mapping_unavailable`,
 `unsupported_platform`, `capture_timeout`) happen before demonstration actions. Active failures (`preview_changed`,
-`geometry_changed`, `capture_failed`, `duration_limit`, `cadence_*`) stop capture and discard unpublished media.
+`geometry_changed`, `capture_failed`, `duration_limit`) stop capture and discard unpublished media. Low presented
+cadence or presentation gaps never fail an admitted recording or its finalization.
 Publication failures (`size_budget_unreachable`, `encoding_timeout`, `invalid_gif`, `output_collision`) return no
 successful artifact.
 
@@ -76,5 +78,6 @@ successful artifact.
 
 The Host lifecycle, GIF parser, candidate ladder, storage and packaged runtime resolution have unit coverage. A
 disposable WinForms window was captured end to end through the real packaged FFmpeg/gifski pipeline (moving and
-static 2 s clips). Live DSH preview correlation, DPI/zoom crop accuracy, multi-session acceptance and the full
+static 2 s clips). A live DSH Desktop take on Windows 11 x64 saved a 19.6 s GIF of the default 360x252 preview with
+pointer, click, double-click, drag and scroll feedback; DPI/zoom variants, multi-session acceptance and the full
 Windows matrix remain pending; see [workflow.md](workflow.md).

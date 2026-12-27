@@ -13,7 +13,7 @@ This design-only revision was prepared by Codex under the user-selected Windows 
 - Use continuous FFmpeg capture and lossless staging, followed by gifski encoding at a fixed 25 fps logical timeline.
 - Enforce a hard output limit of 20,000,000 bytes through spatial adaptation. Never meet the limit by reducing frame rate, shortening coverage, accelerating playback, or omitting intervals.
 - Add one `computer_recording` lifecycle tool with start, status, stop, and cancel operations, session ownership, explicit target selection when needed, bounded concurrency, and safe local output.
-- Require an existing visible preview for the invoking session, a capturable DSH Desktop window, adequate source cadence, and stable unobscured preview geometry. Fail closed when these prerequisites are lost.
+- Require an existing visible preview for the invoking session, a capturable DSH Desktop window, and stable unobscured preview geometry. Measure source cadence for status and metadata without hard rejection thresholds; fail closed only when structural prerequisites are lost.
 - Configure the shipped `app-cast` row to 30 fps through complete setup defaults. Preserve its other documented defaults and profile override precedence; do not modify DSH code or dynamically rewrite the profile.
 - Add the lazy `computer-use-recording` skill without an always-on prompt contribution.
 - Ship pinned media runtimes without install-time scripts or recording-time downloads.
@@ -27,7 +27,7 @@ This design-only revision was prepared by Codex under the user-selected Windows 
 
 ### Modified Capabilities
 
-None. The change follows the existing setup composition, profile precedence, and lazy skill contracts. The new capability owns its recorder-specific behavior and preview-cadence prerequisite.
+None. The change follows the existing setup composition, profile precedence, and lazy skill contracts. The new capability owns its recorder-specific behavior and tolerant cadence reporting.
 
 ## Impact
 
@@ -41,6 +41,6 @@ Future implementation affects:
 
 The initial runtime target is Windows x64 Desktop. macOS, Linux, Windows ARM64, Web-only, and headless environments remain unavailable without breaking plugin loading.
 
-The design relies on observed DSH preview DOM structure rather than a public preview-geometry contract. Session-to-renderer-to-HWND mapping, DPI/zoom crop accuracy, capture restrictions, cadence monitoring, and runtime packaging require future implementation evidence before support is claimed.
+The design relies on observed DSH preview DOM structure rather than a public preview-geometry contract. Session-to-renderer-to-HWND mapping, DPI/zoom crop accuracy, capture restrictions, cadence reporting, and runtime packaging require future implementation evidence before support is claimed.
 
 The full-lifecycle multi-session scenario covers two independently mapped Desktop windows, foreign recording IDs, session switching, capture loss, cancellation during encoding, turn completion, plugin replacement, late completion, and recovery. No live-profile changes or Desktop restart are part of this design-only revision.

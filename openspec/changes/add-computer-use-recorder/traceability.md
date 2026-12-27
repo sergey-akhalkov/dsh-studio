@@ -26,6 +26,6 @@ It does not replace the normative spec.
 
 ## Verification limits
 
-- The WGC and gifski checks used a disposable local WinForms window, not a live DSH preview or the live profile.
-- The required mapping from the invoking DSH renderer to the native DSH HWND, DPI/zoom crop accuracy, preview visibility rules and multi-session acceptance remain unverified in this worktree.
+- Live acceptance on Windows 11 x64 with DSH Desktop 0.4.0-rc.1 and setup/plugin 11.0.0-rc54 saved a 19.6 s, 360x252, 342,759-byte GIF from the default live DSH preview with pointer, click, double-click, drag and scroll evidence (recording 81d6c936-3a83-437b-a59c-15afbe0c72d7). The take measured 21.77 fps minimum presentation cadence and was retained without a cadence gate.
+- The full throwaway-profile acceptance matrix (DPI/zoom variants, multi-session isolation, protected/minimized windows and a fresh-DSH-start run) and release signing/licensing review remain unverified.
 - FFmpeg and gifski redistribution/signing/license review remains a release gate.

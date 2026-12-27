@@ -1936,8 +1936,9 @@ The bundle enables one `computer_recording` lifecycle tool (`start`, `status`, `
 question, capture picker, OS permission request or always-on prompt. The invoking
 session's preview must be visible, unobscured, unminimized and geometrically stable; hover
 or focus that reveals preview chrome invalidates the recording. The setup default raises
-the existing `app-cast` `frameRate` to 30 fps because a 15 fps preview cannot honestly
-produce a 25 fps GIF.
+the existing `app-cast` `frameRate` to 30 fps. GIF output uses a 25 fps logical timeline;
+presentation cadence is measured for status and metadata, but low cadence or presentation
+gaps never reject a preview or destroy an active recording.
 
 Output defaults to `.dsh/design/recordings/<id>/recording.gif` plus versioned
 `recording.json`. Recording is capped at 30 seconds by default (60 seconds maximum),
