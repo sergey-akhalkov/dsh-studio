@@ -58,6 +58,7 @@ export interface TelegramMessage {
   readonly is_topic_message?: boolean
   readonly reply_to_message?: TelegramMessage
   readonly forum_topic_created?: { readonly name: string }
+  readonly reply_markup?: { readonly inline_keyboard?: InlineKeyboard }
 }
 
 /** One inline keyboard button. */

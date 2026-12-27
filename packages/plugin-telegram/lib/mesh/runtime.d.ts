@@ -5,6 +5,8 @@ import { type HubState } from './protocol.js';
 import { type RaftClusterConfig, RaftNode, type RaftPeerEndpoint } from './raft.js';
 import { type MeshPeerEndpoint, type MeshPskConfig, type MeshTlsConfig, MeshTransport } from './raft-transport.js';
 import { type MeshConfig } from './settings.js';
+/** Windows antivirus and readers can briefly lock the destination during replace. */
+export declare function replaceFileWithRetry(replace: (source: string, target: string) => Promise<void>, source: string, target: string): Promise<void>;
 /** Services and credentials supplied by the Host plugin entry. */
 export interface MeshRuntimeOptions {
     readonly nodeId: string;

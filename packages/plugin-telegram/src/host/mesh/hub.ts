@@ -1,5 +1,6 @@
 /** Active elected Hub: single Telegram poller, replicated state driver and outbox sender. */
 
+import { randomUUID } from 'node:crypto'
 import {
   formatOwnerQuote,
   formatTelegramHtml,
@@ -48,15 +49,21 @@ import {
   type InteractionReport,
   type InteractionView,
   interactionKey,
+  isProvisionalSessionTitle,
   type MeshSessionRow,
   type NewDraft,
   type StoredInteraction,
   type StoredOutboxItem,
+  sessionDisplayTitle,
+  sessionFallbackTitle,
+  sessionTitleOf,
   topicKey,
 } from './protocol.js'
 import { MeshRpcError } from './raft-transport.js'
 
 const MAX_TEXT = 3900
+const SILENT_TURN_TEXT = '✅ Turn completed without assistant text.'
+const SILENT_TURN_NOTICE_INTERVAL_MS = 30_000
 
 /** Raised when this process no longer owns a valid leader lease. */
 export class LeaderFencedError extends Error {
@@ -202,6 +209,12 @@ export class Hub {
   private readonly topicCreations = new Map<string, Promise<HubTopic>>()
   private readonly activePolls = new Set<AbortController>()
   private readonly offeredCandidates = new Set<string>()
+  // Completed outbox ids are never re-enqueued; each Hub process needs a fresh offer id.
+  private readonly offerStream = randomUUID()
+  private readonly acceptedTurnEnds = new Map<string, number>()
+  private readonly notifiedTurnEnds = new Map<string, number>()
+  private silentBacklogPruned = false
+  private topicTitlesChecked = false
 
   constructor(private readonly options: HubOptions) {
     this.now = options.now ?? Date.now
@@ -328,11 +341,25 @@ export class Hub {
         if (this.active()) {
           this.assertActive()
           await this.recoverNewTerm()
+          if (!this.topicTitlesChecked) {
+            this.topicTitlesChecked = true
+            void this.refreshProvisionalTopicTitles().catch((error: unknown) => {
+              if (!(error instanceof LeaderFencedError)) {
+                this.options.logger?.warn(
+                  `telegram mesh hub: could not refresh topic titles: ${shortError(error)}`,
+                )
+              }
+            })
+          }
+          if (!this.silentBacklogPruned) {
+            await this.discardSilentTurnBacklog()
+            this.silentBacklogPruned = true
+          }
           const ready = await this.prepareAudience()
           if (ready) await this.expireInteractions()
-          worked = await this.processOneUpdate()
-          if (ready && !worked) worked = await this.processOneEvent()
-          if (ready && !worked) worked = await this.flushOneOutbox()
+          if (await this.processOneUpdate()) worked = true
+          if (ready && (await this.processOneEvent())) worked = true
+          if (ready && (await this.flushOneOutbox())) worked = true
         }
       } catch (error) {
         if (!(error instanceof LeaderFencedError)) {
@@ -357,6 +384,7 @@ export class Hub {
     })
     this.recoveredToken = token
     this.retries.clear()
+    this.topicTitlesChecked = false
   }
 
   private async ensureBotIdentity(): Promise<{ id: number; username?: string }> {
@@ -485,6 +513,25 @@ export class Hub {
     await this.propose({ type: 'outbox.enqueue', items })
   }
 
+  private allowTurnEnd(kind: 'accepted' | 'notified', key: string): boolean {
+    const marks = kind === 'accepted' ? this.acceptedTurnEnds : this.notifiedTurnEnds
+    const now = this.now()
+    const previous = marks.get(key)
+    if (previous !== undefined && now - previous < SILENT_TURN_NOTICE_INTERVAL_MS) return false
+    marks.set(key, now)
+    return true
+  }
+
+  private async discardSilentTurnBacklog(): Promise<void> {
+    const notices = this.state.outbox.filter(
+      (item) => item.kind === 'send' && item.text === SILENT_TURN_TEXT,
+    )
+    if (notices.length <= 1) return
+    const latest = notices.reduce((keep, item) => (item.createdAt > keep.createdAt ? item : keep))
+    const ids = notices.filter((item) => item.id !== latest.id).map((item) => item.id)
+    if (ids.length > 0) await this.propose({ type: 'outbox.discard', ids })
+  }
+
   /**
    * Show newly discovered PCs to the owner as buttons. Only the active, bound Hub
    * offers a candidate, and each candidate is offered once per leadership process.
@@ -532,7 +579,7 @@ export class Hub {
       `cluster-offer:${fresh
         .map((candidate) => candidate.nodeId)
         .sort()
-        .join(',')}`,
+        .join(',')}:${this.offerStream}`,
       lines.join('\n'),
       { priority: 0, replyMarkup: rows },
     )
@@ -581,35 +628,84 @@ export class Hub {
     await this.propose({ type: 'actions.register', actions })
   }
 
+  private async updateTopicTitle(topic: HubTopic, title: string): Promise<HubTopic> {
+    const current = this.state.topics[topicKey(topic.nodeId, topic.sessionId)] ?? topic
+    const threadId = current.threadId
+    if (threadId === undefined || current.title === title) return current
+    if (!isProvisionalSessionTitle(current.sessionId, current.title)) return current
+    try {
+      await this.gated(() =>
+        this.options.telegram.editForumTopic(
+          this.options.chatId,
+          threadId,
+          topicName(current.nodeId, title),
+        ),
+      )
+    } catch (error) {
+      if (error instanceof LeaderFencedError) throw error
+      return current
+    }
+    const updated: HubTopic = { ...current, title }
+    await this.propose({ type: 'topic.bind', topic: updated })
+    return updated
+  }
+
+  private async refreshProvisionalTopicTitles(): Promise<void> {
+    const provisional = Object.values(this.state.topics).filter(
+      (topic) =>
+        topic.threadId !== undefined && isProvisionalSessionTitle(topic.sessionId, topic.title),
+    )
+    if (provisional.length === 0) return
+    for (const topic of provisional) {
+      const oldFallback = `Session ${topic.sessionId.slice(0, 8)}`
+      if (sessionTitleOf(topic.title) === undefined || topic.title === oldFallback) {
+        await this.updateTopicTitle(topic, sessionFallbackTitle(topic.sessionId))
+      }
+    }
+    const nodes = [...new Set(provisional.map((topic) => topic.nodeId))]
+    for (const nodeId of nodes) {
+      let sessions: readonly MeshSessionRow[]
+      try {
+        const listed = await withTimeout(
+          this.connectorCall<{ sessions: readonly MeshSessionRow[] }>(nodeId, 'connector.list', {}),
+          5000,
+        )
+        sessions = listed.sessions
+      } catch {
+        continue
+      }
+      for (const row of sessions) {
+        const topic = this.state.topics[topicKey(nodeId, row.sessionId)]
+        if (topic?.threadId === undefined) continue
+        if (!isProvisionalSessionTitle(row.sessionId, topic.title)) continue
+        const actual = sessionTitleOf(row.title)
+        if (actual !== undefined && !isProvisionalSessionTitle(row.sessionId, actual)) {
+          await this.updateTopicTitle(topic, actual)
+        }
+      }
+    }
+  }
+
   private async ensureTopic(nodeId: string, sessionId: string, title?: string): Promise<HubTopic> {
     const key = topicKey(nodeId, sessionId)
+    const normalized = sessionTitleOf(title)
     const existing = this.state.topics[key]
-    if (existing !== undefined) {
-      if (existing.threadId !== undefined) {
-        if (
-          title !== undefined &&
-          title !== existing.title &&
-          existing.title.startsWith('New session')
-        ) {
-          await this.gated(() =>
-            this.options.telegram.editForumTopic(
-              this.options.chatId,
-              existing.threadId,
-              topicName(nodeId, title),
-            ),
-          ).catch(() => false)
-          const updated: HubTopic = { ...existing, title }
-          await this.propose({ type: 'topic.bind', topic: updated })
-          return updated
-        }
-        return existing
+    if (existing?.threadId !== undefined) {
+      if (
+        normalized !== undefined &&
+        normalized !== existing.title &&
+        isProvisionalSessionTitle(sessionId, existing.title)
+      ) {
+        return await this.updateTopicTitle(existing, normalized)
       }
+      return existing
     }
     const pending = this.topicCreations.get(key)
     if (pending !== undefined) return await pending
     const creation = (async () => {
       this.assertActive()
-      const labelTitle = topicName(nodeId, title ?? `Session ${sessionId.slice(0, 8)}`)
+      const displayTitle = sessionDisplayTitle(sessionId, title)
+      const labelTitle = topicName(nodeId, displayTitle)
       const created = await this.gated(() =>
         this.options.telegram.createForumTopic(this.options.chatId, labelTitle),
       )
@@ -618,7 +714,7 @@ export class Hub {
         nodeId,
         sessionId,
         threadId: created.message_thread_id,
-        title: title ?? `Session ${sessionId.slice(0, 8)}`,
+        title: displayTitle,
         createdAt: this.now(),
       }
       await this.propose({ type: 'topic.bind', topic })
@@ -753,8 +849,11 @@ export class Hub {
     this.assertActive()
     if (update.callback_query !== undefined) {
       const query = update.callback_query
-      await this.answerCallback(query.id)
-      await this.processCallback(query, update.update_id, action as HubCallbackAction)
+      const callback = action as HubCallbackAction
+      const pendingClusterAdd =
+        callback.kind === 'act' && this.state.actions[callback.token]?.kind === 'cluster-add'
+      if (!pendingClusterAdd) await this.answerCallback(query.id)
+      await this.processCallback(query, update.update_id, callback)
       return
     }
     if (update.chat_member !== undefined || update.my_chat_member !== undefined) {
@@ -1186,7 +1285,7 @@ export class Hub {
         const topic = await this.ensureTopic(target.nodeId, target.sessionId, session?.title)
         await this.enqueueMessage(
           `linked:${updateId}`,
-          `🔗 ${session?.archived ? 'Archived session — read-only' : 'Session linked'}: ${session?.title ?? target.sessionId.slice(0, 8)}\nSend text in this topic to continue it.`,
+          `🔗 ${session?.archived ? 'Archived session — read-only' : 'Session linked'}: ${sessionDisplayTitle(target.sessionId, session?.title)}\nSend text in this topic to continue it.`,
           { priority: 0, threadId: topic.threadId },
         )
         return
@@ -1213,6 +1312,7 @@ export class Hub {
       }
       case 'cluster-add': {
         if (this.options.cluster === undefined) {
+          await this.answerCallback(query.id)
           await this.enqueueMessage(
             `cluster-add:${updateId}`,
             'Automatic cluster enrollment is not available on this node.',
@@ -1220,14 +1320,66 @@ export class Hub {
           )
           return
         }
-        let message: string
-        try {
-          message = await this.options.cluster.add(target.nodeId)
-        } catch (error) {
-          this.offeredCandidates.delete(target.nodeId)
-          message = `Could not add ${target.nodeId}: ${shortError(error)}`
+        await this.answerCallback(query.id, `Adding ${target.nodeId}…`)
+        const card = query.message
+        const clicked = `act:${actionToken(target)}`
+        const originalRows = card?.reply_markup?.inline_keyboard ?? []
+        const remainingRows = originalRows
+          .map((row) => row.filter((button) => button.callback_data !== clicked))
+          .filter((row) => row.length > 0)
+        const heading =
+          card?.text?.split('\n\n')[0] ?? 'Found PCs with the Telegram plugin on the LAN:'
+        if (card !== undefined) {
+          try {
+            await this.gated(() =>
+              this.options.telegram.editMessageText(
+                this.options.chatId,
+                card.message_id,
+                `${heading}\n\n⏳ Adding ${target.nodeId} to the cluster…`,
+                { replyMarkup: remainingRows },
+              ),
+            )
+          } catch (error) {
+            if (error instanceof LeaderFencedError) throw error
+            this.options.logger?.warn(
+              `telegram mesh hub: could not show cluster-add progress: ${shortError(error)}`,
+            )
+          }
         }
-        await this.enqueueMessage(`cluster-add:${updateId}`, message, { priority: 0, threadId })
+        let added = false
+        let result: string
+        try {
+          result = await this.options.cluster.add(target.nodeId)
+          added = true
+        } catch (error) {
+          if (error instanceof LeaderFencedError) throw error
+          this.offeredCandidates.delete(target.nodeId)
+          result = `Could not add ${target.nodeId}: ${shortError(error)}`
+        }
+        const markup = added ? remainingRows : originalRows
+        const text = added
+          ? markup.length > 0
+            ? `${heading}\n\n✅ ${result}`
+            : `✅ ${result}`
+          : `${heading}\n\n⚠️ ${result}`
+        if (card === undefined) {
+          await this.enqueueMessage(`cluster-add:${updateId}`, text, { priority: 0, threadId })
+          return
+        }
+        await this.enqueue([
+          {
+            id: `cluster-add:${updateId}:result`,
+            kind: 'edit',
+            chatId: this.options.chatId,
+            messageId: card.message_id,
+            ...(threadId === undefined ? {} : { threadId }),
+            text,
+            replyMarkup: markup,
+            purpose: 'notice',
+            priority: 0,
+            createdAt: this.now(),
+          },
+        ])
         return
       }
       case 'new-workspace': {
@@ -1406,7 +1558,6 @@ export class Hub {
   private async deliverEvent(event: ConnectorEvent): Promise<void> {
     switch (event.kind) {
       case 'session-created': {
-        if (event.title !== undefined) void event.title
         const action: HubAction = {
           kind: 'select-session',
           nodeId: event.nodeId,
@@ -1418,7 +1569,7 @@ export class Hub {
         await this.enqueue([
           this.messageItem(
             `created-notice:${event.id}`,
-            `🆕 New session on ${event.nodeId}: ${event.title ?? `Session ${event.sessionId.slice(0, 8)}`}`,
+            `🆕 New session on ${event.nodeId}: ${sessionDisplayTitle(event.sessionId, event.title)}`,
             { priority: 1, replyMarkup: [[{ text: 'Open', callback_data: `act:${token}` }]] },
           ),
         ])
@@ -1480,9 +1631,17 @@ export class Hub {
         return
       }
       case 'turn-end': {
+        const key = `${event.nodeId}:${event.sessionId}`
         const topic = await this.ensureTopic(event.nodeId, event.sessionId, event.title)
+        const pending = this.state.outbox.some(
+          (item) =>
+            item.text === SILENT_TURN_TEXT &&
+            item.id.startsWith(`done:${event.nodeId}:${event.sessionId}:turn:`),
+        )
+        const allowed = this.allowTurnEnd('notified', key)
+        if (pending || !allowed) return
         await this.enqueue([
-          this.messageItem(`done:${event.id}`, '✅ Turn completed without assistant text.', {
+          this.messageItem(`done:${event.id}`, SILENT_TURN_TEXT, {
             threadId: topic.threadId,
             priority: 1,
           }),
@@ -1698,7 +1857,15 @@ export class Hub {
           if (event.nodeId !== from)
             throw new MeshRpcError('forbidden', 'event nodeId does not match authenticated peer')
         }
-        await this.propose({ type: 'events.ingest', events })
+        const turnSeen = new Set<string>()
+        const kept = events.filter((event) => {
+          if (event.kind !== 'turn-end') return true
+          const key = `${event.nodeId}:${event.sessionId}`
+          if (turnSeen.has(key)) return false
+          turnSeen.add(key)
+          return this.allowTurnEnd('accepted', key)
+        })
+        await this.propose({ type: 'events.ingest', events: kept })
         return { accepted: events.map((event) => event.id) }
       }
       case 'hub.heartbeat':

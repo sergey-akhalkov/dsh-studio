@@ -16,6 +16,7 @@
     { "path": "./packages/plugin-loop-guard" },
     { "path": "./packages/plugin-mcp-lazy" },
     { "path": "./packages/plugin-observability" },
+    { "path": "./packages/plugin-onedev-cli" },
     { "path": "./packages/plugin-openspec" },
     { "path": "./packages/plugin-ponytail" },
     { "path": "./packages/plugin-question-timeout" },

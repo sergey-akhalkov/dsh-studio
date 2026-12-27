@@ -126,7 +126,7 @@ class FakeController implements SessionControllerLike {
   }
 }
 
-function setup() {
+function setup(options: { now?: () => number } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-mesh-connector-'))
   const sessions = new FakeSessions()
   const titles = new Map<string, string>()
@@ -192,7 +192,7 @@ function setup() {
       agentPresets: {
         list: async () => [{ id: 'standard' }, { id: 'broken', broken: 'bad preset' }],
       },
-      now: () => 1000,
+      now: options.now ?? (() => 1000),
     })
   return { dir, sessions, titles, controller, live, cold, coldChild, calls, statePath, make, query }
 }
@@ -212,6 +212,16 @@ describe('mesh Connector', () => {
       { sessionId: 'live-1', title: 'Live task', running: true, archived: false },
       { sessionId: 'cold-1', title: 'Old task', running: false, archived: false },
     ])
+  })
+
+  it('uses a readable fallback label when a session has no title yet', async () => {
+    const { make, sessions, controller } = setup()
+    const sessionId = 'session-8793d514-8bee-4c4d-ad1c-db7fb357b2cb'
+    sessions.map.set(sessionId, new FakeSession(sessionId))
+    controller.rows.push({ sessionId, running: false, updatedAt: 0 })
+    const connector = make()
+    const rows = await connector.listSessions()
+    expect(rows.find((row) => row.sessionId === sessionId)?.title).toBe('Session 8793d514')
   })
 
   it('does not publish a cold session as root when its stored log cannot be read', async () => {
@@ -400,6 +410,39 @@ describe('mesh Connector', () => {
     expect(privateEvents[2]?.text).toBe('boom')
     expect(privateEvents.some((event) => event.nodeId !== 'desk')).toBe(false)
     void sessions
+  })
+
+  it('rate-limits silent turn-end notices per session', () => {
+    let now = 1000
+    const { make, live } = setup({ now: () => now })
+    const connector = make()
+    for (let turn = 1; turn <= 4; turn += 1) {
+      const event = {
+        type: 'turn/end',
+        seq: turn,
+        time: now,
+        data: { turn, reason: { kind: 'completed' } },
+      }
+      live.events.push(event)
+      connector.observeEvent(live, event)
+    }
+    now += 30_001
+    const later = {
+      type: 'turn/end',
+      seq: 5,
+      time: now,
+      data: { turn: 5, reason: { kind: 'completed' } },
+    }
+    live.events.push(later)
+    connector.observeEvent(live, later)
+    const events = (
+      connector as unknown as {
+        store: { events: { kind: string; turn?: number }[] }
+      }
+    ).store.events
+    expect(events.filter((event) => event.kind === 'turn-end').map((event) => event.turn)).toEqual([
+      1, 5,
+    ])
   })
 
   it('queues direct GUI owner prompts once and skips bridge-originated prompts', () => {

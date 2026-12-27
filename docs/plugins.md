@@ -356,6 +356,147 @@ in-app login UI, account-switch UI, persistent external-shell PATH or system-`gh
 domain-specific wrappers, MCP composition, and automatic extension installation are deferred.
 To disable the bundle, disable `dsh-studio-github-cli` in the profile patch.
 
+## OneDev CLI
+
+[`packages/plugin-onedev-cli`](../packages/plugin-onedev-cli) is the Host-only OneDev CLI workflow
+bundle. Its `dsh-studio-onedev-cli` row is enabled by default and registers three tools plus the
+on-demand `onedev-cli` skill:
+
+| Tool         | Purpose                                                                                                                                                                                                                                                                                                            |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `tod_status` | Reports the selected executable (configured, managed, or PATH fallback), its version and source, managed freshness, managed/system copies, and a sanitized tod configuration projection from the tod config file. It stays callable when no executable is available and never returns tokens or raw config output. |
+| `tod_help`   | Reads Cobra help from the installed executable for a command path using the `--help` flag form without running that command. Results page by UTF-8 byte offset/limit and the cache is keyed by executable path/version and command.                                                                                |
+| `tod_run`    | Runs explicit argv without the `tod` name and without a shell. It enforces workspace-relative `cwd`, deadlines, bounded combined output, cancellation, the write policy, and the tod-specific exclusions.                                                                                                          |
+
+The skill is the capability map: projects, issues, pull requests and reviews, code comments,
+builds/logs/reports, local branch stacks, query descriptions, pagination, configuration onboarding,
+and recovery after an uncertain write. It teaches help-first flag discovery and explicit project
+targeting with `--project` or qualified references such as `PROJ-123`.
+
+### Managed runtime and PATH
+
+The managed copy comes from the official OneDev project at <https://code.onedev.io/onedev/tod>. The
+plugin resolves the newest stable `vX.Y.Z` tag from the OneDev tag API
+(`https://code.onedev.io/~api/repositories/1076/tags`), downloads the matching plain binary and
+`.sha256` file from the official public site (`~sites/public/<platform>-<arch>/tod[.exe]`), verifies
+the SHA-256 digest, bounds the download size, probes `tod version`, and activates immutable version
+directories with an atomic record, a cross-process lock, retained last-good/previous versions,
+leases for in-use versions, and deferred cleanup for locked Windows binaries. Interrupted staging
+never activates. The per-user cache is `%LOCALAPPDATA%\dsh-studio\onedev-cli` on Windows,
+`~/Library/Caches/dsh-studio/onedev-cli` on macOS, and `$XDG_CACHE_HOME/dsh-studio/onedev-cli` or
+`~/.cache/dsh-studio/onedev-cli` elsewhere. The public site serves only the current binary, not
+version-addressed downloads.
+
+`pathMode: process` prepends the activated managed executable directory to the DSH process PATH
+only while that instance owns it. Newly spawned DSH children can therefore use the managed copy.
+Concurrent plugin instances share ownership and disposal preserves unrelated PATH edits. The setup
+never edits user PATH or shell startup files, never touches an existing system/package-manager
+`tod`, and gives no new environment to already-running external terminals. `pathMode: none` leaves
+PATH alone.
+
+An explicit `executable` override is probed and used instead of managed selection; an invalid
+override fails clearly. Without it, selection prefers the verified managed runtime, then a probed
+PATH copy (excluding the managed cache) as a reported fallback. With neither, `tod_status` returns
+diagnostics and guidance while `tod_help`/`tod_run` fail clearly. “Current” means convergence to the
+latest successfully verified stable tag when network and storage permit; a fresh offline machine
+with no copy cannot install.
+
+### Configuration and credentials
+
+The plugin uses only the owner's `~/.config/tod/config`. For every child it creates, including
+version probes, status, help, and `tod_run`, it removes inherited `ONEDEV_SERVER_URL`,
+`ONEDEV_ACCESS_TOKEN`, and `ONEDEV_TRUST_CERTS_FILE` (any `ONEDEV_*` name, case-insensitively) and
+pins `XDG_CONFIG_HOME` to the owner's `<home>/.config`, because `tod` normally prefers
+`$XDG_CONFIG_HOME/tod/config`. The Host environment is not changed globally, and an existing
+config in another XDG location is neither read nor migrated.
+
+`tod_status` runs fixed read-only checks: the selected executable's `config get` output (upstream
+masks the token; the plugin parses only allowlisted server URL, token-present, trust-certs-present,
+and config-path fields and never returns the masked value), then `get-login-name` when a server and
+token are configured. The projection returns only runtime selection/freshness, a normalized
+http(s) server origin, login name when verified, config path, token/trust-certs booleans, a
+credential-storage category, and a fixed diagnostic message. It distinguishes missing
+configuration, invalid credentials (for example HTTP 401), network failure, unknown failures, and
+an unavailable runtime, and never forwards raw tod stdout/stderr or authentication transcripts.
+`tod` stores its access token as plaintext in its config file (mode 0600 where supported); the
+plugin reports that storage category and never copies the token into DSH configuration, tool
+arguments, results, or diagnostics.
+
+When configuration is missing or invalid, status includes an owner-terminal command built from the
+selected executable and the same config selection: on POSIX systems
+`env XDG_CONFIG_HOME="$HOME/.config" '<tod>' config set`, and on Windows a PowerShell block that
+saves, sets, and restores `XDG_CONFIG_HOME` around `& '<tod>' config set`. The owner completes the
+interactive prompts (`server-url`, `access-token`, optional `trust-certs-file`); upstream's token
+prompt uses visible input. The plugin never runs configuration, never asks for a token in chat,
+and does not create a second credential store. `config set`, `config get`, and `config path` stay
+owner-operated through the runner.
+
+### Execution, write policy, and limits
+
+`tod_run` executes the fixed selected absolute executable with argv and no shell, closes stdin,
+clears ambient OneDev overrides, pins the config location, disables Git prompts/pagers/editors for
+local tod operations, and does not expose an arbitrary environment map, executable, server, token,
+or approval flag. `tod_help` supplies the installed version's syntax using `--help`; it never
+invokes the config-validating `tod help <command>` form. The root command inventory comes from
+Cobra's `Available Commands:` sections; aliases, hidden commands, and commands absent from
+installed help are not treated as built-ins.
+
+The entire `config` family is blocked in every policy. All `tod download` commands are also
+blocked: upstream attaches the configured access token to the resource URL and follows redirects,
+so downloads remain owner-terminal operations. Unknown top-level commands are refused as
+unverified; argv must start with a command rather than leading global flags (only a single root
+`--help` or `-h` is accepted), and flags before the subcommand path is complete are refused so
+credential and write classification applies. Reviewed canonical tod paths are classified as reads
+(list/get/diagnostics, stack list/view, and `get-unit-test-report` in both forms, which prints
+report or artifact bytes to stdout) or writes (creates, edits, comments, reviews, merges,
+checkouts, build run/cancel, `build check-spec`, stack mutations, code-comment replies/resolution).
+Unknown subcommands or flag shapes are never reads; aliases from source (`show`, `restack`,
+`request-for-changes`) and commands documented only on upstream main are not registry entries and
+remain unknown.
+
+| Field            | Default                   | Meaning                                                                                                                              |
+| ---------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `autoInstall`    | `true`                    | Acquire a managed runtime when none is present                                                                                       |
+| `autoUpdate`     | `true`                    | Refresh an existing managed runtime                                                                                                  |
+| `refreshHours`   | `6`                       | Successful-check interval with jitter and bounded failure backoff                                                                    |
+| `executable`     | unset                     | Probed explicit override; disables managed selection/update for the row                                                              |
+| `cacheDir`       | platform-derived          | Machine-local cache override                                                                                                         |
+| `pathMode`       | `process`                 | `process` prepends only later DSH children; `none` leaves PATH unchanged                                                             |
+| `writePolicy`    | `allow` in setup defaults | `allow` runs verified built-ins; `ask` asks DSH approval for writes/unclassified; `deny` allows only conservatively classified reads |
+| `timeoutMs`      | `120000`                  | Default per-call deadline; hard maximum `900000`                                                                                     |
+| `maxOutputBytes` | `32768`                   | Default combined returned output; hard capture/return maximum `262144`                                                               |
+
+The default `allow` supports dense OneDev work (the setup already grants shell access). Under
+`ask`, the plugin returns a DSH pre-execute `ask` for mutations and unclassified operations and a
+monotonic guard repeats hard exclusions and fails closed if verification did not run. DSH approval
+may be answered by a human or machine; `never` and missing answerers fail closed. A human-only
+confirmation cannot be guaranteed in approval-disabled sessions, and this wrapper is a safer
+interface, not a security boundary against unrestricted shell access, direct `tod` calls, or
+malicious repository content.
+
+Execution resolves `ctx.sandboxPolicy` with the calling session and parent execution, then calls
+`ctx.sandbox.confine`; if a confined policy has no usable provider the call is refused before
+spawn. `danger-full-access` bypasses confinement and is reported as such. The executor enforces its
+own deadline, captures a head prefix within one combined hard cap while draining excess output
+without killing a command, reports observed/returned byte counts and per-stream truncation, and
+reports timeout/cancellation with possible remote or local side effects; it never retries an
+uncertain mutation. Raw output is not persisted by default. Text that looks like binary or a
+truncated JSON prefix is returned as bounded text, not a parsed or lossless artifact.
+
+### Lifecycle and limitations
+
+Disposal unregisters the tools/listeners/guard/provider, cancels timers, downloads, and active
+subprocesses through the lifecycle signal, clears help state, releases leases and locks, removes
+only this instance's PATH contribution, and retains installed binaries and the owner's
+configuration. A Client settings page, private in-app configuration UI, extra account or server
+switching, persistent external-shell PATH, system-`tod` updates, and MCP composition are out of
+scope. The public site is mutable and unversioned: checksums come from the same origin and are
+transfer-consistency checks, not independent signatures, and a previously retained version cannot
+be re-downloaded once upstream replaces it. A working tod also requires a compatible OneDev server
+(tod 4.6.1 reports a minimum of 17.2.9+). Direct `tod` use through PATH does not inherit the
+runner's policy, environment clearing, or config pinning. To disable the bundle, disable
+`dsh-studio-onedev-cli` in the profile patch.
+
 ## Session retrospective
 
 [`packages/plugin-session-retro`](../packages/plugin-session-retro) is the opt-in session

@@ -198,6 +198,20 @@
     writePolicy: allow
     timeoutMs: 120000
     maxOutputBytes: 32768
+# OneDev CLI is enabled so every session has a managed tod and the tod_status,
+# tod_help, and tod_run tools. The complete config is restated because a setup
+# patch replaces the whole object. Plugin calls ignore ONEDEV_* overrides and
+# read only ~/.config/tod/config; PATH applies only to later DSH children, and
+# system tod and external terminals stay untouched.
+- id: dsh-studio-onedev-cli
+  config:
+    autoInstall: true
+    autoUpdate: true
+    refreshHours: 6
+    pathMode: process
+    writePolicy: allow
+    timeoutMs: 120000
+    maxOutputBytes: 32768
 # The Telegram plugin is enabled so a fresh PC can be found on the LAN by an
 # already configured cluster. Without Telegram credentials it only advertises
 # itself and waits; the owner adds it from the configured Hub in Telegram.

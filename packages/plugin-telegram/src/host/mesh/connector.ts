@@ -31,6 +31,7 @@ import type {
   MeshSessionRow,
   MeshWorkspace,
 } from './protocol.js'
+import { sessionDisplayTitle, sessionTitleOf } from './protocol.js'
 import { MeshRpcError } from './raft-transport.js'
 
 interface ColdSnapshot {
@@ -160,6 +161,7 @@ export class Connector {
   readonly label: string
   readonly interactions: ConnectorInteractions
   private store: ConnectorStoreShape
+  private readonly silentTurnNotices = new Map<string, number>()
   private ticking = false
   private stopped = false
 
@@ -249,7 +251,7 @@ export class Connector {
   private titleOf(sessionId: string): string | undefined {
     const live = this.options.sessions?.get(sessionId)
     if (live === undefined) return undefined
-    return this.options.sessionTitle?.get(live)?.title
+    return sessionTitleOf(this.options.sessionTitle?.get(live)?.title)
   }
 
   private coldSession(sessionId: string, snapshot: ColdSnapshot): SessionLike {
@@ -311,7 +313,7 @@ export class Connector {
       }
       rows.push({
         sessionId: item.sessionId,
-        title: title ?? `Session ${item.sessionId.slice(0, 8)}`,
+        title: sessionDisplayTitle(item.sessionId, title),
         running: item.running === true,
         archived: archived.has(item.sessionId),
         ...(cwd === undefined ? {} : { cwd }),
@@ -526,7 +528,7 @@ export class Connector {
   /** Capture root-session assistant output, errors, empty-turn completions and creation notices. */
   observeEvent(session: SessionLike, event: SessionEventLike): void {
     if (this.stopped || !isRootSession(session)) return
-    const title = this.options.sessionTitle?.get(session)?.title
+    const title = sessionTitleOf(this.options.sessionTitle?.get(session)?.title)
     const prompt = ownerPromptMessageOf(event, 'mesh-')
     if (prompt !== undefined) {
       if (!this.options.workspaceRegistry?.archivedSessionIds.includes(session.id)) {
@@ -573,17 +575,22 @@ export class Connector {
           createdAt: event.time,
         })
       } else if (assistantTextMessageOfTurn(session.snapshotEvents(), end.turn) === undefined) {
-        this.enqueue({
-          id: `${this.nodeId}:${session.id}:turn:${end.turn}:done`,
-          nodeId: this.nodeId,
-          kind: 'turn-end',
-          sessionId: session.id,
-          seq: event.seq,
-          text: 'Turn completed.',
-          turn: end.turn,
-          ...(title === undefined ? {} : { title }),
-          createdAt: event.time,
-        })
+        const now = this.options.now?.() ?? Date.now()
+        const previous = this.silentTurnNotices.get(session.id)
+        if (previous === undefined || now - previous >= 30_000) {
+          this.silentTurnNotices.set(session.id, now)
+          this.enqueue({
+            id: `${this.nodeId}:${session.id}:turn:${end.turn}:done`,
+            nodeId: this.nodeId,
+            kind: 'turn-end',
+            sessionId: session.id,
+            seq: event.seq,
+            text: 'Turn completed.',
+            turn: end.turn,
+            ...(title === undefined ? {} : { title }),
+            createdAt: event.time,
+          })
+        }
       }
     }
   }
@@ -592,7 +599,7 @@ export class Connector {
   sessionStarted(session: SessionLike): void {
     if (this.stopped || !isRootSession(session)) return
     if (session.snapshotEvents().some((event) => event.type === 'session/end-seed')) return
-    const title = this.options.sessionTitle?.get(session)?.title
+    const title = sessionTitleOf(this.options.sessionTitle?.get(session)?.title)
     this.enqueue({
       id: `${this.nodeId}:${session.id}:created`,
       nodeId: this.nodeId,
