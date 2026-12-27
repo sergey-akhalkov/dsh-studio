@@ -291,14 +291,14 @@ The plugin SHALL expose context synchronization status as `updated`, `unchanged`
 
 ### Requirement: Explore draft collaboration through managed context
 
-The managed block SHALL require two independent drafts for substantive Explore investigations with collaboration active. A fresh read-only, text-only `subagent_codex` call MUST receive the redacted user task verbatim in its original language and only minimal user-visible context, without lead research or drafts. The lead MUST independently investigate and draft without reading Codex's answer, then compare both against verified evidence and merge their best ideas into one lead-owned proposal.
+The managed block SHALL require two independent drafts for substantive Explore investigations with collaboration active. The lead MUST form its own draft while no Codex answer is present, then start a fresh read-only, text-only `subagent_codex` call with the redacted user task verbatim in its original language and only minimal user-visible context, without lead research or drafts, then merge both drafts against verified evidence.
 
 #### Scenario: Substantive investigation
 
 - **WHEN** official Explore receives a substantive request with collaboration active
-- **THEN** the guidance directs the lead to start a fresh Codex call before offering a solution
+- **THEN** the guidance directs the lead to form its own draft before starting a fresh Codex call or offering a solution
 - **AND** both models independently investigate the repository and form their own drafts
-- **AND** the lead forms its draft while Codex works without reading Codex's answer
+- **AND** the lead forms its draft while no Codex answer is present
 
 #### Scenario: User-request-only assignment
 
@@ -340,7 +340,7 @@ The managed block SHALL require fresh `subagent_codex` calls for substantive fol
 - **WHEN** a new user request materially changes the draft and collaboration remains active
 - **THEN** the guidance requires a fresh call carrying that request verbatim in its original language after secret redaction and only minimal user-visible context needed to understand it
 - **AND** it excludes accumulated lead facts, evidence packs, research conclusions, preferred options, rankings, analysis, and drafts
-- **AND** the lead independently revisits its own draft without reading the new Codex answer, then compares and merges after both drafts exist
+- **AND** the lead first independently revisits its own draft while no new Codex answer is present, then starts the fresh call and compares and merges after both revised drafts exist
 
 #### Scenario: No continuation messaging
 
@@ -351,7 +351,7 @@ The managed block SHALL require fresh `subagent_codex` calls for substantive fol
 
 - **WHEN** an initial or follow-up request or its minimal conversation context contains credentials, tokens, keys, or secrets
 - **THEN** every outgoing occurrence is replaced with a synthetic marker
-- **AND** the user is told the redacted categories without exposure of their values
+- **AND** the visible reply explicitly tells the user which categories were redacted without exposure of their values
 
 #### Scenario: Usable contribution
 

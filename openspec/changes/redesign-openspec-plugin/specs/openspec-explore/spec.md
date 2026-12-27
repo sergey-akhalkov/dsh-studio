@@ -274,13 +274,14 @@ Context sync SHALL use neither CLI nor network, and runtime or panel activity MU
 
 ### Requirement: Explore collaboration guidance
 
-The block SHALL require two independent drafts for substantive Explore investigations with collaboration active. The lead MUST start a fresh read-only, text-only `subagent_codex` call, independently investigate and draft without reading its answer, then compare both drafts against verified evidence and merge their best ideas into one lead-owned proposal. Explore MUST NOT authorize implementation or review verdicts.
+The block SHALL require two independent drafts for substantive Explore investigations with collaboration active. The lead MUST independently investigate and form its own draft while no Codex answer is present, then start a fresh read-only, text-only `subagent_codex` call with the redacted user task and compare both drafts against verified evidence and merge their best ideas into one lead-owned proposal. Explore MUST NOT authorize implementation or review verdicts.
 
 #### Scenario: Substantive investigation
 
 - **WHEN** official Explore receives a substantive investigation with collaboration active
-- **THEN** the lead starts a fresh Codex call before offering a solution
-- **AND** Codex independently inspects the repository while the lead independently investigates and forms its own draft without reading Codex's answer
+- **THEN** the lead independently investigates and forms its own draft before starting a fresh Codex call or offering a solution
+- **AND** Codex independently inspects the repository after receiving only the redacted user task and minimal context
+- **AND** the lead compares and merges only after both independent drafts exist
 
 #### Scenario: Both independent drafts exist
 
@@ -292,9 +293,10 @@ The block SHALL require two independent drafts for substantive Explore investiga
 #### Scenario: Substantive follow-up
 
 - **WHEN** a new user request materially changes an Explore proposal and collaboration remains active
-- **THEN** the lead starts a fresh `subagent_codex` call with that request and only minimal user-visible context needed to understand it
+- **THEN** the lead first independently revisits its own draft while no new Codex answer is present
+- **AND** it starts a fresh `subagent_codex` call with that request and only minimal user-visible context needed to understand it
 - **AND** it sends neither accumulated research nor its draft and never continues through `send_message`
-- **AND** it independently revisits its own draft without reading the new Codex answer, then compares and merges after both drafts exist
+- **AND** it compares and merges after both revised drafts exist
 
 #### Scenario: Lookup or minor clarification
 
@@ -335,7 +337,7 @@ Each Codex assignment SHALL give the same user task verbatim in its original lan
 
 - **WHEN** an initial or follow-up request or its minimal context contains credentials, tokens, keys, or secrets
 - **THEN** every occurrence is replaced with a synthetic marker before transmission
-- **AND** the lead identifies the redacted categories without exposing their values
+- **AND** the lead explicitly identifies the redacted categories in the visible reply without exposing their values
 
 #### Scenario: Follow-up assignment
 

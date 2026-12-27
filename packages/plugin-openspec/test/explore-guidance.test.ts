@@ -12,11 +12,18 @@ describe('managed Explore guidance asset', () => {
     expect(guidance).toContain(
       'research conclusions, preferred options, rankings, analysis, or draft',
     )
-    expect(guidance).toContain('While Codex works, do your own independent investigation')
+    expect(guidance).toContain(
+      'First do your own repository investigation and form your own draft with no Codex answer in the conversation',
+    )
+    expect(guidance).toContain('do not start the Codex call until that draft exists')
+    expect(guidance).toContain('While Codex works, keep checking your own evidence independently')
     expect(guidance).toContain('Merge the drafts')
     expect(guidance).toContain('After both independent drafts exist')
     expect(guidance).toContain('Pure fact lookups and minor clarifications')
-    expect(guidance).toContain('A substantive follow-up starts a fresh `subagent_codex` call')
+    expect(guidance).toContain(
+      'For a substantive follow-up, first revisit your own draft independently with no new Codex answer in the conversation',
+    )
+    expect(guidance).toContain('Compare only after both revised drafts exist')
     expect(guidance).toContain('Never continue through `send_message`')
     expect(guidance).toContain(
       'Do not reference, quote, or summarize your earlier proposal, adopted ideas, or draft',
@@ -38,6 +45,12 @@ describe('managed Explore guidance asset', () => {
     expect(guidance).toContain('Do not start implementation during Explore')
     expect(guidance).toContain(
       'If Codex is unavailable, fails, times out, or returns no usable answer',
+    )
+    expect(guidance).toContain(
+      'In your visible reply, explicitly identify which categories were redacted before the call',
+    )
+    expect(guidance).toContain(
+      'saying only that a value is unchanged or not discussed is not enough',
     )
   })
 
@@ -66,6 +79,7 @@ describe('managed Explore guidance asset', () => {
     expect(guidance).toContain('hidden `#am-source` element')
     expect(guidance).toContain('prototype scratch file, screenshot, verification script')
     expect(guidance).toContain('never write them to OS temp directories')
+    expect(guidance).toContain('point their temp and profile directories under')
     expect(guidance).toContain('`--no-open`')
     expect(guidance).toContain(
       'Prototype-authored scripts, event handlers, external resources, network requests, persistence, and real actions are forbidden',
