@@ -446,6 +446,27 @@ from this design.
   `d8088fc0b`. The live profile was not modified and no release was performed. Archive still
   requires the authorized review step.
 
+### Independent review and final integration verification (2026-12-27)
+
+- Independent read-only Codex reviews through `subagent_codex` ran in four rounds. Round 1 requested
+  fixes for DSH schema validation, argument-flag policy bypasses, `gh_help` alias/extension
+  dispatch, macOS ZIP extraction, auth projection states and credential-source paths, version
+  leases during retention, and Windows PowerShell login quoting. Round 2 found leading global flags
+  could bypass command policy; round 3 found flags before a subcommand could change the effective
+  command. Round 4 returned `VERDICT: APPROVE` on commit `76ca8ce1d` with no P0/P1 findings.
+- The local branch was replayed onto `origin/main` (`v11.0.0-rc34`). Duplicate Telegram commits were
+  dropped because `origin/main` already contained the identical upstream patch plus later Telegram
+  work; all GitHub CLI commits and the local weekly-cleanup archive commit were preserved. The
+  pre-integration local tree remains on the local backup branch `backup/github-cli-pre-integration`;
+  commit hashes cited in the earlier bullets above are pre-integration hashes.
+- On `76ca8ce1d`, `DSH_SKIP_UPDATE=1 pnpm verify:changed` exited 0: 240 test files passed, 4290
+  tests passed and 3 were skipped; `gen:check` matched 844 generated files and `validate:repo`
+  scanned 1881 files without problems. The narrow plugin suite passed 13 files and 95 tests.
+  `openspec validate add-github-cli-plugin --strict` passed, all 27 main specs passed ordinary
+  validation, and the change's main spec was already synced.
+- The live profile was not modified before release. Release, dogfood, rollout, and live verification
+  remained pending under the owner's explicit follow-up authorization.
+
 ## Deferred work
 
 Track Client settings, private in-app login, account-switch UI, persistent external-shell PATH,
