@@ -35,6 +35,31 @@
 # `disabled: false` and lists its own servers (see docs/lazy-mcp.md).
 - id: dsh-studio-mcp-lazy
   disabled: true
+# Computer Use recording captures the visible DSH preview through Windows
+# Graphics Capture. The preview must supply enough source frames for a 25 fps
+# GIF, so its app-cast owner default is 30 fps. Profile overrides still win.
+- id: app-cast
+  config:
+    frameRate: 30
+    resizeSettleMs: 120
+    maxWindowsPerSession: 3
+    minWindowSize: 80
+    idleTimeoutMs: 60000
+    turnEndTimeoutMs: 10000
+    helperTimeoutMs: 10000
+    connectTimeoutMs: 10000
+    reconnectDelayMs: 1000
+- id: dsh-studio-computer-use-recorder
+  config:
+    maxDurationSeconds: 30
+    maxOutputBytes: 20000000
+    maxOutputLongEdge: 1440
+    maxConcurrentRecordings: 2
+    maxStagingBytes: 1073741824
+    maxCapturePixels: 8294400
+    preflightTimeoutMs: 10000
+    finalizationTimeoutMs: 120000
+    maxEncodeAttempts: 18
 # The memory export is on by default and writes every bank into a dedicated
 # private Git repository. A configuration patch replaces the whole object, so
 # the connection keys are restated with it. The directory and remote are

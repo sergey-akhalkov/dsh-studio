@@ -5,6 +5,7 @@
     { "path": "./packages/plugin-answer-page" },
     { "path": "./packages/plugin-backlog" },
     { "path": "./packages/plugin-coordinator" },
+    { "path": "./packages/plugin-computer-use-recorder" },
     { "path": "./packages/plugin-dependencies" },
     { "path": "./packages/plugin-exploratory-testing" },
     { "path": "./packages/plugin-github-cli" },

@@ -13,6 +13,8 @@
     - id: dsh-studio-backlog
       name: "@dsh-studio/plugin-backlog"
       disabled: true
+    - id: dsh-studio-computer-use-recorder
+      name: "@dsh-studio/plugin-computer-use-recorder"
     - id: dsh-studio-coordinator
       name: "@dsh-studio/plugin-coordinator"
     - id: dsh-studio-dependencies
@@ -137,6 +139,28 @@
   config:
     defaultEnabled: true
     maxTasks: 256
+- id: app-cast
+  config:
+    frameRate: 30
+    resizeSettleMs: 120
+    maxWindowsPerSession: 3
+    minWindowSize: 80
+    idleTimeoutMs: 60000
+    turnEndTimeoutMs: 10000
+    helperTimeoutMs: 10000
+    connectTimeoutMs: 10000
+    reconnectDelayMs: 1000
+- id: dsh-studio-computer-use-recorder
+  config:
+    maxDurationSeconds: 30
+    maxOutputBytes: 20000000
+    maxOutputLongEdge: 1440
+    maxConcurrentRecordings: 2
+    maxStagingBytes: 1073741824
+    maxCapturePixels: 8294400
+    preflightTimeoutMs: 10000
+    finalizationTimeoutMs: 120000
+    maxEncodeAttempts: 18
 - id: dsh-studio-hindsight
   config:
     serverMode: self-hosted

@@ -1,0 +1,26 @@
+import { type EncodeRequest, type EncodeResult, type Encoder, type EncoderCandidate, type PreviewRect, type RecordingConfig } from './contracts.js';
+export declare function candidateLadder(sourceWidth: number, sourceHeight: number, maxLongEdge: number, maxAttempts: number): EncoderCandidate[];
+export declare function buildCaptureArgs(hwnd: string, cropInput: PreviewRect, stagePath: string, config: RecordingConfig): string[];
+export declare function buildY4mArgs(stagePath: string, width: number, height: number): string[];
+export declare function parseFfmpegDurationMs(stderr: string): number | undefined;
+export declare function probeStageDurationMs(runner: {
+    run(file: string, args: string[], options?: {
+        timeoutMs?: number;
+    }): Promise<{
+        stderr: string;
+    }>;
+}, ffmpeg: string, stagePath: string): Promise<number | undefined>;
+export declare function buildGifskiArgs(outputPath: string, width: number, height: number, quality: number): string[];
+export interface ParsedGif {
+    width: number;
+    height: number;
+    imageBlocks: number;
+    durationMs: number;
+    loopCount: number | null;
+    complete: boolean;
+}
+/** Minimal complete GIF parser used to reject truncated or mismatched candidates without another runtime. */
+export declare function parseGif(buffer: Buffer): ParsedGif;
+export declare class NativeEncoder implements Encoder {
+    encode(request: EncodeRequest): Promise<EncodeResult>;
+}

@@ -1,0 +1,391 @@
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, expect, it } from 'vitest'
+import { resolveConfig } from '../src/host/config.js'
+import {
+  buildCaptureArgs,
+  buildGifskiArgs,
+  buildY4mArgs,
+  candidateLadder,
+  parseFfmpegDurationMs,
+  parseGif,
+} from '../src/host/media.js'
+import { choosePreview, previewHealthy } from '../src/host/preview.js'
+import { RecordingManager } from '../src/host/recording.js'
+import { ReportStore } from '../src/host/report-store.js'
+import { createRecorderSkillProvider } from '../src/host/skill.js'
+import type {
+  EncodeRequest,
+  Encoder,
+  NativeLocator,
+  ProcessRunner,
+  RuntimeProvider,
+  SpawnedProcess,
+} from './helpers.js'
+
+function gifBytes(frames = 2, delayCs = 4, width = 1, height = 1): Buffer {
+  const parts: Buffer[] = []
+  parts.push(Buffer.from('GIF89a', 'ascii'))
+  const lsd = Buffer.alloc(7)
+  lsd.writeUInt16LE(width, 0)
+  lsd.writeUInt16LE(height, 2)
+  lsd[4] = 0x80
+  parts.push(lsd, Buffer.from([0, 0, 0, 255, 255, 255]))
+  for (let i = 0; i < frames; i += 1) {
+    const gce = Buffer.alloc(8)
+    gce[0] = 0x21
+    gce[1] = 0xf9
+    gce[2] = 4
+    gce.writeUInt16LE(delayCs, 4)
+    parts.push(gce)
+    const image = Buffer.alloc(15)
+    image[0] = 0x2c
+    image.writeUInt16LE(0, 1)
+    image.writeUInt16LE(0, 3)
+    image.writeUInt16LE(width, 5)
+    image.writeUInt16LE(height, 7)
+    image[9] = 0
+    image[10] = 2
+    image[11] = 2
+    image[12] = 0x44
+    image[13] = 0x01
+    image[14] = 0
+    parts.push(image)
+  }
+  parts.push(Buffer.from([0x3b]))
+  return Buffer.concat(parts)
+}
+
+function report(now: number, overrides: Record<string, unknown> = {}) {
+  return {
+    protocol: 1 as const,
+    rendererId: 'renderer-1',
+    sessionId: 'session-1',
+    documentVisible: true,
+    window: {
+      screenX: 0,
+      screenY: 0,
+      outerWidth: 1200,
+      outerHeight: 800,
+      innerWidth: 1200,
+      innerHeight: 800,
+      dpr: 1,
+    },
+    previews: [
+      {
+        selector: 'preview-1',
+        label: 'Demo · Window',
+        rect: { x: 100, y: 100, width: 640, height: 360 },
+        visible: true,
+        chromeHidden: true,
+        occluded: false,
+        streaming: true,
+        presentedFps: 30,
+        maxGapMs: 33,
+        sampleMs: 2500,
+      },
+    ],
+    observedAt: now,
+    ...overrides,
+  }
+}
+
+class FakeProcess implements SpawnedProcess {
+  readonly pid = 1234
+  readonly stdin = {
+    write: () => true,
+    end: () => {
+      this.finish(0)
+    },
+  } as unknown as NodeJS.WritableStream
+  readonly stdout = null
+  readonly stderr = null
+  readonly exited: Promise<{
+    code: number | null
+    signal: NodeJS.Signals | null
+    stderr: string
+    timedOut: boolean
+  }>
+  #resolve: (value: {
+    code: number | null
+    signal: NodeJS.Signals | null
+    stderr: string
+    timedOut: boolean
+  }) => void = () => undefined
+
+  constructor(stagePath: string) {
+    this.exited = new Promise((resolve) => {
+      this.#resolve = resolve
+    })
+    void writeFile(stagePath, Buffer.from('stage')).catch(() => undefined)
+  }
+
+  finish(code: number | null): void {
+    this.#resolve({ code, signal: null, stderr: '', timedOut: false })
+  }
+
+  kill(): void {
+    this.finish(null)
+  }
+}
+
+async function makeHarness() {
+  const workspace = await mkdtemp(join(tmpdir(), 'recorder-test-'))
+  const reports = new ReportStore()
+  let now = 10_000
+  const fakeProcess = { current: undefined as FakeProcess | undefined }
+  let encoderRequest: EncodeRequest | undefined
+  const runner: ProcessRunner = {
+    spawn(_file, args) {
+      fakeProcess.current = new FakeProcess(args[args.length - 1]!)
+      return fakeProcess.current
+    },
+    async run() {
+      return { code: 0, signal: null, stderr: '', timedOut: false }
+    },
+  }
+  const runtime: RuntimeProvider = {
+    platform: 'win32',
+    async resolve() {
+      return { ffmpeg: 'ffmpeg.exe', gifski: 'gifski.exe' }
+    },
+  }
+  const locator: NativeLocator = {
+    async listWindows() {
+      return [
+        {
+          hwnd: '4242',
+          title: 'DeepSeek Harness',
+          className: 'Chrome_WidgetWin_1',
+          processId: 1,
+          executablePath: process.execPath,
+          clientX: 0,
+          clientY: 0,
+          clientWidth: 1400,
+          clientHeight: 900,
+          visible: true,
+          minimized: false,
+        },
+      ]
+    },
+  }
+  const encoder: Encoder = {
+    async encode(request) {
+      encoderRequest = request
+      const gif = gifBytes(2, 4, request.sourceWidth, request.sourceHeight)
+      await writeFile(request.outputPath, gif)
+      return {
+        bytes: gif.length,
+        width: request.sourceWidth,
+        height: request.sourceHeight,
+        durationMs: request.expectedDurationMs,
+        imageBlocks: 2,
+        attempts: [
+          {
+            width: request.sourceWidth,
+            height: request.sourceHeight,
+            quality: 100,
+            bytes: gif.length,
+            accepted: true,
+          },
+        ],
+      }
+    },
+  }
+  reports.ingest(report(now) as never, now)
+  const config = resolveConfig({ maxDurationSeconds: 30 })
+  const manager = new RecordingManager({
+    config,
+    reports,
+    locator,
+    runtime,
+    runner,
+    encoder,
+    now: () => now,
+    sleep: async (ms) => {
+      now += ms
+    },
+    workingDirectory: () => workspace,
+    version: 'test',
+    dshVersion: 'test',
+  })
+  const agent = {
+    id: 'session-1',
+    session: { id: 'session-1', header: { cwd: workspace } },
+  } as never
+  return {
+    manager,
+    reports,
+    workspace,
+    fakeProcess,
+    agent,
+    getEncoderRequest: () => encoderRequest,
+  }
+}
+
+describe('recorder config and preview selection', () => {
+  it('validates defaults and rejects limit increases', () => {
+    const config = resolveConfig({})
+    expect(config.maxOutputBytes).toBe(20_000_000)
+    expect(config.maxDurationSeconds).toBe(30)
+    expect(() => resolveConfig({ maxOutputBytes: 20_000_001 })).toThrow()
+    expect(() => resolveConfig({ maxDurationSeconds: 61 })).toThrow()
+  })
+
+  it('requires an explicit target when several previews are eligible', () => {
+    const store = new ReportStore()
+    const first = report(1000) as never as Parameters<ReportStore['ingest']>[0]
+    const second = structuredClone(first.previews[0]!)
+    second.selector = 'preview-2'
+    second.label = 'Other · Window'
+    first.previews.push(second)
+    store.ingest(first, 1000)
+    expect(previewHealthy(first.previews[0]!)).toBe(true)
+    expect(choosePreview(store.latest('session-1', 1000, 1100), 'session-1', 1100)).toMatchObject({
+      kind: 'target_required',
+    })
+    expect(
+      choosePreview(store.latest('session-1', 1000, 1100), 'session-1', 1100, 'preview-2'),
+    ).toMatchObject({ kind: 'selected' })
+  })
+
+  it('rejects a 15 fps preview during preflight', () => {
+    const value = report(1000)
+    value.previews[0]!.presentedFps = 15
+    expect(previewHealthy(value.previews[0] as never)).toBe(false)
+  })
+})
+
+describe('media command construction and GIF validation', () => {
+  it('builds a cropped, cursor-free gfxcapture command and deterministic candidates', () => {
+    const args = buildCaptureArgs(
+      '4242',
+      { x: 10, y: 20, width: 640, height: 360 },
+      'stage.part',
+      resolveConfig({ maxDurationSeconds: 30 }),
+    )
+    const graph = args[args.indexOf('-filter_complex') + 1]!
+    expect(graph).toContain('gfxcapture=hwnd=4242')
+    expect(graph).toContain('capture_cursor=0')
+    expect(graph).toContain('fps=25')
+    expect(graph).toContain('crop=640:360:10:20')
+    expect(args[args.indexOf('-t') + 1]).toBe('30')
+    const ladder = candidateLadder(1280, 720, 1440, 18)
+    expect(ladder[0]).toEqual({ width: 1280, height: 720, quality: 100 })
+    expect(ladder.length).toBeLessThanOrEqual(18)
+    expect(ladder.some((item) => item.width > 1280 || item.height > 720)).toBe(false)
+    expect(buildY4mArgs('stage.mkv', 640, 360)).toContain('scale=640:360:flags=lanczos')
+    expect(buildGifskiArgs('out.gif', 640, 360, 90)).toContain('100')
+    expect(parseFfmpegDurationMs('Duration: 00:00:02.04, start: 0.000000, bitrate: 1 kb/s')).toBe(
+      2040,
+    )
+  })
+
+  it('parses complete multi-frame GIFs and rejects truncation', () => {
+    const gif = parseGif(gifBytes(2, 4))
+    expect(gif).toEqual({
+      width: 1,
+      height: 1,
+      imageBlocks: 2,
+      durationMs: 80,
+      loopCount: null,
+      complete: true,
+    })
+    expect(parseGif(gifBytes(2, 4).subarray(0, -1)).complete).toBe(false)
+  })
+})
+
+describe('RecordingManager lifecycle', () => {
+  it('starts, stops and publishes a workspace-local GIF and metadata', async () => {
+    const harness = await makeHarness()
+    const started = await harness.manager.execute(
+      { operation: 'start', requestId: 'req-1' },
+      { agent: harness.agent },
+    )
+    expect(started.state).toBe('recording')
+    expect(started.recordingId).toBeTruthy()
+    const repeated = await harness.manager.execute(
+      { operation: 'start', requestId: 'req-1' },
+      { agent: harness.agent },
+    )
+    expect(repeated.recordingId).toBe(started.recordingId)
+    await expect(
+      harness.manager.execute({ operation: 'start', requestId: 'req-2' }, { agent: harness.agent }),
+    ).rejects.toThrow(/already has an active recording/)
+    const stopped = await harness.manager.execute(
+      { operation: 'stop', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    expect(stopped.state).toBe('saved')
+    expect(stopped.output?.gif).toContain(join('.dsh', 'design', 'recordings'))
+    const metadata = JSON.parse(await readFile(stopped.output!.metadata!, 'utf8'))
+    expect(metadata.captureMethod).toBe('wgc-dsh-preview')
+    expect(metadata.fps).toBe(25)
+    expect(metadata.bytes).toBe(stopped.output?.bytes)
+    expect(
+      await readFile(stopped.output!.gif!).then((value) => value.subarray(0, 3).toString()),
+    ).toBe('GIF')
+    expect(harness.getEncoderRequest()?.sourceWidth).toBe(640)
+    expect(harness.getEncoderRequest()?.sourceHeight).toBe(360)
+    const again = await harness.manager.execute(
+      { operation: 'stop', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    expect(again).toEqual(stopped)
+  })
+
+  it('rejects a foreign owner and cancels unfinished work', async () => {
+    const harness = await makeHarness()
+    const started = await harness.manager.execute(
+      { operation: 'start', requestId: 'req-1' },
+      { agent: harness.agent },
+    )
+    const foreign = {
+      id: 'session-2',
+      session: { id: 'session-2', header: { cwd: harness.workspace } },
+    } as never
+    const denied = await harness.manager.execute(
+      { operation: 'status', recordingId: started.recordingId },
+      { agent: foreign },
+    )
+    expect(denied.error?.code).toBe('access_denied')
+    await expect(
+      harness.manager.execute(
+        { operation: 'stop', recordingId: started.recordingId },
+        { agent: foreign },
+      ),
+    ).rejects.toThrow(/unknown or owned/)
+    const cancelled = await harness.manager.execute(
+      { operation: 'cancel', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    expect(cancelled.state).toBe('cancelled')
+    await expect(
+      readFile(
+        join(
+          harness.workspace,
+          '.dsh',
+          'design',
+          'recordings',
+          started.recordingId!,
+          'recording.gif',
+        ),
+      ),
+    ).rejects.toThrow()
+  })
+})
+
+describe('lazy skill provider', () => {
+  it('lists the skill and reads its body only on get', async () => {
+    const provider = createRecorderSkillProvider()
+    const listed = (await provider.list({} as never)) as unknown as Array<{ name: string }>
+    const [candidate] = listed
+    expect(candidate?.name).toBe('computer-use-recording')
+    const loaded = await provider.get({ ...candidate!, name: 'computer-use-recording' } as never, {
+      signal: new AbortController().signal,
+    })
+    expect(loaded?.content).toContain('Windows Graphics Capture')
+    expect(loaded?.content).not.toContain('always-on')
+  })
+})

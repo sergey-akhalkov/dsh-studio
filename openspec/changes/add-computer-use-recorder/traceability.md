@@ -1,0 +1,31 @@
+# Implementation traceability
+
+This supporting note maps the delta requirements to the delivered package and its checks.
+It does not replace the normative spec.
+
+| Requirement | Implementation | Narrow evidence |
+| --- | --- | --- |
+| Default-enabled packaged recorder | `packages/plugin-computer-use-recorder` manifest, fragment, setup defaults, generated setup patch | `plugin-entry.test.ts`, `validate-repo`, `validate-composition` |
+| Windows Desktop availability / honest availability | `runtime.ts`, `recording.ts`, `index.ts`, Windows-only `gfxcapture` command builder | `runtime.test.ts`, `recorder-core.test.ts` |
+| No additional recording permission prompts | no consent/picker/permission call in Host or Client; the tool starts directly; existing HTTP auth is required | `plugin-entry.test.ts`, code review |
+| Visible invoking-session target | Client `uiSession`/`sessions` report, ReportStore, eligible-preview selection and opaque selectors | `recorder-core.test.ts` target-selection tests |
+| Capture only the composited preview picture | FFmpeg `gfxcapture` + `crop` before FFV1 staging, workspace-local output only | `buildCaptureArgs` test; manual 640x360 WGC/FFV1/gifski check |
+| Stable and unobscured presentation | Client visibility/chrome/occlusion checks, geometry invalidation, report lease, health tick | `recorder-core.test.ts` preview acceptance; Client code |
+| Visible interaction feedback | recorded DSH window pixels include preview video + React/CSS overlays; no pointer renderer duplicated | manual WGC capture of a moving test window; design evidence |
+| Adequate preview cadence | setup `app-cast.frameRate: 30`, `requestVideoFrameCallback` telemetry, 2 s preflight, rolling reports | `previewHealthy` 15 fps rejection test; generated setup defaults |
+| Continuous 25 fps playback | 25 fps `gfxcapture`/fps/FFV1 stage and gifski pipe, no screenshot/PNG sequence | `buildCaptureArgs`, `buildY4mArgs`, real 2 s capture/encode check |
+| Hard output-size cap with spatial adaptation | `candidateLadder`, normalized final dimensions, `NativeEncoder` measured candidate retries, `parseGif` | media tests and real gifski encode; cap path implemented |
+| One lifecycle tool / idempotent operations | `tools.ts`, `RecordingManager` request/terminal handling | `recorder-core.test.ts` start/stop retry and lifecycle tests |
+| Bounded recording resources | config validation, duration `-t`, staging byte check, concurrency/one-per-renderer admission | config tests; lifecycle tests |
+| Session ownership and isolation | invocation-derived owner IDs, foreign-ID denial, renderer reservation | `recorder-core.test.ts` foreign-owner test |
+| Cancellation and owned cleanup | `#cancel`, cancelSession/dispose, generation/state checks, staging discard | cancel test; lifecycle code |
+| Safe local output and minimal metadata | `storage.ts` workspace-root staging, no-overwrite rename, versioned metadata without target labels | saved-output test; metadata assertion |
+| Packaged runtime availability | compressed `runtime/win32-x64` FFmpeg/gifski with provenance hashes, per-user extraction, no PATH/download | `runtime.test.ts`, real packaged extraction/version check |
+| Lazy recording guidance | `skill.ts`, `assets/computer-use-recording/SKILL.md`, lazy provider only | `recorder-core.test.ts` lazy skill test, `client-bundle.test.ts` |
+| Recording and publication remain separate | tool/skill keep local save separate; skill requires publication authorization | skill content review |
+
+## Verification limits
+
+- The WGC and gifski checks used a disposable local WinForms window, not a live DSH preview or the live profile.
+- The required mapping from the invoking DSH renderer to the native DSH HWND, DPI/zoom crop accuracy, preview visibility rules and multi-session acceptance remain unverified in this worktree.
+- FFmpeg and gifski redistribution/signing/license review remains a release gate.

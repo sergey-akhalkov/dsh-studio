@@ -1757,6 +1757,36 @@ the new tip and retries, preserving concurrent commits. Push and fetch failures 
 block plugin management. The configured remote branch therefore receives each changed selection
 automatically, without interleaving unrelated local edits or moving the local checkout.
 
+## Computer Use recorder
+
+[`packages/plugin-computer-use-recorder`](../packages/plugin-computer-use-recorder)
+is a Windows-only Host+Client bundle. It does not change DSH or tap a private preview stream:
+the Host captures the existing DSH Desktop window with FFmpeg's Windows Graphics Capture
+source (`gfxcapture`), crops the visible preview picture, and keeps the already rendered
+video plus React/CSS pointer and click overlays. Only the cropped preview enters private
+FFV1/Matroska staging and the final gifski encode.
+
+The bundle enables one `computer_recording` lifecycle tool (`start`, `status`, `stop`,
+`cancel`) and the lazy `computer-use-recording` skill. It adds no recording-consent
+question, capture picker, OS permission request or always-on prompt. The invoking
+session's preview must be visible, unobscured, unminimized and geometrically stable; hover
+or focus that reveals preview chrome invalidates the recording. The setup default raises
+the existing `app-cast` `frameRate` to 30 fps because a 15 fps preview cannot honestly
+produce a 25 fps GIF.
+
+Output defaults to `.dsh/design/recordings/<id>/recording.gif` plus versioned
+`recording.json`. Recording is capped at 30 seconds by default (60 seconds maximum),
+25 fps, and 20,000,000 bytes. Spatial resolution and quality are reduced to fit; fps is
+never lowered and the clip is never shortened or accelerated. The GIF parser validates
+the complete stream, dimensions, timing and byte cap before publication. Saving is not
+publication authorization.
+
+The design is Windows x64 Desktop only. It depends on observed preview DOM structure and
+on packaged FFmpeg (with `gfxcapture`), gifski and a read-only Windows window locator under
+`runtime/win32-x64`; missing or incompatible runtime assets make recording unavailable.
+The implementation is maintained against the OpenSpec change
+[`add-computer-use-recorder`](../openspec/changes/add-computer-use-recorder/proposal.md).
+
 ## Adding a package
 
 1. Copy the closest existing package shape (`packages/plugin-rust` for a Host-only bundle,

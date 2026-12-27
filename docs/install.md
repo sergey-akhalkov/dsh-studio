@@ -801,6 +801,18 @@ execution, and browser/editor flows stay excluded or owner-operated; DSH file co
 enforced when the composition provides it. See [plugins](plugins.md#github-cli) for the full
 contract, limits, and deferred scope.
 
+## Computer Use recorder
+
+The setup includes the Windows-only Computer Use recorder bundle. It records the visible
+DSH Computer Use preview (video plus pointer, click and drag overlays) through Windows
+Graphics Capture and saves a size-bounded GIF; it adds no consent dialog or new permission
+request. The setup default configures the existing `app-cast` row to 30 fps. The preview
+for the invoking session must stay visible, unobscured, out of hover/focus and
+geometrically stable during recording. Other platforms report unavailable. FFmpeg with
+`gfxcapture`, gifski and the window locator must be present in the package runtime
+directory; recording reports `runtime_unavailable` rather than downloading them at
+recording time. See [plugins](plugins.md#computer-use-recorder).
+
 ## What is not included
 
 - Credentials and provider keys: authenticate in the app; nothing secret is in the repository.
