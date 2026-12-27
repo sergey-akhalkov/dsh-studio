@@ -54,4 +54,39 @@ describe('recorder Host entry', () => {
       '/plugins/dsh-studio-computer-use-recorder/report',
     )
   })
+
+  it('remains loadable without webServer or connection (headless/Web host)', () => {
+    const tools: unknown[] = []
+    const providers: unknown[] = []
+    apply(
+      {
+        logger: { warn: () => undefined },
+        effect(callback: () => (() => void) | void) {
+          callback()
+          return () => undefined
+        },
+        tools: {
+          register(tool: unknown) {
+            tools.push(tool)
+            return () => undefined
+          },
+        },
+        skills: {
+          registerProvider(provider: unknown) {
+            providers.push(provider)
+            return () => undefined
+          },
+        },
+        get() {
+          return undefined
+        },
+        on() {
+          return () => undefined
+        },
+      } as never,
+      {},
+    )
+    expect(tools).toHaveLength(1)
+    expect(providers).toHaveLength(1)
+  })
 })
