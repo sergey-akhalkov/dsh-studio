@@ -121,6 +121,30 @@ function chromeHidden(panel: HTMLElement): boolean {
   return !(focused !== null && panel.contains(focused))
 }
 
+function intersects(a: DOMRect, b: DOMRect): boolean {
+  return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+function layerCovers(panel: HTMLElement, rect: DOMRect): boolean {
+  const roles =
+    '[role="dialog"],[role="alertdialog"],[role="menu"],[role="alert"],[role="status"],[aria-modal="true"]'
+  for (const element of document.querySelectorAll<HTMLElement>(roles)) {
+    if (panel.contains(element)) continue
+    const style = getComputedStyle(element)
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue
+    const bounds = element.getBoundingClientRect()
+    if (bounds.width > 0 && bounds.height > 0 && intersects(rect, bounds)) return true
+  }
+  for (const other of document.querySelectorAll<HTMLElement>('section[aria-label]')) {
+    if (other === panel || !other.querySelector('[data-corner="nw"]')) continue
+    const style = getComputedStyle(other)
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue
+    const bounds = other.getBoundingClientRect()
+    if (bounds.width > 0 && bounds.height > 0 && intersects(rect, bounds)) return true
+  }
+  return false
+}
+
 function occluded(panel: HTMLElement, rect: DOMRect): boolean {
   const points: Array<[number, number]> = [
     [rect.left + rect.width / 2, rect.top + rect.height / 2],
@@ -134,7 +158,7 @@ function occluded(panel: HTMLElement, rect: DOMRect): boolean {
     const top = document.elementFromPoint(x, y)
     if (!top || !panel.contains(top)) return true
   }
-  return false
+  return layerCovers(panel, rect)
 }
 
 function readPreviews(now: number): PreviewReport[] {

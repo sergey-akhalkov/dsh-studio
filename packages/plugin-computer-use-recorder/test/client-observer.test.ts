@@ -202,4 +202,30 @@ describe('recorder Client observer', () => {
     expect(panel.calls.length).toBe(count)
     panel.dispose()
   })
+
+  it('detects a pointer-events-disabled dialog layer overlapping the preview', async () => {
+    const panel = await harness(`${previewMarkup()}<div role="dialog" id="modal"></div>`)
+    const modal = document.getElementById('modal')!
+    modal.style.pointerEvents = 'none'
+    Object.defineProperty(modal, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => ({
+        x: 200,
+        y: 150,
+        left: 200,
+        top: 150,
+        width: 200,
+        height: 100,
+        right: 400,
+        bottom: 250,
+        toJSON: () => ({}),
+      }),
+    })
+    await new Promise((resolve) => setTimeout(resolve, 280))
+    const latest = panel.calls[panel.calls.length - 1] as {
+      previews: Array<{ occluded: boolean }>
+    }
+    expect(latest.previews[0]!.occluded).toBe(true)
+    panel.dispose()
+  })
 })

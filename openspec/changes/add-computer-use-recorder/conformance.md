@@ -22,7 +22,7 @@ remains unverified; it does not mark the change archived or release-ready.
 
 ## Checks run in this worktree
 
-- Narrow recorder suite: 11 test files, 51 tests passing at the time of the latest recorded run.
+- Narrow recorder suite: 11 test files, 52 tests passing at the time of the latest recorded run.
 - `tsc -p tsconfig.check.json --noEmit`, `node scripts/build.ts`, `node scripts/generate.ts`,
   `node scripts/generate.ts --check`, `node scripts/validate-repo.ts`.
 - Earlier full repository batch: 244 files / 4,302 tests passed, 3 skipped; `validate-installer` passed on the
