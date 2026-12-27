@@ -4,9 +4,8 @@
 
 The design baseline is setup version `11.0.0-rc31` and supported DSH `0.4.0-rc.1`.
 The design was reviewed before implementation. The runtime, tool contracts, tests, and integration
-described below are implemented in this change; actual verification evidence is recorded under
-Testing and verification, and the remaining integration-gate, archive, and release work is tracked
-in `tasks.md`.
+described below are implemented in this change; actual verification, release, and rollout evidence
+is recorded under Testing and verification and in `tasks.md`.
 
 The owner wants both dependable `gh` availability and immediate model awareness of GitHub
 capabilities. Installing a binary alone does not provide discovery or authentication onboarding;
@@ -466,6 +465,31 @@ from this design.
   validation, and the change's main spec was already synced.
 - The live profile was not modified before release. Release, dogfood, rollout, and live verification
   remained pending under the owner's explicit follow-up authorization.
+
+### Release, dogfood, and live rollout (2026-12-27)
+
+- Release `11.0.0-rc35` was prepared from the integrated main branch and committed as
+  `a5bf70a288d49d875f3d0ed2006bc6163982fd97`. Workflow run `52089273020` completed with `versions`,
+  `validate`, `gate`, `publish`, `release`, and `close-issues` all successful. Tag `v11.0.0-rc35`
+  points to the release commit, the GitHub Release exists, and the published index responded with
+  HTTP 200, listed setup `11.0.0-rc35` at the release commit and `plugin-github-cli` `11.0.0-rc35`,
+  and retained setup `11.0.0-rc34`.
+- Both release-preparation and post-release `pnpm dogfood` runs installed `install.ps1` successfully
+  against throwaway copies of the `desktop` profile, verified the setup version and preserved rows,
+  and confirmed the live profile was unchanged. Before rollout, the live profile's four files were
+  backed up under the local release backup directory and verified by SHA-256.
+- In-process `plugin_manager` `install_bundle` of the release setup commit returned
+  `application: "applied"`, `enabled: true`, `version: "11.0.0-rc35"`. The live profile dependency
+  spells the release commit; installed setup and `plugin-github-cli` packages are `11.0.0-rc35`.
+  `plugin_manager` `list_bundles` reports `@dsh-studio/setup` enabled and installed at
+  `11.0.0-rc35` with the `dsh-studio-github-cli` row. The setup bundle was moved to the end of the
+  selection after the pre-existing `@deepseek-ai/dsh-subagent-codex` bundle so the setup-last
+  contract holds on disk; the owner profile patch remained byte-identical.
+- Live calls verified the selected managed `gh 2.108.0` and authenticated keyring account without
+  plaintext fallback; `gh_help` returned root and paginated `pr create` help; `gh_run` returned exit
+  0 for `--version` and a real `repo view cli/cli` read; credential access and leading-flag policy
+  bypasses were refused; and the `github-cli` skill loaded from the installed plugin assets.
+  Child-process PATH resolved `gh` to the managed `2.108.0` executable.
 
 ## Deferred work
 

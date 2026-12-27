@@ -10,9 +10,9 @@ Existing solutions cover parts of this need: CLI installation, a model-facing co
 curated GitHub API tools. None of the reviewed solutions combines a verified managed runtime,
 existing GitHub CLI authentication, and discovery of the full installed CLI for this setup.
 
-The design was reviewed before implementation. The package, tools, setup integration, tests, and
-documentation are now implemented in this change; verification evidence is recorded in `design.md`
-and `tasks.md`. Only the archive and release items remain open.
+The design was reviewed before implementation. The package, tools, setup integration, tests,
+documentation, release, and live rollout are complete; verification evidence is recorded in
+`design.md` and `tasks.md`.
 
 ## What Changes
 
@@ -58,4 +58,5 @@ Existing issue-triage, session-retro, and backlog consumers that invoke `gh` dir
 from the process PATH. Their code and authorization behavior are outside this change.
 
 No Client half, settings page, route, or MCP server is included. Main-spec synchronization is
-recorded in `openspec/specs/github-cli/spec.md`; archive and release remain open in `tasks.md`.
+recorded in `openspec/specs/github-cli/spec.md`; release and rollout verification are recorded in
+`design.md` and `tasks.md`.

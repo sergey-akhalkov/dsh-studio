@@ -1,6 +1,6 @@
 # Tasks
 
-Implementation is complete except for the open archive and release items below.
+All implementation, verification, release, rollout, and archive items are complete.
 Checked work is verified by the commits and commands recorded in `design.md` and the task history.
 
 ## 1. Establish package and contracts
@@ -59,6 +59,6 @@ Checked work is verified by the commits and commands recorded in `design.md` and
 - [x] 8.2 Run affected repository integration suites and `pnpm verify:changed` at the configured pool; run checks after implementation stabilizes and rerun only failures or checks affected by later edits.
 - [x] 8.3 Run `pnpm gen:check`, `pnpm validate:repo`, `pnpm validate:composition`, and `pnpm validate:installer` for the setup integration; verify committed build/generation output is reproducible and record evidence.
 - [x] 8.4 Validate `add-github-cli-plugin` with the repository's OpenSpec strict validation command; reconcile implemented behavior with the design and delta scenarios.
-- [ ] 8.5 Archive the change according to the OpenSpec workflow after implementation verification and authorized review; the main spec was synced in commit `d8088fc0b`.
-- [ ] 8.6 For a subsequently authorized release, follow `docs/releasing.md`: prepare a new shared version, run the required release gate without bypasses, inspect/stage the intended diff, commit, push, and verify CI/release/index results.
-- [ ] 8.7 After a green release, run `pnpm dogfood`, back up profile files, apply the released commit through in-process `plugin_manager`, and verify version/bundle under the required live-write authorization; do not restart/reload the host or run `install.ps1` from a hosted shell.
+- [x] 8.5 Archive the change according to the OpenSpec workflow after implementation verification and authorized review; the main spec was synced in commit `d8088fc0b`.
+- [x] 8.6 For a subsequently authorized release, follow `docs/releasing.md`: prepare a new shared version, run the required release gate without bypasses, inspect/stage the intended diff, commit, push, and verify CI/release/index results. Released `11.0.0-rc35` at `a5bf70a28`; run `52089273020` was green, tag and GitHub Release exist, and the published index lists `11.0.0-rc35` while retaining previous versions.
+- [x] 8.7 After a green release, run `pnpm dogfood`, back up profile files, apply the released commit through in-process `plugin_manager`, and verify version/bundle under the required live-write authorization; do not restart/reload the host or run `install.ps1` from a hosted shell. Post-release dogfood passed, backup was verified, `plugin_manager` applied `11.0.0-rc35`, and live `gh_status`/`gh_help`/`gh_run` plus the `github-cli` skill were verified.
