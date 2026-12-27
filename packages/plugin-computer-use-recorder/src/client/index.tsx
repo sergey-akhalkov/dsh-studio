@@ -22,7 +22,7 @@ export const ROW_CONFIG_KEYS = [
 ] as const
 
 export const EN: Readonly<Record<string, string>> = {
-  summary: 'Resolution, file size, and frame rate for Computer Use recordings.',
+  summary: 'Resolution, file size, frame rate and duration for Computer Use recordings.',
   intro:
     'Recording settings for the Computer Use plugin. Saved values apply to new recordings without restarting DSH.',
   resolution: 'Resolution',
@@ -34,6 +34,9 @@ export const EN: Readonly<Record<string, string>> = {
   weightHint: 'Maximum GIF weight in megabytes, 0.1–20 MB. Default: 20 MB.',
   frameRate: 'Frame rate',
   frameRateHint: 'GIF frame rate from 10 to 30 fps. Default: 24 fps.',
+  duration: 'Max duration, sec',
+  durationHint:
+    'Optional maximum recording duration in seconds; leave empty for no limit (default).',
   save: 'Save',
   saving: 'Saving…',
   discard: 'Discard',
@@ -47,10 +50,11 @@ export const EN: Readonly<Record<string, string>> = {
   'error.height': 'Height must be an even integer from 240 to 1440 px.',
   'error.weight': 'File size must be from 0.1 to 20 MB (for example 20 or 12.5).',
   'error.frameRate': 'Frame rate must be an integer from 10 to 30 fps.',
+  'error.duration': 'Duration must be a positive integer number of seconds or empty.',
 }
 
 export const RU: Readonly<Record<string, string>> = {
-  summary: 'Разрешение, вес и фреймрейт записей Computer Use.',
+  summary: 'Разрешение, вес, фреймрейт и длительность записей Computer Use.',
   intro:
     'Настройки записи плагина Computer Use. Сохранённые значения применяются к новым записям без перезапуска DSH.',
   resolution: 'Разрешение',
@@ -62,6 +66,9 @@ export const RU: Readonly<Record<string, string>> = {
   weightHint: 'Максимальный вес GIF в мегабайтах, 0,1–20 МБ. По умолчанию: 20 МБ.',
   frameRate: 'Кадров в секунду',
   frameRateHint: 'Фреймрейт GIF от 10 до 30 fps. По умолчанию: 24 fps.',
+  duration: 'Максимальная длительность, с',
+  durationHint:
+    'Необязательное ограничение длительности записи в секундах; пусто — без ограничения (по умолчанию).',
   save: 'Сохранить',
   saving: 'Сохранение…',
   discard: 'Сбросить',
@@ -75,6 +82,7 @@ export const RU: Readonly<Record<string, string>> = {
   'error.height': 'Высота должна быть чётным целым числом от 240 до 1440 px.',
   'error.weight': 'Вес файла должен быть от 0,1 до 20 МБ (например 20 или 12,5).',
   'error.frameRate': 'Фреймрейт должен быть целым числом от 10 до 30 fps.',
+  'error.duration': 'Длительность должна быть положительным целым числом секунд или пустой.',
 }
 
 const CSS = `
@@ -326,6 +334,27 @@ export function RecorderSettingsPage(props: RecorderSettingsProps): ReactNode {
           {t('frameRateHint')}
         </p>
         <FieldError field="frameRate" errors={errors} t={t} />
+      </div>
+      <div className="dsh-recorder-settings__field">
+        <label className="dsh-recorder-settings__label" htmlFor={fieldId('duration')}>
+          {t('duration')}
+        </label>
+        <input
+          id={fieldId('duration')}
+          className="dsh-recorder-settings__input"
+          type="text"
+          inputMode="numeric"
+          spellCheck={false}
+          value={draft.duration}
+          disabled={disabled}
+          aria-invalid={errorField('duration')}
+          aria-describedby={`${fieldId('duration')}-hint`}
+          onChange={(event) => updateDraft('duration', event.target.value)}
+        />
+        <p id={`${fieldId('duration')}-hint`} className="dsh-recorder-settings__hint">
+          {t('durationHint')}
+        </p>
+        <FieldError field="duration" errors={errors} t={t} />
       </div>
       <p className="dsh-recorder-settings__note">{t('note')}</p>
       {!writable ? (

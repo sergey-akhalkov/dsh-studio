@@ -15,7 +15,7 @@ This design-only revision was prepared by Codex under the user-selected Windows 
 - Add one `computer_recording` lifecycle tool with start, status, stop, and cancel operations, session ownership, explicit target selection when needed, bounded concurrency, and safe local output.
 - Require an existing visible preview for the invoking session, a capturable DSH Desktop window, and stable unobscured preview geometry. Measure source cadence for status and metadata without hard rejection thresholds; fail closed only when structural prerequisites are lost.
 - Configure the shipped `app-cast` row to 30 fps through complete setup defaults. Preserve its other documented defaults and profile override precedence; do not modify DSH code or dynamically rewrite the profile.
-- Expose the recorder's own settings page in the Plugins UI for output width, height, maximum weight and frame rate, defaulting to 720×576, 20 MB and 24 fps.
+- Expose the recorder's own settings page in the Plugins UI for output width, height, maximum weight, frame rate and optional maximum duration, defaulting to 720×576, 20 MB, 24 fps and empty duration (no limit).
 - Add the lazy `computer-use-recording` skill without an always-on prompt contribution.
 - Ship pinned media runtimes without install-time scripts or recording-time downloads.
 - Keep saving separate from publication authorization. A saved GIF does not authorize an upload, PR modification, commit, or release.

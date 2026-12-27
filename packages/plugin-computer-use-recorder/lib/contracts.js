@@ -12,8 +12,6 @@ export const MIN_OUTPUT_FPS = 10;
 export const MAX_OUTPUT_FPS = 30;
 export const HARD_MAX_OUTPUT_BYTES = 20_000_000;
 export const MIN_OUTPUT_BYTES = 65536;
-export const MAX_DURATION_SECONDS = 60;
-export const DEFAULT_MAX_DURATION_SECONDS = 30;
 export const MIN_OUTPUT_EDGE = 240;
 export const MAX_OUTPUT_EDGE = 1440;
 export const DEFAULT_OUTPUT_WIDTH = 720;
@@ -32,7 +30,6 @@ export function frameDurationMs(frameRate) {
 }
 export const DEFAULT_CONFIG = Object.freeze({
     frameRate: OUTPUT_FPS,
-    maxDurationSeconds: DEFAULT_MAX_DURATION_SECONDS,
     maxOutputBytes: HARD_MAX_OUTPUT_BYTES,
     outputWidth: DEFAULT_OUTPUT_WIDTH,
     outputHeight: DEFAULT_OUTPUT_HEIGHT,

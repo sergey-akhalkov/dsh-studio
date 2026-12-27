@@ -13,8 +13,6 @@ export const MIN_OUTPUT_FPS = 10
 export const MAX_OUTPUT_FPS = 30
 export const HARD_MAX_OUTPUT_BYTES = 20_000_000
 export const MIN_OUTPUT_BYTES = 65536
-export const MAX_DURATION_SECONDS = 60
-export const DEFAULT_MAX_DURATION_SECONDS = 30
 export const MIN_OUTPUT_EDGE = 240
 export const MAX_OUTPUT_EDGE = 1440
 export const DEFAULT_OUTPUT_WIDTH = 720
@@ -102,7 +100,7 @@ export interface CaptureGeometry {
 
 export interface RecordingConfig {
   frameRate: number
-  maxDurationSeconds: number
+  maxDurationSeconds?: number
   maxOutputBytes: number
   outputWidth: number
   outputHeight: number
@@ -118,7 +116,6 @@ export interface RecordingConfig {
 
 export const DEFAULT_CONFIG: Readonly<RecordingConfig> = Object.freeze({
   frameRate: OUTPUT_FPS,
-  maxDurationSeconds: DEFAULT_MAX_DURATION_SECONDS,
   maxOutputBytes: HARD_MAX_OUTPUT_BYTES,
   outputWidth: DEFAULT_OUTPUT_WIDTH,
   outputHeight: DEFAULT_OUTPUT_HEIGHT,
@@ -212,7 +209,7 @@ export interface RecordingView {
   }
   error?: { code: string; message: string }
   cleanup?: string[]
-  limits?: { maxDurationSeconds: number; maxOutputBytes: number }
+  limits?: { maxDurationSeconds?: number; maxOutputBytes: number }
 }
 
 export interface RuntimePaths {

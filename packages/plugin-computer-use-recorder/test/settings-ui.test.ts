@@ -232,17 +232,25 @@ describe('recorder settings model', () => {
       height: '576',
       weight: '20',
       frameRate: '24',
+      duration: '',
     })
     const initial = draftFromValues({
       outputWidth: 1024,
       outputHeight: 768,
       maxOutputBytes: 12_500_000,
       frameRate: 20,
+      maxDurationSeconds: 45,
     })
-    expect(initial).toEqual({ width: '1024', height: '768', weight: '12.5', frameRate: '20' })
+    expect(initial).toEqual({
+      width: '1024',
+      height: '768',
+      weight: '12.5',
+      frameRate: '20',
+      duration: '45',
+    })
     expect(
       buildRecorderSettingsOps(
-        { width: '1440', height: '1080', weight: '15', frameRate: '10' },
+        { width: '1440', height: '1080', weight: '15', frameRate: '10', duration: '60' },
         initial,
       ),
     ).toEqual({
@@ -252,24 +260,63 @@ describe('recorder settings model', () => {
         { op: 'set', path: ['outputHeight'], value: 1080 },
         { op: 'set', path: ['maxOutputBytes'], value: 15_000_000 },
         { op: 'set', path: ['frameRate'], value: 10 },
+        { op: 'set', path: ['maxDurationSeconds'], value: 60 },
       ],
+    })
+    expect(buildRecorderSettingsOps({ ...initial, duration: '' }, initial)).toEqual({
+      ok: true,
+      ops: [{ op: 'unset', path: ['maxDurationSeconds'] }],
     })
     expect(buildRecorderSettingsOps(initial, initial)).toEqual({ ok: true, ops: [] })
     expect(sameRecorderSettingsDraft(initial, { ...initial, weight: '12.50' })).toBe(false)
+    expect(sameRecorderSettingsDraft(initial, { ...initial, duration: '60' })).toBe(false)
   })
 
-  it('validates even resolution edges, weight and frame rate range', () => {
+  it('validates even resolution edges, weight, frame rate and optional duration', () => {
     expect(
-      validateRecorderSettings({ width: '240', height: '240', weight: '0.1', frameRate: '30' }),
+      validateRecorderSettings({
+        width: '240',
+        height: '240',
+        weight: '0.1',
+        frameRate: '30',
+        duration: '',
+      }),
     ).toEqual({})
     expect(
-      validateRecorderSettings({ width: '1440', height: '576', weight: '20', frameRate: '10' }),
+      validateRecorderSettings({
+        width: '1440',
+        height: '576',
+        weight: '20',
+        frameRate: '10',
+        duration: '3600',
+      }),
     ).toEqual({})
     expect(
-      validateRecorderSettings({ width: '239', height: '1001', weight: '0.05', frameRate: '31' }),
-    ).toEqual({ width: true, height: true, weight: true, frameRate: true })
+      validateRecorderSettings({
+        width: '239',
+        height: '1001',
+        weight: '0.05',
+        frameRate: '31',
+        duration: '0',
+      }),
+    ).toEqual({ width: true, height: true, weight: true, frameRate: true, duration: true })
     expect(
-      buildRecorderSettingsOps({ width: '721.5', height: '576', weight: '20', frameRate: '24' }),
+      validateRecorderSettings({
+        width: '720',
+        height: '576',
+        weight: '20',
+        frameRate: '24',
+        duration: '1.5',
+      }),
+    ).toEqual({ duration: true })
+    expect(
+      buildRecorderSettingsOps({
+        width: '721.5',
+        height: '576',
+        weight: '20',
+        frameRate: '24',
+        duration: '',
+      }),
     ).toMatchObject({ ok: false })
   })
 })
@@ -328,18 +375,20 @@ describe('recorder native settings page', () => {
     for (const dispose of disposers) dispose()
   })
 
-  it('renders defaults and saves changed resolution, weight and frame rate', async () => {
+  it('renders defaults and saves changed resolution, weight, frame rate and duration', async () => {
     const { mutate, props } = readyProps()
     let view = page(props)
     expect(view.input('width').props.value).toBe('720')
     expect(view.input('height').props.value).toBe('576')
     expect(view.input('weight').props.value).toBe('20')
     expect(view.input('frameRate').props.value).toBe('24')
+    expect(view.input('duration').props.value).toBe('')
     expect(view.button('Save').props.disabled).toBe(true)
     change(view.input('width'), '1024')
     change(view.input('height'), '768')
     change(view.input('weight'), '12,5')
     change(view.input('frameRate'), '25')
+    change(view.input('duration'), '45')
     view = page(props)
     expect(view.button('Save').props.disabled).toBe(false)
     ;(view.button('Save').props.onClick as () => void)()
@@ -350,6 +399,7 @@ describe('recorder native settings page', () => {
         { op: 'set', path: ['outputHeight'], value: 768 },
         { op: 'set', path: ['maxOutputBytes'], value: 12_500_000 },
         { op: 'set', path: ['frameRate'], value: 25 },
+        { op: 'set', path: ['maxDurationSeconds'], value: 45 },
       ],
       1,
     )
@@ -364,6 +414,7 @@ describe('recorder native settings page', () => {
     change(page(props).input('height'), '1001')
     change(page(props).input('weight'), '0.01')
     change(page(props).input('frameRate'), '31')
+    change(page(props).input('duration'), '0')
     const initialView = page(props)
     ;(initialView.button('Save').props.onClick as () => void)()
     await settled()
@@ -373,16 +424,19 @@ describe('recorder native settings page', () => {
     expect(after.input('height').props['aria-invalid']).toBe(true)
     expect(after.input('weight').props['aria-invalid']).toBe(true)
     expect(after.input('frameRate').props['aria-invalid']).toBe(true)
+    expect(after.input('duration').props['aria-invalid']).toBe(true)
     expect(after.text()).toContain(EN['error.width'])
     expect(after.text()).toContain(EN['error.height'])
     expect(after.text()).toContain(EN['error.weight'])
     expect(after.text()).toContain(EN['error.frameRate'])
+    expect(after.text()).toContain(EN['error.duration'])
   })
 
   it('disables editing in a read-only profile and renders a localized summary', () => {
     const readOnly = readyProps({ writable: false })
     const view = page(readOnly.props)
     expect(view.input('width').props.disabled).toBe(true)
+    expect(view.input('duration').props.disabled).toBe(true)
     expect(view.button('Save').props.disabled).toBe(true)
     expect(view.text()).toContain(EN.readOnly)
     expect(RecorderSettingsPage({ view: 'summary', t: (key) => RU[key] ?? key })).toBe(RU.summary)

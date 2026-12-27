@@ -165,22 +165,29 @@ The setup SHALL configure the existing preview to 30 fps through complete owner 
 
 ### Requirement: In-plugin recorder settings
 
-The plugin SHALL render its own Configure settings page in the Plugins page for both the setup row and the standalone plugin row, without moving recorder settings to another settings surface. The page SHALL expose GIF width and height (even integers 240–1440 px, default 720×576), maximum weight (0.1–20 MB, default 20 MB / 20,000,000 bytes) and frame rate (integer 10–30 fps, default 24 fps). Saving SHALL persist changed volatile row config into the profile and apply it to subsequent recordings without restarting DSH; invalid values SHALL be rejected before mutation. The DSH preview itself SHALL NOT be resized; the encoded GIF SHALL be rendered at the configured width×height.
+The plugin SHALL render its own Configure settings page in the Plugins page for both the setup row and the standalone plugin row, without moving recorder settings to another settings surface. The page SHALL expose GIF width and height (even integers 240–1440 px, default 720×576), maximum weight (0.1–20 MB, default 20 MB / 20,000,000 bytes), frame rate (integer 10–30 fps, default 24 fps) and optional maximum duration in seconds (positive integer when set; empty by default, meaning no duration limit). Saving SHALL persist changed volatile row config into the profile and apply it to subsequent recordings without restarting DSH; clearing the duration field SHALL unset the stored limit, and invalid values SHALL be rejected before mutation. The DSH preview itself SHALL NOT be resized; the encoded GIF SHALL be rendered at the configured width×height.
 
 #### Scenario: Defaults shown in the plugin settings
 
 - **WHEN** the recorder plugin page opens without saved overrides
 - **THEN** the width field shows 720, height 576, weight 20 MB and frame rate 24 fps
+- **AND** the maximum duration field is empty
 
 #### Scenario: Changed settings apply to the next take
 
-- **WHEN** the user saves valid changed width, height, weight and frame rate
+- **WHEN** the user saves valid changed width, height, weight, frame rate or duration
 - **THEN** only changed fields are written to the row config
-- **AND** the next recording uses the new output dimensions, byte cap and frame rate
+- **AND** the next recording uses the new output dimensions, byte cap, frame rate and optional duration limit
+
+#### Scenario: Saved duration is cleared
+
+- **WHEN** the user clears a saved maximum duration and saves
+- **THEN** the row config unsets `maxDurationSeconds`
+- **AND** subsequent recordings have no duration limit unless a call supplies one
 
 #### Scenario: Invalid settings are not saved
 
-- **WHEN** width or height is odd/out of range, weight is outside 0.1–20 MB, or frame rate is outside 10–30 fps
+- **WHEN** width or height is odd/out of range, weight is outside 0.1–20 MB, frame rate is outside 10–30 fps, or duration is non-empty and not a positive integer
 - **THEN** the page reports the field error and does not call mutate
 
 ### Requirement: Configurable continuous playback
@@ -253,16 +260,22 @@ The recorder SHALL expose one lifecycle tool with start, status, stop, and cance
 
 ### Requirement: Bounded recording resources
 
-The recorder SHALL bound duration, concurrency, staging, dimensions, queues, encoding attempts, and deadlines. Defaults SHALL include 30 seconds, 24 fps, 720×576 output, 20,000,000 output bytes, and two Host-wide recordings. Duration MUST NOT exceed 60 seconds. Exhausting a bound before successful completion SHALL fail without partial success.
+The recorder SHALL bound concurrency, staging, dimensions, queues, encoding attempts, and deadlines. It SHALL NOT apply a default duration cutoff. Defaults SHALL include unset `maxDurationSeconds` (no upper duration limit), 24 fps, 720×576 output, 20,000,000 output bytes, and two Host-wide recordings. When configured, `maxDurationSeconds` SHALL be a positive integer; a per-call `maxDurationSeconds` MAY set an explicit limit when none is configured or lower a configured limit. Exhausting an active bound before successful completion SHALL fail without partial success.
 
 #### Scenario: Invalid request limits
 
-- **WHEN** a request raises a configured limit or exceeds a hard bound
+- **WHEN** a request raises a configured byte or duration limit, supplies a non-positive limit, or exceeds a hard bound
 - **THEN** it is rejected before capture
+
+#### Scenario: No duration limit is configured
+
+- **WHEN** `maxDurationSeconds` is empty and the call supplies no duration limit
+- **THEN** recording continues until explicit stop, preview loss, or another resource bound
+- **AND** no 30- or 60-second cutoff fails the take
 
 #### Scenario: Duration is exhausted
 
-- **WHEN** the duration bound is reached before explicit stop
+- **WHEN** an explicit configured or per-call duration limit is reached before stop
 - **THEN** recording fails without saving an automatically shortened demonstration
 
 #### Scenario: Processing cannot keep up

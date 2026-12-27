@@ -235,7 +235,6 @@ async function makeHarness(
   const config =
     options.config ??
     resolveConfig({
-      maxDurationSeconds: 30,
       ...(options.maxConcurrentRecordings === undefined
         ? {}
         : { maxConcurrentRecordings: options.maxConcurrentRecordings }),
@@ -295,9 +294,11 @@ describe('recorder config and preview selection', () => {
     expect(config.outputWidth).toBe(720)
     expect(config.outputHeight).toBe(576)
     expect(config.frameRate).toBe(24)
-    expect(config.maxDurationSeconds).toBe(30)
+    expect(config.maxDurationSeconds).toBeUndefined()
     expect(() => resolveConfig({ maxOutputBytes: 20_000_001 })).toThrow()
-    expect(() => resolveConfig({ maxDurationSeconds: 61 })).toThrow()
+    expect(resolveConfig({ maxDurationSeconds: 61 }).maxDurationSeconds).toBe(61)
+    expect(() => resolveConfig({ maxDurationSeconds: 0 })).toThrow(/positive integer/)
+    expect(() => resolveConfig({ maxDurationSeconds: 1.5 })).toThrow(/positive integer/)
     expect(() => resolveConfig({ frameRate: 31 })).toThrow(/frameRate must be an integer/)
     expect(() => resolveConfig({ outputWidth: 721 })).toThrow(/even integer/)
     expect(resolveConfig({ frameRate: 10 }).frameRate).toBe(10)
@@ -306,13 +307,18 @@ describe('recorder config and preview selection', () => {
         frameRate: { get: () => 20 },
         outputWidth: { get: () => 1024 },
         outputHeight: { get: () => 768 },
+        maxDurationSeconds: { get: () => 45 },
       }).frameRate,
     ).toBe(20)
+    expect(resolveConfig({ maxDurationSeconds: { get: () => 45 } }).maxDurationSeconds).toBe(45)
     const schemaDefaults = Config({})
     expect(schemaDefaults.frameRate.get()).toBe(24)
     expect(schemaDefaults.outputWidth.get()).toBe(720)
     expect(schemaDefaults.outputHeight.get()).toBe(576)
+    expect(schemaDefaults.maxDurationSeconds.get()).toBeUndefined()
+    expect(Config({ maxDurationSeconds: 61 }).maxDurationSeconds.get()).toBe(61)
     expect(() => Config({ frameRate: 31 })).toThrow()
+    expect(() => Config({ maxDurationSeconds: 0 })).toThrow()
   })
 
   it('requires an explicit target when several previews are eligible', () => {
@@ -365,6 +371,13 @@ describe('media command construction and GIF validation', () => {
     expect(graph).toContain('fps=24')
     expect(graph).toContain('crop=640:360:10:20')
     expect(args[args.indexOf('-t') + 1]).toBe('30')
+    const unlimited = buildCaptureArgs(
+      '4242',
+      { x: 10, y: 20, width: 640, height: 360 },
+      'stage.part',
+      resolveConfig({}),
+    )
+    expect(unlimited).not.toContain('-t')
     const twenty = buildCaptureArgs(
       '4242',
       { x: 10, y: 20, width: 640, height: 360 },
@@ -436,6 +449,8 @@ describe('RecordingManager lifecycle', () => {
     )
     expect(started.state).toBe('recording')
     expect(started.recordingId).toBeTruthy()
+    expect(harness.spawnCalls[0]).not.toContain('-t')
+    expect(started.limits).toEqual({ maxOutputBytes: 20_000_000 })
     const repeated = await harness.manager.execute(
       { operation: 'start', requestId: 'req-1' },
       { agent: harness.agent },
@@ -514,14 +529,17 @@ describe('RecordingManager lifecycle', () => {
       maxOutputBytes: 20_000_000,
       frameRate: 24,
     })
+    expect(harness.spawnCalls[0]).not.toContain('-t')
     current = resolveConfig({
       outputWidth: 1024,
       outputHeight: 768,
       maxOutputBytes: 5_000_000,
       frameRate: 20,
+      maxDurationSeconds: 45,
     })
     const status = await harness.manager.execute({ operation: 'status' }, { agent: harness.agent })
     expect(status.limits?.maxOutputBytes).toBe(5_000_000)
+    expect(status.limits?.maxDurationSeconds).toBe(45)
     const second = await harness.manager.execute(
       { operation: 'start', requestId: 'live-settings-2' },
       { agent: harness.agent },
@@ -531,6 +549,7 @@ describe('RecordingManager lifecycle', () => {
       { agent: harness.agent },
     )
     expect(stopped.state).toBe('saved')
+    expect(harness.spawnCalls[1]).toEqual(expect.arrayContaining(['-t', '45']))
     expect(harness.getEncoderRequest()).toMatchObject({
       outputWidth: 1024,
       outputHeight: 768,
@@ -539,6 +558,80 @@ describe('RecordingManager lifecycle', () => {
     })
     const metadata = JSON.parse(await readFile(stopped.output!.metadata!, 'utf8'))
     expect(metadata.fps).toBe(20)
+  })
+
+  it('keeps recording without a default duration cutoff', async () => {
+    const harness = await makeHarness()
+    const started = await harness.manager.execute(
+      { operation: 'start', requestId: 'no-duration-cutoff' },
+      { agent: harness.agent },
+    )
+    expect(harness.spawnCalls[0]).not.toContain('-t')
+    expect(started.limits).toEqual({ maxOutputBytes: 20_000_000 })
+    harness.advance(2 * 60 * 60 * 1000)
+    await new Promise((resolve) => setTimeout(resolve, 350))
+    const status = await harness.manager.execute(
+      { operation: 'status', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    expect(status.state).toBe('recording')
+    expect(status.error).toBeUndefined()
+    const stopped = await harness.manager.execute(
+      { operation: 'stop', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    expect(stopped.state).toBe('saved')
+  })
+
+  it('honors explicit per-call duration when no configured ceiling exists', async () => {
+    const harness = await makeHarness()
+    const started = await harness.manager.execute(
+      { operation: 'start', requestId: 'explicit-duration', maxDurationSeconds: 61 },
+      { agent: harness.agent },
+    )
+    expect(started.state).toBe('recording')
+    expect(started.limits).toEqual({ maxDurationSeconds: 61, maxOutputBytes: 20_000_000 })
+    expect(harness.spawnCalls[0]).toEqual(expect.arrayContaining(['-t', '61']))
+    const cancelled = await harness.manager.execute(
+      { operation: 'cancel', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    expect(cancelled.state).toBe('cancelled')
+  })
+
+  it('enforces a configured duration limit and allows only lower per-call limits', async () => {
+    const harness = await makeHarness({ config: resolveConfig({ maxDurationSeconds: 45 }) })
+    const status = await harness.manager.execute({ operation: 'status' }, { agent: harness.agent })
+    expect(status.limits).toEqual({ maxDurationSeconds: 45, maxOutputBytes: 20_000_000 })
+    const configured = await harness.manager.execute(
+      { operation: 'start', requestId: 'configured-duration' },
+      { agent: harness.agent },
+    )
+    expect(harness.spawnCalls[0]).toEqual(expect.arrayContaining(['-t', '45']))
+    await harness.manager.execute(
+      { operation: 'cancel', recordingId: configured.recordingId },
+      { agent: harness.agent },
+    )
+    await expect(
+      harness.manager.execute(
+        { operation: 'start', requestId: 'too-long', maxDurationSeconds: 60 },
+        { agent: harness.agent },
+      ),
+    ).rejects.toThrow(/cannot exceed the configured 45 seconds/)
+    expect(harness.spawnCalls).toHaveLength(1)
+    const lowered = await harness.manager.execute(
+      { operation: 'start', requestId: 'lower-duration', maxDurationSeconds: 5 },
+      { agent: harness.agent },
+    )
+    expect(harness.spawnCalls[1]).toEqual(expect.arrayContaining(['-t', '5']))
+    harness.advance(5_001)
+    await new Promise((resolve) => setTimeout(resolve, 350))
+    const failed = await harness.manager.execute(
+      { operation: 'status', recordingId: lowered.recordingId },
+      { agent: harness.agent },
+    )
+    expect(failed.state).toBe('failed')
+    expect(failed.error?.code).toBe('duration_limit')
   })
 
   it('rejects a foreign owner and cancels unfinished work', async () => {

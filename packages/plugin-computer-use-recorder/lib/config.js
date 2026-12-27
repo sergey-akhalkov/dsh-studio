@@ -1,5 +1,5 @@
 import z from '@deepseek-ai/schemastery';
-import { DEFAULT_CONFIG, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, HARD_MAX_OUTPUT_BYTES, MAX_DURATION_SECONDS, MAX_OUTPUT_EDGE, MAX_OUTPUT_FPS, MIN_OUTPUT_BYTES, MIN_OUTPUT_EDGE, MIN_OUTPUT_FPS, OUTPUT_FPS, } from './contracts.js';
+import { DEFAULT_CONFIG, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, HARD_MAX_OUTPUT_BYTES, MAX_OUTPUT_EDGE, MAX_OUTPUT_FPS, MIN_OUTPUT_BYTES, MIN_OUTPUT_EDGE, MIN_OUTPUT_FPS, OUTPUT_FPS, } from './contracts.js';
 function record(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value)
         ? value
@@ -35,7 +35,13 @@ function readVolatile(value) {
 /** Unwrap live references produced for volatile schema fields. */
 export function unwrapRecordingConfig(rawInput) {
     const raw = { ...record(rawInput) };
-    for (const key of ['maxOutputBytes', 'outputWidth', 'outputHeight', 'frameRate']) {
+    for (const key of [
+        'maxOutputBytes',
+        'outputWidth',
+        'outputHeight',
+        'frameRate',
+        'maxDurationSeconds',
+    ]) {
         raw[key] = readVolatile(raw[key]);
     }
     return raw;
@@ -52,7 +58,7 @@ export function resolveConfig(rawInput) {
     const raw = unwrapRecordingConfig(rawInput);
     return {
         frameRate: integerIn(raw, 'frameRate', OUTPUT_FPS, MIN_OUTPUT_FPS, MAX_OUTPUT_FPS),
-        maxDurationSeconds: integerIn(raw, 'maxDurationSeconds', DEFAULT_CONFIG.maxDurationSeconds, 1, MAX_DURATION_SECONDS),
+        maxDurationSeconds: optionalDurationIn(raw),
         maxOutputBytes: integerIn(raw, 'maxOutputBytes', DEFAULT_CONFIG.maxOutputBytes, MIN_OUTPUT_BYTES, HARD_MAX_OUTPUT_BYTES),
         outputWidth: evenEdgeIn(raw, 'outputWidth', DEFAULT_OUTPUT_WIDTH),
         outputHeight: evenEdgeIn(raw, 'outputHeight', DEFAULT_OUTPUT_HEIGHT),
@@ -67,7 +73,7 @@ export function resolveConfig(rawInput) {
     };
 }
 /**
- * Cordis Config schema for the profile row. The three recording controls are
+ * Cordis Config schema for the profile row. The recording controls are
  * volatile so they appear in the Plugins settings form and update live.
  */
 const configSchema = z.object({
@@ -107,9 +113,8 @@ const configSchema = z.object({
         .number()
         .step(1)
         .min(1)
-        .max(MAX_DURATION_SECONDS)
-        .default(DEFAULT_CONFIG.maxDurationSeconds)
-        .description('Maximum recording duration in seconds'),
+        .volatile()
+        .description('Optional maximum recording duration in seconds; empty means no limit'),
     maxConcurrentRecordings: z
         .number()
         .step(1)
@@ -157,3 +162,12 @@ const configSchema = z.object({
 });
 /** Cordis schema hook consumed by the Plugins page configuration form. */
 export const Config = configSchema;
+function optionalDurationIn(raw) {
+    const value = raw.maxDurationSeconds;
+    if (value === undefined)
+        return undefined;
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+        throw new Error('computer-use-recorder: maxDurationSeconds must be a positive integer when set');
+    }
+    return value;
+}

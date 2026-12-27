@@ -19,15 +19,17 @@ remains unverified; it does not mark the change archived or release-ready.
 - gifski candidate ladder, exact 20,000,000-byte admission, GIF structure/timing validation, coalesced
   static playback, no-fit cleanup and `recording.gif`/`recording.json` atomic publication.
 - Native in-plugin Configure settings page (registration for setup and standalone rows, en/ru labels,
-  width/height/weight/frame-rate fields, validation, Save/Discard and changed-only profile mutations) with
-  volatile Host Config schema and per-recording config snapshots.
+  width/height/weight/frame-rate/duration fields, validation, Save/Discard and changed-only set/unset profile
+  mutations) with volatile Host Config schema and per-recording config snapshots. `maxDurationSeconds` defaults
+  to unset (no duration limit), is a positive integer when set, and clearing it restores no limit.
 - Setup defaults (`app-cast.frameRate: 30`, recorder `outputWidth: 720`, `outputHeight: 576`,
-  `maxOutputBytes: 20000000`, `frameRate: 24` and complete limits), generated setup files,
+  `maxOutputBytes: 20000000`, `frameRate: 24`, no `maxDurationSeconds` and complete limits), generated setup files,
   README/plugin/install documentation, runtime provenance/license files and unit/fixture coverage.
 
 ## Checks run in this worktree
 
-- Narrow recorder suite: 12 test files, 63 tests passing at the time of the latest recorded run.
+- Narrow recorder suite: 12 test files, 66 tests passing at the time of the latest recorded run (including no
+  default duration cutoff, explicit per-call duration when unset, configured duration and lower per-call limit).
 - `tsc -p tsconfig.check.json --noEmit`, `node scripts/build.ts`, `node scripts/generate.ts`,
   `node scripts/generate.ts --check`, `node scripts/validate-repo.ts`.
 - `validate:composition`, `dogfood` and `validate:installer` passed on the stabilized release tree for
@@ -38,7 +40,7 @@ remains unverified; it does not mark the change archived or release-ready.
   48 image blocks, 2000 ms, 1,843,088 bytes at quality 100 (accepted first attempt). These are not
   DSH-preview acceptance.
 
-## Live DSH Desktop acceptance (2026-12-27)
+## Historical live DSH Desktop acceptance (2026-12-27, rc54)
 
 - Environment: Windows 11 Pro 10.0.26300, AMD64; DSH Desktop 0.4.0-rc.1; setup and recorder plugin
   `11.0.0-rc54` installed in the live profile via `plugin_manager` without restart; packaged FFmpeg
@@ -47,7 +49,8 @@ remains unverified; it does not mark the change archived or release-ready.
   `connection.requestRejection` method and now uses the web server's required authentication; the
   presentation sample window retained less than its required two-second preflight span; cadence
   thresholds were removed from eligibility, rolling checks and finalization at the owner's direction so
-  DSH renderer dips never destroy a take. Default output cadence is 25 fps with setup `app-cast` at 30 fps.
+  DSH renderer dips never destroy a take. At the time of this take the then-default output cadence was 25 fps
+  with setup `app-cast` at 30 fps; current defaults are 24 fps, 720×576 and no duration cutoff.
 - Successful take `81d6c936-3a83-437b-a59c-15afbe0c72d7`: `computer_recording` started, a sanitized
   animated WinForms fixture was driven with a single click, double-click, drag and wheel scroll, and stop
   saved `recording.gif` and `recording.json` locally. The fixed preview crop was the default 360x252 CSS

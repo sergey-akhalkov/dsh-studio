@@ -64,6 +64,7 @@ export function buildCaptureArgs(
   cropInput: PreviewRect,
   stagePath: string,
   config: RecordingConfig,
+  maxDurationSeconds: number | undefined = config.maxDurationSeconds,
 ): string[] {
   const crop = cropNumbers(cropInput)
   const graph = [
@@ -87,8 +88,7 @@ export function buildCaptureArgs(
     '-filter_complex',
     graph,
     '-an',
-    '-t',
-    String(config.maxDurationSeconds),
+    ...(maxDurationSeconds === undefined ? [] : ['-t', String(maxDurationSeconds)]),
     '-c:v',
     'ffv1',
     '-level',

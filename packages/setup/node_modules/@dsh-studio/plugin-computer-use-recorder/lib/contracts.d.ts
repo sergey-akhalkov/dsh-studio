@@ -12,8 +12,6 @@ export declare const MIN_OUTPUT_FPS = 10;
 export declare const MAX_OUTPUT_FPS = 30;
 export declare const HARD_MAX_OUTPUT_BYTES = 20000000;
 export declare const MIN_OUTPUT_BYTES = 65536;
-export declare const MAX_DURATION_SECONDS = 60;
-export declare const DEFAULT_MAX_DURATION_SECONDS = 30;
 export declare const MIN_OUTPUT_EDGE = 240;
 export declare const MAX_OUTPUT_EDGE = 1440;
 export declare const DEFAULT_OUTPUT_WIDTH = 720;
@@ -90,7 +88,7 @@ export interface CaptureGeometry {
 }
 export interface RecordingConfig {
     frameRate: number;
-    maxDurationSeconds: number;
+    maxDurationSeconds?: number;
     maxOutputBytes: number;
     outputWidth: number;
     outputHeight: number;
@@ -186,7 +184,7 @@ export interface RecordingView {
     };
     cleanup?: string[];
     limits?: {
-        maxDurationSeconds: number;
+        maxDurationSeconds?: number;
         maxOutputBytes: number;
     };
 }

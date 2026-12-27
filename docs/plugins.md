@@ -1952,17 +1952,22 @@ or focus that reveals preview chrome invalidates the recording. The setup defaul
 the existing `app-cast` `frameRate` to 30 fps. Recording settings live directly in the plugin
 page at **Settings → Plugins → Computer Use recorder**: GIF width and height in pixels
 (default 720×576, even edges 240–1440), maximum file weight in MB (default 20 MB, ceiling
-20,000,000 bytes), and frame rate (default 24 fps, range 10–30). Saved values are stored in
-the profile row and apply to new recordings without restarting DSH. The GIF is rendered at
-the configured width×height; the DSH preview itself is not resized. Presentation cadence is
-measured for status and metadata, but low cadence or presentation gaps never reject a
-preview or destroy an active recording.
+20,000,000 bytes), frame rate (default 24 fps, range 10–30), and optional maximum duration
+in seconds (empty by default, meaning no duration limit). Saved values are stored in the
+profile row and apply to new recordings without restarting DSH; clearing the duration field
+removes the limit. A tool call may set an explicit `maxDurationSeconds` when no limit is
+configured, or lower a configured limit. The GIF is rendered at the configured width×height;
+the DSH preview itself is not resized. Presentation cadence is measured for status and
+metadata, but low cadence or presentation gaps never reject a preview or destroy an active
+recording.
 
 Output defaults to `.dsh/design/recordings/<id>/recording.gif` plus versioned
-`recording.json`. Recording is capped at 30 seconds by default (60 seconds maximum),
-24 fps, 720×576, and 20,000,000 bytes. Spatial resolution and quality are reduced to fit
-the configured byte limit; the configured fps is never lowered and the clip is never
-shortened or accelerated. The GIF parser validates
+`recording.json`. There is no default duration cutoff: recording continues until `stop`,
+preview loss, or an exhausted resource bound. An explicit duration limit fails the take at
+the limit without publishing a partial GIF. Output defaults to 720×576 at 24 fps and
+20,000,000 bytes. Spatial resolution and quality are reduced to fit the configured byte
+limit; the configured fps is never lowered and the clip is never shortened or accelerated.
+The GIF parser validates
 the complete stream, dimensions, timing and byte cap before publication. Saving is not
 publication authorization.
 

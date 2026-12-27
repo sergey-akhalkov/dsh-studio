@@ -44,7 +44,6 @@ window.__ModuleLoader__.load({
     var MAX_OUTPUT_FPS = 30;
     var HARD_MAX_OUTPUT_BYTES = 2e7;
     var MIN_OUTPUT_BYTES = 65536;
-    var DEFAULT_MAX_DURATION_SECONDS = 30;
     var MIN_OUTPUT_EDGE = 240;
     var MAX_OUTPUT_EDGE = 1440;
     var DEFAULT_OUTPUT_WIDTH = 720;
@@ -59,7 +58,6 @@ window.__ModuleLoader__.load({
     var RUNTIME_MAX_BYTES = 16 * 1024 * 1024;
     var DEFAULT_CONFIG = Object.freeze({
       frameRate: OUTPUT_FPS,
-      maxDurationSeconds: DEFAULT_MAX_DURATION_SECONDS,
       maxOutputBytes: HARD_MAX_OUTPUT_BYTES,
       outputWidth: DEFAULT_OUTPUT_WIDTH,
       outputHeight: DEFAULT_OUTPUT_HEIGHT,
@@ -291,7 +289,8 @@ window.__ModuleLoader__.load({
         width: numericField(record, "outputWidth", DEFAULT_OUTPUT_WIDTH),
         height: numericField(record, "outputHeight", DEFAULT_OUTPUT_HEIGHT),
         weight: typeof record.maxOutputBytes === "number" && Number.isFinite(record.maxOutputBytes) ? formatWeight(record.maxOutputBytes) : formatWeight(DEFAULT_CONFIG.maxOutputBytes),
-        frameRate: numericField(record, "frameRate", DEFAULT_CONFIG.frameRate)
+        frameRate: numericField(record, "frameRate", DEFAULT_CONFIG.frameRate),
+        duration: typeof record.maxDurationSeconds === "number" && Number.isFinite(record.maxDurationSeconds) ? String(record.maxDurationSeconds) : ""
       };
     }
     function weightBytes(draft) {
@@ -316,6 +315,10 @@ window.__ModuleLoader__.load({
       if (!/^\d+$/u.test(frameRate) || !Number.isSafeInteger(frameRateNumber) || frameRateNumber < MIN_OUTPUT_FPS || frameRateNumber > MAX_OUTPUT_FPS) {
         errors.frameRate = true;
       }
+      const duration = draft.duration.trim();
+      if (duration !== "" && (!/^\d+$/u.test(duration) || !Number.isSafeInteger(Number(duration)) || Number(duration) < 1)) {
+        errors.duration = true;
+      }
       return errors;
     }
     function buildRecorderSettingsOps(draft, initial = draftFromValues({})) {
@@ -338,10 +341,15 @@ window.__ModuleLoader__.load({
       if (frameRate !== Number(initial.frameRate.trim())) {
         ops.push({ op: "set", path: ["frameRate"], value: frameRate });
       }
+      const duration = draft.duration.trim();
+      if (duration !== initial.duration.trim()) {
+        if (duration === "") ops.push({ op: "unset", path: ["maxDurationSeconds"] });
+        else ops.push({ op: "set", path: ["maxDurationSeconds"], value: Number(duration) });
+      }
       return { ok: true, ops };
     }
     function sameRecorderSettingsDraft(left, right) {
-      return left.width.trim() === right.width.trim() && left.height.trim() === right.height.trim() && left.weight.trim() === right.weight.trim() && left.frameRate.trim() === right.frameRate.trim();
+      return left.width.trim() === right.width.trim() && left.height.trim() === right.height.trim() && left.weight.trim() === right.weight.trim() && left.frameRate.trim() === right.frameRate.trim() && left.duration.trim() === right.duration.trim();
     }
 
     // packages/plugin-computer-use-recorder/src/client/index.tsx
@@ -353,7 +361,7 @@ window.__ModuleLoader__.load({
       "@dsh-studio/plugin-computer-use-recorder#dsh-studio-computer-use-recorder"
     ];
     var EN = {
-      summary: "Resolution, file size, and frame rate for Computer Use recordings.",
+      summary: "Resolution, file size, frame rate and duration for Computer Use recordings.",
       intro: "Recording settings for the Computer Use plugin. Saved values apply to new recordings without restarting DSH.",
       resolution: "Resolution",
       width: "Width, px",
@@ -364,6 +372,8 @@ window.__ModuleLoader__.load({
       weightHint: "Maximum GIF weight in megabytes, 0.1\u201320 MB. Default: 20 MB.",
       frameRate: "Frame rate",
       frameRateHint: "GIF frame rate from 10 to 30 fps. Default: 24 fps.",
+      duration: "Max duration, sec",
+      durationHint: "Optional maximum recording duration in seconds; leave empty for no limit (default).",
       save: "Save",
       saving: "Saving\u2026",
       discard: "Discard",
@@ -376,10 +386,11 @@ window.__ModuleLoader__.load({
       "error.width": "Width must be an even integer from 240 to 1440 px.",
       "error.height": "Height must be an even integer from 240 to 1440 px.",
       "error.weight": "File size must be from 0.1 to 20 MB (for example 20 or 12.5).",
-      "error.frameRate": "Frame rate must be an integer from 10 to 30 fps."
+      "error.frameRate": "Frame rate must be an integer from 10 to 30 fps.",
+      "error.duration": "Duration must be a positive integer number of seconds or empty."
     };
     var RU = {
-      summary: "\u0420\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u0435, \u0432\u0435\u0441 \u0438 \u0444\u0440\u0435\u0439\u043C\u0440\u0435\u0439\u0442 \u0437\u0430\u043F\u0438\u0441\u0435\u0439 Computer Use.",
+      summary: "\u0420\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u0435, \u0432\u0435\u0441, \u0444\u0440\u0435\u0439\u043C\u0440\u0435\u0439\u0442 \u0438 \u0434\u043B\u0438\u0442\u0435\u043B\u044C\u043D\u043E\u0441\u0442\u044C \u0437\u0430\u043F\u0438\u0441\u0435\u0439 Computer Use.",
       intro: "\u041D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u0437\u0430\u043F\u0438\u0441\u0438 \u043F\u043B\u0430\u0433\u0438\u043D\u0430 Computer Use. \u0421\u043E\u0445\u0440\u0430\u043D\u0451\u043D\u043D\u044B\u0435 \u0437\u043D\u0430\u0447\u0435\u043D\u0438\u044F \u043F\u0440\u0438\u043C\u0435\u043D\u044F\u044E\u0442\u0441\u044F \u043A \u043D\u043E\u0432\u044B\u043C \u0437\u0430\u043F\u0438\u0441\u044F\u043C \u0431\u0435\u0437 \u043F\u0435\u0440\u0435\u0437\u0430\u043F\u0443\u0441\u043A\u0430 DSH.",
       resolution: "\u0420\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u0435",
       width: "\u0428\u0438\u0440\u0438\u043D\u0430, px",
@@ -390,6 +401,8 @@ window.__ModuleLoader__.load({
       weightHint: "\u041C\u0430\u043A\u0441\u0438\u043C\u0430\u043B\u044C\u043D\u044B\u0439 \u0432\u0435\u0441 GIF \u0432 \u043C\u0435\u0433\u0430\u0431\u0430\u0439\u0442\u0430\u0445, 0,1\u201320 \u041C\u0411. \u041F\u043E \u0443\u043C\u043E\u043B\u0447\u0430\u043D\u0438\u044E: 20 \u041C\u0411.",
       frameRate: "\u041A\u0430\u0434\u0440\u043E\u0432 \u0432 \u0441\u0435\u043A\u0443\u043D\u0434\u0443",
       frameRateHint: "\u0424\u0440\u0435\u0439\u043C\u0440\u0435\u0439\u0442 GIF \u043E\u0442 10 \u0434\u043E 30 fps. \u041F\u043E \u0443\u043C\u043E\u043B\u0447\u0430\u043D\u0438\u044E: 24 fps.",
+      duration: "\u041C\u0430\u043A\u0441\u0438\u043C\u0430\u043B\u044C\u043D\u0430\u044F \u0434\u043B\u0438\u0442\u0435\u043B\u044C\u043D\u043E\u0441\u0442\u044C, \u0441",
+      durationHint: "\u041D\u0435\u043E\u0431\u044F\u0437\u0430\u0442\u0435\u043B\u044C\u043D\u043E\u0435 \u043E\u0433\u0440\u0430\u043D\u0438\u0447\u0435\u043D\u0438\u0435 \u0434\u043B\u0438\u0442\u0435\u043B\u044C\u043D\u043E\u0441\u0442\u0438 \u0437\u0430\u043F\u0438\u0441\u0438 \u0432 \u0441\u0435\u043A\u0443\u043D\u0434\u0430\u0445; \u043F\u0443\u0441\u0442\u043E \u2014 \u0431\u0435\u0437 \u043E\u0433\u0440\u0430\u043D\u0438\u0447\u0435\u043D\u0438\u044F (\u043F\u043E \u0443\u043C\u043E\u043B\u0447\u0430\u043D\u0438\u044E).",
       save: "\u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C",
       saving: "\u0421\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u0438\u0435\u2026",
       discard: "\u0421\u0431\u0440\u043E\u0441\u0438\u0442\u044C",
@@ -402,7 +415,8 @@ window.__ModuleLoader__.load({
       "error.width": "\u0428\u0438\u0440\u0438\u043D\u0430 \u0434\u043E\u043B\u0436\u043D\u0430 \u0431\u044B\u0442\u044C \u0447\u0451\u0442\u043D\u044B\u043C \u0446\u0435\u043B\u044B\u043C \u0447\u0438\u0441\u043B\u043E\u043C \u043E\u0442 240 \u0434\u043E 1440 px.",
       "error.height": "\u0412\u044B\u0441\u043E\u0442\u0430 \u0434\u043E\u043B\u0436\u043D\u0430 \u0431\u044B\u0442\u044C \u0447\u0451\u0442\u043D\u044B\u043C \u0446\u0435\u043B\u044B\u043C \u0447\u0438\u0441\u043B\u043E\u043C \u043E\u0442 240 \u0434\u043E 1440 px.",
       "error.weight": "\u0412\u0435\u0441 \u0444\u0430\u0439\u043B\u0430 \u0434\u043E\u043B\u0436\u0435\u043D \u0431\u044B\u0442\u044C \u043E\u0442 0,1 \u0434\u043E 20 \u041C\u0411 (\u043D\u0430\u043F\u0440\u0438\u043C\u0435\u0440 20 \u0438\u043B\u0438 12,5).",
-      "error.frameRate": "\u0424\u0440\u0435\u0439\u043C\u0440\u0435\u0439\u0442 \u0434\u043E\u043B\u0436\u0435\u043D \u0431\u044B\u0442\u044C \u0446\u0435\u043B\u044B\u043C \u0447\u0438\u0441\u043B\u043E\u043C \u043E\u0442 10 \u0434\u043E 30 fps."
+      "error.frameRate": "\u0424\u0440\u0435\u0439\u043C\u0440\u0435\u0439\u0442 \u0434\u043E\u043B\u0436\u0435\u043D \u0431\u044B\u0442\u044C \u0446\u0435\u043B\u044B\u043C \u0447\u0438\u0441\u043B\u043E\u043C \u043E\u0442 10 \u0434\u043E 30 fps.",
+      "error.duration": "\u0414\u043B\u0438\u0442\u0435\u043B\u044C\u043D\u043E\u0441\u0442\u044C \u0434\u043E\u043B\u0436\u043D\u0430 \u0431\u044B\u0442\u044C \u043F\u043E\u043B\u043E\u0436\u0438\u0442\u0435\u043B\u044C\u043D\u044B\u043C \u0446\u0435\u043B\u044B\u043C \u0447\u0438\u0441\u043B\u043E\u043C \u0441\u0435\u043A\u0443\u043D\u0434 \u0438\u043B\u0438 \u043F\u0443\u0441\u0442\u043E\u0439."
     };
     var CSS = `
     .dsh-recorder-settings { display: flex; flex-direction: column; gap: 18px; max-width: 720px; color: var(--dsw-alias-label-primary); font-size: 13px; }
@@ -597,6 +611,26 @@ window.__ModuleLoader__.load({
           ),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { id: `${fieldId("frameRate")}-hint`, className: "dsh-recorder-settings__hint", children: t("frameRateHint") }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FieldError, { field: "frameRate", errors, t })
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-recorder-settings__field", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", { className: "dsh-recorder-settings__label", htmlFor: fieldId("duration"), children: t("duration") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "input",
+            {
+              id: fieldId("duration"),
+              className: "dsh-recorder-settings__input",
+              type: "text",
+              inputMode: "numeric",
+              spellCheck: false,
+              value: draft.duration,
+              disabled,
+              "aria-invalid": errorField("duration"),
+              "aria-describedby": `${fieldId("duration")}-hint`,
+              onChange: (event) => updateDraft("duration", event.target.value)
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { id: `${fieldId("duration")}-hint`, className: "dsh-recorder-settings__hint", children: t("durationHint") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FieldError, { field: "duration", errors, t })
         ] }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-recorder-settings__note", children: t("note") }),
         !writable ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-recorder-settings__note", role: "status", children: t("readOnly") }) : null,

@@ -81,10 +81,18 @@ export class RecordingManager {
             if (record)
                 return this.#view(record);
         }
-        const duration = args.maxDurationSeconds ?? config.maxDurationSeconds;
-        if (!Number.isInteger(duration) || duration < 1 || duration > config.maxDurationSeconds) {
-            throw new RecorderError('invalid_limit', `maxDurationSeconds must be from 1 to ${config.maxDurationSeconds}.`);
+        const configuredDuration = config.maxDurationSeconds;
+        const requestedDuration = args.maxDurationSeconds;
+        if (requestedDuration !== undefined &&
+            (!Number.isInteger(requestedDuration) || requestedDuration < 1)) {
+            throw new RecorderError('invalid_limit', 'maxDurationSeconds must be a positive integer.');
         }
+        if (configuredDuration !== undefined &&
+            requestedDuration !== undefined &&
+            requestedDuration > configuredDuration) {
+            throw new RecorderError('invalid_limit', `maxDurationSeconds cannot exceed the configured ${configuredDuration} seconds.`);
+        }
+        const duration = requestedDuration ?? configuredDuration;
         const maxBytes = args.maxOutputBytes ?? config.maxOutputBytes;
         if (!Number.isInteger(maxBytes) || maxBytes < 65536 || maxBytes > config.maxOutputBytes) {
             throw new RecorderError('invalid_limit', `maxOutputBytes must be from 65536 to ${config.maxOutputBytes}.`);
@@ -133,10 +141,7 @@ export class RecordingManager {
         this.#records.set(id, record);
         this.#requests.set(requestKey, { args: { ...args }, recordingId: id });
         try {
-            const argsFfmpeg = buildCaptureArgs(geometry.hwnd, geometry.crop, stagePart, {
-                ...config,
-                maxDurationSeconds: duration,
-            });
+            const argsFfmpeg = buildCaptureArgs(geometry.hwnd, geometry.crop, stagePart, config, duration);
             record.process = this.#deps.runner.spawn(runtime.ffmpeg, argsFfmpeg, { cwd: paths.workspace });
             void record.process.exited.then((result) => {
                 record.exitStatus = result;
@@ -203,7 +208,9 @@ export class RecordingManager {
             previews,
             targets: previews,
             limits: {
-                maxDurationSeconds: this.#config().maxDurationSeconds,
+                ...(this.#config().maxDurationSeconds === undefined
+                    ? {}
+                    : { maxDurationSeconds: this.#config().maxDurationSeconds }),
                 maxOutputBytes: this.#config().maxOutputBytes,
             },
         };
@@ -556,7 +563,9 @@ export class RecordingManager {
         record.checking = true;
         try {
             const now = this.#now();
-            if (record.startedAt !== undefined && now - record.startedAt > record.durationMs * 1000) {
+            if (record.durationMs !== undefined &&
+                record.startedAt !== undefined &&
+                now - record.startedAt > record.durationMs * 1000) {
                 await this.#fail(record, {
                     code: 'duration_limit',
                     message: 'Recording exceeded its duration limit.',
@@ -644,7 +653,7 @@ export class RecordingManager {
                 ? { elapsedMs: Math.max(0, this.#now() - record.startedAt) }
                 : {}),
             limits: {
-                maxDurationSeconds: record.durationMs,
+                ...(record.durationMs === undefined ? {} : { maxDurationSeconds: record.durationMs }),
                 maxOutputBytes: record.config.maxOutputBytes,
             },
             ...(record.error !== undefined ? { error: record.error } : {}),

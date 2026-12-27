@@ -1,6 +1,6 @@
 import { type EncodeRequest, type EncodeResult, type Encoder, type EncoderCandidate, type PreviewRect, type RecordingConfig } from './contracts.js';
 export declare function candidateLadder(outputWidth: number, outputHeight: number, maxAttempts: number): EncoderCandidate[];
-export declare function buildCaptureArgs(hwnd: string, cropInput: PreviewRect, stagePath: string, config: RecordingConfig): string[];
+export declare function buildCaptureArgs(hwnd: string, cropInput: PreviewRect, stagePath: string, config: RecordingConfig, maxDurationSeconds?: number | undefined): string[];
 export declare function buildY4mArgs(stagePath: string, width: number, height: number, trimStartMs?: number, fps?: number): string[];
 export interface StageInspection {
     durationMs?: number;

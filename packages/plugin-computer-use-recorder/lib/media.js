@@ -45,7 +45,7 @@ function cropNumbers(crop) {
         height: Math.max(2, Math.floor(crop.height)),
     };
 }
-export function buildCaptureArgs(hwnd, cropInput, stagePath, config) {
+export function buildCaptureArgs(hwnd, cropInput, stagePath, config, maxDurationSeconds = config.maxDurationSeconds) {
     const crop = cropNumbers(cropInput);
     const graph = [
         // The preview rectangle is in client-area coordinates, so decorations stay excluded (capture_border=0).
@@ -68,8 +68,7 @@ export function buildCaptureArgs(hwnd, cropInput, stagePath, config) {
         '-filter_complex',
         graph,
         '-an',
-        '-t',
-        String(config.maxDurationSeconds),
+        ...(maxDurationSeconds === undefined ? [] : ['-t', String(maxDurationSeconds)]),
         '-c:v',
         'ffv1',
         '-level',

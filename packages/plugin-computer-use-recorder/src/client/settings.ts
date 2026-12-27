@@ -11,20 +11,25 @@ import {
   MIN_OUTPUT_FPS,
 } from '../host/contracts.js'
 
-export type RecorderSettingsField = 'width' | 'height' | 'weight' | 'frameRate'
+export type RecorderSettingsField = 'width' | 'height' | 'weight' | 'frameRate' | 'duration'
 
 export interface RecorderSettingsDraft {
   readonly width: string
   readonly height: string
   readonly weight: string
   readonly frameRate: string
+  readonly duration: string
 }
 
-export type RecorderSettingsOp = {
-  readonly op: 'set'
-  readonly path: readonly ['outputWidth' | 'outputHeight' | 'maxOutputBytes' | 'frameRate']
-  readonly value: number
-}
+export type RecorderSettingsOp =
+  | {
+      readonly op: 'set'
+      readonly path: readonly [
+        'outputWidth' | 'outputHeight' | 'maxOutputBytes' | 'frameRate' | 'maxDurationSeconds',
+      ]
+      readonly value: number
+    }
+  | { readonly op: 'unset'; readonly path: readonly ['maxDurationSeconds'] }
 
 export type RecorderSettingsErrors = Partial<Record<RecorderSettingsField, true>>
 
@@ -56,6 +61,10 @@ export function draftFromValues(value: unknown): RecorderSettingsDraft {
         ? formatWeight(record.maxOutputBytes)
         : formatWeight(DEFAULT_CONFIG.maxOutputBytes),
     frameRate: numericField(record, 'frameRate', DEFAULT_CONFIG.frameRate),
+    duration:
+      typeof record.maxDurationSeconds === 'number' && Number.isFinite(record.maxDurationSeconds)
+        ? String(record.maxDurationSeconds)
+        : '',
   }
 }
 
@@ -95,6 +104,13 @@ export function validateRecorderSettings(draft: RecorderSettingsDraft): Recorder
   ) {
     errors.frameRate = true
   }
+  const duration = draft.duration.trim()
+  if (
+    duration !== '' &&
+    (!/^\d+$/u.test(duration) || !Number.isSafeInteger(Number(duration)) || Number(duration) < 1)
+  ) {
+    errors.duration = true
+  }
   return errors
 }
 
@@ -122,6 +138,11 @@ export function buildRecorderSettingsOps(
   if (frameRate !== Number(initial.frameRate.trim())) {
     ops.push({ op: 'set', path: ['frameRate'], value: frameRate })
   }
+  const duration = draft.duration.trim()
+  if (duration !== initial.duration.trim()) {
+    if (duration === '') ops.push({ op: 'unset', path: ['maxDurationSeconds'] })
+    else ops.push({ op: 'set', path: ['maxDurationSeconds'], value: Number(duration) })
+  }
   return { ok: true, ops }
 }
 
@@ -133,6 +154,7 @@ export function sameRecorderSettingsDraft(
     left.width.trim() === right.width.trim() &&
     left.height.trim() === right.height.trim() &&
     left.weight.trim() === right.weight.trim() &&
-    left.frameRate.trim() === right.frameRate.trim()
+    left.frameRate.trim() === right.frameRate.trim() &&
+    left.duration.trim() === right.duration.trim()
   )
 }

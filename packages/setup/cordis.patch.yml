@@ -155,7 +155,6 @@
 - id: dsh-studio-computer-use-recorder
   config:
     frameRate: 24
-    maxDurationSeconds: 30
     maxOutputBytes: 20000000
     outputWidth: 720
     outputHeight: 576

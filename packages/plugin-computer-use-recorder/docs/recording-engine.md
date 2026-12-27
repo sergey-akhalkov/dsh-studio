@@ -46,19 +46,24 @@ duration.
 
 ## Limits
 
-Defaults and ceilings are in `src/host/config.ts`: 30 s default / 60 s hard duration, 20,000,000 output bytes,
+Defaults and ceilings are in `src/host/config.ts`: no default duration cutoff, 20,000,000 output bytes,
 720×576 default output (240–1440 even edges), 24 fps default output (10–30 fps), 2 concurrent recordings, 1 GiB
-staging per recording, 8,294,400 capture pixels and 18 encode attempts. The `-t` capture bound stops FFmpeg at the
-duration limit. A recording that hits a bound fails; it is never reported as a partial success.
+staging per recording, 8,294,400 capture pixels and 18 encode attempts. An optional `maxDurationSeconds` setting
+takes a positive integer and is empty by default; clearing it removes the limit again. A per-call
+`maxDurationSeconds` may set a limit when none is configured or lower a configured limit. FFmpeg receives `-t`
+only when an explicit effective limit exists. A recording that hits any active bound fails; it is never reported
+as a partial success.
 
 ## Plugin settings
 
 The plugin detail page under **Settings → Plugins → Computer Use recorder** renders its own Configure form through
-the `plugins.row.config` slot for both the setup row and the standalone row. Width, height, maximum weight and frame
-rate are volatile profile-row fields. Defaults are 720 px width, 576 px height, 20 MB (20,000,000 bytes) and 24 fps;
-width and height accept even values 240–1440, weight accepts 0.1–20 MB, and frame rate accepts 10–30 fps. Saving
-applies the new values to subsequent recordings without restarting DSH. The DSH preview keeps its own CSS size; only
-the encoded GIF is rendered at the configured width×height.
+the `plugins.row.config` slot for both the setup row and the standalone row. Width, height, maximum weight, frame
+rate and optional maximum duration are volatile profile-row fields. Defaults are 720 px width, 576 px height, 20 MB
+(20,000,000 bytes), 24 fps and empty duration (no limit); width and height accept even values 240–1440, weight
+accepts 0.1–20 MB, frame rate accepts 10–30 fps, and duration accepts a positive integer number of seconds or empty.
+Clearing a saved duration unsets the row field. Saving applies the new values to subsequent recordings without
+restarting DSH. The DSH preview keeps its own CSS size; only the encoded GIF is rendered at the configured
+width×height.
 
 ## Storage and cleanup
 
@@ -78,7 +83,7 @@ workspace.
 
 Readiness failures (`runtime_unavailable`, `preview_unavailable`, `window_mapping_unavailable`,
 `unsupported_platform`, `capture_timeout`) happen before demonstration actions. Active failures (`preview_changed`,
-`geometry_changed`, `capture_failed`, `duration_limit`) stop capture and discard unpublished media. Low presented
+`geometry_changed`, `capture_failed`, `duration_limit` when an explicit limit is exceeded) stop capture and discard unpublished media. Low presented
 cadence or presentation gaps never fail an admitted recording or its finalization.
 Publication failures (`size_budget_unreachable`, `encoding_timeout`, `invalid_gif`, `output_collision`) return no
 successful artifact.
@@ -88,6 +93,7 @@ successful artifact.
 The Host lifecycle, GIF parser, candidate ladder, storage and packaged runtime resolution have unit coverage. A
 disposable WinForms window was captured end to end through the real packaged FFmpeg/gifski pipeline (moving and
 static 2 s clips); a 24 fps stage encoded at 720×576 with exact 48-frame duration. Unit coverage includes the Config
-schema, live per-recording settings snapshots, the settings page, and changed-only save operations. A live DSH Desktop
+schema, no default duration cutoff, explicit configured and per-call limits, live per-recording settings snapshots,
+the settings page, and changed-only set/unset operations. A live DSH Desktop
 take on Windows 11 x64 saved a GIF with pointer, click, double-click, drag and scroll feedback; DPI/zoom variants,
 multi-session acceptance and the full Windows matrix remain pending; see [workflow.md](workflow.md).

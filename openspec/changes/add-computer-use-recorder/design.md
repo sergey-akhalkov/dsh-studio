@@ -41,7 +41,7 @@ The selected design follows from those facts. Reliable session mapping, complete
 
 - Preserve the visible preview composition, including pointer travel, single and double clicks, drag feedback, scroll-related feedback, and reduced-motion/static presentation.
 - Capture continuously between successful start and explicit stop, including pauses between Computer Use calls within the same turn.
-- Produce a configurable logical timeline (default 24 fps, 10–30), default 720×576 output, and a GIF no larger than 20,000,000 bytes; expose these controls in the plugin's own Configure page.
+- Produce a configurable logical timeline (default 24 fps, 10–30), default 720×576 output, and a GIF no larger than 20,000,000 bytes; expose these controls plus an optional maximum duration (empty by default = no limit) in the plugin's own Configure page.
 - Keep every persistent media intermediate restricted to the preview picture.
 - Use normal plugin integration and setup/profile configuration with no DSH source changes.
 - Reject uncertain ownership, unsupported layouts, or capture restrictions rather than recording an unintended source; tolerate presentation cadence dips.
@@ -259,7 +259,7 @@ Expose exactly one direct tool: `computer_recording`.
 
 | Operation | Inputs | Result |
 | --- | --- | --- |
-| `start` | Required request ID; optional target selector; optional lower duration and byte limits | Validate prerequisites and ownership, perform preflight, then return an owned recording ID and `recording`, or an actionable failure |
+| `start` | Required request ID; optional target selector; optional duration and byte limits (duration may set a limit when none is configured or lower a configured value) | Validate prerequisites and ownership, perform preflight, then return an owned recording ID and `recording`, or an actionable failure |
 | `status` | Optional recording ID | Report availability and eligible targets, or the owner's recording state and progress |
 | `stop` | Recording ID | End capture, finalize once, and return the shared terminal result |
 | `cancel` | Recording ID | Stop owned processes, invalidate pending work, and remove unpublished owned data |
@@ -277,7 +277,7 @@ Defaults and hard bounds:
 | Setting | Default | Bound |
 | --- | --- | --- |
 | `frameRate` | 24 | Integer 10–30; volatile plugin setting; no per-call override |
-| `maxDurationSeconds` | 30 | Integer 1–60; calls may only lower the configured value |
+| `maxDurationSeconds` | empty (unset; no limit) | Optional positive integer, volatile plugin setting; blank unsets; calls may set a limit when unset or only lower the configured value |
 | `maxOutputBytes` | 20000000 | Integer 65536–20000000; volatile plugin setting (UI 0.1–20 MB); calls may only lower it |
 | `outputWidth` | 720 | Even integer 240–1440; volatile plugin setting |
 | `outputHeight` | 576 | Even integer 240–1440; volatile plugin setting |
@@ -304,7 +304,7 @@ Retain a bounded owner-scoped terminal cache for 15 minutes, at most 128 entries
 
 Status includes state, elapsed duration, selected target's ephemeral label, crop and output dimensions, configured and observed cadence, staging bytes, effective limits, current encoding attempt, and sanitized failure/cleanup details. Do not expose another owner's activity or target labels.
 
-Reaching the duration, staging, memory, or processing bound before explicit stop fails the recording. Do not auto-save a partial clip. There is no successful `duration_limit` or `size_limit` truncation outcome.
+Reaching an explicit duration limit, staging, memory, or processing bound before explicit stop fails the recording. Do not auto-save a partial clip. There is no default duration cutoff and no successful `duration_limit` or `size_limit` truncation outcome.
 
 ### 10. Cancellation, disposal, and storage
 
@@ -381,7 +381,7 @@ The skill explains:
 3. Enlarge and position it, move the real pointer away, remove preview focus, and keep geometry stable.
 4. Check availability and select a visible target.
 5. Wait for successful `start` before performing the demonstration.
-6. Complete and explicitly stop within the same turn and duration bound.
+6. Complete and explicitly stop within the same turn, respecting any explicit duration limit.
 7. Inspect the decoded GIF for readable content and interaction feedback.
 8. Cancel on error; never retry the application's actions automatically.
 9. Treat publication as separately authorized work.
@@ -425,7 +425,7 @@ Failure of a foundational acceptance gate blocks support or release. It does not
 - [Preview timers or session navigation end the source] → Keep one-turn scope and fail without a partial artifact.
 - [Preview resolution limits readable evidence] → Recommend enlargement before recording and never claim raw application resolution.
 - [Spatial adaptation erases small feedback] → Keep motion quality high, enforce a quality floor, and inspect decoded acceptance fixtures and saved evidence.
-- [Lossless staging and repeated encoding are expensive] → Bound duration, dimensions, staging, processes, attempts, and deadlines.
+- [Lossless staging and repeated encoding are expensive] → Bound explicit duration limits, dimensions, staging, processes, attempts, and deadlines.
 - [FFmpeg build lacks required support] → Qualify and pin the actual binary; no PATH or download fallback.
 - [Runtime distribution creates licensing and security obligations] → Record provenance, notices, build configuration, and source arrangements before release.
 - [Windows-only scope limits portability] → Keep unsupported environments loadable with explicit unavailable status.

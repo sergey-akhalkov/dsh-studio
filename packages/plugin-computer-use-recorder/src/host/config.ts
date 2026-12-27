@@ -4,7 +4,6 @@ import {
   DEFAULT_OUTPUT_HEIGHT,
   DEFAULT_OUTPUT_WIDTH,
   HARD_MAX_OUTPUT_BYTES,
-  MAX_DURATION_SECONDS,
   MAX_OUTPUT_EDGE,
   MAX_OUTPUT_FPS,
   MIN_OUTPUT_BYTES,
@@ -59,7 +58,13 @@ function readVolatile(value: unknown): unknown {
 /** Unwrap live references produced for volatile schema fields. */
 export function unwrapRecordingConfig(rawInput?: unknown): Record<string, unknown> {
   const raw = { ...record(rawInput) }
-  for (const key of ['maxOutputBytes', 'outputWidth', 'outputHeight', 'frameRate'] as const) {
+  for (const key of [
+    'maxOutputBytes',
+    'outputWidth',
+    'outputHeight',
+    'frameRate',
+    'maxDurationSeconds',
+  ] as const) {
     raw[key] = readVolatile(raw[key])
   }
   return raw
@@ -78,13 +83,7 @@ export function resolveConfig(rawInput?: unknown): RecordingConfig {
   const raw = unwrapRecordingConfig(rawInput)
   return {
     frameRate: integerIn(raw, 'frameRate', OUTPUT_FPS, MIN_OUTPUT_FPS, MAX_OUTPUT_FPS),
-    maxDurationSeconds: integerIn(
-      raw,
-      'maxDurationSeconds',
-      DEFAULT_CONFIG.maxDurationSeconds,
-      1,
-      MAX_DURATION_SECONDS,
-    ),
+    maxDurationSeconds: optionalDurationIn(raw),
     maxOutputBytes: integerIn(
       raw,
       'maxOutputBytes',
@@ -136,7 +135,7 @@ export function resolveConfig(rawInput?: unknown): RecordingConfig {
 }
 
 /**
- * Cordis Config schema for the profile row. The three recording controls are
+ * Cordis Config schema for the profile row. The recording controls are
  * volatile so they appear in the Plugins settings form and update live.
  */
 const configSchema: ReturnType<typeof z.object> = z.object({
@@ -176,9 +175,8 @@ const configSchema: ReturnType<typeof z.object> = z.object({
     .number()
     .step(1)
     .min(1)
-    .max(MAX_DURATION_SECONDS)
-    .default(DEFAULT_CONFIG.maxDurationSeconds)
-    .description('Maximum recording duration in seconds'),
+    .volatile()
+    .description('Optional maximum recording duration in seconds; empty means no limit'),
   maxConcurrentRecordings: z
     .number()
     .step(1)
@@ -227,3 +225,11 @@ const configSchema: ReturnType<typeof z.object> = z.object({
 
 /** Cordis schema hook consumed by the Plugins page configuration form. */
 export const Config: ReturnType<typeof z.object> = configSchema
+function optionalDurationIn(raw: Record<string, unknown>): number | undefined {
+  const value = raw.maxDurationSeconds
+  if (value === undefined) return undefined
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    throw new Error('computer-use-recorder: maxDurationSeconds must be a positive integer when set')
+  }
+  return value
+}
