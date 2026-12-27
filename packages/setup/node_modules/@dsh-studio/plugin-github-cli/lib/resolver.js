@@ -6,9 +6,8 @@ function pathDelimiter(platform) {
     return platform === 'win32' ? ';' : ':';
 }
 function quoteForOwnerTerminal(executable, platform) {
-    if (platform === 'win32') {
-        return /\s/u.test(executable) ? `"${executable.replaceAll('"', '""')}"` : executable;
-    }
+    if (platform === 'win32')
+        return `& '${executable.replaceAll("'", "''")}'`;
     return `'${executable.replaceAll("'", "'\\''")}'`;
 }
 /** Validate a GitHub hostname used in status and login instructions. */

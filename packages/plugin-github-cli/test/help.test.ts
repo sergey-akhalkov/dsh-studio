@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { HelpCatalog, parseRootCommands } from '../src/host/help.js'
+import { HelpCatalog, parseHelpTopics, parseRootCommands } from '../src/host/help.js'
 import type { ExecutableInfo } from '../src/host/types.js'
-import { fakeExec, outputResult, ROOT_HELP } from './fakes.js'
+import { fakeExec, outputResult, PR_HELP, ROOT_HELP } from './fakes.js'
 
 const executable: ExecutableInfo = { path: '/bin/gh', version: '2.10.0', source: 'managed' }
 const exec = fakeExec(new AbortController().signal, '/workspace')
@@ -35,17 +35,19 @@ describe('installed gh help discovery', () => {
     expect(commands.has('help')).toBe(true)
     expect(commands.has('co')).toBe(false)
     expect(commands.has('ext')).toBe(false)
+    expect(parseHelpTopics(ROOT_HELP).has('formatting')).toBe(true)
+    expect(parseHelpTopics(ROOT_HELP).has('accessibility')).toBe(true)
   })
 
   it('loads root, nested, and help-topic help without executing an action', async () => {
     const calls: string[][] = []
     const help = catalog(
-      (args) =>
-        args[0] === 'help'
-          ? 'help topic'
-          : args[0] === '--help'
-            ? ROOT_HELP
-            : `help for ${args.join(' ')}`,
+      (args) => {
+        if (args[0] === 'help') return 'help topic'
+        if (args[0] === '--help') return ROOT_HELP
+        if (args[0] === 'pr' && args[1] === '--help') return PR_HELP
+        return `help for ${args.join(' ')}`
+      },
       calls,
       { defaultLimit: 2000, maxLimit: 2000 },
     )
@@ -55,26 +57,49 @@ describe('installed gh help discovery', () => {
     expect(root.text).toContain('CORE COMMANDS')
     expect(nested.text).toBe('help for pr create --help')
     expect(topic.text).toBe('help topic')
-    expect(calls).toEqual([['--help'], ['pr', 'create', '--help'], ['help', 'formatting']])
+    expect(calls).toEqual([
+      ['--help'],
+      ['pr', '--help'],
+      ['pr', 'create', '--help'],
+      ['help', 'formatting'],
+    ])
   })
 
   it('caches help and invalidates on clear or executable version change', async () => {
     const calls: string[][] = []
-    const help = catalog((args) => (args[0] === '--help' ? ROOT_HELP : 'nested'), calls)
+    const help = catalog((args) => {
+      if (args[0] === '--help') return ROOT_HELP
+      if (args[0] === 'pr' && args[1] === '--help') return PR_HELP
+      return 'nested'
+    }, calls)
     await help.get(exec, executable, ['pr', 'view'])
     await help.get(exec, executable, ['pr', 'view'])
-    expect(calls).toHaveLength(1)
+    expect(calls).toHaveLength(3)
     help.clear()
     await help.get(exec, executable, ['pr', 'view'])
-    expect(calls).toHaveLength(2)
+    expect(calls).toHaveLength(6)
     await help.get(exec, { ...executable, version: '2.11.0' }, ['pr', 'view'])
-    expect(calls).toHaveLength(3)
+    expect(calls).toHaveLength(9)
     const builtins = await help.builtins(exec, executable)
-    expect(calls).toHaveLength(4)
+    expect(calls).toHaveLength(9)
     expect(builtins.has('pr')).toBe(true)
     expect(builtins.has('co')).toBe(false)
     await help.get(exec, executable, ['pr', 'view'])
-    expect(calls).toHaveLength(4)
+    expect(calls).toHaveLength(9)
+  })
+
+  it('rejects aliases, extensions, and unknown nested paths before execution', async () => {
+    const calls: string[][] = []
+    const help = catalog((args) => {
+      if (args[0] === '--help') return ROOT_HELP
+      if (args[0] === 'pr' && args[1] === '--help') return PR_HELP
+      return 'must not dispatch'
+    }, calls)
+    await expect(help.get(exec, executable, ['co'])).rejects.toThrow('built-in command')
+    await expect(help.get(exec, executable, ['ext'])).rejects.toThrow('built-in command')
+    await expect(help.get(exec, executable, ['pr', 'nope'])).rejects.toThrow('built-in command')
+    await expect(help.get(exec, executable, ['help', 'nope'])).rejects.toThrow('help topic')
+    expect(calls).toEqual([['--help'], ['pr', '--help']])
   })
 
   it('pages bounded UTF-8 help text and rejects flags or oversized pages', async () => {

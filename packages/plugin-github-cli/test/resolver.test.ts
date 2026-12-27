@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -107,8 +108,32 @@ describe('GitHub CLI executable selection', () => {
   it('formats quoted owner login instructions and validates context', () => {
     const winGh = `${String.fromCharCode(67)}:\\Program Files\\GitHub CLI\\gh.exe`
     expect(loginCommand(winGh, 'github.com', 'win32')).toBe(
-      `"${winGh}" auth login --hostname github.com --web --git-protocol https`,
+      `& '${winGh}' auth login --hostname github.com --web --git-protocol https`,
     )
+    const quotedWin = `C:\\Program Files\\O'Brien\\gh.exe`
+    const command = loginCommand(quotedWin, 'github.com', 'win32')
+    expect(command).toBe(
+      "& 'C:\\Program Files\\O''Brien\\gh.exe' auth login --hostname github.com --web --git-protocol https",
+    )
+    if (process.platform === 'win32') {
+      const script = [
+        '$errors = $null',
+        '$tokens = $null',
+        '[System.Management.Automation.Language.Parser]::ParseInput($env:DSH_GH_LOGIN_COMMAND, [ref]$tokens, [ref]$errors) | Out-Null',
+        'if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }',
+      ].join('; ')
+      const parsed = spawnSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', script],
+        {
+          encoding: 'utf8',
+          env: { ...process.env, DSH_GH_LOGIN_COMMAND: command },
+        },
+      )
+      expect(parsed.error).toBeUndefined()
+      expect(parsed.stderr).toBe('')
+      expect(parsed.status).toBe(0)
+    }
     expect(loginCommand("/tmp/it's gh", 'github.enterprise.test', 'linux')).toBe(
       "'/tmp/it'\\''s gh' auth login --hostname github.enterprise.test --web --git-protocol https",
     )

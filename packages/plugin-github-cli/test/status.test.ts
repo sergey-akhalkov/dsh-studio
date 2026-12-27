@@ -95,7 +95,7 @@ describe('gh_status projection', () => {
       'win32',
     ).get(exec)
     expect(status.loginCommand).toBe(
-      `"${winPath}" auth login --hostname github.com --web --git-protocol https`,
+      `& '${winPath}' auth login --hostname github.com --web --git-protocol https`,
     )
   })
 })

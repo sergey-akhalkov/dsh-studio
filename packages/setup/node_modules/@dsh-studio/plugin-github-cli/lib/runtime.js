@@ -193,6 +193,8 @@ export class GhRuntimeManager {
     #onChange;
     #disposed = false;
     #failures = 0;
+    #leaseToken = randomUUID();
+    #leasedVersion;
     current;
     currentVersion;
     constructor(options = {}) {
@@ -237,6 +239,36 @@ export class GhRuntimeManager {
     }
     #lockFile() {
         return join(this.root, 'runtime.lock');
+    }
+    #leasesDir() {
+        return join(this.root, 'leases');
+    }
+    #leaseFile() {
+        return join(this.#leasesDir(), `${this.#leaseToken}.json`);
+    }
+    async #syncLease(version) {
+        if (this.#disposed || version === undefined) {
+            await this.#removeLease();
+            return;
+        }
+        if (this.#leasedVersion === version && existsSync(this.#leaseFile()))
+            return;
+        try {
+            await writeJsonAtomic(this.#leaseFile(), {
+                token: this.#leaseToken,
+                version,
+                pid: process.pid,
+                createdAt: this.#now(),
+            });
+            this.#leasedVersion = version;
+        }
+        catch (error) {
+            this.#log(`GitHub CLI version lease update failed: ${redactSecrets(String(error))}`);
+        }
+    }
+    async #removeLease() {
+        this.#leasedVersion = undefined;
+        await rm(this.#leaseFile(), { force: true }).catch(() => { });
     }
     #readActiveVersion() {
         try {
@@ -312,11 +344,13 @@ export class GhRuntimeManager {
     validate() {
         if (this.#disposed)
             return Promise.resolve(this.current);
-        if (this.#validated && this.current !== undefined)
-            return Promise.resolve(this.current);
+        if (this.#validated && this.current !== undefined && existsSync(this.current)) {
+            return this.#syncLease(this.currentVersion).then(() => this.current);
+        }
         this.#validatePromise ??= this.#verifyInstalled()
-            .then((ready) => {
+            .then(async (ready) => {
             this.#validated = true;
+            await this.#syncLease(this.currentVersion);
             return ready;
         })
             .finally(() => {
@@ -421,10 +455,54 @@ export class GhRuntimeManager {
             }
         }
     }
-    #cleanupVersions(activeVersion) {
+    #liveLeaseVersions() {
+        const live = new Set();
+        const deadFiles = [];
+        let entries;
+        try {
+            entries = readdirSync(this.#leasesDir());
+        }
+        catch {
+            return { live, deadFiles };
+        }
+        for (const file of entries) {
+            if (!file.endsWith('.json'))
+                continue;
+            try {
+                const lease = JSON.parse(readFileSync(join(this.#leasesDir(), file), 'utf8'));
+                if (typeof lease.pid === 'number' &&
+                    Number.isInteger(lease.pid) &&
+                    lease.pid > 0 &&
+                    typeof lease.version === 'string' &&
+                    stableVersion(`v${lease.version}`) !== undefined &&
+                    typeof lease.token === 'string' &&
+                    processAlive(lease.pid)) {
+                    live.add(lease.version);
+                }
+                else {
+                    deadFiles.push(file);
+                }
+            }
+            catch {
+                deadFiles.push(file);
+            }
+        }
+        return { live, deadFiles };
+    }
+    async #cleanupVersions(activeVersion, previousVersion) {
         const versions = this.#versions();
-        const active = versions.includes(activeVersion) ? activeVersion : undefined;
-        const keep = new Set(active === undefined ? [] : [active]);
+        const keep = new Set();
+        if (versions.includes(activeVersion))
+            keep.add(activeVersion);
+        if (previousVersion !== undefined && versions.includes(previousVersion))
+            keep.add(previousVersion);
+        const leases = this.#liveLeaseVersions();
+        for (const version of leases.live)
+            if (versions.includes(version))
+                keep.add(version);
+        for (const file of leases.deadFiles) {
+            await rm(join(this.#leasesDir(), file), { force: true }).catch(() => { });
+        }
         for (const version of versions) {
             if (keep.size >= 2)
                 break;
@@ -433,9 +511,12 @@ export class GhRuntimeManager {
         for (const version of versions) {
             if (keep.has(version))
                 continue;
-            void this.#removeDirectory(join(this.#versionsDir(), version)).catch((error) => {
+            try {
+                await this.#removeDirectory(join(this.#versionsDir(), version));
+            }
+            catch (error) {
                 this.#log(`deferred removal of GitHub CLI ${version}: ${redactSecrets(String(error))}`);
-            });
+            }
         }
     }
     /**
@@ -527,6 +608,7 @@ export class GhRuntimeManager {
             this.#validated = true;
             this.#setCurrent(destination, version);
             await this.#writeActive(version);
+            await this.#syncLease(version);
             await this.#updateState({
                 lastCheckedAt: new Date(this.#now()).toISOString(),
                 lastSuccessfulCheckAt: new Date(this.#now()).toISOString(),
@@ -534,7 +616,7 @@ export class GhRuntimeManager {
                 previousVersion: ready === undefined ? undefined : this.#versionOf(ready),
                 lastError: undefined,
             });
-            this.#cleanupVersions(version);
+            await this.#cleanupVersions(version, ready === undefined ? undefined : this.#versionOf(ready));
             this.#failures = 0;
             return destination;
         }
@@ -605,6 +687,7 @@ export class GhRuntimeManager {
         const running = this.#refreshPromise;
         if (running !== undefined)
             await running.catch(() => { });
+        await this.#removeLease();
     }
     /** Whether an executable path belongs to this manager's cache. */
     ownsPath(executable) {

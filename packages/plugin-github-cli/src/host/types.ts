@@ -30,6 +30,7 @@ export interface RuntimeComparison {
 }
 
 export type CredentialSource = 'keyring' | 'plaintext' | 'environment' | 'other'
+export type AuthVerification = 'valid' | 'invalid' | 'network-error' | 'unknown'
 
 export type AuthenticationState =
   | 'authenticated'
@@ -44,6 +45,7 @@ export interface AuthAccount {
   login: string
   active: boolean
   valid: boolean
+  verification: AuthVerification
   credentialSource: CredentialSource
 }
 

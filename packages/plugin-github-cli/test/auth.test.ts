@@ -57,9 +57,17 @@ describe('sanitized GitHub CLI authentication status', () => {
         login: 'alice',
         active: false,
         valid: true,
+        verification: 'valid',
         credentialSource: 'keyring',
       },
-      { host: 'github.com', login: 'bob', active: true, valid: true, credentialSource: 'keyring' },
+      {
+        host: 'github.com',
+        login: 'bob',
+        active: true,
+        valid: true,
+        verification: 'valid',
+        credentialSource: 'keyring',
+      },
     ])
     expect(JSON.stringify(result)).not.toContain('ghp_')
     expect(JSON.stringify(result)).not.toContain('token"')
@@ -85,6 +93,7 @@ describe('sanitized GitHub CLI authentication status', () => {
     const invalidResult = await invalid.check(exec, executable, 'github.com')
     expect(invalidResult.state).toBe('invalid')
     expect(invalidResult.accounts[0]?.valid).toBe(false)
+    expect(invalidResult.accounts[0]?.verification).toBe('invalid')
 
     const network = new GhAuthService(
       runnerWith([
@@ -130,6 +139,105 @@ describe('sanitized GitHub CLI authentication status', () => {
     expect(result.plaintextFallback).toBe(true)
     expect(result.accounts[0]?.credentialSource).toBe('plaintext')
     expect(result.message).toContain('plaintext')
+  })
+
+  it('maps timeout to network-error and prefers the active account state', async () => {
+    const timeout = new GhAuthService(
+      runnerWith([
+        outputResult({
+          exitCode: 0,
+          stdout: accountsJson([
+            {
+              host: 'github.com',
+              login: 'alice',
+              active: true,
+              state: 'timeout',
+              tokenSource: '/home/alice/.config/gh/hosts.yml',
+            },
+            {
+              host: 'github.com',
+              login: 'bob',
+              active: false,
+              state: 'success',
+              tokenSource: 'keyring',
+            },
+          ]),
+        }),
+      ]),
+    )
+    const timeoutResult = await timeout.check(exec, executable, 'github.com')
+    expect(timeoutResult.state).toBe('network-error')
+    expect(timeoutResult.accounts[0]).toMatchObject({
+      login: 'alice',
+      active: true,
+      valid: false,
+      verification: 'network-error',
+      credentialSource: 'plaintext',
+    })
+    expect(timeoutResult.plaintextFallback).toBe(true)
+    expect(JSON.stringify(timeoutResult)).not.toContain('hosts.yml')
+    expect(JSON.stringify(timeoutResult)).not.toContain('/home/alice')
+
+    const expired = new GhAuthService(
+      runnerWith([
+        outputResult({
+          exitCode: 0,
+          stdout: accountsJson([
+            {
+              host: 'github.com',
+              login: 'alice',
+              active: true,
+              state: 'refresh_expired',
+              tokenSource: 'keyring',
+            },
+            {
+              host: 'github.com',
+              login: 'bob',
+              active: false,
+              state: 'success',
+              tokenSource: 'keyring',
+            },
+          ]),
+        }),
+      ]),
+    )
+    const expiredResult = await expired.check(exec, executable, 'github.com')
+    expect(expiredResult.state).toBe('invalid')
+    expect(expiredResult.accounts[0]?.verification).toBe('invalid')
+
+    const errored = new GhAuthService(
+      runnerWith([
+        outputResult({
+          exitCode: 0,
+          stdout: accountsJson([
+            {
+              host: 'github.com',
+              login: 'alice',
+              active: true,
+              state: 'error',
+              tokenSource: '.config/gh/hosts.yml',
+            },
+          ]),
+        }),
+      ]),
+    )
+    const erroredResult = await errored.check(exec, executable, 'github.com')
+    expect(erroredResult.state).toBe('invalid')
+    expect(erroredResult.accounts[0]?.credentialSource).toBe('plaintext')
+    expect(erroredResult.accounts[0]?.verification).toBe('invalid')
+    expect(JSON.stringify(erroredResult)).not.toContain('hosts.yml')
+
+    const unknown = new GhAuthService(
+      runnerWith([
+        outputResult({
+          exitCode: 0,
+          stdout: accountsJson([
+            { host: 'github.com', login: 'alice', active: true, state: 'mystery' },
+          ]),
+        }),
+      ]),
+    )
+    expect((await unknown.check(exec, executable, 'github.com')).state).toBe('unknown')
   })
 
   it('uses --no-refresh when supported and caches the fallback for older gh', async () => {

@@ -11,6 +11,8 @@ export interface HelpCatalogOptions {
 }
 /** Parse built-in top-level gh commands, excluding aliases and extensions. */
 export declare function parseRootCommands(helpText: string): ReadonlySet<string>;
+/** Parse install-documented help topics from the root help page. */
+export declare function parseHelpTopics(helpText: string): ReadonlySet<string>;
 /**
  * Caches installed-version help by executable and command path. Pagination is
  * over the bounded captured help text and cannot bypass capture limits.

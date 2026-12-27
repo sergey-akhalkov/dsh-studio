@@ -287,7 +287,7 @@ machine with no copy cannot install.
 The plugin reuses `gh`'s own configuration and OS credential store. DSH configuration, runtime
 metadata, tool arguments, and results contain no credential copy. `gh_status` invokes fixed
 read-only checks, prefers `auth status --no-refresh` when that executable supports it, and returns
-only allowlisted fields: host, account login, active/valid state, credential-source category,
+only allowlisted fields: host, account login, active/valid/verification state, credential-source category,
 plaintext-fallback warning, runtime selection, freshness, and diagnostics. It never forwards raw
 auth output and distinguishes invalid credentials from network failure.
 
@@ -297,6 +297,9 @@ owner-terminal command, by default:
 ```text
 <selected-gh> auth login --hostname github.com --web --git-protocol https
 ```
+
+On Windows the returned command uses PowerShell call-operator syntax with a single-quoted
+executable path (`& 'C:\Program Files\GitHub CLI\gh.exe' auth login ...`).
 
 The owner completes the browser/device flow and the agent rechecks `gh_status`. Login, logout,
 account switching, and secret setting remain owner-operated. Existing account selection is

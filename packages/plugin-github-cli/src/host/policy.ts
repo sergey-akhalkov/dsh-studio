@@ -1,3 +1,5 @@
+import { flagBool, hasFlagValue, lastFlagValue, type ParsedGhArgs, parseGhArgs } from './args.js'
+
 export type CommandKind = 'read' | 'write' | 'unknown'
 
 export interface HardBlock {
@@ -121,72 +123,14 @@ const CREDENTIAL_BLOCK: HardBlock = {
     'GitHub credential disclosure and authentication changes are blocked in gh_run; use gh_status for sanitized status and owner-run login instructions.',
 }
 
-function hasOption(args: readonly string[], names: readonly string[]): boolean {
-  for (const arg of args) {
-    for (const name of names) {
-      if (arg === name) return true
-      if (name.startsWith('--') && arg.startsWith(`${name}=`)) return true
-      if (
-        name.length === 2 &&
-        name.startsWith('-') &&
-        !name.startsWith('--') &&
-        arg.startsWith(name) &&
-        arg.length > 2 &&
-        !arg.startsWith('--')
-      )
-        return true
-    }
-  }
-  return false
-}
-
-function optionValue(args: readonly string[], names: readonly string[]): string | undefined {
-  for (let index = 0; index < args.length; index++) {
-    const arg = args[index] as string
-    for (const name of names) {
-      if (arg === name) return args[index + 1]
-      if (name.startsWith('--') && arg.startsWith(`${name}=`)) return arg.slice(name.length + 1)
-      if (name.length === 2 && !name.startsWith('--') && arg.startsWith(name) && arg.length > 2)
-        return arg.slice(2)
-    }
-  }
-  return undefined
-}
-
-function hasOptionValue(args: readonly string[], names: readonly string[]): boolean {
-  return optionValue(args, names) !== undefined
-}
-
 function sensitiveHeader(value: string): boolean {
   return /(?:^|[\s:])(?:authorization|proxy-authorization|private-token|x-github-token)\s*[:=]/iu.test(
     value,
   )
 }
 
-function headerValues(args: readonly string[]): string[] {
-  const values: string[] = []
-  for (let index = 0; index < args.length; index++) {
-    const arg = args[index] as string
-    if (arg === '-H' || arg === '--header') {
-      const next = args[index + 1]
-      if (next !== undefined) values.push(next)
-    } else if (arg.startsWith('--header=')) {
-      values.push(arg.slice('--header='.length))
-    } else if (arg.startsWith('-H') && arg.length > 2 && !arg.startsWith('--')) {
-      values.push(arg.slice(2))
-    }
-  }
-  return values
-}
-
-function leadingWords(argv: readonly string[], start: number, maximum = 2): string[] {
-  const words: string[] = []
-  for (const token of argv.slice(start)) {
-    if (token.startsWith('-')) break
-    words.push(token)
-    if (words.length >= maximum) break
-  }
-  return words
+function nonEmpty(value: string | undefined): boolean {
+  return value !== undefined && value.length > 0
 }
 
 /**
@@ -203,11 +147,10 @@ export function hardBlockForArgv(argv: readonly string[]): HardBlock | undefined
   if (argv.some((arg) => arg === '--show-token' || arg.startsWith('--show-token=')))
     return CREDENTIAL_BLOCK
   const top = argv[0] as string
-  const words = leadingWords(argv, 1, 2)
-  const sub = words[0]
-  const wantsHelp = argv
-    .slice(1)
-    .some((arg) => arg === '--help' || arg === '-h' || arg === '--help=true')
+  const parsed = parseGhArgs(argv.slice(1), top)
+  const positionals = parsed.positionals
+  const sub = positionals[0]
+  const wantsHelp = flagBool(parsed, 'help') && !parsed.ambiguous
   if (top === 'auth') return CREDENTIAL_BLOCK
   if (top === 'secret' && sub === 'set') return CREDENTIAL_BLOCK
   if (top === 'alias' && sub !== undefined && ['set', 'delete', 'import'].includes(sub))
@@ -226,7 +169,7 @@ export function hardBlockForArgv(argv: readonly string[]): HardBlock | undefined
       reason:
         'extension execution or installation is owner-operated because extensions add executable code paths.',
     }
-  if (headerValues(argv).some(sensitiveHeader)) return CREDENTIAL_BLOCK
+  if (parsed.headerValues.some(sensitiveHeader)) return CREDENTIAL_BLOCK
   if (wantsHelp) return undefined
   if (top === 'browse' || top === 'copilot')
     return {
@@ -234,16 +177,13 @@ export function hardBlockForArgv(argv: readonly string[]): HardBlock | undefined
       reason:
         'this command requires an interactive browser or agent UI; run it in the owner terminal.',
     }
-  if (argv.some((arg) => arg === '--web' || arg === '-w' || arg === '--interactive'))
+  if (parsed.unknownShortWeb || flagBool(parsed, 'web') || flagBool(parsed, 'interactive'))
     return {
       code: 'interactive',
       reason:
         'browser and interactive modes are not available through gh_run; use an explicit non-interactive form.',
     }
-  if (
-    hasOption(argv, ['--editor']) ||
-    ((top === 'pr' || top === 'issue') && sub === 'create' && hasOption(argv, ['-e']))
-  )
+  if (flagBool(parsed, 'editor'))
     return {
       code: 'interactive',
       reason:
@@ -252,17 +192,20 @@ export function hardBlockForArgv(argv: readonly string[]): HardBlock | undefined
   if (
     top === 'codespace' &&
     (['ssh', 'code', 'jupyter'].includes(sub ?? '') ||
-      (sub === 'ports' && argv.includes('forward')))
+      (sub === 'ports' && positionals[1] === 'forward'))
   )
     return {
       code: 'interactive',
       reason: 'interactive codespace sessions and port forwarding are owner-terminal operations.',
     }
   if (top === 'pr' && sub === 'create') {
+    const title = lastFlagValue(parsed, 'title')
+    const bodyFile = lastFlagValue(parsed, 'body-file')
     const complete =
-      hasOption(argv, ['--fill', '--fill-first', '--fill-verbose']) ||
-      (hasOptionValue(argv, ['--title', '-t']) &&
-        (hasOptionValue(argv, ['--body']) || hasOptionValue(argv, ['--body-file', '-F'])))
+      flagBool(parsed, 'fill') ||
+      flagBool(parsed, 'fill-first') ||
+      flagBool(parsed, 'fill-verbose') ||
+      (nonEmpty(title) && (hasFlagValue(parsed, 'body') || nonEmpty(bodyFile)))
     if (!complete)
       return {
         code: 'interactive',
@@ -271,9 +214,9 @@ export function hardBlockForArgv(argv: readonly string[]): HardBlock | undefined
       }
   }
   if (top === 'issue' && sub === 'create') {
-    const complete =
-      hasOptionValue(argv, ['--title', '-t']) &&
-      (hasOptionValue(argv, ['--body']) || hasOptionValue(argv, ['--body-file', '-F']))
+    const title = lastFlagValue(parsed, 'title')
+    const bodyFile = lastFlagValue(parsed, 'body-file')
+    const complete = nonEmpty(title) && (hasFlagValue(parsed, 'body') || nonEmpty(bodyFile))
     if (!complete)
       return {
         code: 'interactive',
@@ -283,10 +226,12 @@ export function hardBlockForArgv(argv: readonly string[]): HardBlock | undefined
   }
   if (top === 'repo' && sub === 'create') {
     const named =
-      words.length > 1 ||
-      hasOptionValue(argv, ['--source', '-s']) ||
-      hasOptionValue(argv, ['--template', '-p'])
-    if (!named || !hasOption(argv, ['--public', '--private', '--internal']))
+      positionals.length > 1 ||
+      nonEmpty(lastFlagValue(parsed, 'source')) ||
+      nonEmpty(lastFlagValue(parsed, 'template'))
+    const visibility =
+      flagBool(parsed, 'public') || flagBool(parsed, 'private') || flagBool(parsed, 'internal')
+    if (!named || !visibility)
       return {
         code: 'interactive',
         reason:
@@ -295,9 +240,11 @@ export function hardBlockForArgv(argv: readonly string[]): HardBlock | undefined
   }
   if (top === 'release' && sub === 'create') {
     const notes =
-      hasOptionValue(argv, ['--notes', '-n', '--notes-file', '-F']) ||
-      hasOption(argv, ['--generate-notes', '--notes-from-tag'])
-    if (words.length < 2 || !notes)
+      nonEmpty(lastFlagValue(parsed, 'notes')) ||
+      nonEmpty(lastFlagValue(parsed, 'notes-file')) ||
+      flagBool(parsed, 'generate-notes') ||
+      flagBool(parsed, 'notes-from-tag')
+    if (positionals.length < 2 || !notes)
       return {
         code: 'interactive',
         reason: 'gh release create needs a tag and explicit notes options for non-interactive use.',
@@ -306,13 +253,13 @@ export function hardBlockForArgv(argv: readonly string[]): HardBlock | undefined
   if (
     top === 'run' &&
     ['view', 'watch', 'rerun', 'cancel', 'download'].includes(sub ?? '') &&
-    words.length < 2
+    positionals.length < 2
   )
     return {
       code: 'interactive',
       reason: 'this run command needs an explicit run id or URL to avoid an interactive selector.',
     }
-  if (top === 'workflow' && ['view', 'run'].includes(sub ?? '') && words.length < 2)
+  if (top === 'workflow' && ['view', 'run'].includes(sub ?? '') && positionals.length < 2)
     return {
       code: 'interactive',
       reason: 'this workflow command needs an explicit workflow name or id.',
@@ -320,8 +267,8 @@ export function hardBlockForArgv(argv: readonly string[]): HardBlock | undefined
   if (
     top === 'project' &&
     sub === 'create' &&
-    !hasOptionValue(argv, ['--title']) &&
-    words.length < 2
+    !nonEmpty(lastFlagValue(parsed, 'title')) &&
+    positionals.length < 2
   )
     return {
       code: 'interactive',
@@ -330,17 +277,23 @@ export function hardBlockForArgv(argv: readonly string[]): HardBlock | undefined
   return undefined
 }
 
-function classifyApi(args: readonly string[]): CommandAssessment {
-  const graphql = args.some((arg) => arg === 'graphql')
-  if (graphql)
+function classifyApi(parsed: ParsedGhArgs): CommandAssessment {
+  if (parsed.positionals[0] === 'graphql')
     return {
       top: 'api',
       kind: 'unknown',
       reason: 'GraphQL can read or mutate; it is not classified as a read',
     }
-  const method = optionValue(args, ['--method', '-X'])?.toUpperCase()
-  const fields = hasOption(args, ['--field', '-F', '--raw-field', '-f'])
-  const input = hasOption(args, ['--input'])
+  if (parsed.ambiguous)
+    return {
+      top: 'api',
+      kind: 'unknown',
+      reason: 'gh api arguments use an unrecognized or ambiguous flag form',
+    }
+  const methodRaw = lastFlagValue(parsed, 'method')
+  const method = methodRaw?.toUpperCase()
+  const fields = hasFlagValue(parsed, 'field') || hasFlagValue(parsed, 'raw-field')
+  const input = hasFlagValue(parsed, 'input')
   if (method === undefined) {
     if (fields || input)
       return { top: 'api', kind: 'write', reason: 'field/input options imply a write method' }
@@ -368,6 +321,7 @@ export function assessCommand(
       ? { kind: 'read', top }
       : { kind: 'unknown', top, reason: 'unrecognized top-level option' }
   }
+  const parsed = parseGhArgs(argv.slice(1), top)
   if (!builtins.has(top)) {
     const indirection: HardBlock = {
       code: 'indirection',
@@ -375,13 +329,17 @@ export function assessCommand(
     }
     return { kind: 'unknown', top, block: indirection, reason: indirection.reason }
   }
-  const wantsHelp = argv
-    .slice(1)
-    .some((arg) => arg === '--help' || arg === '-h' || arg === '--help=true')
+  const wantsHelp = flagBool(parsed, 'help') && !parsed.ambiguous
   if (wantsHelp) return { kind: 'read', top }
-  if (top === 'api') return classifyApi(argv.slice(1))
+  if (top === 'api') return classifyApi(parsed)
+  if (parsed.ambiguous)
+    return {
+      kind: 'unknown',
+      top,
+      reason: 'arguments use an unrecognized or ambiguous flag form',
+    }
   if (READ_COMMAND_FAMILIES.has(top) || top === 'help') return { kind: 'read', top }
-  const words = leadingWords(argv, 1, 3)
+  const words = parsed.positionals
   const sub = words[0]
   const readList = READ_COMMANDS[top] ?? []
   for (const candidate of readList) {

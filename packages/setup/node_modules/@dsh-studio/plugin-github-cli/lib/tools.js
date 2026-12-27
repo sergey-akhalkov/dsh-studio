@@ -59,12 +59,10 @@ export function createGhTools(deps) {
                 },
                 offset: {
                     type: 'integer',
-                    minimum: 0,
                     description: 'UTF-8 byte offset of the cached help text; defaults to 0.',
                 },
                 limit: {
                     type: 'integer',
-                    minimum: 1,
                     description: 'Maximum returned UTF-8 bytes; defaults to the plugin maxOutputBytes and cannot exceed it.',
                 },
             },
@@ -96,7 +94,6 @@ export function createGhTools(deps) {
                 argv: {
                     type: 'array',
                     items: { type: 'string' },
-                    minItems: 1,
                     description: 'Command and arguments excluding the gh executable, for example ["pr","view","123","--json","title,state"].',
                 },
                 cwd: {
@@ -113,12 +110,10 @@ export function createGhTools(deps) {
                 },
                 timeoutMs: {
                     type: 'integer',
-                    minimum: 1,
                     description: 'Optional execution deadline in milliseconds; at most 900000.',
                 },
                 maxOutputBytes: {
                     type: 'integer',
-                    minimum: 1,
                     description: 'Optional combined returned stdout/stderr budget in UTF-8 bytes; at most 262144.',
                 },
             },

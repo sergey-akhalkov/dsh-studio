@@ -4,6 +4,8 @@ function credentialSource(value) {
     if (typeof value !== 'string')
         return 'other';
     const source = value.toLowerCase();
+    if (source.includes('hosts.yml') || source.includes('hosts.yaml'))
+        return 'plaintext';
     if (source.includes('keyring') || source.includes('secure'))
         return 'keyring';
     if (source.includes('file') || source.includes('plain') || source.includes('insecure'))
@@ -11,6 +13,15 @@ function credentialSource(value) {
     if (source.includes('env') || source.includes('gh_token') || source.includes('github_token'))
         return 'environment';
     return 'other';
+}
+function accountVerification(value) {
+    if (value === 'success')
+        return 'valid';
+    if (value === 'timeout')
+        return 'network-error';
+    if (value === 'error' || value === 'refresh_expired')
+        return 'invalid';
+    return 'unknown';
 }
 function safeText(value, maximum) {
     if (typeof value !== 'string')
@@ -52,11 +63,13 @@ function parseAccounts(stdout) {
             const host = safeText(raw.host, 253) ?? hostName;
             if (login === undefined)
                 continue;
+            const verification = accountVerification(raw.state);
             accounts.push({
                 host,
                 login,
                 active: raw.active === true,
-                valid: raw.state === 'success',
+                valid: verification === 'valid',
+                verification,
                 credentialSource: credentialSource(raw.tokenSource),
             });
         }
@@ -65,24 +78,32 @@ function parseAccounts(stdout) {
 }
 function projection(host, accounts) {
     const forHost = accounts.filter((account) => account.host === host);
-    const valid = forHost.filter((account) => account.valid);
-    const active = valid.find((account) => account.active) ?? valid[0];
     const plaintextFallback = accounts.some((account) => account.credentialSource === 'plaintext');
-    if (valid.length > 0) {
+    const activeAccount = forHost.find((account) => account.active);
+    const primary = activeAccount ?? forHost[0];
+    const plaintextMessage = plaintextFallback
+        ? 'GitHub CLI reports plaintext credential fallback; secure storage is recommended.'
+        : undefined;
+    if (primary === undefined) {
+        return {
+            host,
+            state: 'unauthenticated',
+            accounts,
+            plaintextFallback,
+            message: `No authenticated GitHub CLI account is configured for ${host}.`,
+        };
+    }
+    if (primary.verification === 'valid') {
         return {
             host,
             state: 'authenticated',
             accounts,
-            ...(active === undefined ? {} : { activeAccount: active.login }),
+            ...(activeAccount === undefined ? {} : { activeAccount: activeAccount.login }),
             plaintextFallback,
-            ...(plaintextFallback
-                ? {
-                    message: 'GitHub CLI reports plaintext credential fallback; secure storage is recommended.',
-                }
-                : {}),
+            ...(plaintextMessage === undefined ? {} : { message: plaintextMessage }),
         };
     }
-    if (forHost.length > 0) {
+    if (primary.verification === 'invalid') {
         return {
             host,
             state: 'invalid',
@@ -91,12 +112,21 @@ function projection(host, accounts) {
             message: `GitHub CLI reported an authentication problem for ${host}.`,
         };
     }
+    if (primary.verification === 'network-error') {
+        return {
+            host,
+            state: 'network-error',
+            accounts,
+            plaintextFallback,
+            message: `GitHub CLI could not verify authentication for ${host}; the network check did not complete.`,
+        };
+    }
     return {
         host,
-        state: 'unauthenticated',
+        state: 'unknown',
         accounts,
         plaintextFallback,
-        message: `No authenticated GitHub CLI account is configured for ${host}.`,
+        message: `GitHub CLI could not determine authentication state for ${host}.`,
     };
 }
 function classifyFailure(stderr, timedOut) {

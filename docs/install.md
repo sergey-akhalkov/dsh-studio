@@ -792,7 +792,8 @@ probed override, or `autoInstall: false`/`autoUpdate: false` to control acquisit
 
 Run `gh_status` first in a session. If login is needed it returns an owner-terminal command
 (`auth login --hostname <host> --web --git-protocol https`); complete it in your terminal and ask
-the agent to recheck. The plugin reuses `gh`'s credential store and never puts tokens in DSH
+the agent to recheck. On Windows the returned command is PowerShell-ready with the call operator
+and single-quoted executable path. The plugin reuses `gh`'s credential store and never puts tokens in DSH
 configuration or tool results. `gh_run` exposes the installed built-in CLI with argv (no shell);
 the setup's default `writePolicy: allow` permits routine writes, while `ask` uses DSH approval and
 `deny` allows only verified reads. Credential/auth commands, secret setting, aliases, extension

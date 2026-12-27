@@ -25,12 +25,14 @@ export interface RuntimeComparison {
     freshness: RuntimeFreshness;
 }
 export type CredentialSource = 'keyring' | 'plaintext' | 'environment' | 'other';
+export type AuthVerification = 'valid' | 'invalid' | 'network-error' | 'unknown';
 export type AuthenticationState = 'authenticated' | 'unauthenticated' | 'invalid' | 'network-error' | 'unknown' | 'unavailable';
 export interface AuthAccount {
     host: string;
     login: string;
     active: boolean;
     valid: boolean;
+    verification: AuthVerification;
     credentialSource: CredentialSource;
 }
 export interface AuthProjection {

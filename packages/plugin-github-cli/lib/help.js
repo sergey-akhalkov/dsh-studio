@@ -50,9 +50,8 @@ function parseCommandTokens(command) {
         return token;
     });
 }
-/** Parse built-in top-level gh commands, excluding aliases and extensions. */
-export function parseRootCommands(helpText) {
-    const commands = new Set(['help']);
+function parseCommandNames(helpText) {
+    const commands = new Set();
     let section = false;
     for (const line of helpText.split(/\r?\n/u)) {
         const trimmed = line.trim();
@@ -67,10 +66,34 @@ export function parseRootCommands(helpText) {
         if (match?.[1] !== undefined)
             commands.add(match[1]);
     }
+    return commands;
+}
+/** Parse built-in top-level gh commands, excluding aliases and extensions. */
+export function parseRootCommands(helpText) {
+    const commands = parseCommandNames(helpText);
+    commands.add('help');
     if (commands.size <= 1)
         for (const name of FALLBACK_ROOT_COMMANDS)
             commands.add(name);
     return commands;
+}
+/** Parse install-documented help topics from the root help page. */
+export function parseHelpTopics(helpText) {
+    const topics = new Set();
+    let section = false;
+    for (const line of helpText.split(/\r?\n/u)) {
+        const trimmed = line.trim();
+        if (trimmed.length > 0 && line === trimmed && /^[A-Z][A-Z0-9 _-]*$/u.test(trimmed)) {
+            section = trimmed === 'HELP TOPICS';
+            continue;
+        }
+        if (!section)
+            continue;
+        const match = /^\s{2}([a-z][a-z0-9-]*):/u.exec(line);
+        if (match?.[1] !== undefined)
+            topics.add(match[1]);
+    }
+    return topics;
 }
 function abortError(message) {
     const error = new Error(message);
@@ -94,13 +117,15 @@ function sliceUtf8Bytes(text, offset, limit) {
 export class HelpCatalog {
     #options;
     #entries = new Map();
-    #builtins = new Map();
+    #roots = new Map();
+    #children = new Map();
     constructor(options) {
         this.#options = options;
     }
     clear() {
         this.#entries.clear();
-        this.#builtins.clear();
+        this.#roots.clear();
+        this.#children.clear();
     }
     #key(executable, tokens) {
         return `${executable.path}\0${executable.version}\0${tokens.join(' ')}`;
@@ -137,16 +162,60 @@ export class HelpCatalog {
         }
         return entry;
     }
-    /** Live top-level built-in commands for the installed executable. */
-    async builtins(exec, executable) {
+    async #rootInfo(exec, executable) {
         const key = `${executable.path}\0${executable.version}`;
-        const cached = this.#builtins.get(key);
+        const cached = this.#roots.get(key);
         if (cached !== undefined)
             return cached;
         const root = await this.#load(exec, executable, []);
-        const commands = parseRootCommands(root.text);
-        this.#builtins.set(key, commands);
-        return commands;
+        const info = {
+            commands: parseRootCommands(root.text),
+            topics: parseHelpTopics(root.text),
+        };
+        this.#roots.set(key, info);
+        return info;
+    }
+    async #childrenOf(exec, executable, parent) {
+        const key = `${executable.path}\0${executable.version}\0${parent.join(' ')}`;
+        const cached = this.#children.get(key);
+        if (cached !== undefined)
+            return cached;
+        const entry = await this.#load(exec, executable, parent);
+        const children = parseCommandNames(entry.text);
+        this.#children.set(key, children);
+        return children;
+    }
+    /**
+     * Reject aliases, extensions, and unknown nested paths before dispatch.
+     * Only installed built-in command and help-topic discovery authorizes help.
+     */
+    async #validatePath(exec, executable, tokens) {
+        const root = await this.#rootInfo(exec, executable);
+        if (tokens.length === 0)
+            return;
+        if (tokens[0] === 'help') {
+            if (tokens.length === 1)
+                return;
+            const target = tokens[1];
+            if (tokens.length !== 2 ||
+                target === undefined ||
+                (!root.commands.has(target) && !root.topics.has(target)))
+                throw new GhError(`gh_help does not recognize ${tokens.slice(1).join(' ')} as a built-in command or help topic`, 'GH_INVALID_ARGUMENT');
+            return;
+        }
+        if (!root.commands.has(tokens[0]))
+            throw new GhError(`gh_help only exposes verified built-in commands; "${tokens[0]}" is not a built-in command`, 'GH_INVALID_ARGUMENT');
+        let parent = [tokens[0]];
+        for (const token of tokens.slice(1)) {
+            const children = await this.#childrenOf(exec, executable, parent);
+            if (!children.has(token))
+                throw new GhError(`gh_help does not expose "${[...parent, token].join(' ')}" as a built-in command`, 'GH_INVALID_ARGUMENT');
+            parent = [...parent, token];
+        }
+    }
+    /** Live top-level built-in commands for the installed executable. */
+    async builtins(exec, executable) {
+        return (await this.#rootInfo(exec, executable)).commands;
     }
     /** Return one bounded help page for an installed command path. */
     async get(exec, executable, command, offset = 0, limit) {
@@ -158,6 +227,7 @@ export class HelpCatalog {
             selectedLimit <= 0 ||
             selectedLimit > this.#options.maxLimit)
             throw new GhError(`gh_help limit must be a positive integer no greater than ${this.#options.maxLimit}`, 'GH_INVALID_ARGUMENT');
+        await this.#validatePath(exec, executable, tokens);
         const entry = await this.#load(exec, executable, tokens);
         const page = sliceUtf8Bytes(entry.text, offset, selectedLimit);
         return {

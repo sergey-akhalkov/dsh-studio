@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -233,6 +233,72 @@ describe('managed runtime activation and retention', () => {
     expect(existsSync(join(cacheDir, 'versions', '2.10.0'))).toBe(true)
     expect(readFileSync(manager.current as string, 'utf8')).toBe('binary-2.12.0')
     await manager.dispose()
+  })
+
+  it('installs and activates macOS gh binaries from ZIP assets', async () => {
+    for (const arch of ['x64', 'arm64'] as const) {
+      const cacheDir = await workspace()
+      const archiveArch = arch === 'x64' ? 'amd64' : 'arm64'
+      const state: ReleaseState = {
+        version: '2.10.0',
+        archiveName: `gh_2.10.0_macOS_${archiveArch}.zip`,
+        archive: makeGhZip('binary-2.10.0', `gh_2.10.0_macOS_${archiveArch}/bin/gh`),
+      }
+      const { manager } = managerFor(cacheDir, state, { platform: 'darwin', arch })
+      const destination = join(cacheDir, 'versions', '2.10.0', 'gh')
+      expect(await manager.refresh()).toBe(destination)
+      expect(readFileSync(destination, 'utf8')).toBe('binary-2.10.0')
+      await manager.dispose()
+    }
+  })
+
+  it('retains versions leased by another live host and recovers a stale selection', async () => {
+    const cacheDir = await workspace()
+    const state: ReleaseState = {
+      version: '2.10.0',
+      archiveName: 'gh_2.10.0_windows_amd64.zip',
+      archive: archiveOf('2.10.0'),
+    }
+    const first = managerFor(cacheDir, state)
+    const firstPath = join(cacheDir, 'versions', '2.10.0', 'gh.exe')
+    expect(await first.manager.refresh()).toBe(firstPath)
+    const second = managerFor(cacheDir, state)
+    for (const version of ['2.11.0', '2.12.0']) {
+      state.version = version
+      state.archiveName = `gh_${version}_windows_amd64.zip`
+      state.archive = archiveOf(version)
+      await second.manager.refresh()
+    }
+    expect(existsSync(join(cacheDir, 'versions', '2.10.0'))).toBe(true)
+    expect(readdirSync(join(cacheDir, 'leases'))).toHaveLength(2)
+    expect(await first.manager.validate()).toBe(firstPath)
+    expect(first.manager.currentVersion).toBe('2.10.0')
+
+    await first.manager.dispose()
+    expect(readdirSync(join(cacheDir, 'leases'))).toHaveLength(1)
+    await rm(join(cacheDir, 'versions', '2.12.0'), { recursive: true, force: true })
+    expect(await second.manager.validate()).toBe(join(cacheDir, 'versions', '2.11.0', 'gh.exe'))
+    expect(second.manager.currentVersion).toBe('2.11.0')
+
+    const leasesDir = join(cacheDir, 'leases')
+    writeFileSync(
+      join(leasesDir, 'dead.json'),
+      JSON.stringify({
+        token: 'dead',
+        version: '2.10.0',
+        pid: 2147483647,
+        createdAt: fixedNow,
+      }),
+    )
+    state.version = '2.13.0'
+    state.archiveName = 'gh_2.13.0_windows_amd64.zip'
+    state.archive = archiveOf('2.13.0')
+    await second.manager.refresh()
+    expect(existsSync(join(cacheDir, 'versions', '2.10.0'))).toBe(false)
+    expect(existsSync(join(cacheDir, 'versions', '2.11.0'))).toBe(true)
+    expect(existsSync(join(leasesDir, 'dead.json'))).toBe(false)
+    await second.manager.dispose()
+    expect(readdirSync(leasesDir)).toHaveLength(0)
   })
 })
 

@@ -121,4 +121,23 @@ export const ROOT_HELP = [
   'EXTENSION COMMANDS',
   '  ext:           An external extension',
   '',
+  'HELP TOPICS',
+  '  accessibility: Learn about accessibility experiences',
+  '  exit-codes:    Exit codes used by gh',
+  '  formatting:    Formatting options for JSON data exported from gh',
+  '',
+].join('\n')
+
+export const PR_HELP = [
+  'Work with GitHub pull requests.',
+  '',
+  'GENERAL COMMANDS',
+  '  create:        Create a pull request',
+  '  list:          List pull requests in a repository',
+  '  status:        Show status of relevant pull requests',
+  '',
+  'TARGETED COMMANDS',
+  '  checkout:      Check out a pull request in git',
+  '  view:          View a pull request',
+  '',
 ].join('\n')

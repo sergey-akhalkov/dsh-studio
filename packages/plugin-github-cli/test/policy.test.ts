@@ -117,6 +117,54 @@ describe('GitHub CLI command policy', () => {
     expect(hardBlockForArgv(['codespace', 'ssh'])?.code).toBe('interactive')
   })
 
+  it('uses last-value flag semantics and detects grouped credential headers', () => {
+    expect(assessCommand(['api', 'repos/o/r', '-X', 'GET', '-X', 'DELETE'], builtins).kind).toBe(
+      'write',
+    )
+    expect(
+      assessCommand(['api', 'repos/o/r', '--method', 'GET', '--method', 'DELETE'], builtins).kind,
+    ).toBe('write')
+    expect(
+      assessCommand(['api', 'repos/o/r', '--method=GET', '--method=DELETE'], builtins).kind,
+    ).toBe('write')
+    expect(
+      assessCommand(['api', 'repos/o/r', '-X', 'POST', '--help', '--help=false'], builtins).kind,
+    ).toBe('write')
+    expect(
+      hardBlockForArgv(['pr', 'create', '--title', 'T', '--body', 'B', '--help', '--help=false']),
+    ).toBeUndefined()
+    expect(
+      hardBlockForArgv(['pr', 'create', '--title', 'T', '--body', 'B', '--web', '--web=false']),
+    ).toBeUndefined()
+    expect(hardBlockForArgv(['pr', 'create', '--fill', '--fill=false'])?.code).toBe('interactive')
+    expect(hardBlockForArgv(['api', 'repos/o/r', '-iHAuthorization: Bearer dummy'])?.code).toBe(
+      'credential',
+    )
+    expect(hardBlockForArgv(['api', 'repos/o/r', '-iH', 'Authorization: Bearer dummy'])?.code).toBe(
+      'credential',
+    )
+    expect(hardBlockForArgv(['api', 'repos/o/r', '-zHAuthorization: Bearer dummy'])?.code).toBe(
+      'credential',
+    )
+  })
+
+  it('rejects ambiguous arguments from read classification and treats values as values', () => {
+    expect(assessCommand(['pr', 'comment', '1', '--body', '--help'], builtins).kind).toBe('write')
+    expect(hardBlockForArgv(['pr', 'comment', '1', '--body', '--help'])).toBeUndefined()
+    expect(assessCommand(['pr', 'comment', '1', '--', '--help'], builtins).kind).toBe('write')
+    expect(assessCommand(['pr', 'view', '1', '--', '--help'], builtins).kind).toBe('read')
+    expect(assessCommand(['api', 'repos/o/r', '--unknown'], builtins).kind).toBe('unknown')
+    expect(assessCommand(['search', 'prs', 'query', '--unknown'], builtins).kind).toBe('unknown')
+    expect(assessCommand(['api', 'repos/o/r', '-X=GET'], builtins).kind).toBe('unknown')
+    expect(
+      assessCommand(['repo', 'create', 'name', '--public', '-h', 'https://example.com'], builtins)
+        .kind,
+    ).toBe('write')
+    expect(assessCommand(['repo', 'create', 'name', '--public', '-h'], builtins).kind).toBe(
+      'unknown',
+    )
+  })
+
   it('summarizes only the command label for policy reasons', () => {
     expect(summarizeArgv(['pr', 'comment', '1', '--body', 'secret prose'])).toBe('gh pr comment')
     expect(summarizeArgv(['--version'])).toBe('gh')

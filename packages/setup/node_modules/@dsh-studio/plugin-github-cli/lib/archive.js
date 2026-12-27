@@ -4,6 +4,9 @@ import { unzipSync } from 'fflate';
 export const MAX_ARCHIVE_BYTES = 128 * 1024 * 1024;
 export const MAX_UNPACKED_BYTES = 256 * 1024 * 1024;
 export const MAX_ARCHIVE_ENTRIES = 4096;
+function executableName(assetName) {
+    return /(?:^|_)windows(?:_|\.)/iu.test(assetName) ? 'gh.exe' : 'gh';
+}
 function normalizeEntryPath(name) {
     const normalized = name.replaceAll('\\', '/');
     if (normalized.length === 0 ||
@@ -33,7 +36,7 @@ function collectTarEntry(tar, name, type, size, dataStart, binaryName, matches) 
 export function extractGhArchive(assetName, archive) {
     if (archive.byteLength > MAX_ARCHIVE_BYTES)
         throw new Error('GitHub CLI archive exceeds its size limit');
-    const binaryName = assetName.endsWith('.zip') ? 'gh.exe' : 'gh';
+    const binaryName = executableName(assetName);
     if (assetName.endsWith('.zip')) {
         const matches = [];
         let entries = 0;

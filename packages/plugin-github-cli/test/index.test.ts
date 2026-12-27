@@ -2,13 +2,14 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { assertObjectJsonSchema, assertSupportedJsonSchema } from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { GhPluginConfig } from '../src/host/config.js'
 import { apply } from '../src/host/index.js'
 import { ProcessPathBook } from '../src/host/path.js'
 import { GhRuntimeManager } from '../src/host/runtime.js'
 import { createTestContext, runExec, toolByName } from './context.js'
-import { FakeSubprocess, ROOT_HELP, type SpawnSpec } from './fakes.js'
+import { FakeSubprocess, PR_HELP, ROOT_HELP, type SpawnSpec } from './fakes.js'
 import { waitFor } from './helpers.js'
 
 const tempDirs: string[] = []
@@ -70,6 +71,11 @@ function defaultScript(
   }
   if (args[0] === '--help') {
     control.stdout.write(ROOT_HELP)
+    control.finish({ exitCode: 0, signal: null })
+    return
+  }
+  if (args[0] === 'pr' && args[1] === '--help') {
+    control.stdout.write(PR_HELP)
     control.finish({ exitCode: 0, signal: null })
     return
   }
@@ -158,6 +164,16 @@ async function instance(
 }
 
 describe('github-cli Host plugin wiring', () => {
+  it('publishes parameter schemas accepted by the installed DSH validator', async () => {
+    const root = await workspace()
+    const { context } = await instance(root)
+    for (const tool of context.tools) {
+      assertObjectJsonSchema(tool.parameters)
+      assertSupportedJsonSchema(tool.parameters)
+    }
+    await context.cleanup()
+  })
+
   it('registers exactly three tools, shared guidance and the on-demand skill', async () => {
     const root = await workspace()
     const { context, manager, fetchCalls } = await instance(root)

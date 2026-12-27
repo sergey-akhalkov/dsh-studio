@@ -23,9 +23,7 @@ function pathDelimiter(platform: NodeJS.Platform): string {
 }
 
 function quoteForOwnerTerminal(executable: string, platform: NodeJS.Platform): string {
-  if (platform === 'win32') {
-    return /\s/u.test(executable) ? `"${executable.replaceAll('"', '""')}"` : executable
-  }
+  if (platform === 'win32') return `& '${executable.replaceAll("'", "''")}'`
   return `'${executable.replaceAll("'", "'\\''")}'`
 }
 

@@ -6,6 +6,10 @@ export const MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
 export const MAX_UNPACKED_BYTES = 256 * 1024 * 1024
 export const MAX_ARCHIVE_ENTRIES = 4096
 
+function executableName(assetName: string): string {
+  return /(?:^|_)windows(?:_|\.)/iu.test(assetName) ? 'gh.exe' : 'gh'
+}
+
 function normalizeEntryPath(name: string): string | undefined {
   const normalized = name.replaceAll('\\', '/')
   if (
@@ -44,7 +48,7 @@ function collectTarEntry(
 export function extractGhArchive(assetName: string, archive: Uint8Array): Uint8Array {
   if (archive.byteLength > MAX_ARCHIVE_BYTES)
     throw new Error('GitHub CLI archive exceeds its size limit')
-  const binaryName = assetName.endsWith('.zip') ? 'gh.exe' : 'gh'
+  const binaryName = executableName(assetName)
   if (assetName.endsWith('.zip')) {
     const matches: string[] = []
     let entries = 0

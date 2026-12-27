@@ -38,6 +38,20 @@ describe('GitHub CLI archive extraction', () => {
     )
   })
 
+  it('extracts gh from macOS ZIP assets for both architectures', () => {
+    for (const arch of ['amd64', 'arm64']) {
+      const zip = makeGhZip('mac-binary', 'gh_2.108.0_macOS_amd64/bin/gh', {
+        'gh_2.108.0_macOS_amd64/LICENSE': strToU8('license'),
+      })
+      expect(Buffer.from(extractGhArchive(`gh_2.108.0_macOS_${arch}.zip`, zip)).toString()).toBe(
+        'mac-binary',
+      )
+    }
+    expect(() =>
+      extractGhArchive('gh_2.108.0_windows_amd64.zip', makeGhZip('x', 'bin/gh')),
+    ).toThrow('gh.exe')
+  })
+
   it('rejects traversal, absolute paths, missing and ambiguous executables', () => {
     expect(() =>
       extractGhArchive('gh_1.0.0_windows_amd64.zip', makeGhZip('x', '../gh.exe')),
