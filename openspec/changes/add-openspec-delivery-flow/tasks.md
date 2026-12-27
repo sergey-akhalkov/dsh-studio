@@ -7,20 +7,20 @@
 
 **Owns:** `packages/plugin-working-principles/**`
 
-- [ ] 1.1 Replace the always-on contract with the short fallback. Test first: update
+- [x] 1.1 Replace the always-on contract with the short fallback. Test first: update
   `prompt.test.ts` and `budget.test.ts` to require active-workflow precedence, the scope/question,
   evidence and worktree rules, no `workflows(...)`, no goal-policy variables, and at most 1,600
   bytes and 400 estimated tokens with the footer; run the tests and expect FAIL on the old
   contract. Then rewrite `assets/working-principles/contract.md`, remove the goal-policy prompt
   variables and their registration in `src/host/index.ts`, and rerun `pnpm exec vitest run
   packages/plugin-working-principles/test` until PASS.
-- [ ] 1.2 Remove the extra skills and assets. Test first: update `skill-provider.test.ts` and the
+- [x] 1.2 Remove the extra skills and assets. Test first: update `skill-provider.test.ts` and the
   manifest assertions to expect only `verify-change`, with the rationale, `instruction-budget` and
   `interface-design` assets absent and not loadable; run the tests and expect FAIL with the old
   package. Then delete those assets, manifest entries and provider entries, keep and update
   `verify-change`, update the adapter note, locale description and package description, and rerun
   `pnpm exec vitest run packages/plugin-working-principles/test` until PASS.
-- [ ] 1.3 Lane review: fresh read-only reviewer covers 1.1–1.2; record `reviews/lane-1.md`; PASS
+- [x] 1.3 Lane review: fresh read-only reviewer covers 1.1–1.2; record `reviews/lane-1.md`; PASS
   is required before merging this lane.
 
 ## 2. OpenSpec plugin guidance and panel cleanup
