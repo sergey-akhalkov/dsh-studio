@@ -150,13 +150,8 @@ export function scanRemovedDependencies(files: readonly RepositoryFile[]): Polic
       encoded.map((line) => Buffer.from(line, 'base64').toString('utf8')),
     )
     const lines = file.content.split(/\r?\n/u)
-    for (const [index, line] of lines.entries()) {
-      const trimmed = line.trim()
-      if (trimmed === '' || allowedLines.has(trimmed)) continue
-      for (const problem of scanRemovedContent(path, trimmed)) {
-        problems.push({ path, message: `${problem.message} (line ${String(index + 1)})` })
-      }
-    }
+    const remaining = lines.map((line) => (allowedLines.has(line.trim()) ? '' : line)).join('\n')
+    problems.push(...scanRemovedContent(path, remaining))
   }
   return problems
 }

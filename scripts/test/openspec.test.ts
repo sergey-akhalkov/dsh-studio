@@ -451,6 +451,19 @@ describe('repository single-source policy guards', () => {
     })
   })
 
+  it('rejects a multiline removed dependency inside an allowlisted negative test file', () => {
+    const path = 'packages/plugin-openspec/test/archive-route.test.ts'
+    const original = readFileSync(join(workspace, path), 'utf8')
+    const call = ['workflows', "({ action: 'start' })"].join('\n')
+    withFile(path, `${original}\n${call}\n`, () => {
+      const result = run()
+      expect(result.status).toBe(1)
+      const stderr = result.stderr?.toString() ?? ''
+      expect(stderr).toContain(path)
+      expect(stderr).toContain('Workflows')
+    })
+  })
+
   it('allows bounded negative fixtures and historical policy records', () => {
     withFile(
       'packages/plugin-openspec/test/fixtures/negative/removed-policy.ts',
