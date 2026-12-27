@@ -29,6 +29,7 @@
     "dsh-studio-coordinator": true,
     "dsh-studio-dependencies": false,
     "dsh-studio-exploratory-testing": false,
+    "dsh-studio-github-cli": true,
     "dsh-studio-goal-loop": true,
     "dsh-studio-hindsight": false,
     "dsh-studio-huashu-design": true,
