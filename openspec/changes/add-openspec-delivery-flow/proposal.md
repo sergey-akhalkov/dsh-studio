@@ -50,7 +50,7 @@ fallback remains only for work done without OpenSpec.
   delivery policy in `openspec/config.yaml`, and on a reintroduced Backlog package or row.
 - Remove the remaining runtime and specification consumers of the old engine: the dev-host review
   deferral, session-retro's Workflows review evidence, issue-triage's Workflows draft/intake paths,
-  the goal-epoch Workflows verifier, and Backlog's daily-release automation and Host jobs.
+  and Backlog's daily-release automation and Host jobs.
 
 ## Capabilities
 
@@ -76,8 +76,6 @@ fallback remains only for work done without OpenSpec.
   normal OpenSpec propose flow.
 - `daily-release`: Remove the Backlog release job, Host tool, scheduler, recovery, monitor and
   activation requirements; keep the general release tooling contracts.
-- `goal-continuity`: Remove the Workflows checkpoint verifier dependency while preserving the
-  checkpoint epoch rules.
 - `session-retro`: Remove Workflows review-record and portable-approval ingestion from its digest.
 
 ## Impact
@@ -86,7 +84,7 @@ fallback remains only for work done without OpenSpec.
   repository validation, tests, README and active documentation.
 - Deletes `@dsh-studio/plugin-backlog` and its setup, release, inventory, documentation and test
   surfaces; reusable release helper modules move into the repository scripts before deletion.
-- Simplifies the dev host, issue-triage, session-retro and goal-continuity integrations that
+- Simplifies the dev host, issue-triage and session-retro integrations that
   currently consume Workflows data.
 - Removes Workflows services and tests from the OpenSpec panel and from active guides; no new
   runtime engine, dependency or review service is introduced.

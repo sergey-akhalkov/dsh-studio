@@ -175,9 +175,10 @@ fixtures and assertions that prove absence are allowed; they are not a dependenc
 The remaining engine consumers are removed or adapted: dev-host rebuilds apply without review
 deferral; session-retro stops reading Workflows JSON review records and approvals; issue-triage
 writes drafts under its own `.dsh/issue-triage/drafts` path and promotes through the normal OpenSpec
-propose flow; the goal checkpoint epoch no longer depends on a Workflows verifier; and the Backlog
-daily-release jobs, Host tool, scheduler, recovery, monitoring and activation requirements are
-removed while the general release scripts remain.
+propose flow; and the Backlog daily-release jobs, Host tool, scheduler, recovery, monitoring and
+activation requirements are removed while the general release scripts remain. The
+`goal-continuity` runtime was already replaced by the validated `goal-loop` wrapper in base commit
+`1219b7798`, so this change carries no goal-continuity delta.
 
 ## Risks / Trade-offs
 
@@ -189,9 +190,7 @@ removed while the general release scripts remain.
   conformance row on the integrated tree.
 - **Removing the large working contract can lose useful goal-loop guidance.** → Goal-loop runtime
   and its own prompt surfaces are unchanged; this change removes it from the universal fallback,
-  not from the goal plugin. The Workflows checkpoint-verifier reference is removed from the
-  checkpoint epoch requirement separately; re-evaluate a goal-specific prompt pack if a real gap
-  appears.
+  not from the goal plugin; re-evaluate a goal-specific prompt pack if a real gap appears.
 - **No runtime enforcement of review freshness.** → Commit review records and compare the reviewed
   commit to the current artifacts or tree with Git; `apply` and final delivery stop on stale data.
 - **GIF upload may be unavailable programmatically.** → The task requires a visual inspection and
@@ -213,8 +212,8 @@ removed while the general release scripts remain.
 2. Introduce the delivery guidance and change-delegation pointer in `plugin-openspec`, update its
    provider, manifest and tests.
 3. Remove Workflows hooks and review UI from the OpenSpec panel.
-4. Adapt dev-loop, issue-triage, session-retro and goal-continuity consumers; remove Backlog and
-   all remaining Workflows references, generated copies and docs.
+4. Adapt dev-loop, issue-triage and session-retro consumers; remove Backlog and all remaining
+   Workflows references, generated copies and docs.
 5. Remove the repository-local Explore and apply policy copies and add live-reference/single-source
    guards.
 6. Regenerate and run affected tests, `pnpm gen:check`, `pnpm validate:repo`, and the final
