@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "OneDev CLI",
-    "description": "Keeps a verified private tod (TheOneDev CLI), reports sanitized OneDev configuration state without exposing tokens, exposes tod_status, tod_help and tod_run, and loads OneDev workflow guidance on demand"
+    "description": "Keeps a verified private tod (TheOneDev CLI), provides native settings for the server, write-only token and trust-certs file, reports sanitized configuration state, exposes tod_status, tod_help and tod_run, and loads OneDev workflow guidance on demand"
   }
 }

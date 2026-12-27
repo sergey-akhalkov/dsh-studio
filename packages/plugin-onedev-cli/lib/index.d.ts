@@ -9,6 +9,7 @@ import { TodRuntimeManager } from './runtime.js';
  */
 export declare const name = "@dsh-studio/plugin-onedev-cli";
 export declare const inject: string[];
+export { Config } from './config.js';
 export interface ApplyOptions {
     fetch?: typeof fetch;
     probe?: (executable: string, version: string) => Promise<boolean>;

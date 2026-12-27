@@ -9,6 +9,9 @@ import { MeshRpcError } from './raft-transport.js';
 const MAX_TEXT = 3900;
 const SILENT_TURN_TEXT = '✅ Turn completed without assistant text.';
 const SILENT_TURN_NOTICE_INTERVAL_MS = 30_000;
+const OWNER_PROMPT_SEEN_REACTION = '👀';
+const OWNER_PROMPT_DONE_REACTION = '👍';
+const OWNER_PROMPT_FAILED_REACTION = '🤔';
 /** Raised when this process no longer owns a valid leader lease. */
 export class LeaderFencedError extends Error {
     constructor(message = 'the Hub lost its leader lease') {
@@ -534,6 +537,7 @@ export class Hub {
         catch (error) {
             if (error instanceof LeaderFencedError)
                 throw error;
+            this.options.logger?.warn(`telegram mesh hub: could not update the prompt reaction: ${shortError(error)}`);
         }
     }
     async settleOwnerPrompt(key, emoji) {
@@ -946,10 +950,10 @@ export class Hub {
                 const topic = this.state.topics[topicKey(nodeId, sessionId)];
                 if (topic !== undefined)
                     await this.pinTopicMessage(topic, messageId);
-                await this.setOwnerReaction(messageId, '👀');
+                await this.setOwnerReaction(messageId, OWNER_PROMPT_SEEN_REACTION);
             }
             else {
-                await this.setOwnerReaction(messageId, '❌');
+                await this.setOwnerReaction(messageId, OWNER_PROMPT_FAILED_REACTION);
             }
         }
         if (result.notice !== undefined) {
@@ -1345,7 +1349,7 @@ export class Hub {
             }
             case 'error': {
                 const topic = await this.ensureTopic(event.nodeId, event.sessionId, event.title);
-                const text = `❌ Session error: ${(event.text ?? 'unknown error').slice(0, 1500)}`;
+                const text = `⚠️ Session error: ${(event.text ?? 'unknown error').slice(0, 1500)}`;
                 const attention = {
                     id: `event:${event.id}`,
                     kind: 'error',
@@ -1358,13 +1362,15 @@ export class Hub {
                 await this.enqueue([
                     this.messageItem(`error:${event.id}`, text, { threadId: topic.threadId, priority: 1 }),
                 ]);
-                await this.settleOwnerPrompt(`${event.nodeId}:${event.sessionId}`, '❌');
+                await this.settleOwnerPrompt(`${event.nodeId}:${event.sessionId}`, OWNER_PROMPT_FAILED_REACTION);
                 return;
             }
             case 'turn-end': {
                 const key = `${event.nodeId}:${event.sessionId}`;
+                await this.settleOwnerPrompt(key, OWNER_PROMPT_DONE_REACTION);
+                if (event.notify === false)
+                    return;
                 const topic = await this.ensureTopic(event.nodeId, event.sessionId, event.title);
-                await this.settleOwnerPrompt(key, '✅');
                 const pending = this.state.outbox.some((item) => item.text === SILENT_TURN_TEXT &&
                     item.id.startsWith(`done:${event.nodeId}:${event.sessionId}:turn:`));
                 const allowed = this.allowTurnEnd('notified', key);

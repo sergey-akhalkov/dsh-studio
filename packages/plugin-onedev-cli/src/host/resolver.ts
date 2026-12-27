@@ -1,5 +1,6 @@
 import { existsSync, statSync } from 'node:fs'
 import { dirname, join, resolve, sep } from 'node:path'
+import type { TodCredentialSettings } from './config.js'
 import { probeTodVersion } from './process.js'
 import type { TodRuntimeManager } from './runtime.js'
 import type {
@@ -16,6 +17,7 @@ export interface TodResolverOptions {
   configuredExecutable?: string
   platform?: NodeJS.Platform
   probeVersion?: (executable: string) => Promise<string | undefined>
+  credentials?: () => TodCredentialSettings
   pathValue?: () => string | undefined
 }
 
@@ -55,6 +57,7 @@ export class TodResolver {
   readonly #configured: string | undefined
   readonly #platform: NodeJS.Platform
   readonly #probeVersion: (executable: string) => Promise<string | undefined>
+  readonly #credentials: (() => TodCredentialSettings) | undefined
   readonly #pathValue: () => string | undefined
   #configuredInfo: RuntimeCopyInfo | undefined
   #configuredChecked = false
@@ -64,7 +67,10 @@ export class TodResolver {
     this.#configured =
       options.configuredExecutable === undefined ? undefined : resolve(options.configuredExecutable)
     this.#platform = options.platform ?? process.platform
-    this.#probeVersion = options.probeVersion ?? ((executable) => probeTodVersion(executable))
+    this.#credentials = options.credentials
+    this.#probeVersion =
+      options.probeVersion ??
+      ((executable) => probeTodVersion(executable, { credentials: this.#credentials?.() }))
     this.#pathValue = options.pathValue ?? (() => process.env.PATH)
   }
 

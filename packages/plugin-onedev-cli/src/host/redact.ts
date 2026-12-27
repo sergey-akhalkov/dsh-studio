@@ -6,9 +6,12 @@ const TOKEN_PATTERNS: readonly RegExp[] = [
   /\bONEDEV_ACCESS_TOKEN\b\s*[:=]\s*[^\s,;]+/gu,
 ]
 
-/** Remove common credential shapes from diagnostic or command output text. */
-export function redactSecrets(text: string): string {
+/** Remove known secret values and common credential shapes from diagnostic text. */
+export function redactSecrets(text: string, secrets: readonly string[] = []): string {
   let result = text
+  for (const secret of secrets) {
+    if (secret !== '') result = result.split(secret).join('[redacted]')
+  }
   for (const pattern of TOKEN_PATTERNS)
     result = result.replace(pattern, (_match, key: string | undefined) =>
       key === undefined ? '[redacted]' : `${key}: [redacted]`,

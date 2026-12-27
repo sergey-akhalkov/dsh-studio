@@ -358,15 +358,16 @@ To disable the bundle, disable `dsh-studio-github-cli` in the profile patch.
 
 ## OneDev CLI
 
-[`packages/plugin-onedev-cli`](../packages/plugin-onedev-cli) is the Host-only OneDev CLI workflow
-bundle. Its `dsh-studio-onedev-cli` row is enabled by default and registers three tools plus the
-on-demand `onedev-cli` skill:
+[`packages/plugin-onedev-cli`](../packages/plugin-onedev-cli) is a Host and Web Client OneDev CLI
+workflow bundle. Its `dsh-studio-onedev-cli` row is enabled by default, provides a native Configure
+page in Settings → Plugins → OneDev CLI, and registers three tools plus the on-demand `onedev-cli`
+skill:
 
-| Tool         | Purpose                                                                                                                                                                                                                                                                                                            |
-| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `tod_status` | Reports the selected executable (configured, managed, or PATH fallback), its version and source, managed freshness, managed/system copies, and a sanitized tod configuration projection from the tod config file. It stays callable when no executable is available and never returns tokens or raw config output. |
-| `tod_help`   | Reads Cobra help from the installed executable for a command path using the `--help` flag form without running that command. Results page by UTF-8 byte offset/limit and the cache is keyed by executable path/version and command.                                                                                |
-| `tod_run`    | Runs explicit argv without the `tod` name and without a shell. It enforces workspace-relative `cwd`, deadlines, bounded combined output, cancellation, the write policy, and the tod-specific exclusions.                                                                                                          |
+| Tool         | Purpose                                                                                                                                                                                                                                                                                                                                                  |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tod_status` | Reports the selected executable (configured, managed, or PATH fallback), its version and source, managed freshness, managed/system copies, and a sanitized authentication projection combining saved plugin settings with the tod config-file fallback. It stays callable when no executable is available and never returns tokens or raw config output. |
+| `tod_help`   | Reads Cobra help from the installed executable for a command path using the `--help` flag form without running that command. Results page by UTF-8 byte offset/limit and the cache is keyed by executable path/version and command.                                                                                                                      |
+| `tod_run`    | Runs explicit argv without the `tod` name and without a shell. It enforces workspace-relative `cwd`, deadlines, bounded combined output, cancellation, the write policy, and the tod-specific exclusions.                                                                                                                                                |
 
 The skill is the capability map: projects, issues, pull requests and reviews, code comments,
 builds/logs/reports, local branch stacks, query descriptions, pagination, configuration onboarding,
@@ -403,32 +404,52 @@ with no copy cannot install.
 
 ### Configuration and credentials
 
-The plugin uses only the owner's `~/.config/tod/config`. For every child it creates, including
-version probes, status, help, and `tod_run`, it removes inherited `ONEDEV_SERVER_URL`,
-`ONEDEV_ACCESS_TOKEN`, and `ONEDEV_TRUST_CERTS_FILE` (any `ONEDEV_*` name, case-insensitively) and
-pins `XDG_CONFIG_HOME` to the owner's `<home>/.config`, because `tod` normally prefers
-`$XDG_CONFIG_HOME/tod/config`. The Host environment is not changed globally, and an existing
-config in another XDG location is neither read nor migrated.
+Owners configure the plugin in **Settings → Plugins → OneDev CLI**; the Configure page is
+registered for both the setup and standalone row ids. It edits three volatile machine-local row
+settings: `serverUrl`, a write-only `accessToken`, and optional `trustCertsFile`. The password token
+field is always empty when the page loads: leaving it blank preserves the saved token, while a
+nonempty value replaces it without trimming. Clearing the server URL or trust-certs field unsets
+that override. DSH redacts the secret from form state and exports, but this is not encryption at
+rest; the token is stored in the profile's machine-local configuration and is never copied into
+`~/.config/tod/config`, tool arguments, results, or diagnostics.
+
+For every child it creates, including version probes, managed candidate verification, status, help,
+and `tod_run`, the plugin removes inherited `ONEDEV_SERVER_URL`, `ONEDEV_ACCESS_TOKEN`, and
+`ONEDEV_TRUST_CERTS_FILE` (any `ONEDEV_*` name, case-insensitively) and pins `XDG_CONFIG_HOME` to
+the owner's `<home>/.config`, because `tod` normally prefers `$XDG_CONFIG_HOME/tod/config`. Only
+nonblank saved plugin fields add the corresponding `ONEDEV_*` override; absent fields leave that
+variable unset so the conventional `~/.config/tod/config` value is used. Saved fields therefore
+apply to later calls without restarting the plugin and take precedence over terminal
+`tod config set` for the same field; replace an invalid saved token in native settings. The Host
+environment is not changed globally, and an existing config in another XDG location is neither
+read nor migrated.
 
 `tod_status` runs fixed read-only checks: the selected executable's `config get` output (upstream
 masks the token; the plugin parses only allowlisted server URL, token-present, trust-certs-present,
-and config-path fields and never returns the masked value), then `get-login-name` when a server and
-token are configured. The projection returns only runtime selection/freshness, a normalized
-http(s) server origin, login name when verified, config path, token/trust-certs booleans, a
-credential-storage category, and a fixed diagnostic message. It distinguishes missing
-configuration, invalid credentials (for example HTTP 401), network failure, unknown failures, and
-an unavailable runtime, and never forwards raw tod stdout/stderr or authentication transcripts.
-`tod` stores its access token as plaintext in its config file (mode 0600 where supported); the
-plugin reports that storage category and never copies the token into DSH configuration, tool
-arguments, results, or diagnostics.
+and config-path fields and never returns the masked value) combined with saved settings, then
+`get-login-name` when an effective server and token are present. The projection returns only
+runtime selection/freshness, a normalized http(s) server origin, login name when verified, config
+path, token/trust-certs booleans, a credential-storage category, and a fixed diagnostic message.
+`credentialStorage` is `plugin-settings` when a saved token is effective, `tod-config` when no
+saved token applies but fixed diagnostics establish a fallback token, and `none` otherwise. If
+fallback diagnostics fail while only a saved token is known, or saved settings change between the
+configuration and login checks, status reports `unknown` instead of a mixed verified result. It
+distinguishes missing configuration, invalid credentials (for example HTTP 401), network failure,
+unknown failures, and an unavailable runtime, and never forwards raw tod stdout/stderr or
+authentication transcripts. The plugin redacts a saved token from child output, errors, returned
+tool data, status, and diagnostics. A terminal `tod` fallback stores its token as plaintext in the
+config file (mode 0600 where supported); native settings distinguish their machine-local storage
+from that file.
 
-When configuration is missing or invalid, status includes an owner-terminal command built from the
-selected executable and the same config selection: on POSIX systems
+Native settings are the primary onboarding path. When configuration is missing or invalid, status
+retains `loginRequired` and includes an owner-terminal fallback command built from the selected
+executable and the same config selection: on POSIX systems
 `env XDG_CONFIG_HOME="$HOME/.config" '<tod>' config set`, and on Windows a PowerShell block that
 saves, sets, and restores `XDG_CONFIG_HOME` around `& '<tod>' config set`. The owner completes the
 interactive prompts (`server-url`, `access-token`, optional `trust-certs-file`); upstream's token
-prompt uses visible input. The plugin never runs configuration, never asks for a token in chat,
-and does not create a second credential store. `config set`, `config get`, and `config path` stay
+prompt uses visible input. Terminal configuration updates only the fallback file and cannot
+override a saved plugin field. The plugin never runs configuration, never asks for a token in chat,
+and does not create another credential store. `config set`, `config get`, and `config path` stay
 owner-operated through the runner.
 
 ### Execution, write policy, and limits
@@ -465,6 +486,9 @@ remain unknown.
 | `writePolicy`    | `allow` in setup defaults | `allow` runs verified built-ins; `ask` asks DSH approval for writes/unclassified; `deny` allows only conservatively classified reads |
 | `timeoutMs`      | `120000`                  | Default per-call deadline; hard maximum `900000`                                                                                     |
 | `maxOutputBytes` | `32768`                   | Default combined returned output; hard capture/return maximum `262144`                                                               |
+| `serverUrl`      | unset                     | Volatile saved http(s) origin; blank falls back to the tod config file                                                               |
+| `accessToken`    | unset                     | Volatile write-only native secret; blank preserves the saved token, a new value overrides the fallback token                         |
+| `trustCertsFile` | unset                     | Volatile Host-local PEM path; blank falls back to the tod config file                                                                |
 
 The default `allow` supports dense OneDev work (the setup already grants shell access). Under
 `ask`, the plugin returns a DSH pre-execute `ask` for mutations and unclassified operations and a
@@ -488,14 +512,14 @@ truncated JSON prefix is returned as bounded text, not a parsed or lossless arti
 Disposal unregisters the tools/listeners/guard/provider, cancels timers, downloads, and active
 subprocesses through the lifecycle signal, clears help state, releases leases and locks, removes
 only this instance's PATH contribution, and retains installed binaries and the owner's
-configuration. A Client settings page, private in-app configuration UI, extra account or server
-switching, persistent external-shell PATH, system-`tod` updates, and MCP composition are out of
-scope. The public site is mutable and unversioned: checksums come from the same origin and are
-transfer-consistency checks, not independent signatures, and a previously retained version cannot
-be re-downloaded once upstream replaces it. A working tod also requires a compatible OneDev server
-(tod 4.6.1 reports a minimum of 17.2.9+). Direct `tod` use through PATH does not inherit the
-runner's policy, environment clearing, or config pinning. To disable the bundle, disable
-`dsh-studio-onedev-cli` in the profile patch.
+configuration. Token retrieval or deletion controls, extra account or server switching, persistent
+external-shell PATH, system-`tod` updates, and MCP composition are out of scope. The public site is
+mutable and unversioned: checksums come from the same origin and are transfer-consistency checks,
+not independent signatures, and a previously retained version cannot be re-downloaded once
+upstream replaces it. A working tod also requires a compatible OneDev server (tod 4.6.1 reports a
+minimum of 17.2.9+). Direct `tod` use through PATH does not inherit the runner's policy, environment
+clearing, or config pinning. To disable the bundle, disable `dsh-studio-onedev-cli` in the profile
+patch.
 
 ## Session retrospective
 

@@ -1,3 +1,4 @@
+import type { TodCredentialSettings } from './config.js';
 export interface ProcessResult {
     exitCode: number | null;
     stdout: string;
@@ -9,9 +10,11 @@ export interface ProbeOptions {
     timeoutMs?: number;
     signal?: AbortSignal;
     platform?: NodeJS.Platform;
+    /** Owner-saved connection overrides applied after ambient ONEDEV_* removal. */
+    credentials?: TodCredentialSettings;
 }
 /** Environment for short runtime probes: no ambient OneDev credentials or paging. */
-export declare function probeEnv(platform?: NodeJS.Platform): NodeJS.ProcessEnv;
+export declare function probeEnv(platform?: NodeJS.Platform, credentials?: TodCredentialSettings): NodeJS.ProcessEnv;
 /** Run a bounded probe without a shell or interactive input. */
 export declare function runProbeProcess(executable: string, args: readonly string[], options?: ProbeOptions): Promise<ProcessResult>;
 /** Parse the bare stable version printed by `tod version`. */

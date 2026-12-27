@@ -237,6 +237,7 @@ class FakePeers implements HubPeers {
   }
   readonly prompts: { nodeId: string; sessionId: string; text: string; requestId: string }[] = []
   readonly creates: { nodeId: string; params: Record<string, unknown> }[] = []
+  promptOutcome: 'delivered' | 'rejected' = 'delivered'
   offline = new Set<string>()
   nodeIds(): readonly string[] {
     return ['desk', 'laptop']
@@ -265,7 +266,7 @@ class FakePeers implements HubPeers {
           text: String(p.text),
           requestId: String(p.requestId),
         })
-        return { accepted: true, outcome: 'delivered' } as T
+        return { accepted: true, outcome: this.promptOutcome } as T
       case 'connector.stop':
         return { stopped: true, notice: 'Stop requested.' } as T
       default:
@@ -647,18 +648,33 @@ describe('mesh Hub', () => {
       nodeId: 'laptop',
       events: [
         {
+          id: 'laptop:s-laptop:seq:3:assistant',
+          nodeId: 'laptop',
+          kind: 'assistant',
+          sessionId: 's-laptop',
+          seq: 3,
+          text: 'Done from laptop',
+          turn: 1,
+          createdAt: 2,
+        },
+        {
           id: 'laptop:s-laptop:turn:1:done',
           nodeId: 'laptop',
           kind: 'turn-end',
           sessionId: 's-laptop',
-          seq: 2,
+          seq: 4,
           text: 'Turn completed.',
           turn: 1,
-          createdAt: 2,
+          notify: false,
+          createdAt: 3,
         },
       ],
     })
-    await waitFor(() => telegram.reactions.some((entry) => entry.emoji === '✅'))
+    await waitFor(() => telegram.reactions.some((entry) => entry.emoji === '👍'))
+    expect(telegram.sent.some((entry) => entry.text === 'Done from laptop')).toBe(true)
+    expect(
+      telegram.sent.some((entry) => entry.text.includes('Turn completed without assistant text')),
+    ).toBe(false)
     telegram.queue(messageUpdate(3, 'Run them again', 77))
     await waitFor(() => telegram.pins.length === 2)
     expect(telegram.unpins).toContainEqual({ chatId: CHAT, messageId: 1 })
@@ -1156,6 +1172,27 @@ describe('mesh Hub', () => {
       telegram.topicEdits.some((entry) => entry.name === 'desk · Новое имя сессии'),
     )
     expect(machine.state.topics['desk\u0000s-desk']?.title).toBe('Новое имя сессии')
+    hub.stop()
+  })
+
+  it('marks a rejected owner prompt with a friendly reaction', async () => {
+    const topics = {
+      'desk\u0000s-desk': {
+        nodeId: 'desk',
+        sessionId: 's-desk',
+        threadId: 55,
+        title: 'Desk task',
+        createdAt: 1,
+      },
+    }
+    const { hub, telegram, peers } = setup({ topics })
+    peers.promptOutcome = 'rejected'
+    telegram.queue(messageUpdate(1, 'Try this', 55))
+    hub.start()
+    await waitFor(() =>
+      telegram.reactions.some((entry) => entry.messageId === 1 && entry.emoji === '🤔'),
+    )
+    expect(telegram.pins).toHaveLength(0)
     hub.stop()
   })
 })

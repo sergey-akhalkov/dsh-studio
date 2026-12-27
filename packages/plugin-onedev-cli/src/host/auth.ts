@@ -1,4 +1,9 @@
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
+import {
+  normalizeServerOrigin,
+  sameCredentialSettings,
+  type TodCredentialSettings,
+} from './config.js'
 import type { AuthenticationState, AuthProjection, ExecutableInfo, TodRunOutput } from './types.js'
 
 export type TodAuthRunner = (
@@ -7,6 +12,11 @@ export type TodAuthRunner = (
   args: string[],
   options: { timeoutMs: number; maxOutputBytes: number },
 ) => Promise<TodRunOutput>
+
+export interface TodAuthServiceOptions {
+  /** Read the current owner-saved connection settings. */
+  settings?: () => TodCredentialSettings
+}
 
 interface RawConfig {
   serverUrl?: string
@@ -49,20 +59,6 @@ function parseConfig(stdout: string, stderr: string): RawConfig {
   return raw
 }
 
-/** Project only a normalized http(s) origin; userinfo, paths, and queries are rejected. */
-function projectServerUrl(value: string): string | undefined {
-  try {
-    const url = new URL(value.trim())
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
-    if (url.username !== '' || url.password !== '') return undefined
-    if ((url.pathname !== '' && url.pathname !== '/') || url.search !== '' || url.hash !== '')
-      return undefined
-    return url.origin
-  } catch {
-    return undefined
-  }
-}
-
 function classifyFailure(stderr: string, timedOut: boolean): AuthenticationState {
   if (timedOut) return 'network-error'
   if (
@@ -82,13 +78,24 @@ function classifyFailure(stderr: string, timedOut: boolean): AuthenticationState
   return 'unknown'
 }
 
-function failureMessage(state: AuthenticationState): string {
+function missingMessage(hasServer: boolean, hasToken: boolean): string {
+  if (!hasServer && !hasToken)
+    return 'OneDev server URL and access token are not configured. Open Settings → Plugins → OneDev CLI, or run tod config set in your terminal.'
+  if (!hasServer)
+    return 'OneDev server URL is not configured. Open Settings → Plugins → OneDev CLI, or run tod config set in your terminal.'
+  return 'OneDev access token is not configured. Open Settings → Plugins → OneDev CLI, or set it in the tod config file.'
+}
+
+function failureMessage(state: AuthenticationState, saved: TodCredentialSettings): string {
   if (state === 'network-error')
     return 'tod could not reach the configured OneDev server; authentication state is unknown.'
   if (state === 'unauthenticated')
-    return 'No OneDev access token is configured for the tod executable.'
-  if (state === 'invalid')
+    return 'OneDev access token is not configured. Open Settings → Plugins → OneDev CLI, or set it in the tod config file.'
+  if (state === 'invalid') {
+    if (saved.accessToken !== undefined)
+      return 'tod reported an authentication problem. The saved plugin token must be replaced in Settings → Plugins → OneDev CLI; terminal configuration cannot override it.'
     return 'tod reported an authentication or configuration problem for the configured OneDev server.'
+  }
   return 'tod could not determine authentication state for the configured OneDev server.'
 }
 
@@ -98,92 +105,133 @@ function abortError(): Error {
   return error
 }
 
+function effectiveProjection(
+  raw: RawConfig,
+  saved: TodCredentialSettings,
+): {
+  projection: Omit<AuthProjection, 'state' | 'message'>
+  hasServer: boolean
+  hasToken: boolean
+  serverInvalid: boolean
+} {
+  const tokenFromSettings = saved.accessToken !== undefined
+  const tokenFromFile = raw.recognized && (raw.accessToken ?? '') !== ''
+  const trustFromFile = raw.recognized && (raw.trustCertsFile ?? '') !== ''
+  const serverSource = saved.serverUrl ?? (raw.recognized ? raw.serverUrl : undefined)
+  const hasServer = serverSource !== undefined && serverSource.trim() !== ''
+  const serverUrl = hasServer ? normalizeServerOrigin(serverSource) : undefined
+  const hasToken = tokenFromSettings || tokenFromFile
+  const credentialStorage = tokenFromSettings
+    ? 'plugin-settings'
+    : tokenFromFile
+      ? 'tod-config'
+      : 'none'
+  return {
+    projection: {
+      ...(serverUrl === undefined ? {} : { serverUrl }),
+      ...(raw.configPath === undefined ? {} : { configPath: raw.configPath }),
+      tokenConfigured: hasToken,
+      trustCertsConfigured: saved.trustCertsFile !== undefined || trustFromFile,
+      credentialStorage,
+    },
+    hasServer,
+    hasToken,
+    serverInvalid: hasServer && serverUrl === undefined,
+  }
+}
+
+function authenticatedMessage(storage: AuthProjection['credentialStorage']): string {
+  if (storage === 'plugin-settings')
+    return 'The OneDev access token is stored in the machine-local profile settings; the plugin never returns it.'
+  return 'tod stores the access token in its config file (mode 0600); the plugin never copies it.'
+}
+
 /**
  * Fixed read-only configuration diagnostics. Only allowlisted fields cross
  * into the projection; raw tod output, the access token, and its masked form
- * never do. The runner environment clears ONEDEV_* overrides, so only the tod
- * config file is observed.
+ * never do. Saved plugin settings are combined with fallback config diagnostics
+ * without assuming the installed CLI reports environment overrides.
  */
 export class TodAuthService {
   readonly #run: TodAuthRunner
+  readonly #settings: (() => TodCredentialSettings) | undefined
 
-  constructor(run: TodAuthRunner) {
+  constructor(run: TodAuthRunner, options: TodAuthServiceOptions = {}) {
     this.#run = run
+    this.#settings = options.settings
   }
 
-  #base(raw: RawConfig): AuthProjection {
-    const tokenConfigured = (raw.accessToken ?? '') !== ''
-    const trustCertsConfigured = (raw.trustCertsFile ?? '') !== ''
-    const serverUrl = raw.serverUrl === undefined ? undefined : projectServerUrl(raw.serverUrl)
-    return {
-      state: 'unknown',
-      ...(serverUrl === undefined ? {} : { serverUrl }),
-      ...(raw.configPath === undefined ? {} : { configPath: raw.configPath }),
-      tokenConfigured,
-      trustCertsConfigured,
-      credentialStorage: tokenConfigured ? 'tod-config' : 'none',
+  #snapshot(): TodCredentialSettings {
+    try {
+      return this.#settings?.() ?? {}
+    } catch {
+      return {}
     }
   }
 
   async check(exec: ToolExecution, executable: ExecutableInfo): Promise<AuthProjection> {
+    const saved = this.#snapshot()
     const configResult = await this.#run(exec, executable, ['config', 'get'], {
       timeoutMs: AUTH_TIMEOUT_MS,
       maxOutputBytes: AUTH_OUTPUT_BYTES,
     })
     if (configResult.cancelled) throw abortError()
-    if (configResult.timedOut || configResult.exitCode !== 0)
-      return {
-        state: 'unknown',
-        tokenConfigured: false,
-        trustCertsConfigured: false,
-        credentialStorage: 'none',
-        message: 'tod config get did not complete; configuration state is unknown.',
+    const parsed = parseConfig(configResult.stdout, configResult.stderr)
+    const readCompleted = configResult.exitCode === 0 && !configResult.timedOut
+    const raw: RawConfig = readCompleted
+      ? parsed
+      : {
+          recognized: false,
+          ...(parsed.configPath === undefined ? {} : { configPath: parsed.configPath }),
+        }
+    const effective = effectiveProjection(raw, saved)
+
+    const changed = (): AuthProjection => ({
+      ...effective.projection,
+      state: 'unknown',
+      message: 'OneDev settings changed during the authentication check; run tod_status again.',
+    })
+    if (!sameCredentialSettings(saved, this.#snapshot())) return changed()
+
+    if (!effective.hasServer || !effective.hasToken) {
+      if (!raw.recognized) {
+        const message = readCompleted
+          ? 'tod config get returned no recognized configuration fields.'
+          : 'tod config get did not complete; configuration state is unknown.'
+        return {
+          ...effective.projection,
+          state: 'unknown',
+          message,
+        }
       }
-    const raw = parseConfig(configResult.stdout, configResult.stderr)
-    const base = this.#base(raw)
-    if (!raw.recognized)
       return {
-        state: 'unknown',
-        tokenConfigured: false,
-        trustCertsConfigured: false,
-        credentialStorage: 'none',
-        message: 'tod config get returned no recognized configuration fields.',
-      }
-    const hasServer = raw.serverUrl !== undefined && raw.serverUrl.trim() !== ''
-    const hasToken = (raw.accessToken ?? '') !== ''
-    if (!hasServer || !hasToken) {
-      return {
-        ...base,
+        ...effective.projection,
         state: 'unauthenticated',
-        message:
-          !hasServer && !hasToken
-            ? 'OneDev server URL and access token are not configured in the tod config file.'
-            : !hasServer
-              ? 'OneDev server URL is not configured in the tod config file.'
-              : 'OneDev access token is not configured in the tod config file.',
+        message: missingMessage(effective.hasServer, effective.hasToken),
       }
     }
-    if (base.serverUrl === undefined) {
+    if (effective.serverInvalid) {
       return {
-        ...base,
+        ...effective.projection,
         state: 'invalid',
         message:
           'The configured OneDev server URL is not a valid http(s) origin without credentials or a path.',
       }
     }
+
     const verification = await this.#run(exec, executable, ['get-login-name'], {
       timeoutMs: AUTH_TIMEOUT_MS,
       maxOutputBytes: AUTH_OUTPUT_BYTES,
     })
     if (verification.cancelled) throw abortError()
+    if (!sameCredentialSettings(saved, this.#snapshot())) return changed()
     if (verification.exitCode === 0 && !verification.timedOut) {
       const login = safeText(verification.stdout.split(/\r?\n/u)[0] ?? '', 100)
       return {
-        ...base,
+        ...effective.projection,
         state: 'authenticated',
         ...(login === undefined ? {} : { login }),
-        message:
-          'tod stores the access token in its config file (mode 0600); the plugin never copies it.',
+        message: authenticatedMessage(effective.projection.credentialStorage),
       }
     }
     const state = classifyFailure(
@@ -191,9 +239,9 @@ export class TodAuthService {
       verification.timedOut,
     )
     return {
-      ...base,
+      ...effective.projection,
       state,
-      message: failureMessage(state),
+      message: failureMessage(state, saved),
     }
   }
 }

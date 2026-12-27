@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import type { TodCredentialSettings } from './config.js'
 
 const PROBE_TIMEOUT_MS = 10_000
 const PROBE_MAX_OUTPUT_BYTES = 64 * 1024
@@ -17,13 +18,22 @@ export interface ProbeOptions {
   timeoutMs?: number
   signal?: AbortSignal
   platform?: NodeJS.Platform
+  /** Owner-saved connection overrides applied after ambient ONEDEV_* removal. */
+  credentials?: TodCredentialSettings
 }
 
 /** Environment for short runtime probes: no ambient OneDev credentials or paging. */
-export function probeEnv(platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
+export function probeEnv(
+  platform: NodeJS.Platform = process.platform,
+  credentials: TodCredentialSettings = {},
+): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env }
   for (const key of Object.keys(env)) if (/^ONEDEV_/iu.test(key) || key === 'PAGER') delete env[key]
   env.XDG_CONFIG_HOME = join(homedir(), '.config')
+  if (credentials.serverUrl !== undefined) env.ONEDEV_SERVER_URL = credentials.serverUrl
+  if (credentials.accessToken !== undefined) env.ONEDEV_ACCESS_TOKEN = credentials.accessToken
+  if (credentials.trustCertsFile !== undefined)
+    env.ONEDEV_TRUST_CERTS_FILE = credentials.trustCertsFile
   env.NO_COLOR = '1'
   env.CLICOLOR = '0'
   void platform
@@ -53,7 +63,7 @@ export function runProbeProcess(
     const child = spawn(executable, [...args], {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
-      env: probeEnv(options.platform),
+      env: probeEnv(options.platform, options.credentials),
     })
     const onAbort = (): void => {
       aborted = true

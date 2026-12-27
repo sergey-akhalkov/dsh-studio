@@ -1,2 +1,2 @@
-/** Remove common credential shapes from diagnostic or command output text. */
-export declare function redactSecrets(text: string): string;
+/** Remove known secret values and common credential shapes from diagnostic text. */
+export declare function redactSecrets(text: string, secrets?: readonly string[]): string;

@@ -200,8 +200,9 @@
     maxOutputBytes: 32768
 # OneDev CLI is enabled so every session has a managed tod and the tod_status,
 # tod_help, and tod_run tools. The complete config is restated because a setup
-# patch replaces the whole object. Plugin calls ignore ONEDEV_* overrides and
-# read only ~/.config/tod/config; PATH applies only to later DSH children, and
+# patch replaces the whole object. Plugin calls ignore inherited ONEDEV_*
+# overrides and read ~/.config/tod/config only for fields not saved in the
+# plugin's machine-local settings; PATH applies only to later DSH children, and
 # system tod and external terminals stay untouched.
 - id: dsh-studio-onedev-cli
   config:

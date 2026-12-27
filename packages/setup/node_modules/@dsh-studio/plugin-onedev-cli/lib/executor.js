@@ -70,6 +70,13 @@ export class TodExecutor {
         for (const key of Object.keys(process.env))
             if (/^ONEDEV_/iu.test(key))
                 env[key] = undefined;
+        const credentials = this.#options.credentials?.() ?? {};
+        if (credentials.serverUrl !== undefined)
+            env.ONEDEV_SERVER_URL = credentials.serverUrl;
+        if (credentials.accessToken !== undefined)
+            env.ONEDEV_ACCESS_TOKEN = credentials.accessToken;
+        if (credentials.trustCertsFile !== undefined)
+            env.ONEDEV_TRUST_CERTS_FILE = credentials.trustCertsFile;
         return env;
     }
     async execute(exec, executable, args, options = {}) {
@@ -112,6 +119,9 @@ export class TodExecutor {
         const started = this.#now();
         let handle;
         let spawnError;
+        const childEnv = this.#environment();
+        const launchToken = childEnv.ONEDEV_ACCESS_TOKEN;
+        const secrets = launchToken === undefined ? [] : [launchToken];
         try {
             let argv = [executable.path, ...args];
             let sandbox = { mode: 'unconfined', applied: false };
@@ -135,7 +145,7 @@ export class TodExecutor {
                     catch (error) {
                         if (controller.signal.aborted)
                             throw cancellationError('OneDev CLI confinement cancelled');
-                        throw new TodError(`cannot enforce DSH "${policy.mode}" file policy for OneDev CLI: ${redactSecrets(error instanceof Error ? error.message : String(error))}`, 'TOD_CONFINEMENT_UNAVAILABLE');
+                        throw new TodError(`cannot enforce DSH "${policy.mode}" file policy for OneDev CLI: ${redactSecrets(error instanceof Error ? error.message : String(error), secrets)}`, 'TOD_CONFINEMENT_UNAVAILABLE');
                     }
                     argv = confined.argv;
                     sandbox = { mode: policy.mode, enforcement: confined.enforcement, applied: true };
@@ -149,7 +159,7 @@ export class TodExecutor {
                 stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
                 graceMs: 2000,
                 signal: controller.signal,
-                env: this.#environment(),
+                env: childEnv,
             });
             const observed = { stdout: 0, stderr: 0 };
             const captured = { stdout: [], stderr: [] };
@@ -216,8 +226,8 @@ export class TodExecutor {
             const stderrTake = Math.min(rawStderr.byteLength, maxOutputBytes - stdoutTake);
             const returnedStdout = rawStdout.subarray(0, stdoutTake);
             const returnedStderr = rawStderr.subarray(0, stderrTake);
-            const stdout = redactSecrets(returnedStdout.toString('utf8'));
-            const stderr = redactSecrets(returnedStderr.toString('utf8'));
+            const stdout = redactSecrets(returnedStdout.toString('utf8'), secrets);
+            const stderr = redactSecrets(returnedStderr.toString('utf8'), secrets);
             return {
                 exitCode: outcome.exitCode,
                 signal: outcome.signal ?? null,
@@ -242,7 +252,7 @@ export class TodExecutor {
                 throw error;
             if (controller.signal.aborted && !timedOut)
                 throw cancellationError('OneDev CLI call cancelled');
-            throw new TodError(`failed to run OneDev CLI: ${redactSecrets(error instanceof Error ? error.message : String(error))}`, 'TOD_RUNTIME');
+            throw new TodError(`failed to run OneDev CLI: ${redactSecrets(error instanceof Error ? error.message : String(error), secrets)}`, 'TOD_RUNTIME');
         }
         finally {
             clearTimeout(timer);
