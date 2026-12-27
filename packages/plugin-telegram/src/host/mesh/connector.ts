@@ -257,6 +257,21 @@ export class Connector {
     return sessionTitleOf(this.options.sessionTitle?.get(live)?.title)
   }
 
+  /** Resolve one session title without walking every cold session in the workspace. */
+  async sessionTitle(sessionId: string): Promise<{ readonly title?: string }> {
+    const liveTitle = this.titleOf(sessionId)
+    if (liveTitle !== undefined) return { title: liveTitle }
+    if (this.options.sessionQuery?.readTitle !== undefined) {
+      try {
+        const title = sessionTitleOf((await this.options.sessionQuery.readTitle(sessionId))?.title)
+        if (title !== undefined) return { title }
+      } catch {
+        // An unreadable cold title falls back to the caller's short session label.
+      }
+    }
+    return {}
+  }
+
   private coldSession(sessionId: string, snapshot: ColdSnapshot): SessionLike {
     return {
       id: sessionId,
@@ -695,6 +710,10 @@ export class Connector {
       switch (method) {
         case 'connector.status':
           return await this.statusAsync()
+        case 'connector.title':
+          return typeof p.sessionId === 'string' && p.sessionId.length > 0
+            ? await this.sessionTitle(p.sessionId)
+            : {}
         case 'connector.list':
           return { sessions: await this.listSessions() }
         case 'connector.create':

@@ -225,6 +225,18 @@ describe('mesh Connector', () => {
     expect(rows.find((row) => row.sessionId === sessionId)?.title).toBe('Session 8793d514')
   })
 
+  it('resolves one session title without listing every cold session', async () => {
+    const { make, live, cold } = setup()
+    const connector = make()
+    await expect(connector.handle('connector.title', { sessionId: live.id })).resolves.toEqual({
+      title: 'Live task',
+    })
+    await expect(connector.handle('connector.title', { sessionId: cold.id })).resolves.toEqual({
+      title: 'Old task',
+    })
+    await expect(connector.handle('connector.title', { sessionId: 'missing' })).resolves.toEqual({})
+  })
+
   it('does not publish a cold session as root when its stored log cannot be read', async () => {
     const { make, controller, query, live, cold } = setup()
     let failure = false

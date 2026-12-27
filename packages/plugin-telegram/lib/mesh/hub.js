@@ -4,7 +4,7 @@ import { formatOwnerQuote, formatTelegramHtml, isParseEntitiesError, splitFormat
 import { TelegramError, } from '../telegram-client.js';
 import { actionToken, classifyHubCallback, classifyHubMessage, findInteraction, renderInboxPanel, renderInteractionOutcome, renderMachinesPanel, renderNewMachines, renderNewPresets, renderNewWorkspaces, renderSessionsPanel, } from './hub-router.js';
 import { DRAFT_KEY, describeAnswer, renderInteractionCard } from './model.js';
-import { interactionKey, isProvisionalSessionTitle, sessionDisplayTitle, sessionFallbackTitle, sessionTitleOf, topicKey, } from './protocol.js';
+import { interactionKey, sessionDisplayTitle, sessionFallbackTitle, sessionTitleOf, topicKey, } from './protocol.js';
 import { MeshRpcError } from './raft-transport.js';
 const MAX_TEXT = 3900;
 const SILENT_TURN_TEXT = '✅ Turn completed without assistant text.';
@@ -77,7 +77,8 @@ export class Hub {
     notifiedTurnEnds = new Map();
     ownerPromptMessages = new Map();
     silentBacklogPruned = false;
-    topicTitlesChecked = false;
+    topicTitlesRefreshing = false;
+    lastTopicTitleRefreshAt = 0;
     constructor(options) {
         this.options = options;
         this.now = options.now ?? Date.now;
@@ -201,12 +202,17 @@ export class Hub {
                 if (this.active()) {
                     this.assertActive();
                     await this.recoverNewTerm();
-                    if (!this.topicTitlesChecked) {
-                        this.topicTitlesChecked = true;
-                        void this.refreshProvisionalTopicTitles().catch((error) => {
+                    if (!this.topicTitlesRefreshing && this.now() - this.lastTopicTitleRefreshAt >= 30_000) {
+                        this.lastTopicTitleRefreshAt = this.now();
+                        this.topicTitlesRefreshing = true;
+                        void this.syncTopicTitles()
+                            .catch((error) => {
                             if (!(error instanceof LeaderFencedError)) {
                                 this.options.logger?.warn(`telegram mesh hub: could not refresh topic titles: ${shortError(error)}`);
                             }
+                        })
+                            .finally(() => {
+                            this.topicTitlesRefreshing = false;
                         });
                     }
                     if (!this.silentBacklogPruned) {
@@ -248,7 +254,6 @@ export class Hub {
         });
         this.recoveredToken = token;
         this.retries.clear();
-        this.topicTitlesChecked = false;
     }
     async ensureBotIdentity() {
         if (this.botCheckedTerm === this.term && this.botId !== undefined) {
@@ -447,8 +452,6 @@ export class Hub {
         const threadId = current.threadId;
         if (threadId === undefined || current.title === title)
             return current;
-        if (!isProvisionalSessionTitle(current.sessionId, current.title))
-            return current;
         try {
             await this.gated(() => this.options.telegram.editForumTopic(this.options.chatId, threadId, topicName(current.nodeId, title)));
         }
@@ -461,37 +464,28 @@ export class Hub {
         await this.propose({ type: 'topic.bind', topic: updated });
         return updated;
     }
-    async refreshProvisionalTopicTitles() {
-        const provisional = Object.values(this.state.topics).filter((topic) => topic.threadId !== undefined && isProvisionalSessionTitle(topic.sessionId, topic.title));
-        if (provisional.length === 0)
+    async syncTopicTitles() {
+        const topics = Object.values(this.state.topics).filter((topic) => topic.threadId !== undefined);
+        if (topics.length === 0)
             return;
-        for (const topic of provisional) {
+        for (const topic of topics) {
             const oldFallback = `Session ${topic.sessionId.slice(0, 8)}`;
             if (sessionTitleOf(topic.title) === undefined || topic.title === oldFallback) {
                 await this.updateTopicTitle(topic, sessionFallbackTitle(topic.sessionId));
             }
         }
-        const nodes = [...new Set(provisional.map((topic) => topic.nodeId))];
-        for (const nodeId of nodes) {
-            let sessions;
+        for (const topic of topics) {
             try {
-                const listed = await withTimeout(this.connectorCall(nodeId, 'connector.list', {}), 5000);
-                sessions = listed.sessions;
-            }
-            catch {
-                continue;
-            }
-            for (const row of sessions) {
-                const topic = this.state.topics[topicKey(nodeId, row.sessionId)];
-                if (topic?.threadId === undefined)
-                    continue;
-                if (!isProvisionalSessionTitle(row.sessionId, topic.title))
-                    continue;
-                const actual = sessionTitleOf(row.title);
-                if (actual !== undefined && !isProvisionalSessionTitle(row.sessionId, actual)) {
-                    await this.updateTopicTitle(topic, actual);
+                const resolved = await withTimeout(this.connectorCall(topic.nodeId, 'connector.title', {
+                    sessionId: topic.sessionId,
+                }), 3000);
+                const actual = sessionTitleOf(resolved.title);
+                const current = this.state.topics[topicKey(topic.nodeId, topic.sessionId)];
+                if (actual !== undefined && current !== undefined && actual !== current.title) {
+                    await this.updateTopicTitle(current, actual);
                 }
             }
+            catch { }
         }
     }
     topicByThread(threadId) {
@@ -557,9 +551,7 @@ export class Hub {
         const normalized = sessionTitleOf(title);
         const existing = this.state.topics[key];
         if (existing?.threadId !== undefined) {
-            if (normalized !== undefined &&
-                normalized !== existing.title &&
-                isProvisionalSessionTitle(sessionId, existing.title)) {
+            if (normalized !== undefined && normalized !== existing.title) {
                 return await this.updateTopicTitle(existing, normalized);
             }
             return existing;

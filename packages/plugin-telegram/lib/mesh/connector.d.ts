@@ -75,6 +75,10 @@ export declare class Connector {
     /** Async capabilities include the preset roster when the Host exposes it. */
     statusAsync(): Promise<ConnectorStatus>;
     private titleOf;
+    /** Resolve one session title without walking every cold session in the workspace. */
+    sessionTitle(sessionId: string): Promise<{
+        readonly title?: string;
+    }>;
     private coldSession;
     /** List local root sessions, including cold persisted sessions through the real DSH query API. */
     listSessions(): Promise<readonly MeshSessionRow[]>;
