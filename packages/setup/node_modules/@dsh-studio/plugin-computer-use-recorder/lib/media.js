@@ -284,6 +284,10 @@ function runPipeline(ffmpeg, ffmpegArgs, gifski, gifskiArgs, timeoutMs) {
     });
 }
 export class NativeEncoder {
+    #pipeline;
+    constructor(pipeline) {
+        this.#pipeline = pipeline;
+    }
     async encode(request) {
         const candidates = candidateLadder(request.sourceWidth, request.sourceHeight, request.maxOutputLongEdge, request.maxAttempts);
         if (candidates.length === 0)
@@ -294,7 +298,11 @@ export class NativeEncoder {
             const remaining = deadline - Date.now();
             if (remaining <= 0)
                 throw new RecorderError('encoding_timeout', 'GIF finalization exceeded its deadline.');
-            const result = await runPipeline(request.ffmpeg, buildY4mArgs(request.stagePath, candidate.width, candidate.height), request.gifski, buildGifskiArgs(request.outputPath, candidate.width, candidate.height, candidate.quality), Math.min(remaining, 60_000));
+            const ffmpegArgs = buildY4mArgs(request.stagePath, candidate.width, candidate.height);
+            const gifskiArgs = buildGifskiArgs(request.outputPath, candidate.width, candidate.height, candidate.quality);
+            const result = await (this.#pipeline
+                ? this.#pipeline(ffmpegArgs, gifskiArgs, Math.min(remaining, 60_000))
+                : runPipeline(request.ffmpeg, ffmpegArgs, request.gifski, gifskiArgs, Math.min(remaining, 60_000)));
             const attempt = { ...candidate, accepted: false };
             attempts.push(attempt);
             if (result.code !== 0) {

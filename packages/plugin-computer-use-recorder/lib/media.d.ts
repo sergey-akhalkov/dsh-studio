@@ -19,8 +19,14 @@ export interface ParsedGif {
     loopCount: number | null;
     complete: boolean;
 }
+export type CandidatePipeline = (ffmpegArgs: string[], gifskiArgs: string[], timeoutMs: number) => Promise<{
+    code: number | null;
+    stderr: string;
+}>;
 /** Minimal complete GIF parser used to reject truncated or mismatched candidates without another runtime. */
 export declare function parseGif(buffer: Buffer): ParsedGif;
 export declare class NativeEncoder implements Encoder {
+    #private;
+    constructor(pipeline?: CandidatePipeline);
     encode(request: EncodeRequest): Promise<EncodeResult>;
 }

@@ -173,6 +173,12 @@ export interface ParsedGif {
   complete: boolean
 }
 
+export type CandidatePipeline = (
+  ffmpegArgs: string[],
+  gifskiArgs: string[],
+  timeoutMs: number,
+) => Promise<{ code: number | null; stderr: string }>
+
 /** Minimal complete GIF parser used to reject truncated or mismatched candidates without another runtime. */
 export function parseGif(buffer: Buffer): ParsedGif {
   if (buffer.length < 13) throw new RecorderError('invalid_gif', 'GIF is shorter than its header.')
@@ -334,6 +340,12 @@ function runPipeline(
 }
 
 export class NativeEncoder implements Encoder {
+  readonly #pipeline: CandidatePipeline | undefined
+
+  constructor(pipeline?: CandidatePipeline) {
+    this.#pipeline = pipeline
+  }
+
   async encode(request: EncodeRequest): Promise<EncodeResult> {
     const candidates = candidateLadder(
       request.sourceWidth,
@@ -349,13 +361,22 @@ export class NativeEncoder implements Encoder {
       const remaining = deadline - Date.now()
       if (remaining <= 0)
         throw new RecorderError('encoding_timeout', 'GIF finalization exceeded its deadline.')
-      const result = await runPipeline(
-        request.ffmpeg,
-        buildY4mArgs(request.stagePath, candidate.width, candidate.height),
-        request.gifski,
-        buildGifskiArgs(request.outputPath, candidate.width, candidate.height, candidate.quality),
-        Math.min(remaining, 60_000),
+      const ffmpegArgs = buildY4mArgs(request.stagePath, candidate.width, candidate.height)
+      const gifskiArgs = buildGifskiArgs(
+        request.outputPath,
+        candidate.width,
+        candidate.height,
+        candidate.quality,
       )
+      const result = await (this.#pipeline
+        ? this.#pipeline(ffmpegArgs, gifskiArgs, Math.min(remaining, 60_000))
+        : runPipeline(
+            request.ffmpeg,
+            ffmpegArgs,
+            request.gifski,
+            gifskiArgs,
+            Math.min(remaining, 60_000),
+          ))
       const attempt: AdaptationAttempt = { ...candidate, accepted: false }
       attempts.push(attempt)
       if (result.code !== 0) {
