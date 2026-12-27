@@ -49,6 +49,15 @@
 | Pagination checks non-array before exposing refs; raw page key detection independent of filters | `forge.ts:635-668`; tests `forge.test.ts:464-512` |
 | Branch delivery updates from current `origin/main` and validates mergeability | Tasks 2.5 (pending) |
 
-## Full Gate (pending)
+## Full Gate
+
+- `pnpm build` — passed; fresh rebuild left no diff under `packages/plugin-onedev-cli/lib` or the
+  setup-vendored plugin directory.
+- `git diff --exit-code -- packages/plugin-onedev-cli/lib packages/setup/node_modules/@dsh-studio/plugin-onedev-cli`
+  — passed.
+- `pnpm gen:check` — passed: 946 generated files match for 26 plugins.
+- `pnpm verify:changed` — passed: 277 test files, 4,565 tests passed, 3 skipped; `validate-repo`
+  scanned 2,173 files with no problems.
+- `pnpm validate:composition` — passed for DSH `0.4.0-rc.1`.
 
 ## Independent Integration Review (pending)
