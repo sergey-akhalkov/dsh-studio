@@ -904,6 +904,8 @@ describe('change list route', () => {
     const pending = harness.route.fetch(
       new Request(`http://localhost${CHANGES_ROUTE}?session=s1`, { method: 'GET' }),
     )
+    expect(spawnMock.mock.calls[0]?.[0]).toBe(process.execPath)
+    expect(spawnMock.mock.calls[0]?.[1]).toEqual(['list', '--all', '--json'])
     answerList(
       children,
       listOutput(cwd, [

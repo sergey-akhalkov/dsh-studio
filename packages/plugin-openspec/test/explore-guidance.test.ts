@@ -45,4 +45,28 @@ describe('managed Explore guidance asset', () => {
     expect(block).toContain(guidance)
     expect(block.endsWith('<!-- dsh-studio:openspec-explore:end -->')).toBe(true)
   })
+
+  it('contains the optional report, prototype, confinement, verification, and reuse rules', () => {
+    expect(guidance).toContain('compatible `answer-me-with-html` policy')
+    expect(guidance).toContain('offline, workspace-confined, bounded-prototype policy')
+    expect(guidance).toContain('`<workspace>/.tmp/answers/<slug>.md`')
+    expect(guidance).toContain('`<workspace>/.tmp/answers/.am`')
+    expect(guidance).toContain('update checks disabled')
+    expect(guidance).toContain('`--no-open`')
+    expect(guidance).toContain(
+      'Prototype-authored scripts, event handlers, external resources, network requests, persistence, and real actions are forbidden',
+    )
+    expect(guidance).toContain('Do not start implementation during Explore')
+    expect(guidance).toContain(
+      'check opening, readability, visual fidelity, clipping, overlap, every demonstrated state, and the return path',
+    )
+    expect(guidance).toContain('prefer a verified static storyboard')
+    expect(guidance).toContain('Rendering success alone is not visual acceptance')
+    expect(guidance).toContain('Update the same draft and report paths')
+    expect(guidance).toContain('distinct slugs for separate investigations')
+    expect(guidance).toContain(
+      'Stage replacement output so a failed render preserves the earlier report',
+    )
+    expect(guidance).toContain('Never present an old report as the current result')
+  })
 })

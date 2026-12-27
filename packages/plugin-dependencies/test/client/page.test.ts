@@ -765,6 +765,59 @@ describe('Environment', () => {
     expect(textOf(tree)).not.toContain('env.presenceAbsent')
   })
 
+  it('shows the managed OpenSpec runtime version and source without update selection', () => {
+    const runtime = wire({
+      id: 'openspec-runtime',
+      name: 'OpenSpec',
+      usedBy: 'OpenSpec',
+      sourceLabel: 'Fission-AI/OpenSpec',
+      group: 'runtime',
+      shape: 'presence',
+      state: 'installed',
+      current: null,
+      target: null,
+      latest: null,
+      presence: {
+        state: 'installed',
+        path: 'cache/openspec.exe',
+        version: '2.4.2',
+        source: 'managed',
+        detail: 'OpenSpec 2.4.2 is available (plugin-managed private runtime).',
+      },
+    })
+    const render = renderView(ready([runtime]))
+    const text = textOf(render.tree)
+    expect(text).toContain('env.runtime:version=2.4.2,source=env.runtimeManaged')
+    expect(text).not.toContain('env.runtimeWarning')
+    expect(findAll(render.tree, (element) => element.type === 'Checkbox')).toHaveLength(0)
+    ;(disclosure(render.tree, 'dsh-deps-env-detail-openspec-runtime').props.onClick as () => void)()
+    expect(textOf(render.tree)).toContain('plugin-managed private runtime')
+  })
+
+  it('marks an external override warning without offering an update action', () => {
+    const runtime = wire({
+      id: 'openspec-runtime',
+      name: 'OpenSpec',
+      shape: 'presence',
+      state: 'installed',
+      current: null,
+      target: null,
+      latest: null,
+      presence: {
+        state: 'installed',
+        version: '2.4.3',
+        source: 'external',
+        detail:
+          'OpenSpec 2.4.3 is available (external executable override). Update warning: refresh failed.',
+      },
+    })
+    const { tree } = renderView(ready([runtime]))
+    const text = textOf(tree)
+    expect(text).toContain('env.runtime:version=2.4.3,source=env.runtimeExternal')
+    expect(text).toContain('env.runtimeWarning')
+    expect(findAll(tree, (element) => element.type === 'Checkbox')).toHaveLength(0)
+  })
+
   it('renders a needs-attention runtime with its version and window and no checkbox', () => {
     const outside = wire({
       id: 'node',

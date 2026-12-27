@@ -26,6 +26,18 @@ The repository requirements workflow uses the installed official skills when ava
 follows the same proposal -> design/delta specs/tasks -> apply -> sync -> archive flow manually; this
 plugin does not supply the skills.
 
+With the managed CLI available to a new DSH terminal, an explicit project-scoped setup in the
+intended workspace is:
+
+```sh
+openspec init --tools dsh --scope project
+```
+
+In the verified 2.4.2 release this creates the workspace's `openspec/` structure and writes the
+official skills under `.agents/skills/`. `--scope global` would install user-level skills for every
+project instead. The plugin never runs either command; choose the scope and workspace deliberately
+and review the files the upstream command creates.
+
 ## Managed runtime
 
 The plugin manages the official standalone OpenSpec CLI privately in a per-user cache. On start, and

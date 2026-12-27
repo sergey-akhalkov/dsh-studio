@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { dirname, join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { EXPLORE_CONTEXT_START } from '../src/host/explore-context.ts'
 import { registerExploreContextSync } from '../src/host/explore-sync.ts'
 
@@ -247,5 +247,139 @@ describe('Explore context pre-step synchronization', () => {
       state: 'unavailable',
       message: 'The Host does not provide the optional pre-step hook.',
     })
+  })
+
+  it('times out a held lock after five seconds, calls next, and does not publish late', async () => {
+    const { workspace, cacheDir, configPath } = project('schema: spec-driven\n')
+    const agent = { session: {} }
+    const sessions = new Map([[agent.session, workspace]])
+    const h = harness({ cacheDir, sessions })
+    const key = workspaceKey(workspace)
+    const configKey = createHash('sha256')
+      .update(realpathSync.native(configPath))
+      .digest('hex')
+      .slice(0, 16)
+    const lock = join(tmpdir(), 'dsh-studio-openspec-locks', `${configKey}.lock`)
+    mkdirSync(lock, { recursive: true })
+    vi.useFakeTimers()
+    try {
+      const pending = h.step(agent)
+      await vi.advanceTimersByTimeAsync(5_100)
+      const result = await pending
+      expect(result.nextCalled).toBe(true)
+      expect(h.monitor.status(key)).toMatchObject({ state: 'error' })
+      expect(h.monitor.status(key).message).toMatch(/timed out after 5 seconds/u)
+      rmSync(lock, { recursive: true, force: true })
+      await vi.advanceTimersByTimeAsync(100)
+      expect(readFileSync(configPath, 'utf8')).not.toContain(EXPLORE_CONTEXT_START)
+    } finally {
+      vi.useRealTimers()
+      rmSync(lock, { recursive: true, force: true })
+    }
+  })
+
+  it('coalesces two agents synchronizing the same workspace', async () => {
+    const { workspace, cacheDir, configPath } = project('schema: spec-driven\n')
+    const first = { session: {} }
+    const second = { session: {} }
+    const sessions = new Map([
+      [first.session, workspace],
+      [second.session, workspace],
+    ])
+    const h = harness({ cacheDir, sessions })
+    const [a, b] = await Promise.all([h.step(first), h.step(second)])
+    expect(a.nextCalled).toBe(true)
+    expect(b.nextCalled).toBe(true)
+    expect(h.monitor.latest().state).toBe('updated')
+    expect(
+      readFileSync(configPath, 'utf8').match(new RegExp(EXPLORE_CONTEXT_START, 'gu')),
+    ).toHaveLength(1)
+  })
+
+  it('cancels a pending old binding when a session switches workspaces', async () => {
+    const first = project('schema: spec-driven\n')
+    const second = project('schema: spec-driven\n')
+    const agent = { session: {} }
+    const sessions = new Map([[agent.session, first.workspace]])
+    const h = harness({ cacheDir: first.cacheDir, sessions })
+    const firstConfigKey = createHash('sha256')
+      .update(realpathSync.native(first.configPath))
+      .digest('hex')
+      .slice(0, 16)
+    const lock = join(tmpdir(), 'dsh-studio-openspec-locks', `${firstConfigKey}.lock`)
+    mkdirSync(lock, { recursive: true })
+    try {
+      const oldStep = h.step(agent)
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      sessions.set(agent.session, second.workspace)
+      const next = await h.step(agent)
+      expect(next.nextCalled).toBe(true)
+      expect(readFileSync(second.configPath, 'utf8')).toContain(EXPLORE_CONTEXT_START)
+      const old = await oldStep
+      expect(old.nextCalled).toBe(true)
+      expect(readFileSync(first.configPath, 'utf8')).not.toContain(EXPLORE_CONTEXT_START)
+      expect(h.monitor.status(workspaceKey(first.workspace)).state).toBe('not-checked')
+      expect(h.monitor.status(workspaceKey(second.workspace)).state).toBe('updated')
+      rmSync(lock, { recursive: true, force: true })
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      expect(readFileSync(first.configPath, 'utf8')).not.toContain(EXPLORE_CONTEXT_START)
+    } finally {
+      rmSync(lock, { recursive: true, force: true })
+    }
+  })
+
+  it('aborts a pending lock wait on disposal without publishing status or writes', async () => {
+    const { workspace, cacheDir, configPath } = project('schema: spec-driven\n')
+    const agent = { session: {} }
+    const sessions = new Map([[agent.session, workspace]])
+    const h = harness({ cacheDir, sessions })
+    const configKey = createHash('sha256')
+      .update(realpathSync.native(configPath))
+      .digest('hex')
+      .slice(0, 16)
+    const lock = join(tmpdir(), 'dsh-studio-openspec-locks', `${configKey}.lock`)
+    mkdirSync(lock, { recursive: true })
+    try {
+      const pending = h.step(agent)
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      h.dispose()
+      const result = await pending
+      expect(result.nextCalled).toBe(true)
+      expect(h.monitor.status(workspaceKey(workspace)).state).toBe('not-checked')
+      rmSync(lock, { recursive: true, force: true })
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      expect(readFileSync(configPath, 'utf8')).not.toContain(EXPLORE_CONTEXT_START)
+    } finally {
+      rmSync(lock, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps the managed block and backups after disposal', async () => {
+    const { workspace, cacheDir, configPath } = project()
+    const agent = { session: {} }
+    const sessions = new Map([[agent.session, workspace]])
+    const h = harness({ cacheDir, sessions })
+    const reportPath = join(workspace, '.tmp', 'answers', 'explore.html')
+    const skillPath = join(workspace, '.agents', 'skills', 'openspec-explore', 'SKILL.md')
+    mkdirSync(join(workspace, '.tmp', 'answers'), { recursive: true })
+    mkdirSync(join(workspace, '.agents', 'skills', 'openspec-explore'), { recursive: true })
+    writeFileSync(reportPath, '<html>report</html>')
+    writeFileSync(skillPath, 'official skill')
+    await h.step(agent)
+    const before = readFileSync(configPath)
+    const preview = h.monitor.status(workspaceKey(workspace))
+    expect(preview.state).toBe('updated')
+    expect(preview.backupPath).toBeDefined()
+    const backup = readFileSync(preview.backupPath ?? '')
+    const metadataPath = join(dirname(dirname(preview.backupPath ?? '')), 'meta.json')
+    const metadata = readFileSync(metadataPath)
+    expect(readFileSync(configPath, 'utf8')).toContain(EXPLORE_CONTEXT_START)
+    h.dispose()
+    expect(readFileSync(configPath)).toEqual(before)
+    expect(readFileSync(configPath, 'utf8')).toContain(EXPLORE_CONTEXT_START)
+    expect(readFileSync(preview.backupPath ?? '')).toEqual(backup)
+    expect(readFileSync(metadataPath)).toEqual(metadata)
+    expect(readFileSync(reportPath, 'utf8')).toBe('<html>report</html>')
+    expect(readFileSync(skillPath, 'utf8')).toBe('official skill')
   })
 })

@@ -33,25 +33,36 @@ export async function observeWorkflowAvailability(ctx, workspace) {
     try {
         const snapshot = await registry.snapshot({ cwd: workspace });
         const byName = new Map(snapshot.skills.map((summary) => [summary.name, summary]));
-        const observe = (name) => {
+        const observe = async (name) => {
             const skill = OFFICIAL_WORKFLOWS[name];
             const summary = byName.get(skill);
             if (summary === undefined)
                 return { state: 'missing', skill };
+            let metadata;
+            if (typeof registry.get === 'function') {
+                try {
+                    metadata = (await registry.get(skill, { cwd: workspace }))?.metadata;
+                }
+                catch {
+                    // Fall back to the catalog source and provider.
+                }
+            }
+            const author = typeof metadata?.author === 'string' ? metadata.author.toLowerCase() : undefined;
             return {
-                state: isOfficial(summary) ? 'available' : 'overridden',
+                state: author === 'openspec' || isOfficial(summary) ? 'available' : 'overridden',
                 skill,
                 source: summary.source,
                 provider: summary.provider,
             };
         };
+        const [explore, propose, applyChange] = await Promise.all([
+            observe('explore'),
+            observe('propose'),
+            observe('applyChange'),
+        ]);
         return {
             complete: snapshot.complete,
-            workflows: {
-                explore: observe('explore'),
-                propose: observe('propose'),
-                applyChange: observe('applyChange'),
-            },
+            workflows: { explore, propose, applyChange },
         };
     }
     catch {

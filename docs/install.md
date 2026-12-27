@@ -735,6 +735,10 @@ prompt section, or root-guidance prompt loader, and the `/openspec-apply` picker
 OpenSpec workflow skills are independent upstream/user/project skills: install and update them
 explicitly through official upstream OpenSpec tooling. Normal user/project precedence applies; the
 panel reports missing skills and local overrides and never auto-repairs them.
+For example, after the managed CLI is ready, a new DSH terminal can run
+`openspec init --tools dsh --scope project` in the intended workspace to create its `openspec/`
+structure and write the six official skills under `.agents/skills/`. The plugin does not run this
+command for you.
 
 Host and panel operations use the selected absolute executable. For a managed selection the plugin
 prepends the current managed directory to the Host process `PATH`, so newly launched DSH commands,

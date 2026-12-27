@@ -111,6 +111,10 @@ export function registerExploreContextSync(
       return
     }
     const settled = new WeakMap<Agent, AgentSyncState>()
+    const pendingByAgent = new WeakMap<
+      Agent,
+      Set<{ readonly workspace: string; readonly cancel: () => void }>
+    >()
     const attempts = new Map<string, PendingAttempt>()
     const cancelled: ExploreContextResult = {
       status: 'error',
@@ -206,7 +210,36 @@ export function registerExploreContextSync(
         }
         return
       }
+      if (lifetime.signal.aborted) return
       const workspaceKey = workspaceKeyOf(workspace)
+      let pending = pendingByAgent.get(agent)
+      if (pending === undefined) {
+        pending = new Set()
+        pendingByAgent.set(agent, pending)
+      }
+      for (const record of pending) {
+        if (record.workspace !== workspace) record.cancel()
+      }
+      const waiter = new AbortController()
+      let superseded = false
+      const record = {
+        workspace,
+        cancel: () => {
+          superseded = true
+          waiter.abort()
+        },
+      }
+      pending.add(record)
+      const stepSignal =
+        signal === undefined ? waiter.signal : AbortSignal.any([signal, waiter.signal])
+      const unchangedBinding = (): boolean => {
+        if (superseded || lifetime.signal.aborted) return false
+        try {
+          return workingDirectory.get(agent.session) === workspace
+        } catch {
+          return false
+        }
+      }
       const previous = settled.get(agent)
       const now = Date.now()
       if (
@@ -214,10 +247,13 @@ export function registerExploreContextSync(
         previous.workspace === workspace &&
         now - previous.at < previous.retryAfterMs
       ) {
+        pending.delete(record)
+        if (pending.size === 0) pendingByAgent.delete(agent)
         return
       }
       try {
-        const result = await awaitBounded(workspace, workspaceKey, signal)
+        const result = await awaitBounded(workspace, workspaceKey, stepSignal)
+        if (!unchangedBinding()) return
         const at = new Date().toISOString()
         const status = statusOf(result, at)
         statuses.set(workspaceKey, status)
@@ -233,6 +269,7 @@ export function registerExploreContextSync(
           )
         }
       } catch (error: unknown) {
+        if (!unchangedBinding()) return
         const at = new Date().toISOString()
         const status: ContextSyncStatus = {
           state: 'error',
@@ -243,6 +280,9 @@ export function registerExploreContextSync(
         latest = status
         settled.set(agent, { workspace, at: now, retryAfterMs: NEGATIVE_RECHECK_MS })
         serviceCtx.logger?.warn(`OpenSpec Explore context sync failed: ${status.message ?? ''}`)
+      } finally {
+        pending.delete(record)
+        if (pending.size === 0) pendingByAgent.delete(agent)
       }
     }
     serviceCtx.on('agent/pre-step', async ({ agent, signal }, next) => {
@@ -251,6 +291,11 @@ export function registerExploreContextSync(
     })
     serviceCtx.on('agent/disposed', ({ agent }) => {
       settled.delete(agent)
+      const pending = pendingByAgent.get(agent)
+      if (pending !== undefined) {
+        for (const record of [...pending]) record.cancel()
+        pendingByAgent.delete(agent)
+      }
     })
   }
   if (ctx.get('workingDirectory') !== undefined) {

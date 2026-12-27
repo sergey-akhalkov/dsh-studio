@@ -383,6 +383,40 @@ describe('managed OpenSpec Explore context', () => {
     expect(readFileSync(configPath)).toEqual(before)
   })
 
+  it('stops before replacement when cancellation arrives during backup or publication', async () => {
+    for (const mode of ['backup', 'publication'] as const) {
+      const original = 'schema: spec-driven\ncontext: |\n  User text\n'
+      const { workspace, cacheDir, configPath } = setup(original)
+      let trigger = (): boolean => false
+      const signal = {
+        get aborted() {
+          return trigger()
+        },
+      } as unknown as AbortSignal
+      trigger =
+        mode === 'backup'
+          ? () => backups(cacheDir).length > 0
+          : () =>
+              readdirSync(join(workspace, 'openspec')).some(
+                (name) => name.startsWith('.config.yaml.dsh-') && name.endsWith('.tmp'),
+              )
+      const result = await ensureExploreContext(workspace, {
+        guidance: GUIDANCE,
+        cacheDir,
+        signal,
+      })
+      expect(result.status).toBe('error')
+      expect(result.message).toMatch(/cancelled or timed out/u)
+      expect(readFileSync(configPath)).toEqual(Buffer.from(original))
+      expect(() =>
+        readFileSync(join(metadataDirectory(workspace, configPath, cacheDir), 'meta.json')),
+      ).toThrow()
+      expect(
+        readdirSync(join(workspace, 'openspec')).filter((name) => name.endsWith('.tmp')),
+      ).toEqual([])
+    }
+  })
+
   it('rejects an ambiguous hard-linked config without writing', async () => {
     const original = 'schema: spec-driven\ncontext: |\n  User text\n'
     const { workspace, cacheDir, configPath } = setup(original)
