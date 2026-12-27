@@ -182,6 +182,7 @@ export class MeshRuntime {
         }
         for (const method of [
             'hub.events',
+            'hub.typing',
             'hub.interactionReport',
             'hub.interactionPoll',
             'hub.interactionClose',

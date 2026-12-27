@@ -163,6 +163,7 @@ function setup(options: { now?: () => number } = {}) {
         const p = params as { events: ConnectorEvent[] }
         return { accepted: p.events.map((event) => event.id) } as T
       }
+      if (method === 'hub.typing') return { shown: true } as T
       if (method === 'hub.interactionReport' || method === 'hub.interactionPoll') {
         return { state: 'open', copyId: 'abcdef' } as InteractionView as T
       }
@@ -443,6 +444,31 @@ describe('mesh Connector', () => {
     expect(events.filter((event) => event.kind === 'turn-end').map((event) => event.turn)).toEqual([
       1, 5,
     ])
+  })
+
+  it('keeps the typing indicator alive only while a turn is active', async () => {
+    let now = 1000
+    const { make, live, calls } = setup({ now: () => now })
+    const connector = make()
+    const start = { type: 'turn/start', seq: 1, time: now, data: { turn: 1 } }
+    live.events.push(start)
+    connector.observeEvent(live, start)
+    await connector.tick()
+    expect(calls.filter((call) => call.method === 'hub.typing')).toHaveLength(1)
+    now += 4000
+    await connector.tick()
+    expect(calls.filter((call) => call.method === 'hub.typing')).toHaveLength(2)
+    const end = {
+      type: 'turn/end',
+      seq: 2,
+      time: now,
+      data: { turn: 1, reason: { kind: 'completed' } },
+    }
+    live.events.push(end)
+    connector.observeEvent(live, end)
+    now += 4000
+    await connector.tick()
+    expect(calls.filter((call) => call.method === 'hub.typing')).toHaveLength(2)
   })
 
   it('queues direct GUI owner prompts once and skips bridge-originated prompts', () => {

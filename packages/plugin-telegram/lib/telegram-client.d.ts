@@ -143,6 +143,12 @@ export declare class TelegramClient {
     answerCallbackQuery(callbackQueryId: string, text?: string): Promise<boolean>;
     /** Show the typing state while a turn runs. */
     sendChatAction(chatId: number, threadId?: number): Promise<boolean>;
+    /** Pin one message in a topic without a notification sound. */
+    pinChatMessage(chatId: number, messageId: number, disableNotification?: boolean): Promise<boolean>;
+    /** Unpin one bot-managed message; omitted message ids unpin everything. */
+    unpinChatMessage(chatId: number, messageId?: number): Promise<boolean>;
+    /** Replace the bot's reaction on one message (used as a read/processed marker). */
+    setMessageReaction(chatId: number, messageId: number, emoji: string | null): Promise<boolean>;
     /**
      * Create a forum topic. A network or 5xx outcome is reported as
      * `unknown-creation`, because Telegram offers neither an idempotency key nor

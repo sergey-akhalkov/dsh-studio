@@ -162,6 +162,9 @@ export class Connector {
   readonly interactions: ConnectorInteractions
   private store: ConnectorStoreShape
   private readonly silentTurnNotices = new Map<string, number>()
+  private readonly activeTurns = new Set<string>()
+  private readonly typingSentAt = new Map<string, number>()
+  private readonly typingInFlight = new Set<string>()
   private ticking = false
   private stopped = false
 
@@ -528,6 +531,9 @@ export class Connector {
   /** Capture root-session assistant output, errors, empty-turn completions and creation notices. */
   observeEvent(session: SessionLike, event: SessionEventLike): void {
     if (this.stopped || !isRootSession(session)) return
+    if (event.type === 'turn/end') this.activeTurns.delete(session.id)
+    else if (event.type === 'turn/start' || openTurnOf(session.snapshotEvents()) !== undefined)
+      this.activeTurns.add(session.id)
     const title = sessionTitleOf(this.options.sessionTitle?.get(session)?.title)
     const prompt = ownerPromptMessageOf(event, 'mesh-')
     if (prompt !== undefined) {
@@ -629,6 +635,7 @@ export class Connector {
     if (this.stopped || this.ticking) return
     this.ticking = true
     try {
+      this.pushTyping()
       await this.interactions.sync()
       if (this.store.events.length === 0) return
       const batch = this.store.events.slice(0, 50)
@@ -648,6 +655,22 @@ export class Connector {
       // No active Hub or a leader change: the durable local queue retries on the next tick.
     } finally {
       this.ticking = false
+    }
+  }
+
+  private pushTyping(): void {
+    if (this.stopped || this.options.controller === undefined) return
+    const now = this.options.now?.() ?? Date.now()
+    for (const sessionId of this.activeTurns) {
+      if (this.typingInFlight.has(sessionId)) continue
+      const previous = this.typingSentAt.get(sessionId)
+      if (previous !== undefined && now - previous < 4000) continue
+      this.typingSentAt.set(sessionId, now)
+      this.typingInFlight.add(sessionId)
+      void this.options.hub
+        .call('hub.typing', { nodeId: this.nodeId, sessionId })
+        .catch(() => undefined)
+        .finally(() => this.typingInFlight.delete(sessionId))
     }
   }
 

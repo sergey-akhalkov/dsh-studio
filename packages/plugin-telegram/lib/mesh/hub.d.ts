@@ -45,6 +45,10 @@ export interface HubTelegram {
         readonly replyMarkup?: InlineKeyboard | null;
     }): Promise<boolean>;
     answerCallbackQuery(callbackQueryId: string, text?: string): Promise<boolean>;
+    sendChatAction?(chatId: number, threadId?: number): Promise<boolean>;
+    pinChatMessage?(chatId: number, messageId: number, disableNotification?: boolean): Promise<boolean>;
+    unpinChatMessage?(chatId: number, messageId?: number): Promise<boolean>;
+    setMessageReaction?(chatId: number, messageId: number, emoji: string | null): Promise<boolean>;
     createForumTopic(chatId: number, name: string): Promise<{
         readonly message_thread_id: number;
     }>;
@@ -90,6 +94,7 @@ export declare class Hub {
     private readonly offerStream;
     private readonly acceptedTurnEnds;
     private readonly notifiedTurnEnds;
+    private readonly ownerPromptMessages;
     private silentBacklogPruned;
     private topicTitlesChecked;
     constructor(options: HubOptions);
@@ -132,6 +137,10 @@ export declare class Hub {
     private registerActions;
     private updateTopicTitle;
     private refreshProvisionalTopicTitles;
+    private topicByThread;
+    private pinTopicMessage;
+    private setOwnerReaction;
+    private settleOwnerPrompt;
     private ensureTopic;
     private helperContext;
     private classifyUpdate;
