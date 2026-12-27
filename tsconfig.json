@@ -7,6 +7,7 @@
     { "path": "./packages/plugin-coordinator" },
     { "path": "./packages/plugin-dependencies" },
     { "path": "./packages/plugin-exploratory-testing" },
+    { "path": "./packages/plugin-github-cli" },
     { "path": "./packages/plugin-goal-loop" },
     { "path": "./packages/plugin-hindsight" },
     { "path": "./packages/plugin-huashu-design" },
