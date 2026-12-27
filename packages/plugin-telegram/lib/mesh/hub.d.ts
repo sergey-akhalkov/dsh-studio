@@ -1,6 +1,6 @@
 /** Active elected Hub: single Telegram poller, replicated state driver and outbox sender. */
 import type { BridgeLogger } from '../surfaces.js';
-import { type InlineKeyboard, type TelegramChatMember, type TelegramMessage, type TelegramUpdate } from '../telegram-client.js';
+import { type InlineKeyboard, type TelegramChatMember, type TelegramFileUpload, type TelegramMessage, type TelegramUpdate } from '../telegram-client.js';
 import { type HubStateMachine } from './model.js';
 import { type HubCommand, type InteractionDecision } from './protocol.js';
 /** Raised when this process no longer owns a valid leader lease. */
@@ -23,7 +23,9 @@ export interface HubProposer {
 }
 /** Authenticated peer RPC; calls to the local node are routed in-process by the runtime. */
 export interface HubPeers {
-    call<T>(nodeId: string, method: string, params: unknown): Promise<T>;
+    call<T>(nodeId: string, method: string, params: unknown, options?: {
+        readonly timeoutMs?: number;
+    }): Promise<T>;
     nodeIds(): readonly string[];
     readonly localNodeId: string;
 }
@@ -41,6 +43,7 @@ export interface HubTelegram {
         readonly replyMarkup?: InlineKeyboard | null;
         readonly parseMode?: 'HTML';
     }): Promise<TelegramMessage>;
+    sendFile?(chatId: number, file: TelegramFileUpload): Promise<TelegramMessage>;
     editMessageText(chatId: number, messageId: number, text: string, options?: {
         readonly replyMarkup?: InlineKeyboard | null;
     }): Promise<boolean>;
@@ -95,6 +98,7 @@ export declare class Hub {
     private readonly acceptedTurnEnds;
     private readonly notifiedTurnEnds;
     private readonly ownerPromptMessages;
+    private readonly pendingFileShares;
     private silentBacklogPruned;
     private topicTitlesRefreshing;
     private lastTopicTitleRefreshAt;
@@ -161,7 +165,12 @@ export declare class Hub {
     private handleGeneralText;
     private completeCreation;
     private handlePrompt;
+    private handleMedia;
+    private deliverPrompt;
     private handleStop;
+    private prunePendingFileShares;
+    /** Assemble one chunked outgoing file on the active Hub and deliver it through the lease gate. */
+    private receiveFileShare;
     private handleReply;
     private assertInteractionCopy;
     private processCallback;

@@ -1,8 +1,10 @@
 /** Pure Telegram routing and panel rendering for the elected mesh Hub. */
 import { createHash } from 'node:crypto'
+import { telegramMediaOf } from '../media.js'
 import type { InlineKeyboard, TelegramCallbackQuery, TelegramMessage } from '../telegram-client.js'
 import { renderInteractionCard } from './model.js'
 import {
+  type ConnectorMedia,
   type ConnectorStatus,
   type HubAction,
   type HubState,
@@ -100,6 +102,13 @@ export type HubMessageAction =
       readonly text: string
     }
   | {
+      readonly kind: 'media'
+      readonly nodeId: string
+      readonly sessionId: string
+      readonly threadId: number
+      readonly media: ConnectorMedia
+    }
+  | {
       readonly kind: 'reply'
       readonly callRef: string
       readonly copyId: string
@@ -137,8 +146,7 @@ export function classifyHubMessage(
   if (message.from?.id !== context.ownerId || message.chat.id !== context.chatId)
     return { kind: 'ignore' }
   const text = message.text
-  if (text === undefined) return { kind: 'unsupported' }
-  const command = parseCommand(text)
+  const command = text === undefined ? undefined : parseCommand(text)
   if (command !== undefined && !addresseeOk(command.addressee, context.botUsername))
     return { kind: 'ignore' }
   const bound = context.boundChatId === context.chatId && context.boundOwnerId === context.ownerId
@@ -149,6 +157,12 @@ export function classifyHubMessage(
     threadId === undefined
       ? undefined
       : Object.values(context.state.topics).find((item) => item.threadId === threadId)
+  if (text === undefined) {
+    const media = telegramMediaOf(message)
+    if (media === undefined) return { kind: 'unsupported' }
+    if (threadId === undefined || topic === undefined) return { kind: 'unsupported' }
+    return { kind: 'media', nodeId: topic.nodeId, sessionId: topic.sessionId, threadId, media }
+  }
   const quoted = message.reply_to_message
   const quotedFromBot =
     quoted?.from !== undefined &&

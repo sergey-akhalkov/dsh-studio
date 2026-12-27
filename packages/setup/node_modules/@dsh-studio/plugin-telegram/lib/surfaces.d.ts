@@ -7,6 +7,20 @@ export interface TextBlockLike {
     readonly type: 'text';
     readonly text: string;
 }
+/** One inline image part accepted by the Host prompt endpoint. */
+export interface ImageBlockLike {
+    readonly type: 'image';
+    readonly mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+    readonly data: string;
+    readonly name?: string;
+}
+/** One staged file receipt part accepted by the Host prompt endpoint. */
+export interface FileBlockLike {
+    readonly type: 'file';
+    readonly receiptId: string;
+}
+/** One Host prompt content part the bridge can submit. */
+export type PromptContentPartLike = TextBlockLike | ImageBlockLike | FileBlockLike;
 /** One session event enough for notification and routing decisions. */
 export interface SessionEventLike {
     readonly type: string;
@@ -21,6 +35,7 @@ export interface SessionLike {
         readonly origin?: 'subagent' | 'side' | 'rewind';
         readonly isSeeded?: boolean;
         readonly parentSession?: string;
+        readonly cwd?: string;
     };
     snapshotEvents(): readonly SessionEventLike[];
 }
@@ -80,7 +95,7 @@ export interface SessionControllerLike {
         readonly requestId: string;
         readonly sessionId: string;
         readonly mode: 'queue';
-        readonly content: readonly TextBlockLike[];
+        readonly content: readonly PromptContentPartLike[];
     }, signal: AbortSignal): Promise<{
         readonly accepted: true;
     }>;
@@ -96,6 +111,33 @@ export interface SessionControllerLike {
     }>;
     /** New-conversation entry; the pinned Host exposes it. */
     create?(request: SessionCreateRequestLike): Promise<SessionCreateValueLike>;
+}
+/** The Host upload service that stages a file receipt for one Session prompt. */
+export interface FileUploadsLike {
+    uploadStream(request: {
+        readonly sessionId: string;
+        readonly data: AsyncIterable<Uint8Array>;
+        readonly signal?: AbortSignal;
+        readonly name?: string;
+    }): Promise<{
+        readonly receiptId: string;
+    }>;
+}
+/** One resolved speech provider request returned by `ctx.speechToText.resolve`. */
+export interface SpeechSpecLike {
+    readonly audio: Uint8Array;
+    readonly language: string;
+}
+/** The built-in DSH speech service surface used for Telegram voice notes. */
+export interface SpeechToTextLike {
+    resolve(request: {
+        readonly audio: Uint8Array;
+        readonly providerId?: string;
+        readonly language?: string;
+    }): SpeechSpecLike;
+    transcribe(spec: SpeechSpecLike, signal: AbortSignal): Promise<{
+        readonly text: string;
+    }>;
 }
 /** The subset of the Session store used here. */
 export interface SessionsLike {

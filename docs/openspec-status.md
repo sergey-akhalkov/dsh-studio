@@ -1811,3 +1811,18 @@ row ids and keeps the observability-only inherited-config exception. Verificatio
 suites, TypeScript typecheck, Biome, `node scripts/build.ts`, `pnpm gen:check`,
 `pnpm validate:repo`, and strict OpenSpec validation passed; generated setup artifacts were
 regenerated. No version bump, tag, push, or release was performed.
+
+## add-telegram-file-exchange (archived)
+
+The `add-telegram-file-exchange` change was archived on 2026-12-27 after adding two-way voice and
+file exchange to `@dsh-studio/plugin-telegram` and syncing the `telegram-bridge` requirements.
+Inbound owner voice notes are decoded from OGG/Opus and transcribed through DSH's built-in speech
+service; images become inline prompt images, other files use DSH file uploads, captions become
+prompt text, and all are admitted as ordinary user prompts in a session topic. The new
+`telegram_send_file` agent tool shares GIFs as animations and other artifacts as documents through
+chunked RPC and the Hub leader-lease gate, refusing source-code and credential files. The setup now
+selects the Voice Input bundle, and the dependency inventory includes `ogg-opus-decoder`. The
+generated inventory and update procedure were regenerated. Verification: full Telegram suite (173
+tests), affected-module suite (4542 tests), generator tests, static gate, repository validation,
+composition validation, and installer validation passed. No version bump, release, or deployment
+was performed.

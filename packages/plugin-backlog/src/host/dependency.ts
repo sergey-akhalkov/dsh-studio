@@ -570,6 +570,7 @@ const VERIFIES: Readonly<Record<string, ProcedureCommand>> = {
   'hindsight-package': vitestVerify('packages/plugin-hindsight/test/host.test.ts'),
   'hindsight-embed': commandVerify('hindsight-embed', ['--version']),
   fflate: vitestVerify('packages/plugin-hindsight/test/export-zip.test.ts'),
+  'ogg-opus-decoder': vitestVerify('packages/plugin-telegram/test/media.test.ts'),
   yaml: vitestVerify('packages/plugin-backlog/test'),
   schemastery: vitestVerify('packages/plugin-codex-subagent/test'),
   'openai-codex': vitestVerify('packages/plugin-codex-subagent/test'),
@@ -685,6 +686,12 @@ const PROCEDURES: ReadonlyMap<string, Procedure> = new Map(
       row: 'fflate',
       documents: [jsonPin('packages/plugin-hindsight/package.json', 'fflate')],
       inventory: [inventoryPin('fflate', 'pinned: ')],
+      steps: REPO_STEPS,
+    },
+    {
+      row: 'ogg-opus-decoder',
+      documents: [jsonPin('packages/plugin-telegram/package.json', 'ogg-opus-decoder')],
+      inventory: [inventoryPin('ogg-opus-decoder', 'pinned: ')],
       steps: REPO_STEPS,
     },
     {

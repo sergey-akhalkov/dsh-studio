@@ -1,6 +1,7 @@
 /** Active elected Hub: single Telegram poller, replicated state driver and outbox sender. */
 import { randomUUID } from 'node:crypto';
 import { formatOwnerQuote, formatTelegramHtml, isParseEntitiesError, splitFormattedHtml, stripTelegramHtml, trimFormattedHtml, } from '../format.js';
+import { MAX_OUTBOUND_FILE_BYTES, sanitizeFileName } from '../media.js';
 import { TelegramError, } from '../telegram-client.js';
 import { actionToken, classifyHubCallback, classifyHubMessage, findInteraction, renderInboxPanel, renderInteractionOutcome, renderMachinesPanel, renderNewMachines, renderNewPresets, renderNewWorkspaces, renderSessionsPanel, } from './hub-router.js';
 import { DRAFT_KEY, describeAnswer, renderInteractionCard } from './model.js';
@@ -19,6 +20,11 @@ export class LeaderFencedError extends Error {
         this.name = 'LeaderFencedError';
     }
 }
+const MAX_FILE_SHARE_CHUNKS = 200;
+const MAX_FILE_SHARE_RAW_CHUNK = 512 * 1024;
+const PENDING_FILE_SHARE_TTL_MS = 5 * 60_000;
+const MAX_PENDING_FILE_SHARES = 8;
+const MAX_PENDING_FILE_SHARE_BYTES = 128 * 1024 * 1024;
 function errorCode(error) {
     if (typeof error === 'object' && error !== null && 'code' in error) {
         const code = error.code;
@@ -79,6 +85,7 @@ export class Hub {
     acceptedTurnEnds = new Map();
     notifiedTurnEnds = new Map();
     ownerPromptMessages = new Map();
+    pendingFileShares = new Map();
     silentBacklogPruned = false;
     topicTitlesRefreshing = false;
     lastTopicTitleRefreshAt = 0;
@@ -134,6 +141,7 @@ export class Hub {
     stop() {
         this.stopping = true;
         this.running = false;
+        this.pendingFileShares.clear();
         for (const controller of this.activePolls)
             controller.abort(new LeaderFencedError('hub stopped'));
         this.activePolls.clear();
@@ -201,6 +209,8 @@ export class Hub {
     async workLoop() {
         while (this.running && !this.stopping) {
             let worked = false;
+            if (this.pendingFileShares.size > 0)
+                this.prunePendingFileShares();
             try {
                 if (this.active()) {
                     this.assertActive();
@@ -249,6 +259,7 @@ export class Hub {
         const token = `${lease.term}:${lease.epoch}`;
         if (this.recoveredToken === token)
             return;
+        this.pendingFileShares.clear();
         await this.propose({
             type: 'outbox.recover',
             nodeId: this.options.nodeId,
@@ -324,8 +335,8 @@ export class Hub {
             return;
         await this.gated(() => this.options.telegram.answerCallbackQuery(id, text)).catch(() => undefined);
     }
-    async connectorCall(nodeId, method, params) {
-        return await this.options.peers.call(nodeId, method, params);
+    async connectorCall(nodeId, method, params, options) {
+        return await this.options.peers.call(nodeId, method, params, options);
     }
     /** Fetch peer status and sessions concurrently; offline machines remain visible as offline. */
     async machineViews(includeSessions) {
@@ -716,7 +727,7 @@ export class Hub {
                 return;
             case 'unsupported':
                 if (this.state.boundChatId === this.options.chatId) {
-                    await this.enqueueMessage(`unsupported:${update.update_id}`, 'Only text messages and inline buttons are supported by this Hub.', {
+                    await this.enqueueMessage(`unsupported:${update.update_id}`, 'Only text, media in a session topic, and inline buttons are supported by this Hub.', {
                         priority: 1,
                         ...(message.message_thread_id === undefined
                             ? {}
@@ -736,6 +747,8 @@ export class Hub {
                 return await this.handleNew(update, typed);
             case 'prompt':
                 return await this.handlePrompt(update, typed.nodeId, typed.sessionId, typed.text);
+            case 'media':
+                return await this.handleMedia(update, typed.nodeId, typed.sessionId, typed.media);
             case 'stop':
                 return await this.handleStop(update, typed.nodeId, typed.sessionId, typed.threadId);
             case 'reply':
@@ -935,11 +948,17 @@ export class Hub {
         });
     }
     async handlePrompt(update, nodeId, sessionId, text) {
+        await this.deliverPrompt(update, nodeId, sessionId, { text });
+    }
+    async handleMedia(update, nodeId, sessionId, media) {
+        await this.deliverPrompt(update, nodeId, sessionId, { media });
+    }
+    async deliverPrompt(update, nodeId, sessionId, payload) {
         const result = await this.connectorCall(nodeId, 'connector.prompt', {
             requestId: requestBase(update, 'mesh-prompt'),
             sessionId,
-            text,
-        });
+            ...payload,
+        }, payload.media === undefined ? undefined : { timeoutMs: 180_000 });
         const messageId = update.message?.message_id;
         if (messageId !== undefined) {
             if (result.outcome === 'delivered') {
@@ -972,6 +991,153 @@ export class Hub {
             priority: 0,
             threadId,
         });
+    }
+    prunePendingFileShares() {
+        const cutoff = this.now() - PENDING_FILE_SHARE_TTL_MS;
+        for (const [key, share] of this.pendingFileShares) {
+            if (share.lastActivityAt < cutoff)
+                this.pendingFileShares.delete(key);
+        }
+    }
+    /** Assemble one chunked outgoing file on the active Hub and deliver it through the lease gate. */
+    async receiveFileShare(from, p) {
+        if (this.state.boundChatId !== this.options.chatId ||
+            this.state.boundOwnerId !== this.options.ownerId ||
+            !(await this.prepareAudience())) {
+            throw new MeshRpcError('not-ready', 'Hub is not bound or the audience is not verified');
+        }
+        this.prunePendingFileShares();
+        const transferId = p.transferId;
+        const sessionId = p.sessionId;
+        const index = p.index;
+        const totalChunks = p.totalChunks;
+        const totalBytes = p.totalBytes;
+        if (typeof transferId !== 'string' ||
+            !/^[A-Za-z0-9._-]{8,80}$/.test(transferId) ||
+            typeof sessionId !== 'string' ||
+            sessionId.length === 0 ||
+            sessionId.length > 200 ||
+            typeof index !== 'number' ||
+            !Number.isSafeInteger(index) ||
+            typeof totalChunks !== 'number' ||
+            !Number.isSafeInteger(totalChunks) ||
+            totalChunks < 1 ||
+            totalChunks > MAX_FILE_SHARE_CHUNKS ||
+            typeof totalBytes !== 'number' ||
+            !Number.isSafeInteger(totalBytes) ||
+            totalBytes < 0 ||
+            totalBytes > MAX_OUTBOUND_FILE_BYTES ||
+            index < 0 ||
+            index >= totalChunks) {
+            throw new MeshRpcError('bad-request', 'invalid file transfer metadata');
+        }
+        const name = sanitizeFileName(typeof p.name === 'string' ? p.name : '', '');
+        if (name === '')
+            throw new MeshRpcError('bad-request', 'invalid file name');
+        const mimeType = p.mimeType === undefined
+            ? undefined
+            : typeof p.mimeType === 'string' && p.mimeType.length <= 120
+                ? p.mimeType
+                : undefined;
+        if (p.mimeType !== undefined && mimeType === undefined) {
+            throw new MeshRpcError('bad-request', 'invalid file media type');
+        }
+        const caption = p.caption === undefined
+            ? undefined
+            : typeof p.caption === 'string' && [...p.caption].length <= 1024
+                ? p.caption
+                : undefined;
+        if (p.caption !== undefined && caption === undefined) {
+            throw new MeshRpcError('bad-request', 'invalid file caption');
+        }
+        if (typeof p.data !== 'string')
+            throw new MeshRpcError('bad-request', 'missing file chunk');
+        const bytes = Buffer.from(p.data, 'base64');
+        if (bytes.byteLength > MAX_FILE_SHARE_RAW_CHUNK || bytes.toString('base64') !== p.data) {
+            throw new MeshRpcError('bad-request', 'invalid file chunk encoding');
+        }
+        const key = `${from}\u0000${transferId}`;
+        let share = this.pendingFileShares.get(key);
+        if (share === undefined) {
+            if (index !== 0)
+                throw new MeshRpcError('bad-request', 'file transfer has no beginning');
+            let pendingBytes = 0;
+            for (const pending of this.pendingFileShares.values())
+                pendingBytes += pending.totalBytes;
+            if (this.pendingFileShares.size >= MAX_PENDING_FILE_SHARES ||
+                pendingBytes + totalBytes > MAX_PENDING_FILE_SHARE_BYTES) {
+                throw new MeshRpcError('not-ready', 'too many pending file transfers');
+            }
+            const existingTopic = this.state.topics[topicKey(from, sessionId)];
+            let threadId;
+            if (existingTopic !== undefined) {
+                threadId = existingTopic.threadId;
+            }
+            else {
+                let rows;
+                try {
+                    const listed = await withTimeout(this.connectorCall(from, 'connector.list', {}, { timeoutMs: 3500 }), 5000);
+                    rows = listed.sessions;
+                }
+                catch (error) {
+                    throw new MeshRpcError('not-ready', `cannot verify the session on ${from}: ${shortError(error)}`);
+                }
+                const row = rows.find((item) => item.sessionId === sessionId);
+                if (row === undefined || row.archived) {
+                    throw new MeshRpcError('bad-request', 'file sharing requires a live root session on its machine');
+                }
+                const topic = await this.ensureTopic(from, sessionId, row.title);
+                threadId = topic.threadId;
+            }
+            share = {
+                sessionId,
+                name,
+                ...(mimeType === undefined ? {} : { mimeType }),
+                ...(caption === undefined ? {} : { caption }),
+                totalChunks,
+                totalBytes,
+                threadId,
+                chunks: new Array(totalChunks).fill(undefined),
+                lastActivityAt: this.now(),
+            };
+            this.pendingFileShares.set(key, share);
+        }
+        else if (share.sessionId !== sessionId ||
+            share.name !== name ||
+            share.totalChunks !== totalChunks ||
+            share.totalBytes !== totalBytes ||
+            share.mimeType !== mimeType ||
+            share.caption !== caption) {
+            throw new MeshRpcError('bad-request', 'file transfer metadata changed');
+        }
+        if (share.chunks[index] !== undefined) {
+            throw new MeshRpcError('bad-request', 'duplicate file chunk');
+        }
+        const received = share.chunks.reduce((sum, chunk) => sum + (chunk?.byteLength ?? 0), 0);
+        if (received + bytes.byteLength > share.totalBytes) {
+            throw new MeshRpcError('bad-request', 'file chunks exceed the declared size');
+        }
+        share.chunks[index] = bytes;
+        share.lastActivityAt = this.now();
+        if (share.chunks.some((chunk) => chunk === undefined))
+            return { done: false };
+        if (received + bytes.byteLength !== share.totalBytes) {
+            this.pendingFileShares.delete(key);
+            throw new MeshRpcError('bad-request', 'file chunks do not match the declared size');
+        }
+        this.pendingFileShares.delete(key);
+        const sendFile = this.options.telegram.sendFile;
+        if (sendFile === undefined) {
+            throw new MeshRpcError('not-ready', 'this Telegram client cannot upload files');
+        }
+        const message = await this.gated(() => sendFile.call(this.options.telegram, this.options.chatId, {
+            name: share.name,
+            bytes: Buffer.concat(share.chunks),
+            ...(share.mimeType === undefined ? {} : { mimeType: share.mimeType }),
+            ...(share.caption === undefined ? {} : { caption: share.caption }),
+            threadId: share.threadId,
+        }));
+        return { done: true, messageId: message.message_id };
     }
     async handleReply(update, callRef, copyId, text) {
         const found = findInteraction(this.state, callRef);
@@ -1581,6 +1747,8 @@ export class Hub {
                 await this.propose({ type: 'events.ingest', events: kept });
                 return { accepted: events.map((event) => event.id) };
             }
+            case 'hub.fileShare':
+                return await this.receiveFileShare(from, p);
             case 'hub.heartbeat':
                 return { ok: true, nodeId: this.options.nodeId, term: this.term };
             case 'hub.typing': {

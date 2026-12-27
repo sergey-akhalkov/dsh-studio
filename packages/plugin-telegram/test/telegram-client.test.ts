@@ -57,6 +57,28 @@ afterEach(async () => {
   await Promise.all(servers.splice(0).map((server) => server.close()))
 })
 
+async function startRawServer(
+  handler: (request: IncomingMessage, response: ServerResponse, body: Buffer) => void,
+): Promise<FakeServer> {
+  const server: Server = createServer((request, response) => {
+    const chunks: Buffer[] = []
+    request.on('data', (chunk: Buffer) => chunks.push(chunk))
+    request.on('end', () => handler(request, response, Buffer.concat(chunks)))
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  if (address === null || typeof address === 'string') throw new Error('no port')
+  return {
+    url: `http://127.0.0.1:${String(address.port)}`,
+    calls: [],
+    close: async () => {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve())
+      })
+    },
+  }
+}
+
 describe('Telegram client over a local fake server', () => {
   it('confirms identity, resumes the stored offset, and disables link previews', async () => {
     const server = await startServer((method, _body, response) => {
@@ -313,5 +335,97 @@ describe('Telegram client over a local fake server', () => {
       method: 'deleteMessage',
       body: { chat_id: -100, message_id: 77 },
     })
+  })
+
+  it('looks up and downloads a Telegram file with bounds and token redaction', async () => {
+    const server = await startRawServer((request, response) => {
+      if (request.url === '/bottoken/getFile') {
+        reply(response, 200, {
+          ok: true,
+          result: { file_id: 'file-1', file_path: 'voice/file.ogg', file_size: 5 },
+        })
+        return
+      }
+      if (request.url === '/file/bottoken/voice/file.ogg') {
+        response.writeHead(200, { 'content-type': 'application/octet-stream' })
+        response.end(Buffer.from('audio'))
+        return
+      }
+      response.writeHead(400, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({ ok: false, description: 'Bad Request: /file/botsecret-token/file.ogg' }),
+      )
+    })
+    servers.push(server)
+    const client = new TelegramClient({ token: 'token', baseUrl: server.url })
+    await expect(client.getFile('file-1')).resolves.toMatchObject({
+      file_id: 'file-1',
+      file_path: 'voice/file.ogg',
+      file_size: 5,
+    })
+    await expect(client.downloadFile('voice/file.ogg')).resolves.toEqual(Buffer.from('audio'))
+    await expect(client.downloadFile('voice/file.ogg', { maxBytes: 2 })).rejects.toMatchObject({
+      code: 'bad-request',
+    })
+    await expect(client.downloadFile('../secret')).rejects.toMatchObject({ code: 'bad-request' })
+    const secret = new TelegramClient({ token: 'secret-token', baseUrl: server.url })
+    await expect(secret.downloadFile('voice/file.ogg')).rejects.toSatisfy(
+      (error: unknown) =>
+        error instanceof TelegramError &&
+        error.message.includes('<redacted>') &&
+        !error.message.includes('secret-token'),
+    )
+  })
+
+  it('rejects malformed getFile results at the boundary', async () => {
+    const server = await startServer((method, _body, response) => {
+      if (method === 'getFile') {
+        reply(response, 200, { ok: true, result: { file_id: 'x', file_path: 7 } })
+        return
+      }
+      reply(response, 200, { ok: true, result: true })
+    })
+    servers.push(server)
+    const client = new TelegramClient({ token: 'token', baseUrl: server.url })
+    await expect(client.getFile('x')).rejects.toMatchObject({ code: 'bad-request' })
+  })
+
+  it('uploads documents as multipart and GIFs as animations with a caption and topic', async () => {
+    const requests: { url: string; body: string; contentType: string }[] = []
+    const server = await startRawServer((request, response, body) => {
+      requests.push({
+        url: request.url ?? '',
+        body: body.toString('latin1'),
+        contentType: String(request.headers['content-type'] ?? ''),
+      })
+      reply(response, 200, { ok: true, result: { message_id: 9, chat: { id: -100 } } })
+    })
+    servers.push(server)
+    const client = new TelegramClient({ token: 'bot-token', baseUrl: server.url })
+    await expect(
+      client.sendFile(-100, {
+        name: 'demo.gif',
+        bytes: Buffer.from('GIF89a-preview'),
+        mimeType: 'image/gif',
+        caption: 'Preview caption',
+        threadId: 7,
+      }),
+    ).resolves.toMatchObject({ message_id: 9 })
+    await client.sendFile(-100, {
+      name: 'report.html',
+      bytes: Buffer.from('<h1>report</h1>'),
+      mimeType: 'text/html',
+    })
+    expect(requests).toHaveLength(2)
+    expect(requests[0]?.url).toBe('/botbot-token/sendAnimation')
+    expect(requests[0]?.contentType).toMatch(/^multipart\/form-data; boundary=/)
+    expect(requests[0]?.body).toContain('name="chat_id"')
+    expect(requests[0]?.body).toContain('-100')
+    expect(requests[0]?.body).toContain('name="message_thread_id"')
+    expect(requests[0]?.body).toContain('Preview caption')
+    expect(requests[0]?.body).toContain('name="animation"; filename="demo.gif"')
+    expect(requests[1]?.url).toBe('/botbot-token/sendDocument')
+    expect(requests[1]?.body).toContain('name="document"; filename="report.html"')
+    expect(requests[1]?.body).toContain('<h1>report</h1>')
   })
 })

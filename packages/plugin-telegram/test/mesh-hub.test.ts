@@ -9,6 +9,7 @@ import {
 import { applyHubCommand, HubStateMachine } from '../src/host/mesh/model.js'
 import {
   type ConnectorEvent,
+  type ConnectorMedia,
   type ConnectorStatus,
   emptyHubState,
   type HubCommand,
@@ -19,6 +20,7 @@ import {
 import {
   type InlineKeyboard,
   TelegramError,
+  type TelegramFileUpload,
   type TelegramMessage,
   type TelegramUpdate,
 } from '../src/host/telegram-client.js'
@@ -75,6 +77,7 @@ class FakeTelegram implements HubTelegram {
   readonly pins: { chatId: number; messageId: number }[] = []
   readonly unpins: { chatId: number; messageId?: number }[] = []
   readonly reactions: { messageId: number; emoji: string | null }[] = []
+  readonly files: { chatId: number; file: TelegramFileUpload; messageId: number }[] = []
   nextMessageId = 500
   nextThreadId = 100
   private waiters: (() => void)[] = []
@@ -147,6 +150,13 @@ class FakeTelegram implements HubTelegram {
       chat: { id: CHAT },
       ...(options.threadId === undefined ? {} : { message_thread_id: options.threadId }),
     }
+  }
+  async sendFile(chatId: number, file: TelegramFileUpload): Promise<TelegramMessage> {
+    this.calls.push('sendFile')
+    expect(chatId).toBe(CHAT)
+    const messageId = this.nextMessageId++
+    this.files.push({ chatId, file, messageId })
+    return { message_id: messageId, chat: { id: CHAT } }
   }
   async editMessageText(
     _chatId: number,
@@ -235,7 +245,13 @@ class FakePeers implements HubPeers {
     'desk:s-desk': 'Desk task',
     'laptop:s-laptop': 'Laptop task',
   }
-  readonly prompts: { nodeId: string; sessionId: string; text: string; requestId: string }[] = []
+  readonly prompts: {
+    nodeId: string
+    sessionId: string
+    text: string
+    requestId: string
+    media?: ConnectorMedia
+  }[] = []
   readonly creates: { nodeId: string; params: Record<string, unknown> }[] = []
   promptOutcome: 'delivered' | 'rejected' = 'delivered'
   offline = new Set<string>()
@@ -263,8 +279,9 @@ class FakePeers implements HubPeers {
         this.prompts.push({
           nodeId,
           sessionId: String(p.sessionId),
-          text: String(p.text),
+          text: typeof p.text === 'string' ? p.text : '',
           requestId: String(p.requestId),
+          ...(p.media === undefined ? {} : { media: p.media as ConnectorMedia }),
         })
         return { accepted: true, outcome: this.promptOutcome } as T
       case 'connector.stop':
@@ -1223,5 +1240,155 @@ describe('mesh Hub', () => {
     )
     expect(telegram.pins).toHaveLength(0)
     hub.stop()
+  })
+
+  it('routes a topic voice note to its connector for transcription and prompt admission', async () => {
+    const topics = {
+      'desk\u0000s-desk': {
+        nodeId: 'desk',
+        sessionId: 's-desk',
+        threadId: 42,
+        title: 'Desk task',
+        createdAt: 1,
+      },
+    }
+    const { hub, telegram, peers } = setup({ topics })
+    telegram.queue({
+      update_id: 15,
+      message: {
+        message_id: 15,
+        chat: { id: CHAT, type: 'supergroup' },
+        from: { id: OWNER },
+        message_thread_id: 42,
+        voice: { file_id: 'voice-1', mime_type: 'audio/ogg', duration: 2, file_size: 900 },
+      },
+    })
+    hub.start()
+    await waitFor(() => peers.prompts.some((prompt) => prompt.media?.fileId === 'voice-1'))
+    const prompt = must(
+      peers.prompts.find((entry) => entry.media?.fileId === 'voice-1'),
+      'voice prompt',
+    )
+    expect(prompt).toMatchObject({
+      nodeId: 'desk',
+      sessionId: 's-desk',
+      text: '',
+      media: {
+        kind: 'voice',
+        fileId: 'voice-1',
+        fileName: 'voice.ogg',
+        mimeType: 'audio/ogg',
+        duration: 2,
+        fileSize: 900,
+      },
+    })
+    expect(prompt.requestId).toContain('mesh-prompt')
+    await waitFor(() =>
+      telegram.reactions.some((entry) => entry.messageId === 15 && entry.emoji === '👀'),
+    )
+    hub.stop()
+  })
+
+  it('refuses media outside a session topic without calling a connector', async () => {
+    const { hub, telegram, peers } = setup()
+    telegram.queue({
+      update_id: 16,
+      message: {
+        message_id: 16,
+        chat: { id: CHAT, type: 'supergroup' },
+        from: { id: OWNER },
+        document: { file_id: 'doc-1', file_name: 'report.pdf', mime_type: 'application/pdf' },
+      },
+    })
+    hub.start()
+    await waitFor(() =>
+      telegram.sent.some((entry) => entry.text.includes('media in a session topic')),
+    )
+    expect(peers.prompts).toHaveLength(0)
+    hub.stop()
+  })
+
+  it('assembles chunked outgoing files and sends them through the lease-gated Telegram upload', async () => {
+    const { hub, telegram, machine } = setup()
+    const bytes = Buffer.from('GIF89a-preview-bytes')
+    const base = {
+      transferId: 'transfer-1',
+      sessionId: 's-laptop',
+      name: 'preview.gif',
+      mimeType: 'image/gif',
+      caption: 'Preview',
+      totalChunks: 2,
+      totalBytes: bytes.length,
+    }
+    await expect(
+      hub.handleRpc('laptop', 'hub.fileShare', {
+        ...base,
+        index: 0,
+        data: bytes.subarray(0, 5).toString('base64'),
+      }),
+    ).resolves.toEqual({ done: false })
+    expect(telegram.files).toHaveLength(0)
+    await expect(
+      hub.handleRpc('laptop', 'hub.fileShare', {
+        ...base,
+        index: 1,
+        data: bytes.subarray(5).toString('base64'),
+      }),
+    ).resolves.toEqual({ done: true, messageId: 500 })
+    expect(telegram.files).toHaveLength(1)
+    const sent = must(telegram.files[0], 'uploaded file')
+    expect(sent.file).toMatchObject({
+      name: 'preview.gif',
+      mimeType: 'image/gif',
+      caption: 'Preview',
+    })
+    expect(Buffer.from(sent.file.bytes).equals(bytes)).toBe(true)
+    const topic = must(
+      Object.values(machine.state.topics).find(
+        (entry) => entry.nodeId === 'laptop' && entry.sessionId === 's-laptop',
+      ),
+      'laptop topic',
+    )
+    expect(sent.file.threadId).toBe(topic.threadId)
+  })
+
+  it('rejects malformed file-share chunks and unbound file uploads', async () => {
+    const { hub, machine } = setup()
+    const base = {
+      transferId: 'transfer-bad',
+      sessionId: 's-laptop',
+      name: 'preview.gif',
+      index: 0,
+      totalChunks: 1,
+      totalBytes: 3,
+    }
+    await expect(
+      hub.handleRpc('laptop', 'hub.fileShare', { ...base, data: '!!!' }),
+    ).rejects.toMatchObject({ code: 'bad-request' })
+    await expect(
+      hub.handleRpc('laptop', 'hub.fileShare', {
+        ...base,
+        totalBytes: 60 * 1024 * 1024,
+        data: 'AAAA',
+      }),
+    ).rejects.toMatchObject({ code: 'bad-request' })
+    await expect(
+      hub.handleRpc('laptop', 'hub.fileShare', {
+        ...base,
+        transferId: 'transfer-unknown',
+        sessionId: 'missing-session',
+        data: Buffer.from('abc').toString('base64'),
+      }),
+    ).rejects.toMatchObject({ code: 'bad-request' })
+    expect(
+      Object.values(machine.state.topics).some((topic) => topic.sessionId === 'missing-session'),
+    ).toBe(false)
+    const unbound = setup({ bound: false })
+    await expect(
+      unbound.hub.handleRpc('laptop', 'hub.fileShare', {
+        ...base,
+        data: Buffer.from('abc').toString('base64'),
+      }),
+    ).rejects.toMatchObject({ code: 'not-ready' })
   })
 })

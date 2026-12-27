@@ -1,7 +1,9 @@
 /** Connector half running on every DSH Host: local authority plus a durable event queue. */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { readFile, stat } from 'node:fs/promises';
+import { basename, dirname, isAbsolute } from 'node:path';
+import { blockedShareReason, decodeVoiceToWav, inlineImageMediaTypeOf, MAX_INBOUND_MEDIA_BYTES, MAX_OUTBOUND_FILE_BYTES, MAX_VOICE_SECONDS, sanitizeFileName, truncateCaption, } from '../media.js';
 import { assistantTextMessageOf, assistantTextMessageOfTurn, isRootSession, openTurnOf, ownerPromptMessageOf, turnEndOf, } from '../surfaces.js';
 import { ConnectorInteractions } from './connector-interactions.js';
 import { sessionDisplayTitle, sessionTitleOf } from './protocol.js';
@@ -68,6 +70,7 @@ export class Connector {
     activeTurns = new Set();
     typingSentAt = new Map();
     typingInFlight = new Set();
+    promptsInFlight = new Map();
     ticking = false;
     stopped = false;
     constructor(options) {
@@ -303,18 +306,149 @@ export class Connector {
         });
         return result;
     }
-    /** Admit one text prompt to a local session, requiring a true durable flush. */
+    /** Build the Host prompt content, downloading and staging Telegram media when present. */
+    async promptContent(sessionId, text, media, signal) {
+        const parts = [];
+        const plain = text?.trim() ?? '';
+        if (plain !== '')
+            parts.push({ type: 'text', text: plain });
+        if (media === undefined)
+            return parts;
+        const lazy = this.options.services?.();
+        const speechService = this.options.speechToText ?? lazy?.speechToText;
+        const caption = media.caption?.trim() ?? '';
+        if (caption !== '')
+            parts.push({ type: 'text', text: caption });
+        if (media.fileId.trim() === '')
+            throw new Error('Telegram media reference is empty.');
+        if (media.kind === 'voice' &&
+            media.duration !== undefined &&
+            media.duration > MAX_VOICE_SECONDS) {
+            throw new Error(`The voice message is longer than ${MAX_VOICE_SECONDS} seconds.`);
+        }
+        if (media.kind === 'voice' && speechService === undefined) {
+            throw new Error('Voice transcription is unavailable on this machine. Enable the built-in Voice Input bundle and its DeepSeek speech recognition on the session host.');
+        }
+        if (media.fileSize !== undefined && media.fileSize > MAX_INBOUND_MEDIA_BYTES) {
+            throw new Error('Telegram media exceeds the 20 MiB download limit.');
+        }
+        const source = this.options.media;
+        if (source === undefined) {
+            throw new Error('Telegram media download is unavailable on this machine.');
+        }
+        let file;
+        let bytes;
+        try {
+            file = await source.getFile(media.fileId, signal);
+            if (file.file_path === undefined || file.file_path === '') {
+                throw new Error('Telegram returned no download path for the media.');
+            }
+            if (file.file_size !== undefined && file.file_size > MAX_INBOUND_MEDIA_BYTES) {
+                throw new Error('Telegram media exceeds the 20 MiB download limit.');
+            }
+            bytes = await source.downloadFile(file.file_path, {
+                signal,
+                maxBytes: MAX_INBOUND_MEDIA_BYTES,
+            });
+        }
+        catch (error) {
+            if (signal.aborted)
+                throw new Error('Telegram media download timed out.');
+            throw error;
+        }
+        if (bytes.byteLength === 0)
+            throw new Error('Telegram media is empty.');
+        if (media.kind === 'voice') {
+            const wav = await decodeVoiceToWav(bytes);
+            const speech = speechService;
+            if (speech === undefined) {
+                throw new Error('Voice transcription is unavailable on this machine.');
+            }
+            let transcript;
+            try {
+                const spec = speech.resolve({ audio: wav });
+                transcript = (await speech.transcribe(spec, signal)).text.trim();
+            }
+            catch (error) {
+                throw new Error(`Voice transcription failed: ${messageOf(error)}`);
+            }
+            if (transcript === '')
+                throw new Error('No speech was recognized in the voice message.');
+            if ([...transcript].length > 4096) {
+                throw new Error('The voice transcript is longer than 4096 characters.');
+            }
+            parts.push({ type: 'text', text: transcript });
+            return parts;
+        }
+        const name = sanitizeFileName(media.fileName, 'attachment');
+        const imageType = inlineImageMediaTypeOf(bytes);
+        if (imageType !== undefined) {
+            parts.push({
+                type: 'image',
+                mediaType: imageType,
+                data: Buffer.from(bytes).toString('base64'),
+                name,
+            });
+            return parts;
+        }
+        const uploads = this.options.fileUploads ?? lazy?.fileUploads;
+        if (uploads === undefined) {
+            throw new Error('File attachments are unavailable on this machine: the Host file-upload service is not available.');
+        }
+        let receiptId;
+        try {
+            const staged = await uploads.uploadStream({
+                sessionId,
+                name,
+                signal,
+                data: (async function* () {
+                    yield bytes;
+                })(),
+            });
+            receiptId = staged.receiptId;
+        }
+        catch (error) {
+            throw new Error(`Could not attach the downloaded file: ${messageOf(error)}`);
+        }
+        if (typeof receiptId !== 'string' || receiptId === '') {
+            throw new Error('The Host file upload returned no receipt.');
+        }
+        parts.push({ type: 'file', receiptId });
+        return parts;
+    }
+    /** Share one in-flight admission per request id so retries do not repeat media work. */
     async prompt(request) {
+        const running = this.promptsInFlight.get(request.requestId);
+        if (running !== undefined)
+            return await running;
+        const run = this.runPrompt(request).finally(() => {
+            if (this.promptsInFlight.get(request.requestId) === run) {
+                this.promptsInFlight.delete(request.requestId);
+            }
+        });
+        this.promptsInFlight.set(request.requestId, run);
+        return await run;
+    }
+    /** Admit one prompt with optional Telegram media, requiring a true durable flush. */
+    async runPrompt(request) {
         const controller = this.options.controller;
         const sessions = this.options.sessions;
         if (controller === undefined || sessions === undefined) {
             return { accepted: true, outcome: 'unavailable', notice: 'The session service is not ready.' };
         }
-        if (request.text.trim() === '' || [...request.text].length > 4096) {
+        const text = request.text?.trim() ?? '';
+        if (request.media === undefined && (text === '' || [...text].length > 4096)) {
             return {
                 accepted: true,
                 outcome: 'rejected',
                 notice: 'The prompt must contain 1–4096 characters.',
+            };
+        }
+        if (text !== '' && [...text].length > 4096) {
+            return {
+                accepted: true,
+                outcome: 'rejected',
+                notice: 'The prompt text must contain at most 4096 characters.',
             };
         }
         if (this.options.workspaceRegistry?.archivedSessionIds.includes(request.sessionId) === true) {
@@ -325,7 +459,11 @@ export class Connector {
             };
         }
         const key = `prompt:${request.requestId}`;
-        const keyArgs = argKey({ sessionId: request.sessionId, text: request.text });
+        const keyArgs = argKey({
+            sessionId: request.sessionId,
+            text: request.text,
+            ...(request.media === undefined ? {} : { media: request.media }),
+        });
         const existing = this.store.commands[key];
         if (existing?.status === 'done' && existing.argKey === keyArgs)
             return existing.result;
@@ -343,14 +481,35 @@ export class Connector {
             status: 'attempted',
             argKey: keyArgs,
         });
-        const abort = new AbortController();
+        // Keep media work below the Hub's 180 s prompt RPC deadline.
+        const signal = AbortSignal.timeout(170_000);
+        let content;
+        try {
+            content = await this.promptContent(request.sessionId, request.text, request.media, signal);
+        }
+        catch (error) {
+            const code = errorCode(error);
+            if (code === 'network' ||
+                code === 'server' ||
+                code === 'rate-limited' ||
+                code === 'timeout') {
+                throw error;
+            }
+            const result = {
+                accepted: true,
+                outcome: 'rejected',
+                notice: messageOf(error).slice(0, 1000),
+            };
+            this.commitCommand(key, { status: 'done', argKey: keyArgs, result });
+            return result;
+        }
         try {
             await controller.prompt({
                 requestId: request.requestId,
                 sessionId: request.sessionId,
                 mode: 'queue',
-                content: [{ type: 'text', text: request.text }],
-            }, abort.signal);
+                content,
+            }, signal);
         }
         catch (error) {
             if (errorCode(error) === 'session/not-found') {
@@ -358,6 +517,15 @@ export class Connector {
                     accepted: true,
                     outcome: 'rejected',
                     notice: 'The session no longer exists on this machine.',
+                };
+                this.commitCommand(key, { status: 'done', argKey: keyArgs, result });
+                return result;
+            }
+            if (errorCode(error) === 'session/attachment-invalid') {
+                const result = {
+                    accepted: true,
+                    outcome: 'rejected',
+                    notice: messageOf(error).slice(0, 1000),
                 };
                 this.commitCommand(key, { status: 'done', argKey: keyArgs, result });
                 return result;
@@ -372,6 +540,89 @@ export class Connector {
         const result = { accepted: true, outcome: 'delivered' };
         this.commitCommand(key, { status: 'done', argKey: keyArgs, result });
         return result;
+    }
+    /** Send one local file to the owner's Telegram topic through the active Hub. */
+    async shareFile(request) {
+        request.signal?.throwIfAborted();
+        const session = this.options.sessions?.get(request.sessionId);
+        if (session === undefined || !isRootSession(session)) {
+            throw new Error('Only a live root session can share files to Telegram.');
+        }
+        if (this.options.workspaceRegistry?.archivedSessionIds.includes(request.sessionId) === true) {
+            throw new Error('This session is archived; unarchive it before sharing files.');
+        }
+        if (!isAbsolute(request.path))
+            throw new Error('The file path must be absolute.');
+        let info;
+        try {
+            info = await stat(request.path);
+        }
+        catch {
+            throw new Error('The file does not exist or cannot be read.');
+        }
+        if (!info.isFile())
+            throw new Error('Only a regular file can be shared.');
+        if (info.size > MAX_OUTBOUND_FILE_BYTES) {
+            throw new Error('The file exceeds Telegram’s 50 MiB upload limit.');
+        }
+        const rawName = basename(request.path);
+        const blocked = blockedShareReason(rawName);
+        if (blocked !== undefined)
+            throw new Error(`Cannot share ${rawName}: ${blocked}.`);
+        const name = sanitizeFileName(rawName, 'file');
+        let bytes;
+        try {
+            bytes = await readFile(request.path, { signal: request.signal });
+        }
+        catch (error) {
+            if (request.signal?.aborted === true)
+                throw error;
+            throw new Error('The file could not be read.');
+        }
+        if (bytes.byteLength > MAX_OUTBOUND_FILE_BYTES) {
+            throw new Error('The file exceeds Telegram’s 50 MiB upload limit.');
+        }
+        const caption = request.caption?.trim();
+        const normalizedCaption = caption === undefined || caption === '' ? undefined : truncateCaption(caption);
+        const mimeType = name.toLowerCase().endsWith('.gif') ? 'image/gif' : undefined;
+        const transferId = randomUUID();
+        const chunkSize = 384 * 1024;
+        const totalChunks = Math.max(1, Math.ceil(bytes.byteLength / chunkSize));
+        for (let index = 0; index < totalChunks; index += 1) {
+            request.signal?.throwIfAborted();
+            const chunk = bytes.subarray(index * chunkSize, Math.min(bytes.byteLength, (index + 1) * chunkSize));
+            const params = {
+                transferId,
+                sessionId: request.sessionId,
+                name,
+                ...(mimeType === undefined ? {} : { mimeType }),
+                ...(normalizedCaption === undefined ? {} : { caption: normalizedCaption }),
+                index,
+                totalChunks,
+                totalBytes: bytes.byteLength,
+                data: chunk.toString('base64'),
+            };
+            let result;
+            try {
+                result = await this.options.hub.call('hub.fileShare', params, {
+                    timeoutMs: 130_000,
+                    ...(request.signal === undefined ? {} : { signal: request.signal }),
+                });
+            }
+            catch (error) {
+                throw new Error(`Telegram file transfer failed: ${messageOf(error)}`);
+            }
+            if (result.done) {
+                if (typeof result.messageId !== 'number' || result.messageId <= 0) {
+                    throw new Error('Telegram finished the file transfer without a valid receipt.');
+                }
+                return { messageId: result.messageId, name, bytes: bytes.byteLength };
+            }
+            if (index === totalChunks - 1) {
+                throw new Error('Telegram did not confirm the final file chunk.');
+            }
+        }
+        throw new Error('Telegram did not confirm the file transfer.');
     }
     /** Stop the current turn once per requestId; the DSH controller keeps the queued inbox. */
     async stopRun(request) {

@@ -37,6 +37,10 @@ export interface MeshRuntimeOptions {
     readonly sessionQuery?: ConstructorParameters<typeof Connector>[0]['sessionQuery'];
     readonly workspaceRegistry?: ConstructorParameters<typeof Connector>[0]['workspaceRegistry'];
     readonly agentPresets?: ConstructorParameters<typeof Connector>[0]['agentPresets'];
+    readonly media?: ConstructorParameters<typeof Connector>[0]['media'];
+    readonly fileUploads?: ConstructorParameters<typeof Connector>[0]['fileUploads'];
+    readonly speechToText?: ConstructorParameters<typeof Connector>[0]['speechToText'];
+    readonly services?: ConstructorParameters<typeof Connector>[0]['services'];
     readonly pollTimeoutSec?: number;
     readonly questionTtlMs?: number;
     readonly approvalWaitMs?: number;

@@ -9,6 +9,7 @@ export const CONNECTOR_METHODS = [
 /** RPC methods served by the active Hub. */
 export const HUB_METHODS = [
     'hub.events',
+    'hub.fileShare',
     'hub.interactionReport',
     'hub.interactionPoll',
     'hub.interactionClose',

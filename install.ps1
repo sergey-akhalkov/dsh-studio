@@ -157,7 +157,8 @@ $ShippedBundles = @(
   '@deepseek-ai/dsh-experimental-session-search',
   '@deepseek-ai/dsh-experimental-terminal-bundle',
   '@deepseek-ai/dsh-experimental-forge-bundle',
-  '@deepseek-ai/dsh-experimental-session-titles-bundle'
+  '@deepseek-ai/dsh-experimental-session-titles-bundle',
+  '@deepseek-ai/dsh-experimental-voice-input-bundle'
 )
 $RegistryBundles = @('@deepseek-ai/dsh-subagent-codex')
 # Third-party bundles installed from an explicit pnpm spec. The spec pins a

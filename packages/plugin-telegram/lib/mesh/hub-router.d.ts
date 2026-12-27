@@ -1,5 +1,5 @@
 import type { InlineKeyboard, TelegramCallbackQuery, TelegramMessage } from '../telegram-client.js';
-import { type ConnectorStatus, type HubAction, type HubState, type MeshSessionRow, type StoredInteraction } from './protocol.js';
+import { type ConnectorMedia, type ConnectorStatus, type HubAction, type HubState, type MeshSessionRow, type StoredInteraction } from './protocol.js';
 /** Deterministic short callback token for a Hub action. */
 export declare function actionToken(action: HubAction): string;
 /** Look up the interaction named by a callback marker. */
@@ -49,6 +49,12 @@ export type HubMessageAction = {
     readonly sessionId: string;
     readonly threadId: number;
     readonly text: string;
+} | {
+    readonly kind: 'media';
+    readonly nodeId: string;
+    readonly sessionId: string;
+    readonly threadId: number;
+    readonly media: ConnectorMedia;
 } | {
     readonly kind: 'reply';
     readonly callRef: string;

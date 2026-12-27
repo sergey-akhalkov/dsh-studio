@@ -126,6 +126,36 @@ export interface ConnectorCreateResult {
   readonly sessionId: string
 }
 
+/** One Telegram media payload downloaded and admitted by the session's Connector. */
+export interface ConnectorMedia {
+  readonly kind: 'voice' | 'attachment'
+  readonly fileId: string
+  readonly fileName?: string
+  readonly mimeType?: string
+  readonly fileSize?: number
+  readonly duration?: number
+  readonly caption?: string
+}
+
+/** One chunk of an outgoing file sent from a Connector to the active Hub. */
+export interface HubFileShareChunk {
+  readonly transferId: string
+  readonly sessionId: string
+  readonly name: string
+  readonly mimeType?: string
+  readonly caption?: string
+  readonly index: number
+  readonly totalChunks: number
+  readonly totalBytes: number
+  readonly data: string
+}
+
+/** Hub receipt for a file-share chunk; the final chunk carries the Telegram message id. */
+export interface HubFileShareResult {
+  readonly done: boolean
+  readonly messageId?: number
+}
+
 /** Result of a prompt admission. */
 export interface ConnectorPromptResult {
   readonly accepted: true
@@ -156,6 +186,7 @@ export const CONNECTOR_METHODS = [
 /** RPC methods served by the active Hub. */
 export const HUB_METHODS = [
   'hub.events',
+  'hub.fileShare',
   'hub.interactionReport',
   'hub.interactionPoll',
   'hub.interactionClose',

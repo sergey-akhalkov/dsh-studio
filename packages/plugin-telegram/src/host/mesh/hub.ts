@@ -9,12 +9,14 @@ import {
   stripTelegramHtml,
   trimFormattedHtml,
 } from '../format.js'
+import { MAX_OUTBOUND_FILE_BYTES, sanitizeFileName } from '../media.js'
 import type { BridgeLogger } from '../surfaces.js'
 import {
   type InlineKeyboard,
   type TelegramCallbackQuery,
   type TelegramChatMember,
   TelegramError,
+  type TelegramFileUpload,
   type TelegramMessage,
   type TelegramUpdate,
 } from '../telegram-client.js'
@@ -37,11 +39,13 @@ import {
 import { DRAFT_KEY, describeAnswer, type HubStateMachine, renderInteractionCard } from './model.js'
 import {
   type ConnectorEvent,
+  type ConnectorMedia,
   type ConnectorPromptResult,
   type ConnectorStatus,
   type HubAction,
   type HubAttention,
   type HubCommand,
+  type HubFileShareResult,
   type HubOutboxItem,
   type HubState,
   type HubTopic,
@@ -90,7 +94,12 @@ export interface HubProposer {
 
 /** Authenticated peer RPC; calls to the local node are routed in-process by the runtime. */
 export interface HubPeers {
-  call<T>(nodeId: string, method: string, params: unknown): Promise<T>
+  call<T>(
+    nodeId: string,
+    method: string,
+    params: unknown,
+    options?: { readonly timeoutMs?: number },
+  ): Promise<T>
   nodeIds(): readonly string[]
   readonly localNodeId: string
 }
@@ -114,6 +123,7 @@ export interface HubTelegram {
       readonly parseMode?: 'HTML'
     },
   ): Promise<TelegramMessage>
+  sendFile?(chatId: number, file: TelegramFileUpload): Promise<TelegramMessage>
   editMessageText(
     chatId: number,
     messageId: number,
@@ -157,6 +167,25 @@ interface RetryState {
   readonly attempts: number
   readonly nextAt: number
 }
+
+interface PendingFileShare {
+  readonly sessionId: string
+  readonly title?: string
+  readonly name: string
+  readonly mimeType?: string
+  readonly caption?: string
+  readonly totalChunks: number
+  readonly totalBytes: number
+  readonly threadId: number
+  readonly chunks: (Buffer | undefined)[]
+  lastActivityAt: number
+}
+
+const MAX_FILE_SHARE_CHUNKS = 200
+const MAX_FILE_SHARE_RAW_CHUNK = 512 * 1024
+const PENDING_FILE_SHARE_TTL_MS = 5 * 60_000
+const MAX_PENDING_FILE_SHARES = 8
+const MAX_PENDING_FILE_SHARE_BYTES = 128 * 1024 * 1024
 
 function errorCode(error: unknown): string | undefined {
   if (typeof error === 'object' && error !== null && 'code' in error) {
@@ -224,6 +253,7 @@ export class Hub {
   private readonly acceptedTurnEnds = new Map<string, number>()
   private readonly notifiedTurnEnds = new Map<string, number>()
   private readonly ownerPromptMessages = new Map<string, number[]>()
+  private readonly pendingFileShares = new Map<string, PendingFileShare>()
   private silentBacklogPruned = false
   private topicTitlesRefreshing = false
   private lastTopicTitleRefreshAt = 0
@@ -284,6 +314,7 @@ export class Hub {
   stop(): void {
     this.stopping = true
     this.running = false
+    this.pendingFileShares.clear()
     for (const controller of this.activePolls)
       controller.abort(new LeaderFencedError('hub stopped'))
     this.activePolls.clear()
@@ -349,6 +380,7 @@ export class Hub {
   private async workLoop(): Promise<void> {
     while (this.running && !this.stopping) {
       let worked = false
+      if (this.pendingFileShares.size > 0) this.prunePendingFileShares()
       try {
         if (this.active()) {
           this.assertActive()
@@ -393,6 +425,7 @@ export class Hub {
     if (lease === undefined) throw new LeaderFencedError()
     const token = `${lease.term}:${lease.epoch}`
     if (this.recoveredToken === token) return
+    this.pendingFileShares.clear()
     await this.propose({
       type: 'outbox.recover',
       nodeId: this.options.nodeId,
@@ -482,8 +515,13 @@ export class Hub {
     )
   }
 
-  private async connectorCall<T>(nodeId: string, method: string, params: unknown): Promise<T> {
-    return await this.options.peers.call<T>(nodeId, method, params)
+  private async connectorCall<T>(
+    nodeId: string,
+    method: string,
+    params: unknown,
+    options?: { readonly timeoutMs?: number },
+  ): Promise<T> {
+    return await this.options.peers.call<T>(nodeId, method, params, options)
   }
 
   /** Fetch peer status and sessions concurrently; offline machines remain visible as offline. */
@@ -930,7 +968,7 @@ export class Hub {
         if (this.state.boundChatId === this.options.chatId) {
           await this.enqueueMessage(
             `unsupported:${update.update_id}`,
-            'Only text messages and inline buttons are supported by this Hub.',
+            'Only text, media in a session topic, and inline buttons are supported by this Hub.',
             {
               priority: 1,
               ...(message.message_thread_id === undefined
@@ -952,6 +990,8 @@ export class Hub {
         return await this.handleNew(update, typed)
       case 'prompt':
         return await this.handlePrompt(update, typed.nodeId, typed.sessionId, typed.text)
+      case 'media':
+        return await this.handleMedia(update, typed.nodeId, typed.sessionId, typed.media)
       case 'stop':
         return await this.handleStop(update, typed.nodeId, typed.sessionId, typed.threadId)
       case 'reply':
@@ -1190,11 +1230,34 @@ export class Hub {
     sessionId: string,
     text: string,
   ): Promise<void> {
-    const result = await this.connectorCall<ConnectorPromptResult>(nodeId, 'connector.prompt', {
-      requestId: requestBase(update, 'mesh-prompt'),
-      sessionId,
-      text,
-    })
+    await this.deliverPrompt(update, nodeId, sessionId, { text })
+  }
+
+  private async handleMedia(
+    update: TelegramUpdate,
+    nodeId: string,
+    sessionId: string,
+    media: ConnectorMedia,
+  ): Promise<void> {
+    await this.deliverPrompt(update, nodeId, sessionId, { media })
+  }
+
+  private async deliverPrompt(
+    update: TelegramUpdate,
+    nodeId: string,
+    sessionId: string,
+    payload: { readonly text?: string; readonly media?: ConnectorMedia },
+  ): Promise<void> {
+    const result = await this.connectorCall<ConnectorPromptResult>(
+      nodeId,
+      'connector.prompt',
+      {
+        requestId: requestBase(update, 'mesh-prompt'),
+        sessionId,
+        ...payload,
+      },
+      payload.media === undefined ? undefined : { timeoutMs: 180_000 },
+    )
     const messageId = update.message?.message_id
     if (messageId !== undefined) {
       if (result.outcome === 'delivered') {
@@ -1239,6 +1302,175 @@ export class Hub {
         threadId,
       },
     )
+  }
+
+  private prunePendingFileShares(): void {
+    const cutoff = this.now() - PENDING_FILE_SHARE_TTL_MS
+    for (const [key, share] of this.pendingFileShares) {
+      if (share.lastActivityAt < cutoff) this.pendingFileShares.delete(key)
+    }
+  }
+
+  /** Assemble one chunked outgoing file on the active Hub and deliver it through the lease gate. */
+  private async receiveFileShare(
+    from: string,
+    p: Record<string, unknown>,
+  ): Promise<HubFileShareResult> {
+    if (
+      this.state.boundChatId !== this.options.chatId ||
+      this.state.boundOwnerId !== this.options.ownerId ||
+      !(await this.prepareAudience())
+    ) {
+      throw new MeshRpcError('not-ready', 'Hub is not bound or the audience is not verified')
+    }
+    this.prunePendingFileShares()
+    const transferId = p.transferId
+    const sessionId = p.sessionId
+    const index = p.index
+    const totalChunks = p.totalChunks
+    const totalBytes = p.totalBytes
+    if (
+      typeof transferId !== 'string' ||
+      !/^[A-Za-z0-9._-]{8,80}$/.test(transferId) ||
+      typeof sessionId !== 'string' ||
+      sessionId.length === 0 ||
+      sessionId.length > 200 ||
+      typeof index !== 'number' ||
+      !Number.isSafeInteger(index) ||
+      typeof totalChunks !== 'number' ||
+      !Number.isSafeInteger(totalChunks) ||
+      totalChunks < 1 ||
+      totalChunks > MAX_FILE_SHARE_CHUNKS ||
+      typeof totalBytes !== 'number' ||
+      !Number.isSafeInteger(totalBytes) ||
+      totalBytes < 0 ||
+      totalBytes > MAX_OUTBOUND_FILE_BYTES ||
+      index < 0 ||
+      index >= totalChunks
+    ) {
+      throw new MeshRpcError('bad-request', 'invalid file transfer metadata')
+    }
+    const name = sanitizeFileName(typeof p.name === 'string' ? p.name : '', '')
+    if (name === '') throw new MeshRpcError('bad-request', 'invalid file name')
+    const mimeType =
+      p.mimeType === undefined
+        ? undefined
+        : typeof p.mimeType === 'string' && p.mimeType.length <= 120
+          ? p.mimeType
+          : undefined
+    if (p.mimeType !== undefined && mimeType === undefined) {
+      throw new MeshRpcError('bad-request', 'invalid file media type')
+    }
+    const caption =
+      p.caption === undefined
+        ? undefined
+        : typeof p.caption === 'string' && [...p.caption].length <= 1024
+          ? p.caption
+          : undefined
+    if (p.caption !== undefined && caption === undefined) {
+      throw new MeshRpcError('bad-request', 'invalid file caption')
+    }
+    if (typeof p.data !== 'string') throw new MeshRpcError('bad-request', 'missing file chunk')
+    const bytes = Buffer.from(p.data, 'base64')
+    if (bytes.byteLength > MAX_FILE_SHARE_RAW_CHUNK || bytes.toString('base64') !== p.data) {
+      throw new MeshRpcError('bad-request', 'invalid file chunk encoding')
+    }
+    const key = `${from}\u0000${transferId}`
+    let share = this.pendingFileShares.get(key)
+    if (share === undefined) {
+      if (index !== 0) throw new MeshRpcError('bad-request', 'file transfer has no beginning')
+      let pendingBytes = 0
+      for (const pending of this.pendingFileShares.values()) pendingBytes += pending.totalBytes
+      if (
+        this.pendingFileShares.size >= MAX_PENDING_FILE_SHARES ||
+        pendingBytes + totalBytes > MAX_PENDING_FILE_SHARE_BYTES
+      ) {
+        throw new MeshRpcError('not-ready', 'too many pending file transfers')
+      }
+      const existingTopic = this.state.topics[topicKey(from, sessionId)]
+      let threadId: number
+      if (existingTopic !== undefined) {
+        threadId = existingTopic.threadId
+      } else {
+        let rows: readonly MeshSessionRow[]
+        try {
+          const listed = await withTimeout(
+            this.connectorCall<{ readonly sessions: readonly MeshSessionRow[] }>(
+              from,
+              'connector.list',
+              {},
+              { timeoutMs: 3500 },
+            ),
+            5000,
+          )
+          rows = listed.sessions
+        } catch (error) {
+          throw new MeshRpcError(
+            'not-ready',
+            `cannot verify the session on ${from}: ${shortError(error)}`,
+          )
+        }
+        const row = rows.find((item) => item.sessionId === sessionId)
+        if (row === undefined || row.archived) {
+          throw new MeshRpcError(
+            'bad-request',
+            'file sharing requires a live root session on its machine',
+          )
+        }
+        const topic = await this.ensureTopic(from, sessionId, row.title)
+        threadId = topic.threadId
+      }
+      share = {
+        sessionId,
+        name,
+        ...(mimeType === undefined ? {} : { mimeType }),
+        ...(caption === undefined ? {} : { caption }),
+        totalChunks,
+        totalBytes,
+        threadId,
+        chunks: new Array<Buffer | undefined>(totalChunks).fill(undefined),
+        lastActivityAt: this.now(),
+      }
+      this.pendingFileShares.set(key, share)
+    } else if (
+      share.sessionId !== sessionId ||
+      share.name !== name ||
+      share.totalChunks !== totalChunks ||
+      share.totalBytes !== totalBytes ||
+      share.mimeType !== mimeType ||
+      share.caption !== caption
+    ) {
+      throw new MeshRpcError('bad-request', 'file transfer metadata changed')
+    }
+    if (share.chunks[index] !== undefined) {
+      throw new MeshRpcError('bad-request', 'duplicate file chunk')
+    }
+    const received = share.chunks.reduce((sum, chunk) => sum + (chunk?.byteLength ?? 0), 0)
+    if (received + bytes.byteLength > share.totalBytes) {
+      throw new MeshRpcError('bad-request', 'file chunks exceed the declared size')
+    }
+    share.chunks[index] = bytes
+    share.lastActivityAt = this.now()
+    if (share.chunks.some((chunk) => chunk === undefined)) return { done: false }
+    if (received + bytes.byteLength !== share.totalBytes) {
+      this.pendingFileShares.delete(key)
+      throw new MeshRpcError('bad-request', 'file chunks do not match the declared size')
+    }
+    this.pendingFileShares.delete(key)
+    const sendFile = this.options.telegram.sendFile
+    if (sendFile === undefined) {
+      throw new MeshRpcError('not-ready', 'this Telegram client cannot upload files')
+    }
+    const message = await this.gated(() =>
+      sendFile.call(this.options.telegram, this.options.chatId, {
+        name: share.name,
+        bytes: Buffer.concat(share.chunks as Buffer[]),
+        ...(share.mimeType === undefined ? {} : { mimeType: share.mimeType }),
+        ...(share.caption === undefined ? {} : { caption: share.caption }),
+        threadId: share.threadId,
+      }),
+    )
+    return { done: true, messageId: message.message_id }
   }
 
   private async handleReply(
@@ -1940,6 +2172,8 @@ export class Hub {
         await this.propose({ type: 'events.ingest', events: kept })
         return { accepted: events.map((event) => event.id) }
       }
+      case 'hub.fileShare':
+        return await this.receiveFileShare(from, p)
       case 'hub.heartbeat':
         return { ok: true, nodeId: this.options.nodeId, term: this.term }
       case 'hub.typing': {

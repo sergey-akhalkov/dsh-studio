@@ -2,7 +2,10 @@ import { type ApprovalOutcomeLike, type ApprovalRequestLike, type AskUserQuestio
 import { type InteractionDecision } from './protocol.js';
 /** Minimal RPC surface needed by a Connector: calls always target the active Hub. */
 export interface HubRpc {
-    call<T>(method: string, params: unknown): Promise<T>;
+    call<T>(method: string, params: unknown, options?: {
+        readonly timeoutMs?: number;
+        readonly signal?: AbortSignal;
+    }): Promise<T>;
 }
 export interface ConnectorInteractionsOptions {
     readonly hub: HubRpc;

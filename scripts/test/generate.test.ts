@@ -385,6 +385,31 @@ describe('setup manifest', () => {
     ).toBe(false)
   })
 
+  it('hoists the Ogg Opus decoder without vendoring its minified binaries', () => {
+    const files = computeGenerated(
+      [
+        {
+          pkg: workspacePackage('@dsh-studio/plugin-telegram', {
+            dependencies: { 'ogg-opus-decoder': '1.6.0' },
+          }),
+          rows: [{ id: 'dsh-studio-telegram', name: '@dsh-studio/plugin-telegram' }],
+        },
+      ],
+      [],
+      '0.1.0',
+      VERSIONS,
+    )
+    const manifest = JSON.parse(
+      files.get(SETUP_MANIFEST_FILE)?.toString() ?? '{}',
+    ) as PackageManifest
+    expect(manifest.dependencies?.['ogg-opus-decoder']).toBe('1.6.0')
+    expect(
+      [...files.keys()].some((path) =>
+        path.replaceAll('\\', '/').includes('node_modules/ogg-opus-decoder/'),
+      ),
+    ).toBe(false)
+  })
+
   it('changes when the plugin set changes, so drift cannot go unnoticed', () => {
     const single = buildSetupManifest([plugin('@dsh-studio/plugin-a')], '0.1.0', VERSIONS)
     const double = buildSetupManifest(

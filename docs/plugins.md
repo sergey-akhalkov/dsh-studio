@@ -146,8 +146,11 @@ and carries its documented defaults in the fragment row. Its behavior is documen
 private Telegram forum group with a topic per root session. It mirrors streamed assistant messages
 and error notices, echoes each direct GUI prompt once as a quoted `You:` message, carries actionable
 question and approval messages, and provides unified `/machines`, `/sessions`, the `/new` picker,
-`/stop`, and `/inbox` across machines. Assistant Markdown is rendered as Telegram HTML with ordered
-splitting and a plain-text fallback. The setup bundle enables `dsh-studio-telegram`; a profile patch
+`/stop`, and `/inbox` across machines. Voice notes and files sent in a session topic become normal
+user prompts (voice through the built-in speech service, files through DSH attachments), and the
+agent can share GIFs, HTML, and other artifacts back with `telegram_send_file`. Assistant Markdown
+is rendered as Telegram HTML with ordered splitting and a plain-text fallback. The setup bundle
+enables `dsh-studio-telegram`; a profile patch
 with the machine-local token, owner id, group id, and optional `instanceId` starts automatic LAN
 mesh, while an enabled row without credentials only advertises itself as joinable. The configured
 Hub scans the LAN for PCs with the enabled plugin and offers them to the owner as Telegram buttons.

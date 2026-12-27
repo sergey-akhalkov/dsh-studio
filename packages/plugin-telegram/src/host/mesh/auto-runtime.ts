@@ -36,6 +36,10 @@ export interface AutoMeshDeps {
   readonly sessionQuery?: MeshRuntimeOptions['sessionQuery']
   readonly workspaceRegistry?: MeshRuntimeOptions['workspaceRegistry']
   readonly agentPresets?: MeshRuntimeOptions['agentPresets']
+  readonly media?: MeshRuntimeOptions['media']
+  readonly fileUploads?: MeshRuntimeOptions['fileUploads']
+  readonly speechToText?: MeshRuntimeOptions['speechToText']
+  readonly services?: MeshRuntimeOptions['services']
   readonly telegram?: MeshRuntimeOptions['telegram']
   readonly logger?: BridgeLogger
 }

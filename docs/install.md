@@ -172,6 +172,8 @@ installer selects them; the setup bundle does not duplicate their rows or add th
 - **Terminal** — `@deepseek-ai/dsh-experimental-terminal-bundle`
 - **Change requests & worktrees** — `@deepseek-ai/dsh-experimental-forge-bundle`
 - **Conversation-following titles** — `@deepseek-ai/dsh-experimental-session-titles-bundle`
+- **Voice Input** — `@deepseek-ai/dsh-experimental-voice-input-bundle` (speech recognition used by
+  Telegram voice notes, with the DeepSeek cloud provider preferred when credentials exist)
 
 ### Native Codex bundle
 

@@ -314,6 +314,32 @@ export const INVENTORY = {
             "risk": "The Hindsight export decompresses with it; a regression breaks memory import."
         },
         {
+            "id": "ogg-opus-decoder",
+            "name": "ogg-opus-decoder",
+            "usedBy": "Telegram",
+            "group": "bundled",
+            "shape": "release",
+            "pinned": "1.6.0",
+            "source": {
+                "kind": "npm",
+                "package": "ogg-opus-decoder"
+            },
+            "owner": {
+                "document": "packages/plugin-telegram/package.json",
+                "field": "dependencies"
+            },
+            "update": {
+                "class": "edit",
+                "command": "Edit the `ogg-opus-decoder` pin to {target} in `packages/plugin-telegram/package.json`, then run `pnpm install`",
+                "followUp": [
+                    "Set the `ogg-opus-decoder` entry in `packages/plugin-dependencies/dependencies.yml` to `{target}` before regenerating.",
+                    "Run `pnpm build`, `pnpm gen`, and `pnpm validate:repo`.",
+                    "Run the Telegram media suite and verify a real voice note decodes to 16 kHz WAV."
+                ]
+            },
+            "risk": "Telegram voice notes require OGG/Opus decoding into the WAV format accepted by DSH speech recognition; a broken decoder refuses voice input."
+        },
+        {
             "id": "yaml",
             "name": "yaml",
             "usedBy": "Backlog",
