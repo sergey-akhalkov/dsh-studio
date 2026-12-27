@@ -35,9 +35,9 @@ remains unverified; it does not mark the change archived or release-ready.
 - `tsc -p tsconfig.check.json --noEmit`, `node scripts/build.ts`, `node scripts/generate.ts`,
   `node scripts/generate.ts --check`, `node scripts/validate-repo.ts`.
 - `validate:composition`, `dogfood` and `validate:installer` passed on the stabilized release tree for
-  `v11.0.0-rc56`; CI `versions`, `validate`, `gate`, `publish`, `release` and `close-issues` jobs passed,
-  and tag `v11.0.0-rc56`, its GitHub Release and the Pages market index were verified. Earlier rc54 also had
-  green validators and CI.
+  `v11.0.0-rc58`; CI `versions`, `validate`, `gate`, `publish`, `release` and `close-issues` jobs passed,
+  and tag `v11.0.0-rc58`, its GitHub Release and the Pages market index were verified. Earlier rc54/rc56
+  also had green validators and CI.
 - Disposable WinForms window checks: real `gfxcapture` + FFV1 capture, packaged gifski finalization, and
   moving/static 2 s GIF outputs. Real `NativeEncoder` check on a 24 fps synthetic stage produced 720×576,
   48 image blocks, 2000 ms, 1,843,088 bytes at quality 100 (accepted first attempt). These are not
@@ -104,6 +104,29 @@ The following rc56 takes were recorded before the native-window change. Their 72
 - Both takes were saved in the DSH workspace under `.dsh/design/recordings/<id>/recording.gif` and
   `recording.json`; the public links are local evidence only and do not authorize publication.
 
+## Live native-window DSH acceptance (2026-12-27, rc58)
+
+- Environment: Windows 11 Pro 10.0.26300, AMD64; DSH Desktop 0.4.0-rc.1; setup and recorder plugin
+  `11.0.0-rc58` installed in the live profile via `plugin_manager` from release commit `0d54a8495` without
+  restart; packaged FFmpeg and gifski `1.34.0`.
+- The live Configure page showed **Output size: Window size (native)** with fixed width `720` and height
+  `576` disabled/fallback, weight `20`, frame rate `24`, max duration empty. Selecting **Specify resolution**
+  enabled width/height; saving wrote `outputSizeMode: fixed` with `720×576` and the next take
+  (`0d415703-b027-4b64-961e-58de103770a1`, request `rc58-fixed-720-20261227`) saved `720×576`, 24 fps,
+  8460 ms, 200 image blocks, 669,668 bytes, quality 100 first, with metadata `sourceWidth: 1718`,
+  `sourceHeight: 1391` and `captureMethod: "wgc-dsh-window"`. Clearing the override back to native removed the
+  recorder row from the profile patch, restoring setup defaults.
+- Default native take (`908e42b0-5cb0-447a-88b8-b48f2afca0f1`, request `rc58-native-readable-20261227`)
+  saved `recording.gif` at **1718×1390**, 24 fps, 9500 ms, 228 image blocks, **2,295,987 bytes**, quality 100
+  accepted first attempt. Metadata reported `sourceWidth: 1718`, `sourceHeight: 1391`, 228 logical frames,
+  `maxOutputBytes: 20000000`, `pluginVersion: "11.0.0-rc58"` and measured cadence 23.97 fps with a 180.4 ms
+  max gap; the take was retained.
+- Visually inspecting the saved native GIF at its saved size shows readable DSH content: chat message text in
+  the main pane, session labels in the left sidebar, and the preview panel are legible. Independent Pillow
+  decoding confirmed `(1718, 1390)`, 228 frames, 9500 ms for the native GIF and `(720, 576)`, 200 frames,
+  8460 ms for the fixed take. The native GIF was not upscaled from the 360 px preview. The whole DSH window is
+  recorded, so chat/sidebar privacy guidance is documented and the skill requires keeping secrets out of view.
+
 ## Explicitly unverified / remaining
 
 - Full Windows acceptance matrix with a throwaway profile: DPI/zoom variants, multi-session isolation,
@@ -122,7 +145,7 @@ capture-border retention (`display_border=1` with client-area `capture_border=0`
 admission and synthetic leading black-frame trimming.
 The remaining unchecked items are deliberately not claimed: the full throwaway-profile Windows
 acceptance matrix, protected/minimized capture, multi-session/DPI coverage, and release
-signing/licensing review. Live DSH Desktop composition, packaged runtime capture/encoding, settings save and
-clear behavior, 720×576/24 fps decoding, pointer motion, and in-process live-profile rollout are now verified
-as recorded above.
+signing/licensing review. Live DSH Desktop composition, packaged runtime capture/encoding, native full-window
+capture, readable 1718×1390 DSH text at 24 fps, settings mode switching/save/restore, and in-process
+live-profile rollout are now verified as recorded above.
 This is an implementation review, not an archive.
