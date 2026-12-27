@@ -68,6 +68,9 @@ interface RecordingRecord {
   durationMs: number
 }
 
+const TERMINAL_CACHE_MS = 15 * 60_000
+const MAX_TERMINAL_RECORDS = 128
+
 function ownerOf(exec: ToolRunContextLike): { ownerId: string; workspace?: string } {
   const agent = exec?.agent as
     | { id?: string; session?: { id?: string; header?: { cwd?: string } } }
@@ -110,6 +113,7 @@ export class RecordingManager {
 
   async #start(args: RecordingToolArgs, exec: ToolRunContextLike): Promise<RecordingView> {
     if (this.#disposed) throw new RecorderError('plugin_disposed', 'Recorder plugin is disposed.')
+    this.#prune(this.#now())
     if (
       typeof args.requestId !== 'string' ||
       args.requestId.trim() === '' ||
@@ -305,6 +309,7 @@ export class RecordingManager {
     await this.#stopCapture(record)
     record.cleanup.push(...(await discardStaging(record.paths)))
     record.finishedAt = this.#now()
+    this.#prune(this.#now())
     return this.#view(record)
   }
 
@@ -420,6 +425,7 @@ export class RecordingManager {
           attempts: encoded.attempts,
         },
       }
+      this.#prune(this.#now())
       return record.view
     } catch (error) {
       await this.#fail(record, errorView(error))
@@ -435,6 +441,7 @@ export class RecordingManager {
     await this.#stopCapture(record)
     record.cleanup.push(...(await discardStaging(record.paths)))
     record.finishedAt = this.#now()
+    this.#prune(this.#now())
   }
 
   async #stopCapture(
@@ -664,6 +671,24 @@ export class RecordingManager {
     return [...this.#records.values()].filter((item) =>
       ['starting', 'recording', 'finalizing'].includes(item.state),
     )
+  }
+
+  #prune(now: number): void {
+    const terminal = [...this.#records.values()]
+      .filter(
+        (item) => item.state === 'saved' || item.state === 'cancelled' || item.state === 'failed',
+      )
+      .sort((a, b) => (a.finishedAt ?? a.createdAt) - (b.finishedAt ?? b.createdAt))
+    let excess = this.#records.size - MAX_TERMINAL_RECORDS
+    for (const record of terminal) {
+      const expired = now - (record.finishedAt ?? record.createdAt) > TERMINAL_CACHE_MS
+      if (excess <= 0 && !expired) continue
+      this.#records.delete(record.id)
+      for (const [key, request] of this.#requests) {
+        if (request.recordingId === record.id) this.#requests.delete(key)
+      }
+      excess -= 1
+    }
   }
 
   #owned(recordingId: string, ownerId: string): RecordingRecord | undefined {

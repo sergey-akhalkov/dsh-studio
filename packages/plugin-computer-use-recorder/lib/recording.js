@@ -6,6 +6,8 @@ import { buildCaptureArgs, probeStageDurationMs } from './media.js';
 import { choosePreview, eligiblePreviews, previewHealthy, samePreview, } from './preview.js';
 import { qualifyRuntime } from './runtime.js';
 import { discardStaging, newRecordingId, prepareRecordingDirs, publishRecording, recordingPaths, recoverAbandonedStaging, writeMetadata, } from './storage.js';
+const TERMINAL_CACHE_MS = 15 * 60_000;
+const MAX_TERMINAL_RECORDS = 128;
 function ownerOf(exec) {
     const agent = exec?.agent;
     const ownerId = String(agent?.id ?? agent?.session?.id ?? '');
@@ -44,6 +46,7 @@ export class RecordingManager {
     async #start(args, exec) {
         if (this.#disposed)
             throw new RecorderError('plugin_disposed', 'Recorder plugin is disposed.');
+        this.#prune(this.#now());
         if (typeof args.requestId !== 'string' ||
             args.requestId.trim() === '' ||
             args.requestId.length > 128) {
@@ -223,6 +226,7 @@ export class RecordingManager {
         await this.#stopCapture(record);
         record.cleanup.push(...(await discardStaging(record.paths)));
         record.finishedAt = this.#now();
+        this.#prune(this.#now());
         return this.#view(record);
     }
     async #finalize(record) {
@@ -321,6 +325,7 @@ export class RecordingManager {
                     attempts: encoded.attempts,
                 },
             };
+            this.#prune(this.#now());
             return record.view;
         }
         catch (error) {
@@ -339,6 +344,7 @@ export class RecordingManager {
         await this.#stopCapture(record);
         record.cleanup.push(...(await discardStaging(record.paths)));
         record.finishedAt = this.#now();
+        this.#prune(this.#now());
     }
     async #stopCapture(record) {
         if (!record.process)
@@ -541,6 +547,23 @@ export class RecordingManager {
     }
     #active() {
         return [...this.#records.values()].filter((item) => ['starting', 'recording', 'finalizing'].includes(item.state));
+    }
+    #prune(now) {
+        const terminal = [...this.#records.values()]
+            .filter((item) => item.state === 'saved' || item.state === 'cancelled' || item.state === 'failed')
+            .sort((a, b) => (a.finishedAt ?? a.createdAt) - (b.finishedAt ?? b.createdAt));
+        let excess = this.#records.size - MAX_TERMINAL_RECORDS;
+        for (const record of terminal) {
+            const expired = now - (record.finishedAt ?? record.createdAt) > TERMINAL_CACHE_MS;
+            if (excess <= 0 && !expired)
+                continue;
+            this.#records.delete(record.id);
+            for (const [key, request] of this.#requests) {
+                if (request.recordingId === record.id)
+                    this.#requests.delete(key);
+            }
+            excess -= 1;
+        }
     }
     #owned(recordingId, ownerId) {
         const record = this.#records.get(recordingId);

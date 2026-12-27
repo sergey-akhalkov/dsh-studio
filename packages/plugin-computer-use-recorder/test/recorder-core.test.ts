@@ -258,6 +258,9 @@ async function makeHarness(
     spawnCalls,
     agent,
     getEncoderRequest: () => encoderRequest,
+    advance: (ms: number) => {
+      now += ms
+    },
   }
 }
 
@@ -354,12 +357,25 @@ describe('RecordingManager lifecycle', () => {
     )
     expect(repeated.recordingId).toBe(started.recordingId)
     await expect(
+      harness.manager.execute(
+        { operation: 'start', requestId: 'req-1', target: 'other-preview' },
+        { agent: harness.agent },
+      ),
+    ).rejects.toThrow(/different arguments/)
+    await expect(
       harness.manager.execute({ operation: 'start', requestId: 'req-2' }, { agent: harness.agent }),
     ).rejects.toThrow(/already has an active recording/)
-    const stopped = await harness.manager.execute(
-      { operation: 'stop', recordingId: started.recordingId },
-      { agent: harness.agent },
-    )
+    const [stopped, concurrentStop] = await Promise.all([
+      harness.manager.execute(
+        { operation: 'stop', recordingId: started.recordingId },
+        { agent: harness.agent },
+      ),
+      harness.manager.execute(
+        { operation: 'stop', recordingId: started.recordingId },
+        { agent: harness.agent },
+      ),
+    ])
+    expect(concurrentStop).toEqual(stopped)
     expect(stopped.state).toBe('saved')
     expect(stopped.output?.gif).toContain(join('.dsh', 'design', 'recordings'))
     const metadata = JSON.parse(await readFile(stopped.output!.metadata!, 'utf8'))
@@ -505,6 +521,59 @@ describe('RecordingManager lifecycle', () => {
         ),
       ),
     ).rejects.toThrow()
+  })
+
+  it('evicts terminal results after the retention window while preserving active records', async () => {
+    const harness = await makeHarness()
+    const first = await harness.manager.execute(
+      { operation: 'start', requestId: 'old' },
+      { agent: harness.agent },
+    )
+    const saved = await harness.manager.execute(
+      { operation: 'stop', recordingId: first.recordingId },
+      { agent: harness.agent },
+    )
+    expect(saved.state).toBe('saved')
+    harness.advance(16 * 60_000)
+    const second = await harness.manager.execute(
+      { operation: 'start', requestId: 'new' },
+      { agent: harness.agent },
+    )
+    const oldStatus = await harness.manager.execute(
+      { operation: 'status', recordingId: first.recordingId },
+      { agent: harness.agent },
+    )
+    expect(oldStatus.error?.code).toBe('access_denied')
+    expect(second.state).toBe('recording')
+    await harness.manager.execute(
+      { operation: 'cancel', recordingId: second.recordingId },
+      { agent: harness.agent },
+    )
+  })
+
+  it('rejects capacity overflow without disturbing the active recording', async () => {
+    const harness = await makeHarness({ maxConcurrentRecordings: 1 })
+    const started = await harness.manager.execute(
+      { operation: 'start', requestId: 'first' },
+      { agent: harness.agent },
+    )
+    const secondAgent = {
+      id: 'session-2',
+      session: { id: 'session-2', header: { cwd: harness.workspace } },
+    } as never
+    await expect(
+      harness.manager.execute({ operation: 'start', requestId: 'second' }, { agent: secondAgent }),
+    ).rejects.toThrow(/Host recording limit/)
+    const status = await harness.manager.execute(
+      { operation: 'status', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    expect(status.state).toBe('recording')
+    const saved = await harness.manager.execute(
+      { operation: 'stop', recordingId: started.recordingId },
+      { agent: harness.agent },
+    )
+    expect(saved.state).toBe('saved')
   })
 
   it.each([
