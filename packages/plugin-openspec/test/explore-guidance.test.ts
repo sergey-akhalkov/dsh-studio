@@ -57,6 +57,10 @@ describe('managed Explore guidance asset', () => {
     expect(guidance).toContain('`<workspace>/.tmp/answers/<slug>.md`')
     expect(guidance).toContain('`<workspace>/.tmp/answers/.am`')
     expect(guidance).toContain('update checks disabled')
+    expect(guidance).toContain('AM_NO_UPDATE_CHECK=1')
+    expect(guidance).toContain('Node.js 20 or newer')
+    expect(guidance).toContain('draft passed by path')
+    expect(guidance).toContain('hidden `#am-source` element')
     expect(guidance).toContain('`--no-open`')
     expect(guidance).toContain(
       'Prototype-authored scripts, event handlers, external resources, network requests, persistence, and real actions are forbidden',
