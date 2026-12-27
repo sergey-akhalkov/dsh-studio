@@ -38,6 +38,11 @@ unminimized DSH `Chrome_WidgetWin` window reported by the Windows locator. The c
 Moving, resizing, changing zoom/DPI, hiding, covering with DSH UI, or revealing caption/close chrome through hover or
 focus invalidates the recording. Chrome is not hidden with injected CSS.
 
+Cadence is verified strictly before admission (at least 24.5 presented frames per second, no presentation gap above
+80 ms, over a sample of at least two seconds). Once recording is admitted, a transient DSH renderer stall (for example
+while the agent turn streams) does not abort the take unless cadence falls below 18 fps or a presentation gap exceeds
+500 ms; finalization applies the same active-take floor. The output timeline remains 25 fps.
+
 The preview source is bounded by its own CSS size (360 px default, 240–720 px range, also constrained by the Desktop
 viewport). The skill asks the operator to enlarge it before recording. The observer does not move, resize or focus the
 preview.

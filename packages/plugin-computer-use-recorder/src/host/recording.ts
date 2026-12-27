@@ -25,6 +25,7 @@ import {
   choosePreview,
   eligiblePreviews,
   previewHealthy,
+  previewRecordingHealthy,
   type SelectedPreview,
   samePreview,
 } from './preview.js'
@@ -350,7 +351,7 @@ export class RecordingManager {
         (record.window !== undefined &&
           !sameWindowGeometry(record.window, finalStored.report.window)) ||
         !finalPreview ||
-        !previewHealthy(finalPreview) ||
+        !previewRecordingHealthy(finalPreview) ||
         (record.preview !== undefined && !samePreview(record.preview, finalPreview))
       ) {
         throw new RecorderError(
@@ -722,7 +723,7 @@ export class RecordingManager {
         return
       }
       const preview = stored.report.previews.find((item) => item.selector === record.targetSelector)
-      if (!preview || !previewHealthy(preview)) {
+      if (!preview || !previewRecordingHealthy(preview)) {
         await this.#fail(record, {
           code: 'preview_changed',
           message:

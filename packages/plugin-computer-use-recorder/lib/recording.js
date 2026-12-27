@@ -3,7 +3,7 @@ import { basename, join } from 'node:path';
 import { CAPTURE_METHOD, FRAME_MS, OUTPUT_FPS, REPORT_LEASE_MS, } from './contracts.js';
 import { errorView, RecorderError } from './errors.js';
 import { buildCaptureArgs, inspectStage } from './media.js';
-import { choosePreview, eligiblePreviews, previewHealthy, samePreview, } from './preview.js';
+import { choosePreview, eligiblePreviews, previewHealthy, previewRecordingHealthy, samePreview, } from './preview.js';
 import { qualifyRuntime } from './runtime.js';
 import { discardStaging, newRecordingId, prepareRecordingDirs, publishRecording, recordingPaths, recoverAbandonedStaging, writeMetadata, } from './storage.js';
 const TERMINAL_CACHE_MS = 15 * 60_000;
@@ -257,7 +257,7 @@ export class RecordingManager {
                 (record.window !== undefined &&
                     !sameWindowGeometry(record.window, finalStored.report.window)) ||
                 !finalPreview ||
-                !previewHealthy(finalPreview) ||
+                !previewRecordingHealthy(finalPreview) ||
                 (record.preview !== undefined && !samePreview(record.preview, finalPreview))) {
                 throw new RecorderError('preview_changed', 'Preview health could not be confirmed before finalization.');
             }
@@ -582,7 +582,7 @@ export class RecordingManager {
                 return;
             }
             const preview = stored.report.previews.find((item) => item.selector === record.targetSelector);
-            if (!preview || !previewHealthy(preview)) {
+            if (!preview || !previewRecordingHealthy(preview)) {
                 await this.#fail(record, {
                     code: 'preview_changed',
                     message: 'The preview is hidden, obscured, changed, hovered, or has insufficient cadence.',

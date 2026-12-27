@@ -23,6 +23,9 @@ export declare const REPORT_LEASE_MS = 1000;
 export declare const MIN_PREFLIGHT_MS = 2000;
 export declare const MIN_PRESENTED_FPS = 24.5;
 export declare const MAX_PRESENTATION_GAP_MS = 80;
+/** Admission stays strict; an active take tolerates brief DSH UI stalls without aborting. */
+export declare const RECORDING_MIN_PRESENTED_FPS = 18;
+export declare const RECORDING_MAX_PRESENTATION_GAP_MS = 500;
 export declare const RUNTIME_MAX_BYTES: number;
 export interface PreviewRect {
     x: number;
