@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-openspec",
-  "version": "11.0.0-rc56",
+  "version": "11.0.0-rc57",
   "description": "OpenSpec spec-driven workflow: a private managed official standalone CLI runtime with DSH child-process exposure, automatic project-context guidance for the official Explore skill, and a read-only right-sidebar panel for changes, capability specs, history and git provenance",
   "license": "MIT",
   "icon": "./icon.svg",
