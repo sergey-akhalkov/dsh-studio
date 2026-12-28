@@ -59,34 +59,43 @@ IDs.
 
 ### Requirement: Effective reviewer resolution and fallback order
 
-The resolver SHALL order candidates with the saved preference first, followed by `codex`, `claude`
-and `subagent`, without duplicates. The effective reviewer MUST be the first registered candidate;
-a missing preferred tool MUST NOT change the saved preference. No candidate means no effective
-reviewer. A valid verdict, including findings, SHALL keep the reviewer; only unavailability or a
+The resolver SHALL order candidates as the saved preference, then `codex`, `claude` and `subagent`,
+without duplicates. The Host-effective reviewer MUST be the first registered candidate; a missing
+preferred tool MUST NOT change the saved preference, and the Host view MUST NOT claim per-session
+callability. A valid verdict, including findings, SHALL keep the reviewer; only unavailability or a
 technical failure before a verdict permits another candidate.
 
 #### Scenario: Default Codex is available
 
 - **WHEN** spec and integration both prefer `codex` and `subagent_codex` is registered
-- **THEN** both resolve to the Codex tool
+- **THEN** both resolve to the Host-effective Codex tool
 
 #### Scenario: External fallback precedes Subagent
 
 - **WHEN** the preference is `codex`, Codex is unavailable and Claude is registered
-- **THEN** the effective reviewer is Claude
-- **AND** when Claude is also unavailable, the effective reviewer is Subagent
+- **THEN** the Host-effective reviewer is Claude
+- **AND** when Claude is also unavailable, the Host-effective reviewer is Subagent
 
 #### Scenario: Saved preference survives a temporary outage
 
 - **WHEN** the saved preference is Claude, Claude is unavailable and Codex is registered
-- **THEN** the effective reviewer is Codex and the saved preference remains Claude
+- **THEN** the Host-effective reviewer is Codex and the saved preference remains Claude
 - **AND** resolving the fallback does not rewrite plugin configuration
 
-#### Scenario: No reviewer is available
+#### Scenario: No reviewer is registered in the Host
 
-- **WHEN** none of the three reviewer tools is registered or callable
-- **THEN** no reviewer is effective, the review remains incomplete and no PASS is written
-- **AND** the lead does not review its own work as a substitute
+- **WHEN** none of the three reviewer tools is registered
+- **THEN** the Host view reports no Host-effective reviewer and the review cannot start
+- **AND** when a review is attempted it remains incomplete with no PASS, and the lead does not
+  review its own work as a substitute
+
+#### Scenario: Host-effective tool is hidden in the session
+
+- **WHEN** the Host registers `subagent_codex` but the current session preset hides it and every
+  fallback tool as well
+- **THEN** the Host view still reports Codex as Host-effective, without claiming it is callable
+- **AND** the guidance reports the review incomplete with no PASS instead of treating the Host view
+  as proof of a completed review
 
 #### Scenario: Findings do not change the reviewer
 
@@ -94,13 +103,34 @@ technical failure before a verdict permits another candidate.
 - **THEN** the author repairs the cause and the same reviewer checks the repair round
 - **AND** the agent does not switch to another reviewer to seek PASS
 
+### Requirement: Reviewer secret redaction
+
+The delivered reviewer guidance SHALL require credentials, tokens, keys and secret values to be
+replaced with synthetic markers before every reviewer call, including Claude and Subagent calls,
+fallback calls and repeated review rounds. It MUST require naming each redacted category without
+exposing the value.
+
+#### Scenario: Non-Codex reviewer receives a request
+
+- **WHEN** work is assigned to Claude or Subagent for review
+- **THEN** the outgoing prompt replaces every credential, token, key and secret value with a
+  synthetic marker
+- **AND** the agent names the redacted categories without repeating their values
+
+#### Scenario: Fallback or repeated round carries changed inputs
+
+- **WHEN** a fallback reviewer starts or a repaired round is sent to a reviewer
+- **THEN** redaction is applied again to the changed inputs and prior findings
+- **AND** no secret value appears in the outgoing request
+
 ### Requirement: Generated reviewer routing in delivered guidance
 
 The plugin SHALL append a generated routing block to loaded `openspec-propose`,
 `openspec-update-change` and `openspec-apply-change` bodies after the static guidance and before
 the adapter note. It MUST name spec, lane and integration reviewers with concrete tools and
 preferred/fallback order from current config, direct fallback on unavailability or technical
-failure, disclose fallback, forbid self-review and forbid PASS for incomplete review.
+failure, disclose fallback, forbid self-review/PASS for incomplete review, and stay at most 2,048
+UTF-8 bytes measured on the block alone.
 
 #### Scenario: Default routing names the concrete tools
 
@@ -129,6 +159,12 @@ failure, disclose fallback, forbid self-review and forbid PASS for incomplete re
 - **THEN** the guidance requires reporting the review as not completed rather than treating a
   lower-priority reviewer as a guaranteed substitute
 - **AND** it forbids self-review and writing PASS
+
+#### Scenario: Routing block stays bounded
+
+- **WHEN** any combination of reviewer preferences is rendered
+- **THEN** the generated routing block alone is at most 2,048 UTF-8 bytes before concatenation
+- **AND** the static delivery guidance keeps its existing 10,240-byte limit
 
 #### Scenario: Guidance applies only to the task skills
 

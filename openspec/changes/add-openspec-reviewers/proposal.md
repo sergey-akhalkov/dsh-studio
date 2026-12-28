@@ -22,9 +22,11 @@ select the reviewer for each review kind.
   only reviewer fields through the Host configuration form.
 - Generate an explicit reviewer-routing block into the delivery guidance delivered with
   `openspec-propose`, `openspec-update-change` and `openspec-apply-change`. Name the concrete tool
-  for each review kind, keep the author/reviewer independence rules, and direct the agent to use the
-  next available fallback on unavailability or technical failure. A reviewer finding never justifies
-  changing the reviewer to seek PASS.
+  for each review kind, keep the author/reviewer independence rules, require secret redaction before
+  every reviewer call including fallback and repeated rounds, and direct the agent to use the next
+  available fallback on unavailability or technical failure. A reviewer finding never justifies
+  changing the reviewer to seek PASS. Keep the generated block within 2,048 UTF-8 bytes measured on
+  the block alone.
 - Add setup-wide defaults that select `codex` for all three review kinds and document the settings,
   fallback, and limits. The read-only rulebook and runtime summary remain available.
 

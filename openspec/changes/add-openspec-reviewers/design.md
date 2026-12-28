@@ -63,15 +63,18 @@ different tool contracts, and Codex/Claude do not accept the generic subagent mo
 
 A pure Host resolver takes the reviewer preferences and a predicate for registered tool names. For
 each kind it returns the ordered candidates without duplicates: the preferred reviewer first, then
-`codex`, `claude`, `subagent`. It reports the preferred reviewer, the first registered candidate
-when any, and whether the effective reviewer differs from the preferred one. If no candidate is
-registered it reports no effective reviewer. The resolver never mutates preferences.
+`codex`, `claude`, `subagent`. It reports the preferred reviewer, the Host-effective reviewer (the
+first registered candidate) when any, and whether that reviewer differs from the preferred one. If
+no candidate is registered it reports no Host-effective reviewer. The resolver never mutates
+preferences.
 
 The settings page obtains this view from the Host with no live session. Availability means the tool
 is registered in the Host at read time; it does not probe login, quota or an Agent preset's tool
 allowlist. If the optional tools service is unavailable, the view reports an unavailable status;
-it must not present an empty list as proof that no reviewer exists. The agent still checks which
-tools it can call in its own session when following the delivered guidance.
+it must not present an empty list as proof that no reviewer exists. Host-effective is observational
+only: the agent still checks which tools it can call in its own session when following the
+delivered guidance. A registered tool hidden by the current preset does not change the Host view,
+but can make the actual review incomplete when no callable fallback exists.
 
 Alternative rejected: inspecting provider packages or running availability probes. Package
 presence is not registration, and a probe would add startup/login side effects and still not prove
@@ -80,10 +83,13 @@ the current Agent can call the tool.
 ### D3. Fallback is a guidance contract, not a scheduler
 
 For each kind the guidance order is the same as D2. On a missing tool or a technical failure before
-a verdict, the agent moves to the next available tool and records the fallback. A valid review
-verdict, including FINDINGS, keeps the same reviewer for the repair round; the reviewer is not
-switched to seek PASS. If no reviewer tool is available or a review cannot be completed, the review
-stays incomplete and no PASS is written; the lead never reviews its own work.
+a verdict, the agent moves to the next available tool and records the fallback. Before every
+reviewer call, including Claude and Subagent, a fallback and repeated rounds, the agent replaces
+credentials, tokens, keys and secret values with synthetic markers and names the redacted
+categories without exposing values. A valid review verdict, including FINDINGS, keeps the same
+reviewer for the repair round; the reviewer is not switched to seek PASS. If no reviewer tool is
+callable or a review cannot be completed, the review stays incomplete and no PASS is written; the
+lead never reviews its own work.
 
 A fallback is reported with the preferred reviewer, the actual reviewer and the reason when they
 differ. The saved preference is never overwritten by a fallback. A hard enforcement service was
@@ -98,9 +104,12 @@ concrete reviewer named by the generated block instead of a generic "fresh revie
 `OpenSpecSkills.get`, for `openspec-propose`, `openspec-update-change` and
 `openspec-apply-change`, append a generated block after the static guidance and before the adapter
 note. The block is built from the current reviewer preferences at each load, names all three review
-kinds with their tool names, and states the fallback, no-self-review and findings rules. It stays
-within a small documented byte bound and contains no availability-dependent tool omission, so a
-session that can call a fallback still receives the full order.
+kinds with their tool names, and states the fallback, secret-redaction, no-self-review and findings
+rules. The generated block MUST be at most 2,048 UTF-8 bytes measured on the block alone, excluding
+the static guidance, adapter note and concatenation separators, for every one of the 27 preference
+combinations. The static asset keeps its existing 10,240-byte cap. The block contains no
+availability-dependent tool omission, so a session that can call a fallback still receives the
+full order.
 
 Explore guidance and the skill catalog descriptions remain unchanged. Material changes to the
 reviewer config take effect on the next skill load or new session; an already loaded skill body is
@@ -130,9 +139,13 @@ profile patch; the config form already owns safe config persistence and conflict
 
 The plugin's own defaults and `packages/setup/defaults.yml` both select `codex` for all three
 kinds. Add the setup row config with only the reviewer preferences; the plugin's schema keeps the
-existing runtime defaults. Regenerate the setup patch and vendored package after the source
-changes, and never hand-edit generated output. Document preferences, tool mapping, fallback,
-availability limits and the fact that `subagent` is not a guaranteed DeepSeek model.
+existing runtime defaults. The plugin manifest lists publishable files explicitly, so add the new
+emitted `lib/config.*` and `lib/reviewers.*` modules to `package.json` `files` before generation.
+Regenerate the setup patch and vendored package after the source changes, and never hand-edit
+generated output. Verify both the built plugin and the vendored setup copy contain every emitted
+Host module and that no package import points at a missing file. Document preferences, tool
+mapping, fallback, availability limits and the fact that `subagent` is not a guaranteed DeepSeek
+model.
 
 ## Risks / Trade-offs
 
