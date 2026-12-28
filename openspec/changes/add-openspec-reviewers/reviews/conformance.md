@@ -1,7 +1,9 @@
 # Conformance
 
-Change `add-openspec-reviewers` at implementation/merge commit `c8ec0c9c9` (merged
-`origin/main` rc67 and fresh-main/human-merge guidance; final plan commit `91a54125f`).
+Change `add-openspec-reviewers` at final commit `197bdb397` (upstream merge `7ddbc1e4e`, including
+code-first docs removal and rc67/fresh-main/human-merge guidance; `197bdb397` additionally fixes
+the upstream observability test that still read the removed `docs/plugins.md`, outside the change's
+reviewer scope).
 
 ## Delta requirements and scenarios
 
@@ -38,7 +40,7 @@ Change `add-openspec-reviewers` at implementation/merge commit `c8ec0c9c9` (merg
 | Reviewer settings preserve read-only rulebook — availability fails | met | `rulebook.test.ts` registry failure tests keep workflows/runtime; `panel.test.ts` unavailable-reviewer section shows error with retry and RulebookSettings passes rulebook to `RulebookView`; existing rulebook render test covers the read-only rulebook. |
 | Reviewer settings preserve read-only rulebook — no side effects | met | `rulebook.test.ts` asserts no runtime acquire/refresh calls; rulebook route only reads typed registry and runtime status; client reads only `fetch(RULES_PATH)` and writes only through explicit Save (`panel.test.ts` Save disabled until change). |
 | Reviewer settings preserve read-only rulebook — no live session | met | `rulebook.test.ts` route tests call `GET /rules` without a session id or workspace and receive 200; the route has no session dependency. |
-| Reviewer settings actual form and save | met | Isolated-host run on the merged final tree (`91a54125f`) against a throwaway `DSH_HOME` with the local setup and Codex provider: the existing OpenSpec row page showed three editable selects, only Codex/Subagent selectable, saved unavailable Claude with Codex fallback; Lane changed from saved Codex to Subagent, Save succeeded with `Reviewer preferences saved.` and refreshed Host-effective routing to `Subagent (subagent)`; see `reviews/gif-evidence.md` and `reviews/reviewer-settings.gif`. |
+| Reviewer settings actual form and save | met | Isolated-host run on the final UI tree (`c39f66921`) against a throwaway `DSH_HOME` with the local setup and Codex provider: the existing OpenSpec row page showed three editable selects; the GIF shows the Lane review dropdown open with only Codex and Subagent (no Claude), and programmatic checks confirmed Codex/Subagent only for every select. Integration showed saved unavailable Claude with Codex fallback; Lane changed from saved Codex to Subagent, Save succeeded with `Reviewer preferences saved.` and refreshed Host-effective routing to `Subagent (subagent)`; the new Subagent tool-route note is visible. See `reviews/gif-evidence.md` and `reviews/reviewer-settings.gif`. |
 
 ## Proposal goals, non-goals and design decisions
 
