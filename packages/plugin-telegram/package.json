@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-telegram",
-  "version": "11.0.0-rc79",
+  "version": "11.0.0-rc80",
   "description": "Telegram LAN mesh for DeepSeek Harness: quiet completion-only delivery with per-topic /verbose streaming, formatted replies, artifact sharing guidance, clustered sessions, questions and approvals, two-way voice and file exchange with elected quorum leadership",
   "license": "MIT",
   "icon": "./icon.svg",
@@ -40,7 +40,7 @@
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "~3.18.5",
-    "@dsh-studio/mesh-core": "11.0.0-rc79",
+    "@dsh-studio/mesh-core": "11.0.0-rc80",
     "ogg-opus-decoder": "1.6.0"
   },
   "devDependencies": {
