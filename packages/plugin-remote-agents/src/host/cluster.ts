@@ -1346,6 +1346,12 @@ export class RemoteAgentsCluster {
     return this.buildAdminStatus()
   }
 
+  /** Current Raft endpoint for a trusted node, when one is known. */
+  peerEndpoint(nodeId: string): RaftPeerEndpoint | undefined {
+    const endpoint = this.raft?.clusterEndpoints[nodeId]
+    return endpoint === undefined ? undefined : { host: endpoint.host, port: endpoint.port }
+  }
+
   trustedNodes(caller: AdminCaller): readonly TrustedNode[] {
     this.assertAdminCaller(caller)
     this.syncLocalTrustFromReplicated()
@@ -1949,6 +1955,16 @@ export class RemoteAgentsCluster {
     } catch (error) {
       throw toClusterError(error, 'pairing-failed')
     }
+  }
+
+  /** Deny a pending pairing without changing trust; the invitation cannot be reused. */
+  denyPairingInvitation(caller: AdminCaller, invitationId: string): void {
+    this.assertPairingAvailable()
+    this.assertAdminCaller(caller)
+    this.invitationRecord(invitationId)
+    this.invitations.delete(invitationId)
+    this.usedInvitations.add(invitationId)
+    this.pendingJoins.delete(invitationId)
   }
 
   acceptJoinerConfirmation(invitationId: string, confirmation: JoinerConfirmation): void {

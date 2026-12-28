@@ -983,6 +983,31 @@ describe('independent node identity, pairing and revocation', () => {
     await c.service.stop()
   })
 
+  it('denies a pending pairing without committing trust and blocks invitation reuse', async () => {
+    const { service: a } = await leaderService({ nodeId: 'pc-a' })
+    const b = makeService({ nodeId: 'pc-b', raft: singleRaft(new ManualClock()) })
+    await b.service.start()
+    await b.service.configureCluster(LOCAL_OWNER_UI, {})
+    const invitation = a.createPairingInvitation(LOCAL_OWNER_UI)
+    const request = b.service.beginJoin(LOCAL_OWNER_UI, invitation)
+    const pending = a.registerJoinRequest(request)
+    expect(a.pendingPairings(LOCAL_OWNER_UI).map((item) => item.invitationId)).toEqual([
+      invitation.id,
+    ])
+    a.denyPairingInvitation(LOCAL_OWNER_UI, invitation.id)
+    expect(a.pendingPairings(LOCAL_OWNER_UI)).toEqual([])
+    expect(a.trustedNodes(LOCAL_OWNER_UI)).toEqual([])
+    expect(b.service.trustedNodes(LOCAL_OWNER_UI)).toEqual([])
+    expect(
+      errorCode(() => a.confirmPairingOnTrusted(LOCAL_OWNER_UI, invitation.id, pending.code)),
+    ).toBe('invitation-used')
+    expect(errorCode(() => a.completePairingInvitation(LOCAL_OWNER_UI, invitation.id))).toBe(
+      'invitation-used',
+    )
+    await a.stop()
+    await b.service.stop()
+  })
+
   it('rejects revoked nodes, gives them no further access and allows only fresh pairing to re-add them', async () => {
     let { service: a, owner, clock, dir } = await leaderService({ nodeId: 'pc-a' })
     const b = makeService({ nodeId: 'pc-b', raft: singleRaft(new ManualClock()) })

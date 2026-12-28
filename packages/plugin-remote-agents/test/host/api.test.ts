@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { ROUTES, registerRemoteAgentsRoutes } from '../../src/host/api.js'
+import { LOCAL_OWNER_UI, membershipProofBinding } from '../../src/host/cluster.js'
 import { REMOTE_AGENTS_RPC_METHODS } from '../../src/host/network.js'
 
 interface RegisteredRoute {
@@ -150,6 +151,11 @@ function harness() {
       adminStatus: vi.fn(() => adminStatus),
       isNodeTrusted: vi.fn(() => true),
       isNodeRevoked: vi.fn(() => false),
+      peerEndpoint: vi.fn((nodeId: string) =>
+        nodeId === 'pc-b' ? { host: '10.0.0.2', port: 7000 } : undefined,
+      ),
+      changeNodeRole: vi.fn(async () => adminStatus),
+      denyPairingInvitation: vi.fn(),
     },
     readModel,
     interactions: {
@@ -650,5 +656,87 @@ describe('remote agents Host HTTP routes', () => {
     expect(contexts[0]?.answer).toContain('q1: yes')
     expect(contexts[1]?.answer).toContain('q1: no')
     expect(contexts[0]).not.toEqual(contexts[1])
+  })
+
+  it('binds role-change proofs to each membership step and known node endpoint', async () => {
+    const h = harness()
+    const addVoter = await call(h.routes, ROUTES.adminBegin, {
+      method: 'POST',
+      body: JSON.stringify({ action: 'voter.add', credentialId: 'cred-1', nodeId: 'pc-b' }),
+    })
+    expect(addVoter.status).toBe(200)
+    const removeWorker = await call(h.routes, ROUTES.adminBegin, {
+      method: 'POST',
+      body: JSON.stringify({ action: 'worker.remove', credentialId: 'cred-1', nodeId: 'pc-b' }),
+    })
+    expect(removeWorker.status).toBe(200)
+    const calls = h.owner.beginAssertion.mock.calls.map(
+      (entry) =>
+        (
+          entry as unknown as [
+            {
+              binding: ReturnType<typeof membershipProofBinding>
+              context: { targetNode: string }
+            },
+          ]
+        )[0],
+    )
+    expect(calls[0]?.binding).toEqual(
+      membershipProofBinding('cluster-1', {
+        kind: 'voter.add',
+        nodeId: 'pc-b',
+        endpoint: { host: '10.0.0.2', port: 7000 },
+      }),
+    )
+    expect(calls[1]?.binding).toEqual(
+      membershipProofBinding('cluster-1', { kind: 'worker.remove', nodeId: 'pc-b' }),
+    )
+    expect(calls[0]?.context.targetNode).toBe('pc-b')
+    expect(calls[1]?.context.targetNode).toBe('pc-b')
+  })
+
+  it('refuses a voter promotion when the trusted node endpoint is unknown', async () => {
+    const h = harness()
+    h.runtime.cluster.peerEndpoint.mockReturnValueOnce(undefined)
+    const response = await call(h.routes, ROUTES.adminBegin, {
+      method: 'POST',
+      body: JSON.stringify({ action: 'voter.add', credentialId: 'cred-1', nodeId: 'pc-b' }),
+    })
+    expect(response.status).toBe(400)
+    await expect(response.json()).resolves.toMatchObject({
+      error: { code: 'invalid-request' },
+    })
+  })
+
+  it('applies a trusted node role change with the proof map and resolved endpoint', async () => {
+    const h = harness()
+    const proofs = { 'worker.add': { proofId: 'role-proof' } }
+    const response = await call(h.routes, ROUTES.admin, {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'node.role',
+        nodeId: 'pc-b',
+        role: 'both',
+        proofs,
+      }),
+    })
+    expect(response.status).toBe(200)
+    expect(h.runtime.cluster.changeNodeRole).toHaveBeenCalledWith(
+      LOCAL_OWNER_UI,
+      'pc-b',
+      'both',
+      proofs,
+      { host: '10.0.0.2', port: 7000 },
+    )
+  })
+
+  it('denies a pending pairing through the admin route without adding trust', async () => {
+    const h = harness()
+    const response = await call(h.routes, ROUTES.admin, {
+      method: 'POST',
+      body: JSON.stringify({ action: 'pair.deny', invitationId: 'inv-1' }),
+    })
+    expect(response.status).toBe(200)
+    expect(h.runtime.cluster.denyPairingInvitation).toHaveBeenCalledWith(LOCAL_OWNER_UI, 'inv-1')
   })
 })

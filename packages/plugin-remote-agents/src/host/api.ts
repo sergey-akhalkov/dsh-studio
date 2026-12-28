@@ -7,7 +7,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { ownerTrustCommandBinding } from '@dsh-studio/mesh-core'
-import { LOCAL_OWNER_UI, nodeRevokeProofBinding } from './cluster.js'
+import { LOCAL_OWNER_UI, membershipProofBinding, nodeRevokeProofBinding } from './cluster.js'
 import type { BridgeInteraction } from './interaction-bridge.js'
 import { REMOTE_AGENTS_RPC_METHODS } from './network.js'
 import type { OwnerVerificationContext, OwnerVerificationService } from './owner-verification.js'
@@ -140,6 +140,30 @@ function stringField(body: Record<string, unknown>, key: string): string {
   return value
 }
 
+function parseEndpoint(value: unknown): { host: string; port: number } | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw Object.assign(new Error('endpoint must include host and port'), {
+      code: 'invalid-request',
+    })
+  }
+  const host = (value as Record<string, unknown>).host
+  const port = (value as Record<string, unknown>).port
+  if (
+    typeof host !== 'string' ||
+    host.trim() === '' ||
+    typeof port !== 'number' ||
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > 65535
+  ) {
+    throw Object.assign(new Error('endpoint must include host and port'), {
+      code: 'invalid-request',
+    })
+  }
+  return { host, port }
+}
+
 /** Register all local Host routes; returns the disposer list. */
 export function registerRemoteAgentsRoutes(
   ctx: HostContextLike,
@@ -157,6 +181,11 @@ export function registerRemoteAgentsRoutes(
   const now = () => Date.now()
 
   const localNodeId = (): string | undefined => runtime.cluster.status().nodeId
+  const roleEndpoint = (
+    nodeId: string,
+    value: unknown,
+  ): { host: string; port: number } | undefined =>
+    parseEndpoint(value) ?? runtime.cluster.peerEndpoint(nodeId)
 
   const stateRoute: FetchRoute = {
     path: ROUTES.state,
@@ -823,6 +852,11 @@ export function registerRemoteAgentsRoutes(
             )
             return json(200, { ok: true, pending })
           }
+          case 'pair.deny': {
+            const invitationId = stringField(body, 'invitationId')
+            runtime.cluster.denyPairingInvitation(LOCAL_OWNER_UI, invitationId)
+            return json(200, { ok: true, status: runtime.cluster.adminStatus(LOCAL_OWNER_UI) })
+          }
           case 'pair.join': {
             const invitation = body.invitation as Parameters<
               typeof runtime.joinPairingInvitation
@@ -860,6 +894,23 @@ export function registerRemoteAgentsRoutes(
             const status = await runtime.cluster.revokeNode(LOCAL_OWNER_UI, nodeId, proof as never)
             return json(200, { ok: true, status })
           }
+          case 'node.role': {
+            const nodeId = stringField(body, 'nodeId')
+            const role = stringField(body, 'role')
+            if (role !== 'voter' && role !== 'worker' && role !== 'both') {
+              throw Object.assign(new Error('node role must be voter, worker or both'), {
+                code: 'invalid-request',
+              })
+            }
+            const status = await runtime.cluster.changeNodeRole(
+              LOCAL_OWNER_UI,
+              nodeId,
+              role,
+              body.proofs as never,
+              roleEndpoint(nodeId, body.endpoint),
+            )
+            return json(200, { ok: true, status })
+          }
           default:
             throw Object.assign(new Error(`unsupported admin action: ${action}`), {
               code: 'invalid-request',
@@ -891,6 +942,12 @@ export function registerRemoteAgentsRoutes(
           throw Object.assign(new Error('cluster is not configured'), { code: 'unconfigured' })
         }
         let binding: Parameters<typeof owner.beginAssertion>[0]['binding']
+        const roleStepActions = new Set([
+          'voter.add',
+          'voter.remove',
+          'worker.add',
+          'worker.remove',
+        ])
         if (action === 'owner.add') {
           binding = ownerTrustCommandBinding({
             clusterId: status.clusterId,
@@ -907,6 +964,22 @@ export function registerRemoteAgentsRoutes(
           })
         } else if (action === 'revoke') {
           binding = nodeRevokeProofBinding(status.clusterId, stringField(body, 'nodeId'))
+        } else if (roleStepActions.has(action)) {
+          const nodeId = stringField(body, 'nodeId')
+          const endpoint = roleEndpoint(nodeId, body.endpoint)
+          const kind = action as 'voter.add' | 'voter.remove' | 'worker.add' | 'worker.remove'
+          if (kind === 'voter.add' && endpoint === undefined) {
+            throw Object.assign(new Error('voter addition requires a known node endpoint'), {
+              code: 'invalid-request',
+            })
+          }
+          binding = membershipProofBinding(status.clusterId, {
+            kind,
+            nodeId,
+            ...((kind === 'voter.add' || kind === 'worker.add') && endpoint !== undefined
+              ? { endpoint }
+              : {}),
+          })
         } else {
           throw Object.assign(new Error(`unsupported admin verification action: ${action}`), {
             code: 'invalid-request',
@@ -924,7 +997,9 @@ export function registerRemoteAgentsRoutes(
             ? stringField(body, 'targetCredentialId')
             : action === 'revoke'
               ? stringField(body, 'nodeId')
-              : registrationCredentialId || status.clusterId
+              : roleStepActions.has(action)
+                ? stringField(body, 'nodeId')
+                : registrationCredentialId || status.clusterId
         const handle = owner.beginAssertion({
           device,
           binding,

@@ -6,6 +6,7 @@ import {
   failOwnerRequest,
   waitForOwnerRequest,
 } from './api.js'
+import { type NodeRole, roleChangeKinds, roleLabel, roleOfNode } from './roles.js'
 import {
   type HostRuntime,
   preferredOwnerCredential,
@@ -47,6 +48,7 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
   const [joinNode, setJoinNode] = useState('')
   const [joinId, setJoinId] = useState('')
   const [joinCode, setJoinCode] = useState('')
+  const [roleTargets, setRoleTargets] = useState<Record<string, NodeRole>>({})
 
   const admin = state.admin as AdminStatus | undefined
   const owners = admin?.owners ?? []
@@ -153,6 +155,17 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
     setNotice('Pairing confirmation recorded.')
   }
 
+  const denyPairing = async (invitationId: string, joinerNodeId: string): Promise<void> => {
+    if (
+      typeof window !== 'undefined' &&
+      !window.confirm(`Deny pairing request from ${joinerNodeId}?`)
+    ) {
+      return
+    }
+    await adminAction({ action: 'pair.deny', invitationId })
+    setNotice(`Pairing request from ${joinerNodeId} denied.`)
+  }
+
   const joinPairing = async (): Promise<void> => {
     const invitation = JSON.parse(joinInvitation)
     await adminAction({
@@ -170,6 +183,28 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
     const proof = await assertWithOwner({ action: 'revoke', nodeId })
     await adminAction({ action: 'revoke', nodeId, proof })
     setNotice(`Node ${nodeId} revoked.`)
+  }
+
+  const changeRole = async (nodeId: string, target: NodeRole): Promise<void> => {
+    const current = roleOfNode(admin?.voters, admin?.workers, nodeId)
+    if (current === target) {
+      setNotice(`Role for ${nodeId} is already ${roleLabel(target)}.`)
+      return
+    }
+    if (
+      typeof window !== 'undefined' &&
+      !window.confirm(
+        `Change role of ${nodeId} from ${roleLabel(current)} to ${roleLabel(target)}? The trusted nodes receive the change only after owner verification.`,
+      )
+    ) {
+      return
+    }
+    const proofs: Record<string, unknown> = {}
+    for (const kind of roleChangeKinds(current, target)) {
+      proofs[kind] = await assertWithOwner({ action: kind, nodeId })
+    }
+    await adminAction({ action: 'node.role', nodeId, role: target, proofs })
+    setNotice(`Role for ${nodeId} updated to ${roleLabel(target)}.`)
   }
 
   return (
@@ -422,9 +457,43 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
                 >
                   Confirm matching code
                 </button>
+                <button
+                  type="button"
+                  className="ra-btn ra-danger"
+                  disabled={busy}
+                  onClick={() =>
+                    void run(() => denyPairing(pending.invitationId, pending.joinerNodeId))
+                  }
+                >
+                  Deny
+                </button>
               </span>
             </div>
           ))}
+          <h4>Discovered PCs</h4>
+          {(admin?.candidates ?? []).length === 0 ? (
+            <div className="ra-settings-notice">
+              No unpaired PCs discovered on the LAN. Discovery only offers candidates and never
+              enrolls them.
+            </div>
+          ) : (
+            (admin?.candidates ?? []).map((candidate) => (
+              <div key={candidate.nodeId} className="ra-pairing-item">
+                <span>
+                  <code>{candidate.label ?? candidate.nodeId}</code>{' '}
+                  <span className="ra-muted">
+                    {candidate.nodeId}
+                    {candidate.host === undefined
+                      ? ''
+                      : ` · ${candidate.host}${candidate.port === undefined ? '' : `:${String(candidate.port)}`}`}
+                    {candidate.seenAt === undefined
+                      ? ''
+                      : ` · last seen ${new Date(candidate.seenAt).toLocaleString()}`}
+                  </span>
+                </span>
+              </div>
+            ))
+          )}
         </>
       ) : (
         <div className="ra-settings-notice">
@@ -486,19 +555,66 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
             <span>
               <code>{node.nodeId}</code>{' '}
               <span className="ra-muted">
-                {admin?.voters?.includes(node.nodeId) ? 'voter ' : ''}
-                {admin?.workers?.includes(node.nodeId) ? 'worker ' : ''}
+                {roleLabel(roleOfNode(admin?.voters, admin?.workers, node.nodeId))}{' '}
                 {node.fingerprint === undefined ? '' : `· ${node.fingerprint}`}
               </span>
             </span>
-            <button
-              type="button"
-              className="ra-btn ra-danger"
-              disabled={busy || admin?.configured !== true}
-              onClick={() => void run(() => revokeNode(node.nodeId))}
-            >
-              Revoke
-            </button>
+            <span className="ra-settings-row" style={{ margin: 0 }}>
+              <select
+                aria-label={`Role for ${node.nodeId}`}
+                value={
+                  roleTargets[node.nodeId] ??
+                  (roleOfNode(admin?.voters, admin?.workers, node.nodeId) === 'none'
+                    ? 'worker'
+                    : roleOfNode(admin?.voters, admin?.workers, node.nodeId))
+                }
+                disabled={busy || admin?.configured !== true}
+                onChange={(event) =>
+                  setRoleTargets((previous) => ({
+                    ...previous,
+                    [node.nodeId]: event.target.value as NodeRole,
+                  }))
+                }
+              >
+                <option value="voter">Voter</option>
+                <option value="worker">Worker</option>
+                <option value="both">Voter and worker</option>
+              </select>
+              <button
+                type="button"
+                className="ra-btn"
+                disabled={
+                  busy ||
+                  admin?.configured !== true ||
+                  signingCredential === undefined ||
+                  (roleTargets[node.nodeId] ??
+                    (roleOfNode(admin?.voters, admin?.workers, node.nodeId) === 'none'
+                      ? 'worker'
+                      : roleOfNode(admin?.voters, admin?.workers, node.nodeId))) ===
+                    roleOfNode(admin?.voters, admin?.workers, node.nodeId)
+                }
+                onClick={() => {
+                  const target =
+                    roleTargets[node.nodeId] ??
+                    (roleOfNode(admin?.voters, admin?.workers, node.nodeId) === 'none'
+                      ? 'worker'
+                      : roleOfNode(admin?.voters, admin?.workers, node.nodeId))
+                  if (target !== 'none') {
+                    void run(() => changeRole(node.nodeId, target))
+                  }
+                }}
+              >
+                Change role
+              </button>
+              <button
+                type="button"
+                className="ra-btn ra-danger"
+                disabled={busy || admin?.configured !== true}
+                onClick={() => void run(() => revokeNode(node.nodeId))}
+              >
+                Revoke
+              </button>
+            </span>
           </div>
         ))
       )}

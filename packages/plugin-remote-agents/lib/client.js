@@ -1056,6 +1056,36 @@ window.__ModuleLoader__.load({
 
     // packages/plugin-remote-agents/src/client/settings.tsx
     var import_react2 = require("react");
+
+    // packages/plugin-remote-agents/src/client/roles.ts
+    function roleOfNode(voters, workers, nodeId) {
+      const voter = voters?.includes(nodeId) === true;
+      const worker = workers?.includes(nodeId) === true;
+      if (voter && worker) return "both";
+      if (voter) return "voter";
+      if (worker) return "worker";
+      return "none";
+    }
+    function roleLabel(role) {
+      if (role === "both") return "Voter and worker";
+      if (role === "voter") return "Voter";
+      if (role === "worker") return "Worker";
+      return "Paired only";
+    }
+    function roleChangeKinds(current, target) {
+      const currentVoter = current === "voter" || current === "both";
+      const currentWorker = current === "worker" || current === "both";
+      const wantVoter = target !== "worker";
+      const wantWorker = target !== "voter";
+      const kinds = [];
+      if (currentVoter && !wantVoter) kinds.push("voter.remove");
+      if (currentWorker && !wantWorker) kinds.push("worker.remove");
+      if (!currentVoter && wantVoter) kinds.push("voter.add");
+      if (!currentWorker && wantWorker) kinds.push("worker.add");
+      return kinds;
+    }
+
+    // packages/plugin-remote-agents/src/client/settings.tsx
     var import_jsx_runtime2 = require("react/jsx-runtime");
     function openOwnerPage(url) {
       if (typeof window === "undefined" || typeof window.open !== "function") {
@@ -1084,6 +1114,7 @@ window.__ModuleLoader__.load({
       const [joinNode, setJoinNode] = (0, import_react2.useState)("");
       const [joinId, setJoinId] = (0, import_react2.useState)("");
       const [joinCode, setJoinCode] = (0, import_react2.useState)("");
+      const [roleTargets, setRoleTargets] = (0, import_react2.useState)({});
       const admin = state.admin;
       const owners = admin?.owners ?? [];
       const signingCredential = owners.find((owner) => owner.credentialId === preferred)?.credentialId ?? owners[0]?.credentialId;
@@ -1172,6 +1203,13 @@ window.__ModuleLoader__.load({
         await adminAction({ action: "pair.confirm", invitationId, code });
         setNotice("Pairing confirmation recorded.");
       };
+      const denyPairing = async (invitationId, joinerNodeId) => {
+        if (typeof window !== "undefined" && !window.confirm(`Deny pairing request from ${joinerNodeId}?`)) {
+          return;
+        }
+        await adminAction({ action: "pair.deny", invitationId });
+        setNotice(`Pairing request from ${joinerNodeId} denied.`);
+      };
       const joinPairing = async () => {
         const invitation = JSON.parse(joinInvitation);
         await adminAction({
@@ -1188,6 +1226,24 @@ window.__ModuleLoader__.load({
         const proof = await assertWithOwner({ action: "revoke", nodeId });
         await adminAction({ action: "revoke", nodeId, proof });
         setNotice(`Node ${nodeId} revoked.`);
+      };
+      const changeRole = async (nodeId, target) => {
+        const current = roleOfNode(admin?.voters, admin?.workers, nodeId);
+        if (current === target) {
+          setNotice(`Role for ${nodeId} is already ${roleLabel(target)}.`);
+          return;
+        }
+        if (typeof window !== "undefined" && !window.confirm(
+          `Change role of ${nodeId} from ${roleLabel(current)} to ${roleLabel(target)}? The trusted nodes receive the change only after owner verification.`
+        )) {
+          return;
+        }
+        const proofs = {};
+        for (const kind of roleChangeKinds(current, target)) {
+          proofs[kind] = await assertWithOwner({ action: kind, nodeId });
+        }
+        await adminAction({ action: "node.role", nodeId, role: target, proofs });
+        setNotice(`Role for ${nodeId} updated to ${roleLabel(target)}.`);
       };
       return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "ra-settings", children: [
         /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h2", { children: "Remote agents" }),
@@ -1423,9 +1479,29 @@ window.__ModuleLoader__.load({
                   onClick: () => void run(() => confirmPairing(pending.invitationId)),
                   children: "Confirm matching code"
                 }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                "button",
+                {
+                  type: "button",
+                  className: "ra-btn ra-danger",
+                  disabled: busy,
+                  onClick: () => void run(() => denyPairing(pending.invitationId, pending.joinerNodeId)),
+                  children: "Deny"
+                }
               )
             ] })
-          ] }, pending.invitationId))
+          ] }, pending.invitationId)),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h4", { children: "Discovered PCs" }),
+          (admin?.candidates ?? []).length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice", children: "No unpaired PCs discovered on the LAN. Discovery only offers candidates and never enrolls them." }) : (admin?.candidates ?? []).map((candidate) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-pairing-item", children: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("code", { children: candidate.label ?? candidate.nodeId }),
+            " ",
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "ra-muted", children: [
+              candidate.nodeId,
+              candidate.host === void 0 ? "" : ` \xB7 ${candidate.host}${candidate.port === void 0 ? "" : `:${String(candidate.port)}`}`,
+              candidate.seenAt === void 0 ? "" : ` \xB7 last seen ${new Date(candidate.seenAt).toLocaleString()}`
+            ] })
+          ] }) }, candidate.nodeId))
         ] }) : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "ra-settings-notice", children: "Configure this PC before creating a pairing invitation." }),
         /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h3", { children: "Join another PC" }),
         /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: "Paste an invitation from a trusted PC and enter the matching code." }),
@@ -1486,21 +1562,55 @@ window.__ModuleLoader__.load({
             /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("code", { children: node.nodeId }),
             " ",
             /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "ra-muted", children: [
-              admin?.voters?.includes(node.nodeId) ? "voter " : "",
-              admin?.workers?.includes(node.nodeId) ? "worker " : "",
+              roleLabel(roleOfNode(admin?.voters, admin?.workers, node.nodeId)),
+              " ",
               node.fingerprint === void 0 ? "" : `\xB7 ${node.fingerprint}`
             ] })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
-            "button",
-            {
-              type: "button",
-              className: "ra-btn ra-danger",
-              disabled: busy || admin?.configured !== true,
-              onClick: () => void run(() => revokeNode(node.nodeId)),
-              children: "Revoke"
-            }
-          )
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "ra-settings-row", style: { margin: 0 }, children: [
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
+              "select",
+              {
+                "aria-label": `Role for ${node.nodeId}`,
+                value: roleTargets[node.nodeId] ?? (roleOfNode(admin?.voters, admin?.workers, node.nodeId) === "none" ? "worker" : roleOfNode(admin?.voters, admin?.workers, node.nodeId)),
+                disabled: busy || admin?.configured !== true,
+                onChange: (event) => setRoleTargets((previous) => ({
+                  ...previous,
+                  [node.nodeId]: event.target.value
+                })),
+                children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "voter", children: "Voter" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "worker", children: "Worker" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("option", { value: "both", children: "Voter and worker" })
+                ]
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+              "button",
+              {
+                type: "button",
+                className: "ra-btn",
+                disabled: busy || admin?.configured !== true || signingCredential === void 0 || (roleTargets[node.nodeId] ?? (roleOfNode(admin?.voters, admin?.workers, node.nodeId) === "none" ? "worker" : roleOfNode(admin?.voters, admin?.workers, node.nodeId))) === roleOfNode(admin?.voters, admin?.workers, node.nodeId),
+                onClick: () => {
+                  const target = roleTargets[node.nodeId] ?? (roleOfNode(admin?.voters, admin?.workers, node.nodeId) === "none" ? "worker" : roleOfNode(admin?.voters, admin?.workers, node.nodeId));
+                  if (target !== "none") {
+                    void run(() => changeRole(node.nodeId, target));
+                  }
+                },
+                children: "Change role"
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+              "button",
+              {
+                type: "button",
+                className: "ra-btn ra-danger",
+                disabled: busy || admin?.configured !== true,
+                onClick: () => void run(() => revokeNode(node.nodeId)),
+                children: "Revoke"
+              }
+            )
+          ] })
         ] }, node.nodeId)),
         /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h3", { children: "Local first-owner reset limit" }),
         /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { children: "Losing every trusted owner device has no remote recovery. Reset each voter locally and bootstrap again, or restore a verified pre-loss backup." })

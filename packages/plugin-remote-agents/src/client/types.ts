@@ -112,7 +112,13 @@ export interface AdminStatus {
     readonly joinerNodeId: string
     readonly code?: string
   }[]
-  readonly candidates?: readonly { readonly nodeId: string; readonly label?: string }[]
+  readonly candidates?: readonly {
+    readonly nodeId: string
+    readonly label?: string
+    readonly host?: string
+    readonly port?: number
+    readonly seenAt?: number
+  }[]
 }
 
 export interface OwnerStatus {

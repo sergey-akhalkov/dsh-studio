@@ -278,6 +278,8 @@ export declare class RemoteAgentsCluster {
     private isLocallyTrusted;
     private buildAdminStatus;
     adminStatus(caller: AdminCaller): AdminStatus;
+    /** Current Raft endpoint for a trusted node, when one is known. */
+    peerEndpoint(nodeId: string): RaftPeerEndpoint | undefined;
     trustedNodes(caller: AdminCaller): readonly TrustedNode[];
     trustedOwners(caller: AdminCaller): readonly OwnerDeviceRecord[];
     discoveredCandidates(caller: AdminCaller): readonly DiscoveredCandidate[];
@@ -305,6 +307,8 @@ export declare class RemoteAgentsCluster {
     pendingPairings(caller: AdminCaller): readonly PendingPairing[];
     registerJoinRequest(request: JoinRequest): PendingPairing;
     confirmPairingOnTrusted(caller: AdminCaller, invitationId: string, enteredCode: string): PendingPairing;
+    /** Deny a pending pairing without changing trust; the invitation cannot be reused. */
+    denyPairingInvitation(caller: AdminCaller, invitationId: string): void;
     acceptJoinerConfirmation(invitationId: string, confirmation: JoinerConfirmation): void;
     completePairingInvitation(caller: AdminCaller, invitationId: string): PairingResult;
     /** Return a completed pairing result to its joining node only. */
