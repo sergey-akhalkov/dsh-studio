@@ -43,7 +43,7 @@
 - [x] 2.1 Regenerate compiled and setup-vendored outputs with `node scripts/build.ts` and
   `node scripts/generate.ts`; verify `node scripts/generate.ts --check`, `pnpm validate:repo` and
   `pnpm exec biome check` on touched source, test and Markdown files pass.
-- [ ] 2.2 Conformance — map every delta requirement and scenario, proposal goal and design decision
+- [x] 2.2 Conformance — map every delta requirement and scenario, proposal goal and design decision
   to guidance, rulebook, test and check evidence; record the matrix in
   `openspec/changes/bake-approved-design/reviews/conformance.md`.
 - [ ] 2.3 Full gate — run the integrated affected checks (`pnpm exec vitest run
