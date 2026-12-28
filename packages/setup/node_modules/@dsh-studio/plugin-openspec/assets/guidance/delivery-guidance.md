@@ -14,6 +14,9 @@ holds only repository facts and local checks.
 - An approved `tasks.md` authorizes its listed tasks. It does not authorize new scope, destructive
   actions, external publication or a changed contract. Stop and update the plan instead of expanding
   scope.
+- Before any code work — including repository research and creating a worktree — fetch the latest
+  `main` from `origin` and work only from that fresh `main`; create the change's worktree from it,
+  never from a stale `main`.
 - Enter the change's own worktree before the first code edit. Keep code, generated output, checks
   and commits there; never edit the main checkout.
 
@@ -120,5 +123,7 @@ verifies the PR has no merge conflicts. No implementation work follows this grou
    confirm the PR is mergeable with no merge conflicts before asking the user to merge. Every
    change's `tasks.md` final serial group MUST include this branch-update and mergeability task.
    Open the PR with the change link, review records, gate results, GIF when applicable and deferred
-   non-blocking findings. Keep the worktree for review. Merge, spec sync and archive remain separate
-   actions; do not merge automatically.
+   non-blocking findings. Keep the worktree for review. Opening the PR ends the agent's delivery
+   work: merging is the human owner's task. Agents MUST NOT merge the PR, enable auto-merge, or
+   otherwise land it themselves; report the PR link to the user and leave it open for the human to
+   merge. Merge, spec sync and archive remain separate human-owned actions.

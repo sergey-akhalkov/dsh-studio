@@ -27,11 +27,14 @@ The plugin appends `assets/guidance/delivery-guidance.md` to the loaded bodies o
 `openspec-propose`, `openspec-update-change`, and `openspec-apply-change`. The guidance covers scope
 and consent, author/reviewer independence, model spec review before human handoff, executable tasks
 and lane reviews, conformance and the full gate, integration review, GIF evidence, and the PR task.
-That PR task requires fetching the current target branch (`origin/main` or the repository default),
-merging or rebasing it into the working branch, resolving every conflict, rerunning the gate and
-integration review when code or the base changed, and confirming the GitHub PR is mergeable with no
-conflicts. Explore collaboration guidance is appended the same way to the loaded `openspec-explore`
-body; the plugin never writes guidance into workspace files. A short always-on
+Before any code work, the guidance requires fetching the latest `main` from `origin` and working
+only from that fresh `main`. That PR task requires fetching the current target branch (`origin/main`
+or the repository default), merging or rebasing it into the working branch, resolving every
+conflict, rerunning the gate and integration review when code or the base changed, and confirming
+the GitHub PR is mergeable with no conflicts. The agent opens the PR for the human owner and never
+merges it, enables auto-merge, or otherwise lands it. Explore collaboration guidance is appended the
+same way to the loaded `openspec-explore` body; the plugin never writes guidance into workspace
+files. A short always-on
 `dsh-studio:change-delegation` section (order 130) points at the delivery guidance and can be hidden
 with `alwaysOn: false`.
 
@@ -199,6 +202,15 @@ the lead authors one self-contained HTML report per substantive investigation. L
 skill precedence is preserved. An explicit page or visual-explanation request takes precedence for
 that reply; fact lookups, unchanged minor clarifications, and suspended pages stay in text. `stop
 answer pages` suspends automatic pages independently for the rest of the session.
+
+For relevant visible surfaces — client UI, a DSH component or screen, a CLI/TUI flow, or another
+interface covered by `huashu-design` — prototyping is required. The lead loads `huashu-design`,
+captures the current interface through `computer-use` screenshots first, and builds several distinct
+prototype versions (with `huashu-design`'s direction gate) from those captures plus the project's
+components and tokens. Each version closely reproduces the captured layout, spacing, controls,
+typography, colours and states as if the proposed change were already in the real application.
+Scratch prototypes and screenshots stay under `.tmp/answers/`; the answer-page report still embeds at
+most one bounded prototype fence.
 
 The lead is the only report author. Report writes are confined to the draft and HTML under
 `<workspace>/.tmp/answers/` and renderer state under `<workspace>/.tmp/answers/.am`, with the renderer

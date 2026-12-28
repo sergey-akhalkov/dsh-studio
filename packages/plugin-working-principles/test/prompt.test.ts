@@ -22,4 +22,10 @@ describe('working-principles fallback prompt', () => {
     expect(contract).not.toContain('PASS')
     expect(contract).not.toContain('checkpoint')
   })
+
+  it('requires a fresh main before any code work', () => {
+    expect(contract).toContain('Before any code work')
+    expect(contract).toContain('fetch the latest main from origin')
+    expect(contract).toContain('never from a stale main')
+  })
 })

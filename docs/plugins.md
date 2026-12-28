@@ -1116,10 +1116,12 @@ and refreshes whenever the runtime selection changes; it never installs or rewri
 user-level skill files. The plugin appends its delivery guidance to `openspec-propose`,
 `openspec-update-change`, and `openspec-apply-change`, appends Explore collaboration guidance to
 `openspec-explore`, and registers a short always-on `dsh-studio:change-delegation` section
-(order 130). The `/openspec-apply` command and picker remain removed. Normal user and project skill
-precedence applies; local copies win, and the panel reports missing skills and local overrides
-without overwriting them. See [openspec.md](openspec.md) for the runtime contract, skill delivery,
-Explore collaboration, optional report policy, and removal behavior.
+(order 130). The delivery guidance requires a fresh `main` before any code work and leaves PR merge
+to the human owner: agents open the PR but never merge or auto-merge it. The `/openspec-apply`
+command and picker remain removed. Normal user and project skill precedence applies; local copies
+win, and the panel reports missing skills and local overrides without overwriting them. See
+[openspec.md](openspec.md) for the runtime contract, skill delivery, Explore collaboration, optional
+report policy, and removal behavior.
 
 ## OpenSpec panel
 
@@ -1419,9 +1421,13 @@ policy is compatible with offline rendering, workspace-confined writes, and boun
 normal local precedence is preserved, and this plugin does not modify
 `packages/plugin-answer-page`. Reports are lead-authored under `<workspace>/.tmp/answers/` with
 renderer state under `.tmp/answers/.am`, are sanitized and verified, and preserve the chat answer
-and any previous report when the skill is incompatible or rendering fails. This is optional Explore
-guidance, not an always-on prompt section. See [openspec.md](openspec.md#explore-collaboration-and-optional-reports)
-and [answer-pages.md](answer-pages.md).
+and any previous report when the skill is incompatible or rendering fails. For relevant visible
+surfaces, Explore guidance requires prototyping with the `huashu-design` skill, starting from
+`computer-use` screenshots of the current interface and producing several prototype versions
+faithful to the captured layout and style before the report's single bounded prototype. This is
+optional Explore guidance, not an always-on prompt section. See
+[openspec.md](openspec.md#explore-collaboration-and-optional-reports) and
+[answer-pages.md](answer-pages.md).
 
 ## OpenSpec mockups
 

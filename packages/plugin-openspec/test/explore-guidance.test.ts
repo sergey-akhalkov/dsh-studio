@@ -109,4 +109,29 @@ describe('managed Explore guidance asset', () => {
       'An unrequested refinement never authorizes a report rewrite while automatic pages are suspended',
     )
   })
+
+  it('requires huashu-design prototyping from computer-use captures of the current interface', () => {
+    expect(guidance).toContain('Fresh main first')
+    expect(guidance).toContain('fetch the latest `main` from `origin`')
+    expect(guidance).toContain('prototyping is required, not optional')
+    expect(guidance).toContain('Load and follow the `huashu-design` skill')
+    expect(guidance).toContain('use the `computer-use` skill to capture the current interface')
+    expect(guidance).toContain(
+      'take screenshots of the real application or screen the change touches',
+    )
+    expect(guidance).toContain('Make several distinct prototype versions')
+    expect(guidance).toContain('as `huashu-design` requires')
+    expect(guidance).toContain('reproduce the captured original closely')
+    expect(guidance).toContain(
+      'looks like the real application with the proposed change already applied',
+    )
+    expect(guidance).toContain('separate scratch files under `<workspace>/.tmp/answers/`')
+    expect(guidance).toContain(
+      'For internal architecture or refactoring with no meaningful visible behaviour',
+    )
+    expect(guidance).toContain('at most one clearly labelled illustrative prototype')
+    expect(guidance).toContain(
+      'Keep scratch prototypes and screenshots under `<workspace>/.tmp/answers/`',
+    )
+  })
 })
