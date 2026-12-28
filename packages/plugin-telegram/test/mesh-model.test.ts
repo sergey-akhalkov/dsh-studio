@@ -7,6 +7,7 @@ import {
 } from '../src/host/mesh/model.js'
 import {
   emptyHubState,
+  type HubCommand,
   type HubState,
   type InteractionReport,
   interactionKey,
@@ -284,5 +285,33 @@ describe('mesh Hub state machine', () => {
     expect(state.completedOutboxIds).toContain(id)
     state = applyHubCommand(state, { type: 'outbox.enqueue', items: [item] })
     expect(state.outbox).toHaveLength(0)
+  })
+
+  it('merges topic patches atomically in either order without losing fields', () => {
+    const initial = applyHubCommand(bound(), {
+      type: 'topic.bind',
+      topic: {
+        nodeId: 'desk',
+        sessionId: 's1',
+        threadId: 55,
+        title: 'Old title',
+        createdAt: 1,
+      },
+    })
+    const patches: HubCommand[] = [
+      { type: 'topic.patch', nodeId: 'desk', sessionId: 's1', verbose: true },
+      { type: 'topic.patch', nodeId: 'desk', sessionId: 's1', title: 'New title' },
+      { type: 'topic.patch', nodeId: 'desk', sessionId: 's1', pinnedMessageId: 77 },
+    ]
+    for (const order of ['forward', 'reverse'] as const) {
+      const ordered = order === 'forward' ? patches : [...patches].reverse()
+      let state = initial
+      for (const patch of ordered) state = applyHubCommand(state, patch)
+      const topic = must(state.topics['desk\u0000s1'], 'patched topic')
+      expect(topic.title).toBe('New title')
+      expect(topic.verbose).toBe(true)
+      expect(topic.pinnedMessageId).toBe(77)
+      expect(topic.threadId).toBe(55)
+    }
   })
 })

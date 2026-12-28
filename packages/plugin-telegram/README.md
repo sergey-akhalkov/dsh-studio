@@ -1,10 +1,12 @@
 # @dsh-studio/plugin-telegram
 
-Telegram mesh for DeepSeek Harness: one private forum group with a topic per root session, streamed
-assistant messages rendered as Telegram HTML, a quoted echo of each direct GUI prompt, questions and
-approvals with inline keyboards, `/machines`, `/sessions`, `/new` with a machine/workspace/preset
-picker, `/stop`, `/inbox`, inbound voice transcription and file attachments, outbound artifact
-sharing with `telegram_send_file`, and automatic LAN enrollment with Raft failover.
+Telegram mesh for DeepSeek Harness: one private forum group with a topic per root session, quiet
+completion-only delivery by default with per-topic `/verbose` streaming and `/quiet`, assistant
+messages rendered as Telegram HTML, a quoted echo of each direct GUI prompt in verbose topics,
+questions and approvals with inline keyboards, `/machines`, `/sessions`, `/new` with a
+machine/workspace/preset picker, `/stop`, `/inbox`, inbound voice transcription and file
+attachments, outbound artifact sharing with `telegram_send_file`, and automatic LAN enrollment with
+Raft failover.
 
 Host-only. The setup enables the row: a profile patch with a token, owner id and group id starts
 automatic LAN mesh; without Telegram credentials an enabled plugin only advertises itself as
@@ -19,9 +21,11 @@ The default **automatic LAN mesh** runs every Host as a Connector + Raft voter +
 configured Hub discovers enabled PCs on the LAN and offers them in Telegram; selected PCs receive the
 bot token, owner/chat ids and cluster roster encrypted and join as full Hub candidates through Raft
 joint consensus. One quorum-elected leader with a renewable lease is the only Telegram consumer.
-Assistant replies are rendered as Telegram HTML, and direct GUI prompts are echoed once as a quoted
-`You:` message; prompts admitted from Telegram are not echoed. The mesh commands, firewall ports,
-enrollment security, failover and limits live in `src/host/`. An explicit `mesh` object
+Topics are quiet by default: a completed turn sends one completion with its final assistant reply
+rendered as Telegram HTML, while intermediate assistant text and GUI prompt echoes stay suppressed.
+`/verbose` in a topic restores constant streaming and the quoted `You:` echo of direct GUI prompts
+(prompts admitted from Telegram are never echoed). The mesh commands, firewall ports, enrollment
+security, failover and limits live in `src/host/`. An explicit `mesh` object
 keeps the advanced static mutual-TLS mode (`node scripts/telegram-mesh-cluster.ts init` and
 `install.ps1 -TelegramMeshBundle`).
 
@@ -89,15 +93,31 @@ itself as joinable on the LAN. `mesh: false` is rejected as a removed mode.
 ## Behavior
 
 One topic per root session (subagents and fork children get none), truncated to Telegram's
-128-character limit. Assistant text messages stream into the session topic as HTML-rendered
-Telegram messages using the supported Markdown subset, with ordered splitting and a plain-text
-fallback when Telegram rejects the entities. A completed turn does not repeat a message already
-delivered, and an error sends one message. Questions and approvals offer inline keyboards; the
-first substantive answer from Telegram or the Web GUI wins. Topic text is admitted through
-`sessionController.prompt` and deduplicated by a stable request id; `/stop` cancels only the current
-turn. `/machines` and `/sessions` list cluster nodes and root sessions, `/new` starts a session
-through the machine/workspace/preset picker, and `/inbox` lists unresolved requests and unknown
-delivery outcomes.
+128-character limit. Delivery is quiet by default: intermediate assistant text and direct GUI
+prompt echoes are not sent while a turn runs, and when the turn ends the topic receives one
+completion with the turn's final assistant text rendered as Telegram HTML (supported Markdown
+subset, ordered splitting, plain-text fallback when Telegram rejects entities) or the existing
+no-text fallback. Question and approval cards, session errors, command replies, and lifecycle
+notices remain immediate. A completed turn does not repeat an assistant message already delivered,
+including one streamed before the topic returned to quiet. Questions and approvals offer inline
+keyboards; the first substantive answer from Telegram or the Web GUI wins.
+
+`/verbose` in a session topic restores constant streaming: every assistant message is sent as it
+arrives and each direct GUI prompt is echoed once as a quoted `You:` message. `/quiet` returns the
+topic to completion-only delivery. The mode is stored per topic in replicated Hub state, survives
+leader changes, restarts, and title refreshes, and never affects another topic. Neither command is
+admitted as a session prompt; outside a session topic they are ignored. Topic updates, including
+title refreshes and pins, use the new replicated `topic.patch` command, so upgrade every Hub voter
+before any new node becomes leader or emits a patch: update followers first and the old leader
+last, or stop all nodes for a stop-the-world upgrade. Old followers do not recognize `topic.patch`;
+their state machine yields no state for the unknown command, corrupting the replica. An old leader
+may overwrite fields through a stale `topic.bind`, keeps streaming by default, and may treat an
+unrecognized command in a topic as a prompt. Do not use `/verbose` or `/quiet` in a mixed cluster.
+
+Topic text is admitted through `sessionController.prompt` and deduplicated by a stable request id;
+`/stop` cancels only the current turn. `/machines` and `/sessions` list cluster nodes and root
+sessions, `/new` starts a session through the machine/workspace/preset picker, and `/inbox` lists
+unresolved requests and unknown delivery outcomes.
 
 ## Files and voice
 
@@ -121,12 +141,21 @@ obvious credential files are refused. File bytes are sent in bounded chunks to t
 then only through its leader-lease gate; they are not written to Raft or retried automatically after
 an unknown outcome.
 
-Each direct owner prompt typed in the GUI is echoed once into its root session's topic as one new
-Telegram HTML message, `<blockquote>You: <escaped text></blockquote>`, with the `You:` label added by
-the bridge and owner Markdown or literal HTML kept literal. The echo arrives before the assistant
-reply it produced. Telegram-admitted prompts (including a `/new` idea), commands, question replies,
-subagent and fork sessions, and archived topics are not echoed. An oversized echo is trimmed to the
-message budget with its blockquote closed.
+While the bridge runtime is active, the plugin registers an always-on `dsh-studio:telegram-bridge`
+prompt section telling agents that replies mirror to the session's Telegram topic and to send
+finished HTML reports or pages, GIFs, screenshots, images, and PDFs with `telegram_send_file`
+before ending the turn, because `present` alone does not deliver files to Telegram. The tool
+description carries the same artifact list and caveat, and the always-on working-principles
+fallback contract includes one equivalent rule conditioned on `telegram_send_file` availability.
+An enabled joinable node without a wired runtime registers no Telegram prompt section.
+
+In a verbose topic, each direct owner prompt typed in the GUI is echoed once into its root session's
+topic as one new Telegram HTML message, `<blockquote>You: <escaped text></blockquote>`, with the
+`You:` label added by the bridge and owner Markdown or literal HTML kept literal. The echo arrives
+before the assistant reply it produced. A quiet topic (the default) sends no GUI prompt echo and
+receives only the turn's final completion. Telegram-admitted prompts (including a `/new` idea),
+commands, question replies, subagent and fork sessions, and archived topics are not echoed. An
+oversized echo is trimmed to the message budget with its blockquote closed.
 
 All cluster nodes run a Connector, a Raft voter, and a standby Hub; only the elected leader with a
 valid lease polls Telegram and sends messages. Incoming Telegram pages and outgoing sends are

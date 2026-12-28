@@ -103,4 +103,14 @@ describe('telegram_send_file tool', () => {
     ).rejects.toThrow('at most 1024')
     expect(requests).toHaveLength(0)
   })
+
+  it('tells the agent to share finished Telegram artifacts including presented pages', () => {
+    const { tool } = setup()
+    const description = tool.description.toLowerCase()
+    for (const token of ['html', 'gif', 'screenshot', 'image', 'pdf', 'present']) {
+      expect(description).toContain(token)
+    }
+    expect(description).toContain('does not send')
+    expect(description).not.toContain('when a file is useful in telegram')
+  })
 })

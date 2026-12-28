@@ -168,6 +168,7 @@ export declare class Hub {
     private handleMedia;
     private deliverPrompt;
     private handleStop;
+    private handleVerbosity;
     private prunePendingFileShares;
     /** Assemble one chunked outgoing file on the active Hub and deliver it through the lease gate. */
     private receiveFileShare;
@@ -178,6 +179,9 @@ export declare class Hub {
     private sessionRow;
     private processInteractionCallback;
     private processOneEvent;
+    private enqueueAssistantText;
+    private syncQuietTopicTitle;
+    private assistantIdentityKnown;
     private deliverEvent;
     private expireInteractions;
     private resolveOutboxMessageId;

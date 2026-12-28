@@ -114,6 +114,17 @@ export function classifyHubMessage(message, context) {
             return { kind: 'ignore' };
         return { kind: 'stop', nodeId: topic.nodeId, sessionId: topic.sessionId, threadId };
     }
+    if (command?.command === 'verbose' || command?.command === 'quiet') {
+        if (threadId === undefined || topic === undefined)
+            return { kind: 'ignore' };
+        return {
+            kind: 'verbosity',
+            nodeId: topic.nodeId,
+            sessionId: topic.sessionId,
+            threadId,
+            verbose: command.command === 'verbose',
+        };
+    }
     if (command?.command === 'new') {
         const parsed = parseNew(text);
         if (parsed === undefined)

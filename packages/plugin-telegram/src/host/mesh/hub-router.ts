@@ -95,6 +95,13 @@ export type HubMessageAction =
       readonly threadId: number
     }
   | {
+      readonly kind: 'verbosity'
+      readonly nodeId: string
+      readonly sessionId: string
+      readonly threadId: number
+      readonly verbose: boolean
+    }
+  | {
       readonly kind: 'prompt'
       readonly nodeId: string
       readonly sessionId: string
@@ -187,6 +194,16 @@ export function classifyHubMessage(
   if (command?.command === 'stop') {
     if (threadId === undefined || topic === undefined) return { kind: 'ignore' }
     return { kind: 'stop', nodeId: topic.nodeId, sessionId: topic.sessionId, threadId }
+  }
+  if (command?.command === 'verbose' || command?.command === 'quiet') {
+    if (threadId === undefined || topic === undefined) return { kind: 'ignore' }
+    return {
+      kind: 'verbosity',
+      nodeId: topic.nodeId,
+      sessionId: topic.sessionId,
+      threadId,
+      verbose: command.command === 'verbose',
+    }
   }
   if (command?.command === 'new') {
     const parsed = parseNew(text)

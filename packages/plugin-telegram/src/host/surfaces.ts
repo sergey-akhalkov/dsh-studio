@@ -245,6 +245,19 @@ export interface BridgeLogger {
   error(message: string): void
 }
 
+/** One always-on system-prompt section registered by a plugin. */
+export interface PromptSectionLike {
+  readonly name: string
+  readonly order: number
+  readonly text: string
+  readonly interpolate: boolean
+}
+
+/** Narrow system-prompt service surface used to advertise artifact sharing. */
+export interface SystemPromptLike {
+  section(section: PromptSectionLike): (() => void) | undefined
+}
+
 /** Narrow an unknown to a plain record. */
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
