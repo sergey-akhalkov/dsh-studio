@@ -247,6 +247,7 @@ export declare class RaftNode<TState> {
     get workers(): readonly string[];
     get membershipRole(): MembershipRole | undefined;
     roleOf(nodeId: string): MembershipRole | undefined;
+    committedRoleOf(nodeId: string): MembershipRole | undefined;
     /**
      * Outcome of a specific membership operation correlated by node and owner
      * proof id: committed in the current configuration, still pending in the

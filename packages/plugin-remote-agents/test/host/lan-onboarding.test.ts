@@ -718,6 +718,52 @@ describe('console-free LAN onboarding over real loopback', () => {
       () =>
         trusted.cluster.isNodeRevoked('pc-b') && !trusted.cluster.status().workers.includes('pc-b'),
     )
+    const network = JSON.parse(readFileSync(join(pair.trustedDir, 'network.json'), 'utf8')) as {
+      readonly joinPort: number
+    }
+    const attacker = generateKeyPairSync('ed25519')
+    const attackerPublicKey = Buffer.from(
+      attacker.publicKey.export({ format: 'der', type: 'spki' }),
+    ).toString('base64')
+    const timestamp = Date.now()
+    const nonce = 'cross-session-attacker'
+    const signature = sign(
+      null,
+      Buffer.from(
+        [
+          'remote-agents-join-v1',
+          'complete',
+          requested.invitationId,
+          'pc-b',
+          attackerPublicKey,
+          String(timestamp),
+          nonce,
+        ].join('\n'),
+        'utf8',
+      ),
+      attacker.privateKey,
+    ).toString('base64')
+    const forged = await fetch(`http://127.0.0.1:${network.joinPort}/remote-agents/join`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        type: 'complete',
+        protocol: 'remote-agents-join-v1',
+        invitationId: requested.invitationId,
+        joinerNodeId: 'pc-b',
+        joinerPublicKey: attackerPublicKey,
+        timestamp,
+        nonce,
+        signature,
+      }),
+    })
+    await expect(forged.json()).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'node-revoked' },
+    })
+    expect(trusted.onboarding.admissionViews()).toMatchObject([
+      { invitationId: requested.invitationId, state: 'approved' },
+    ])
     await trusted.stop()
     const restarted = createRemoteAgentsHost(pair.trustedOptions)
     runtimes.push(restarted)

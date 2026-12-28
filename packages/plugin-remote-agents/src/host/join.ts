@@ -2023,7 +2023,11 @@ export class RemoteJoinCoordinator {
     }
     if (this.cluster.isNodeRevoked(joinerNodeId)) {
       const revoked = this.admissions.get(invitationId)
-      if (revoked !== undefined) {
+      if (
+        revoked !== undefined &&
+        revoked.joinerNodeId === joinerNodeId &&
+        revoked.joinerPublicKey === joinerPublicKey
+      ) {
         this.admissions.delete(invitationId)
         this.cluster.discardJoinTrust(revoked.joinerNodeId, revoked.joinerPublicKey)
         this.persistAdmissions()

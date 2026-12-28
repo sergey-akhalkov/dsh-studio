@@ -972,6 +972,10 @@ export class RaftNode<TState> {
     return membershipRoleOf(this.clusterConfig, nodeId)
   }
 
+  committedRoleOf(nodeId: string): MembershipRole | undefined {
+    return membershipRoleOf(this.appliedConfigValue, nodeId)
+  }
+
   /**
    * Outcome of a specific membership operation correlated by node and owner
    * proof id: committed in the current configuration, still pending in the
@@ -986,7 +990,7 @@ export class RaftNode<TState> {
     ) {
       return 'pending'
     }
-    if (membershipRoleOf(this.clusterConfig, nodeId) !== undefined) return 'committed'
+    if (membershipRoleOf(this.appliedConfigValue, nodeId) !== undefined) return 'committed'
     for (const entry of this.log) {
       if (entry.membership === undefined || entry.membership.nodeId !== nodeId) continue
       const authorization = entry.membership.authorization
@@ -998,7 +1002,9 @@ export class RaftNode<TState> {
       ) {
         continue
       }
-      return entry.index <= this.commitIndexValue ? 'committed' : 'pending'
+      return entry.index <= this.lastAppliedValue && entry.index <= this.commitIndexValue
+        ? 'committed'
+        : 'pending'
     }
     return 'absent'
   }

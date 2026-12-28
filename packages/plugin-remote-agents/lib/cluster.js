@@ -1547,7 +1547,8 @@ export class RemoteAgentsCluster {
         const joinerNodeId = pending.joinerNodeId;
         const endpoint = { host: input.endpoint.host, port: input.endpoint.port };
         const raft = this.requireRaft();
-        const alreadyWorker = raft.workers.includes(joinerNodeId);
+        const committedRole = raft.committedRoleOf(joinerNodeId);
+        const alreadyWorker = committedRole === 'worker' || committedRole === 'both';
         if (!alreadyWorker) {
             this.assertProofPresent(input.proof);
             const change = {
@@ -1590,7 +1591,7 @@ export class RemoteAgentsCluster {
         }
         catch (error) {
             if (result !== undefined) {
-                if (this.raft?.workers.includes(joinerNodeId) === true) {
+                if (this.raft?.committedRoleOf(joinerNodeId) !== undefined) {
                     this.upsertManagedPeer({
                         id: joinerNodeId,
                         host: endpoint.host,
@@ -1622,7 +1623,7 @@ export class RemoteAgentsCluster {
         if (!isValidNodeId(nodeId))
             return false;
         this.syncLocalTrustFromReplicated();
-        return (this.raft?.workers.includes(nodeId) === true || this.raft?.voters.includes(nodeId) === true);
+        return this.raft?.committedRoleOf(nodeId) !== undefined;
     }
     membershipOperationState(nodeId, proofId) {
         if (this.raft === undefined)

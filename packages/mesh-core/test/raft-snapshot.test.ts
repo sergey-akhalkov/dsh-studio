@@ -289,6 +289,43 @@ describe('Raft core', () => {
     expect(node.state.applied).toEqual(['hello'])
   })
 
+  it('reports an uncommitted membership operation as pending until its config entry is applied', async () => {
+    const cluster = new TestCluster(['n1', 'n2', 'n3'], {
+      leaseDurationMs: 800,
+      electionTimeoutMs: 900,
+      heartbeatIntervalMs: 100,
+      rpcTimeoutMs: 30,
+      handoffDelayMs: 0,
+    })
+    await cluster.startAll()
+    await cluster.advanceTracked(1800)
+    const leader = [...cluster.nodes.values()].find((node) => node.isActiveLeader())
+    expect(leader).toBeDefined()
+    if (leader === undefined) return
+    const others = ['n1', 'n2', 'n3'].filter((id) => id !== leader.id)
+    for (const id of others) cluster.network.isolate(id)
+    const pending = leader
+      .addWorker(
+        'w1',
+        { host: '127.0.0.1', port: 7001 },
+        { timeoutMs: 20, authorization: { proofId: 'proof-pending' } as never },
+      )
+      .catch((error: unknown) => error)
+    await settle()
+    await settle()
+    await cluster.clock.advance(30)
+    await expect(pending).resolves.toMatchObject({ code: 'timeout' })
+    expect(leader.membershipOperationState('w1', 'proof-pending')).toBe('pending')
+    expect(leader.committedRoleOf('w1')).toBeUndefined()
+    expect(leader.isActiveLeader()).toBe(true)
+
+    for (const id of others) cluster.network.isolate(id, false)
+    await cluster.advanceTracked(400)
+    await waitFor(() => leader.membershipOperationState('w1', 'proof-pending') === 'committed')
+    expect(leader.committedRoleOf('w1')).toBe('worker')
+    await cluster.stopAll()
+  })
+
   it('pauses and fences leadership when quorum is lost', async () => {
     const cluster = new TestCluster(['n1', 'n2'])
     await cluster.startAll()
