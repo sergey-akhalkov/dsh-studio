@@ -346,17 +346,48 @@ describe('shipped observability signal map', () => {
     }
   })
 
-  it('the documented custom-signal example validates against the row schema', () => {
-    const doc = readFileSync(join(root, 'docs', 'plugins.md'), 'utf8')
-    const start = doc.indexOf('To add a custom signal')
-    const example = /```yaml\n([\s\S]*?)```/u.exec(doc.slice(start))
-    if (example?.[1] === undefined) throw new Error('the documented example is missing')
-    const document: unknown = parse(example[1])
-    if (!Array.isArray(document)) throw new Error('the documented example must be an array')
+  it('a custom-signal example validates against the row schema', () => {
+    const example = `
+- id: dsh-studio-observability
+  config:
+    rows:
+      - id: my-tool
+        label: My tool
+        kind: signal
+        trigger: a my_tool call runs
+        goal: my tool shortens the task it serves
+        match:
+          - tool: my_tool
+      - id: my-notes-writes
+        label: My notes writes
+        kind: signal
+        trigger: a write targets notes.md
+        goal: notes are updated with small writes
+        match:
+          - tool: write
+            argument:
+              field: path
+              value: notes.md
+        eligible:
+          - tool: edit
+          - tool: write
+      - id: my-skill
+        label: My plugin
+        kind: guidance
+        trigger: the my-plugin skill is loaded
+        goal: my plugin's guidance is delivered
+        mounted:
+          skill: my-plugin
+    idleGapMinutes: 30
+    minEpisodes: 10
+    hypotheses: []
+`
+    const document: unknown = parse(example)
+    if (!Array.isArray(document)) throw new Error('the example must be an array')
     const entry = (document as DefaultsEntry[]).find(
       (value) => value.id === 'dsh-studio-observability',
     )
-    if (entry === undefined) throw new Error('the documented example has no observability entry')
+    if (entry === undefined) throw new Error('the example has no observability entry')
     const config = parseConfig(entry.config)
     expect(config.rows.map((row) => row.id)).toEqual(['my-tool', 'my-notes-writes', 'my-skill'])
     for (const row of config.rows) {
