@@ -1,11 +1,14 @@
 # Conformance
 
 - **Change**: `add-green-refactor-pass`
-- **Reviewed code tree**: `80a45489e` (base `914b4a005a6ad66f9e101bd7e48a409cfc407108`)
+- **Reviewed code tree**: `80a45489e` (base `914b4a005a6ad66f9e101bd7e48a409cfc407108`),
+  merged with target `origin/main` `e47f48326` at merge commit `9454be4b5` with no conflicts;
+  the change's files are unchanged from `80a45489e`
 - **Seam simplification pass**: run before conformance over the merged diff from
   `914b4a005` to `80a45489e` (guidance, rulebook summaries, tests and generated outputs). No
   duplicate mechanisms, state/rules or unnecessary adapters introduced by the change were found;
-  no safe simplification remained. No code changed after the final lane PASS at `80a45489e`.
+  no safe simplification remained. No code changed after the final lane PASS at `80a45489e`;
+  merging the updated target branch conflicted with none of the change's files.
 
 ## Delta requirements and scenarios
 
