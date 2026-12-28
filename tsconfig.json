@@ -1,6 +1,7 @@
 {
   "files": [],
   "references": [
+    { "path": "./packages/mesh-core" },
     { "path": "./packages/plugin-admin-indicator" },
     { "path": "./packages/plugin-answer-page" },
     { "path": "./packages/plugin-coordinator" },

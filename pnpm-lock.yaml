@@ -54,6 +54,8 @@ importers:
         specifier: 2.9.1
         version: 2.9.1
 
+  packages/mesh-core: {}
+
   packages/plugin-admin-indicator:
     devDependencies:
       '@deepseek-ai/cordis':
