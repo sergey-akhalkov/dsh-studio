@@ -994,6 +994,8 @@ export class Hub {
         return await this.handleMedia(update, typed.nodeId, typed.sessionId, typed.media)
       case 'stop':
         return await this.handleStop(update, typed.nodeId, typed.sessionId, typed.threadId)
+      case 'verbosity':
+        return await this.handleVerbosity(update, typed)
       case 'reply':
         return await this.handleReply(update, typed.callRef, typed.copyId, typed.text)
       case 'general-text':
@@ -1302,6 +1304,25 @@ export class Hub {
         threadId,
       },
     )
+  }
+
+  private async handleVerbosity(
+    update: TelegramUpdate,
+    action: Extract<HubMessageAction, { kind: 'verbosity' }>,
+  ): Promise<void> {
+    const topic = this.state.topics[topicKey(action.nodeId, action.sessionId)]
+    if (topic === undefined) return
+    await this.propose({
+      type: 'topic.bind',
+      topic: { ...topic, verbose: action.verbose },
+    })
+    const text = action.verbose
+      ? '🔊 Verbose streaming enabled for this topic. Assistant messages and GUI prompt echoes will arrive as they occur. Send /quiet to return to completion-only delivery.'
+      : '🔇 Quiet mode enabled for this topic. Only turn completions, questions, approvals, errors, and command replies will arrive. Send /verbose to stream every message.'
+    await this.enqueueMessage(`verbosity:${update.update_id}`, text, {
+      priority: 0,
+      threadId: action.threadId,
+    })
   }
 
   private prunePendingFileShares(): void {
@@ -1861,6 +1882,34 @@ export class Hub {
     return true
   }
 
+  private async enqueueAssistantText(
+    event: ConnectorEvent,
+    seq: number,
+    text: string,
+  ): Promise<void> {
+    if (text.trim() === '') return
+    const topic = await this.ensureTopic(event.nodeId, event.sessionId, event.title)
+    const assistantEventId = `${event.nodeId}:${event.sessionId}:seq:${seq}:assistant`
+    const parts = splitFormattedHtml(formatTelegramHtml(text), MAX_TEXT)
+    await this.enqueue(
+      parts.map((part, index) =>
+        this.messageItem(`message:${assistantEventId}:${index}`, part, {
+          threadId: topic.threadId,
+          priority: 2,
+          format: 'html',
+        }),
+      ),
+    )
+  }
+
+  private async syncQuietTopicTitle(event: ConnectorEvent): Promise<void> {
+    const existing = this.state.topics[topicKey(event.nodeId, event.sessionId)]
+    const title = sessionTitleOf(event.title)
+    if (existing !== undefined && title !== undefined && title !== existing.title) {
+      await this.updateTopicTitle(existing, title)
+    }
+  }
+
   private async deliverEvent(event: ConnectorEvent): Promise<void> {
     switch (event.kind) {
       case 'session-created': {
@@ -1880,20 +1929,21 @@ export class Hub {
         return
       }
       case 'assistant': {
-        const topic = await this.ensureTopic(event.nodeId, event.sessionId, event.title)
-        const parts = splitFormattedHtml(formatTelegramHtml(event.text ?? ''), MAX_TEXT)
-        const items = parts.map((text, index) =>
-          this.messageItem(`message:${event.id}:${index}`, text, {
-            threadId: topic.threadId,
-            priority: 2,
-            format: 'html',
-          }),
-        )
-        await this.enqueue(items)
+        const topic = this.state.topics[topicKey(event.nodeId, event.sessionId)]
+        if (topic?.verbose !== true) {
+          await this.syncQuietTopicTitle(event)
+          return
+        }
+        await this.enqueueAssistantText(event, event.seq, event.text ?? '')
         return
       }
       case 'prompt': {
         if ((event.text ?? '').trim() === '') return
+        const current = this.state.topics[topicKey(event.nodeId, event.sessionId)]
+        if (current?.verbose !== true) {
+          await this.syncQuietTopicTitle(event)
+          return
+        }
         const topic = await this.ensureTopic(event.nodeId, event.sessionId, event.title)
         const text = trimFormattedHtml(formatOwnerQuote(event.text ?? ''), MAX_TEXT, '…')
         await this.enqueue([
@@ -1929,7 +1979,14 @@ export class Hub {
       case 'turn-end': {
         const key = `${event.nodeId}:${event.sessionId}`
         await this.settleOwnerPrompt(key, OWNER_PROMPT_DONE_REACTION)
-        if (event.notify === false) return
+        if (event.notify === false) {
+          const topic = this.state.topics[topicKey(event.nodeId, event.sessionId)]
+          if (topic?.verbose === true) return
+          if (event.final !== undefined) {
+            await this.enqueueAssistantText(event, event.final.seq, event.final.text)
+            return
+          }
+        }
         const topic = await this.ensureTopic(event.nodeId, event.sessionId, event.title)
         const pending = this.state.outbox.some(
           (item) =>

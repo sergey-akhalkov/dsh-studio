@@ -629,8 +629,10 @@ describe('mesh Connector', () => {
     expect(privateEvents[0]?.text).toBe('Hello from desk')
     expect(privateEvents[1]?.text).toBe('Turn completed.')
     expect(privateEvents[1]?.notify).toBe(false)
+    expect(privateEvents[1]?.final).toEqual({ seq: 1, text: 'Hello from desk' })
     expect(privateEvents[2]?.text).toBe('Turn completed.')
     expect(privateEvents[2]?.notify).toBeUndefined()
+    expect(privateEvents[2]?.final).toBeUndefined()
     expect(privateEvents[3]?.text).toBe('boom')
     expect(privateEvents.some((event) => event.nodeId !== 'desk')).toBe(false)
     void sessions

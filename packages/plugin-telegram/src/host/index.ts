@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { resolveConfig, type Config as TelegramConfig, unwrapConfig } from './config.js'
 import { createTelegramFileTool, type ToolRegistryLike } from './file-share-tool.js'
+import { registerTelegramPromptGuidance } from './guidance.js'
 import {
   type AutoClusterState,
   autoClusterStatePath,
@@ -123,6 +124,9 @@ function applyRuntime(ctx: Context, config: TelegramConfig): void {
   else registerTool(ctx)
   const wireMeshRuntime = (runtime: MeshRuntime): void => {
     activeRuntime = runtime
+    const wirePromptGuidance = (owner: Context): void => registerTelegramPromptGuidance(owner)
+    if (typeof ctx.inject === 'function') ctx.inject(['systemPrompt'], wirePromptGuidance)
+    else wirePromptGuidance(ctx)
     const connector = runtime.connector
     listen(ctx, 'session/event', (session: SessionLike, event: SessionEventLike) =>
       connector.observeEvent(session, event),
