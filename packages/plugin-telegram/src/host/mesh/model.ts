@@ -571,17 +571,19 @@ export function applyHubCommand(previous: HubState, command: HubCommand): HubSta
 /** Convenience reducer used by tests and the Hub state holder. */
 export class HubStateMachine {
   private current: HubState
+  private readonly source: (() => HubState) | undefined
 
-  constructor(initial: HubState = emptyHubState()) {
+  constructor(initial: HubState = emptyHubState(), source?: () => HubState) {
     this.current = initial
+    this.source = source
   }
 
   get state(): HubState {
-    return this.current
+    return this.source?.() ?? this.current
   }
 
   apply(_index: number, _term: number, command: unknown): void {
-    this.current = applyHubCommand(this.current, command as HubCommand)
+    this.current = applyHubCommand(this.state, command as HubCommand)
   }
 
   reset(snapshot: HubState): void {
@@ -589,7 +591,7 @@ export class HubStateMachine {
   }
 
   snapshot(): HubState {
-    return this.current
+    return this.state
   }
 }
 

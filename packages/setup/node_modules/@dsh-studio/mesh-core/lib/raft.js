@@ -2073,7 +2073,8 @@ export class RaftNode {
                 const nextIndex = Math.max(this.snapshotIndex + 1, Math.min(state.nextIndex, durableLimit + 1));
                 prevLogIndex = nextIndex - 1;
                 const tailOffset = nextIndex - this.snapshotIndex - 1;
-                entries = this.log.slice(tailOffset, Math.min(tailOffset + this.maxEntriesPerAppend, this.log.length));
+                const tailLimit = Math.max(0, durableLimit - this.snapshotIndex);
+                entries = this.log.slice(tailOffset, Math.min(tailOffset + this.maxEntriesPerAppend, tailLimit));
             }
             const request = {
                 term,

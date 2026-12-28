@@ -2526,9 +2526,10 @@ export class RaftNode<TState> {
         )
         prevLogIndex = nextIndex - 1
         const tailOffset = nextIndex - this.snapshotIndex - 1
+        const tailLimit = Math.max(0, durableLimit - this.snapshotIndex)
         entries = this.log.slice(
           tailOffset,
-          Math.min(tailOffset + this.maxEntriesPerAppend, this.log.length),
+          Math.min(tailOffset + this.maxEntriesPerAppend, tailLimit),
         )
       }
       const request: AppendEntriesRequest = {

@@ -82,41 +82,35 @@ export declare class Connector {
     readonly nodeId: string;
     readonly label: string;
     readonly interactions: ConnectorInteractions;
-    private store;
+    private readonly adapter;
+    private readonly eventsPath;
+    private readonly store;
     private readonly silentTurnNotices;
     private readonly activeTurns;
     private readonly typingSentAt;
     private readonly typingInFlight;
-    private readonly promptsInFlight;
     private ticking;
     private stopped;
     constructor(options: ConnectorOptions);
+    private caller;
     private save;
-    /** A command whose ledger record was not persisted must not run. */
-    private saveCommand;
-    /** Stage one command record; roll the in-memory change back when its durable write fails. */
-    private commitCommand;
     /** Current local capabilities advertised to the Hub picker. */
     status(): ConnectorStatus;
     /** Async capabilities include the preset roster when the Host exposes it. */
-    statusAsync(): Promise<ConnectorStatus>;
+    statusAsync(from?: string): Promise<ConnectorStatus>;
     private titleOf;
     /** Resolve one session title without walking every cold session in the workspace. */
-    sessionTitle(sessionId: string): Promise<{
+    sessionTitle(sessionId: string, from?: string): Promise<{
         readonly title?: string;
     }>;
-    private coldSession;
     /** List local root sessions, including cold persisted sessions through the real DSH query API. */
-    listSessions(): Promise<readonly MeshSessionRow[]>;
-    private sessionExists;
+    listSessions(from?: string): Promise<readonly MeshSessionRow[]>;
     /** Create a session idempotently by requestId; the deterministic id is recorded before the call. */
-    create(request: ConnectorCreateRequest): Promise<ConnectorCreateResult>;
+    create(request: ConnectorCreateRequest, from?: string): Promise<ConnectorCreateResult>;
     /** Build the Host prompt content, downloading and staging Telegram media when present. */
     private promptContent;
-    /** Share one in-flight admission per request id so retries do not repeat media work. */
-    prompt(request: ConnectorPromptRequest): Promise<ConnectorPromptResult>;
-    /** Admit one prompt with optional Telegram media, requiring a true durable flush. */
-    private runPrompt;
+    /** Admit one prompt with optional Telegram media through the shared node adapter. */
+    prompt(request: ConnectorPromptRequest, from?: string): Promise<ConnectorPromptResult>;
     /** Send one local file to the owner's Telegram topic through the active Hub. */
     shareFile(request: {
         readonly sessionId: string;
@@ -132,7 +126,7 @@ export declare class Connector {
     stopRun(request: {
         readonly requestId: string;
         readonly sessionId: string;
-    }): Promise<ConnectorStopResult>;
+    }, from?: string): Promise<ConnectorStopResult>;
     private enqueue;
     /** Capture root-session assistant output, errors, empty-turn completions and creation notices. */
     observeEvent(session: SessionLike, event: SessionEventLike): void;
@@ -146,7 +140,7 @@ export declare class Connector {
     onQuestion(request: AskUserQuestionRequestLike, next: () => Promise<AskUserQuestionAnswerLike>): Promise<AskUserQuestionAnswerLike>;
     onApproval(request: ApprovalRequestLike, next: () => Promise<ApprovalOutcomeLike>): Promise<ApprovalOutcomeLike>;
     /** RPC entry point for local connector operations. */
-    handle(method: string, params: unknown): Promise<unknown>;
+    handle(method: string, params: unknown, from?: string): Promise<unknown>;
     stop(): void;
 }
 export {};

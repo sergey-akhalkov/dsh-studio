@@ -13,7 +13,8 @@ export declare function applyHubCommand(previous: HubState, command: HubCommand)
 /** Convenience reducer used by tests and the Hub state holder. */
 export declare class HubStateMachine {
     private current;
-    constructor(initial?: HubState);
+    private readonly source;
+    constructor(initial?: HubState, source?: () => HubState);
     get state(): HubState;
     apply(_index: number, _term: number, command: unknown): void;
     reset(snapshot: HubState): void;

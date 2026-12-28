@@ -1,4 +1,4 @@
-import type { MeshPeerEndpoint, MeshTlsConfig } from './raft-transport.js';
+import type { MeshPeerEndpoint, MeshTlsConfig } from '@dsh-studio/mesh-core';
 /** One static peer endpoint on the trusted LAN. */
 export interface MeshPeerConfig {
     readonly id: string;

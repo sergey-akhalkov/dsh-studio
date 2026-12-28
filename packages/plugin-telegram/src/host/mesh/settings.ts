@@ -1,6 +1,6 @@
 /** Machine-local LAN mesh settings. Secrets stay in the profile or TLS files, never in state. */
 import { readFileSync } from 'node:fs'
-import type { MeshPeerEndpoint, MeshTlsConfig } from './raft-transport.js'
+import type { MeshPeerEndpoint, MeshTlsConfig } from '@dsh-studio/mesh-core'
 
 /** One static peer endpoint on the trusted LAN. */
 export interface MeshPeerConfig {

@@ -482,20 +482,22 @@ export function applyHubCommand(previous, command) {
 /** Convenience reducer used by tests and the Hub state holder. */
 export class HubStateMachine {
     current;
-    constructor(initial = emptyHubState()) {
+    source;
+    constructor(initial = emptyHubState(), source) {
         this.current = initial;
+        this.source = source;
     }
     get state() {
-        return this.current;
+        return this.source?.() ?? this.current;
     }
     apply(_index, _term, command) {
-        this.current = applyHubCommand(this.current, command);
+        this.current = applyHubCommand(this.state, command);
     }
     reset(snapshot) {
         this.current = snapshot;
     }
     snapshot() {
-        return this.current;
+        return this.state;
     }
 }
 /** Key used for the single owner `/new` draft. */
