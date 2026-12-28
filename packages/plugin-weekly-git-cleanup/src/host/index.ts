@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
-import { type Config, resolveConfig } from './config.js'
+import { type Config, type Options, resolveConfig } from './config.js'
 import { renderPrompt } from './prompt.js'
 import {
   attachLifecycle,
@@ -18,6 +18,8 @@ import { bindingFilePath, defaultStateRoot, scopeIdFor } from './state.js'
 
 /** Cordis plugin name, equal to the package name. */
 export const name = '@dsh-studio/plugin-weekly-git-cleanup'
+
+export { Config } from './config.js'
 
 /** Schedule owns the task; sessionController supplies the first Session's creation provider. */
 export const inject = ['schedule', 'sessionController']
@@ -91,9 +93,10 @@ export function apply(ctx: Context, rawConfig: Config | readonly unknown[] = {})
     console.error(`[${name}] the schedule service is unavailable; no task was changed`)
     return
   }
-  const options = resolveConfig(rawConfig)
+  const initialOptions = resolveConfig(rawConfig)
   const template = readFileSync(fileURLToPath(PROMPT_URL), 'utf8')
-  const prompt = renderPrompt(template, options.workspaceRegistryFile)
+  const promptFor = (options: Options): string =>
+    renderPrompt(template, options.workspaceRegistryFile, options.forceWorktreeDays)
   const bindingFile = bindingFileFor(ctx)
   const log = logError
   const entry = (ctx.fiber as unknown as { readonly entry?: LoaderEntryLike }).entry
@@ -101,14 +104,41 @@ export function apply(ctx: Context, rawConfig: Config | readonly unknown[] = {})
   attachLifecycle(rootLifecycleContext(ctx), { schedule, bindingFile, log }, loader)
   let activation: Promise<void> = Promise.resolve()
 
-  ctx.effect(() => {
-    activation = reconcile({ schedule, bindingFile, prompt, options, log }).then(
-      () => undefined,
-      (error: unknown) => {
+  const enqueueReconcile = (options: Options): void => {
+    activation = activation.then(async () => {
+      try {
+        await reconcile({
+          schedule,
+          bindingFile,
+          prompt: promptFor(options),
+          options,
+          log,
+        })
+      } catch (error: unknown) {
         log(`reconciliation failed: ${errorText(error)}`)
-      },
-    )
+      }
+    })
+  }
+
+  ctx.effect(() => {
+    enqueueReconcile(initialOptions)
+    const on = (
+      ctx as unknown as {
+        on?: (event: string, listener: () => void) => () => void
+      }
+    ).on
+    const off =
+      typeof on === 'function'
+        ? on.call(ctx, 'loader/volatile-update', () => {
+            try {
+              enqueueReconcile(resolveConfig(rawConfig))
+            } catch (error: unknown) {
+              log(`config update ignored: ${errorText(error)}`)
+            }
+          })
+        : undefined
     return async (): Promise<void> => {
+      off?.()
       await activation
       const kind = classifyDisposal(entry)
       if (kind !== 'row-disabled' && kind !== 'bundle-removed') return

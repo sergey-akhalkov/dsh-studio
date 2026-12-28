@@ -1,5 +1,6 @@
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
+import z from '@deepseek-ai/schemastery'
 
 /** Row configuration accepted by the weekly cleanup plugin. */
 export interface Config {
@@ -15,6 +16,8 @@ export interface Config {
   agentPreset?: string
   /** Absolute path of the effective DSH JSON Workspace registry. */
   workspaceRegistryFile?: string
+  /** Force-remove linked worktrees idle for at least this many days; defaults to 28 (4 weeks). */
+  forceWorktreeDays?: number
 }
 
 /** Resolved configuration used to create the task and render its prompt. */
@@ -25,11 +28,15 @@ export interface Options {
   readonly cwd?: string
   readonly agentPreset?: string
   readonly workspaceRegistryFile: string
+  readonly forceWorktreeDays: number
 }
 
 export const DEFAULT_WEEKDAY = 1
 export const DEFAULT_TIME = '04:00:00'
 export const DEFAULT_TIME_ZONE = 'Europe/Moscow'
+export const DEFAULT_FORCE_WORKTREE_DAYS = 28
+export const MIN_FORCE_WORKTREE_DAYS = 1
+export const MAX_FORCE_WORKTREE_DAYS = 365
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -41,6 +48,33 @@ function optionalNonEmpty(value: unknown, key: string): string | undefined {
     throw new Error(`weekly-git-cleanup: "${key}" must be a non-empty string when present`)
   }
   return value.trim()
+}
+
+function unwrapVolatile(value: unknown): unknown {
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    'get' in value &&
+    typeof (value as { get?: unknown }).get === 'function'
+  ) {
+    return (value as { get(): unknown }).get()
+  }
+  return value
+}
+
+function normalizeForceWorktreeDays(value: unknown): number {
+  if (value === undefined) return DEFAULT_FORCE_WORKTREE_DAYS
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value < MIN_FORCE_WORKTREE_DAYS ||
+    value > MAX_FORCE_WORKTREE_DAYS
+  ) {
+    throw new Error(
+      `weekly-git-cleanup: "forceWorktreeDays" must be an integer ${MIN_FORCE_WORKTREE_DAYS}-${MAX_FORCE_WORKTREE_DAYS}`,
+    )
+  }
+  return value
 }
 
 function normalizeTime(value: unknown): string {
@@ -88,6 +122,7 @@ export function resolveConfig(
   const cwd = optionalNonEmpty(raw.cwd, 'cwd')
   const agentPreset = optionalNonEmpty(raw.agentPreset, 'agentPreset')
   const configuredRegistry = optionalNonEmpty(raw.workspaceRegistryFile, 'workspaceRegistryFile')
+  const forceWorktreeDays = normalizeForceWorktreeDays(unwrapVolatile(raw.forceWorktreeDays))
   if (configuredRegistry !== undefined && !isAbsolute(configuredRegistry)) {
     throw new Error('weekly-git-cleanup: "workspaceRegistryFile" must be an absolute path')
   }
@@ -99,5 +134,39 @@ export function resolveConfig(
     ...(cwd === undefined ? {} : { cwd }),
     ...(agentPreset === undefined ? {} : { agentPreset }),
     workspaceRegistryFile: configuredRegistry ?? join(dshHome, 'storages', 'workspace.json'),
+    forceWorktreeDays,
   }
 }
+
+/** Cordis schema hook consumed by the Plugins page configuration form. */
+const configSchema: ReturnType<typeof z.object> = z.object({
+  weekday: z
+    .number()
+    .step(1)
+    .min(1)
+    .max(7)
+    .default(DEFAULT_WEEKDAY)
+    .description('ISO weekday 1-7 of the weekly cleanup task'),
+  time: z.string().default(DEFAULT_TIME).description('Local wall-clock time HH:MM or HH:MM:SS'),
+  timeZone: z
+    .string()
+    .default(DEFAULT_TIME_ZONE)
+    .description('IANA time zone of the weekly cleanup task'),
+  cwd: z.string().description('Directory of the first created Session'),
+  agentPreset: z.string().description('Agent preset of the first created Session'),
+  workspaceRegistryFile: z
+    .string()
+    .description('Absolute path of the effective DSH JSON Workspace registry'),
+  forceWorktreeDays: z
+    .number()
+    .step(1)
+    .min(MIN_FORCE_WORKTREE_DAYS)
+    .max(MAX_FORCE_WORKTREE_DAYS)
+    .default(DEFAULT_FORCE_WORKTREE_DAYS)
+    .volatile()
+    .description(
+      'Force-remove linked worktrees with no confirmed activity for at least this many days (default 28 = 4 weeks)',
+    ),
+})
+
+export const Config: ReturnType<typeof z.object> = configSchema

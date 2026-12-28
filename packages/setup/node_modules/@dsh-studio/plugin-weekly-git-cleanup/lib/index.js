@@ -7,6 +7,7 @@ import { attachLifecycle, classifyDisposal, reconcile, teardown, } from './sched
 import { bindingFilePath, defaultStateRoot, scopeIdFor } from './state.js';
 /** Cordis plugin name, equal to the package name. */
 export const name = '@dsh-studio/plugin-weekly-git-cleanup';
+export { Config } from './config.js';
 /** Schedule owns the task; sessionController supplies the first Session's creation provider. */
 export const inject = ['schedule', 'sessionController'];
 const PROMPT_URL = new URL('../assets/weekly-cleanup.md', import.meta.url);
@@ -75,20 +76,46 @@ export function apply(ctx, rawConfig = {}) {
         console.error(`[${name}] the schedule service is unavailable; no task was changed`);
         return;
     }
-    const options = resolveConfig(rawConfig);
+    const initialOptions = resolveConfig(rawConfig);
     const template = readFileSync(fileURLToPath(PROMPT_URL), 'utf8');
-    const prompt = renderPrompt(template, options.workspaceRegistryFile);
+    const promptFor = (options) => renderPrompt(template, options.workspaceRegistryFile, options.forceWorktreeDays);
     const bindingFile = bindingFileFor(ctx);
     const log = logError;
     const entry = ctx.fiber.entry;
     const loader = ctx.get('loader');
     attachLifecycle(rootLifecycleContext(ctx), { schedule, bindingFile, log }, loader);
     let activation = Promise.resolve();
-    ctx.effect(() => {
-        activation = reconcile({ schedule, bindingFile, prompt, options, log }).then(() => undefined, (error) => {
-            log(`reconciliation failed: ${errorText(error)}`);
+    const enqueueReconcile = (options) => {
+        activation = activation.then(async () => {
+            try {
+                await reconcile({
+                    schedule,
+                    bindingFile,
+                    prompt: promptFor(options),
+                    options,
+                    log,
+                });
+            }
+            catch (error) {
+                log(`reconciliation failed: ${errorText(error)}`);
+            }
         });
+    };
+    ctx.effect(() => {
+        enqueueReconcile(initialOptions);
+        const on = ctx.on;
+        const off = typeof on === 'function'
+            ? on.call(ctx, 'loader/volatile-update', () => {
+                try {
+                    enqueueReconcile(resolveConfig(rawConfig));
+                }
+                catch (error) {
+                    log(`config update ignored: ${errorText(error)}`);
+                }
+            })
+            : undefined;
         return async () => {
+            off?.();
             await activation;
             const kind = classifyDisposal(entry);
             if (kind !== 'row-disabled' && kind !== 'bundle-removed')

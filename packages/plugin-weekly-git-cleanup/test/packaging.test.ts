@@ -34,10 +34,12 @@ describe('weekly-git-cleanup published package', () => {
       name: string
       inject: string[]
       apply: unknown
+      Config?: { type?: string }
     }
     expect(plugin.name).toBe('@dsh-studio/plugin-weekly-git-cleanup')
     expect(plugin.inject).toEqual(['schedule', 'sessionController'])
     expect(typeof plugin.apply).toBe('function')
+    expect(plugin.Config?.type).toBe('object')
   })
 
   it('ships the lifecycle companion as a hidden group row', () => {

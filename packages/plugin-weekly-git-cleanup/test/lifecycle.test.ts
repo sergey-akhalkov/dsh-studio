@@ -133,6 +133,7 @@ function fakeContext(
   loaderEntries?: MutableEntry[],
 ) {
   let disposer: (() => Promise<void> | void) | undefined
+  const listeners = new Map<string, Set<() => void>>()
   const symbolRoot = Symbol.for('cordis.root')
   const ctx = {
     [symbolRoot]: root,
@@ -145,6 +146,12 @@ function fakeContext(
       return undefined
     },
     fiber: { entry },
+    on(event: string, listener: () => void): () => void {
+      const set = listeners.get(event) ?? new Set<() => void>()
+      set.add(listener)
+      listeners.set(event, set)
+      return () => set.delete(listener)
+    },
     effect(callback: () => (() => Promise<void> | void) | void): () => void {
       disposer = callback() ?? undefined
       return () => {
@@ -155,6 +162,9 @@ function fakeContext(
   return {
     ctx,
     root,
+    emit(event: string): void {
+      for (const listener of listeners.get(event) ?? []) listener()
+    },
     async dispose(): Promise<void> {
       await disposer?.()
     },
@@ -655,6 +665,32 @@ describe('weekly-git-cleanup apply lifecycle', () => {
     const context = fakeContext(undefined, loaderEntry({ registered: true }), join(root, 'profile'))
     expect(() => apply(context.ctx as never, {})).not.toThrow()
     expect(error).toHaveBeenCalledWith(expect.stringContaining('schedule service is unavailable'))
+  })
+
+  it('updates the owned task prompt when the force-worktree setting changes live', async () => {
+    const root = isolatedRoot()
+    const schedule = new FakeSchedule()
+    const entry = loaderEntry({ registered: true })
+    const plugin = fakeContext(schedule, entry, join(root, 'profile'))
+    let days = 28
+    apply(
+      plugin.ctx as never,
+      {
+        workspaceRegistryFile: join(root, 'workspace.json'),
+        forceWorktreeDays: { get: () => days },
+      } as never,
+    )
+    await waitFor(() => schedule.tasks.length === 1)
+    const taskId = schedule.tasks[0]?.id
+    expect(schedule.tasks[0]?.prompt).toContain('не менее 28 дней для worktree')
+    days = 45
+    plugin.emit('loader/volatile-update')
+    await waitFor(
+      () => schedule.tasks[0]?.prompt.includes('не менее 45 дней для worktree') === true,
+    )
+    expect(schedule.tasks).toHaveLength(1)
+    expect(schedule.tasks[0]?.id).toBe(taskId)
+    expect(readBinding(profileBindingFile(root))?.templateVersion).toBe(4)
   })
 
   it('does not resume an owner-paused task when the plugin row is re-enabled', async () => {

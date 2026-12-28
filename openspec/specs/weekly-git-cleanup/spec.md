@@ -2,8 +2,9 @@
 
 ## Purpose
 Keeps one opt-in, plugin-owned weekly Git cleanup Automation task bound to its plugin lifecycle; the
-reused owner Session reports stalled worktrees and local branches, removes only conservatively
-confirmed merged clean candidates, and escalates the rest to the owner.
+reused owner Session reports stalled worktrees and local branches, removes conservatively confirmed
+merged clean candidates, force-removes stale ordinary linked worktrees at the configurable threshold,
+and escalates protected or unmerged work to the owner.
 
 ## Requirements
 
@@ -11,7 +12,8 @@ confirmed merged clean candidates, and escalates the rest to the owner.
 
 When its opt-in Host row is enabled and the Schedule service is ready, the plugin SHALL ensure that
 exactly one weekly task owned by this installation exists. The task SHALL use the packaged cleanup
-prompt, the configured weekly weekday/time/time zone, and a `new_once` delivery target. The plugin
+prompt, the configured weekly weekday/time/time zone, the configured `forceWorktreeDays` threshold,
+and a `new_once` delivery target. The plugin
 SHALL NOT create a second task while the bound task exists, and SHALL NOT add a Client surface,
 timer, tool, route, or Git cleanup implementation.
 
@@ -157,11 +159,61 @@ non-Git and unavailable Workspaces.
 - **THEN** the report counts one repository and inspects each registered worktree and local branch
   once
 
+### Requirement: Configurable worktree force threshold
+
+The plugin SHALL expose a volatile `forceWorktreeDays` setting (default 28 days, integer 1-365) in
+the Plugins settings form, render its value into the packaged cleanup prompt, and update the owned
+task prompt when the setting changes without replacing the task, reused Session, timing, or
+owner-owned fields.
+
+#### Scenario: Setting change updates the prompt
+
+- **WHEN** the owner changes `forceWorktreeDays` in the Plugins settings form
+- **THEN** the plugin updates the owned task prompt with the new threshold while keeping the task
+  id, reused Session, timing, and owner-owned fields
+
+#### Scenario: Invalid or omitted threshold
+
+- **WHEN** the setting is omitted or outside the integer range 1-365
+- **THEN** an omitted value uses the default 28 days and an invalid value is rejected before it can
+  change the task prompt
+
+### Requirement: Forced removal of stale worktrees
+
+The prompt SHALL authorize one `git worktree remove --force -- <path>` only for ordinary linked
+worktrees idle for at least the configured threshold, even when dirty, ignored, detached, or
+unmerged. Primary, current, nested, `.agents/worktrees/`, locked, in-progress, and in-use worktrees
+MUST stay protected. Branch deletion MUST stay `git branch -d` only, and an unmerged branch MUST
+survive a forced worktree removal.
+
+#### Scenario: Stale ordinary worktree is force-removed
+
+- **WHEN** an unprotected ordinary linked worktree has no confirmed activity for at least the
+  configured threshold, including when it has ignored/untracked/modified files or an
+  unmerged/detached checkout
+- **THEN** the Session removes that checkout with a single `git worktree remove --force -- <path>`,
+  reports discarded data, and keeps an unmerged branch for owner review
+
+#### Scenario: Protected worktree stays
+
+- **WHEN** a stale worktree is a primary checkout, contains the current session or another
+  registered worktree, is under `.agents/worktrees/`, is locked, has an active Git operation, or has
+  a concrete sign of use
+- **THEN** the Session preserves it and states the protection
+
+#### Scenario: Unmerged branch survives forced worktree removal
+
+- **WHEN** a stale ordinary worktree is force-removed while its branch tip is not an ancestor of the
+  integration branch
+- **THEN** the Session keeps that branch and lists its unique commits for owner review
+
 ### Requirement: Conservative automatic cleanup
 
-The prompt SHALL permit automatic removal only when the candidate is confirmed stalled for at least
-30 days, its tip is an ancestor of a confirmed integration branch, a worktree is clean including no
-ignored files or populated submodules, and the candidate is unprotected and not in use.
+For branches and ordinary cleanup without forced removal, the prompt SHALL permit automatic removal
+only when the candidate is confirmed stalled for at least 30 days (or the configured worktree
+threshold for worktrees), its tip is an ancestor of a confirmed integration branch, a worktree is
+clean including no ignored files or populated submodules, and the candidate is unprotected and not
+in use.
 
 #### Scenario: Merged clean stalled ordinary worktree
 
@@ -174,20 +226,21 @@ ignored files or populated submodules, and the candidate is unprotected and not 
 
 - **WHEN** merged status, stale age, cleanliness, publication, or use cannot be established, or the
   candidate is a DSH-owned or review-snapshot checkout
-- **THEN** the Session preserves it, states the reason, and lists it for the owner instead of
-  using a force option or bypassing the protection
+- **THEN** outside the forced stale-worktree rule, the Session preserves it, states the reason, and
+  lists it for the owner instead of using a force option or bypassing the protection
 
 #### Scenario: Squash-merged or dirty work
 
 - **WHEN** a branch's changes may have been squash- or rebase-merged but its tip is not an ancestor
-  of the integration branch, or its worktree has tracked, untracked, or ignored data
+  of the integration branch, or a dirty worktree does not qualify for configured forced removal
 - **THEN** no automatic deletion occurs and the item is escalated with evidence
 
 ### Requirement: Safe deletion commands and protected checkouts
 
-Automatic removal SHALL use `git worktree remove` without `--force`, then `git branch -d` without
-`-D`. Primary, current, locked, detached, snapshot, DSH-owned, and integration-branch candidates
-MUST be protected.
+Ordinary automatic removal SHALL use `git worktree remove` without `--force`, then `git branch -d`
+without `-D`; a single `git worktree remove --force` is permitted only for the configurable
+stale-worktree path, never `--force --force`, `branch -D`, `git clean`, `reset --hard`, unlock, or
+prune. Primary, current, locked, DSH-owned, and integration-branch candidates MUST be protected.
 
 #### Scenario: Protected checkout remains untouched
 
@@ -196,13 +249,12 @@ MUST be protected.
 
 ### Requirement: Owner escalation in the reused Session
 
-The weekly report SHALL list every stalled item not removed automatically with its evidence and
-exactly one primary recommendation: finish it or consider deleting it. The report SHALL end with a
-numbered question to the owner.
+The weekly report SHALL list every stalled item not removed automatically with evidence and one
+primary recommendation: finish it or consider deleting it, ending with a numbered owner question.
 
 A later reply SHALL authorize action only for explicitly named items after a fresh state check.
-Deleting an unmerged branch requires a new explicit loss confirmation. This prompt never authorizes
-force-deleting a dirty worktree.
+Deleting an unmerged branch requires a new explicit loss confirmation. A later reply SHALL NOT
+extend forced removal to dirty worktrees outside the configured stale-worktree rule.
 
 #### Scenario: Stalled unmerged work is found
 
@@ -218,11 +270,17 @@ force-deleting a dirty worktree.
 
 ### Requirement: Honest prompt-only limitations
 
-The plugin design and documentation SHALL state that prompt-driven cleanup is best-effort model
-behavior, not a deterministic safety guarantee. The design SHALL identify the unsupported cases:
-non-JSON Workspace storage, other Hosts or profiles, unavailable current-Session occupancy, races
-with other processes, prompt injection from repository text, at-least-once Schedule delivery, and
-the absence of atomic create-if-absent or automatic uninstall cleanup in DSH 0.3.0-rc.5.
+The plugin design and documentation SHALL state that prompt-driven cleanup, including forced removal
+of stale worktrees that may discard uncommitted or ignored data, is best-effort model behavior, not
+a deterministic safety guarantee.
+
+#### Scenario: Unsupported cases are documented
+
+- **WHEN** the plugin design and documentation describe cleanup guarantees
+- **THEN** they identify non-JSON Workspace storage, other Hosts or profiles, unavailable
+  current-Session occupancy, races with other processes, prompt injection from repository text,
+  at-least-once Schedule delivery, and the absence of atomic create-if-absent or automatic uninstall
+  cleanup in DSH 0.3.0-rc.5
 
 #### Scenario: Checks are incomplete
 
