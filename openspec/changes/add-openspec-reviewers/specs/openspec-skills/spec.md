@@ -84,9 +84,17 @@ technical failure before a verdict permits another candidate.
 - **THEN** the Host-effective reviewer is Codex and the saved preference remains Claude
 - **AND** resolving the fallback does not rewrite plugin configuration
 
-#### Scenario: No reviewer is registered in the Host
+#### Scenario: Native Subagent is available through its spawn provider
 
-- **WHEN** none of the three reviewer tools is registered
+- **WHEN** no Codex or Claude reviewer tool is registered, the native `subagent` tool is
+  preset-scoped, and the Host registers the `spawn` provider
+- **THEN** Subagent is available and is the Host-effective reviewer when it is the first fallback
+- **AND** Codex and Claude are not made available by a provider alone
+
+#### Scenario: No reviewer backend is registered in the Host
+
+- **WHEN** none of the three reviewer tools is registered and the native `spawn` provider is not
+  registered
 - **THEN** the Host view reports no Host-effective reviewer and the review cannot start
 - **AND** when a review is attempted it remains incomplete with no PASS, and the lead does not
   review its own work as a substitute
