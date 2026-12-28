@@ -42,3 +42,18 @@ the full gate build drift check.
 The reviewer confirmed all six blockers are closed, the delta has no duplicate requirement names,
 `openspec validate default-quiet-telegram --strict` passes, and the design/tasks match the base
 requirements. No blocking findings remain.
+
+## Amendment review — identity-based final dedup (commit `de585afd2`)
+
+- Reviewer: `spec-reviewer`, fresh read-only subagent session (not the author)
+- Reviewed commit: `de585afd2`
+- Verdict: PASS
+- Date: 2026-12-28
+
+The implementation refined turn-end dedup after the first PASS: the final assistant text is sent once
+when its outbox identity is unknown in either mode (including a quiet turn switched to `/verbose`
+before turn-end), while queued/streamed/failed/refused/uncertain identities are never repeated and a
+missing/empty/whitespace final uses the fallback. The amendment updates proposal.md, design.md D1/D2
+and adds the delta-spec scenario `Unstreamed final text is delivered after switching to verbose`.
+`openspec validate default-quiet-telegram --strict` passes and the reviewer confirmed the plan
+matches the final code and tests with no blocking findings.

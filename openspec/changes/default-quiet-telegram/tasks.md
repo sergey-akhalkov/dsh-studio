@@ -49,7 +49,7 @@
   `/quiet`, and artifact guidance: `packages/plugin-telegram/README.md`, `locale/en.json`, and the
   package description if needed; run `pnpm exec biome check --write packages/plugin-telegram/README.md`
   and `pnpm exec vitest run packages/plugin-telegram/test/exports.test.ts` until PASS.
-- [ ] 1.5 Lane review: fresh read-only reviewer covers 1.1–1.4; record `reviews/lane-1.md`; PASS is
+- [x] 1.5 Lane review: fresh read-only reviewer covers 1.1–1.4; record `reviews/lane-1.md`; PASS is
   required before integration.
 
 ## 2. Working-principles fallback artifact rule
@@ -63,7 +63,7 @@
   packages/plugin-working-principles/test` and expect RED. Then add one line to
   `assets/working-principles/contract.md` and rerun the suite, including the 1200-byte asset budget,
   until PASS.
-- [ ] 2.2 Lane review: fresh read-only reviewer covers 2.1; record `reviews/lane-2.md`; PASS is
+- [x] 2.2 Lane review: fresh read-only reviewer covers 2.1; record `reviews/lane-2.md`; PASS is
   required before integration.
 
 ## 3. Shared documentation and generated output
@@ -78,7 +78,7 @@
 - [x] 3.2 Rebuild and regenerate the packaged artifacts with `pnpm build` and `pnpm gen`, then run
   `pnpm gen:check` and inspect the committed diff to confirm only the expected `lib/**` and setup
   bundle outputs changed.
-- [ ] 3.3 Lane review: fresh read-only reviewer covers 3.1–3.2; record `reviews/lane-3.md`; PASS is
+- [x] 3.3 Lane review: fresh read-only reviewer covers 3.1–3.2; record `reviews/lane-3.md`; PASS is
   required before integration.
 
 ## 4. Conformance, gate, and delivery
