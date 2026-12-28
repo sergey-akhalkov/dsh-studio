@@ -104,9 +104,17 @@ sessions, report events and relay interactive requests; they never poll the shar
 - The mesh supports text chat, root-session discovery and selection, `/new` with machine, workspace
   and preset selection, `/stop`, `/inbox`, relayed questions (buttons, custom reply for one
   ordinary single-select question, multi-select and multi-question Done batches), and approvals.
-  Assistant messages use the shared Markdown-to-Telegram-HTML formatting, splitting, and plain-text
-  fallback. Direct GUI owner prompts are echoed once as a quoted `<blockquote>You: …</blockquote>`
-  in the session topic; prompts admitted from Telegram are not echoed.
+  Topics are quiet by default: intermediate assistant text and direct GUI prompt echoes are not
+  sent, and a completed turn sends one completion carrying its final assistant text using the
+  shared Markdown-to-Telegram-HTML formatting, splitting, and plain-text fallback (the existing
+  no-text fallback still covers turns without assistant text, and a legacy silent turn-end without
+  final text). Question and approval cards, session errors, command replies, and lifecycle notices
+  remain immediate. `/verbose` in a session topic restores constant streaming: each assistant
+  message is sent as it arrives and each direct GUI prompt is echoed once as a quoted
+  `<blockquote>You: …</blockquote>` (prompts admitted from Telegram are never echoed). `/quiet`
+  returns that topic to completion-only delivery. The mode is stored per topic in replicated Hub
+  state, survives leader changes, restarts and title refreshes, is never admitted as a session
+  prompt, and is ignored outside a session topic.
 - **Inbound media.** A voice note, photo, animation/GIF, audio/video file, or document sent by the owner
   in a session topic is downloaded on the machine that owns the session and admitted as one normal
   user prompt. A voice note is decoded from OGG/Opus to canonical 16 kHz mono PCM16 WAV and
@@ -125,7 +133,13 @@ sessions, report events and relay interactive requests; they never poll the shar
   which sends them only through its leader-lease gate; chunks stay in Hub memory and are never
   stored in Raft. A failed or unknown upload outcome is reported to the agent and is not retried
   automatically. The tool is available only in a live root session and only while the bridge has an
-  active runtime.
+  active runtime. While that runtime is active the plugin also registers an always-on
+  `dsh-studio:telegram-bridge` prompt section (at most 600 UTF-8 bytes) telling agents that
+  root-session replies mirror to Telegram and to send finished HTML reports or pages, GIFs,
+  screenshots, images, and PDFs with `telegram_send_file` before ending the turn, because
+  `present` alone does not send files to Telegram. The tool description carries the same artifact
+  list and caveat whenever the tool is registered, and the working-principles fallback contract has
+  one equivalent rule conditioned on `telegram_send_file` availability.
 - The Raft log is durable but currently unbounded: it is not compacted or snapshotted. Back up the
   mesh state directory and add compaction before high-volume long-term use. Raft safety also
   assumes bounded clock drift and process pauses; the runtime enforces a handoff delay of at least
@@ -331,13 +345,18 @@ pnpm exec vitest run packages/plugin-telegram/test/mesh-auto-runtime.test.ts
   Text in that topic is admitted only to that machine and session. `/stop` sends a per-request
   idempotent cancellation to the same machine; DSH keeps the queued inbox, so `/stop` cancels only
   the current turn. An archived session rejects new prompts.
-- **Messages and echoes.** Assistant text messages stream into the session topic as HTML-rendered
-  Telegram messages with the shared Markdown subset, visible-character splitting, and a plain-text
-  fallback if Telegram rejects the entities. Each direct prompt typed in the GUI is echoed once in
-  that topic as `<blockquote>You: <escaped text></blockquote>` before the assistant reply it produced.
-  Prompts admitted from Telegram, commands, replies to question cards, and non-owner sources are not
-  echoed. A prompt observed while the topic is archived is skipped. The echo is one message and is
-  trimmed with its blockquote closed when oversized.
+- **Messages and echoes.** By default a session topic is quiet: intermediate assistant text is not
+  sent while a turn runs, and a completed turn sends one completion with its final assistant text
+  as HTML-rendered Telegram messages with the shared Markdown subset, visible-character splitting,
+  and a plain-text fallback if Telegram rejects the entities. `/verbose` in the topic restores
+  constant streaming: each assistant message arrives as it is produced and each direct prompt typed
+  in the GUI is echoed once in that topic as `<blockquote>You: <escaped text></blockquote>` before
+  the assistant reply it produced. `/quiet` returns the topic to completion-only delivery. Prompts
+  admitted from Telegram, commands (including `/verbose` and `/quiet`), replies to question cards,
+  and non-owner sources are not echoed; a prompt observed while the topic is archived is skipped.
+  The echo is one message and is trimmed with its blockquote closed when oversized. Questions,
+  approvals, errors, command replies, and lifecycle notices are delivered immediately in both
+  modes.
 - **Questions and approvals.** A question or approval remains authoritative on its node. The node
   reports it to the Hub and polls for a decision; the owner presses a button or quotes the card with
   a custom reply. Single-select resolves immediately. Multi-select and multi-question forms toggle
@@ -418,5 +437,9 @@ rejected as a removed mode.
   tolerate one failure; five tolerate two.
 - The Raft log is durable but unbounded. Back up the mesh state directory and add compaction before
   high-volume long-term use.
+- Rolling upgrade: upgrade every Hub candidate before using `/verbose` or `/quiet`. An old Hub
+  leader keeps the pre-change streaming default and, before it is upgraded, may admit an
+  unrecognized `/verbose` or `/quiet` in a session topic as a prompt. Existing topics have no
+  stored mode and become quiet automatically; `/verbose` opts a topic in after the upgrade.
 - If the bridge is configured in the setup layer, a profile `cordis.patch.yml` value still wins. Do
   not install the setup bundle and an individual plugin bundle for the same plugin.

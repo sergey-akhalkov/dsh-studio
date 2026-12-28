@@ -44,6 +44,12 @@ export type HubMessageAction = {
     readonly sessionId: string;
     readonly threadId: number;
 } | {
+    readonly kind: 'verbosity';
+    readonly nodeId: string;
+    readonly sessionId: string;
+    readonly threadId: number;
+    readonly verbose: boolean;
+} | {
     readonly kind: 'prompt';
     readonly nodeId: string;
     readonly sessionId: string;

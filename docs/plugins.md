@@ -143,13 +143,19 @@ and carries its documented defaults in the fragment row. Its behavior is documen
 ## Telegram bridge
 
 [`packages/plugin-telegram`](../packages/plugin-telegram) is a Host-only Telegram mesh bundle: one
-private Telegram forum group with a topic per root session. It mirrors streamed assistant messages
-and error notices, echoes each direct GUI prompt once as a quoted `You:` message, carries actionable
-question and approval messages, and provides unified `/machines`, `/sessions`, the `/new` picker,
-`/stop`, and `/inbox` across machines. Voice notes and files sent in a session topic become normal
-user prompts (voice through the built-in speech service, files through DSH attachments), and the
-agent can share GIFs, HTML, and other artifacts back with `telegram_send_file`. Assistant Markdown
-is rendered as Telegram HTML with ordered splitting and a plain-text fallback. The setup bundle
+private Telegram forum group with a topic per root session. Delivery is quiet by default: a
+completed turn sends one completion with its final assistant text rendered as Telegram HTML with
+ordered splitting and a plain-text fallback, while question and approval cards, session errors,
+command replies, and lifecycle notices stay immediate. `/verbose` in a session topic restores
+constant streaming of assistant messages and quoted `You:` echoes of direct GUI prompts, and
+`/quiet` returns to completion-only delivery; the mode is stored per topic in replicated Hub state.
+The bridge also provides unified `/machines`, `/sessions`, the `/new` picker, `/stop`, and `/inbox`
+across machines. Voice notes and files sent in a session topic become normal user prompts (voice
+through the built-in speech service, files through DSH attachments), and the agent can share GIFs,
+HTML, and other artifacts back with `telegram_send_file`; an always-on prompt section, the tool
+description, and the working-principles fallback tell agents to send finished HTML reports or
+pages, GIFs, screenshots, images, and PDFs to Telegram because `present` alone does not send them.
+The setup bundle
 enables `dsh-studio-telegram`; a profile patch
 with the machine-local token, owner id, group id, and optional `instanceId` starts automatic LAN
 mesh, while an enabled row without credentials only advertises itself as joinable. The configured

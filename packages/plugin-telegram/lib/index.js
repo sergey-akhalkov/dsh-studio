@@ -6,6 +6,7 @@ import { homedir, hostname } from 'node:os';
 import { join } from 'node:path';
 import { resolveConfig, unwrapConfig } from './config.js';
 import { createTelegramFileTool } from './file-share-tool.js';
+import { registerTelegramPromptGuidance } from './guidance.js';
 import { autoClusterStatePath, defaultNodeId, deriveMeshPsk, readPersistedClusterConfig, } from './mesh/auto-cluster.js';
 import { AUTO_DEFAULT_PORTS, AutoJoinAgent, AutoMeshMember, tryLoadAutoClusterState, } from './mesh/auto-runtime.js';
 import { MeshRuntime } from './mesh/runtime.js';
@@ -82,6 +83,11 @@ function applyRuntime(ctx, config) {
         registerTool(ctx);
     const wireMeshRuntime = (runtime) => {
         activeRuntime = runtime;
+        const wirePromptGuidance = (owner) => registerTelegramPromptGuidance(owner);
+        if (typeof ctx.inject === 'function')
+            ctx.inject(['systemPrompt'], wirePromptGuidance);
+        else
+            wirePromptGuidance(ctx);
         const connector = runtime.connector;
         listen(ctx, 'session/event', (session, event) => connector.observeEvent(session, event));
         listen(ctx, 'session/created', (session) => connector.sessionStarted(session));

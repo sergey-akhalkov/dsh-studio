@@ -14,7 +14,9 @@ this repository, and its earlier larger contract stays in Git history and the ar
   irreversible choices; ask only about material ambiguity, with one question and options when a real
   choice exists; support claims with observed evidence and report unchecked work; and keep code
   changes in an isolated worktree while protecting secrets and data. A short footer names how to
-  suspend the section for a session and how to turn it off.
+  suspend the section for a session and how to turn it off. One conditional line tells the agent to
+  send finished HTML reports, GIFs, screenshots, and other user-facing files to the user's Telegram
+  topic before ending the turn when `telegram_send_file` is available.
 - **One on-demand skill.** `verify-change` carries the procedure for proving a fix by its original
   trigger, reducing one dimension at a time and reporting what was actually observed. It is listed
   in the catalog and costs nothing until invoked.

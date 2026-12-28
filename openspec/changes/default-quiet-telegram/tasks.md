@@ -7,7 +7,7 @@
 
 **Owns:** `packages/plugin-telegram/**`
 
-- [ ] 1.1 Make quiet delivery the default and carry the final assistant text on turn-end. Test
+- [x] 1.1 Make quiet delivery the default and carry the final assistant text on turn-end. Test
   first: update `packages/plugin-telegram/test/mesh-connector.test.ts` to expect the `final`
   payload (`seq` and text of the last assistant message) on the silent turn-end event, and update
   `packages/plugin-telegram/test/mesh-hub.test.ts` so a default topic sends no intermediate
@@ -25,7 +25,7 @@
   the final assistant text from a quiet turn-end through the same outbox item ids as streaming so
   an already-streamed identity is deduplicated; send the generic fallback when `final` is absent;
   rerun the two suites until PASS.
-- [ ] 1.2 Add per-topic `/verbose` and `/quiet` control. Test first: add router cases in
+- [x] 1.2 Add per-topic `/verbose` and `/quiet` control. Test first: add router cases in
   `packages/plugin-telegram/test/mesh-router.test.ts` and Hub cases in
   `packages/plugin-telegram/test/mesh-hub.test.ts` for `/verbose` and `/quiet` in a session topic
   (mode action, confirmation notice, no connector prompt), ignored commands outside a known topic,
@@ -33,7 +33,7 @@
   packages/plugin-telegram/test/mesh-router.test.ts packages/plugin-telegram/test/mesh-hub.test.ts`
   and expect RED. Then add `HubTopic.verbose`, the `verbosity` message action, router
   classification, and Hub handling through `topic.bind`; rerun the two suites until PASS.
-- [ ] 1.3 Advertise artifact delivery to agents from the Telegram plugin. Test first: extend
+- [x] 1.3 Advertise artifact delivery to agents from the Telegram plugin. Test first: extend
   `packages/plugin-telegram/test/file-share-tool.test.ts` to require the tool description to name
   HTML reports/pages, GIFs, screenshots, images, and PDFs and the `present` caveat, and add a
   startup or unit assertion that the plugin registers the Telegram prompt section
@@ -45,7 +45,7 @@
   `src/host/index.ts` via a structural service type (leave tool registration as is, present
   whenever the tools service exists), and strengthen the tool description; rerun both suites until
   PASS.
-- [ ] 1.4 Update the Telegram package documentation and metadata for quiet default, `/verbose`,
+- [x] 1.4 Update the Telegram package documentation and metadata for quiet default, `/verbose`,
   `/quiet`, and artifact guidance: `packages/plugin-telegram/README.md`, `locale/en.json`, and the
   package description if needed; run `pnpm exec biome check --write packages/plugin-telegram/README.md`
   and `pnpm exec vitest run packages/plugin-telegram/test/exports.test.ts` until PASS.
@@ -56,7 +56,7 @@
 
 **Owns:** `packages/plugin-working-principles/**`
 
-- [ ] 2.1 Add the conditional artifact rule to the always-on fallback contract. Test first: add an
+- [x] 2.1 Add the conditional artifact rule to the always-on fallback contract. Test first: add an
   assertion in `packages/plugin-working-principles/test/prompt.test.ts` that the contract tells the
   agent to send finished HTML reports, GIFs, screenshots, and other user-facing files to the user's
   Telegram topic when `telegram_send_file` is available; run `pnpm exec vitest run
@@ -70,12 +70,12 @@
 
 **Owns:** `README.md`, `docs/telegram.md`, `docs/plugins.md`, `docs/principles.md`, generated `packages/*/lib/**`, `packages/setup/**`. Lanes 1–2 do not edit generated output or run `pnpm build`/`pnpm gen`; this serial lane is the only generated-output writer.
 
-- [ ] 3.1 Document quiet default, per-topic `/verbose` and `/quiet`, and the artifact guidance in
+- [x] 3.1 Document quiet default, per-topic `/verbose` and `/quiet`, and the artifact guidance in
   `docs/telegram.md`, `docs/plugins.md`, `docs/principles.md`, and the root `README.md`; document
   the rolling-upgrade order (upgrade every Hub candidate before using `/verbose` or `/quiet`, and
   the old leader keeps pre-change behaviour until then); run `pnpm exec biome check --write
   docs/telegram.md docs/plugins.md docs/principles.md README.md` until clean.
-- [ ] 3.2 Rebuild and regenerate the packaged artifacts with `pnpm build` and `pnpm gen`, then run
+- [x] 3.2 Rebuild and regenerate the packaged artifacts with `pnpm build` and `pnpm gen`, then run
   `pnpm gen:check` and inspect the committed diff to confirm only the expected `lib/**` and setup
   bundle outputs changed.
 - [ ] 3.3 Lane review: fresh read-only reviewer covers 3.1–3.2; record `reviews/lane-3.md`; PASS is
