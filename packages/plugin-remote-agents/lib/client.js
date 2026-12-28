@@ -2268,7 +2268,7 @@ window.__ModuleLoader__.load({
             {
               type: "button",
               className: "ra-btn",
-              disabled: busy || joinInvitation.trim() === "" || joinNode.trim() === "" || joinId.trim() === "" || joinCode.trim() === "",
+              disabled: busy || joinInvitation.trim() === "" || joinNode.trim() === "" || joinId.trim() === "",
               onClick: () => void run(joinPairing),
               children: t("Join PC")
             }

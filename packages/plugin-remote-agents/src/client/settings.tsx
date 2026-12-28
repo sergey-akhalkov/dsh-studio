@@ -603,11 +603,7 @@ export function RemoteSettings(props: SettingsProps): ReactNode {
           type="button"
           className="ra-btn"
           disabled={
-            busy ||
-            joinInvitation.trim() === '' ||
-            joinNode.trim() === '' ||
-            joinId.trim() === '' ||
-            joinCode.trim() === ''
+            busy || joinInvitation.trim() === '' || joinNode.trim() === '' || joinId.trim() === ''
           }
           onClick={() => void run(joinPairing)}
         >
