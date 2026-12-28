@@ -83,16 +83,16 @@
 
 ## 4. Conformance, gate, and delivery
 
-- [ ] 4.1 Conformance map: map every delta requirement and scenario, proposal goal, and design
+- [x] 4.1 Conformance map: map every delta requirement and scenario, proposal goal, and design
   decision to code, tests, or check evidence; record results in `reviews/conformance.md` and fix
   every gap before the gate.
-- [ ] 4.2 Full gate on the integrated tree: run `pnpm verify:changed`, `pnpm build`, `pnpm gen:check`,
+- [x] 4.2 Full gate on the integrated tree: run `pnpm verify:changed`, `pnpm build`, `pnpm gen:check`,
   `git diff --exit-code` after the build to confirm committed generated output is current,
   `pnpm validate:repo`, `pnpm validate:composition`, `pnpm validate:installer`, `openspec validate
   default-quiet-telegram --strict`, and record exact results and any environment-only limits.
 - [ ] 4.3 Integration review: fresh read-only reviewer checks the combined tree after lane reviews
   and the gate; record verdict and evidence in `reviews/integration-review.md`; any gap blocks PASS.
-- [ ] 4.4 GIF evidence: visible behaviour is Telegram chat delivery; record in
+- [x] 4.4 GIF evidence: visible behaviour is Telegram chat delivery; record in
   `reviews/gif-evidence.md` either a sanitized GIF captured on the final tree or the concrete reason
   no live capture is available (no real bot token/chat in this environment).
 - [ ] 4.5 PR delivery: fetch `origin/main`, merge or rebase it into the working branch, resolve
