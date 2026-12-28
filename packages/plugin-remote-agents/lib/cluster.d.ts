@@ -315,6 +315,7 @@ export declare class RemoteAgentsCluster {
     completedPairingFor(invitationId: string, joinerNodeId: string): PairingResult;
     beginJoin(caller: AdminCaller, invitation: PairingInvitation): JoinRequest;
     hasPendingJoin(invitationId: string): boolean;
+    pendingJoinRequest(invitationId: string): JoinRequest | undefined;
     pendingJoinCode(invitationId: string): string;
     confirmJoin(caller: AdminCaller, invitationId: string, enteredCode: string): JoinerConfirmation;
     acceptPairingCompletion(invitationId: string, credential: NodeCredential): TrustedNode;

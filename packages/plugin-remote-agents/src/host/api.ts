@@ -950,8 +950,17 @@ export function registerRemoteAgentsRoutes(
             const inviterNodeId = stringField(body, 'inviterNodeId')
             const invitationId = stringField(body, 'invitationId')
             const code = stringField(body, 'code')
-            await runtime.joinPairingInvitation(invitation, LOCAL_OWNER_UI)
-            await runtime.confirmPairingJoin(invitationId, code, inviterNodeId, LOCAL_OWNER_UI)
+            try {
+              await runtime.joinPairingInvitation(invitation, LOCAL_OWNER_UI)
+              await runtime.confirmPairingJoin(invitationId, code, inviterNodeId, LOCAL_OWNER_UI)
+            } catch (cause) {
+              try {
+                const trusted = await runtime.finishPairingJoin(inviterNodeId, invitationId)
+                return json(200, { ok: true, trusted })
+              } catch {
+                throw cause
+              }
+            }
             const trusted = await runtime.finishPairingJoin(inviterNodeId, invitationId)
             return json(200, { ok: true, trusted })
           }

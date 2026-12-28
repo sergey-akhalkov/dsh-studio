@@ -397,6 +397,7 @@ describe('remote-agents Host network composition', () => {
     await waitUntil(() => n2.cluster.status().leaderId === 'n1')
     const invitation = n1.cluster.createPairingInvitation(LOCAL_OWNER_UI)
     await n2.joinPairingInvitation(invitation, LOCAL_OWNER_UI)
+    await n2.joinPairingInvitation(invitation, LOCAL_OWNER_UI)
     const pending = n1.cluster
       .pendingPairings(LOCAL_OWNER_UI)
       .find((item) => item.invitationId === invitation.id)

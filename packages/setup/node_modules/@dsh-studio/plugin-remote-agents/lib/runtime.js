@@ -1017,10 +1017,8 @@ export class RemoteAgentsHostRuntime {
     }
     /** Start joining a trusted PC over the configured authenticated peer link. */
     async joinPairingInvitation(invitation, caller) {
-        if (!this.cluster.hasPendingJoin(invitation.id)) {
-            const request = this.cluster.beginJoin(caller, invitation);
-            await this.requestPairingPeer(invitation.inviterNodeId, REMOTE_AGENTS_RPC_METHODS.pairingJoinRequest, request);
-        }
+        const request = this.cluster.pendingJoinRequest(invitation.id) ?? this.cluster.beginJoin(caller, invitation);
+        await this.requestPairingPeer(invitation.inviterNodeId, REMOTE_AGENTS_RPC_METHODS.pairingJoinRequest, request);
     }
     /** Confirm the matching pairing code locally and deliver the signed confirmation to the inviter. */
     async confirmPairingJoin(invitationId, enteredCode, inviterNodeId, caller) {

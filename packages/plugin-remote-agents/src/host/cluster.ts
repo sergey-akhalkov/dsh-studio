@@ -2072,6 +2072,10 @@ export class RemoteAgentsCluster {
     return this.pendingJoins.has(invitationId)
   }
 
+  pendingJoinRequest(invitationId: string): JoinRequest | undefined {
+    return this.pendingJoins.get(invitationId)?.request
+  }
+
   pendingJoinCode(invitationId: string): string {
     const pending = this.pendingJoins.get(invitationId)
     if (pending === undefined) {
