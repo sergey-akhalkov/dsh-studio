@@ -142,7 +142,7 @@ Every cluster node SHALL have a replicated role: voter, worker, or both. Voter m
 
 ### Requirement: Durable replicated state with snapshot compaction
 
-Replicated mesh state SHALL persist term, vote, log and snapshots and restore from snapshot plus later entries. Snapshots MUST contain the complete opaque reduced state of every participating reducer, including Telegram Hub routing/outbox payloads, interactions and journals, and MUST NOT contain full session or helper transcripts, private keys or credentials.
+Replicated mesh state SHALL persist term, vote, log and snapshots, restore from snapshot plus later entries, and provide verified backup restore from the installed package. Snapshots MUST contain the complete opaque reduced state of every participating reducer, including Telegram Hub routing/outbox payloads, interactions and journals, and MUST NOT contain full session or helper transcripts, private keys or credentials.
 
 #### Scenario: Restart from snapshot and tail
 
@@ -169,6 +169,11 @@ Replicated mesh state SHALL persist term, vote, log and snapshots and restore fr
 - **WHEN** an older binary opens a versioned compacted state it does not understand
 - **THEN** it refuses fail-closed without rewriting it and the operator restores the verified backup before running the older release
 
+#### Scenario: Installed restore entry point
+
+- **WHEN** an operator rolls back from an installed setup without a source checkout
+- **THEN** the installed package verifies and restores the pre-compaction backup atomically before an older binary runs
+
 ### Requirement: Idempotent node session operations
 
 The shared node adapter SHALL expose narrow versioned operations on the local DSH host: capability and capacity status, workspace listing, session create, list and event reads, prompt, follow-up and stop. Create and prompt MUST be idempotent by request id and survive retries; stop MUST affect only the run it named.
@@ -188,9 +193,9 @@ The shared node adapter SHALL expose narrow versioned operations on the local DS
 - **WHEN** a stop retry arrives after the named run ended and a later run started
 - **THEN** the adapter does not stop the later run and reports the recorded outcome
 
-### Requirement: Durable node event queue, backpressure and interaction authority
+### Requirement: Durable node event queue and backpressure
 
-The node adapter SHALL keep a bounded durable event queue and remain the authority for questions and approvals. Events MUST be removed only after acknowledgement, the admission bound MUST reserve headroom for terminal and attention records so backpressure never drops them, and the first valid answer from local owner UI or a proven remote channel MUST win once; expiry MUST fail closed.
+The node adapter SHALL keep a bounded durable event queue. Events MUST be removed only after acknowledgement. The admission bound MUST reserve one attention and one terminal record of headroom per in-flight task, and a task MUST have at most one unacknowledged attention record; further attention for that task waits until the leader acknowledges it.
 
 #### Scenario: Event acknowledgement is lost
 
@@ -200,12 +205,21 @@ The node adapter SHALL keep a bounded durable event queue and remain the authori
 #### Scenario: Backlog reaches its bound
 
 - **WHEN** unacknowledged events reach the configured entry or byte limit
-- **THEN** the worker stops admitting new remote task work while existing runs may continue, reserved headroom retains every terminal and attention record within the hard cap, and admissions resume after acknowledgements free space
+- **THEN** the worker stops admitting new remote task work while existing runs may continue, reserved headroom retains one attention and one terminal record per in-flight task within the hard cap, and admissions resume after acknowledgements free space
 
 #### Scenario: All in-flight tasks finish while the leader is offline
 
-- **WHEN** every admitted task finishes before the leader acknowledges any event
-- **THEN** the queue stays within its configured hard cap, keeps every terminal and attention record, and admits no new tasks until acknowledgements arrive
+- **WHEN** every admitted task requests its allowed approval and then finishes before the leader acknowledges any event
+- **THEN** the queue stays within its configured hard cap, keeps every terminal record and each task's one attention record, and admits no new tasks until acknowledgements arrive
+
+#### Scenario: Multiple sequential attention requests while the leader is offline
+
+- **WHEN** a task with an unacknowledged attention record requests another approval before the leader acknowledges that record
+- **THEN** the second request waits, no second attention record is enqueued until the first is acknowledged, and after acknowledgement it may proceed while local completion stays within reserved headroom and the hard cap
+
+### Requirement: Node question and approval authority
+
+The node adapter SHALL remain the authority for questions and approvals. The first valid answer from local owner UI or a proven remote channel MUST win once, and expiry MUST fail closed.
 
 #### Scenario: Two answers arrive
 

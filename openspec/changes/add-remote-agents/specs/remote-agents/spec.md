@@ -32,12 +32,17 @@ At most one lead session SHALL be bound to the active leader lease per term and 
 
 ### Requirement: Remote-agents owner-device authority
 
-Remote-agents approvals, answers that release tools, lead-session binding or replacement, and membership, role or revocation changes SHALL require a signature from an enrolled owner-device authenticator with human user verification. Owner signing authority MUST be opt-in per device, separate from node pairing, non-exportable, unreadable or unusable by model and helper tools, and absent on worker-only or headless nodes.
+Remotely relayed approvals and answers that release tools, lead-session binding or replacement, and membership, role or revocation changes SHALL require a signature from an enrolled owner-device authenticator with human user verification. Owner signing authority MUST be opt-in per owner UI device regardless of voter or worker role, separate from node pairing, non-exportable, unreadable or unusable by models and helpers, and absent on headless, unattended or helper-only nodes.
 
 #### Scenario: Owner device is enrolled separately
 
-- **WHEN** the owner explicitly enrolls a UI device with a platform or hardware authenticator
-- **THEN** its public key joins the trusted owner set while pairing a node alone grants no owner authority and worker-only nodes hold no owner signing authority
+- **WHEN** the owner explicitly enrolls an owner UI device with a platform or hardware authenticator
+- **THEN** its public key joins the trusted owner set while pairing or voter/worker role alone grants no owner authority and headless, unattended or helper-only nodes hold no owner signing authority
+
+#### Scenario: Worker PC with owner UI enrolls
+
+- **WHEN** the owner enrolls an authenticator on a paired PC whose cluster role is worker
+- **THEN** its public key joins the trusted owner set and that PC can authorize lead binding, administration and remote approvals with user verification like any other owner UI device
 
 #### Scenario: Model or helper tries to sign
 
@@ -47,11 +52,40 @@ Remote-agents approvals, answers that release tools, lead-session binding or rep
 #### Scenario: Relay or replay cannot alter authority
 
 - **WHEN** a relay alters, reuses or omits a signed proof, or a signer is not in the trusted owner set
-- **THEN** the target refuses the command and changes nothing
+- **THEN** the applying node or voter refuses the command and changes nothing
+
+### Requirement: Owner-device enrollment and trust updates
+
+The first owner-device public key SHALL be established only by explicit local confirmation on an unconfigured PC during initial cluster setup and then replicated as the initial owner-trust state. Later owner-device enrollment or removal MUST be a replicated command carrying a valid proof from an already-trusted owner device, verified by every voter; pairing, node role or local admin UI alone MUST NOT grant or alter owner authority.
+
+#### Scenario: First owner device bootstrap
+
+- **WHEN** the owner enables cluster setup on an unconfigured PC and explicitly confirms local authenticator enrollment
+- **THEN** that public key becomes the initial replicated owner trust, with no remote bootstrap path
+
+#### Scenario: Add a second owner device
+
+- **WHEN** an already-trusted owner device signs a replicated command adding another device's public key
+- **THEN** every voter verifies and applies the owner-trust update once, and the new device can sign with user verification
+
+#### Scenario: Self-enrollment without an existing owner
+
+- **WHEN** a paired PC, node or local admin UI without proof from an already-trusted owner device tries to add or remove an owner key
+- **THEN** the change is refused and owner trust is unchanged
+
+#### Scenario: Revoke an owner device
+
+- **WHEN** an already-trusted owner device signs a replicated command removing another owner key
+- **THEN** the key is removed from trust once and later signatures from it are refused
+
+#### Scenario: Stable authenticator origin
+
+- **WHEN** an authenticator registration or assertion comes from a relying-party ID or origin different from the profile's configured DSH owner-authority origin
+- **THEN** it is refused rather than creating or accepting a second credential, and enrollment uses the stable origin shared by desktop, web dev and installed hosts
 
 ### Requirement: Replicated owner decisions
 
-For replicated remote-agents decisions (membership, roles, revocation, lead binding or replacement), the signed proof and authorization context MUST be in the replicated command and verified deterministically by every voter before apply. Trusted owner keys and consumed proof ids MUST remain in replicated state across failover and restart.
+For replicated remote-agents decisions (membership, roles, revocation, owner-device enrollment or removal, lead binding or replacement), the signed proof and authorization context MUST be in the replicated command and verified deterministically by every voter before apply. Trusted owner keys and consumed proof ids MUST remain in replicated state across failover and restart.
 
 #### Scenario: Replicated role or membership change
 
@@ -72,6 +106,30 @@ For replicated remote-agents decisions (membership, roles, revocation, lead bind
 
 - **WHEN** a leader fails or restarts after proposing a proof-carrying command, or an old command is replayed
 - **THEN** voters verify it once and consumed proof ids in replicated state prevent a second application
+
+### Requirement: Proof freshness and deterministic verification
+
+The proposing leader SHALL check a proof's freshness against current time and the trusted owner key against current state before admitting a replicated command; voters MUST NOT reject the committed command for wall-clock expiry and MUST deterministically verify its signature, action, target, payload hash, owner trust at that log position and unconsumed proof id. A worker receiving a relayed decision SHALL check freshness and owner trust once at ingress and consume the proof durably.
+
+#### Scenario: Proof expires after admission
+
+- **WHEN** a leader admits a fresh proof, fails before commit, and the command commits after expiry or with voter clocks ahead
+- **THEN** the new leader commits it once and voters do not reject it for wall-clock expiry
+
+#### Scenario: Clock skew across voters
+
+- **WHEN** voters' clocks differ from the proposer or from each other
+- **THEN** the verification outcome depends only on the admitted proof and replicated state, not on local wall time
+
+#### Scenario: Expired proof at ingress
+
+- **WHEN** an already-expired proof reaches the proposing leader or a worker for a relayed decision
+- **THEN** ingress refuses it and no state changes
+
+#### Scenario: Replay after restart
+
+- **WHEN** an applied proof is replayed after restart or failover
+- **THEN** its consumed proof id in replicated state rejects it even if its expiry time has passed
 
 ### Requirement: Local worker approval authority
 
@@ -410,7 +468,7 @@ The left sidebar SHALL provide a Cluster block alongside Workspaces when the clu
 
 ### Requirement: Cluster administration and pairing surface
 
-The Remote agents admin surface SHALL provide cluster enable or disable, this PC's node id and fingerprint, optional owner-device authenticator enrollment, pending join requests with approve or deny and matching-code confirmation, trusted-node roles, and revoke with confirmation. It MUST show expired, failed and unreachable states and refuse operations to non-owner peers or model sessions.
+The Remote agents admin surface SHALL provide cluster enable or disable, this PC's node id and fingerprint, owner-device authenticator enrollment, pending join requests with approve or deny and matching-code confirmation, trusted-node roles, trusted owner devices, and revoke with confirmation. It MUST show expired, failed, unreachable, and authenticator-unavailable, unsupported, cancelled or timed-out states and refuse operations to non-owner peers or model sessions.
 
 #### Scenario: Enable cluster setup
 
@@ -419,8 +477,13 @@ The Remote agents admin surface SHALL provide cluster enable or disable, this PC
 
 #### Scenario: Enroll an owner device
 
-- **WHEN** the owner enrolls this UI device with its authenticator
-- **THEN** its public key joins the trusted owner set while the private key stays non-exportable and node pairing alone grants no owner authority
+- **WHEN** the owner enrolls an owner device on this UI
+- **THEN** the private key stays non-exportable and node pairing or voter/worker role alone grants no owner authority
+
+#### Scenario: Authenticator is unavailable
+
+- **WHEN** no compatible authenticator is available, the owner cancels verification, or the prompt times out
+- **THEN** enrollment or signing ends without changing trust and the surface offers retry or another compatible authenticator
 
 #### Scenario: Approve a joining PC
 
