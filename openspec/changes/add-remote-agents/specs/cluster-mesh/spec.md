@@ -46,8 +46,13 @@ Pairing SHALL establish a distinct per-PC identity independent of any Telegram b
 
 #### Scenario: Join fails after partial exchange
 
-- **WHEN** pairing fails before both sides confirm
+- **WHEN** pairing fails before both sides confirm and before owner approval commits admission
 - **THEN** no partial trust or membership is written and a fresh invitation can be retried safely
+
+#### Scenario: Uncertain admission outcome is reconciled
+
+- **WHEN** the trusted process restarts or loses the response after proposing the membership admission but before finalizing the approved join record
+- **THEN** it reconciles against committed replicated membership and local pairing trust, finalizes a recoverable admission if the joiner committed, or discards uncommitted pairing trust and requires a fresh request if it did not, without duplicate membership
 
 #### Scenario: A node is revoked and tries to rejoin
 

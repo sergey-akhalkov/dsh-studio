@@ -676,7 +676,7 @@ The admin surface SHALL be a `settings.section` page and provide cluster enable 
 
 #### Scenario: Reject or lose a join request
 
-- **WHEN** a request has a mismatched code, is denied, expires or fails mid-exchange
+- **WHEN** a pending request before approval has a mismatched code, is denied, expires or fails mid-exchange
 - **THEN** the request closes with a named outcome and no node is added
 
 #### Scenario: Change a node role
