@@ -21,7 +21,7 @@ function validRow(overrides: Record<string, unknown> = {}) {
     releaseUrl: 'https://example.test/release',
     presence: null,
     range: null,
-    owner: { document: 'docs/library.md', field: 'version' },
+    owner: { document: 'src/library.md', field: 'version' },
     update: { class: 'edit', command: 'Edit to {target}', followUp: ['Then run the check.'] },
     risk: 'A risk.',
     ...overrides,

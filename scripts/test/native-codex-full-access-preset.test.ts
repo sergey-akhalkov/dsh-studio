@@ -4,13 +4,13 @@ import { parse } from 'yaml'
 
 /**
  * The stock Codex full-access choice is an owner-controlled profile patch kept
- * in the repository as documentation. Installing the setup on another PC must
+ * in the repository as a manual preset. Installing the setup on another PC must
  * not apply it automatically.
  */
 describe('native Codex full-access preset', () => {
   const root = new URL('../../', import.meta.url)
   const preset = readFileSync(
-    new URL('docs/presets/native-codex-full-access.cordis.patch.yml', root),
+    new URL('presets/native-codex-full-access.cordis.patch.yml', root),
     'utf8',
   )
 

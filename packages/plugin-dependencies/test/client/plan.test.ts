@@ -36,8 +36,8 @@ function wire(overrides: Partial<WireRow> & Pick<WireRow, 'id' | 'shape' | 'stat
     releaseUrl: null,
     presence: null,
     range: null,
-    owner: { document: 'docs/example.md' },
-    update: { class: 'edit', command: 'Edit docs/example.md to {target}', followUp: [] },
+    owner: { document: 'src/example.md' },
+    update: { class: 'edit', command: 'Edit src/example.md to {target}', followUp: [] },
     risk: 'risk',
     ...overrides,
   } as WireRow

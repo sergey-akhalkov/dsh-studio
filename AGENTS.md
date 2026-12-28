@@ -5,15 +5,9 @@ setup. The source of truth for one setup bundle, the individual plugin bundles i
 static plugin-market index, and the one-command installer.
 
 This file is the fast path, not the manual: it is capped at 16,000 bytes and injected on every
-request. Repository detail lives in [docs/contributing.md](docs/contributing.md) (repository map,
-commands, plugin checklist, CI gate, hard rules, troubleshooting); change history and owner
-follow-ups live in [docs/openspec-status.md](docs/openspec-status.md). User-facing behavior:
-[docs/plugins.md](docs/plugins.md), [docs/install.md](docs/install.md) (installation, updates,
-dogfood), [docs/releasing.md](docs/releasing.md); bundle composition:
-[docs/setup-composition.md](docs/setup-composition.md).
-Accepted requirements live in `openspec/specs/`; the parent change is archived at
+request. Accepted requirements live in `openspec/specs/`; the parent change is archived at
 [openspec/changes/archive/2026-10-26-add-portable-dsh-setup](openspec/changes/archive/2026-10-26-add-portable-dsh-setup).
-Read this file, then only the page needed.
+Read this file, then inspect the code, tests and specs it points to.
 
 ## 1. One-paragraph mental model
 
@@ -59,22 +53,20 @@ Intermediate commits run narrow checks; `pnpm verify:changed` covers a batch/rel
 
 ## 3. Repository map: handwritten vs generated
 
-- **Handwritten**: plugin sources and metadata, `scripts/**`, `docs/**`, `README.md`, `dsh.json`,
-  `openspec/**`, and `install.ps1` (carefully).
+- **Handwritten**: plugin sources and metadata, `scripts/**`, `README.md`, `release-notes/**`,
+  `assets/**`, `presets/**`, `dsh.json`, `openspec/**`, and `install.ps1` (carefully).
 - **Generated, never hand-edited**: plugin `cordis.patch.yml` (`pnpm gen`), `lib/**` (`pnpm build`),
   `packages/setup/{package.json,cordis.patch.yml,node_modules/@dsh-studio/**}` (`pnpm gen`),
   `market/**` (CI release), vendored Ponytail assets (`pnpm ponytail:update`).
 - Generated output is committed: after a source change, run `pnpm gen` and/or `pnpm build`, then
   commit; CI rejects drift.
 
-Path-by-path table:
-[docs/contributing.md](docs/contributing.md#repository-map-handwritten-vs-generated).
-
 ## 4. Create a new plugin package
 
 Name it `packages/plugin-<name>`, package name `@dsh-studio/plugin-<name>`; start from the closest
-existing package shape (`packages/plugin-rust` is Host-only). The full checklist is
-[docs/contributing.md](docs/contributing.md#create-a-new-plugin-package-the-main-task).
+existing package shape (`packages/plugin-rust` is Host-only). `scripts/validate-repo.ts` and
+`scripts/lib/generate.ts` enforce the manifest, fragment, row id and project-reference rules; run
+`pnpm gen` and `pnpm build` after adding it.
 
 ## 5. OpenSpec workflow (requirements are spec-driven)
 
@@ -97,7 +89,7 @@ rationale in the same change.
 Edit `packages/setup/defaults.yml`, then `pnpm gen`, commit the regenerated
 `packages/setup/cordis.patch.yml`, and run `pnpm validate:repo`. A patch replaces the whole `config`
 object, so restate every option; machine-local values belong in the profile patch, never in this
-repo. Detail: [docs/contributing.md](docs/contributing.md#change-owner-defaults).
+repo.
 
 **Scope default.** A change or idea the owner raises is setup-wide: implement it in the repository so
 every machine that installs the setup receives it. Machine-local scope only when the owner explicitly asks.
@@ -106,20 +98,19 @@ every machine that installs the setup receives it. Machine-local scope only when
 
 `pnpm dsh:update` and default dev/build/test hooks resolve the newest published stable or rc release,
 rewrite every DSH/Cordis/Node pin and open floor, then install, build, and run `gen`. CI tests newest
-stable or rc. See [docs/contributing.md](docs/contributing.md#change-dsh-support).
+stable or rc. `scripts/update-dsh.ts` owns the pin rewrite.
 
 ## 8. Release
 
 **A push without a new version is not a release request.** The pushed tip must bump the shared version from its parent; never add fixes under an already-bumped version. After a green affected-module gate: `pnpm release:prepare --version X.Y.Z` (bumps, `gen`, gate; rc runs `verify:changed:static` without Vitest), stage, `git diff --exit-code`, commit, push; CI tags `v<version>` and publishes. Run `validate:composition`/`validate:installer` only when setup inputs change.
-**After every release:** after green CI/release/index, run `pnpm dogfood`, back up profile files, apply released setup in-process via `plugin_manager` (`install_bundle`, released commit spec), and verify version/bundle; never restart/reload or run `install.ps1` from a hosted shell ([procedure](docs/releasing.md#procedure)).
+**After every release:** after green CI/release/index, run `pnpm dogfood`, back up profile files, apply released setup in-process via `plugin_manager` (`install_bundle`, released commit spec), and verify version/bundle; never restart/reload or run `install.ps1` from a hosted shell.
 
 ## 9. Tests
 
 Vitest covers `packages/*/test/**` and `scripts/test/**`: `pnpm test`, or
 `pnpm exec vitest run <file> -t "<name>"` for one test. Tests that load built `lib/**`
 output need `pnpm build` first. `pnpm verify:changed` runs only changed module suites; `pnpm test` runs
-all. Detail:
-[docs/contributing.md](docs/contributing.md#tests).
+all.
 
 ## 10. CI gate
 
@@ -127,18 +118,15 @@ all. Detail:
 build, drift, typecheck, lint, affected-module Vitest (skipped for rc), repo validation, and setup/composition
 validators when needed on `windows-latest`; a lane branch without a PR gets no run, so local checks
 are authoritative — narrow per commit/handoff, `pnpm verify:changed` per batch/release.
-Any failing step blocks merge or release; a main push with an untagged version also publishes. See
-[CI gate](docs/contributing.md#ci-gate-what-blocks-a-merge).
+Any failing step blocks merge or release; a main push with an untagged version also publishes.
 
 ## 11. Hard rules and gotchas
 
 - **Never clear the Harness home**: never delete, move, or reset `~/.dsh`, `~/.pg0`, `~/.hindsight`,
   or `desktop`; no recursive delete/`git clean -fdx`/`/MIR` outside the workspace; rename instead.
-  Clean tests use throwaway `DSH_HOME`; live writes need approval + backup
-  ([docs/session-safety.md](docs/session-safety.md)).
+  Clean tests use throwaway `DSH_HOME`; live writes need approval + backup.
 - **Capture what you are not fixing now**: file a bug/improvement issue before continuing
-  (`gh issue create`, no secrets/session dumps); template:
-  [docs/contributing.md](docs/contributing.md#capture-out-of-scope-bugs-and-ideas).
+  (`gh issue create`, no secrets/session dumps).
 - **Never hand-edit generated files** (`packages/*/cordis.patch.yml`, `packages/*/lib/**`,
   `packages/setup/{package.json,cordis.patch.yml,node_modules/**}`): run `pnpm gen`/`pnpm build` and
   commit.
@@ -158,11 +146,13 @@ Any failing step blocks merge or release; a main push with an untagged version a
 - **The setup bundle stays pure**: no shipped-bundle selections or duplicate rows;
   `install.ps1` selects setup last and never edits `cordis.patch.yml`.
 - **Never put absolute machine paths, credentials, sessions, or private keys in tracked files**
-  (including docs); `validate:repo` rejects them and scans vendored `packages/setup/node_modules`.
+  (including specs and configs); `validate:repo` rejects them and scans vendored
+  `packages/setup/node_modules`.
 - **Owner-open files stay out of `.tmp/`** (except answer pages under `.tmp/answers/`); other
   deliverables go in `.dsh/design/`, full path named.
 - **LF everywhere.** `.gitattributes` forces `eol=lf` because `gen:check` compares bytes.
-- **Markdown is Biome-checked**: run `pnpm exec biome check --write <touched-files>` after editing docs.
+- **Markdown is Biome-checked**: run `pnpm exec biome check --write <touched-files>` after editing
+  Markdown.
 - **NodeNext + strict TypeScript**: scripts import `.ts`; emitted packages omit `allowImportingTsExtensions`.
 - **`install.ps1` runs through `Invoke-Expression`**: no bare `exit` (`irm | iex` would terminate
   the user's shell); `validate:repo` rejects it.
@@ -186,17 +176,14 @@ Any failing step blocks merge or release; a main push with an untagged version a
 
 ## 12. Where to look
 
-| Need                                    | File                                                                              |
-| --------------------------------------- | --------------------------------------------------------------------------------- |
-| Add/change a plugin, Client slots, HMR  | [docs/plugins.md](docs/plugins.md), `packages/plugin-rust/**` (package shape)     |
-| Setup patch/manifest/vendor generation  | [docs/setup-composition.md](docs/setup-composition.md), `scripts/lib/generate.ts` |
-| Installer, manual install, dogfood      | [docs/install.md](docs/install.md), `install.ps1`, `scripts/dogfood.ts`           |
-| Release, Pages, version accumulation    | [docs/releasing.md](docs/releasing.md), `.github/workflows/release.yml`           |
-| Requirements, history, owner follow-ups | `openspec/specs/*/spec.md`, [docs/openspec-status.md](docs/openspec-status.md)    |
-| DSH API types                           | `node_modules/@deepseek-ai/cordis`, `node_modules/@deepseek-ai/dsh-client-ui-*`   |
-
-Troubleshooting and reference table:
-[docs/contributing.md](docs/contributing.md#troubleshooting).
+| Need                                    | File                                                                             |
+| --------------------------------------- | -------------------------------------------------------------------------------- |
+| Add/change a plugin, Client slots, HMR  | `packages/plugin-rust/**` (package shape), `packages/*/cordis.fragment.yml`      |
+| Setup patch/manifest/vendor generation  | `scripts/lib/generate.ts`, `scripts/generate.ts`                                 |
+| Installer, manual install, dogfood      | `install.ps1`, `scripts/dogfood.ts`                                              |
+| Release, Pages, version accumulation    | `.github/workflows/release.yml`, `scripts/lib/release-{commit,notes,version}.ts` |
+| Requirements, history, owner follow-ups | `openspec/specs/*/spec.md`, `openspec/changes/**`, `release-notes/`              |
+| DSH API types                           | `node_modules/@deepseek-ai/cordis`, `node_modules/@deepseek-ai/dsh-client-ui-*`  |
 
 ## Language
 

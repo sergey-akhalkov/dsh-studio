@@ -187,7 +187,7 @@ function main(): number {
   if (legacy.length > 0) {
     console.error(`dogfood: refusing the legacy '${ownerProfile}' profile: ${legacy.join(', ')}`)
     console.error(
-      'dogfood: the installer does not migrate the legacy identity. Rehearse the copy-only migration in docs/install.md on a throwaway copy: remove the legacy bundles there, then rerun the installer. The copied and live profile files are left unchanged.',
+      'dogfood: the installer does not migrate the legacy identity. Rehearse the copy-only migration on a throwaway copy: remove the legacy bundles there, then rerun the installer. The copied and live profile files are left unchanged.',
     )
     return 1
   }

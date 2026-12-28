@@ -39,27 +39,16 @@ function row(overrides: Partial<InventoryRow> & Pick<InventoryRow, 'id' | 'shape
     group: 'bundled',
     pinned: null,
     source: { kind: 'npm', package: overrides.id },
-    owner: { document: 'docs/install.md' },
+    owner: { document: 'install.ps1' },
     update: { class: 'edit', command: 'Edit {target}', followUp: [] },
     risk: 'risk',
     ...overrides,
   } as InventoryRow
 }
 
-function coverage(id: string, document: string, command: string) {
-  return { id, document, command }
-}
-
 function baseInventory(): Inventory {
   return {
     version: 1,
-    prerequisiteCoverage: [
-      coverage('uv', 'docs/install.md', '`uv` on `PATH`'),
-      coverage('rtk', 'docs/rtk.md', 'rtk --version'),
-      coverage('python', 'docs/install.md', 'python -m playwright install chromium'),
-      coverage('playwright', 'docs/install.md', 'pip install playwright'),
-      coverage('ffmpeg', 'docs/install.md', 'ffmpeg'),
-    ],
     exclusions: {
       build: [{ package: 'typescript', reason: 'Compiler only.' }],
       host: [{ name: 'Windows PowerShell 5.1+', reason: 'Shell requirement.' }],
@@ -77,7 +66,10 @@ function baseInventory(): Inventory {
         shape: 'presence',
         group: 'runtime',
         source: { kind: 'github', repository: 'Fission-AI/OpenSpec' },
-        owner: { document: 'docs/openspec.md', field: 'Runtime configuration' },
+        owner: {
+          document: 'packages/plugin-openspec/src/host/index.ts',
+          field: 'BundleConfig',
+        },
         presence: { command: 'openspec', locations: ['managed-runtime'] },
         update: { class: 'machine', command: 'Configure the OpenSpec runtime', followUp: [] },
       }),
@@ -197,7 +189,6 @@ function baseInventory(): Inventory {
         group: 'runtime',
         source: { kind: 'github', repository: 'o/rtk' },
         presence: { command: 'rtk', locations: ['path'] },
-        owner: { document: 'docs/rtk.md' },
       }),
       row({
         id: 'python',
@@ -299,14 +290,7 @@ function baseFiles(): Record<string, string> {
       version: '2.9.1',
     }),
     'install.ps1': installScript(),
-    'docs/install.md': [
-      '`uv` on `PATH`',
-      'python -m playwright install chromium',
-      'pip install playwright',
-      'ffmpeg',
-    ].join('\n'),
-    'docs/openspec.md': 'Runtime configuration: private managed OpenSpec runtime.',
-    'docs/rtk.md': 'rtk --version',
+    'packages/plugin-openspec/src/host/index.ts': 'export const BundleConfig = {}',
   }
 }
 
@@ -394,27 +378,6 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
     expect(problems(baseFiles(), inventory).join('\n')).toContain('hindsight-embed')
   })
 
-  it('fails when a covered prerequisite disappears from the coverage list', () => {
-    const inventory = {
-      ...baseInventory(),
-      prerequisiteCoverage: baseInventory().prerequisiteCoverage.filter(
-        (entry) => entry.id !== 'rtk',
-      ),
-    }
-    expect(problems(baseFiles(), inventory).join('\n')).toContain('row "rtk"')
-  })
-
-  it('fails when a covered document no longer names its command', () => {
-    const files = {
-      ...baseFiles(),
-      'docs/install.md': (baseFiles()['docs/install.md'] ?? '').replace(
-        'pip install playwright',
-        'install playwright',
-      ),
-    }
-    expect(problems(files).join('\n')).toContain('playwright')
-  })
-
   it('rejects a pinned OpenSpec runtime row', () => {
     const inventory = replaceRow(baseInventory(), 'openspec-runtime', { pinned: '1.0.0' })
     expect(problems(baseFiles(), inventory).join('\n')).toContain('managed runtime is unpinned')
@@ -431,10 +394,10 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
 
   it('rejects an OpenSpec runtime row owned by another document', () => {
     const inventory = replaceRow(baseInventory(), 'openspec-runtime', {
-      owner: { document: 'docs/install.md' },
+      owner: { document: 'install.ps1' },
     })
     expect(problems(baseFiles(), inventory).join('\n')).toContain(
-      'row owner must be docs/openspec.md',
+      'row owner must be packages/plugin-openspec/src/host/index.ts',
     )
   })
 
@@ -448,7 +411,7 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
           shape: 'release',
           pinned: '1.0.0',
           source: { kind: 'npm', package: '@fission-ai/openspec' },
-          owner: { document: 'docs/install.md' },
+          owner: { document: 'install.ps1' },
         }),
       ],
     }
@@ -614,14 +577,6 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
     )
   })
 
-  it('requires each prerequisite command as complete tokens', () => {
-    const files = {
-      ...baseFiles(),
-      'docs/install.md': (baseFiles()['docs/install.md'] ?? '').replace('ffmpeg', 'ffmpegx'),
-    }
-    expect(problems(files).join('\n')).toContain('prerequisite coverage "ffmpeg"')
-  })
-
   it('fails when a production dependency row names another registry', () => {
     const inventory = replaceRow(baseInventory(), 'yaml', {
       source: { kind: 'pypi', package: 'yaml' },
@@ -750,7 +705,6 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
     const inventory = loadInventory(readFileSync(join(rootDir, INVENTORY_PATH), 'utf8'))
     expect(checkDependencies(inventory, createFileRepo(rootDir))).toEqual([])
     expect(inventory.rows.map((entry) => entry.id)).not.toContain('nuphus-mcp')
-    expect(inventory.prerequisiteCoverage.map((entry) => entry.id)).not.toContain('nuphus-mcp')
     expect(inventory.rows.map((entry) => entry.id)).not.toContain('openai-codex')
     expect(inventory.rows.map((entry) => entry.id)).not.toContain('codex-fork')
   })

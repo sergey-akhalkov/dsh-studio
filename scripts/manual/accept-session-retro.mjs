@@ -405,7 +405,7 @@ function writeFixtureRepo(workspace) {
     '# Fixture repository\n\nA throwaway checkout for the session-retro acceptance.\n',
   )
   write('scripts/x.ts', 'export const fixture = 1\n')
-  write('docs/plugins.md', '# Fixture plugins\n')
+  write('src/plugins.md', '# Fixture plugins\n')
   write(
     'packages/plugin-dependencies/src/client/page.ts',
     [

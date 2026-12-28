@@ -2,7 +2,7 @@
  * The committed dependency inventory's shape and structural validation. The
  * inventory is the single authoritative list; `pnpm gen` embeds the validated
  * value into the Host module, and `validate:repo` proves agreement with every
- * owning document. This module has no runtime imports so the scripts and the
+ * owning source file. This module has no runtime imports so the scripts and the
  * Host share exactly one schema.
  */
 const ROW_SHAPES = new Set(['release', 'commit', 'fork', 'range', 'presence']);
@@ -237,7 +237,7 @@ function readRow(value, index) {
 export function readInventory(value) {
     if (!isRecord(value))
         throw new Error('dependencies.yml must be an object');
-    onlyKeys(value, ['version', 'prerequisiteCoverage', 'exclusions', 'rows'], 'inventory');
+    onlyKeys(value, ['version', 'exclusions', 'rows'], 'inventory');
     if (value.version !== 1)
         throw new Error('inventory.version must be 1');
     if (!Array.isArray(value.rows))
@@ -249,20 +249,6 @@ export function readInventory(value) {
             throw new Error(`duplicate row id "${row.id}"`);
         ids.add(row.id);
         return row;
-    });
-    if (!Array.isArray(value.prerequisiteCoverage)) {
-        throw new Error('inventory.prerequisiteCoverage must be a list');
-    }
-    const coverage = value.prerequisiteCoverage.map((entry, index) => {
-        const at = `prerequisiteCoverage[${String(index)}]`;
-        if (!isRecord(entry))
-            throw new Error(`${at} must be an object`);
-        onlyKeys(entry, ['id', 'document', 'command'], at);
-        return {
-            id: text(entry.id, `${at}.id`),
-            document: documentPath(entry.document, `${at}.document`),
-            command: text(entry.command, `${at}.command`),
-        };
     });
     if (!isRecord(value.exclusions))
         throw new Error('inventory.exclusions must be an object');
@@ -290,7 +276,6 @@ export function readInventory(value) {
     });
     return {
         version: 1,
-        prerequisiteCoverage: coverage,
         exclusions: { build, host },
         rows,
     };

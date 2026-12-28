@@ -41,7 +41,7 @@ export const RETIRED_OWNER_ROWS: ReadonlySet<string> = new Set([
   'dsh-setup-codex-subagent',
   'dsh-studio-codex-subagent',
   // The pre-rebrand id of dsh-studio-goal-continuity: accepted as retired, but
-  // its owner config is never migrated; the manual retarget is in docs/install.md.
+  // its owner config is never migrated; the manual retarget is not automated.
   'dsh-setup-goal-continuity',
   // The two goal supervisor plugins were replaced by the native goal driver and goal-loop.
   'dsh-studio-goal-continuity',
@@ -87,7 +87,7 @@ export function retiredOwnerRowsNotice(
   return {
     rows,
     warning:
-      'dsh-setup-goal-continuity is retired: its owner config is not migrated to dsh-studio-goal-continuity. Retarget the override by hand as described in docs/install.md#retarget-profile-patch-overrides; the installer never edits the profile patch.',
+      'dsh-setup-goal-continuity is retired: its owner config is not migrated to dsh-studio-goal-continuity. Retarget the override by hand; the installer never edits the profile patch.',
   }
 }
 

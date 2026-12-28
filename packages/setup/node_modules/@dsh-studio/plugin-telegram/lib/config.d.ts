@@ -32,7 +32,7 @@ export interface ResolvedConfig {
     readonly approvalWaitMs: number;
     readonly questionTtlMs: number;
 }
-/** Defaults documented in `docs/telegram.md` and the package README. */
+/** Defaults match the package README. */
 export declare const DEFAULT_CONFIG: {
     readonly pollTimeoutSec: 30;
     readonly approvalWaitMs: 120000;

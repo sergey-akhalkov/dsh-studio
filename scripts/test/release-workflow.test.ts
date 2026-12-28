@@ -101,7 +101,7 @@ describe('release workflow', () => {
   it('classifies automated trailers and preserves manual notes paths in the release job', () => {
     const run = runOf('release', 'gh release create')
     expect(run).toContain('AUTOMATED')
-    expect(run).toContain('NOTES="docs/release-notes/v${{ needs.gate.outputs.version }}.md"')
+    expect(run).toContain('NOTES="release-notes/v${{ needs.gate.outputs.version }}.md"')
     expect(run).toContain('if [ ! -s "$NOTES" ]')
     expect(run).toContain('gh release create "$TAG" --notes-file "$NOTES" --target "$RELEASE_SHA"')
     expect(run).toContain('gh release create "$TAG" --generate-notes --target "$RELEASE_SHA"')

@@ -1,6 +1,6 @@
 /** Machine-local Telegram mesh configuration, its documented defaults, and the inert startup decision. */
 import z from '@deepseek-ai/schemastery';
-/** Defaults documented in `docs/telegram.md` and the package README. */
+/** Defaults match the package README. */
 export const DEFAULT_CONFIG = {
     pollTimeoutSec: 30,
     approvalWaitMs: 120_000,
