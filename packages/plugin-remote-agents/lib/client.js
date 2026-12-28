@@ -593,6 +593,7 @@ window.__ModuleLoader__.load({
       const resultRef = (0, import_react.useRef)(result);
       const historyRef = (0, import_react.useRef)(history);
       const draftRef = (0, import_react.useRef)(draft);
+      const offlineRef = (0, import_react.useRef)(false);
       const threadRef = (0, import_react.useRef)(null);
       resultRef.current = result;
       historyRef.current = history;
@@ -607,6 +608,7 @@ window.__ModuleLoader__.load({
             return fresh.length === 0 ? previous : [...previous, ...fresh];
           });
           setOffline(false);
+          offlineRef.current = false;
           setError(null);
           const mergedHistory = (() => {
             if (!append || next.reset) return next.history;
@@ -620,7 +622,8 @@ window.__ModuleLoader__.load({
         },
         [key]
       );
-      const refresh = (0, import_react.useCallback)(async () => {
+      const refresh = (0, import_react.useCallback)(async (force = false) => {
+        if (offlineRef.current && !force) return;
         try {
           const current = resultRef.current;
           const next = await fetchSession(
@@ -633,6 +636,7 @@ window.__ModuleLoader__.load({
           const code = cause instanceof ApiError ? cause.code : "network";
           const message = cause instanceof Error ? cause.message : "read failed";
           setOffline(true);
+          offlineRef.current = true;
           setError(`${target.nodeId}: ${message}`);
           if (code === "session-not-found") setResult(null);
         }
@@ -641,7 +645,9 @@ window.__ModuleLoader__.load({
         draftRef.current = drafts.get(key) ?? "";
         setDraft(draftRef.current);
         void refresh();
-        const timer = setInterval(() => void refresh(), 2600);
+        const timer = setInterval(() => {
+          if (!offlineRef.current) void refresh();
+        }, 2600);
         return () => clearInterval(timer);
       }, [key, refresh]);
       (0, import_react.useEffect)(() => {
@@ -841,7 +847,20 @@ window.__ModuleLoader__.load({
             ] }),
             offline ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "ra-banner", role: "status", children: [
               target.nodeId,
-              " is offline \u2014 showing the last loaded history as read-only. Sending and decisions are disabled. Reopen or wait to retry; drafts are preserved and not auto-sent."
+              " is offline \u2014 showing the last loaded history as read-only. Sending and decisions are disabled. Drafts are preserved and not auto-sent. Select Retry to reconnect.",
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                "button",
+                {
+                  type: "button",
+                  className: "ra-btn",
+                  style: { marginLeft: 8 },
+                  onClick: () => {
+                    offlineRef.current = false;
+                    void refresh(true);
+                  },
+                  children: "Retry"
+                }
+              )
             ] }) : null,
             error === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-banner error", role: "alert", children: error }),
             notice === null ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "ra-banner error", role: "status", children: notice }),

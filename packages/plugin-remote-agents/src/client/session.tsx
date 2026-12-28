@@ -272,6 +272,7 @@ function SessionView(props: {
   const resultRef = useRef(result)
   const historyRef = useRef(history)
   const draftRef = useRef(draft)
+  const offlineRef = useRef(false)
   const threadRef = useRef<HTMLDivElement | null>(null)
   resultRef.current = result
   historyRef.current = history
@@ -287,6 +288,7 @@ function SessionView(props: {
         return fresh.length === 0 ? previous : [...previous, ...fresh]
       })
       setOffline(false)
+      offlineRef.current = false
       setError(null)
       const mergedHistory = (() => {
         if (!append || next.reset) return next.history
@@ -301,7 +303,8 @@ function SessionView(props: {
     [key],
   )
 
-  const refresh = useCallback(async (): Promise<void> => {
+  const refresh = useCallback(async (force = false): Promise<void> => {
+    if (offlineRef.current && !force) return
     try {
       const current = resultRef.current
       const next = await fetchSession(
@@ -314,6 +317,7 @@ function SessionView(props: {
       const code = cause instanceof ApiError ? cause.code : 'network'
       const message = cause instanceof Error ? cause.message : 'read failed'
       setOffline(true)
+      offlineRef.current = true
       setError(`${target.nodeId}: ${message}`)
       if (code === 'session-not-found') setResult(null)
     }
@@ -323,7 +327,9 @@ function SessionView(props: {
     draftRef.current = drafts.get(key) ?? ''
     setDraft(draftRef.current)
     void refresh()
-    const timer = setInterval(() => void refresh(), 2600)
+    const timer = setInterval(() => {
+      if (!offlineRef.current) void refresh()
+    }, 2600)
     return () => clearInterval(timer)
   }, [key, refresh])
 
@@ -539,7 +545,19 @@ function SessionView(props: {
         {offline ? (
           <div className="ra-banner" role="status">
             {target.nodeId} is offline — showing the last loaded history as read-only. Sending and
-            decisions are disabled. Reopen or wait to retry; drafts are preserved and not auto-sent.
+            decisions are disabled. Drafts are preserved and not auto-sent. Select Retry to
+            reconnect.
+            <button
+              type="button"
+              className="ra-btn"
+              style={{ marginLeft: 8 }}
+              onClick={() => {
+                offlineRef.current = false
+                void refresh(true)
+              }}
+            >
+              Retry
+            </button>
           </div>
         ) : null}
         {error === null ? null : (
