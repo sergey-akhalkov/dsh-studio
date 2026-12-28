@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { gzipSync, strToU8, zipSync } from 'fflate'
@@ -617,10 +617,14 @@ describe('OpenSpec runtime manager', () => {
   })
 
   it('emits one selection-change notification per managed generation', async () => {
-    const cacheDir = tempDir()
+    const cacheRoot = tempDir()
+    const cacheDir = join(cacheRoot, 'cache')
+    const aliasDir = join(cacheRoot, 'cache-link')
+    mkdirSync(cacheDir, { recursive: true })
+    symlinkSync(cacheDir, aliasDir, process.platform === 'win32' ? 'junction' : 'dir')
     const releases: ReleaseState[] = [{ version: '2.4.2', archive: archiveFor('2.4.2') }]
     const source = releaseFetch(releases)
-    const { manager } = managerFor(cacheDir, source.fetchImpl)
+    const { manager } = managerFor(aliasDir, source.fetchImpl)
     const generations: number[] = []
     manager.onChange(() => generations.push(manager.current?.generation ?? -1))
     await manager.refresh()
